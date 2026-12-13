@@ -149,7 +149,7 @@ def select_quant_dtype(
     shape: tuple[int, ...],
     cfg: PackConfig,
 ) -> tuple[QuantDType, int]:
-    """Mixed-precision layer-wise quantization policy aligned with `docs/SPEC.md`."""
+    """Mixed-precision layer-wise quantization policy aligned with `docs/QTTS_FORMAT.md`."""
     low = name.lower()
     # Keep 1D norms, biases, and Snake alpha parameters in FP32 for numerical stability
     if "norm" in low or "bias" in low or "snake" in low or "alpha" in low:

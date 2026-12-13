@@ -1,10 +1,10 @@
 # Bellbird (`app/`) — 极简单页 Flutter UI + 纯原生 Android TTS 壳
 
-本目录承载 Bellbird 应用侧全部代码，严格遵循 [docs/SPEC.md](../docs/SPEC.md) 冻结 6-API 契约：
+本目录承载 Bellbird 应用侧全部代码，严格遵循 [冻结 6-API 契约](../crates/voice-contract/include/voice_engine.h)：
 
 - **后台纯原生铁律**：`BellbirdTtsService`（[BellbirdTtsService.kt](android/app/src/main/kotlin/io/bellbird/tts/BellbirdTtsService.kt)）在息屏听书时**绝不拉起 Flutter Engine**，直接通过 `EngineBridge` + `libvoice_jni.so`（9.6KB `DirectByteBuffer` 零拷贝）调用 Rust `libvoice_engine.so`。
-- **单页试听**采用深色莫兰迪配色。首页左右滑动或点击前后切换键会保存音色。点标题打开列表，轻点任意一行即可切换、保存并播放。再点当前行暂停或继续。收起面板保留当前选择和播放状态。参见 [首页预览](../design/flutter_renders/voice_selection/bellbird-voice-selection.png) 和 [音色列表](../design/flutter_renders/voice_selection/bellbird-voice-picker.png)。
-- **双模零拷贝模型发现**：`build.gradle.kts` 已配置 `androidResources { noCompress += "qtts" }` 与 `useLegacyPackaging = false`（16KB 页对齐）。`EngineBridge` 优先通过 `AssetFileDescriptor` 零拷贝 `mmap` 挂载 APK 内置 `assets/*.qtts`（支持 `Qwen3-TTS 1.7B` / `VoxCPM 1.5`），次选外部私有目录 `getExternalFilesDir("models")/*.qtts`。发版可直接运行仓库根目录 `../scripts/release.sh`。
+- **单页试听**采用深色莫兰迪配色。首页左右滑动或点击前后切换键会保存音色。点标题打开列表，轻点任意一行即可切换、保存并播放。再点当前行暂停或继续。收起面板保留当前选择和播放状态。
+- **零拷贝模型发现**：`build.gradle.kts` 已配置 `androidResources { noCompress += "qtts" }`，纯 CPU 变体使用 `useLegacyPackaging = false`、含加速插件变体启用解包以发现 `libvoice_plugin_*.so`（均 16 KB 页对齐）。`EngineBridge` 优先通过 `AssetFileDescriptor` 零拷贝 `mmap` 挂载 APK 内置 `assets/*.qtts`（VoxCPM2 2.0B），次选外部私有目录 `getExternalFilesDir("models")/*.qtts`。配置化打包请运行仓库根目录 `python3 scripts/build-apk.py`（见 [APK 打包指南](../docs/BUILD_APK.zh-CN.md)）。
 
 ## 构建与校验
 
@@ -43,7 +43,7 @@ flutter build apk --debug --target-platform android-arm64
 
 [播放状态测试](test/preview_phase_test.dart) 覆盖等待、取消、失败重试及旧请求回调。每次试听都有独立的 `requestId`。准备期间再次点击可取消。Android 预缓冲后调用 `AudioTrack.play()` 并确认播放状态，Flutter 才展示暂停和声孔动效。该信号无法确认设备是否静音或扬声器实际出声。
 
-执行截图测试后，在 `build/review/phase2/` 查看 8 张模拟状态图。参见[多音色与单音色对比](../design/flutter_renders/phase2/layout.png)和[试听状态](../design/flutter_renders/phase2/playback.png)。
+执行截图测试后，在 `build/review/phase2/` 查看 8 张模拟状态图。
 
 ## 系统朗读启用
 

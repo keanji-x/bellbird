@@ -334,7 +334,7 @@ int32_t voice_accel_prepare_cache_v3(
 | 非高通设备 / 缺插件 `.so` / SELinux 拒绝 / 未通过清单同步 | `resolve_voxcpm_accel_bundle` 启动期判为 `CpuOnly`，加载全量 CPU 权重 | 零感知，走纯 CPU 路径 |
 | 预编译图清单或 SHA-256 校验失败 / 截断 / 损坏 | Android 端 `EngineBridge.kt` **fail-closed 切至独立空 `cpu_fallback` 目录使原生层降级 `CpuOnly`**（若原生层仅可选 LM 分片打开失败则保持 `HybridAccel`；不在线重建缓存）；**若 `cpu_fallback` 隔离目录自身也无法安全创建/清理，则中止初始化（返回 `false` 并记录 `lastInitError`）而非带着脏目录冒险运行**；非 Android CLI 仅在 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时走源图缓存构建 | 零崩溃 / 绝不误用脏图 |
 | 推理中途 `CancelToken` 触发 | `LocDiT` 块边界或步边界检查取消，立即中止释放 | 毫秒级响应切章/暂停 |
-| NPU 返回错误 / 超时 / `NaN` 输出 | **当前流明确报错终止**（对齐 `STAGE_RUNTIME.md` 原则，不在有状态流半途脏切换），同时毒化 `AccelBackendHealth`，下次请求自动重建回 CPU | 不出爆音、不卡死 |
+| NPU 返回错误 / 超时 / `NaN` 输出 | **当前流明确报错终止**（不在有状态流半途脏切换），同时毒化 `AccelBackendHealth`，下次请求自动重建回 CPU | 不出爆音、不卡死 |
 | 息屏长听与发热（`ThermalLevel >= Moderate`） | VoxCPM2 HTP 稳态默认采用 `PerfHint::Balanced`（可由 `HtpOffloadConfig::initial_perf_hint` 覆盖）；温控进入 `Moderate+` 时由 `PerfHint::from_thermal` 自动降至 `PerfHint::Eco` | K60 实测 `Balanced` 30/30 轮 **0 尖峰**、`+0.0°C` |
 
 ### 6.2 统一验收门禁（复用 `main` 的 `bench-stage`）
