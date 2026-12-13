@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/bellbird_hero.png" alt="Bellbird — 端侧神经语音引擎与极简离线安卓系统 TTS" width="100%">
+  <img src="docs/assets/bellbird_hero_zh.png" alt="Bellbird — 端侧神经语音引擎与极简离线安卓系统 TTS" width="100%">
 </p>
 
 <p align="center">
