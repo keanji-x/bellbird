@@ -21,7 +21,7 @@
 
 > **让每一本书，都娓娓道来。**
 
-Bellbird 是免费开源的 Android 离线 AI 朗读引擎，**当前聚焦于 2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）模型的端侧 NPU 深度优化**（不做多模型铺摊子）。适用于支持安卓系统 TTS 的阅读器（如 Legado 等），应用**无需 `INTERNET` 权限**，核心原生库 `~1.8 MB` 严守零厂商 NPU SDK 污染。
+Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
 **[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
@@ -31,9 +31,9 @@ Bellbird 是免费开源的 Android 离线 AI 朗读引擎，**当前聚焦于 2
 
 ## 核心亮点
 
-- **死磕单模型：VoxCPM2 2.0B（48 kHz）全管线 NPU 优化。** 集中全部精力将 2.0B 语音模型压进手机端侧日常听书：36 层 HTP LM 原地 KV 前缀缓存、Slim W4A16 权重量化、原生零样本音色克隆（`.bbvoice` 持久化）以及无 WSOLA 叠加的预置风格/语速控制。
-- **零厂商 SDK 污染的跨厂商插件底座（ABI v3）。** 核心 `libvoice_engine.so` 保持 `~1.8 MB`（仅依赖 Bionic 基础库、16 KB 页对齐），通过 ABI v3 懒加载独立 NPU 插件（`libvoice_plugin_<backend>.so`），任意异常均 fail-closed 安全回退至 Arm KleidiAI CPU。
-- **纯原生后台朗读。** 纯 Kotlin `BellbirdTtsService` 直接响应系统 TTS 请求，后台零唤醒 Flutter。
+- **极致自然的声音（2.0B 朗读 + 0.6B 情感导演）。** 告别机械电子音——`2.0B` 语音大模型端侧直出 48 kHz 广播级人声，搭配可选的 `0.6B` 轻量情感导演实时读懂剧情上下文，自动拿捏旁白与对话的语气、气口和停顿，听长篇小说久听不累。
+- **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
+- **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 
 ---
 

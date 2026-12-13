@@ -28,7 +28,7 @@
 
 > **让每一本书，都娓娓道来。**
 
-Bellbird 是免费开源的 Android 离线 AI 朗读引擎，**当前聚焦于 2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）模型的端侧 NPU 深度优化**（不做多模型铺摊子）。适用于支持安卓系统 TTS 的阅读器（如 Legado 等），应用**无需 `INTERNET` 权限**，核心原生库 `~1.8 MB` 严守零厂商 NPU SDK 污染。
+Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
 **[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · [独立页打开简体中文 ↗](README.zh-CN.md)
 
@@ -38,9 +38,9 @@ Bellbird 是免费开源的 Android 离线 AI 朗读引擎，**当前聚焦于 2
 
 ## 核心亮点
 
-- **死磕单模型：VoxCPM2 2.0B（48 kHz）全管线 NPU 优化。** 集中全部精力将 2.0B 语音模型压进手机端侧日常听书：36 层 HTP LM 原地 KV 前缀缓存、Slim W4A16 权重量化、原生零样本音色克隆（`.bbvoice` 持久化）以及无 WSOLA 叠加的预置风格/语速控制。
-- **零厂商 SDK 污染的跨厂商插件底座（ABI v3）。** 核心 `libvoice_engine.so` 保持 `~1.8 MB`（仅依赖 Bionic 基础库、16 KB 页对齐），通过 ABI v3 懒加载独立 NPU 插件（`libvoice_plugin_<backend>.so`），任意异常均 fail-closed 安全回退至 Arm KleidiAI CPU。
-- **纯原生后台朗读。** 纯 Kotlin `BellbirdTtsService` 直接响应系统 TTS 请求，后台零唤醒 Flutter。
+- **极致自然的声音（2.0B 朗读 + 0.6B 情感导演）。** 告别机械电子音——`2.0B` 语音大模型端侧直出 48 kHz 广播级人声，搭配可选的 `0.6B` 轻量情感导演实时读懂剧情上下文，自动拿捏旁白与对话的语气、气口和停顿，听长篇小说久听不累。
+- **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
+- **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 
 ## 关键真机数据（小米 15 · VoxCPM2 2.0B · 48 kHz）
 
@@ -125,7 +125,7 @@ cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_temp
 
 > **Give every book a voice.**
 
-Bellbird is an open-source, fully offline Android text-to-speech engine **focused exclusively on on-device NPU optimization for the 2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz) speech model** (no multi-model sprawl). It works with reading apps that support Android system TTS, requires **zero `INTERNET` permission**, and keeps its `~1.8 MB` core engine strictly free of vendor NPU SDKs.
+Bellbird is an open-source, fully offline Android AI reading engine powered by **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz)** and an optional **0.6B Emotion Director**, deeply tuned for on-device NPU playback. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
 
 **[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
@@ -135,9 +135,9 @@ Bellbird is an open-source, fully offline Android text-to-speech engine **focuse
 
 ## Why Bellbird
 
-- **Deep single-model NPU focus on VoxCPM2 2.0B (48 kHz).** Instead of spreading across multiple TTS families, Bellbird puts all quantization, graph, and kernel optimization into VoxCPM2 2.0B: Slim W4A16 LM/LocEnc quantization, in-place 36-layer HTP LM KV prefix cache, native zero-shot voice cloning (`.bbvoice`), and preset style/pace control without WSOLA stacking.
-- **Zero-SDK-pollution plugin architecture (ABI v3).** Core `libvoice_engine.so` (`~1.8 MB`, 16 KB page-aligned, Bionic-only `DT_NEEDED`) lazily loads optional standalone vendor NPU plugins (`libvoice_plugin_<backend>.so`) via ABI v3 and fails closed cleanly to Arm KleidiAI CPU.
-- **Native background reading.** Pure Kotlin `BellbirdTtsService` handles Android system TTS & audiobook requests without waking Flutter.
+- **Remarkably natural voices (2.0B Voice + 0.6B Emotion Director).** Leave robotic TTS behind — a `2.0B` speech model renders crisp 48 kHz narration right on your phone, paired with an optional `0.6B` on-device Director that reads story context in real time to shape tone, breath, pauses, and pacing across dialogue and narration.
+- **Clone & create character voices effortlessly.** Drop in a few seconds of audio to clone a voice locally on-device, or design new character voices with plain text prompts and save them to your own voice library for every book.
+- **Low-power, all-day background reading.** Tuned for on-device NPU efficiency (`2.50 W` whole-device power — stays cool while playing) with native Android system TTS in the background, so you can lock your screen and listen for hours in Moon+ Reader, ReadEra, Librera, or any reader app — **100% offline, zero `INTERNET` permission**.
 
 ---
 
