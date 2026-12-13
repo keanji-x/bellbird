@@ -589,6 +589,15 @@ impl VoxCpmSharedCache {
         cache_key: &str,
         candidate: VoxCpmVoicePrompt,
     ) -> Option<(u64, VoxCpmVoicePrompt)> {
+        self.publish_prompt_inserted(cache_key, candidate)
+            .map(|(ver, prompt, _)| (ver, prompt))
+    }
+
+    pub(crate) fn publish_prompt_inserted(
+        &self,
+        cache_key: &str,
+        candidate: VoxCpmVoicePrompt,
+    ) -> Option<(u64, VoxCpmVoicePrompt, bool)> {
         // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
         // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
         // `delete_custom_voice` could be resurrected as an orphaned ghost prompt).
@@ -601,7 +610,7 @@ impl VoxCpmSharedCache {
         }
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = prompts.get(cache_key) {
-            return Some((existing.version, existing.prompt.clone()));
+            return Some((existing.version, existing.prompt.clone(), false));
         }
         if is_style_prompt_cache_key(cache_key) {
             // Bound dynamic style-keyed entries by evicting only the oldest style-keyed entry.
@@ -633,7 +642,7 @@ impl VoxCpmSharedCache {
                 prompt: candidate.clone(),
             },
         );
-        Some((version, candidate))
+        Some((version, candidate, true))
     }
 
     pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {

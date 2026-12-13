@@ -9,8 +9,247 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
+
+private const val BUILTIN_ANCHORS_SUBDIR = "anchors"
+private const val BBVOICE_EXTENSION = ".bbvoice"
+private const val BBVOICE_HEADER_LEN = 32
+private const val BBVOICE_VERSION = 1
+private const val BBVOICE_ARCH_VOXCPM15 = 1
+private const val BBVOICE_ARCH_VOXCPM2 = 2
+private const val BBVOICE_MAX_META_BYTES = 16 * 1024
+private const val BBVOICE_MAX_PATCHES = 64
+private const val BBVOICE_MAX_PATCH_SIZE = 64
+private const val BBVOICE_MAX_FEAT_DIM = 1024
+private val BBVOICE_MAGIC = byteArrayOf(
+    'B'.code.toByte(),
+    'B'.code.toByte(),
+    'V'.code.toByte(),
+    'C'.code.toByte(),
+    '0'.code.toByte(),
+    '0'.code.toByte(),
+    '0'.code.toByte(),
+    '1'.code.toByte(),
+)
+private const val MAX_BUNDLED_ANCHOR_BYTES = 256 * 1024L // Matches Rust MAX_BBVOICE_FILE_BYTES
+private val ANCHOR_SEED_SEQ = AtomicLong(0L)
+
+internal fun isSafeCustomVoiceId(id: String): Boolean {
+    if (!id.startsWith("custom_") || id.length <= "custom_".length || id.length > 48) {
+        return false
+    }
+    return id.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-' }
+}
+
+internal fun isSafeBuiltinAnchorId(id: String): Boolean {
+    if (id.isEmpty() || id.length > 48 || id.startsWith("custom_")) {
+        return false
+    }
+    return id.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-' }
+}
+
+internal fun isSafeBundledAnchorAssetName(name: String): Boolean {
+    if (!name.endsWith(BBVOICE_EXTENSION)) return false
+    val stem = name.removeSuffix(BBVOICE_EXTENSION)
+    return isSafeBuiltinAnchorId(stem)
+}
+
+/**
+ * Validates the 32-byte `.bbvoice` container header, exact payload byte length, and IEEE CRC32
+ * checksum (matching Rust `voice_store::decode_bbvoice`).
+ */
+internal fun isValidBbvoiceBytes(bytes: ByteArray): Boolean {
+    if (bytes.size < BBVOICE_HEADER_LEN || bytes.size.toLong() > MAX_BUNDLED_ANCHOR_BYTES) {
+        return false
+    }
+    for (i in BBVOICE_MAGIC.indices) {
+        if (bytes[i] != BBVOICE_MAGIC[i]) return false
+    }
+    val header = ByteBuffer.wrap(bytes, 0, BBVOICE_HEADER_LEN).order(ByteOrder.LITTLE_ENDIAN)
+    val version = header.getInt(8)
+    val archTag = header.getInt(12)
+    val patchSize = header.getShort(16).toInt() and 0xFFFF
+    val featDim = header.getShort(18).toInt() and 0xFFFF
+    val numPatches = header.getShort(20).toInt() and 0xFFFF
+    val reserved = header.getShort(22).toInt() and 0xFFFF
+    val metaLen = header.getInt(24)
+    val expectedCrc = header.getInt(28).toLong() and 0xFFFF_FFFFL
+
+    if (version != BBVOICE_VERSION) return false
+    if (archTag != BBVOICE_ARCH_VOXCPM15 && archTag != BBVOICE_ARCH_VOXCPM2) return false
+    if (patchSize !in 1..BBVOICE_MAX_PATCH_SIZE) return false
+    if (featDim !in 1..BBVOICE_MAX_FEAT_DIM) return false
+    if (numPatches !in 1..BBVOICE_MAX_PATCHES) return false
+    if (reserved != 0) return false
+    if (metaLen !in 1..BBVOICE_MAX_META_BYTES) return false
+
+    val expectedLength = BBVOICE_HEADER_LEN.toLong() +
+        metaLen.toLong() +
+        numPatches.toLong() * patchSize.toLong() * featDim.toLong() * 2L
+    if (bytes.size.toLong() != expectedLength) return false
+
+    val crc = CRC32()
+    crc.update(bytes, BBVOICE_HEADER_LEN, bytes.size - BBVOICE_HEADER_LEN)
+    return crc.value == expectedCrc
+}
+
+internal fun hasPersistedVoiceAnchor(voicesDir: File, voiceId: String): Boolean {
+    if (voiceId.isBlank()) return false
+    val candidate = if (voiceId.startsWith("custom_")) {
+        if (!isSafeCustomVoiceId(voiceId)) return false
+        File(voicesDir, "$voiceId$BBVOICE_EXTENSION")
+    } else {
+        if (!isSafeBuiltinAnchorId(voiceId)) return false
+        File(File(voicesDir, BUILTIN_ANCHORS_SUBDIR), "$voiceId$BBVOICE_EXTENSION")
+    }
+    return try {
+        if (Files.isSymbolicLink(voicesDir.toPath()) ||
+            candidate.parentFile.let { it != null && Files.isSymbolicLink(it.toPath()) } ||
+            Files.isSymbolicLink(candidate.toPath()) ||
+            !candidate.isFile
+        ) {
+            return false
+        }
+        val size = candidate.length()
+        if (size < BBVOICE_HEADER_LEN || size > MAX_BUNDLED_ANCHOR_BYTES) {
+            return false
+        }
+        isValidBbvoiceBytes(Files.readAllBytes(candidate.toPath()))
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
+ * Copies optional pre-bundled studio built-in `.bbvoice` anchors from APK `assets/voices/` into
+ * `<voicesDir>/anchors/` atomically. Existing anchor files are NEVER overwritten so user/engine
+ * anchors remain stable across updates.
+ */
+internal fun seedBundledBuiltinAnchors(
+    voicesDir: File,
+    assetNames: List<String>,
+    openAsset: (String) -> InputStream,
+    logInfo: (String) -> Unit = {},
+    logWarn: (String) -> Unit = {},
+): Int {
+    val safeNames = assetNames.filter(::isSafeBundledAnchorAssetName).distinct().sorted()
+    if (safeNames.isEmpty()) return 0
+
+    try {
+        if (Files.isSymbolicLink(voicesDir.toPath())) {
+            logWarn("Skipping bundled voice anchor seeding: voicesDir is a symlink")
+            return 0
+        }
+    } catch (_: Exception) {
+        return 0
+    }
+
+    val anchorsDir = File(voicesDir, BUILTIN_ANCHORS_SUBDIR)
+    try {
+        if (anchorsDir.exists() && (Files.isSymbolicLink(anchorsDir.toPath()) || !anchorsDir.isDirectory)) {
+            logWarn("Skipping bundled voice anchor seeding: anchors path is not a regular directory")
+            return 0
+        }
+        if (!anchorsDir.exists() && !anchorsDir.mkdirs() && !anchorsDir.isDirectory) {
+            logWarn("Failed to create built-in anchors directory: ${anchorsDir.absolutePath}")
+            return 0
+        }
+    } catch (e: Exception) {
+        logWarn("Failed to prepare built-in anchors directory: ${e.message}")
+        return 0
+    }
+
+    var seeded = 0
+    val buf = ByteArray(16 * 1024)
+    for (name in safeNames) {
+        val dest = File(anchorsDir, name)
+        val destExistsOrLink = try {
+            Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                Files.isSymbolicLink(dest.toPath())
+        } catch (_: Exception) {
+            true
+        }
+        if (destExistsOrLink) continue
+
+        val seq = ANCHOR_SEED_SEQ.incrementAndGet()
+        val tmp = File(anchorsDir, "$name.seed.tmp.${Thread.currentThread().id}.$seq")
+        try {
+            val payloadOut = java.io.ByteArrayOutputStream()
+            var totalBytes = 0L
+            openAsset(name).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    totalBytes += n
+                    if (totalBytes > MAX_BUNDLED_ANCHOR_BYTES) {
+                        throw IOException("bundled anchor $name exceeds $MAX_BUNDLED_ANCHOR_BYTES bytes")
+                    }
+                    payloadOut.write(buf, 0, n)
+                }
+            }
+            val bytes = payloadOut.toByteArray()
+            if (!isValidBbvoiceBytes(bytes)) {
+                logWarn("Skipped invalid bundled voice anchor asset: $name ($totalBytes bytes)")
+                continue
+            }
+
+            FileChannel.open(
+                tmp.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+            ).use { channel ->
+                val bb = ByteBuffer.wrap(bytes)
+                while (bb.hasRemaining()) {
+                    channel.write(bb)
+                }
+                channel.force(true)
+            }
+
+            // Prefer POSIX hard-link publication so an existing destination is NEVER overwritten
+            // even under concurrent first-start races; fall back cleanly if the filesystem or
+            // SELinux policy disallows `link(2)`.
+            try {
+                Files.createLink(dest.toPath(), tmp.toPath())
+                Files.deleteIfExists(tmp.toPath())
+            } catch (e: FileAlreadyExistsException) {
+                throw e
+            } catch (_: UnsupportedOperationException) {
+                publishSeedMoveWithoutOverwrite(tmp, dest)
+            } catch (_: FileSystemException) {
+                // Covers EACCES (AccessDeniedException), EPERM (SELinux/seccomp), EOPNOTSUPP, EXDEV.
+                publishSeedMoveWithoutOverwrite(tmp, dest)
+            } catch (_: SecurityException) {
+                publishSeedMoveWithoutOverwrite(tmp, dest)
+            }
+            seeded++
+            logInfo("Seeded bundled built-in voice anchor: $name ($totalBytes bytes)")
+        } catch (_: FileAlreadyExistsException) {
+            Files.deleteIfExists(tmp.toPath())
+        } catch (e: Exception) {
+            Files.deleteIfExists(tmp.toPath())
+            logWarn("Failed to seed bundled voice anchor $name: ${e.message}")
+        }
+    }
+    return seeded
+}
+
+private fun publishSeedMoveWithoutOverwrite(tmp: File, dest: File) {
+    if (Files.exists(dest.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        throw FileAlreadyExistsException(dest.absolutePath)
+    }
+    Files.move(tmp.toPath(), dest.toPath())
+}
 
 data class VoiceEntry(
     val voiceId: String,
@@ -406,11 +645,12 @@ object EngineBridge {
             if (initialized) return true
             val appCtx = context.applicationContext
             // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
-            // loading the model so persisted `.bbvoice` characters are available immediately.
+            // loading the model so persisted `.bbvoice` characters and built-in anchors are available immediately.
             val voicesDir = voicesDirectory(appCtx)
             if (!voicesDir.exists()) {
                 voicesDir.mkdirs()
             }
+            seedBundledBuiltinAnchors(appCtx, voicesDir)
             val voicesDirStatus = nativeSetVoicesDir(voicesDir.absolutePath)
             if (voicesDirStatus != STATUS_OK) {
                 Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
@@ -498,6 +738,23 @@ object EngineBridge {
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return false
         }
+    }
+
+    private fun seedBundledBuiltinAnchors(appCtx: Context, voicesDir: File) {
+        val assetNames = try {
+            appCtx.assets.list("voices")?.toList().orEmpty()
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to enumerate bundled voice anchors: ${e.message}")
+            return
+        }
+        if (assetNames.isEmpty()) return
+        seedBundledBuiltinAnchors(
+            voicesDir = voicesDir,
+            assetNames = assetNames,
+            openAsset = { name -> appCtx.assets.open("voices/$name") },
+            logInfo = { Log.i(TAG, it) },
+            logWarn = { Log.w(TAG, it) },
+        )
     }
 
     fun voicesDirectory(context: Context): File =

@@ -56,8 +56,10 @@ class BellbirdEngineService : Service() {
         const val ERR_INTERNAL = IBellbirdCallback.ERR_INTERNAL
 
         private const val FRAME_BYTES = 2 // 16-bit signed LE PCM mono
-        private const val DEFAULT_WARMUP_REFERENCE_TEXT =
-            "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。"
+        // Minimal single-character trigger used only on a true first-ever background `warmupVoice`
+        // before any anchor exists on disk; Rust's `ensure_builtin_prompt_locked` deterministically
+        // generates and persists the full canonical built-in anchor before synthesizing this token.
+        private const val WARMUP_ANCHOR_TRIGGER_TEXT = "好"
         private const val WAVE_WAKE_LOCK_TIMEOUT_MS = 5 * 60 * 1000L
         private const val TEARDOWN_TIMEOUT_MS = 5_000L
         private const val WORKER_PERMIT_RETRY_COUNT = 3
@@ -583,11 +585,12 @@ class BellbirdEngineService : Service() {
             if (isSessionStopped(session)) return
 
             val resolvedVoice = resolveVoiceId(request.voiceId)
-            if (request.warmupVoiceFirst) {
-                val warmed = warmupVoiceInternal(resolvedVoice, session.cancelToken)
-                if (!warmed && !session.cancelToken.isCancelled()) {
-                    Log.w(TAG, "Voice warmup skipped or failed for $resolvedVoice; continuing")
-                }
+            // Note: `request.warmupVoiceFirst` is preserved in the parsed AIDL v1 payload for
+            // backward compatibility, but is a no-op here because the Rust engine deterministically
+            // anchors & persists built-in voices before sentence #0 (and custom voices load from
+            // `.bbvoice` at init), so batch streaming never needs a throwaway warmup sentence.
+            if (hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), resolvedVoice)) {
+                warmedVoices.add(resolvedVoice)
             }
             if (isSessionStopped(session)) return
 
@@ -923,6 +926,11 @@ class BellbirdEngineService : Service() {
             }
 
             if (!isSessionStopped(session)) {
+                if (totalSamplesWritten > 0L &&
+                    hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), resolvedVoice)
+                ) {
+                    warmedVoices.add(resolvedVoice)
+                }
                 safeCallback { callback.onSessionCompleted(session.sessionId, totalSamplesWritten) }
             }
         } catch (e: Exception) {
@@ -1031,8 +1039,13 @@ class BellbirdEngineService : Service() {
     }
 
     /**
-     * Synthesizes a voice's canonical reference sentence at `1.0x` silently ONCE on the serialized
-     * engine executor so zero-shot models lock a stable speaker timbre before short utterances.
+     * Ensures [voiceId] has an active canonical anchor in the Rust engine.
+     *
+     * Fast path (0ms): if [voiceId] is already marked warmed or has a persisted `.bbvoice` anchor
+     * on disk (loaded into Rust at `set_voices_dir`), skips redundant synthesis immediately.
+     * Cold first-ever path: triggers a minimal single-character synthesis so Rust's
+     * `ensure_builtin_prompt_locked` deterministically generates, caches, and persists the voice's
+     * canonical anchor without vocoding a full throwaway paragraph.
      */
     private fun warmupVoiceInternal(
         voiceId: String,
@@ -1040,13 +1053,11 @@ class BellbirdEngineService : Service() {
     ): Boolean {
         if (warmedVoices.contains(voiceId)) return true
         if (cancelToken.isCancelled()) return false
-
-        val voices = EngineBridge.listVoices(applicationContext)
-        val previewText = voices
-            .firstOrNull { it.voiceId == voiceId }
-            ?.previewText
-            ?.takeIf { it.length >= 16 }
-            ?: DEFAULT_WARMUP_REFERENCE_TEXT
+        if (hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), voiceId)) {
+            warmedVoices.add(voiceId)
+            Log.i(TAG, "Voice already anchored on disk; skipping redundant warmup for voice=$voiceId")
+            return true
+        }
 
         val rawToken = EngineBridge.nativeCancelTokenNew()
         if (!cancelToken.install(rawToken)) {
@@ -1058,7 +1069,7 @@ class BellbirdEngineService : Service() {
         var streamHandle = 0L
         return try {
             streamHandle = EngineBridge.nativeSynthesizeStream(
-                previewText,
+                WARMUP_ANCHOR_TRIGGER_TEXT,
                 voiceId,
                 1.0f,
                 rawToken,
@@ -1074,7 +1085,7 @@ class BellbirdEngineService : Service() {
                 }
                 if (metaBuf[1] != 0) {
                     warmedVoices.add(voiceId)
-                    Log.i(TAG, "Warmed canonical voice reference for voice=$voiceId")
+                    Log.i(TAG, "Anchored canonical built-in voice on cold start for voice=$voiceId")
                     return true
                 }
             }

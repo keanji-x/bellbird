@@ -21,9 +21,12 @@ const BBVOICE_MAGIC: &[u8; 8] = b"BBVC0001";
 const BBVOICE_VERSION: u32 = 1;
 const BBVOICE_HEADER_LEN: usize = 32;
 const MAX_META_JSON_BYTES: usize = 16 * 1024;
-const MAX_STORED_PATCHES: usize = 64;
+/// Maximum number of latent patches persisted in a single `.bbvoice` file.
+pub const MAX_STORED_PATCHES: usize = 64;
 const MAX_PATCH_SIZE: usize = 64;
 const MAX_FEAT_DIM: usize = 1024;
+/// Isolated subdirectory under `voices_dir` for persisted built-in voice anchors.
+pub const BUILTIN_ANCHORS_SUBDIR: &str = "anchors";
 /// Hard ceiling on `.bbvoice` file size read from disk (256 KiB; typical 32-patch voice is ~16 KiB).
 pub const MAX_BBVOICE_FILE_BYTES: usize = 256 * 1024;
 
@@ -93,6 +96,17 @@ pub fn is_valid_custom_voice_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// Validate a built-in voice anchor `voice_id` so it is strictly safe as a filename stem
+/// (lowercase ASCII, digits, `_`, `-`, length `1..=48`, NOT starting with `custom_`, no path traversal).
+pub fn is_valid_builtin_anchor_id(id: &str) -> bool {
+    let len = id.len();
+    (1..=48).contains(&len)
+        && !id.starts_with("custom_")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 /// Sanitize a character display name (strip control chars, trim, cap at 24 Unicode scalar chars).
 pub fn sanitize_voice_display_name(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len().min(MAX_VOICE_NAME_CHARS * 3));
@@ -152,9 +166,17 @@ pub fn default_preview_text_for_lang(lang: &str) -> String {
 }
 
 pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
-    if !is_valid_custom_voice_id(&record.meta.voice_id) {
+    encode_bbvoice_with_validator(record, is_valid_custom_voice_id, "custom voice_id")
+}
+
+fn encode_bbvoice_with_validator(
+    record: &StoredVoiceRecord,
+    validate_id: fn(&str) -> bool,
+    id_kind: &str,
+) -> Result<Vec<u8>, TtsError> {
+    if !validate_id(&record.meta.voice_id) {
         return Err(TtsError::InvalidArgument(format!(
-            "invalid custom voice_id: {}",
+            "invalid {id_kind}: {}",
             record.meta.voice_id
         )));
     }
@@ -237,6 +259,13 @@ pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
 }
 
 pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
+    decode_bbvoice_with_validator(bytes, is_valid_custom_voice_id)
+}
+
+fn decode_bbvoice_with_validator(
+    bytes: &[u8],
+    validate_id: fn(&str) -> bool,
+) -> Result<StoredVoiceRecord, TtsError> {
     if bytes.len() > MAX_BBVOICE_FILE_BYTES {
         return Err(TtsError::InvalidModel(".bbvoice exceeds maximum file size".into()));
     }
@@ -293,7 +322,7 @@ pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
 
     let mut meta: StoredVoiceMeta = serde_json::from_slice(&payload[..meta_len])
         .map_err(|e| TtsError::InvalidModel(format!("corrupt .bbvoice metadata JSON: {e}")))?;
-    if !is_valid_custom_voice_id(&meta.voice_id) {
+    if !validate_id(&meta.voice_id) {
         return Err(TtsError::InvalidModel("invalid voice_id inside .bbvoice".into()));
     }
     meta.display_name = sanitize_voice_display_name(&meta.display_name)
@@ -333,22 +362,27 @@ fn voice_file_path(dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
     Ok(dir.join(format!("{voice_id}.bbvoice")))
 }
 
-/// Atomically persist a `.bbvoice` record (write temp + `sync_all` + `rename`).
-pub fn save_bbvoice_atomic(dir: &Path, record: &StoredVoiceRecord) -> Result<PathBuf, TtsError> {
-    fs::create_dir_all(dir)
-        .map_err(|e| TtsError::Internal(format!("create voices dir failed: {e}")))?;
-    let bytes = encode_bbvoice(record)?;
-    let dest = voice_file_path(dir, &record.meta.voice_id)?;
+fn write_bbvoice_bytes_atomic(
+    dir: &Path,
+    stem: &str,
+    dest: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, TtsError> {
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(TtsError::Internal(
+                "refusing to overwrite non-regular or symlink .bbvoice path".into(),
+            ));
+        }
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        "{}.bbvoice.tmp.{}.{}",
-        record.meta.voice_id,
-        std::process::id(),
-        seq
-    ));
+    let tmp = dir.join(format!("{stem}.bbvoice.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
     })();
@@ -356,11 +390,227 @@ pub fn save_bbvoice_atomic(dir: &Path, record: &StoredVoiceRecord) -> Result<Pat
         let _ = fs::remove_file(&tmp);
         return Err(TtsError::Internal(format!("write .bbvoice temp failed: {e}")));
     }
-    if let Err(e) = fs::rename(&tmp, &dest) {
+    if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
         return Err(TtsError::Internal(format!("rename .bbvoice failed: {e}")));
     }
-    Ok(dest)
+    Ok(dest.to_path_buf())
+}
+
+/// Atomically persist a `.bbvoice` record (write temp + `sync_all` + `rename`).
+pub fn save_bbvoice_atomic(dir: &Path, record: &StoredVoiceRecord) -> Result<PathBuf, TtsError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| TtsError::Internal(format!("create voices dir failed: {e}")))?;
+    let bytes = encode_bbvoice(record)?;
+    let dest = voice_file_path(dir, &record.meta.voice_id)?;
+    write_bbvoice_bytes_atomic(dir, &record.meta.voice_id, &dest, &bytes)
+}
+
+/// Return the isolated subdirectory storing built-in voice anchors (`<voices_dir>/anchors`).
+pub fn builtin_anchors_dir(voices_dir: &Path) -> PathBuf {
+    voices_dir.join(BUILTIN_ANCHORS_SUBDIR)
+}
+
+fn builtin_anchor_file_path(voices_dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
+    if !is_valid_builtin_anchor_id(voice_id) {
+        return Err(TtsError::InvalidArgument(format!(
+            "invalid built-in anchor voice_id: {voice_id}"
+        )));
+    }
+    Ok(builtin_anchors_dir(voices_dir).join(format!("{voice_id}.bbvoice")))
+}
+
+/// Load a persisted built-in voice anchor from `<voices_dir>/anchors/<voice_id>.bbvoice`.
+///
+/// Rejects symlinks and gracefully returns `Ok(None)` (logging a diagnostic) on missing,
+/// corrupt, oversized, or architecture/dimension-mismatched files so startup never fails.
+pub fn load_builtin_anchor(
+    voices_dir: &Path,
+    voice_id: &str,
+    expected_arch_tag: u32,
+    expected_patch_size: usize,
+    expected_feat_dim: usize,
+) -> Result<Option<StoredVoiceRecord>, TtsError> {
+    let path = builtin_anchor_file_path(voices_dir, voice_id)?;
+    match fs::symlink_metadata(voices_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=voices_dir_symlink_or_non_dir voice={voice_id}")
+            });
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=voices_dir_stat_err voice={voice_id} err={e}")
+            });
+            return Ok(None);
+        }
+    }
+
+    let anchors_dir = builtin_anchors_dir(voices_dir);
+    match fs::symlink_metadata(&anchors_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=anchors_dir_symlink_or_non_dir voice={voice_id}")
+            });
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=anchors_dir_stat_err voice={voice_id} err={e}")
+            });
+            return Ok(None);
+        }
+    }
+
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=anchor_symlink_or_non_file voice={voice_id}")
+            });
+            return Ok(None);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=anchor_stat_err voice={voice_id} err={e}")
+            });
+            return Ok(None);
+        }
+    }
+
+    let bytes = match read_bbvoice_bounded(&path) {
+        Ok(b) => b,
+        Err(err) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=read_failed voice={voice_id} err={err}")
+            });
+            return Ok(None);
+        }
+    };
+    let rec = match decode_bbvoice_with_validator(&bytes, is_valid_builtin_anchor_id) {
+        Ok(r) => r,
+        Err(err) => {
+            crate::diagnostics::log(|| {
+                format!("stage=builtin_anchor_reject reason=decode_failed voice={voice_id} err={err}")
+            });
+            return Ok(None);
+        }
+    };
+    if rec.arch_tag != expected_arch_tag
+        || rec.patch_size != expected_patch_size
+        || rec.feat_dim != expected_feat_dim
+        || rec.meta.voice_id != voice_id
+        || rec.prompt_patches.is_empty()
+        || rec.prompt_patches.len() > MAX_STORED_PATCHES
+    {
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=builtin_anchor_reject reason=mismatch voice={} file_voice={} arch={}/{} patch={}/{} feat={}/{} patches={}",
+                voice_id,
+                rec.meta.voice_id,
+                rec.arch_tag,
+                expected_arch_tag,
+                rec.patch_size,
+                expected_patch_size,
+                rec.feat_dim,
+                expected_feat_dim,
+                rec.prompt_patches.len(),
+            )
+        });
+        return Ok(None);
+    }
+    Ok(Some(rec))
+}
+
+/// Atomically persist a built-in voice anchor into `<voices_dir>/anchors/<voice_id>.bbvoice`.
+pub fn save_builtin_anchor_atomic(
+    voices_dir: &Path,
+    record: &StoredVoiceRecord,
+) -> Result<(), TtsError> {
+    let bytes =
+        encode_bbvoice_with_validator(record, is_valid_builtin_anchor_id, "built-in anchor voice_id")?;
+    let dest = builtin_anchor_file_path(voices_dir, &record.meta.voice_id)?;
+    if let Ok(meta) = fs::symlink_metadata(voices_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(TtsError::Internal(
+                "voices_dir is a symlink or non-directory".into(),
+            ));
+        }
+    }
+    let anchors_dir = builtin_anchors_dir(voices_dir);
+    if let Ok(meta) = fs::symlink_metadata(&anchors_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(TtsError::Internal(
+                "built-in anchors path is a symlink or non-directory".into(),
+            ));
+        }
+    }
+    fs::create_dir_all(&anchors_dir)
+        .map_err(|e| TtsError::Internal(format!("create built-in anchors dir failed: {e}")))?;
+    write_bbvoice_bytes_atomic(&anchors_dir, &record.meta.voice_id, &dest, &bytes)?;
+    Ok(())
+}
+
+/// Remove a persisted built-in voice anchor (`<voices_dir>/anchors/<voice_id>.bbvoice`).
+/// Returns `true` if a file was removed, `false` if no anchor existed. Never touches custom voices.
+pub fn clear_builtin_anchor(voices_dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
+    let path = builtin_anchor_file_path(voices_dir, voice_id)?;
+    match fs::symlink_metadata(voices_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            return Err(TtsError::Internal(
+                "voices_dir is a symlink or non-directory".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(TtsError::Internal(format!(
+                "stat voices_dir failed: {e}"
+            )));
+        }
+    }
+    let anchors_dir = builtin_anchors_dir(voices_dir);
+    match fs::symlink_metadata(&anchors_dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) => {
+            return Err(TtsError::Internal(
+                "built-in anchors path is a symlink or non-directory".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(TtsError::Internal(format!(
+                "stat built-in anchors dir failed: {e}"
+            )));
+        }
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) => {
+            return Err(TtsError::Internal(
+                "refusing to delete symlink or non-regular built-in anchor path".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(TtsError::Internal(format!(
+                "stat built-in anchor failed: {e}"
+            )));
+        }
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(TtsError::Internal(format!(
+            "delete built-in anchor failed: {e}"
+        ))),
+    }
 }
 
 /// Delete a persisted `.bbvoice` file by validated `voice_id`. Returns `true` if a file was removed.
@@ -405,6 +655,10 @@ pub fn load_all_bbvoices(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("bbvoice") {
+            continue;
+        }
+        if fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink() || !m.is_file())
+        {
             continue;
         }
         let Ok(bytes) = read_bbvoice_bounded(&path) else {
@@ -507,6 +761,170 @@ mod tests {
         assert!(delete_bbvoice(&dir, "custom_narrator_01").expect("delete ok"));
         assert!(!delete_bbvoice(&dir, "custom_narrator_01").expect("idempotent delete"));
         assert!(load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_anchor_id_validation_rejects_custom_and_traversal() {
+        assert!(is_valid_builtin_anchor_id("voxcpm_default"));
+        assert!(is_valid_builtin_anchor_id("a"));
+        assert!(is_valid_builtin_anchor_id("narrator-01_zh"));
+        assert!(is_valid_builtin_anchor_id(&"a".repeat(48)));
+
+        assert!(!is_valid_builtin_anchor_id(""));
+        assert!(!is_valid_builtin_anchor_id(&"a".repeat(49)));
+        assert!(!is_valid_builtin_anchor_id("custom_"));
+        assert!(!is_valid_builtin_anchor_id("custom_narrator_01"));
+        assert!(!is_valid_builtin_anchor_id("../evil"));
+        assert!(!is_valid_builtin_anchor_id("sub/voice"));
+        assert!(!is_valid_builtin_anchor_id("sub\\voice"));
+        assert!(!is_valid_builtin_anchor_id("VoxCpm_Default"));
+        assert!(!is_valid_builtin_anchor_id("voxcpm_default.bbvoice"));
+        assert!(!is_valid_builtin_anchor_id("voxcpm default"));
+    }
+
+    #[test]
+    fn builtin_anchor_roundtrip_integrity_isolation_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_builtin_anchor_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut patches: Vec<Vec<f32>> = (0..12)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.004).cos()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut patches);
+
+        let anchor = StoredVoiceRecord {
+            meta: StoredVoiceMeta {
+                voice_id: "voxcpm_default".into(),
+                display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: DEFAULT_CUSTOM_PREVIEW_TEXT.into(),
+                created_at_ms: 1_700_000_000_001,
+            },
+            arch_tag: VOICE_ARCH_VOXCPM2,
+            patch_size: 4,
+            feat_dim: 64,
+            prompt_patches: patches.clone(),
+        };
+
+        // Missing dir / anchor returns Ok(None) cleanly
+        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("missing anchor should be Ok(None)")
+            .is_none());
+
+        // Reject custom_* and path-traversal IDs across all built-in anchor APIs
+        assert!(load_builtin_anchor(&dir, "custom_abc", VOICE_ARCH_VOXCPM2, 4, 64).is_err());
+        assert!(load_builtin_anchor(&dir, "../evil", VOICE_ARCH_VOXCPM2, 4, 64).is_err());
+        assert!(clear_builtin_anchor(&dir, "custom_abc").is_err());
+        assert!(clear_builtin_anchor(&dir, "../evil").is_err());
+        let mut bad_custom = anchor.clone();
+        bad_custom.meta.voice_id = "custom_not_builtin".into();
+        assert!(save_builtin_anchor_atomic(&dir, &bad_custom).is_err());
+
+        // Save and load round-trip -> bit-identical f16 patches!
+        save_builtin_anchor_atomic(&dir, &anchor).expect("save builtin anchor ok");
+        let anchor_path = builtin_anchors_dir(&dir).join("voxcpm_default.bbvoice");
+        assert!(anchor_path.is_file());
+
+        let loaded = load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("load builtin anchor ok")
+            .expect("anchor must be present");
+        assert_eq!(loaded.meta.voice_id, "voxcpm_default");
+        assert_eq!(loaded.arch_tag, VOICE_ARCH_VOXCPM2);
+        assert_eq!(loaded.patch_size, 4);
+        assert_eq!(loaded.feat_dim, 64);
+        assert_eq!(loaded.prompt_patches, patches);
+
+        // Arch / patch_size / feat_dim mismatches gracefully return Ok(None)
+        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM15, 4, 64)
+            .expect("arch mismatch returns Ok(None)")
+            .is_none());
+        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 2, 64)
+            .expect("patch_size mismatch returns Ok(None)")
+            .is_none());
+        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 32)
+            .expect("feat_dim mismatch returns Ok(None)")
+            .is_none());
+
+        // Filename vs embedded meta.voice_id mismatch returns Ok(None)
+        let renamed_path = builtin_anchors_dir(&dir).join("other_voice.bbvoice");
+        fs::copy(&anchor_path, &renamed_path).unwrap();
+        assert!(load_builtin_anchor(&dir, "other_voice", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("voice_id mismatch returns Ok(None)")
+            .is_none());
+
+        // CRC corruption returns Ok(None) without crashing init
+        let mut raw = fs::read(&anchor_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(builtin_anchors_dir(&dir).join("corrupt_voice.bbvoice"), &raw).unwrap();
+        assert!(load_builtin_anchor(&dir, "corrupt_voice", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("corrupt CRC returns Ok(None)")
+            .is_none());
+
+        // Oversized anchor returns Ok(None) without OOM
+        fs::write(
+            builtin_anchors_dir(&dir).join("oversized_voice.bbvoice"),
+            vec![0u8; MAX_BBVOICE_FILE_BYTES + 32],
+        )
+        .unwrap();
+        assert!(load_builtin_anchor(&dir, "oversized_voice", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("oversized file returns Ok(None)")
+            .is_none());
+
+        // Symlink rejection (Unix)
+        #[cfg(unix)]
+        {
+            let sym_path = builtin_anchors_dir(&dir).join("symlink_voice.bbvoice");
+            std::os::unix::fs::symlink(&anchor_path, &sym_path).unwrap();
+            assert!(load_builtin_anchor(&dir, "symlink_voice", VOICE_ARCH_VOXCPM2, 4, 64)
+                .expect("symlink anchor returns Ok(None)")
+                .is_none());
+            let mut sym_rec = anchor.clone();
+            sym_rec.meta.voice_id = "symlink_voice".into();
+            assert!(save_builtin_anchor_atomic(&dir, &sym_rec).is_err());
+            assert!(clear_builtin_anchor(&dir, "symlink_voice").is_err());
+            let _ = fs::remove_file(&sym_path);
+        }
+
+        // Total isolation from custom voice store & MAX_CUSTOM_VOICES
+        for i in 0..MAX_CUSTOM_VOICES {
+            let custom = StoredVoiceRecord {
+                meta: StoredVoiceMeta {
+                    voice_id: format!("custom_voice_{i:02}"),
+                    display_name: format!("角色{i}"),
+                    language_tag: "zh-CN".into(),
+                    preview_text: DEFAULT_CUSTOM_PREVIEW_TEXT.into(),
+                    created_at_ms: 1_700_000_000_000 + i as u64,
+                },
+                arch_tag: VOICE_ARCH_VOXCPM2,
+                patch_size: 4,
+                feat_dim: 64,
+                prompt_patches: vec![patches[0].clone()],
+            };
+            save_bbvoice_atomic(&dir, &custom).expect("save custom voice ok");
+        }
+        // Even a stray built-in file copied into top-level voices_dir must never load as custom
+        fs::copy(&anchor_path, dir.join("voxcpm_default.bbvoice")).unwrap();
+        let all_customs = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
+        assert_eq!(all_customs.len(), MAX_CUSTOM_VOICES);
+        assert!(all_customs.iter().all(|r| r.meta.voice_id.starts_with("custom_")));
+
+        // Clear built-in anchor without touching any custom voice
+        assert!(clear_builtin_anchor(&dir, "voxcpm_default").expect("clear ok"));
+        assert!(!clear_builtin_anchor(&dir, "voxcpm_default").expect("idempotent clear"));
+        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
+            .expect("cleared anchor returns Ok(None)")
+            .is_none());
+        assert_eq!(
+            load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64).len(),
+            MAX_CUSTOM_VOICES
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
