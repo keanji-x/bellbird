@@ -84,6 +84,7 @@ class _FailOnce extends FakeRoles {
     required String prompt,
     required String source,
     required bool activate,
+    bool designed = false,
   }) async {
     if (fail) {
       fail = false;
@@ -95,6 +96,7 @@ class _FailOnce extends FakeRoles {
       prompt: prompt,
       source: source,
       activate: activate,
+      designed: designed,
     );
   }
 }
@@ -210,6 +212,9 @@ void main() {
     await tap(tester, 'role_save');
     expect(roles.active, 'role1');
     expect(roles.counter, 1);
+    expect(roles.designedCalls.length, 1);
+    expect(roles.items.last['sourceId'], 'custom_designed_1');
+    expect(roles.items.last['sourceIsDesigned'], isTrue);
   });
 
   testWidgets('A late enrollment cannot close the editor after cancel', (
@@ -411,6 +416,157 @@ void main() {
       expect(field.controller?.text, cloneChip);
       expect(find.byKey(const Key('role_prompt_guide')), findsNothing);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'New text Voice Design role calls design() and saves with returned source and designed=true',
+    (tester) async {
+      final roles = FakeRoles();
+      final bridge = await open(tester, roles);
+      await tap(tester, 'create_role');
+      await tester.enterText(find.byKey(const Key('role_name')), '清甜旁白');
+      await tester.enterText(
+        find.byKey(const Key('role_prompt')),
+        '年轻甜美少女，嗓音清脆软萌',
+      );
+      await tester.pumpAndSettle();
+
+      // Preview runs on baseSpeaker so engine populates shared.prompts[style_key] for WYSIWYG freeze.
+      final wave = find.byKey(const Key('role_wave'));
+      await tester.ensureVisible(wave);
+      await tester.tap(wave);
+      await tester.pumpAndSettle();
+      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPrompt, '年轻甜美少女，嗓音清脆软萌');
+
+      await tap(tester, 'role_save');
+      expect(roles.designedCalls, [('年轻甜美少女，嗓音清脆软萌', '清甜旁白')]);
+      expect(roles.items.last['displayName'], '清甜旁白');
+      expect(roles.items.last['sourceId'], 'custom_designed_1');
+      expect(roles.items.last['sourceIsDesigned'], isTrue);
+      expect(roles.active, 'role1');
+    },
+  );
+
+  testWidgets(
+    'Rename-only edit of a designed role previews locked source and reuses it without calling design()',
+    (tester) async {
+      final roles = FakeRoles();
+      roles.items.last['sourceId'] = 'custom_anchor_42';
+      roles.items.last['sourceIsDesigned'] = true;
+      final bridge = await open(tester, roles);
+
+      await tap(tester, 'manage_night0');
+      expect(find.text('已锁定专属音色'), findsOneWidget);
+      await tester.tap(find.text('编辑角色'));
+      await tester.pumpAndSettle();
+
+      // Designed role keeps the clean text-design UX and still offers video/audio import.
+      expect(find.byKey(const Key('role_import')), findsOneWidget);
+      expect(find.byKey(const Key('role_attachment')), findsNothing);
+
+      // Preview before changing prompt uses the exact locked designed anchor.
+      final wave = find.byKey(const Key('role_wave'));
+      await tester.ensureVisible(wave);
+      await tester.tap(wave);
+      await tester.pumpAndSettle();
+      expect(bridge.lastPreviewVoiceId, 'custom_anchor_42');
+
+      // Rename only -> must reuse existing source without calling design().
+      await tester.enterText(find.byKey(const Key('role_name')), '深夜电台');
+      await tester.pumpAndSettle();
+      await tap(tester, 'role_save');
+
+      expect(roles.designedCalls, isEmpty);
+      final updated = roles.items.firstWhere((item) => item['id'] == 'night0');
+      expect(updated['displayName'], '深夜电台');
+      expect(updated['sourceId'], 'custom_anchor_42');
+      expect(updated['sourceIsDesigned'], isTrue);
+    },
+  );
+
+  testWidgets(
+    'Editing description of a designed role previews on baseSpeaker and freezes a fresh anchor on save',
+    (tester) async {
+      final roles = FakeRoles();
+      roles.items.last['sourceId'] = 'custom_anchor_old';
+      roles.items.last['sourceIsDesigned'] = true;
+      final bridge = await open(tester, roles);
+
+      await tap(tester, 'manage_night0');
+      await tester.tap(find.text('编辑角色'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('role_prompt')),
+        '沉稳中年男声，低沉磁性',
+      );
+      await tester.pumpAndSettle();
+
+      final wave = find.byKey(const Key('role_wave'));
+      await tester.ensureVisible(wave);
+      await tester.tap(wave);
+      await tester.pumpAndSettle();
+      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPrompt, '沉稳中年男声，低沉磁性');
+
+      await tap(tester, 'role_save');
+      expect(roles.designedCalls, [('沉稳中年男声，低沉磁性', '夜航')]);
+      final updated = roles.items.firstWhere((item) => item['id'] == 'night0');
+      expect(updated['sourceId'], 'custom_designed_1');
+      expect(updated['sourceIsDesigned'], isTrue);
+    },
+  );
+
+  testWidgets(
+    'Importing a video/audio clip onto a designed role switches to designed=false with enrolled clip',
+    (tester) async {
+      final roles = FakeRoles();
+      roles.items.last['sourceId'] = 'custom_anchor_old';
+      roles.items.last['sourceIsDesigned'] = true;
+      await open(tester, roles);
+
+      await tap(tester, 'manage_night0');
+      await tester.tap(find.text('编辑角色'));
+      await tester.pumpAndSettle();
+
+      await tap(tester, 'role_import');
+      await tap(tester, 'voice_consent');
+      await tap(tester, 'use_clip');
+
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      await tap(tester, 'role_save');
+
+      expect(roles.designedCalls, isEmpty);
+      final updated = roles.items.firstWhere((item) => item['id'] == 'night0');
+      expect(updated['sourceId'], 'clone123');
+      expect(updated['sourceIsDesigned'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'Style-only backend returning null from design() saves cleanly with empty source and designed=false',
+    (tester) async {
+      final roles = FakeRoles()
+        ..importing = false
+        ..designSupported = false;
+      await open(tester, roles);
+
+      await tap(tester, 'create_role');
+      await tester.enterText(find.byKey(const Key('role_name')), '轻柔叙事');
+      await tester.enterText(
+        find.byKey(const Key('role_prompt')),
+        '温柔舒缓，娓娓道来',
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, 'role_save');
+
+      expect(roles.designedCalls, [('温柔舒缓，娓娓道来', '轻柔叙事')]);
+      expect(roles.items.last['displayName'], '轻柔叙事');
+      expect(roles.items.last['sourceId'], '');
+      expect(roles.items.last['sourceIsDesigned'], isFalse);
+      expect(roles.active, 'role1');
     },
   );
 }

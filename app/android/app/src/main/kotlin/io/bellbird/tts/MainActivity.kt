@@ -182,6 +182,7 @@ class MainActivity : FlutterActivity() {
                             controlPrompt = controlPrompt,
                             builtinIds = builtinIds,
                             sourceId = call.argument<String>("sourceId").orEmpty().trim(),
+                            sourceIsDesigned = call.argument<Boolean>("sourceIsDesigned") == true,
                             description = description,
                             id = id,
                             setAsDefault = setAsDefault,
@@ -311,7 +312,8 @@ class MainActivity : FlutterActivity() {
                         } else {
                             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                                 addCategory(Intent.CATEGORY_OPENABLE)
-                                type = "audio/*"
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/*"))
                             }
                             pendingAudioPick = PendingAudioPick(
                                 displayName = displayName,

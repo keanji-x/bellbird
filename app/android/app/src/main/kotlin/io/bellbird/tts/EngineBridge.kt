@@ -291,6 +291,7 @@ data class StylePresetEntry(
     val description: String = "",
     val isCustom: Boolean = false,
     val sourceId: String = "",
+    val sourceIsDesigned: Boolean = false,
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "id" to id,
@@ -299,6 +300,7 @@ data class StylePresetEntry(
         "description" to description,
         "isCustom" to isCustom,
         "sourceId" to sourceId,
+        "sourceIsDesigned" to sourceIsDesigned,
     )
 }
 
@@ -385,6 +387,15 @@ object EngineBridge {
         displayName: String,
         pcm: ShortArray,
         sampleRate: Int,
+        languageTag: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): String?
+
+    @JvmStatic
+    external fun nativeCreateVoiceFromStyle(
+        displayName: String,
+        controlPrompt: String,
         languageTag: String?,
         cancelTokenPtr: Long,
         outStatus: IntArray,
@@ -906,6 +917,77 @@ object EngineBridge {
         }
     }
 
+    fun createVoiceFromStyle(
+        context: Context,
+        displayName: String,
+        controlPrompt: String,
+        languageTag: String? = null,
+        cancelTokenPtr: Long = 0L,
+    ): VoiceOperationResult {
+        if (!ensureInitialized(context)) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_NOT_INIT,
+                errorCode = "NOT_INITIALIZED",
+                errorMessage = lastInitError ?: "Voice engine is not initialized",
+            )
+        }
+        if (!nativeSupportsStyleControl()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_MODEL,
+                errorCode = "UNSUPPORTED",
+                errorMessage = "Active model does not support voice design anchors",
+            )
+        }
+        val cleanName = displayName.trim()
+        if (cleanName.isEmpty()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "Voice display name must not be empty",
+            )
+        }
+        val cleanPrompt = VoicePreferences.sanitizeControlPrompt(controlPrompt)
+        if (cleanPrompt.isEmpty()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "Voice design control prompt must not be empty",
+            )
+        }
+        val outStatus = IntArray(1)
+        val rawJson = nativeCreateVoiceFromStyle(
+            displayName = cleanName,
+            controlPrompt = cleanPrompt,
+            languageTag = languageTag?.trim()?.takeIf { it.isNotEmpty() },
+            cancelTokenPtr = cancelTokenPtr,
+            outStatus = outStatus,
+        )
+        val status = outStatus[0]
+        if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
+            return VoiceOperationResult(
+                status = effectiveStatus,
+                errorCode = mapStatusToErrorCode(effectiveStatus),
+                errorMessage = mapStatusToMessage(effectiveStatus, isAudioCreate = false),
+            )
+        }
+        val parsed = try {
+            parseCustomVoiceObject(JSONObject(rawJson))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse designed custom voice JSON: ${e.message}")
+            null
+        }
+        return if (parsed != null) {
+            VoiceOperationResult(status = STATUS_OK, voice = parsed)
+        } else {
+            VoiceOperationResult(
+                status = STATUS_ERR_INTERNAL,
+                errorCode = "INTERNAL",
+                errorMessage = "Failed to parse designed voice metadata",
+            )
+        }
+    }
+
     fun createVoiceFromAudioUri(
         context: Context,
         displayName: String,
@@ -1065,10 +1147,10 @@ object EngineBridge {
         } else {
             "Invalid argument for custom voice operation"
         }
-        STATUS_ERR_INVALID_MODEL -> "Active model does not support voice cloning"
+        STATUS_ERR_INVALID_MODEL -> "Active model does not support custom voice creation"
         STATUS_ERR_UNKNOWN_VOICE -> "Custom voice not found"
         STATUS_ERR_CANCELLED -> "Operation cancelled"
-        else -> "Voice cloning operation failed (status=$status)"
+        else -> "Custom voice operation failed (status=$status)"
     }
 
     fun supportsStyleControl(context: Context): Boolean {

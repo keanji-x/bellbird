@@ -33,6 +33,7 @@ class RoleCatalog {
           prompt: item['controlPrompt'] as String? ?? '',
           source: item['sourceId'] as String? ?? '',
           custom: item['isCustom'] == true,
+          designed: item['sourceIsDesigned'] == true,
         ),
       );
     }).toList();
@@ -109,11 +110,13 @@ class RoleApi {
     required String prompt,
     required String source,
     required bool activate,
+    bool designed = false,
   }) => _tts.invokeMethod<void>('saveCustomStylePreset', {
     'id': id,
     'displayName': name,
     'controlPrompt': prompt,
     'sourceId': source,
+    'sourceIsDesigned': designed,
     'setAsDefault': activate,
   });
 
@@ -162,6 +165,21 @@ class RoleApi {
     });
     if (id == null || id.isEmpty) throw PlatformException(code: 'ENROLL');
     return id;
+  }
+
+  Future<String?> design(String prompt, String name) async {
+    try {
+      final id = await _media.invokeMethod<String>('design', {
+        'prompt': prompt,
+        'name': name,
+      });
+      return id != null && id.isNotEmpty ? id : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      if (e.code == 'UNSUPPORTED') return null;
+      rethrow;
+    }
   }
 
   Future<void> release(ReferenceClip clip) =>

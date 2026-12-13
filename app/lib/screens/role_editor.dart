@@ -42,8 +42,17 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   StreamSubscription<PreviewPlaybackEvent>? _events;
   late final TextEditingController _name;
   late final TextEditingController _prompt;
+  static String _sanitizePrompt(String raw) => raw
+      .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
+      .trim();
+
   late String _sentence = widget.sentence;
   late String _source = widget.initial?.style?.source ?? '';
+  late bool _designed =
+      _source.isNotEmpty && (widget.initial?.style?.designed ?? false);
+  late String _designedPrompt = _designed
+      ? _sanitizePrompt(widget.initial?.style?.prompt ?? '')
+      : '';
   late bool _dirty = widget.copy;
   VoiceRegion? _region;
   PreviewPhase _phase = PreviewPhase.ready;
@@ -52,11 +61,12 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   bool _picking = false;
   String? _error;
   bool get _editing => widget.initial != null && !widget.copy;
+  bool get _hasReferenceMedia => _source.isNotEmpty && !_designed;
+  bool get _hasMatchingDesignedAnchor =>
+      _designed && _source.isNotEmpty && _description == _designedPrompt;
   String get _title =>
       _name.text.trim().isEmpty ? widget.catalog.nextName() : _name.text.trim();
-  String get _description => _prompt.text
-      .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
-      .trim();
+  String get _description => _sanitizePrompt(_prompt.text);
 
   @override
   void initState() {
@@ -106,6 +116,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _events?.cancel();
+    if (_saving) unawaited(widget.api.cancel());
     if (_region case final region?) unawaited(widget.api.release(region.clip));
     unawaited(_stop());
     _name.dispose();
@@ -186,7 +197,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     try {
       await widget.bridge.startPreview(
         requestId: id,
-        voiceId: _source.isEmpty ? VoiceStyle.baseSpeaker : _source,
+        voiceId: _hasReferenceMedia || _hasMatchingDesignedAnchor
+            ? _source
+            : VoiceStyle.baseSpeaker,
         text: _sentence,
         speechRate: 1,
         controlPrompt: _description,
@@ -222,7 +235,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (_saving ||
         _picking ||
         _validation != null ||
-        (_source.isEmpty && _description.isEmpty)) {
+        (!_hasReferenceMedia && _description.isEmpty)) {
       return;
     }
     setState(() {
@@ -231,11 +244,35 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     });
     try {
       await _stop();
+      if (!mounted) return;
+      String saveSource;
+      bool saveDesigned;
+      if (_hasReferenceMedia) {
+        saveSource = _source;
+        saveDesigned = false;
+      } else if (_hasMatchingDesignedAnchor) {
+        saveSource = _source;
+        saveDesigned = true;
+      } else {
+        final designedSource = await widget.api.design(_description, _title);
+        if (!mounted) return;
+        if (designedSource != null && designedSource.isNotEmpty) {
+          saveSource = designedSource;
+          saveDesigned = true;
+          _source = designedSource;
+          _designed = true;
+          _designedPrompt = _description;
+        } else {
+          saveSource = '';
+          saveDesigned = false;
+        }
+      }
       await widget.api.save(
         id: _editing ? widget.initial!.voiceId : null,
         name: _title,
         prompt: _description,
-        source: _source,
+        source: saveSource,
+        designed: saveDesigned,
         activate:
             !_editing || widget.catalog.activeId == widget.initial!.voiceId,
       );
@@ -380,6 +417,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       setState(() {
         _region = result.region;
         _source = result.source;
+        _designed = false;
+        _designedPrompt = '';
         _dirty = true;
       });
       if (replace && old != null) await widget.api.release(old.clip);
@@ -405,13 +444,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     setState(() {
       _region = null;
       _source = '';
+      _designed = false;
+      _designedPrompt = '';
       _dirty = true;
     });
     if (clip != null) await widget.api.release(clip);
   }
 
   Widget _promptGuide(MorandiPalette palette) {
-    final hasSource = _source.isNotEmpty;
+    final hasSource = _hasReferenceMedia;
     final formula = hasSource
         ? '已锁定原声线，只需写语速、情绪或腔调'
         : '写法：性别年龄 · 音色质感 · 语气情绪 · 语速';
@@ -482,7 +523,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   Widget _attachment() {
     final color = widget.palette.accent;
     final clip = _region;
-    if (_source.isEmpty) {
+    if (!_hasReferenceMedia) {
       if (!widget.catalog.canImport) return const SizedBox.shrink();
       return TextButton.icon(
         key: const Key('role_import'),
@@ -543,7 +584,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         _validation == null &&
         !_saving &&
         !_picking &&
-        (_source.isNotEmpty || _description.isNotEmpty);
+        (_hasReferenceMedia || _description.isNotEmpty);
     final hint = palette.ink.withValues(alpha: .59);
     return PopScope<bool>(
       canPop: !_dirty && !_saving,
@@ -669,7 +710,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       letterSpacing: .5,
                                     ),
                                     decoration: InputDecoration(
-                                      hintText: _source.isEmpty
+                                      hintText: !_hasReferenceMedia
                                           ? '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」'
                                           : '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）',
                                       hintStyle: TextStyle(color: hint),

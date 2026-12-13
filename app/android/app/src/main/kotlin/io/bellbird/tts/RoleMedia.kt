@@ -60,7 +60,7 @@ class RoleMedia(private val activity: Activity) {
                 decode(window.uri, offset, result)
             }
             "play", "enroll" -> {
-                stop()
+                if (call.method == "enroll") cancel() else stop()
                 val id = call.argument<Int>("clip")
                 val pcm = clips[id]?.pcm ?: return result.error("EXPIRED", null, null)
                 val start = call.argument<Int>("startMs") ?: -1
@@ -80,6 +80,16 @@ class RoleMedia(private val activity: Activity) {
                     val name = call.argument<String>("name").orEmpty().ifBlank { "新角色" }
                     worker.execute { enroll(pcm, first, last, name, rev, result) }
                 }
+            }
+            "design" -> {
+                cancel()
+                val prompt = call.argument<String>("prompt").orEmpty().trim()
+                if (prompt.isEmpty()) {
+                    return result.error("INVALID_ARG", null, null)
+                }
+                val name = call.argument<String>("name").orEmpty().ifBlank { "新角色" }
+                val rev = ++revision
+                worker.execute { design(prompt, name, rev, result) }
             }
             "release" -> {
                 stop()
@@ -210,13 +220,15 @@ class RoleMedia(private val activity: Activity) {
 
     private fun enroll(pcm: DecodedPcm, first: Int, last: Int, name: String, rev: Int, reply: MethodChannel.Result) {
         try {
-            synchronized(tokenLock) {
+            val activeToken = synchronized(tokenLock) {
                 if (closed || rev != revision) throw InterruptedException()
-                token = EngineBridge.nativeCancelTokenNew()
-                check(token != 0L)
+                val fresh = EngineBridge.nativeCancelTokenNew()
+                check(fresh != 0L)
+                token = fresh
+                fresh
             }
             val op = EngineBridge.createVoiceFromPcm(context, name, pcm.samples.copyOfRange(first, last),
-                pcm.sampleRate, cancelTokenPtr = token)
+                pcm.sampleRate, cancelTokenPtr = activeToken)
             val voice = op.voice
             if (op.isOk && voice != null) {
                 val owned = managed.getStringSet("owned", emptySet()).orEmpty() + voice.voiceId
@@ -229,6 +241,42 @@ class RoleMedia(private val activity: Activity) {
             }
         } catch (_: Exception) {
             main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "ENROLL", null, null) }
+        } finally {
+            synchronized(tokenLock) {
+                if (token != 0L) EngineBridge.nativeCancelTokenFree(token)
+                token = 0L
+            }
+        }
+    }
+
+    private fun design(prompt: String, name: String, rev: Int, reply: MethodChannel.Result) {
+        try {
+            val activeToken = synchronized(tokenLock) {
+                if (closed || rev != revision) throw InterruptedException()
+                val fresh = EngineBridge.nativeCancelTokenNew()
+                check(fresh != 0L)
+                token = fresh
+                fresh
+            }
+            val op = EngineBridge.createVoiceFromStyle(
+                context = context,
+                displayName = name,
+                controlPrompt = prompt,
+                languageTag = null,
+                cancelTokenPtr = activeToken,
+            )
+            val voice = op.voice
+            if (op.isOk && voice != null) {
+                val owned = managed.getStringSet("owned", emptySet()).orEmpty() + voice.voiceId
+                managed.edit().putStringSet("owned", owned).apply()
+            }
+            main.post {
+                if (closed || revision != rev) reply.error("CANCELLED", null, null)
+                else if (op.isOk && voice != null) reply.success(voice.voiceId)
+                else reply.error(op.errorCode ?: "DESIGN", op.errorMessage, null)
+            }
+        } catch (_: Exception) {
+            main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "DESIGN", null, null) }
         } finally {
             synchronized(tokenLock) {
                 if (token != 0L) EngineBridge.nativeCancelTokenFree(token)

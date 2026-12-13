@@ -7,10 +7,12 @@ class VoiceStyle {
     required this.prompt,
     required this.source,
     required this.custom,
+    this.designed = false,
   });
   final String prompt;
   final String source;
   final bool custom;
+  final bool designed;
 }
 
 /// Parsed built-in voice metadata sourced from Rust `voice_list_voices_json()`.

@@ -533,6 +533,300 @@ fn canonical_anchor_text(voice: &VoiceInfo) -> String {
     }
 }
 
+/// Maximum wait time when acquiring a `WorkerPermit` during cold-path Voice Design creation
+/// (gives a stopping UI preview stream time to unwind and drop its permit on Full-NPU devices).
+const STYLE_ANCHOR_PERMIT_WAIT_MS: u64 = 3_000;
+const STYLE_ANCHOR_PERMIT_POLL_MS: u64 = 15;
+
+/// Recover a poisoned resident `PreparedVox` using either bounded Full-NPU re-initialization
+/// (for `npu_only` slim bundles) or clean `CpuOnly` fallback (for full hybrid bundles).
+#[allow(clippy::too_many_arguments)]
+fn recover_prepared_resident(
+    prepared: &std::sync::RwLock<Arc<PreparedVox>>,
+    npu_only: bool,
+    cache_dir: &Path,
+    htp_cfg: &HtpOffloadConfig,
+    staged_backends: Option<&[(String, PathBuf)]>,
+    npu_reinit_attempts: &std::sync::atomic::AtomicUsize,
+    profile: &DeviceProfile,
+    shared: &Arc<VoxCpmSharedCache>,
+    vocoder_precision: VocoderPrecision,
+) -> Result<(Arc<PreparedVox>, bool), TtsError> {
+    crate::runtime::subgraph::recover_resident_if_needed(
+        prepared,
+        |cur| {
+            let (_, _, health) = cur.borrow_owner();
+            health.is_poisoned()
+                && (npu_only
+                    || cur.borrow_dependent().execution_profile().offloads_loc_dit())
+        },
+        |cur| {
+            let (container, repack, _) = cur.borrow_owner();
+            if npu_only {
+                let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
+                if attempt >= MAX_NPU_ONLY_REINITS {
+                    return Err(TtsError::InvalidModel(format!(
+                        "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
+                    )));
+                }
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
+                        attempt + 1
+                    )
+                });
+                let fresh_bundle = resolve_voxcpm_accel_bundle(
+                    profile,
+                    cache_dir,
+                    container.model_fingerprint,
+                    true,
+                    cur.borrow_dependent().dims.dit_mean_mode,
+                    htp_cfg,
+                    staged_backends,
+                );
+                let fresh_health = Arc::clone(&fresh_bundle.health);
+                PreparedVox::try_new(
+                    (Arc::clone(container), Arc::clone(repack), fresh_health),
+                    |(model, cache, _)| {
+                        VoxCpm15Engine::load_with_bundle_and_precision(
+                            model,
+                            cache,
+                            profile.isa_tier,
+                            shared,
+                            &fresh_bundle,
+                            vocoder_precision,
+                        )
+                    },
+                )
+            } else {
+                crate::diagnostics::log(|| {
+                    "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                        .into()
+                });
+                let cpu_bundle = VoxCpmHtpBundle::cpu_only();
+                let cpu_health = Arc::clone(&cpu_bundle.health);
+                PreparedVox::try_new(
+                    (Arc::clone(container), Arc::clone(repack), cpu_health),
+                    |(model, cache, _)| {
+                        VoxCpm15Engine::load_with_bundle_and_precision(
+                            model,
+                            cache,
+                            profile.isa_tier,
+                            shared,
+                            &cpu_bundle,
+                            vocoder_precision,
+                        )
+                    },
+                )
+            }
+        },
+    )
+}
+
+fn try_extract_cached_style_patches(
+    shared: &VoxCpmSharedCache,
+    style_key: &str,
+    pd: usize,
+) -> Option<Vec<Vec<f32>>> {
+    let (_, cached) = shared.get_prompt_snapshot(style_key)?;
+    if cached.prompt_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
+        || !cached
+            .prompt_patches
+            .iter()
+            .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
+    {
+        return None;
+    }
+    let mut patches = cached.prompt_patches;
+    if patches.len() > super::VOXCPM2_REF_PREFIX_MAX_PATCHES {
+        patches.truncate(super::VOXCPM2_REF_PREFIX_MAX_PATCHES);
+    }
+    canonicalize_patches_f16(&mut patches);
+    Some(patches)
+}
+
+/// Core implementation of text-designed Voice Design anchor creation shared by
+/// `VoxCpm15Pipeline::create_voice_from_style` and unit tests.
+///
+/// Strict lock ordering preserved:
+/// `custom_voice_lock -> builtin_anchor_lock -> custom_voices -> voices_dir -> shared.prompts`.
+#[allow(clippy::too_many_arguments)]
+fn create_voice_from_style_with_synth<F>(
+    is_v2: bool,
+    patch_size: usize,
+    feat_dim: usize,
+    builtin_voices: &[VoiceInfo],
+    shared: &VoxCpmSharedCache,
+    voices_dir: &std::sync::RwLock<Option<PathBuf>>,
+    custom_voices: &std::sync::RwLock<Vec<StoredVoiceMeta>>,
+    custom_voice_lock: &std::sync::Mutex<()>,
+    display_name: &str,
+    control_prompt: &str,
+    language_tag: Option<&str>,
+    cancel: &CancelToken,
+    synthesize_cold: F,
+) -> Result<StoredVoiceMeta, TtsError>
+where
+    F: FnOnce(&VoiceInfo, &str, &CancelToken) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>), TtsError>,
+{
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    if !is_v2 {
+        return Err(TtsError::InvalidModel(
+            "voice design anchor creation requires VoxCPM2".into(),
+        ));
+    }
+    let clean_name = sanitize_voice_display_name(display_name)
+        .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
+    let clean_control = crate::style::sanitize_control_prompt(control_prompt)
+        .ok_or_else(|| TtsError::InvalidArgument("control_prompt must not be empty".into()))?;
+
+    // Fail fast before synthesis if store is unconfigured or already at capacity.
+    if custom_voices
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        >= MAX_CUSTOM_VOICES
+    {
+        return Err(TtsError::InvalidArgument(format!(
+            "maximum custom voices ({MAX_CUSTOM_VOICES}) reached; delete one before creating another"
+        )));
+    }
+    if voices_dir
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        return Err(TtsError::InvalidArgument(
+            "voices_dir must be configured before creating a designed voice anchor".into(),
+        ));
+    }
+
+    let fallback_voice;
+    let base_voice: &VoiceInfo = match builtin_voices
+        .iter()
+        .find(|v| v.voice_id == "voxcpm_default")
+        .or_else(|| builtin_voices.first())
+    {
+        Some(v) => v,
+        None => {
+            fallback_voice = VoiceInfo {
+                voice_id: "voxcpm_default".into(),
+                display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+            };
+            &fallback_voice
+        }
+    };
+    let style_key = super::prompt_cache_key(&base_voice.voice_id, false, Some(&clean_control));
+    let pd = patch_size
+        .checked_mul(feat_dim)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| TtsError::InvalidArgument("invalid patch dimensions".into()))?;
+
+    // WYSIWYG 0ms cache hit: reuse exact previewed style-keyed patches when valid.
+    let mut cache_hit = false;
+    let (patches, cached_feat_embeds) =
+        if let Some(patches) = try_extract_cached_style_patches(shared, &style_key, pd) {
+            cache_hit = true;
+            // Drop pre-f16 embeddings so lazy LocEnc encoding matches exact stored f16 values.
+            (patches, None)
+        } else {
+            synthesize_cold(base_voice, &clean_control, cancel)?
+        };
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    if patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
+        || patches.len() > super::VOXCPM2_REF_PREFIX_MAX_PATCHES
+        || !patches
+            .iter()
+            .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
+    {
+        return Err(TtsError::Internal(format!(
+            "voice design anchor produced invalid patches (patches={})",
+            patches.len()
+        )));
+    }
+
+    let lang = language_tag
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 16
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        .unwrap_or("zh-CN")
+        .to_owned();
+    let preview_text = default_preview_text_for_lang(&lang);
+    let patch_count = patches.len();
+
+    let _guard = custom_voice_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    let mut customs = custom_voices
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if customs.len() >= MAX_CUSTOM_VOICES {
+        return Err(TtsError::InvalidArgument(format!(
+            "maximum custom voices ({MAX_CUSTOM_VOICES}) reached"
+        )));
+    }
+    let voices_dir_guard = voices_dir.read().unwrap_or_else(|e| e.into_inner());
+    let Some(dir) = voices_dir_guard.as_ref() else {
+        return Err(TtsError::InvalidArgument(
+            "voices_dir must be configured before creating a designed voice anchor".into(),
+        ));
+    };
+
+    let mut voice_id = generate_custom_voice_id();
+    while customs.iter().any(|v| v.voice_id == voice_id)
+        || builtin_voices.iter().any(|v| v.voice_id == voice_id)
+        || dir.join(format!("{voice_id}.bbvoice")).exists()
+    {
+        voice_id = generate_custom_voice_id();
+    }
+    let meta = StoredVoiceMeta {
+        voice_id: voice_id.clone(),
+        display_name: clean_name,
+        language_tag: lang,
+        preview_text,
+        created_at_ms: now_epoch_ms(),
+    };
+    let record = StoredVoiceRecord {
+        meta: meta.clone(),
+        arch_tag: VOICE_ARCH_VOXCPM2,
+        patch_size,
+        feat_dim,
+        prompt_patches: patches.clone(),
+    };
+    save_bbvoice_atomic(dir, &record)?;
+    drop(voices_dir_guard);
+
+    shared.set_prompt(
+        &voice_id,
+        VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: patches,
+            cached_feat_embeds,
+        },
+    );
+    customs.push(meta.clone());
+
+    crate::diagnostics::log(|| {
+        format!(
+            "stage=voice_design_anchor voice={} patches={patch_count} cache_hit={cache_hit}",
+            meta.voice_id
+        )
+    });
+    Ok(meta)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_prompt_embeds_cached(
     voice_id: &str,
@@ -1000,6 +1294,172 @@ impl VoicePipeline for VoxCpm15Pipeline {
         Ok(meta)
     }
 
+    fn create_voice_from_style(
+        &self,
+        display_name: &str,
+        control_prompt: &str,
+        language_tag: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<StoredVoiceMeta, TtsError> {
+        let dims = &self.load_stats.dims;
+        create_voice_from_style_with_synth(
+            dims.is_v2,
+            dims.patch_size,
+            dims.feat_dim,
+            &self.voices,
+            &self.shared,
+            &self.voices_dir,
+            &self.custom_voices,
+            &self.custom_voice_lock,
+            display_name,
+            control_prompt,
+            language_tag,
+            cancel,
+            |base_voice, clean_control, cancel| {
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                let status = self
+                    .thermal_status
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(AtomicU8::new(ThermalLevel::None as u8)));
+                let style_key =
+                    super::prompt_cache_key(&base_voice.voice_id, false, Some(clean_control));
+                let pd = self.load_stats.dims.patch_size * self.load_stats.dims.feat_dim;
+
+                // Acquire a worker permit with a bounded cancellable retry loop so tapping Save
+                // immediately after stopping Preview on Full-NPU (`max_concurrent == 1`) or
+                // Moderate-thermal devices waits cleanly for the preview worker to unwind, and
+                // re-checks the WYSIWYG cache in case the stopping preview just published it.
+                let permit_deadline = Instant::now()
+                    + std::time::Duration::from_millis(STYLE_ANCHOR_PERMIT_WAIT_MS);
+                let _permit = loop {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    if let Some(patches) =
+                        try_extract_cached_style_patches(&self.shared, &style_key, pd)
+                    {
+                        return Ok((patches, None));
+                    }
+                    let max_concurrent = {
+                        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+                        let (_, _, health) = guard.borrow_owner();
+                        if guard.borrow_dependent().execution_profile().offloads_lm()
+                            && (!health.is_poisoned() || self.npu_only)
+                        {
+                            1
+                        } else {
+                            2
+                        }
+                    };
+                    match WorkerPermit::acquire_with_cap(&status, max_concurrent) {
+                        Ok(permit) => break permit,
+                        Err(err) => {
+                            if Instant::now() >= permit_deadline {
+                                return Err(err);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                STYLE_ANCHOR_PERMIT_POLL_MS,
+                            ));
+                        }
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                if let Some(patches) =
+                    try_extract_cached_style_patches(&self.shared, &style_key, pd)
+                {
+                    return Ok((patches, None));
+                }
+                let (resident, _reused) = recover_prepared_resident(
+                    &self.prepared,
+                    self.npu_only,
+                    &self.cache_dir,
+                    &self.htp_cfg,
+                    self.staged_backends.as_deref(),
+                    &self.npu_reinit_attempts,
+                    &self.profile,
+                    &self.shared,
+                    self.vocoder_precision,
+                )?;
+                let eng = resident.borrow_dependent();
+                let exec_profile = eng.execution_profile();
+                let htp_offloaded = exec_profile.offloads_loc_dit();
+                let lm_offloaded = exec_profile.offloads_lm();
+                let lvl = ThermalLevel::from(status.load(Ordering::Acquire));
+                let ar_threads = if lm_offloaded {
+                    1
+                } else if htp_offloaded {
+                    crate::runtime::thermal::select_ar_threads_for_batch(&self.profile, lvl, 2)
+                } else {
+                    crate::runtime::thermal::select_thermal_threads(&self.profile, lvl).0
+                };
+                let ar_pool = ClusterThreadPool::for_role(
+                    &self.profile,
+                    ClusterRole::PerfSteady,
+                    Some(ar_threads),
+                );
+                let perf_hint = if htp_offloaded && lvl < ThermalLevel::Moderate {
+                    self.htp_perf_hint
+                } else {
+                    PerfHint::from_thermal(lvl)
+                };
+                let ref_text = canonical_anchor_text(base_voice);
+                let max_lock_patches = super::VOXCPM2_REF_PREFIX_MAX_PATCHES;
+                let lock_cfg = VoxCpmGenerateConfig {
+                    text: ref_text,
+                    max_len: max_lock_patches,
+                    retry_badcase: false,
+                    seed: CANONICAL_BUILTIN_ANCHOR_SEED,
+                    prompt: None,
+                    perf_hint,
+                    style_control: Some(clean_control.to_owned()),
+                    ..Default::default()
+                };
+                let mut ref_patches: Vec<Vec<f32>> = Vec::with_capacity(max_lock_patches);
+                let (_latents, _stopped, _tok_n, _pre_ms, _ar_ms) =
+                    eng.generate_latents_with_thermal(
+                        &ar_pool,
+                        &lock_cfg,
+                        cancel,
+                        Some(&status),
+                        |_idx, patch| {
+                            if cancel.is_cancelled() {
+                                return Err(TtsError::Cancelled);
+                            }
+                            if ref_patches.len() < max_lock_patches {
+                                ref_patches.push(patch.to_vec());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                let pd = eng.dims.patch_size * eng.dims.feat_dim;
+                if ref_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
+                    || !ref_patches
+                        .iter()
+                        .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
+                {
+                    return Err(TtsError::Internal(format!(
+                        "voice design anchor synthesis produced invalid patches (patches={})",
+                        ref_patches.len()
+                    )));
+                }
+                canonicalize_patches_f16(&mut ref_patches);
+                let embeds =
+                    eng.preencode_prompt_patches(&ar_pool, &ref_patches, perf_hint, cancel)?;
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                Ok((ref_patches, Some(embeds)))
+            },
+        )
+    }
+
     fn delete_custom_voice(&self, voice_id: &str) -> Result<bool, TtsError> {
         if !is_valid_custom_voice_id(voice_id) {
             return Err(TtsError::InvalidArgument(format!(
@@ -1225,74 +1685,16 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     return;
                 }
                 let bind_start = Instant::now();
-                let (resident, reused) = match crate::runtime::subgraph::recover_resident_if_needed(
+                let (resident, reused) = match recover_prepared_resident(
                     &prepared,
-                    |cur| {
-                        let (_, _, health) = cur.borrow_owner();
-                        health.is_poisoned()
-                            && (npu_only
-                                || cur.borrow_dependent().execution_profile().offloads_loc_dit())
-                    },
-                    |cur| {
-                        let (container, repack, _) = cur.borrow_owner();
-                        if npu_only {
-                            let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
-                            if attempt >= MAX_NPU_ONLY_REINITS {
-                                return Err(TtsError::InvalidModel(format!(
-                                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
-                                )));
-                            }
-                            crate::diagnostics::log(|| {
-                                format!(
-                                    "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
-                                    attempt + 1
-                                )
-                            });
-                            let fresh_bundle = resolve_voxcpm_accel_bundle(
-                                &profile,
-                                &cache_dir,
-                                container.model_fingerprint,
-                                true,
-                                cur.borrow_dependent().dims.dit_mean_mode,
-                                &htp_cfg,
-                                staged_backends.as_deref(),
-                            );
-                            let fresh_health = Arc::clone(&fresh_bundle.health);
-                            PreparedVox::try_new(
-                                (Arc::clone(container), Arc::clone(repack), fresh_health),
-                                |(model, cache, _)| {
-                                    VoxCpm15Engine::load_with_bundle_and_precision(
-                                        model,
-                                        cache,
-                                        profile.isa_tier,
-                                        &shared,
-                                        &fresh_bundle,
-                                        vocoder_precision,
-                                    )
-                                },
-                            )
-                        } else {
-                            crate::diagnostics::log(|| {
-                                "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                                    .into()
-                            });
-                            let cpu_bundle = VoxCpmHtpBundle::cpu_only();
-                            let cpu_health = Arc::clone(&cpu_bundle.health);
-                            PreparedVox::try_new(
-                                (Arc::clone(container), Arc::clone(repack), cpu_health),
-                                |(model, cache, _)| {
-                                    VoxCpm15Engine::load_with_bundle_and_precision(
-                                        model,
-                                        cache,
-                                        profile.isa_tier,
-                                        &shared,
-                                        &cpu_bundle,
-                                        vocoder_precision,
-                                    )
-                                },
-                            )
-                        }
-                    },
+                    npu_only,
+                    &cache_dir,
+                    &htp_cfg,
+                    staged_backends.as_deref(),
+                    &npu_reinit_attempts,
+                    &profile,
+                    &shared,
+                    vocoder_precision,
                 ) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -3604,5 +4006,420 @@ mod tests {
                 .join()
                 .expect("blocking waiter must not panic");
         }
+    }
+
+    #[test]
+    fn voice_design_anchor_wysiwyg_cache_hit_persists_canonical_f16_and_survives_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_voice_design_wysiwyg_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp voices dir");
+
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+        }];
+        let voices_dir = std::sync::RwLock::new(Some(dir.clone()));
+        let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_voice_lock = std::sync::Mutex::new(());
+
+        // Seed 36 patches (> VOXCPM2_REF_PREFIX_MAX_PATCHES = 30) with non-f16-exact floats and
+        // stale pre-f16 cached_feat_embeds into shared.prompts[style_key] (simulating preview).
+        let raw_control = " (年轻甜美少女，嗓音清脆软萌) ";
+        let clean_control = crate::style::sanitize_control_prompt(raw_control).unwrap();
+        let style_key = prompt_cache_key("voxcpm_default", false, Some(&clean_control));
+        let raw_patches: Vec<Vec<f32>> = (0..36)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.00173).sin()).collect())
+            .collect();
+        shared
+            .publish_prompt(
+                &style_key,
+                VoxCpmVoicePrompt {
+                    prompt_text: String::new(),
+                    prompt_patches: raw_patches.clone(),
+                    cached_feat_embeds: Some(vec![9.9f32; 8]),
+                },
+            )
+            .expect("seed preview style cache");
+
+        let mut cold_called = false;
+        let cancel = CancelToken::new();
+        let meta = create_voice_from_style_with_synth(
+            true,
+            4,
+            64,
+            &builtin,
+            &shared,
+            &voices_dir,
+            &custom_voices,
+            &custom_voice_lock,
+            "甜美少女",
+            raw_control,
+            Some("zh-CN"),
+            &cancel,
+            |_, _, _| {
+                cold_called = true;
+                unreachable!("WYSIWYG cache hit must not invoke cold synthesis")
+            },
+        )
+        .expect("WYSIWYG freeze must succeed");
+
+        assert!(!cold_called);
+        assert!(is_valid_custom_voice_id(&meta.voice_id));
+        assert_eq!(meta.display_name, "甜美少女");
+        assert_eq!(meta.language_tag, "zh-CN");
+
+        // Expected canonical f16 patches truncated to VOXCPM2_REF_PREFIX_MAX_PATCHES.
+        let mut expected_patches = raw_patches[..super::VOXCPM2_REF_PREFIX_MAX_PATCHES].to_vec();
+        canonicalize_patches_f16(&mut expected_patches);
+
+        // Registered in custom_voices and shared.prompts with cached_feat_embeds cleared.
+        let customs = custom_voices.read().unwrap();
+        assert_eq!(customs.len(), 1);
+        assert_eq!(customs[0].voice_id, meta.voice_id);
+        let in_mem = shared
+            .get_prompt(&meta.voice_id)
+            .expect("designed voice prompt must be registered in shared cache");
+        assert!(in_mem.prompt_text.is_empty());
+        assert_eq!(in_mem.prompt_patches, expected_patches);
+        assert!(in_mem.cached_feat_embeds.is_none());
+
+        // Persisted on disk as <voices_dir>/custom_*.bbvoice and survives reload identically.
+        let file_path = dir.join(format!("{}.bbvoice", meta.voice_id));
+        assert!(file_path.is_file());
+        let loaded = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].meta.voice_id, meta.voice_id);
+        assert_eq!(loaded[0].meta.display_name, "甜美少女");
+        assert_eq!(loaded[0].prompt_patches, expected_patches);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_design_anchor_validation_cancel_missing_dir_and_capacity_fail_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_voice_design_errors_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp voices dir");
+
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "Default".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+        }];
+        let voices_dir = std::sync::RwLock::new(Some(dir.clone()));
+        let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_voice_lock = std::sync::Mutex::new(());
+        let cancel = CancelToken::new();
+
+        let dummy_synth = |_: &VoiceInfo, _: &str, _: &CancelToken| {
+            let mut patches = vec![vec![0.25f32; 256]; MIN_BUILTIN_ANCHOR_PATCHES];
+            canonicalize_patches_f16(&mut patches);
+            Ok((patches, Some(vec![1.0f32; 8])))
+        };
+
+        // 1. VoxCPM 1.5 rejected with InvalidModel.
+        assert!(matches!(
+            create_voice_from_style_with_synth(
+                false,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "角色",
+                "沉稳男声",
+                None,
+                &cancel,
+                dummy_synth,
+            ),
+            Err(TtsError::InvalidModel(_))
+        ));
+
+        // 2. Invalid/empty control_prompt rejected cleanly.
+        for bad_prompt in ["", "   ", "()<>| \n\t"] {
+            assert!(matches!(
+                create_voice_from_style_with_synth(
+                    true,
+                    4,
+                    64,
+                    &builtin,
+                    &shared,
+                    &voices_dir,
+                    &custom_voices,
+                    &custom_voice_lock,
+                    "角色",
+                    bad_prompt,
+                    None,
+                    &cancel,
+                    dummy_synth,
+                ),
+                Err(TtsError::InvalidArgument(_))
+            ));
+        }
+
+        // 3. Invalid/empty display_name rejected cleanly.
+        for bad_name in ["", "   \n\t"] {
+            assert!(matches!(
+                create_voice_from_style_with_synth(
+                    true,
+                    4,
+                    64,
+                    &builtin,
+                    &shared,
+                    &voices_dir,
+                    &custom_voices,
+                    &custom_voice_lock,
+                    bad_name,
+                    "沉稳男声",
+                    None,
+                    &cancel,
+                    dummy_synth,
+                ),
+                Err(TtsError::InvalidArgument(_))
+            ));
+        }
+
+        // 4. Missing voices_dir rejected cleanly.
+        let missing_dir = std::sync::RwLock::new(None);
+        assert!(matches!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &missing_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "角色",
+                "沉稳男声",
+                None,
+                &cancel,
+                dummy_synth,
+            ),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // 5. Cancelled token (both up-front and mid-synthesis) returns Cancelled with zero partial files.
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "角色",
+                "沉稳男声",
+                None,
+                &pre_cancelled,
+                dummy_synth,
+            )
+            .unwrap_err(),
+            TtsError::Cancelled
+        );
+
+        let mid_cancel = CancelToken::new();
+        assert_eq!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "角色",
+                "沉稳男声",
+                None,
+                &mid_cancel,
+                |_, _, tok| {
+                    tok.cancel();
+                    let patches = vec![vec![0.25f32; 256]; MIN_BUILTIN_ANCHOR_PATCHES];
+                    Ok((patches, None))
+                },
+            )
+            .unwrap_err(),
+            TtsError::Cancelled
+        );
+
+        // 6. MAX_CUSTOM_VOICES capacity cap fails cleanly without writing any files.
+        {
+            let mut customs = custom_voices.write().unwrap();
+            for i in 0..MAX_CUSTOM_VOICES {
+                customs.push(StoredVoiceMeta {
+                    voice_id: format!("custom_cap_{i:02}"),
+                    display_name: format!("Cap {i}"),
+                    language_tag: "zh-CN".into(),
+                    preview_text: "test".into(),
+                    created_at_ms: i as u64,
+                });
+            }
+        }
+        assert!(matches!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "溢出角色",
+                "沉稳男声",
+                None,
+                &cancel,
+                dummy_synth,
+            ),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // Ensure ZERO files were written into voices_dir across all failure paths.
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed anchor creations must leave no partial files on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_voice_from_style_cold_path_persists_embeds_and_rejects_invalid_patches() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_style_cold_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp voices dir");
+
+        let shared = tiny_shared_cache();
+        // Put another built-in voice first to verify explicit `voxcpm_default` selection too.
+        let builtin = vec![
+            VoiceInfo {
+                voice_id: "other_builtin".into(),
+                display_name: "Other".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+            },
+            VoiceInfo {
+                voice_id: "voxcpm_default".into(),
+                display_name: "Default".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+            },
+        ];
+        let voices_dir = std::sync::RwLock::new(Some(dir.clone()));
+        let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_voice_lock = std::sync::Mutex::new(());
+        let cancel = CancelToken::new();
+
+        // 1. Invalid cold patches (NaN / too few) must fail with Internal and write 0 files.
+        assert!(matches!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "坏样本",
+                "低沉磁性男声",
+                None,
+                &cancel,
+                |base, _, _| {
+                    assert_eq!(base.voice_id, "voxcpm_default");
+                    let mut patches = vec![vec![0.1f32; 256]; MIN_BUILTIN_ANCHOR_PATCHES];
+                    patches[0][0] = f32::NAN;
+                    Ok((patches, None))
+                },
+            ),
+            Err(TtsError::Internal(_))
+        ));
+        assert!(matches!(
+            create_voice_from_style_with_synth(
+                true,
+                4,
+                64,
+                &builtin,
+                &shared,
+                &voices_dir,
+                &custom_voices,
+                &custom_voice_lock,
+                "太短样本",
+                "低沉磁性男声",
+                None,
+                &cancel,
+                |_, _, _| Ok((vec![vec![0.1f32; 256]; MIN_BUILTIN_ANCHOR_PATCHES - 1], None)),
+            ),
+            Err(TtsError::Internal(_))
+        ));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 2. Valid cold-path synthesis persists .bbvoice and preserves pre-encoded LocEnc embeds.
+        let mut expected_patches: Vec<Vec<f32>> = (0..10)
+            .map(|p| (0..256).map(|j| ((p * 17 + j) as f32 * 0.01).cos()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut expected_patches);
+        let expected_embeds = vec![0.42f32; 16];
+
+        let meta = create_voice_from_style_with_synth(
+            true,
+            4,
+            64,
+            &builtin,
+            &shared,
+            &voices_dir,
+            &custom_voices,
+            &custom_voice_lock,
+            "冷启动角色",
+            "沉稳磁性中年男声",
+            Some("zh-CN"),
+            &cancel,
+            |base, clean_ctrl, _| {
+                assert_eq!(base.voice_id, "voxcpm_default");
+                assert_eq!(clean_ctrl, "沉稳磁性中年男声");
+                Ok((expected_patches.clone(), Some(expected_embeds.clone())))
+            },
+        )
+        .expect("cold-path voice design must succeed");
+
+        assert!(is_valid_custom_voice_id(&meta.voice_id));
+        let cached = shared
+            .get_prompt(&meta.voice_id)
+            .expect("designed voice registered in shared cache");
+        assert_eq!(cached.prompt_patches, expected_patches);
+        assert_eq!(cached.cached_feat_embeds, Some(expected_embeds));
+
+        let on_disk = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].meta.voice_id, meta.voice_id);
+        assert_eq!(on_disk[0].prompt_patches, expected_patches);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

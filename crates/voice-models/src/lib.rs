@@ -101,6 +101,20 @@ pub trait VoicePipeline: Send + Sync {
         ))
     }
 
+    /// Synthesize or freeze a text-designed character voice from a semantic style control prompt
+    /// and persist it as a permanent `.bbvoice` acoustic anchor.
+    fn create_voice_from_style(
+        &self,
+        _display_name: &str,
+        _control_prompt: &str,
+        _language_tag: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
+        Err(TtsError::InvalidModel(
+            "voice design anchor creation is not supported by the active model".into(),
+        ))
+    }
+
     /// Delete a persisted custom character voice by ID (built-in voices cannot be deleted).
     fn delete_custom_voice(&self, _voice_id: &str) -> Result<bool, TtsError> {
         Ok(false)

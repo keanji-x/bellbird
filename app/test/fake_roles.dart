@@ -5,9 +5,12 @@ import 'package:qwen_voice/services/role_api.dart';
 class FakeRoles extends RoleApi {
   String active = 'night0';
   bool importing = true;
+  bool designSupported = true;
   bool released = false;
   VoiceRegion? enrolled;
   int counter = 0;
+  int designCounter = 0;
+  final List<(String prompt, String name)> designedCalls = [];
   final items = [
     for (final entry in [
       ('natural', '标准自然', ''),
@@ -44,6 +47,7 @@ class FakeRoles extends RoleApi {
     required String prompt,
     required String source,
     required bool activate,
+    bool designed = false,
   }) async {
     final saved = id ?? 'role${++counter}';
     items.removeWhere((item) => item['id'] == saved);
@@ -52,6 +56,7 @@ class FakeRoles extends RoleApi {
       'displayName': name,
       'controlPrompt': prompt,
       'sourceId': source,
+      'sourceIsDesigned': designed,
       'isCustom': true,
     });
     if (activate) active = saved;
@@ -79,6 +84,13 @@ class FakeRoles extends RoleApi {
   Future<String> enroll(VoiceRegion region, String name) async {
     enrolled = region;
     return 'clone123';
+  }
+
+  @override
+  Future<String?> design(String prompt, String name) async {
+    designedCalls.add((prompt, name));
+    if (!designSupported) return null;
+    return 'custom_designed_${++designCounter}';
   }
 
   @override

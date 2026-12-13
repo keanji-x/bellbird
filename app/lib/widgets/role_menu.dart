@@ -27,7 +27,7 @@ Future<RoleAction?> showRoleMenu(BuildContext context, VoiceItem voice) =>
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    '已绑定参考声音',
+                    voice.style!.designed ? '已锁定专属音色' : '已绑定参考声音',
                     style: TextStyle(color: voice.palette.accent, fontSize: 13),
                   ),
                 ],

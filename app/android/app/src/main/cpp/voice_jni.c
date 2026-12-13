@@ -205,6 +205,13 @@ extern VoiceStatus bellbird_create_voice_from_pcm(
     const VoiceCancelToken* cancel_token,
     char** out_voice_json
 );
+extern VoiceStatus bellbird_create_voice_from_style(
+    const char* display_name,
+    const char* control_prompt,
+    const char* language_tag,
+    const VoiceCancelToken* cancel_token,
+    char** out_voice_json
+);
 extern VoiceStatus bellbird_delete_custom_voice(const char* voice_id);
 extern VoiceStatus bellbird_rename_custom_voice(
     const char* voice_id,
@@ -564,6 +571,71 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
 
     (*env)->ReleaseShortArrayElements(env, j_pcm, pcm_ptr, JNI_ABORT);
     free(display_name);
+    free(language_tag);
+
+    write_out_status(env, j_out_status, status);
+    if (status != VOICE_OK || !out_json) {
+        if (out_json) {
+            voice_free_string(out_json);
+        }
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, out_json);
+    voice_free_string(out_json);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromStyle(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_display_name,
+    jstring j_control_prompt,
+    jstring j_language_tag,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!j_display_name || !j_control_prompt) {
+        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return NULL;
+    }
+    char* display_name = jstring_to_utf8(env, j_display_name);
+    if (!display_name || (*env)->ExceptionCheck(env)) {
+        free(display_name);
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+    char* control_prompt = jstring_to_utf8(env, j_control_prompt);
+    if (!control_prompt || (*env)->ExceptionCheck(env)) {
+        free(display_name);
+        free(control_prompt);
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+    char* language_tag = NULL;
+    if (j_language_tag != NULL) {
+        language_tag = jstring_to_utf8(env, j_language_tag);
+        if (!language_tag || (*env)->ExceptionCheck(env)) {
+            free(display_name);
+            free(control_prompt);
+            free(language_tag);
+            write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            return NULL;
+        }
+    }
+
+    char* out_json = NULL;
+    VoiceStatus status = bellbird_create_voice_from_style(
+        display_name,
+        control_prompt,
+        language_tag,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &out_json
+    );
+
+    free(display_name);
+    free(control_prompt);
     free(language_tag);
 
     write_out_status(env, j_out_status, status);

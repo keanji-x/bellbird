@@ -2,8 +2,6 @@ package io.bellbird.tts
 
 import android.content.Context
 import android.provider.Settings
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.UUID
 
 /**
@@ -163,47 +161,274 @@ object VoicePreferences {
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
-        val result = mutableListOf<StylePresetEntry>()
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
-                val prompt = sanitizeControlPrompt(obj.optString("controlPrompt"))
-                val source = obj.optString("sourceId").trim()
-                if (id.isEmpty() || (prompt.isEmpty() && source.isEmpty())) continue
-                val displayName = truncateCodePoints(obj.optString("displayName").trim(), MAX_DISPLAY_NAME_CHARS)
-                    .ifEmpty { truncateCodePoints(prompt, 12) }
-                val description = truncateCodePoints(obj.optString("description").trim(), MAX_DESCRIPTION_CHARS)
-                result.add(
-                    StylePresetEntry(
-                        id = id,
-                        displayName = displayName,
-                        controlPrompt = prompt,
-                        sourceId = source,
-                        description = description,
-                        isCustom = true,
-                    )
-                )
-            }
+        val items = try {
+            SimpleJsonParser(raw).parseArrayOfObjects()
         } catch (_: Exception) {
             return emptyList()
+        }
+        val result = mutableListOf<StylePresetEntry>()
+        for (obj in items) {
+            val id = (obj["id"] as? String).orEmpty().trim()
+            val prompt = sanitizeControlPrompt(obj["controlPrompt"] as? String)
+            val source = (obj["sourceId"] as? String).orEmpty().trim()
+            if (id.isEmpty() || (prompt.isEmpty() && source.isEmpty())) continue
+            val sourceIsDesigned = source.isNotEmpty() && (obj["sourceIsDesigned"] as? Boolean == true)
+            val displayName = truncateCodePoints((obj["displayName"] as? String).orEmpty().trim(), MAX_DISPLAY_NAME_CHARS)
+                .ifEmpty { truncateCodePoints(prompt, 12) }
+            val description = truncateCodePoints((obj["description"] as? String).orEmpty().trim(), MAX_DESCRIPTION_CHARS)
+            result.add(
+                StylePresetEntry(
+                    id = id,
+                    displayName = displayName,
+                    controlPrompt = prompt,
+                    sourceId = source,
+                    sourceIsDesigned = sourceIsDesigned,
+                    description = description,
+                    isCustom = true,
+                )
+            )
         }
         return result
     }
 
     fun serializeCustomStylePresetsJson(presets: List<StylePresetEntry>): String {
-        val arr = JSONArray()
-        for (p in presets) {
-            val obj = JSONObject()
-            obj.put("id", p.id)
-            obj.put("displayName", p.displayName)
-            obj.put("controlPrompt", p.controlPrompt)
-            obj.put("description", p.description)
-            obj.put("sourceId", p.sourceId)
-            arr.put(obj)
+        val sb = StringBuilder(presets.size * 128 + 2)
+        sb.append('[')
+        for ((index, p) in presets.withIndex()) {
+            if (index > 0) sb.append(',')
+            sb.append('{')
+            sb.append("\"id\":")
+            appendJsonString(sb, p.id)
+            sb.append(",\"displayName\":")
+            appendJsonString(sb, p.displayName)
+            sb.append(",\"controlPrompt\":")
+            appendJsonString(sb, p.controlPrompt)
+            sb.append(",\"description\":")
+            appendJsonString(sb, p.description)
+            sb.append(",\"sourceId\":")
+            appendJsonString(sb, p.sourceId)
+            sb.append(",\"sourceIsDesigned\":")
+            sb.append(p.sourceIsDesigned && p.sourceId.isNotEmpty())
+            sb.append('}')
         }
-        return arr.toString()
+        sb.append(']')
+        return sb.toString()
+    }
+
+    private fun appendJsonString(sb: StringBuilder, value: String) {
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append("\\u%04x".format(ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+    }
+
+    private class SimpleJsonParser(private val src: String) {
+        private var pos = 0
+
+        fun parseArrayOfObjects(): List<Map<String, Any?>> {
+            skipWs()
+            expect('[')
+            skipWs()
+            val out = mutableListOf<Map<String, Any?>>()
+            if (peek() == ']') {
+                pos++
+                skipWs()
+                if (pos != src.length) throw IllegalArgumentException("trailing garbage")
+                return out
+            }
+            while (true) {
+                skipWs()
+                val elem = parseValue()
+                @Suppress("UNCHECKED_CAST")
+                if (elem is Map<*, *>) {
+                    out.add(elem as Map<String, Any?>)
+                }
+                skipWs()
+                when (peek()) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        break
+                    }
+                    else -> throw IllegalArgumentException("expected ',' or ']'")
+                }
+            }
+            skipWs()
+            if (pos != src.length) throw IllegalArgumentException("trailing garbage")
+            return out
+        }
+
+        private fun parseValue(): Any? {
+            skipWs()
+            return when (peek()) {
+                '"' -> parseString()
+                '{' -> parseObject()
+                '[' -> parseArray()
+                't' -> {
+                    expectLiteral("true")
+                    true
+                }
+                'f' -> {
+                    expectLiteral("false")
+                    false
+                }
+                'n' -> {
+                    expectLiteral("null")
+                    null
+                }
+                '-', in '0'..'9' -> parseNumber()
+                else -> throw IllegalArgumentException("unexpected char at $pos")
+            }
+        }
+
+        private fun parseObject(): Map<String, Any?> {
+            expect('{')
+            skipWs()
+            val map = LinkedHashMap<String, Any?>()
+            if (peek() == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWs()
+                val key = parseString()
+                skipWs()
+                expect(':')
+                val value = parseValue()
+                map[key] = value
+                skipWs()
+                when (peek()) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return map
+                    }
+                    else -> throw IllegalArgumentException("expected ',' or '}'")
+                }
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            expect('[')
+            skipWs()
+            val list = mutableListOf<Any?>()
+            if (peek() == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(parseValue())
+                skipWs()
+                when (peek()) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return list
+                    }
+                    else -> throw IllegalArgumentException("expected ',' or ']'")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            expect('"')
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val ch = src[pos++]
+                if (ch == '"') return sb.toString()
+                if (ch == '\\') {
+                    if (pos >= src.length) throw IllegalArgumentException("unterminated escape")
+                    when (val esc = src[pos++]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > src.length) throw IllegalArgumentException("bad unicode escape")
+                            val hex = src.substring(pos, pos + 4)
+                            sb.append(hex.toInt(16).toChar())
+                            pos += 4
+                        }
+                        else -> throw IllegalArgumentException("invalid escape \\$esc")
+                    }
+                } else {
+                    if (ch.code < 0x20) throw IllegalArgumentException("unescaped control char")
+                    sb.append(ch)
+                }
+            }
+            throw IllegalArgumentException("unterminated string")
+        }
+
+        private fun parseNumber(): String {
+            val start = pos
+            if (peek() == '-') pos++
+            var digits = 0
+            while (pos < src.length && src[pos] in '0'..'9') {
+                pos++
+                digits++
+            }
+            if (digits == 0) throw IllegalArgumentException("invalid number")
+            if (peek() == '.') {
+                pos++
+                var fracDigits = 0
+                while (pos < src.length && src[pos] in '0'..'9') {
+                    pos++
+                    fracDigits++
+                }
+                if (fracDigits == 0) throw IllegalArgumentException("invalid fraction")
+            }
+            if (peek() == 'e' || peek() == 'E') {
+                pos++
+                if (peek() == '+' || peek() == '-') pos++
+                var expDigits = 0
+                while (pos < src.length && src[pos] in '0'..'9') {
+                    pos++
+                    expDigits++
+                }
+                if (expDigits == 0) throw IllegalArgumentException("invalid exponent")
+            }
+            return src.substring(start, pos)
+        }
+
+        private fun expect(expected: Char) {
+            if (pos >= src.length || src[pos] != expected) {
+                throw IllegalArgumentException("expected '$expected' at $pos")
+            }
+            pos++
+        }
+
+        private fun expectLiteral(literal: String) {
+            if (!src.startsWith(literal, pos)) {
+                throw IllegalArgumentException("expected '$literal' at $pos")
+            }
+            pos += literal.length
+        }
+
+        private fun peek(): Char = if (pos < src.length) src[pos] else '\u0000'
+
+        private fun skipWs() {
+            while (pos < src.length && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) {
+                pos++
+            }
+        }
     }
 
     private fun getCustomStylePresetsLocked(context: Context): List<StylePresetEntry> =
@@ -222,9 +447,11 @@ object VoicePreferences {
         id: String? = null,
         setAsDefault: Boolean = false,
         sourceId: String = "",
+        sourceIsDesigned: Boolean = false,
     ): StylePresetEntry? {
         val cleanPrompt = sanitizeControlPrompt(controlPrompt)
-        if (cleanPrompt.isEmpty() && sourceId.isBlank()) return null
+        val cleanSource = sourceId.trim()
+        if (cleanPrompt.isEmpty() && cleanSource.isEmpty()) return null
         val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
             ?: "custom_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         if (cleanId == DEFAULT_STYLE_PRESET_ID || cleanId in builtinIds) return null
@@ -239,7 +466,8 @@ object VoicePreferences {
                 id = cleanId,
                 displayName = cleanName,
                 controlPrompt = cleanPrompt,
-                sourceId = sourceId,
+                sourceId = cleanSource,
+                sourceIsDesigned = sourceIsDesigned && cleanSource.isNotEmpty(),
                 description = cleanDesc,
                 isCustom = true,
             )

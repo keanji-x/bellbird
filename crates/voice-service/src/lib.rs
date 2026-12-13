@@ -273,6 +273,19 @@ pub fn create_voice_from_pcm(
         .create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
 }
 
+/// Synthesize or freeze a text-designed character voice from a semantic style control prompt
+/// and persist it as a permanent `.bbvoice` acoustic anchor.
+pub fn create_voice_from_style(
+    display_name: &str,
+    control_prompt: &str,
+    language_tag: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<StoredVoiceMeta, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline
+        .create_voice_from_style(display_name, control_prompt, language_tag, cancel)
+}
+
 /// Delete a persisted custom character voice by ID.
 pub fn delete_custom_voice(voice_id: &str) -> Result<bool, TtsError> {
     let eng = current_engine()?;

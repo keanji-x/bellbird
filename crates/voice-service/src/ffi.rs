@@ -14,11 +14,12 @@ use voice_hal::DeviceProfile;
 
 use crate::prosody::{global_prosody, inspect_model_file, validate_model_file_streaming};
 use crate::{
-    batch_read_pcm_into, cancel, create_voice_from_pcm, delete_custom_voice, init_engine,
-    is_htp_active, list_custom_voices, list_style_presets, list_voices, notify_thermal_status,
-    read_pcm_into, rename_custom_voice, set_voices_dir, supports_batch4, supports_style_control,
-    supports_voice_cloning, synthesize_batch_stream, synthesize_stream_with_intent,
-    BatchStreamHandle, StreamHandle, MAX_BATCH_SENTENCES, MAX_BATCH_TOTAL_BYTES,
+    batch_read_pcm_into, cancel, create_voice_from_pcm, create_voice_from_style,
+    delete_custom_voice, init_engine, is_htp_active, list_custom_voices, list_style_presets,
+    list_voices, notify_thermal_status, read_pcm_into, rename_custom_voice, set_voices_dir,
+    supports_batch4, supports_style_control, supports_voice_cloning, synthesize_batch_stream,
+    synthesize_stream_with_intent, BatchStreamHandle, StreamHandle, MAX_BATCH_SENTENCES,
+    MAX_BATCH_TOTAL_BYTES,
 };
 
 #[repr(C)]
@@ -608,6 +609,60 @@ pub unsafe extern "C" fn bellbird_create_voice_from_pcm(
     };
     let pcm = std::slice::from_raw_parts(pcm_samples, sample_count);
     match create_voice_from_pcm(&name, pcm, sample_rate, lang.as_deref(), &tok) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
+            Ok(c) => {
+                *out_voice_json = c.into_raw();
+                VoiceStatus::Ok
+            }
+            Err(_) => VoiceStatus::ErrInternal,
+        },
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: synthesize or freeze a text-designed character voice from
+/// a semantic style control prompt and persist it as a permanent `.bbvoice` acoustic anchor.
+/// On `VOICE_OK`, writes a newly allocated UTF-8 JSON object into `*out_voice_json` (caller frees
+/// via [`voice_free_string`]).
+///
+/// # Safety
+/// - `display_name` and `control_prompt` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `language_tag` may be null or a valid NUL-terminated UTF-8 C string.
+/// - `cancel_token` may be null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_voice_json` must be a valid writable non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_create_voice_from_style(
+    display_name: *const c_char,
+    control_prompt: *const c_char,
+    language_tag: *const c_char,
+    cancel_token: *const CancelToken,
+    out_voice_json: *mut *mut c_char,
+) -> VoiceStatus {
+    if out_voice_json.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_voice_json = ptr::null_mut();
+    let name = match cstr_to_string(display_name) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let prompt = match cstr_to_string(control_prompt) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let lang = if language_tag.is_null() {
+        None
+    } else {
+        match cstr_to_string(language_tag) {
+            Ok(s) => Some(s),
+            Err(st) => return st,
+        }
+    };
+    let tok = match cancel_token.as_ref() {
+        Some(t) => t.clone(),
+        None => CancelToken::new(),
+    };
+    match create_voice_from_style(&name, &prompt, lang.as_deref(), &tok) {
         Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
             Ok(c) => {
                 *out_voice_json = c.into_raw();
@@ -1216,6 +1271,80 @@ mod tests {
                 VoiceStatus::ErrInvalidModel
             );
             assert!(created_json.is_null());
+
+            // Voice design anchor C adapter (null / UTF-8 / unsupported pipeline checks on mock)
+            let mut designed_json: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    c"test".as_ptr(),
+                    c"温柔舒缓".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    ptr::null(),
+                    c"温柔舒缓".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    c"test".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    bad_utf8.as_ptr().cast::<c_char>(),
+                    c"温柔舒缓".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    c"test".as_ptr(),
+                    bad_utf8.as_ptr().cast::<c_char>(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    c"test".as_ptr(),
+                    c"温柔舒缓".as_ptr(),
+                    bad_utf8.as_ptr().cast::<c_char>(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_style(
+                    c"test".as_ptr(),
+                    c"温柔舒缓".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut designed_json
+                ),
+                VoiceStatus::ErrInvalidModel
+            );
+            assert!(designed_json.is_null());
 
             assert_eq!(
                 bellbird_delete_custom_voice(ptr::null()),
