@@ -4,8 +4,12 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -709,5 +713,206 @@ class BatchStreamSupportTest {
         ) as PreviewStartResolution.Ready
         assertEquals("沉稳低声", cloneExplicit.controlPromptOverride)
         assertFalse(cloneExplicit.voiceDesign)
+    }
+
+    private fun validate(raw: RawBatchRequest): ValidatedBatchRequest =
+        (BatchStreamValidator.validate(raw, testPresets, extractSpokenText = { spokenText(it) })
+            as BatchValidationResult.Valid).request
+
+    @Test
+    fun leadingTrimUsesOriginalUtf16WithoutRewritingSpokenText() {
+        val inputs = listOf(
+            " " + "甲".repeat(64), "\t　[甲😀乙](url)  ", "  ！！！甲", "  𠮷e\u0301", "！！", "  ", "1️⃣",
+        )
+        val request = validate(baseRawRequest(items = inputs.mapIndexed { i, text -> RawBatchItem(i, "", text, "") }))
+        assertEquals(listOf(1, 2, 2, 2, 0, 0, 0), request.items.map { it.leadingTrimUtf16 })
+        assertEquals(
+            listOf("甲".repeat(64), "[甲😀乙](url)", "！！！甲", "𠮷e\u0301", "", "", ""),
+            request.items.map { it.spokenText },
+        )
+        request.items.forEachIndexed { i, item ->
+            assertEquals(inputs[i], item.rawText)
+            assertEquals(spokenText(inputs[i]), item.spokenText)
+        }
+        val repeated = "abc  abc "
+        assertEquals(5, ValidatedBatchItem(1, "", repeated, spokenText(repeated, 3), null).leadingTrimUtf16)
+    }
+
+    @Test
+    fun customVoicePinsSessionToSingleEvenForForcedBatch4() {
+        for (mode in BatchMode.entries) {
+            assertEquals(BatchMode.LOW_LATENCY, mode.forVoice("custom_17b29_04"))
+            assertEquals(mode, mode.forVoice("voxcpm_default"))
+        }
+    }
+
+    @Test
+    fun pauseOverridesClampIndependentlyAndZeroNeverInherits() {
+        val raw = baseRawRequest(
+            items = listOf(null, 0, -1, 280, 2500).mapIndexed { i, ms -> RawBatchItem(i, "", "甲", "", ms) },
+            interItemPauseMs = 120,
+        )
+        val request = validate(raw)
+        assertTrue(request.hasExplicitPausePolicy)
+        assertNull(request.leadingPauseMs)
+        assertEquals(listOf(null, 0, 0, 280, 2000), request.items.map { it.pauseAfterMs })
+        assertEquals(listOf(120, 0, 0, 280, 2000), request.items.map(request::effectivePauseMs))
+        assertEquals(2000, validate(raw.copy(leadingPauseMs = Int.MAX_VALUE)).leadingPauseMs)
+        assertEquals(0, validate(raw.copy(leadingPauseMs = -5)).leadingPauseMs)
+    }
+
+    private data class RenderedSlice(val starts: List<Long>, val samples: Long, val bytes: ByteArray)
+
+    // Drive the production writer with split speech writes. A nonempty input may still
+    // synthesize zero frames, so sample counts here are independent of spokenText.
+    private fun render(raw: RawBatchRequest, vararg frames: Int): RenderedSlice {
+        val request = validate(raw)
+        val runway = PlaybackRunwayTracker()
+        val output = ByteArrayOutputStream()
+        val writer = SlicePcmWriter(request, output, runway, 24_000)
+        assertEquals(request.items.size, frames.size)
+        val starts = frames.mapIndexed { i, count ->
+            if (count > 0) assertTrue(writer.beforeFirstPcm())
+            val start = writer.totalSamplesWritten
+            if (count > 0) {
+                assertTrue(writer.write(byteArrayOf(1, 1), 2))
+                if (count > 1) {
+                    val tail = ByteArray((count - 1) * 2) { 1 }
+                    assertTrue(writer.write(tail, tail.size))
+                }
+            }
+            assertEquals(count.toLong(), writer.totalSamplesWritten - start)
+            assertTrue(writer.afterMapped(i, count.toLong()))
+            assertEquals(writer.totalSamplesWritten, runway.producedSamples())
+            assertEquals(writer.totalSamplesWritten * 2L, output.size().toLong())
+            start
+        }
+        output.flush()
+        return RenderedSlice(starts, writer.totalSamplesWritten, output.toByteArray())
+    }
+
+    @Test
+    fun legacyWritesBeforeEmptySuccessorButExplicitZeroDefersUntilSpeech() {
+        val legacy = baseRawRequest(
+            items = listOf(RawBatchItem(1, "", "甲", ""), RawBatchItem(2, "", "！！", "")),
+            interItemPauseMs = 120,
+        )
+        assertFalse(validate(legacy).hasExplicitPausePolicy)
+        assertEquals(listOf(0L, 2980L), render(legacy, 100, 0).starts)
+        val explicit = legacy.copy(leadingPauseMs = 0)
+        assertTrue(validate(explicit).hasExplicitPausePolicy)
+        assertEquals(listOf(0L, 100L), render(explicit, 100, 0).starts)
+        assertEquals(100L, render(explicit, 100, 0).samples)
+        val withSpeech = explicit.copy(items = explicit.items + RawBatchItem(3, "", "乙", ""))
+        assertEquals(listOf(0L, 100L, 2980L), render(withSpeech, 100, 0, 20).starts)
+    }
+
+    @Test
+    fun leadingPauseSkipsZeroFrameSynthesisAndExplicitItemZeroSuppressesSessionPause() {
+        val raw = baseRawRequest(
+            items = listOf(
+                RawBatchItem(1, "", "零帧", "", 900),
+                RawBatchItem(2, "", "甲", "", 0),
+                RawBatchItem(3, "", "乙", "", 9999),
+                RawBatchItem(4, "", "丙", "", 100),
+            ),
+            interItemPauseMs = 120,
+        ).copy(leadingPauseMs = 280)
+        val slice = render(raw, 0, 100, 10, 1)
+        assertEquals(listOf(0L, 6720L, 6820L, 54830L), slice.starts)
+        assertEquals(54831L, slice.samples)
+    }
+
+    @Test
+    fun emptyContinuationDoesNotPrewriteAtChapterEndOrConsumeSameChapterCarry() {
+        val a = RawBatchItem(1, "", "甲", "", 280)
+        val empty = RawBatchItem(2, "", "！！", "", 900)
+        val b = RawBatchItem(3, "", "乙", "", 1999)
+        for (firstItems in listOf(listOf(a), listOf(a, empty))) {
+            val first = render(baseRawRequest(items = firstItems), *IntArray(firstItems.size) { if (it == 0) 100 else 0 })
+            assertEquals(100L, first.samples)
+            // Reed carries the last audible item's pause through the all-empty slice.
+            val vacant = render(baseRawRequest(listOf(empty)).copy(leadingPauseMs = 280), 0)
+            assertEquals(listOf(0L), vacant.starts)
+            assertEquals(0L, vacant.samples)
+            val chapterEnd = first.bytes + vacant.bytes
+            assertEquals(200, chapterEnd.size)
+            val newChapter = render(baseRawRequest(listOf(b)).copy(leadingPauseMs = 0), 20)
+            assertEquals(listOf(0L), newChapter.starts) // 10,800 interchapter frames belong only to Reed
+            val sameChapter = render(baseRawRequest(listOf(b)).copy(leadingPauseMs = 280), 20)
+            assertEquals(listOf(6720L), sameChapter.starts)
+            assertEquals(6740L, sameChapter.samples)
+            val unsplit = render(baseRawRequest(listOf(a, empty, empty, b)), 100, 0, 0, 20)
+            assertEquals(listOf(0L, 100L, 100L, 6820L), unsplit.starts)
+            assertEquals(unsplit.starts.last(), first.samples + vacant.samples + sameChapter.starts.single())
+            assertEquals(unsplit.samples, first.samples + vacant.samples + sameChapter.samples)
+            assertArrayEquals(unsplit.bytes, chapterEnd + sameChapter.bytes)
+            assertArrayEquals(ByteArray(6720 * 2), sameChapter.bytes.copyOfRange(0, 6720 * 2))
+        }
+    }
+
+    @Test
+    fun failedSilenceWriteDoesNotAdvanceRunwayOrStart() {
+        val broken = object : OutputStream() {
+            override fun write(b: Int) { throw IOException("closed") }
+        }
+        val runway = PlaybackRunwayTracker()
+        val writer = SlicePcmWriter(validate(baseRawRequest().copy(leadingPauseMs = 1)), broken, runway, 24_000)
+        assertFalse(writer.beforeFirstPcm())
+        assertEquals(0L, writer.totalSamplesWritten)
+        assertEquals(0L, runway.producedSamples())
+    }
+
+    @Test
+    fun alignmentRequiresMatchingModeEncodingPauseDetectionAndScreenPolicy() {
+        val raw = baseRawRequest(detectPauses = true).copy(
+            alignmentMode = "word_dsp", alignmentEncoding = "packed_frames_v1", alignmentPolicy = "screen_on_only",
+        )
+        assertTrue(validate(raw).enablesAlignment { true })
+        assertFalse(validate(raw).enablesAlignment { false })
+        assertTrue(validate(raw.copy(alignmentPolicy = null)).enablesAlignment { false })
+        for (missing in listOf(
+            raw.copy(alignmentMode = null), raw.copy(alignmentEncoding = null),
+            raw.copy(alignmentMode = "word_ctc"), raw.copy(alignmentEncoding = "packed_int32_v1"),
+            raw.copy(detectPauses = false), baseRawRequest(),
+        )) {
+            assertFalse(validate(missing).enablesAlignment { error("should short-circuit") })
+        }
+    }
+
+    @Test
+    fun alignmentPacksExactHeaderAndBothLimitsOrFallsBackWithoutTruncation() {
+        val pauses = IntArray(128) { it }
+        val tokens = IntArray(384 * 3)
+        for (i in 0 until 384) {
+            tokens[3 * i] = (i shl 16) or (i + 1)
+            tokens[3 * i + 1] = i * 10
+            tokens[3 * i + 2] = (i + 1) * 10
+        }
+        val packed = PackedAlignmentEncoder.encode(pauses, tokens, 384, 3840)
+        assertEquals(1284, packed.size)
+        assertArrayEquals(intArrayOf(-0x42420101, 1, 128, 384) + pauses + tokens, packed)
+        assertSame(pauses, PackedAlignmentEncoder.encode(pauses, tokens + intArrayOf(1, 2, 3), 385, 4000))
+        val extraPause = pauses + 128
+        assertSame(extraPause, PackedAlignmentEncoder.encode(extraPause, tokens, 384, 3840))
+        assertArrayEquals(
+            intArrayOf(-0x42420101, 1, 0, 1, 1, 0, 240000),
+            PackedAlignmentEncoder.encode(intArrayOf(), intArrayOf(1, 0, 240000), 1, 240000),
+        )
+    }
+
+    @Test
+    fun emptyMalformedOrOutOfBoundsTokensKeepOriginalRmsPauses() {
+        val pauses = intArrayOf(1, 2)
+        for (bad in listOf(
+            null, intArrayOf(), intArrayOf(1, 2), intArrayOf(1, 0, 0), intArrayOf(1, -1, 1),
+            intArrayOf(3, 0, 10), intArrayOf(1, 0, 101), intArrayOf(1, 0, 5, 1, 5, 10),
+            intArrayOf(1, 0, 5, 0x10002, 4, 10),
+        )) {
+            assertSame(pauses, PackedAlignmentEncoder.encode(pauses, bad, 2, 100))
+        }
+        for (bad in listOf(intArrayOf(-1), intArrayOf(2, 1), intArrayOf(5))) {
+            assertSame(bad, PackedAlignmentEncoder.encode(bad, intArrayOf(1, 0, 1), 1, 100))
+        }
     }
 }

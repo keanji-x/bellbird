@@ -205,6 +205,17 @@ class BellbirdEngineService : Service() {
                 .put("supportsBatchSynthesis", true)
                 .put("supportsBatch4", supportsBatch4)
                 .put("supportsStyleControl", supportsStyleControl)
+                .put(
+                    "alignmentCapabilities",
+                    JSONObject()
+                        .put("protocolVersion", 1)
+                        .put("modes", JSONArray().put("pause").put(PackedAlignmentEncoder.MODE))
+                        .put("encodings", JSONArray().put(PackedAlignmentEncoder.ENCODING))
+                        .put("unit", "utf16")
+                        .put("maxTokensPerItem", PackedAlignmentEncoder.MAX_TOKENS)
+                        .put("maxPausesPerItem", PackedAlignmentEncoder.MAX_PAUSES)
+                        .put("maxPackedInts", PackedAlignmentEncoder.MAX_PACKED_INTS),
+                )
                 .put("warmedVoices", warmedArr)
                 .put("stylePresets", presetsArr)
                 .put("voices", voicesArr)
@@ -482,6 +493,11 @@ class BellbirdEngineService : Service() {
         }
         val stylePresetId = parsed.optString("stylePresetId", "").trim()
         val controlPrompt = parsed.optString("controlPrompt", "").trim()
+        fun JSONObject.optionalPause(key: String): Int? {
+            val value = opt(key) as? Number ?: return null
+            if (value !is Int && value !is Long) return null
+            return value.toLong().coerceIn(0L, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS.toLong()).toInt()
+        }
         val interItemPauseMs = parsed.optInt("interItemPauseMs", 0)
         val detectPauses = parsed.optBoolean("detectPauses", false)
         val batchMode = parsed.optString("batchMode", "").trim()
@@ -513,7 +529,7 @@ class BellbirdEngineService : Service() {
                 }
             val text = obj.optString("text", "")
             val style = obj.optString("style", "")
-            items.add(RawBatchItem(utteranceId = uttId, token = token, text = text, style = style))
+            items.add(RawBatchItem(uttId, token, text, style, obj.optionalPause("pauseAfterMs")))
         }
 
         return RawBatchRequest(
@@ -528,6 +544,10 @@ class BellbirdEngineService : Service() {
             legacyPreferBatch4 = legacyPreferBatch4,
             warmupVoiceFirst = warmupVoiceFirst,
             items = items,
+            leadingPauseMs = parsed.optionalPause("leadingPauseMs"),
+            alignmentMode = parsed.opt("alignmentMode") as? String,
+            alignmentEncoding = parsed.opt("alignmentEncoding") as? String,
+            alignmentPolicy = parsed.opt("alignmentPolicy") as? String,
         )
     }
 
@@ -557,16 +577,15 @@ class BellbirdEngineService : Service() {
         var wakeLock: PowerManager.WakeLock? = null
         val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
         val pcmBytes = ByteArray(EngineBridge.CHUNK_BYTES)
-        val pauseSamples = (EngineBridge.SAMPLE_RATE.toLong() * request.interItemPauseMs) / 1000L
-        val interItemSilence = if (pauseSamples > 0L) {
-            ByteArray((pauseSamples * FRAME_BYTES).toInt())
-        } else {
-            null
-        }
         val statusBuf = IntArray(1)
         val metaBuf = IntArray(2)
         val batchMetaBuf = IntArray(4)
-        var totalSamplesWritten = 0L
+        val totalSamplesWritten: Long
+
+        // Recheck on each stream and at publication in case the screen turned off mid-wave.
+        fun alignmentAllowed() = request.enablesAlignment {
+            runCatching { getSystemService(PowerManager::class.java)?.isInteractive == true }.getOrDefault(false)
+        }
 
         try {
             if (isSessionStopped(session)) return
@@ -608,10 +627,12 @@ class BellbirdEngineService : Service() {
                 )
             }
 
+            val batchMode = request.batchMode.forVoice(resolvedVoice)
             val batch4Supported = EngineBridge.nativeSupportsBatch4()
             val supportsStyle = EngineBridge.nativeSupportsStyleControl()
 
             ParcelFileDescriptor.AutoCloseOutputStream(session.pipe).use { pipeOut ->
+                val writer = SlicePcmWriter(request, pipeOut, session.runway, EngineBridge.SAMPLE_RATE)
                 var itemIdx = 0
                 while (itemIdx < resolvedItems.size) {
                     if (isSessionStopped(session)) return
@@ -619,7 +640,7 @@ class BellbirdEngineService : Service() {
 
                     val currentItem = resolvedItems[itemIdx]
                     if (currentItem.spokenText.isEmpty()) {
-                        val startSample = totalSamplesWritten
+                        val startSample = writer.totalSamplesWritten
                         safeCallback {
                             callback.onUtteranceStarted(
                                 session.sessionId,
@@ -640,7 +661,7 @@ class BellbirdEngineService : Service() {
                         continue
                     }
 
-                    val allowBatch4Now = batch4Supported && when (request.batchMode) {
+                    val allowBatch4Now = batch4Supported && when (batchMode) {
                         BatchMode.LOW_LATENCY -> false
                         BatchMode.BATCH4 -> true
                         BatchMode.AUTO -> session.runway.hasRunwayForBatch4()
@@ -688,7 +709,7 @@ class BellbirdEngineService : Service() {
                             fun ensureStarted(localIdx: Int) {
                                 if (localIdx !in waveItems.indices || startedFlags[localIdx]) return
                                 startedFlags[localIdx] = true
-                                uttStartSamples[localIdx] = totalSamplesWritten
+                                uttStartSamples[localIdx] = writer.totalSamplesWritten
                                 val item = waveItems[localIdx]
                                 safeCallback {
                                     callback.onUtteranceStarted(
@@ -700,13 +721,14 @@ class BellbirdEngineService : Service() {
                                 }
                             }
 
-                            fun finishMapped(localIdx: Int): Boolean {
+                            fun finishMapped(localIdx: Int, tokens: IntArray? = null): Boolean {
                                 if (localIdx !in waveItems.indices || mappedFlags[localIdx]) return true
                                 ensureStarted(localIdx)
                                 mappedFlags[localIdx] = true
                                 val item = waveItems[localIdx]
                                 val samples = uttSampleCounts[localIdx]
                                 val pauses = scanners?.get(localIdx)?.finish() ?: IntArray(0)
+                                val payload = PackedAlignmentEncoder.encode(pauses, tokens, item.rawText.length, samples)
                                 safeCallback {
                                     callback.onUtteranceMapped(
                                         session.sessionId,
@@ -714,20 +736,10 @@ class BellbirdEngineService : Service() {
                                         item.token,
                                         uttStartSamples[localIdx],
                                         samples,
-                                        pauses,
+                                        payload,
                                     )
                                 }
-                                val globalIdx = waveStart + localIdx
-                                if (interItemSilence != null && globalIdx < resolvedItems.lastIndex && samples > 0L) {
-                                    try {
-                                        pipeOut.write(interItemSilence)
-                                        totalSamplesWritten += pauseSamples
-                                        session.runway.onSamplesProduced(pauseSamples)
-                                    } catch (_: IOException) {
-                                        return false
-                                    }
-                                }
-                                return true
+                                return writer.afterMapped(waveStart + localIdx, samples)
                             }
 
                             if (isSessionStopped(session)) return
@@ -754,6 +766,14 @@ class BellbirdEngineService : Service() {
                                 return
                             }
 
+                            val aligned = alignmentAllowed() && runCatching {
+                                EngineBridge.nativeBatchStreamEnableAlignment(
+                                    batchHandle,
+                                    Array(waveItems.size) { waveItems[it].rawText },
+                                    IntArray(waveItems.size) { waveItems[it].leadingTrimUtf16 },
+                                ) == EngineBridge.STATUS_OK
+                            }.getOrDefault(false)
+
                             while (!isSessionStopped(session)) {
                                 val readStatus = EngineBridge.nativeBatchReadPcmInto(
                                     batchHandle,
@@ -779,24 +799,28 @@ class BellbirdEngineService : Service() {
                                 val sentenceDone = batchMetaBuf[2] != 0
                                 val isFinal = batchMetaBuf[3] != 0
 
-                                if (localIdx in waveItems.indices) {
-                                    ensureStarted(localIdx)
+                                // A bare isFinal marker has a dummy owner 0.
+                                if (localIdx in waveItems.indices && !mappedFlags[localIdx]) {
                                     if (bytesWritten > 0) {
+                                        if (!startedFlags[localIdx] && !writer.beforeFirstPcm()) return
+                                        ensureStarted(localIdx)
                                         directBuf.position(0)
                                         directBuf.get(pcmBytes, 0, bytesWritten)
                                         scanners?.get(localIdx)?.feed(pcmBytes, 0, bytesWritten)
-                                        try {
-                                            pipeOut.write(pcmBytes, 0, bytesWritten)
-                                        } catch (_: IOException) {
-                                            return
-                                        }
-                                        val chunkSamples = (bytesWritten / FRAME_BYTES).toLong()
-                                        uttSampleCounts[localIdx] += chunkSamples
-                                        totalSamplesWritten += chunkSamples
-                                        session.runway.onSamplesProduced(chunkSamples)
+                                        if (!writer.write(pcmBytes, bytesWritten)) return
+                                        uttSampleCounts[localIdx] += bytesWritten / FRAME_BYTES
+                                    } else if (!request.hasExplicitPausePolicy && !isFinal) {
+                                        ensureStarted(localIdx)
                                     }
-                                    if (sentenceDone && !finishMapped(localIdx)) {
-                                        return
+                                    if (sentenceDone) {
+                                        val tokens = if (aligned && uttSampleCounts[localIdx] > 0 && alignmentAllowed()) {
+                                            runCatching {
+                                                EngineBridge.nativeBatchStreamTakeAlignmentTokens(
+                                                    batchHandle, localIdx, PackedAlignmentEncoder.MAX_TOKEN_INTS,
+                                                )
+                                            }.getOrNull()
+                                        } else null
+                                        if (isSessionStopped(session) || !finishMapped(localIdx, tokens)) return
                                     }
                                 }
 
@@ -825,15 +849,19 @@ class BellbirdEngineService : Service() {
                         supportsStyle,
                         BatchStreamLimits.MAX_SPEECH_RATE,
                     )
-                    val uttStartSample = totalSamplesWritten
-                    safeCallback {
-                        callback.onUtteranceStarted(
-                            session.sessionId,
-                            currentItem.utteranceId,
-                            currentItem.token,
-                            uttStartSample,
-                        )
+                    var uttStartSample = -1L
+                    fun startSingle() {
+                        uttStartSample = writer.totalSamplesWritten
+                        safeCallback {
+                            callback.onUtteranceStarted(
+                                session.sessionId,
+                                currentItem.utteranceId,
+                                currentItem.token,
+                                uttStartSample,
+                            )
+                        }
                     }
+                    if (!request.hasExplicitPausePolicy) startSingle()
 
                     val rawToken = EngineBridge.nativeCancelTokenNew()
                     if (!session.cancelToken.install(rawToken)) {
@@ -841,6 +869,7 @@ class BellbirdEngineService : Service() {
                     }
                     var streamHandle = 0L
                     var uttSamples = 0L
+                    val payload: IntArray
                     val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.SAMPLE_RATE) else null
 
                     try {
@@ -868,6 +897,12 @@ class BellbirdEngineService : Service() {
                             return
                         }
 
+                        val aligned = alignmentAllowed() && runCatching {
+                            EngineBridge.nativeStreamEnableAlignment(
+                                streamHandle, currentItem.rawText, currentItem.leadingTrimUtf16,
+                            ) == EngineBridge.STATUS_OK
+                        }.getOrDefault(false)
+
                         while (!isSessionStopped(session)) {
                             val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
                             if (readStatus == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
@@ -887,21 +922,28 @@ class BellbirdEngineService : Service() {
                             val bytesWritten = metaBuf[0]
                             val isFinal = metaBuf[1] != 0
                             if (bytesWritten > 0) {
+                                if (uttStartSample < 0L) {
+                                    if (!writer.beforeFirstPcm()) return
+                                    startSingle()
+                                }
                                 directBuf.position(0)
                                 directBuf.get(pcmBytes, 0, bytesWritten)
                                 scanner?.feed(pcmBytes, 0, bytesWritten)
-                                try {
-                                    pipeOut.write(pcmBytes, 0, bytesWritten)
-                                } catch (_: IOException) {
-                                    return
-                                }
-                                val chunkSamples = (bytesWritten / FRAME_BYTES).toLong()
-                                uttSamples += chunkSamples
-                                totalSamplesWritten += chunkSamples
-                                session.runway.onSamplesProduced(chunkSamples)
+                                if (!writer.write(pcmBytes, bytesWritten)) return
+                                uttSamples += bytesWritten / FRAME_BYTES
                             }
                             if (isFinal) break
                         }
+                        if (isSessionStopped(session)) return
+                        val tokens = if (aligned && uttSamples > 0 && alignmentAllowed()) {
+                            runCatching {
+                                EngineBridge.nativeStreamTakeAlignmentTokens(
+                                    streamHandle, PackedAlignmentEncoder.MAX_TOKEN_INTS,
+                                )
+                            }.getOrNull()
+                        } else null
+                        val pauses = scanner?.finish() ?: IntArray(0)
+                        payload = PackedAlignmentEncoder.encode(pauses, tokens, currentItem.rawText.length, uttSamples)
                     } finally {
                         if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                         session.cancelToken.release(rawToken)
@@ -909,7 +951,7 @@ class BellbirdEngineService : Service() {
 
                     if (isSessionStopped(session)) return
 
-                    val pauses = scanner?.finish() ?: IntArray(0)
+                    if (uttStartSample < 0L) startSingle() // zero-frame synthesis
                     safeCallback {
                         callback.onUtteranceMapped(
                             session.sessionId,
@@ -917,22 +959,14 @@ class BellbirdEngineService : Service() {
                             currentItem.token,
                             uttStartSample,
                             uttSamples,
-                            pauses,
+                            payload,
                         )
                     }
-
-                    if (interItemSilence != null && itemIdx < resolvedItems.lastIndex && uttSamples > 0L) {
-                        try {
-                            pipeOut.write(interItemSilence)
-                            totalSamplesWritten += pauseSamples
-                            session.runway.onSamplesProduced(pauseSamples)
-                        } catch (_: IOException) {
-                            return
-                        }
-                    }
+                    if (!writer.afterMapped(itemIdx, uttSamples)) return
                     itemIdx++
                 }
 
+                totalSamplesWritten = writer.totalSamplesWritten
                 try {
                     pipeOut.flush()
                 } catch (_: IOException) {

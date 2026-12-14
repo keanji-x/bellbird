@@ -435,6 +435,23 @@ object EngineBridge {
         outMeta: IntArray,
     ): Int
 
+    // Reader thread only. Enable before the first read and take before freeing the handle.
+    @JvmStatic
+    external fun nativeStreamEnableAlignment(streamPtr: Long, rawText: String, leadingTrimUtf16: Int): Int
+
+    @JvmStatic
+    external fun nativeStreamTakeAlignmentTokens(streamPtr: Long, cap: Int): IntArray?
+
+    @JvmStatic
+    external fun nativeBatchStreamEnableAlignment(
+        batchStreamPtr: Long,
+        rawTexts: Array<String>,
+        leadingTrimsUtf16: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeBatchStreamTakeAlignmentTokens(batchStreamPtr: Long, localIdx: Int, cap: Int): IntArray?
+
     @JvmStatic
     external fun nativeBatchStreamFree(batchStreamPtr: Long)
 

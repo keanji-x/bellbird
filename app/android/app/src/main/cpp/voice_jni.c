@@ -102,7 +102,7 @@ static jstring utf8_to_jstring(JNIEnv* env, const char* utf8) {
 // with spaces and lone surrogates are replaced with U+FFFD.
 static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
     jsize len = (*env)->GetStringLength(env, jstr);
-    if (len < 0) {
+    if ((*env)->ExceptionCheck(env) || len < 0) {
         return NULL;
     }
     if (len == 0) {
@@ -250,6 +250,105 @@ extern VoiceStatus bellbird_batch_read_pcm_into(
     BellbirdBatchChunkMeta* out_meta
 );
 extern void bellbird_batch_stream_free(VoiceBatchStreamHandle* handle);
+
+// Private single-reader taps, paired with voice-service/src/ffi.rs.
+#define ALIGNMENT_WORD_DSP 1
+#define MAX_ALIGNMENT_INTS (384 * 3)
+#define MAX_ALIGNMENT_OWNERS 4
+
+extern VoiceStatus bellbird_stream_enable_alignment(
+    VoiceStreamHandle*, const char*, uint32_t, uint8_t);
+extern VoiceStatus bellbird_batch_stream_enable_alignment(
+    VoiceBatchStreamHandle*, const char* const*, const uint32_t*, size_t, uint8_t);
+extern int32_t bellbird_stream_take_alignment_tokens(VoiceStreamHandle*, int32_t*, size_t);
+extern int32_t bellbird_batch_stream_take_alignment_tokens(
+    VoiceBatchStreamHandle*, uint32_t, int32_t*, size_t);
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeStreamEnableAlignment(
+    JNIEnv* env, jclass clazz, jlong ptr, jstring raw, jint trim
+) {
+    (void)clazz;
+    if (!ptr || !raw || trim < 0 || (*env)->ExceptionCheck(env)) return VOICE_ERR_INVALID_ARG;
+    char* text = jstring_to_utf8(env, raw);
+    VoiceStatus status = VOICE_ERR_INVALID_ARG;
+    if (!(*env)->ExceptionCheck(env) && text) {
+        status = bellbird_stream_enable_alignment(
+            (VoiceStreamHandle*)(uintptr_t)ptr, text, (uint32_t)trim, ALIGNMENT_WORD_DSP);
+    }
+    free(text);
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeBatchStreamEnableAlignment(
+    JNIEnv* env, jclass clazz, jlong ptr, jobjectArray raw, jintArray leading
+) {
+    (void)clazz;
+    if (!ptr || !raw || !leading || (*env)->ExceptionCheck(env)) return VOICE_ERR_INVALID_ARG;
+    jsize count = (*env)->GetArrayLength(env, raw);
+    if ((*env)->ExceptionCheck(env) || count < 1 || count > MAX_ALIGNMENT_OWNERS) {
+        return VOICE_ERR_INVALID_ARG;
+    }
+    jsize trim_count = (*env)->GetArrayLength(env, leading);
+    if ((*env)->ExceptionCheck(env) || trim_count != count) return VOICE_ERR_INVALID_ARG;
+    jint values[MAX_ALIGNMENT_OWNERS];
+    (*env)->GetIntArrayRegion(env, leading, 0, count, values);
+    if ((*env)->ExceptionCheck(env)) return VOICE_ERR_INVALID_ARG;
+
+    char* texts[MAX_ALIGNMENT_OWNERS] = {0};
+    uint32_t trims[MAX_ALIGNMENT_OWNERS];
+    VoiceStatus status = VOICE_ERR_INVALID_ARG;
+    for (jsize i = 0; i < count; ++i) {
+        if (values[i] < 0) goto cleanup;
+        trims[i] = (uint32_t)values[i];
+        jstring item = (jstring)(*env)->GetObjectArrayElement(env, raw, i);
+        if ((*env)->ExceptionCheck(env) || !item) goto cleanup;
+        texts[i] = jstring_to_utf8(env, item);
+        (*env)->DeleteLocalRef(env, item);
+        if ((*env)->ExceptionCheck(env) || !texts[i]) goto cleanup;
+    }
+    status = bellbird_batch_stream_enable_alignment(
+        (VoiceBatchStreamHandle*)(uintptr_t)ptr, (const char* const*)texts,
+        trims, (size_t)count, ALIGNMENT_WORD_DSP);
+cleanup:
+    for (jsize i = 0; i < count; ++i) free(texts[i]);
+    return (jint)status;
+}
+
+// Rust writes only into this call's stack buffer. Return an exact-size JVM copy.
+static jintArray take_alignment_tokens(JNIEnv* env, jlong ptr, jint owner, jint cap, int batch) {
+    if (!ptr || owner < 0 || owner >= MAX_ALIGNMENT_OWNERS || cap < 3 ||
+        cap > MAX_ALIGNMENT_INTS || (*env)->ExceptionCheck(env)) return NULL;
+    int32_t tokens[MAX_ALIGNMENT_INTS];
+    int32_t size = batch
+        ? bellbird_batch_stream_take_alignment_tokens(
+            (VoiceBatchStreamHandle*)(uintptr_t)ptr, (uint32_t)owner, tokens, (size_t)cap)
+        : bellbird_stream_take_alignment_tokens(
+            (VoiceStreamHandle*)(uintptr_t)ptr, tokens, (size_t)cap);
+    if (size <= 0 || size > cap || size % 3 != 0) return NULL;
+    jintArray result = (*env)->NewIntArray(env, size);
+    if ((*env)->ExceptionCheck(env) || !result) return NULL;
+    (*env)->SetIntArrayRegion(env, result, 0, size, tokens);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    return result;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeStreamTakeAlignmentTokens(
+    JNIEnv* env, jclass clazz, jlong ptr, jint cap
+) {
+    (void)clazz;
+    return take_alignment_tokens(env, ptr, 0, cap, 0);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeBatchStreamTakeAlignmentTokens(
+    JNIEnv* env, jclass clazz, jlong ptr, jint local_idx, jint cap
+) {
+    (void)clazz;
+    return take_alignment_tokens(env, ptr, local_idx, cap, 1);
+}
 
 static void write_out_status(JNIEnv* env, jintArray j_out_status, VoiceStatus status) {
     write_status(env, j_out_status, status);
