@@ -172,6 +172,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
+name = "voice-align"
+version = "0.1.0"
+
+[[package]]
 name = "voice-cli"
 version = "0.1.0"
 dependencies = [
@@ -209,6 +213,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "unicode-segmentation",
+ "voice-align",
  "voice-contract",
  "voice-hal",
 ]
@@ -229,6 +234,8 @@ dependencies = [
 name = "voice-service"
 version = "0.1.0"
 dependencies = [
+ "unicode-segmentation",
+ "voice-align",
  "voice-contract",
  "voice-hal",
  "voice-models",

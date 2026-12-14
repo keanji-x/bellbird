@@ -15,7 +15,7 @@ pub mod qwen3_tts;
 pub mod ref_audio;
 pub mod runtime;
 pub mod style;
-mod text_frontend;
+pub mod text_frontend;
 pub mod voice_store;
 pub mod voxcpm15;
 

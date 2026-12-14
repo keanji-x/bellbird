@@ -3696,6 +3696,15 @@ fn plan_batch_segments(sentences: &[String]) -> PlannedBatch {
     PlannedBatch { segments }
 }
 
+/// Replay exactly the same owner-local cuts for optional reader-side alignment.
+pub(crate) fn batch_alignment_segments(raw: &str) -> Vec<String> {
+    plan_batch_segments(&[raw.to_owned()])
+        .segments
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect()
+}
+
 pub(crate) enum BatchStreamItem {
     Pcm {
         sentence_idx: u32,

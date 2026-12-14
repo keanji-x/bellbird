@@ -759,6 +759,127 @@ pub unsafe extern "C" fn bellbird_stream_enable_audiobook(
     }
 }
 
+/// Enable the optional single-reader tap before the first read. The raw string
+/// includes any prefix trimmed by the caller. No borrowed data is retained.
+///
+/// # Safety
+/// A non-null handle must be live and exclusively accessed. Non-null text must
+/// point to a NUL-terminated UTF-8 buffer valid for this call.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_stream_enable_alignment(
+    handle: *mut StreamHandle,
+    raw_text_utf8: *const c_char,
+    leading_trim_utf16: u32,
+    mode: u8,
+) -> VoiceStatus {
+    if handle.is_null() || !handle.is_aligned() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    (*handle).alignment.enable(1, mode, false, |_| {
+        if raw_text_utf8.is_null() {
+            return None;
+        }
+        Some((
+            CStr::from_ptr(raw_text_utf8).to_str().ok()?,
+            leading_trim_utf16,
+        ))
+    });
+    VoiceStatus::Ok
+}
+
+/// Enable up to four independent item taps. Invalid metadata silently falls
+/// back to pause-only without changing synthesis.
+///
+/// # Safety
+/// The non-null handle must be live and exclusively accessed. Each non-null
+/// array must contain count readable entries, with NUL-terminated strings.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_batch_stream_enable_alignment(
+    handle: *mut BatchStreamHandle,
+    raw_texts_utf8: *const *const c_char,
+    leading_trims_utf16: *const u32,
+    count: usize,
+    mode: u8,
+) -> VoiceStatus {
+    if handle.is_null() || !handle.is_aligned() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    (*handle).alignment.enable(count, mode, true, |i| {
+        // enable checks the actual owner count and the 1..=4 bound first.
+        if raw_texts_utf8.is_null()
+            || !raw_texts_utf8.is_aligned()
+            || leading_trims_utf16.is_null()
+            || !leading_trims_utf16.is_aligned()
+        {
+            return None;
+        }
+        let text = *raw_texts_utf8.add(i);
+        if text.is_null() {
+            return None;
+        }
+        Some((
+            CStr::from_ptr(text).to_str().ok()?,
+            *leading_trims_utf16.add(i),
+        ))
+    });
+    VoiceStatus::Ok
+}
+
+unsafe fn take_alignment(
+    alignment: &mut crate::ReaderAlignment,
+    index: usize,
+    out: *mut i32,
+    cap: usize,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() || !(3..=voice_align::MAX_TOKEN_INTS).contains(&cap) {
+        return 0;
+    }
+    let tokens = alignment.take(index);
+    if tokens.len() > cap / 3 {
+        return 0;
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        ptr::copy_nonoverlapping(token.packed().as_ptr(), out.add(i * 3), 3);
+    }
+    (tokens.len() * 3) as i32
+}
+
+/// Take packed triples once after the final read, before freeing the stream.
+/// Both capacity and return value are counts of i32, not bytes.
+///
+/// # Safety
+/// A non-null handle must be live and exclusively accessed. A non-null output
+/// buffer must be writable for cap i32 values and must not alias the handle.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_stream_take_alignment_tokens(
+    handle: *mut StreamHandle,
+    out: *mut i32,
+    cap: usize,
+) -> i32 {
+    if handle.is_null() || !handle.is_aligned() {
+        return 0;
+    }
+    take_alignment(&mut (*handle).alignment, 0, out, cap)
+}
+
+/// Take one owner's packed triples once, after its sentence_done read.
+///
+/// # Safety
+/// A non-null handle must be live and exclusively accessed. A non-null output
+/// buffer must be writable for cap i32 values and must not alias the handle.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_batch_stream_take_alignment_tokens(
+    handle: *mut BatchStreamHandle,
+    local_idx: u32,
+    out: *mut i32,
+    cap: usize,
+) -> i32 {
+    if handle.is_null() || !handle.is_aligned() {
+        return 0;
+    }
+    take_alignment(&mut (*handle).alignment, local_idx as usize, out, cap)
+}
+
 /// Pull the next PCM16 chunk from `handle` into caller-owned `out_buf`.
 ///
 /// # Safety
@@ -1042,6 +1163,7 @@ mod tests {
         }
         let mut stream = StreamHandle {
             inner: Box::new(Started),
+            alignment: Default::default(),
         };
         unsafe {
             for handle in [ptr::null_mut(), &mut stream as *mut _] {
@@ -1097,6 +1219,7 @@ mod tests {
         }
         let mut handle = StreamHandle {
             inner: Box::new(Failed),
+            alignment: Default::default(),
         };
         let mut meta = VoiceChunkMeta {
             bytes_written: 9,

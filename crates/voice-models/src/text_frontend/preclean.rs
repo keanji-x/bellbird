@@ -184,7 +184,7 @@ fn maybe_insert_gap_space(mapped: &mut MappedText, next_str: &str, orig_start: u
     };
     let next_norm = normalize_fullwidth_char(next, Some(prev), None);
     if is_non_cjk_alnum(prev) && is_non_cjk_alnum(next_norm) {
-        mapped.push_char(' ', orig_start);
+        mapped.push_synthetic(' ', orig_start);
     }
 }
 
@@ -254,9 +254,9 @@ pub(crate) fn preclean(raw: &str) -> MappedText {
             if let Some(rule_len) = match_horizontal_rule_line(s) {
                 if !mapped.text.is_empty() && !mapped.ends_with_double_newline() {
                     if !mapped.ends_with_newline() {
-                        mapped.push_char('\n', pos);
+                        mapped.push_synthetic('\n', pos);
                     }
-                    mapped.push_char('\n', pos);
+                    mapped.push_synthetic('\n', pos);
                 }
                 pos += rule_len;
                 continue;

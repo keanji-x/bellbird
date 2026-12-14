@@ -1,5 +1,8 @@
 //! Layer 2: Cross-platform Global Singleton Voice Service implementing the 6 frozen APIs.
 
+mod alignment;
+use alignment::ReaderAlignment;
+
 pub mod ffi;
 pub mod prosody;
 
@@ -27,6 +30,7 @@ use voice_models::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
 pub struct StreamHandle {
     inner: Box<dyn PcmStream>,
+    alignment: ReaderAlignment,
 }
 
 /// Maximum number of sentences accepted in a single batched synthesis request.
@@ -37,6 +41,7 @@ pub const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024;
 /// Opaque Pull-mode multi-sentence batched stream handle (`Hybrid B=4` batch streaming).
 pub struct BatchStreamHandle {
     inner: Box<dyn BatchPcmStream>,
+    alignment: ReaderAlignment,
 }
 
 struct EngineState {
@@ -338,6 +343,7 @@ pub fn synthesize_batch_stream(
     }
     let eng = current_engine()?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
+    let alignment = ReaderAlignment::new(&sentences, cancel.clone());
     let stream = eng.pipeline.synthesize_batch_stream(
         sentences,
         voice_id,
@@ -346,7 +352,10 @@ pub fn synthesize_batch_stream(
         cancel,
         thermal,
     )?;
-    Ok(BatchStreamHandle { inner: stream })
+    Ok(BatchStreamHandle {
+        inner: stream,
+        alignment,
+    })
 }
 
 /// Pull the next sentence-scoped PCM16 chunk from a batched synthesis stream.
@@ -354,7 +363,17 @@ pub fn batch_read_pcm_into(
     handle: &mut BatchStreamHandle,
     out_buf: &mut [u8],
 ) -> Result<Option<BatchChunkMeta>, TtsError> {
-    handle.inner.read_pcm_into(out_buf)
+    let result = handle.inner.read_pcm_into(out_buf);
+    match &result {
+        Ok(Some(meta)) if meta.bytes_written > 0 || meta.sentence_done => handle.alignment.read(
+            meta.sentence_index as usize,
+            out_buf.get(..meta.bytes_written as usize),
+            meta.sentence_done,
+        ),
+        Err(_) => handle.alignment.abort(),
+        _ => {} // batch EOF carries a placeholder owner index, never a new sentence
+    }
+    result
 }
 
 /// API #3: Open a non-blocking Pull-mode synthesis stream.
@@ -392,10 +411,14 @@ pub fn synthesize_stream_with_intent(
         ProsodyControlIntent::ManualOverride(_) => None,
         ProsodyControlIntent::FollowSettings { .. } => Some(prosody::service_resolver()),
     };
+    let alignment = ReaderAlignment::new(std::slice::from_ref(&req.text), cancel.clone());
     let stream = eng
         .pipeline
         .synthesize_stream_with_intent(req, intent, resolver, cancel, thermal)?;
-    Ok(StreamHandle { inner: stream })
+    Ok(StreamHandle {
+        inner: stream,
+        alignment,
+    })
 }
 
 /// Open a non-blocking Pull-mode explicit Voice Design preview stream for an unsaved text-only
@@ -410,7 +433,10 @@ pub fn synthesize_voice_design_preview(
     let stream = eng
         .pipeline
         .synthesize_voice_design_preview(req, control_prompt, cancel, thermal)?;
-    Ok(StreamHandle { inner: stream })
+    Ok(StreamHandle {
+        inner: stream,
+        alignment: ReaderAlignment::default(),
+    })
 }
 
 /// API #4: Zero-copy Pull into caller-owned buffer (e.g. Android DirectByteBuffer).
@@ -418,7 +444,17 @@ pub fn read_pcm_into(
     handle: &mut StreamHandle,
     out_buf: &mut [u8],
 ) -> Result<Option<ChunkMeta>, TtsError> {
-    handle.inner.read_pcm_into(out_buf)
+    let result = handle.inner.read_pcm_into(out_buf);
+    match &result {
+        Ok(Some(meta)) => {
+            handle
+                .alignment
+                .read(0, out_buf.get(..meta.bytes_written as usize), meta.is_final)
+        }
+        Ok(None) => handle.alignment.read(0, Some(&[]), true),
+        Err(_) => handle.alignment.abort(),
+    }
+    result
 }
 
 /// API #5: Trigger atomic cancellation (< 20ms latency target).

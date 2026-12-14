@@ -70,6 +70,7 @@ pub use local_modules::{
     sinusoidal_pos_emb, solve_cfm_euler_cfg, MAX_DIFFUSION_STEPS,
 };
 pub(crate) use local_modules::solve_cfm_euler_cfg_guarded;
+pub(crate) use pipeline::batch_alignment_segments;
 pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats};
 pub use tokenizer::VoxCpmTokenizer;
 

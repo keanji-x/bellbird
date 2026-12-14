@@ -14,6 +14,8 @@ mock-backend = []
 kleidiai-backend = []
 
 [dependencies]
+unicode-segmentation = "1.14"
+voice-align = { path = "../voice-align" }
 voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
 voice-models = { path = "../voice-models" }

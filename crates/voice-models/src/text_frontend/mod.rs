@@ -11,6 +11,9 @@
 //! 3. `finalize_spoken` (`prosody.rs`): NFC normalization, inline Markdown unwrapping, 4-tier pause
 //!    normalization, asymmetric empty-pair removal, and speakable-content guard.
 
+mod alignment;
+pub use alignment::plan_alignment_for_spoken;
+
 mod emoji;
 mod mapping;
 mod markup;
@@ -140,6 +143,10 @@ fn match_atomic_punct_run(s: &str) -> Option<(usize, PunctRunKind)> {
 }
 
 pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
+    split_impl(raw_text, None)
+}
+
+fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<Sentence> {
     let mapped = preclean(raw_text);
     let text = mapped.text.as_str();
     let mut out = Vec::new();
@@ -147,9 +154,15 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
     let (mut start, mut pos, mut count, mut line_chars) = (0usize, 0usize, 0usize, 0usize);
     let chinese = text.chars().any(is_cjk);
 
-    let emit = |out: &mut Vec<Sentence>, buf: &mut String, mapped_start: usize, mapped_end: usize| {
+    let emit = |out: &mut Vec<Sentence>,
+                buf: &mut String,
+                mapped_start: usize,
+                mapped_end: usize,
+                trace: Option<&mut alignment::Trace>| {
         let spoken = finalize_spoken(buf);
-        if !spoken.is_empty() {
+        if let Some(trace) = trace {
+            trace.emit(buf, &spoken);
+        } else if !spoken.is_empty() {
             let raw_start = if mapped_start == 0 {
                 0
             } else {
@@ -171,7 +184,7 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
         if let Some(blank_len) = match_blank_line_run(s) {
             pos += blank_len;
             if !buf.is_empty() {
-                emit(&mut out, &mut buf, start, pos);
+                emit(&mut out, &mut buf, start, pos, trace.as_deref_mut());
                 count = 0;
             }
             line_chars = 0;
@@ -230,7 +243,7 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
 
         // A protected token or atomic punctuation run can exceed the soft limit; never cut mid-token.
         if count > 0 && count + width > 64 {
-            emit(&mut out, &mut buf, start, pos);
+            emit(&mut out, &mut buf, start, pos, trace.as_deref_mut());
             start = pos;
             count = 0;
         }
@@ -242,6 +255,14 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
                 text[pos + len..].trim_start_matches(' ').chars().next(),
             );
 
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.record(
+                &mapped,
+                pos,
+                &s[..len],
+                reading.as_ref().map(|(_, s)| s.as_str()),
+            );
+        }
         if let Some((_, spoken)) = reading {
             buf.push_str(&spoken);
         } else {
@@ -262,16 +283,23 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
             || (count >= 10 && (is_terminal_run || split_on_nl))
             || (count >= 42 && (matches!(c, '，' | ',' | '：' | ':') || is_pause_run))
         {
-            while let Some(close) = text[pos..].chars().next().filter(|&ch| is_closing_punct(ch)) {
+            while let Some(close) = text[pos..]
+                .chars()
+                .next()
+                .filter(|&ch| is_closing_punct(ch))
+            {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.record(&mapped, pos, &text[pos..pos + close.len_utf8()], None);
+                }
                 buf.push(close);
                 pos += close.len_utf8();
                 line_chars += 1;
             }
-            emit(&mut out, &mut buf, start, pos);
+            emit(&mut out, &mut buf, start, pos, trace.as_deref_mut());
             start = pos;
             count = 0;
         }
     }
-    emit(&mut out, &mut buf, start, pos);
+    emit(&mut out, &mut buf, start, pos, trace);
     out
 }
