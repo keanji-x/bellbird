@@ -49,6 +49,29 @@ fn four_bands_and_irregular_syllables_are_chunk_invariant() {
     }
 }
 
+fn voiced_pcm(samples: usize) -> Vec<u8> {
+    (0..samples)
+        .flat_map(|i| {
+            let x = (i as f32 * std::f32::consts::TAU * 440. / 24000.).sin();
+            ((x * 16000.) as i16).to_le_bytes()
+        })
+        .collect()
+}
+
+#[test]
+fn silence_and_low_level_noise_fall_back_to_pauses() {
+    for amplitude in [0i16, 32] {
+        let mut c = ItemAlignmentCollector::new(plan(3)).unwrap();
+        let pcm = (0..HOP * 80 + 17)
+            .flat_map(|i| if i % 2 == 0 { amplitude } else { -amplitude }.to_le_bytes())
+            .collect::<Vec<_>>();
+        for chunk in pcm.chunks(126) {
+            c.feed_pcm16_le(chunk);
+        }
+        assert!(c.finish(|| false).is_empty());
+    }
+}
+
 #[test]
 fn invalid_or_cancelled_never_returns_a_partial_list() {
     assert!(ItemAlignmentCollector::new(plan(385)).is_none());
@@ -62,7 +85,7 @@ fn invalid_or_cancelled_never_returns_a_partial_list() {
         assert!(c.finish(|| false).is_empty());
     }
     let mut c = ItemAlignmentCollector::new(plan(12)).unwrap();
-    c.feed_pcm16_le(&vec![0; HOP * 240]);
+    c.feed_pcm16_le(&voiced_pcm(HOP * 120));
     let mut calls = 0;
     assert!(c
         .finish(|| {
@@ -84,7 +107,7 @@ fn exact_cap_and_signed_span_bits() {
         clause_start: false,
     });
     let mut c = ItemAlignmentCollector::new(p).unwrap();
-    c.feed_pcm16_le(&vec![0; 2 * MAX_HOPS * HOP]);
+    c.feed_pcm16_le(&voiced_pcm(MAX_HOPS * HOP));
     assert_eq!(c.odf.len(), MAX_HOPS);
     assert_eq!(
         c.finish(|| false)[0].packed(),
@@ -95,7 +118,7 @@ fn exact_cap_and_signed_span_bits() {
 #[test]
 fn final_partial_hop_keeps_exact_sample_count() {
     let mut c = ItemAlignmentCollector::new(plan(1)).unwrap();
-    c.feed_pcm16_le(&[0; 22]);
+    c.feed_pcm16_le(&voiced_pcm(11));
     c.feed_pcm16_le(&[]);
     assert_eq!(c.finish(|| false)[0].end_frame, 11);
 }

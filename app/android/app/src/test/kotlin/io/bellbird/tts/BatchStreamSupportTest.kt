@@ -210,7 +210,7 @@ class BatchStreamSupportTest {
         stylePresetId: String = "",
         controlPrompt: String = "",
         batchMode: String = "auto",
-        interItemPauseMs: Int = 0,
+        interItemPauseMs: Long = 0L,
         detectPauses: Boolean = false,
     ) = RawBatchRequest(
         sessionId = "s1",
@@ -772,17 +772,17 @@ class BatchStreamSupportTest {
         val writer = SlicePcmWriter(request, output, runway, 24_000)
         assertEquals(request.items.size, frames.size)
         val starts = frames.mapIndexed { i, count ->
-            if (count > 0) assertTrue(writer.beforeFirstPcm())
+            if (count > 0) writer.beforeFirstPcm()
             val start = writer.totalSamplesWritten
             if (count > 0) {
-                assertTrue(writer.write(byteArrayOf(1, 1), 2))
+                writer.write(byteArrayOf(1, 1), 2)
                 if (count > 1) {
                     val tail = ByteArray((count - 1) * 2) { 1 }
-                    assertTrue(writer.write(tail, tail.size))
+                    writer.write(tail, tail.size)
                 }
             }
             assertEquals(count.toLong(), writer.totalSamplesWritten - start)
-            assertTrue(writer.afterMapped(i, count.toLong()))
+            writer.afterMapped(i, count.toLong())
             assertEquals(writer.totalSamplesWritten, runway.producedSamples())
             assertEquals(writer.totalSamplesWritten * 2L, output.size().toLong())
             start
@@ -852,15 +852,138 @@ class BatchStreamSupportTest {
     }
 
     @Test
-    fun failedSilenceWriteDoesNotAdvanceRunwayOrStart() {
-        val broken = object : OutputStream() {
-            override fun write(b: Int) { throw IOException("closed") }
+    fun interItemPauseClampsBeforeNarrowingAndIsInherited() {
+        for ((raw, expected) in listOf(
+            Long.MIN_VALUE to 0, -2147483649L to 0, 0L to 0, 320L to 320,
+            2001L to 2000, 2147483648L to 2000, Long.MAX_VALUE to 2000,
+        )) {
+            val request = validate(baseRawRequest(interItemPauseMs = raw).copy(leadingPauseMs = 0))
+            assertEquals(expected, request.interItemPauseMs)
+            assertEquals(expected, request.effectivePauseMs(request.items.single()))
+        }
+    }
+
+    private enum class Failure { LEADING, PCM, LEGACY_PAUSE, FLUSH, CLOSE, NONE }
+    private enum class Stop { ACTIVE, CANCELLED, REPLACED }
+
+    @Test
+    fun pipeFailuresAndCancellationAreTerminalForBothStreamSizes() {
+        for (owners in listOf(1, 4)) {
+            for (failure in Failure.entries) {
+                for (stop in Stop.entries) {
+                    checkPipe(owners, failure, stop)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nativeReadErrorReturnsThroughBothCleanupScopesWithoutAnotherCallback() {
+        val events = mutableListOf<String>()
+        val guard = SafeCancelToken(cancelFn = {}, freeFn = { events.add("token") })
+        val pipe = object : OutputStream() {
+            override fun write(b: Int) = error("unexpected write")
+            override fun close() {
+                events.add("close")
+                throw IOException("close")
+            }
+        }
+        val writer = SlicePcmWriter(validate(baseRawRequest()), pipe, PlaybackRunwayTracker(), 24_000)
+        fun runSession() {
+            writer.stream(
+                isStopped = { false },
+                onError = { _, _ -> events.add("pipe error") },
+                onCompleted = { events.add("completed") },
+            ) {
+                guard.useStream<Unit>(91L, open = { 1L }, free = { events.add("stream") }) {
+                    events.add("native error")
+                    return
+                }
+            }
+        }
+        runSession()
+        assertEquals(listOf("native error", "stream", "token", "close"), events)
+    }
+
+    private fun checkPipe(owners: Int, failure: Failure, stop: Stop) {
+        val case = "owners=$owners, failure=$failure, stop=$stop"
+        val events = mutableListOf<String>()
+        val freed = mutableListOf<Long>()
+        val guard = SafeCancelToken(cancelFn = {}, freeFn = { freed.add(it) })
+        var replaced = false
+        fun stopIfRequested() {
+            when (stop) {
+                Stop.CANCELLED -> guard.cancel()
+                Stop.REPLACED -> replaced = true
+                Stop.ACTIVE -> Unit
+            }
+        }
+
+        val legacy = failure == Failure.LEGACY_PAUSE
+        val raw = baseRawRequest(
+            items = List(maxOf(2, owners)) { RawBatchItem(it, "", "甲", "") },
+            batchMode = if (owners == 1) "low_latency" else "batch4",
+            interItemPauseMs = 1,
+        ).copy(leadingPauseMs = if (legacy) null else 1)
+        val output = object : OutputStream() {
+            var writes = 0
+            override fun write(b: Int) = error("expected block writes")
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writes++
+                if ((failure == Failure.LEADING && writes == 1) ||
+                    (failure == Failure.PCM && writes == 3) || (legacy && len == 48)
+                ) {
+                    stopIfRequested()
+                    throw IOException(failure.name)
+                }
+            }
+
+            override fun flush() {
+                stopIfRequested()
+                if (failure == Failure.FLUSH) throw IOException(failure.name)
+            }
+
+            override fun close() {
+                events.add("close")
+                // A broken pipe can fail again on close.
+                if (failure != Failure.NONE) throw IOException("CLOSE")
+            }
         }
         val runway = PlaybackRunwayTracker()
-        val writer = SlicePcmWriter(validate(baseRawRequest().copy(leadingPauseMs = 1)), broken, runway, 24_000)
-        assertFalse(writer.beforeFirstPcm())
-        assertEquals(0L, writer.totalSamplesWritten)
-        assertEquals(0L, runway.producedSamples())
+        val writer = SlicePcmWriter(validate(raw), output, runway, 24_000)
+        writer.stream(
+            isStopped = { guard.isCancelled() || replaced },
+            onError = { code, error -> events.add("error:$code:${error.message}") },
+            onCompleted = { events.add("completed:$it") },
+        ) {
+            guard.useStream(token = 91L, open = { owners.toLong() }, free = { freed.add(it) }) {
+                repeat(owners) { index ->
+                    writer.beforeFirstPcm()
+                    writer.write(byteArrayOf(1, 1), 2)
+                    writer.write(byteArrayOf(2, 2), 2)
+                    // B=4 maps each owner before releasing the batch handle.
+                    if (owners == 4) writer.afterMapped(index, 2L)
+                }
+            }
+            if (owners == 1) writer.afterMapped(0, 2L)
+        }
+
+        val samples = when (failure) {
+            Failure.LEADING -> 0L
+            Failure.PCM -> 25L
+            Failure.LEGACY_PAUSE -> 2L
+            else -> owners * 26L
+        }
+        val expected = when {
+            stop != Stop.ACTIVE -> listOf("close")
+            failure == Failure.NONE -> listOf("close", "completed:$samples")
+            failure == Failure.CLOSE -> listOf("close", "error:1005:CLOSE")
+            else -> listOf("error:1005:${failure.name}", "close")
+        }
+        assertEquals(case, expected, events)
+        assertEquals(case, listOf(owners.toLong(), 91L), freed)
+        assertEquals(case, samples, writer.totalSamplesWritten)
+        assertEquals(case, samples, runway.producedSamples())
     }
 
     @Test

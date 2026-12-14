@@ -345,8 +345,7 @@ object EngineBridge {
     @Volatile
     private var lastInitError: String? = null
 
-    @Volatile
-    private var cachedVoices: List<VoiceEntry> = emptyList()
+    private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
 
     @Volatile
     private var cachedBuiltinStylePresets: List<StylePresetEntry>? = null
@@ -944,7 +943,7 @@ object EngineBridge {
                     // Finalize ALL published engine metadata BEFORE releasing `@Volatile initialized = true`.
                     activeModelName = modelName
                     lastInitError = null
-                    cachedVoices = parseVoicesJson(nativeListVoicesJson())
+                    cachedVoices.refresh()
                     registerThermalObserver(appCtx)
                     if (source.sourceKey.isNotEmpty()) {
                         VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
@@ -1018,7 +1017,7 @@ object EngineBridge {
     )
 
     /** Non-blocking voice list snapshot safe for Binder threads. */
-    fun listCachedVoices(): List<VoiceEntry> = cachedVoices
+    fun listCachedVoices(): List<VoiceEntry> = cachedVoices.snapshot
 
     /** Non-blocking HTP active check reflecting actual runtime execution profile & poison state. */
     fun isHtpActiveIfInitialized(): Boolean = initialized && nativeIsHtpActive()
@@ -1110,6 +1109,7 @@ object EngineBridge {
             outStatus = outStatus,
         )
         val status = outStatus[0]
+        cachedVoices.afterMutation(status)
         if (status != STATUS_OK || rawJson.isNullOrBlank()) {
             val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
             return VoiceOperationResult(
@@ -1181,6 +1181,7 @@ object EngineBridge {
             outStatus = outStatus,
         )
         val status = outStatus[0]
+        cachedVoices.afterMutation(status)
         if (status != STATUS_OK || rawJson.isNullOrBlank()) {
             val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
             return VoiceOperationResult(
@@ -1279,8 +1280,9 @@ object EngineBridge {
         val cleanId = voiceId.trim()
         if (cleanId.isEmpty()) return STATUS_ERR_INVALID_ARG
         val status = nativeDeleteCustomVoice(cleanId)
+        cachedVoices.afterMutation(status)
         if (status == STATUS_OK && VoicePreferences.getDefaultVoiceId(context) == cleanId) {
-            val fallback = listVoices(context).firstOrNull()?.voiceId
+            val fallback = cachedVoices.snapshot.firstOrNull()?.voiceId
             if (!fallback.isNullOrBlank()) {
                 VoicePreferences.setDefaultVoiceId(context, fallback)
             }
@@ -1312,6 +1314,7 @@ object EngineBridge {
         val outStatus = IntArray(1)
         val rawJson = nativeRenameCustomVoice(cleanId, cleanName, outStatus)
         val status = outStatus[0]
+        cachedVoices.afterMutation(status)
         if (status != STATUS_OK || rawJson.isNullOrBlank()) {
             val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
             return VoiceOperationResult(
@@ -1425,7 +1428,7 @@ object EngineBridge {
         return nativeListVoicesJson()
     }
 
-    private fun parseVoicesJson(raw: String): List<VoiceEntry> {
+    private fun parseVoicesJson(raw: String): List<VoiceEntry>? {
         val result = mutableListOf<VoiceEntry>()
         try {
             val arr = JSONArray(raw)
@@ -1442,17 +1445,14 @@ object EngineBridge {
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse voices JSON: ${e.message}")
+            return null
         }
-        return result.toList()
+        return result
     }
 
     fun listVoices(context: Context): List<VoiceEntry> {
-        val raw = listVoicesJson(context)
-        val parsed = parseVoicesJson(raw)
-        if (parsed.isNotEmpty()) {
-            cachedVoices = parsed
-        }
-        return parsed
+        if (!ensureInitialized(context)) return emptyList()
+        return cachedVoices.refresh()
     }
 
     private fun registerThermalObserver(context: Context) {

@@ -149,6 +149,26 @@ internal class SafeCancelToken(
     }
 }
 
+/** The reader owns both handles until a normal return, cancellation or pipe failure. */
+internal inline fun <T : Any> SafeCancelToken.useStream(
+    token: Long,
+    open: () -> Long,
+    free: (Long) -> Unit,
+    read: (Long) -> T,
+): T? {
+    if (!install(token)) return null
+    try {
+        val handle = open()
+        try {
+            return read(handle)
+        } finally {
+            if (handle != 0L) free(handle)
+        }
+    } finally {
+        release(token)
+    }
+}
+
 /**
  * Computes real remaining playback runway in wall-clock seconds:
  * - When the client explicitly reports progress via `IBellbirdSession.reportPlaybackProgress`,
@@ -335,7 +355,7 @@ internal data class RawBatchRequest(
     val speechRate: Double,
     val stylePresetId: String,
     val controlPrompt: String,
-    val interItemPauseMs: Int,
+    val interItemPauseMs: Long,
     val detectPauses: Boolean,
     val batchMode: String,
     val legacyPreferBatch4: Boolean?,
@@ -642,7 +662,8 @@ internal object BatchStreamValidator {
                 sessionId = raw.sessionId,
                 voiceId = effectiveVoiceId,
                 speechRate = clampedRate,
-                interItemPauseMs = raw.interItemPauseMs.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
+                interItemPauseMs = raw.interItemPauseMs
+                    .coerceIn(0L, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS.toLong()).toInt(),
                 detectPauses = raw.detectPauses,
                 batchMode = batchMode,
                 warmupVoiceFirst = raw.warmupVoiceFirst,
@@ -731,38 +752,66 @@ internal class SlicePcmWriter(
     var totalSamplesWritten = 0L
         private set
 
-    fun beforeFirstPcm(): Boolean {
-        if (!writeSilence(pendingPauseMs)) return false
-        pendingPauseMs = 0
-        return true
+    // Report write/flush failures before EOF. A second failure on close must
+    // never replace the original error or duplicate a native terminal callback.
+    inline fun stream(
+        isStopped: () -> Boolean,
+        onError: (Int, IOException) -> Unit,
+        onCompleted: (Long) -> Unit,
+        produce: () -> Unit,
+    ) {
+        val closeError: IOException?
+        try {
+            produce()
+            output.flush()
+        } catch (e: IOException) {
+            if (!isStopped()) onError(BatchStreamLimits.ERR_STREAM_READ_FAILED, e)
+            return
+        } finally {
+            closeError = closePipe()
+        }
+        // Reached only after normal production and flush, never a native early return.
+        if (isStopped()) return
+        if (closeError != null) {
+            onError(BatchStreamLimits.ERR_STREAM_READ_FAILED, closeError)
+        } else {
+            onCompleted(totalSamplesWritten)
+        }
     }
 
-    fun afterMapped(index: Int, speechSamples: Long): Boolean {
-        if (speechSamples <= 0L) return true
+    private fun closePipe(): IOException? = try {
+        output.close()
+        null
+    } catch (e: IOException) {
+        e
+    }
+
+    fun beforeFirstPcm() {
+        writeSilence(pendingPauseMs)
+        pendingPauseMs = 0
+    }
+
+    fun afterMapped(index: Int, speechSamples: Long) {
+        if (speechSamples <= 0L) return
         if (request.hasExplicitPausePolicy) {
             pendingPauseMs = request.effectivePauseMs(request.items[index])
-            return true
+        } else if (index != request.items.lastIndex) {
+            writeSilence(request.interItemPauseMs)
         }
-        return index == request.items.lastIndex || writeSilence(request.interItemPauseMs)
     }
 
-    private fun writeSilence(ms: Int): Boolean {
-        if (ms == 0) return true
+    private fun writeSilence(ms: Int) {
+        if (ms == 0) return
         val bytes = (sampleRate * ms / 1000) * RmsPauseScanner.FRAME_BYTES
         if (silence.size < bytes) silence = ByteArray(bytes)
-        return write(silence, bytes)
+        write(silence, bytes)
     }
 
-    fun write(pcm: ByteArray, length: Int): Boolean {
-        try {
-            output.write(pcm, 0, length)
-        } catch (_: IOException) {
-            return false
-        }
+    fun write(pcm: ByteArray, length: Int) {
+        output.write(pcm, 0, length)
         val samples = (length / RmsPauseScanner.FRAME_BYTES).toLong()
         totalSamplesWritten += samples
         runway.onSamplesProduced(samples)
-        return true
     }
 }
 

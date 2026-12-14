@@ -79,6 +79,7 @@ struct Onset {
     low: [f32; 3],
     energy: [f32; 4],
     previous: [f32; 4],
+    has_signal: bool,
 }
 
 impl Onset {
@@ -99,6 +100,11 @@ impl Onset {
     }
 
     fn flush(&mut self) -> f32 {
+        // Require one hop above the noise floor. Reuse the four band energies
+        // before resetting them, including the final zero-padded partial hop.
+        if !self.has_signal && self.energy.iter().sum::<f32>() >= HOP as f32 * 1e-4 {
+            self.has_signal = true;
+        }
         let mut flux = 0.;
         for (energy, prev) in self.energy.iter_mut().zip(&mut self.previous) {
             // Floor near -50 dBFS keeps quantization noise from creating onsets.
@@ -154,6 +160,10 @@ impl ItemAlignmentCollector {
         }
         if !self.samples.is_multiple_of(HOP) {
             self.odf.push(self.onset.flush());
+        }
+        // Without acoustic evidence the duration prior alone fabricates tokens.
+        if !self.onset.has_signal {
+            return Vec::new();
         }
         let start = Instant::now();
         let mut stop = || cancelled() || start.elapsed() > Duration::from_millis(15);
