@@ -332,7 +332,7 @@ def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
         encoding="utf-8",
     )
 
-    # 2. Prepare miniature .qtts + accel bundle + manifest + .bbvoice anchor
+    # 2. Prepare miniature .qtts + accel bundle + manifest + .wav voice anchor
     fp = "0123456789abcdef0123456789abcdef"
     qtts_path = tmp_path / "voxcpm2_mini.qtts"
     _make_fake_qtts(qtts_path, fp, encoder_stripped=False, arch="voxcpm2")
@@ -361,7 +361,9 @@ def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
 
     voices_dir = tmp_path / "voices"
     voices_dir.mkdir()
-    (voices_dir / "voxcpm_default.bbvoice").write_bytes(b"BBVC0001_DUMMY_ANCHOR")
+    (voices_dir / "voxcpm_default.wav").write_bytes(b"RIFF_DUMMY_ANCHOR_WAV")
+    (voices_dir / "custom_private_00.wav").write_bytes(b"PRIVATE_USER_CLONE")
+    (voices_dir / "my_recording.wav").write_bytes(b"PRIVATE_RECORDING")
 
     # 3. Build real signed Companion ModelPack APK
     out_apk = tmp_path / "out" / "Bellbird-ModelPack-voxcpm2-npu-v79-v1.0.0-test.apk"
@@ -393,7 +395,9 @@ def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
         assert qtts_info.compress_type == zipfile.ZIP_STORED
         assert "assets/accel/qnn/accel_bundle_manifest.json" in zf.namelist()
         assert "assets/accel/qnn/voxcpm2.locdit.b1.ctx.onnx" in zf.namelist()
-        assert "assets/voices/voxcpm_default.bbvoice" in zf.namelist()
+        assert "assets/voices/voxcpm_default.wav" in zf.namelist()
+        assert "assets/voices/custom_private_00.wav" not in zf.namelist()
+        assert "assets/voices/my_recording.wav" not in zf.namelist()
         assert not any(name.endswith(".dex") for name in zf.namelist())
 
     # 5. Explicitly verify zipalign, apksigner, aapt2 permissions, and aapt2 xmltree
@@ -577,7 +581,7 @@ def test_core_apk_zip_contamination_gate_and_query_all_packages_denial(tmp_path:
         "assets/VOXCPM2.QTTS",
         "assets/accel/qnn/voxcpm2.locdit.b1.ctx.onnx",
         "assets/HTP/voxcpm2.locdit.b1.ctx.onnx",
-        "assets/voices/voxcpm_default.bbvoice",
+        "assets/voices/voxcpm_default.wav",
         "assets/prosody/director.qtts.bin",
     ):
         bad_apk = _make_zip(

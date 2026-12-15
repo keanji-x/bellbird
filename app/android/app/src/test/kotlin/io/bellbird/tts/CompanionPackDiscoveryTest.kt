@@ -442,27 +442,44 @@ class CompanionPackDiscoveryTest {
         }
     }
 
-    private fun buildValidBbvoice(voiceId: String, fillByte: Byte): ByteArray {
+    private fun buildValidAnchorWav(voiceId: String, fillByte: Byte): ByteArray {
         val metaJson =
-            """{"voice_id":"$voiceId","display_name":"$voiceId","language_tag":"zh-CN","preview_text":"test","created_at_ms":1700000000000}"""
+            """{"schema_version":1,"origin":"Bundled","voice_id":"$voiceId","display_name":"$voiceId","language_tag":"zh-CN","preview_text":"test","created_at_ms":1700000000000}"""
                 .toByteArray(Charsets.UTF_8)
-        val latentBytes = ByteArray(2 * 4 * 64 * 2) { fillByte }
-        val payload = ByteArray(metaJson.size + latentBytes.size)
-        System.arraycopy(metaJson, 0, payload, 0, metaJson.size)
-        System.arraycopy(latentBytes, 0, payload, metaJson.size, latentBytes.size)
-        val crc = CRC32().apply { update(payload) }.value.toInt()
-        val out = ByteArray(32 + payload.size)
-        val header = ByteBuffer.wrap(out, 0, 32).order(ByteOrder.LITTLE_ENDIAN)
-        "BBVC0001".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
-        header.putInt(8, 1)
-        header.putInt(12, 2)
-        header.putShort(16, 4)
-        header.putShort(18, 64)
-        header.putShort(20, 2)
-        header.putShort(22, 0)
-        header.putInt(24, metaJson.size)
-        header.putInt(28, crc)
-        System.arraycopy(payload, 0, out, 32, payload.size)
+        val pcmBytes = ByteArray(480 * 2) { fillByte }
+        val crcPrefix = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(48_000).putInt(pcmBytes.size).array()
+        val crc = CRC32().apply {
+            update(crcPrefix)
+            update(pcmBytes)
+            update(metaJson)
+        }.value.toInt()
+        val bbanLen = 8 + metaJson.size
+        val bbanPad = bbanLen and 1
+        val riffBodyLen = 4 + 24 + 8 + pcmBytes.size + 8 + bbanLen + bbanPad
+        val out = ByteArray(8 + riffBodyLen)
+        val le = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        "RIFF".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+        le.putInt(4, riffBodyLen)
+        "WAVE".toByteArray(Charsets.US_ASCII).copyInto(out, 8)
+        "fmt ".toByteArray(Charsets.US_ASCII).copyInto(out, 12)
+        le.putInt(16, 16)
+        le.putShort(20, 1)
+        le.putShort(22, 1)
+        le.putInt(24, 48_000)
+        le.putInt(28, 96_000)
+        le.putShort(32, 2)
+        le.putShort(34, 16)
+        "data".toByteArray(Charsets.US_ASCII).copyInto(out, 36)
+        le.putInt(40, pcmBytes.size)
+        pcmBytes.copyInto(out, 44)
+        val bbanOff = 44 + pcmBytes.size
+        "bban".toByteArray(Charsets.US_ASCII).copyInto(out, bbanOff)
+        le.putInt(bbanOff + 4, bbanLen)
+        le.putShort(bbanOff + 8, 1)
+        le.putShort(bbanOff + 10, 0)
+        le.putInt(bbanOff + 12, crc)
+        metaJson.copyInto(out, bbanOff + 16)
         return out
     }
 
@@ -471,9 +488,9 @@ class CompanionPackDiscoveryTest {
         val cache = Files.createTempDirectory("bellbird_anchor_defer_cache_").toFile()
         val voicesDir = Files.createTempDirectory("bellbird_anchor_defer_voices_").toFile()
         try {
-            val anchorName = "voxcpm_default.bbvoice"
-            val packAAnchor = buildValidBbvoice("voxcpm_default", fillByte = 0x11)
-            val packBAnchor = buildValidBbvoice("voxcpm_default", fillByte = 0x22)
+            val anchorName = "voxcpm_default.wav"
+            val packAAnchor = buildValidAnchorWav("voxcpm_default", fillByte = 0x11)
+            val packBAnchor = buildValidAnchorWav("voxcpm_default", fillByte = 0x22)
             val anchorsBySource = mapOf(
                 "companion pack io.bellbird.pack.broken_a" to mapOf(anchorName to packAAnchor),
                 "companion pack io.bellbird.pack.valid_b" to mapOf(anchorName to packBAnchor),
@@ -512,13 +529,13 @@ class CompanionPackDiscoveryTest {
                 sourceKey = "companion:io.bellbird.pack.valid_b:10:1000",
             )
 
-            val seededAnchorFile = File(voicesDir, "anchors/$anchorName")
+            val seededAnchorFile = File(voicesDir, "bundled_anchors/$anchorName")
             val seededFromSources = mutableListOf<String>()
             val outcome = tryInitializeOrderedModelSources(
                 sources = buildOrderedModelSources(null, listOf(packA, packB), null, null),
                 prepareSource = { src -> stageSourceIntoCache(cache, src, "1:100").absolutePath },
                 openModel = { src, _, _ ->
-                    // During openModel of packA and packB, voicesDir/anchors MUST NOT have been polluted by packA!
+                    // During openModel of packA and packB, voicesDir/bundled_anchors MUST NOT have been polluted by packA!
                     assertFalse("failed source A must not pre-seed anchors before init succeeds", seededAnchorFile.exists())
                     if (src === packA) "pack A init failed" else null
                 },
@@ -535,7 +552,7 @@ class CompanionPackDiscoveryTest {
 
             assertNotNull(outcome)
             assertEquals(listOf(packB.sourceLabel), seededFromSources)
-            assertTrue("winning source B must seed anchor into voicesDir/anchors/", seededAnchorFile.isFile)
+            assertTrue("winning source B must seed anchor into voicesDir/bundled_anchors/", seededAnchorFile.isFile)
             assertArrayEquals(packBAnchor, seededAnchorFile.readBytes())
         } finally {
             cache.deleteRecursively()

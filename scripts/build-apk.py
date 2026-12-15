@@ -715,6 +715,24 @@ def _iter_direct_regular_files(directory: Path, *, suffix: Optional[str] = None)
     return out
 
 
+BUILTIN_VOICE_ANCHOR_FILES: Tuple[str, ...] = ("voxcpm_default.wav",)
+
+
+def _collect_builtin_voice_anchors(voices_dir: Path) -> List[Path]:
+    """Collect only explicitly allowlisted built-in anchor WAVs (never sweep arbitrary or custom_*.wav)."""
+    _assert_non_symlink_dir(voices_dir)
+    out: List[Path] = []
+    for name in BUILTIN_VOICE_ANCHOR_FILES:
+        item = voices_dir / name
+        try:
+            os.lstat(item)
+        except FileNotFoundError:
+            continue
+        _assert_direct_regular_file(item)
+        out.append(item)
+    return out
+
+
 def sanitize_model_pack_package_name(profile_id: str) -> str:
     """Convert a profile ID into a valid Android package name `io.bellbird.pack.<slug>`."""
     raw = re.sub(r"[^a-z0-9_]+", "_", profile_id.strip().lower())
@@ -2302,13 +2320,13 @@ def build_model_pack_apk(
             for item in bundle_files:
                 _link_or_copy(item, accel_dst / item.name)
 
-        # 3. Stage optional built-in studio voice anchors under assets/voices/*.bbvoice (direct regular files only)
+        # 3. Stage optional built-in studio voice anchors under assets/voices/ (explicit allowlist only)
         if voices_dir is not None and (voices_dir.exists() or voices_dir.is_symlink()):
-            bbvoices = _iter_direct_regular_files(voices_dir, suffix=".bbvoice")
-            if bbvoices:
+            anchors = _collect_builtin_voice_anchors(voices_dir)
+            if anchors:
                 voices_dst = pack_assets / "voices"
                 voices_dst.mkdir(parents=True, exist_ok=True)
-                for p in bbvoices:
+                for p in anchors:
                     _link_or_copy(p, voices_dst / p.name)
 
         # 4. Stage optional bundled prosody director under assets/prosody/*.qtts.bin
@@ -2709,14 +2727,14 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 staged_files.append(dst_qtts)
 
             if not is_core and plan.voices_dir is not None and (plan.voices_dir.exists() or plan.voices_dir.is_symlink()):
-                bbvoices = _iter_direct_regular_files(plan.voices_dir, suffix=".bbvoice")
-                if bbvoices:
+                anchors = _collect_builtin_voice_anchors(plan.voices_dir)
+                if anchors:
                     voices_dst = assets_dir / "voices"
                     if voices_dst.exists():
                         raise FileExistsError(f"Refusing to overwrite pre-existing {voices_dst}")
                     voices_dst.mkdir(parents=True, exist_ok=True)
                     staged_dirs.append(voices_dst)
-                    for p in bbvoices:
+                    for p in anchors:
                         _link_or_copy(p, voices_dst / p.name)
 
             if plan.bundle_prosody and not is_core:
@@ -2981,7 +2999,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--out-dir", default=None, help="Output directory for signed APK, SHA256SUMS.txt, and build-receipt.json.")
     # Path overrides
     p.add_argument("--model", default=None, help="Override path to packed .qtts model.")
-    p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.bbvoice anchors to bundle.")
+    p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.wav voice anchors to bundle.")
     p.add_argument("--graph-dir", action="append", default=None, help="Override HTP graph directory (repeatable).")
     p.add_argument("--runtime-libs-dir", default=None, help="Override directory containing QNN/ORT arm64-v8a .so files.")
     p.add_argument("--plugin-so", default=None, help="Path to prebuilt ABI v3 plugin .so (with plugin_mode=prebuilt).")

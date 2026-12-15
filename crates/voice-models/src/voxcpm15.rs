@@ -59,6 +59,7 @@ pub mod audio_vae_encoder;
 mod backbone;
 mod local_modules;
 mod pipeline;
+mod voice_cache;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -493,6 +494,7 @@ pub struct VoxCpmVoicePrompt {
     ///
     /// Disk-reloaded `.bbvoice` records always use `false` because `.bbvoice` does not encode
     /// encoder-normalization provenance.
+    #[allow(dead_code)]
     pub(crate) encoder_normalized: bool,
 }
 

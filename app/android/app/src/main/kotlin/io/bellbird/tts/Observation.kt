@@ -12,7 +12,7 @@ internal fun previousBreadcrumb(word: Long): Breadcrumb? {
 }
 
 internal enum class Backend { MISSING, HTP, CPU, FAILED, PLUGIN, UNKNOWN }
-internal enum class Anchor { NONE, BUNDLED, COLD_GEN, CLONED, DESIGNED, UNKNOWN }
+internal enum class Anchor { NONE, BUNDLED, COLD_GEN, CLONED, DESIGNED, UNKNOWN, IMPORTED }
 internal enum class Verdict {
     HEALTHY, SUBGRAPH_ANOMALY, STREAM_BOUNDARY_ARTIFACT, ANCHOR_CONTAMINATED,
     SLOW_OR_FALLBACK, ENGINE_NOT_READY, INCOMPLETE, PCM_ANOMALY, SYNTHESIS_FAILED, ANCHOR_FAILED,

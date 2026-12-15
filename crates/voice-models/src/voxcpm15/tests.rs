@@ -838,12 +838,14 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
     }];
     let custom_id = "custom_0123456789abcdef";
     let custom_voices = std::sync::RwLock::new(vec![crate::voice_store::StoredVoiceMeta {
+        schema_version: crate::voice_store::ANCHOR_SCHEMA_VERSION,
         origin: Default::default(),
         voice_id: custom_id.into(),
         display_name: "设计角色".into(),
         language_tag: "zh-CN".into(),
         preview_text: "测试".into(),
         created_at_ms: 1,
+        transcript: None,
     }]);
 
     let make_prompt = |val: f32| VoxCpmVoicePrompt {
@@ -1038,7 +1040,7 @@ fn assess_anchor_waveform_health_detects_whisper_clipping_buzz_nonfinite_and_hea
 
 #[test]
 fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoiced_or_cancel() {
-    use crate::voice_store::canonicalize_patches_f16;
+    use super::voice_cache::canonicalize_patches_f16;
     use pipeline::refine_preview_captured_patches_with;
 
     let patch_size = 4usize;

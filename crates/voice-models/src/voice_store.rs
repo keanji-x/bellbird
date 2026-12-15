@@ -1,9 +1,10 @@
-//! Crash-safe, CRC32-verified persistence for cloned / custom character voices (`.bbvoice`).
+//! Model-agnostic standard external voice anchor storage (canonical PCM16 WAV + `bban` RIFF chunk).
 //!
-//! Each `.bbvoice` file stores compact `f16` `AudioVAE` latent patches (`<= 32` patches = `~16 KB`)
-//! plus UTF-8 character metadata (`voice_id`, `display_name`, `language_tag`, `preview_text`,
-//! `created_at_ms`). Because only device-independent `AudioVAE` latents are stored on disk,
-//! persisted voices survive app upgrades and seamlessly work across CPU and QNN HTP backends.
+//! Each persisted anchor is a standard playable mono PCM16 RIFF WAVE file (`16 / 24 / 44.1 / 48 kHz`,
+//! `<= 10 s`) with a trailing `bban` metadata chunk (`BBAN_VERSION = 1`, JSON `schema_version = 1`)
+//! protected by an IEEE CRC32 over `(LE32(sample_rate) || LE32(pcm_len) || pcm16le || json)`.
+//! Model-specific features (e.g. VoxCPM2 AudioVAE `f16` latents) live in disposable L2 caches keyed
+//! by [`compute_anchor_content_digest`], never in the durable anchor file.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -13,47 +14,71 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use voice_contract::{TtsError, VoiceInfo};
-use voice_hal::quant::{f16_from_f32_finite, f16_to_f32};
 
-use crate::qtts_format::crc32_ieee;
+use crate::qtts_format::{crc32_ieee, Sha256};
 
-const BBVOICE_MAGIC: &[u8; 8] = b"BBVC0001";
-const BBVOICE_VERSION: u32 = 1;
-const BBVOICE_HEADER_LEN: usize = 32;
-const MAX_META_JSON_BYTES: usize = 16 * 1024;
-/// Maximum number of latent patches persisted in a single `.bbvoice` file.
-pub const MAX_STORED_PATCHES: usize = 64;
-const MAX_PATCH_SIZE: usize = 64;
-const MAX_FEAT_DIM: usize = 1024;
-/// Isolated subdirectory under `voices_dir` for persisted built-in voice anchors.
+/// Binary chunk version for the trailing `bban` RIFF chunk header.
+pub const BBAN_VERSION: u16 = 1;
+/// Manifest JSON schema version embedded inside `bban`.
+pub const ANCHOR_SCHEMA_VERSION: u32 = 1;
+/// Supported canonical mono PCM16 sample rates (Hz).
+pub const SUPPORTED_ANCHOR_SAMPLE_RATES: [u32; 4] = [16_000, 24_000, 44_100, 48_000];
+/// Maximum persisted anchor waveform duration in seconds.
+pub const MAX_ANCHOR_DURATION_SECS: usize = 10;
+/// Hard file size ceiling when reading an anchor WAV from disk (`1.25 MiB`).
+pub const MAX_ANCHOR_WAV_BYTES: usize = 1_310_720;
+/// Maximum UTF-8 JSON metadata length inside a `bban` chunk (`16 KiB`).
+pub const MAX_META_JSON_BYTES: usize = 16 * 1024;
+/// Maximum top-level RIFF chunks accepted before failing fast.
+pub const MAX_RIFF_CHUNKS: usize = 32;
+/// Isolated subdirectory under `voices_dir` for engine cold-generated built-in voice anchors.
 pub const BUILTIN_ANCHORS_SUBDIR: &str = "anchors";
-/// Hard ceiling on `.bbvoice` file size read from disk (256 KiB; typical 32-patch voice is ~16 KiB).
-pub const MAX_BBVOICE_FILE_BYTES: usize = 256 * 1024;
-
+/// Isolated subdirectory under `voices_dir` for APK/ModelPack bundled built-in voice anchor seeds
+/// (takes priority over `anchors/` and is managed independently on pack switches).
+pub const BUNDLED_ANCHORS_SUBDIR: &str = "bundled_anchors";
+/// File extension for canonical voice anchor files.
+pub const ANCHOR_WAV_EXTENSION: &str = "wav";
 /// Maximum number of persisted custom voices allowed per device store.
 pub const MAX_CUSTOM_VOICES: usize = 32;
-
 /// Maximum Unicode scalar characters for a character's display name.
 pub const MAX_VOICE_NAME_CHARS: usize = 24;
 
-/// Model architecture tag embedded in `.bbvoice` headers.
-pub const VOICE_ARCH_VOXCPM15: u32 = 1;
-pub const VOICE_ARCH_VOXCPM2: u32 = 2;
-
+const BBAN_CHUNK_ID: &[u8; 4] = b"bban";
+const CONTENT_DIGEST_DOMAIN: &[u8] = b"bbanchor-content-v1";
 const DEFAULT_CUSTOM_PREVIEW_TEXT: &str =
     "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-// New enrollment writes provenance. Legacy custom anchors are deliberately unknown.
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum AnchorOrigin {
-    None, Bundled, ColdGen, Cloned, Designed, #[default] Unknown,
+fn default_schema_version() -> u32 {
+    ANCHOR_SCHEMA_VERSION
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// Keep existing discriminants 0..=5 stable for Android `Observation.kt` wire decoding.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AnchorOrigin {
+    None = 0,
+    Bundled = 1,
+    ColdGen = 2,
+    Cloned = 3,
+    Designed = 4,
+    #[default]
+    Unknown = 5,
+    Imported = 6,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorTranscript {
+    pub text: String,
+    pub language_tag: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVoiceMeta {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub origin: AnchorOrigin,
     pub voice_id: String,
@@ -61,36 +86,40 @@ pub struct StoredVoiceMeta {
     pub language_tag: String,
     pub preview_text: String,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<AnchorTranscript>,
 }
 
-#[derive(Debug, Clone)]
-pub struct StoredVoiceRecord {
-    pub meta: StoredVoiceMeta,
-    pub arch_tag: u32,
-    pub patch_size: usize,
-    pub feat_dim: usize,
-    pub prompt_patches: Vec<Vec<f32>>,
-}
-
-impl StoredVoiceRecord {
+impl StoredVoiceMeta {
     pub fn to_voice_info(&self) -> VoiceInfo {
         VoiceInfo {
-            voice_id: self.meta.voice_id.clone(),
-            display_name: self.meta.display_name.clone(),
-            language_tag: self.meta.language_tag.clone(),
-            preview_text: self.meta.preview_text.clone(),
+            voice_id: self.voice_id.clone(),
+            display_name: self.display_name.clone(),
+            language_tag: self.language_tag.clone(),
+            preview_text: self.preview_text.clone(),
         }
     }
 }
 
-/// Round-trip latent patches through the exact `f16` representation stored in `.bbvoice`
-/// so freshly enrolled in-memory prompts produce bit-identical audio before and after cold restart.
-pub fn canonicalize_patches_f16(patches: &mut [Vec<f32>]) {
-    for patch in patches.iter_mut() {
-        for v in patch.iter_mut() {
-            *v = f16_to_f32(f16_from_f32_finite(*v));
-        }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceAnchor {
+    pub meta: StoredVoiceMeta,
+    pub sample_rate: u32,
+    pub pcm_i16: Vec<i16>,
+}
+
+impl VoiceAnchor {
+    pub fn content_digest(&self) -> [u8; 16] {
+        compute_anchor_content_digest(self.sample_rate, &self.pcm_i16, self.meta.transcript.as_ref())
     }
+
+    pub fn digest_hex(&self) -> String {
+        format_digest_hex(&self.content_digest())
+    }
+}
+
+pub fn is_supported_anchor_sample_rate(sample_rate: u32) -> bool {
+    SUPPORTED_ANCHOR_SAMPLE_RATES.contains(&sample_rate)
 }
 
 /// Validate a custom `voice_id` so it is strictly safe as a filename stem (no path traversal).
@@ -151,10 +180,7 @@ pub fn sanitize_voice_display_name(raw: &str) -> Option<String> {
 
 /// Generate a collision-resistant custom voice ID (`custom_<ts_hex>_<seq>`).
 pub fn generate_custom_voice_id() -> String {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = now_epoch_ms();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("custom_{now_ms:x}_{seq:02x}")
 }
@@ -174,192 +200,458 @@ pub fn default_preview_text_for_lang(lang: &str) -> String {
     }
 }
 
-pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
-    encode_bbvoice_with_validator(record, is_valid_custom_voice_id, "custom voice_id")
+/// Return the isolated subdirectory storing built-in voice anchors (`<voices_dir>/anchors`).
+pub fn builtin_anchors_dir(voices_dir: &Path) -> PathBuf {
+    voices_dir.join(BUILTIN_ANCHORS_SUBDIR)
 }
 
-fn encode_bbvoice_with_validator(
-    record: &StoredVoiceRecord,
-    validate_id: fn(&str) -> bool,
+pub fn bundled_anchors_dir(voices_dir: &Path) -> PathBuf {
+    voices_dir.join(BUNDLED_ANCHORS_SUBDIR)
+}
+
+pub fn format_digest_hex(digest: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Deterministic 128-bit content digest over canonical audio + optional transcript.
+/// Excludes `voice_id`, `display_name`, `preview_text`, and `created_at_ms` so renames keep L2 cache hits.
+pub fn compute_anchor_content_digest(
+    sample_rate: u32,
+    pcm_i16: &[i16],
+    transcript: Option<&AnchorTranscript>,
+) -> [u8; 16] {
+    let mut sha = Sha256::new();
+    sha.update(&(CONTENT_DIGEST_DOMAIN.len() as u32).to_le_bytes());
+    sha.update(CONTENT_DIGEST_DOMAIN);
+    sha.update(&sample_rate.to_le_bytes());
+    sha.update(&(pcm_i16.len() as u32).to_le_bytes());
+    for &s in pcm_i16 {
+        sha.update(&s.to_le_bytes());
+    }
+    match transcript {
+        Some(t) => {
+            sha.update(&[1u8]);
+            sha.update(&(t.text.len() as u32).to_le_bytes());
+            sha.update(t.text.as_bytes());
+            sha.update(&(t.language_tag.len() as u32).to_le_bytes());
+            sha.update(t.language_tag.as_bytes());
+            sha.update(&[u8::from(t.confirmed)]);
+        }
+        None => sha.update(&[0u8]),
+    }
+    let full = sha.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn bban_payload_crc32(sample_rate: u32, pcm_le: &[u8], json_utf8: &[u8]) -> u32 {
+    let mut buf = Vec::with_capacity(8 + pcm_le.len() + json_utf8.len());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(pcm_le.len() as u32).to_le_bytes());
+    buf.extend_from_slice(pcm_le);
+    buf.extend_from_slice(json_utf8);
+    crc32_ieee(&buf)
+}
+
+fn validate_pcm_bounds(sample_rate: u32, pcm_len_samples: usize) -> Result<(), TtsError> {
+    if !is_supported_anchor_sample_rate(sample_rate) {
+        return Err(TtsError::InvalidArgument(format!(
+            "unsupported anchor sample rate: {sample_rate} Hz"
+        )));
+    }
+    let max_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
+    if pcm_len_samples == 0 || pcm_len_samples > max_samples {
+        return Err(TtsError::InvalidArgument(format!(
+            "anchor audio sample count {pcm_len_samples} out of bounds (1..={max_samples} @ {sample_rate} Hz)"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_wav_inner(
+    anchor: &VoiceAnchor,
+    validate_id: Option<fn(&str) -> bool>,
     id_kind: &str,
 ) -> Result<Vec<u8>, TtsError> {
-    if !validate_id(&record.meta.voice_id) {
+    if anchor.meta.schema_version != ANCHOR_SCHEMA_VERSION {
         return Err(TtsError::InvalidArgument(format!(
-            "invalid {id_kind}: {}",
-            record.meta.voice_id
+            "unsupported anchor schema_version: {}",
+            anchor.meta.schema_version
         )));
     }
-    let num_patches = record.prompt_patches.len();
-    if num_patches == 0 || num_patches > MAX_STORED_PATCHES {
-        return Err(TtsError::InvalidArgument(format!(
-            "invalid patch count for .bbvoice: {num_patches}"
-        )));
-    }
-    let pd = record
-        .patch_size
-        .checked_mul(record.feat_dim)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| TtsError::InvalidArgument("invalid patch dimensions".into()))?;
-    for p in &record.prompt_patches {
-        if p.len() != pd || p.iter().any(|v| !v.is_finite()) {
-            return Err(TtsError::InvalidArgument(
-                "non-finite or mismatched patch latent in .bbvoice".into(),
-            ));
+    if let Some(check) = validate_id {
+        if !check(&anchor.meta.voice_id) {
+            return Err(TtsError::InvalidArgument(format!(
+                "invalid {id_kind}: {}",
+                anchor.meta.voice_id
+            )));
         }
     }
-
-    if record.patch_size == 0
-        || record.patch_size > MAX_PATCH_SIZE
-        || record.feat_dim == 0
-        || record.feat_dim > MAX_FEAT_DIM
-    {
+    if sanitize_voice_display_name(&anchor.meta.display_name).is_none() {
         return Err(TtsError::InvalidArgument(
-            "voice patch dimensions out of supported bounds".into(),
+            "display_name must not be empty".into(),
         ));
     }
-    let patch_size_u16 = u16::try_from(record.patch_size)
-        .map_err(|_| TtsError::InvalidArgument("patch_size exceeds u16".into()))?;
-    let feat_dim_u16 = u16::try_from(record.feat_dim)
-        .map_err(|_| TtsError::InvalidArgument("feat_dim exceeds u16".into()))?;
-    let num_patches_u16 = u16::try_from(num_patches)
-        .map_err(|_| TtsError::InvalidArgument("num_patches exceeds u16".into()))?;
+    validate_pcm_bounds(anchor.sample_rate, anchor.pcm_i16.len())?;
 
-    let meta_bytes = serde_json::to_vec(&record.meta)
-        .map_err(|e| TtsError::Internal(format!("serialize voice meta failed: {e}")))?;
-    if meta_bytes.len() > MAX_META_JSON_BYTES {
-        return Err(TtsError::InvalidArgument("voice metadata too large".into()));
+    let json_bytes = serde_json::to_vec(&anchor.meta)
+        .map_err(|e| TtsError::Internal(format!("serialize anchor metadata failed: {e}")))?;
+    if json_bytes.is_empty() || json_bytes.len() > MAX_META_JSON_BYTES {
+        return Err(TtsError::InvalidArgument(
+            "anchor metadata JSON out of bounds".into(),
+        ));
     }
 
-    let latent_bytes = num_patches
-        .checked_mul(pd)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| TtsError::InvalidArgument("latent payload size overflow".into()))?;
-    let payload_len = meta_bytes
+    let pcm_byte_len = anchor
+        .pcm_i16
         .len()
-        .checked_add(latent_bytes)
-        .ok_or_else(|| TtsError::InvalidArgument("bbvoice payload size overflow".into()))?;
-    if BBVOICE_HEADER_LEN.saturating_add(payload_len) > MAX_BBVOICE_FILE_BYTES {
+        .checked_mul(2)
+        .ok_or_else(|| TtsError::InvalidArgument("pcm byte length overflow".into()))?;
+    let mut pcm_le = Vec::with_capacity(pcm_byte_len);
+    for &s in &anchor.pcm_i16 {
+        pcm_le.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let crc = bban_payload_crc32(anchor.sample_rate, &pcm_le, &json_bytes);
+    let bban_chunk_len = 8usize
+        .checked_add(json_bytes.len())
+        .ok_or_else(|| TtsError::InvalidArgument("bban length overflow".into()))?;
+    let bban_pad = bban_chunk_len & 1;
+
+    // RIFF body: "WAVE"(4) + fmt(24) + data_hdr(8) + pcm_le + bban_hdr(8) + bban_body + pad
+    let riff_body_len = 4usize
+        .checked_add(24)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(pcm_le.len()))
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(bban_chunk_len))
+        .and_then(|n| n.checked_add(bban_pad))
+        .ok_or_else(|| TtsError::InvalidArgument("WAV total size overflow".into()))?;
+    let total_len = riff_body_len
+        .checked_add(8)
+        .ok_or_else(|| TtsError::InvalidArgument("WAV total size overflow".into()))?;
+    if total_len > MAX_ANCHOR_WAV_BYTES {
         return Err(TtsError::InvalidArgument(
-            "encoded .bbvoice exceeds maximum allowed size".into(),
+            "encoded anchor WAV exceeds maximum allowed size".into(),
         ));
     }
-    let mut payload = Vec::with_capacity(payload_len);
-    payload.extend_from_slice(&meta_bytes);
-    for p in &record.prompt_patches {
-        for &v in p {
-            payload.extend_from_slice(&f16_from_f32_finite(v).to_le_bytes());
-        }
-    }
-    let crc = crc32_ieee(&payload);
 
-    let mut out = Vec::with_capacity(BBVOICE_HEADER_LEN + payload.len());
-    out.extend_from_slice(BBVOICE_MAGIC);
-    out.extend_from_slice(&BBVOICE_VERSION.to_le_bytes());
-    out.extend_from_slice(&record.arch_tag.to_le_bytes());
-    out.extend_from_slice(&patch_size_u16.to_le_bytes());
-    out.extend_from_slice(&feat_dim_u16.to_le_bytes());
-    out.extend_from_slice(&num_patches_u16.to_le_bytes());
+    let byte_rate = anchor.sample_rate.checked_mul(2).unwrap_or(0);
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(riff_body_len as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+
+    // fmt chunk (16 bytes, mono PCM16)
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&anchor.sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block_align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits_per_sample
+
+    // data chunk
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm_le.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pcm_le);
+
+    // trailing bban chunk
+    out.extend_from_slice(BBAN_CHUNK_ID);
+    out.extend_from_slice(&(bban_chunk_len as u32).to_le_bytes());
+    out.extend_from_slice(&BBAN_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
-    debug_assert_eq!(out.len(), BBVOICE_HEADER_LEN);
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&json_bytes);
+    if bban_pad == 1 {
+        out.push(0);
+    }
+    debug_assert_eq!(out.len(), total_len);
     Ok(out)
 }
 
-pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
-    decode_bbvoice_with_validator(bytes, is_valid_custom_voice_id)
+pub fn encode_anchor_wav(anchor: &VoiceAnchor) -> Result<Vec<u8>, TtsError> {
+    encode_wav_inner(anchor, Some(is_valid_custom_voice_id), "custom voice_id")
 }
 
-fn decode_bbvoice_with_validator(
-    bytes: &[u8],
-    validate_id: fn(&str) -> bool,
-) -> Result<StoredVoiceRecord, TtsError> {
-    if bytes.len() > MAX_BBVOICE_FILE_BYTES {
-        return Err(TtsError::InvalidModel(".bbvoice exceeds maximum file size".into()));
-    }
-    if bytes.len() < BBVOICE_HEADER_LEN || &bytes[0..8] != BBVOICE_MAGIC {
-        return Err(TtsError::InvalidModel("invalid .bbvoice magic or truncated header".into()));
-    }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != BBVOICE_VERSION {
-        return Err(TtsError::InvalidModel(format!(
-            "unsupported .bbvoice version: {version}"
-        )));
-    }
-    let arch_tag = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let patch_size = usize::from(u16::from_le_bytes(bytes[16..18].try_into().unwrap()));
-    let feat_dim = usize::from(u16::from_le_bytes(bytes[18..20].try_into().unwrap()));
-    let num_patches = usize::from(u16::from_le_bytes(bytes[20..22].try_into().unwrap()));
-    let reserved = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
-    let meta_len = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
-    let stored_crc = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+pub fn encode_builtin_anchor_wav(anchor: &VoiceAnchor) -> Result<Vec<u8>, TtsError> {
+    encode_wav_inner(
+        anchor,
+        Some(is_valid_builtin_anchor_id),
+        "built-in anchor voice_id",
+    )
+}
 
-    if reserved != 0
-        || patch_size == 0
-        || patch_size > MAX_PATCH_SIZE
-        || feat_dim == 0
-        || feat_dim > MAX_FEAT_DIM
-        || num_patches == 0
-        || num_patches > MAX_STORED_PATCHES
-        || meta_len > MAX_META_JSON_BYTES
-    {
-        return Err(TtsError::InvalidModel("invalid .bbvoice bounds".into()));
+/// Encode a sanitized shareable WAV (strips local `voice_id`, `origin`, and `created_at_ms`;
+/// omits `transcript` unless explicitly authorized; preserves PCM zero-transcode).
+pub fn encode_shareable_anchor_wav(
+    anchor: &VoiceAnchor,
+    include_transcript: bool,
+) -> Result<Vec<u8>, TtsError> {
+    let mut sanitized = anchor.clone();
+    sanitized.meta.schema_version = ANCHOR_SCHEMA_VERSION;
+    sanitized.meta.voice_id.clear();
+    sanitized.meta.origin = AnchorOrigin::Unknown;
+    sanitized.meta.created_at_ms = 0;
+    sanitized.meta.preview_text = default_preview_text_for_lang(&sanitized.meta.language_tag);
+    if !include_transcript {
+        sanitized.meta.transcript = None;
     }
-    let pd = patch_size
-        .checked_mul(feat_dim)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| TtsError::InvalidModel("invalid .bbvoice patch dims".into()))?;
-    let latent_bytes = num_patches
-        .checked_mul(pd)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| TtsError::InvalidModel("overflow in .bbvoice payload size".into()))?;
-    let expected_payload = meta_len
-        .checked_add(latent_bytes)
-        .ok_or_else(|| TtsError::InvalidModel("overflow in .bbvoice total size".into()))?;
-    let payload = &bytes[BBVOICE_HEADER_LEN..];
-    if payload.len() != expected_payload {
-        return Err(TtsError::InvalidModel(format!(
-            ".bbvoice length mismatch: got {} expected {}",
-            payload.len(),
-            expected_payload
-        )));
+    encode_wav_inner(&sanitized, None, "shareable")
+}
+
+struct ParsedWav<'a> {
+    sample_rate: u32,
+    pcm_le: &'a [u8],
+    bban_body: Option<&'a [u8]>,
+}
+
+fn parse_strict_riff(bytes: &[u8]) -> Result<ParsedWav<'_>, TtsError> {
+    if bytes.len() > MAX_ANCHOR_WAV_BYTES {
+        return Err(TtsError::InvalidModel(
+            "anchor WAV exceeds maximum file size".into(),
+        ));
     }
-    if crc32_ieee(payload) != stored_crc {
-        return Err(TtsError::InvalidModel(".bbvoice CRC32 checksum mismatch".into()));
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(TtsError::InvalidModel(
+            "invalid RIFF WAVE header".into(),
+        ));
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let expected_len = riff_size
+        .checked_add(8)
+        .ok_or_else(|| TtsError::InvalidModel("RIFF size overflow".into()))?;
+    if expected_len != bytes.len() {
+        return Err(TtsError::InvalidModel(
+            "RIFF size does not match file length".into(),
+        ));
     }
 
-    let mut meta: StoredVoiceMeta = serde_json::from_slice(&payload[..meta_len])
-        .map_err(|e| TtsError::InvalidModel(format!("corrupt .bbvoice metadata JSON: {e}")))?;
-    if !validate_id(&meta.voice_id) {
-        return Err(TtsError::InvalidModel("invalid voice_id inside .bbvoice".into()));
+    let mut cursor = 12usize;
+    let mut chunks = 0usize;
+    let mut sample_rate: Option<u32> = None;
+    let mut pcm_le: Option<&[u8]> = None;
+    let mut bban_body: Option<&[u8]> = None;
+
+    while cursor < bytes.len() {
+        chunks += 1;
+        if chunks > MAX_RIFF_CHUNKS {
+            return Err(TtsError::InvalidModel(
+                "anchor WAV exceeds maximum RIFF chunk count".into(),
+            ));
+        }
+        let header_end = cursor
+            .checked_add(8)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| TtsError::InvalidModel("truncated RIFF chunk header".into()))?;
+        let id = &bytes[cursor..cursor + 4];
+        let chunk_len = u32::from_le_bytes(bytes[cursor + 4..header_end].try_into().unwrap()) as usize;
+        let data_end = header_end
+            .checked_add(chunk_len)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| TtsError::InvalidModel("truncated RIFF chunk payload".into()))?;
+        let pad = chunk_len & 1;
+        let next = data_end
+            .checked_add(pad)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| TtsError::InvalidModel("missing odd-byte RIFF chunk pad".into()))?;
+        if pad == 1 && bytes[data_end] != 0 {
+            return Err(TtsError::InvalidModel(
+                "non-zero RIFF chunk padding byte".into(),
+            ));
+        }
+        let body = &bytes[header_end..data_end];
+
+        match id {
+            b"fmt " => {
+                if sample_rate.is_some() || pcm_le.is_some() {
+                    return Err(TtsError::InvalidModel(
+                        "duplicate or out-of-order fmt chunk".into(),
+                    ));
+                }
+                if body.len() != 16 {
+                    return Err(TtsError::InvalidModel(
+                        "unsupported fmt chunk length (expected 16-byte PCM)".into(),
+                    ));
+                }
+                let audio_fmt = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                let channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                let sr = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                let byte_rate = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                let block_align = u16::from_le_bytes(body[12..14].try_into().unwrap());
+                let bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                if audio_fmt != 1
+                    || channels != 1
+                    || bits != 16
+                    || block_align != 2
+                    || byte_rate != sr.saturating_mul(2)
+                    || !is_supported_anchor_sample_rate(sr)
+                {
+                    return Err(TtsError::InvalidModel(
+                        "unsupported WAV fmt parameters (requires mono 16-bit PCM at 16/24/44.1/48 kHz)".into(),
+                    ));
+                }
+                sample_rate = Some(sr);
+            }
+            b"data" => {
+                let sr = sample_rate.ok_or_else(|| {
+                    TtsError::InvalidModel("data chunk appeared before fmt chunk".into())
+                })?;
+                if pcm_le.is_some() {
+                    return Err(TtsError::InvalidModel("duplicate data chunk".into()));
+                }
+                if body.is_empty() || (body.len() & 1) != 0 {
+                    return Err(TtsError::InvalidModel(
+                        "invalid PCM16 data chunk length".into(),
+                    ));
+                }
+                validate_pcm_bounds(sr, body.len() / 2)
+                    .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+                pcm_le = Some(body);
+            }
+            b"bban" => {
+                if pcm_le.is_none() || bban_body.is_some() || next != bytes.len() {
+                    return Err(TtsError::InvalidModel(
+                        "bban chunk must appear once after data at end of WAV".into(),
+                    ));
+                }
+                bban_body = Some(body);
+            }
+            b"RIFF" => {
+                return Err(TtsError::InvalidModel("nested RIFF chunk rejected".into()));
+            }
+            _ => {}
+        }
+        cursor = next;
+    }
+
+    let sr = sample_rate.ok_or_else(|| TtsError::InvalidModel("missing fmt chunk".into()))?;
+    let pcm = pcm_le.ok_or_else(|| TtsError::InvalidModel("missing data chunk".into()))?;
+    Ok(ParsedWav {
+        sample_rate: sr,
+        pcm_le: pcm,
+        bban_body,
+    })
+}
+
+fn pcm_le_to_i16(pcm_le: &[u8]) -> Vec<i16> {
+    pcm_le
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| i16::from_le_bytes(pair))
+        .collect()
+}
+
+fn parse_bban_meta(
+    sample_rate: u32,
+    pcm_le: &[u8],
+    bban: &[u8],
+) -> Result<StoredVoiceMeta, TtsError> {
+    if bban.len() < 2 {
+        return Err(TtsError::InvalidModel("truncated bban header".into()));
+    }
+    let version = u16::from_le_bytes([bban[0], bban[1]]);
+    if version != BBAN_VERSION {
+        return Err(TtsError::InvalidModel(format!(
+            "unsupported bban version: {version}"
+        )));
+    }
+    if bban.len() <= 8 || bban.len() - 8 > MAX_META_JSON_BYTES {
+        return Err(TtsError::InvalidModel("invalid bban payload length".into()));
+    }
+    let reserved = u16::from_le_bytes([bban[2], bban[3]]);
+    if reserved != 0 {
+        return Err(TtsError::InvalidModel("non-zero bban reserved field".into()));
+    }
+    let stored_crc = u32::from_le_bytes(bban[4..8].try_into().unwrap());
+    let json_bytes = &bban[8..];
+    if bban_payload_crc32(sample_rate, pcm_le, json_bytes) != stored_crc {
+        return Err(TtsError::InvalidModel("bban CRC32 mismatch".into()));
+    }
+    let mut meta: StoredVoiceMeta = serde_json::from_slice(json_bytes)
+        .map_err(|e| TtsError::InvalidModel(format!("corrupt bban metadata JSON: {e}")))?;
+    if meta.schema_version != ANCHOR_SCHEMA_VERSION {
+        return Err(TtsError::InvalidModel(format!(
+            "unsupported anchor schema_version: {}",
+            meta.schema_version
+        )));
     }
     meta.display_name = sanitize_voice_display_name(&meta.display_name)
-        .ok_or_else(|| TtsError::InvalidModel("empty display_name inside .bbvoice".into()))?;
+        .ok_or_else(|| TtsError::InvalidModel("empty display_name in bban".into()))?;
+    Ok(meta)
+}
 
-    let raw_f16 = &payload[meta_len..];
-    let mut prompt_patches = Vec::with_capacity(num_patches);
-    for p_idx in 0..num_patches {
-        let mut patch = Vec::with_capacity(pd);
-        let base = p_idx * pd * 2;
-        for j in 0..pd {
-            let bits = u16::from_le_bytes([raw_f16[base + j * 2], raw_f16[base + j * 2 + 1]]);
-            let val = f16_to_f32(bits);
-            if !val.is_finite() {
-                return Err(TtsError::InvalidModel("non-finite f16 latent in .bbvoice".into()));
-            }
-            patch.push(val);
-        }
-        prompt_patches.push(patch);
+fn decode_local_wav(bytes: &[u8], validate_id: fn(&str) -> bool) -> Result<VoiceAnchor, TtsError> {
+    let parsed = parse_strict_riff(bytes)?;
+    let bban = parsed
+        .bban_body
+        .ok_or_else(|| TtsError::InvalidModel("missing bban chunk in local anchor WAV".into()))?;
+    let meta = parse_bban_meta(parsed.sample_rate, parsed.pcm_le, bban)?;
+    if !validate_id(&meta.voice_id) {
+        return Err(TtsError::InvalidModel(format!(
+            "invalid voice_id inside anchor WAV: {}",
+            meta.voice_id
+        )));
     }
-
-    Ok(StoredVoiceRecord {
+    Ok(VoiceAnchor {
         meta,
-        arch_tag,
-        patch_size,
-        feat_dim,
-        prompt_patches,
+        sample_rate: parsed.sample_rate,
+        pcm_i16: pcm_le_to_i16(parsed.pcm_le),
     })
+}
+
+pub fn decode_anchor_wav(bytes: &[u8]) -> Result<VoiceAnchor, TtsError> {
+    decode_local_wav(bytes, is_valid_custom_voice_id)
+}
+
+pub fn decode_builtin_anchor_wav(bytes: &[u8]) -> Result<VoiceAnchor, TtsError> {
+    decode_local_wav(bytes, is_valid_builtin_anchor_id)
+}
+
+/// Decode an untrusted external WAV (strict RIFF/PCM fail-fast).
+/// If `bban` is absent, version-mismatched, or CRC-mismatched (e.g. edited externally), returns
+/// `meta = None` while preserving the verified PCM. When `bban` is valid, clears `confirmed = false`,
+/// clears `voice_id`, and forces `origin = AnchorOrigin::Imported`.
+pub fn decode_external_anchor_wav(
+    bytes: &[u8],
+) -> Result<(u32, Vec<i16>, Option<StoredVoiceMeta>), TtsError> {
+    let parsed = parse_strict_riff(bytes)?;
+    let pcm_i16 = pcm_le_to_i16(parsed.pcm_le);
+    let meta = match parsed.bban_body {
+        None => None,
+        Some(bban) => match parse_bban_meta(parsed.sample_rate, parsed.pcm_le, bban) {
+            Ok(mut m) => {
+                m.voice_id.clear();
+                m.origin = AnchorOrigin::Imported;
+                m.created_at_ms = 0;
+                if let Some(ref mut t) = m.transcript {
+                    t.confirmed = false;
+                }
+                Some(m)
+            }
+            Err(_) => None,
+        },
+    };
+    Ok((parsed.sample_rate, pcm_i16, meta))
+}
+
+fn check_not_symlink_dir(dir: &Path, label: &str) -> Result<bool, TtsError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => Ok(true),
+        Ok(_) => Err(TtsError::Internal(format!(
+            "{label} is a symlink or non-directory"
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(TtsError::Internal(format!("stat {label} failed: {e}"))),
+    }
 }
 
 fn voice_file_path(dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
@@ -368,24 +660,28 @@ fn voice_file_path(dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
             "invalid custom voice_id: {voice_id}"
         )));
     }
-    Ok(dir.join(format!("{voice_id}.bbvoice")))
+    Ok(dir.join(format!("{voice_id}.{ANCHOR_WAV_EXTENSION}")))
 }
 
-fn write_bbvoice_bytes_atomic(
-    dir: &Path,
-    stem: &str,
-    dest: &Path,
-    bytes: &[u8],
-) -> Result<PathBuf, TtsError> {
+fn builtin_anchor_file_path(voices_dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
+    if !is_valid_builtin_anchor_id(voice_id) {
+        return Err(TtsError::InvalidArgument(format!(
+            "invalid built-in anchor voice_id: {voice_id}"
+        )));
+    }
+    Ok(builtin_anchors_dir(voices_dir).join(format!("{voice_id}.{ANCHOR_WAV_EXTENSION}")))
+}
+
+fn write_bytes_atomic(dir: &Path, stem: &str, dest: &Path, bytes: &[u8]) -> Result<PathBuf, TtsError> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(TtsError::Internal(
-                "refusing to overwrite non-regular or symlink .bbvoice path".into(),
+                "refusing to overwrite non-regular or symlink anchor path".into(),
             ));
         }
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("{stem}.bbvoice.tmp.{}.{seq}", std::process::id()));
+    let tmp = dir.join(format!("{stem}.{ANCHOR_WAV_EXTENSION}.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -397,207 +693,177 @@ fn write_bbvoice_bytes_atomic(
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(TtsError::Internal(format!("write .bbvoice temp failed: {e}")));
+        return Err(TtsError::Internal(format!("write anchor WAV temp failed: {e}")));
     }
     if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
-        return Err(TtsError::Internal(format!("rename .bbvoice failed: {e}")));
+        return Err(TtsError::Internal(format!("rename anchor WAV failed: {e}")));
     }
     Ok(dest.to_path_buf())
 }
 
-/// Atomically persist a `.bbvoice` record (write temp + `sync_all` + `rename`).
-pub fn save_bbvoice_atomic(dir: &Path, record: &StoredVoiceRecord) -> Result<PathBuf, TtsError> {
+pub fn read_anchor_wav_bounded(path: &Path) -> Result<Vec<u8>, TtsError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| TtsError::Internal(format!("stat anchor WAV failed: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(TtsError::InvalidModel(
+            "anchor WAV path is a symlink or non-regular file".into(),
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| TtsError::Internal(format!("open anchor WAV failed: {e}")))?;
+    let mut buf = Vec::new();
+    file.take((MAX_ANCHOR_WAV_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| TtsError::Internal(format!("read anchor WAV failed: {e}")))?;
+    if buf.len() > MAX_ANCHOR_WAV_BYTES {
+        return Err(TtsError::InvalidModel(
+            "anchor WAV exceeds maximum allowed file size".into(),
+        ));
+    }
+    Ok(buf)
+}
+
+pub fn save_anchor_wav_atomic(dir: &Path, anchor: &VoiceAnchor) -> Result<PathBuf, TtsError> {
+    check_not_symlink_dir(dir, "voices_dir")?;
     fs::create_dir_all(dir)
         .map_err(|e| TtsError::Internal(format!("create voices dir failed: {e}")))?;
-    let bytes = encode_bbvoice(record)?;
-    let dest = voice_file_path(dir, &record.meta.voice_id)?;
-    write_bbvoice_bytes_atomic(dir, &record.meta.voice_id, &dest, &bytes)
+    let bytes = encode_anchor_wav(anchor)?;
+    let dest = voice_file_path(dir, &anchor.meta.voice_id)?;
+    write_bytes_atomic(dir, &anchor.meta.voice_id, &dest, &bytes)
 }
 
-/// Return the isolated subdirectory storing built-in voice anchors (`<voices_dir>/anchors`).
-pub fn builtin_anchors_dir(voices_dir: &Path) -> PathBuf {
-    voices_dir.join(BUILTIN_ANCHORS_SUBDIR)
+pub fn load_custom_anchor_wav(dir: &Path, voice_id: &str) -> Result<VoiceAnchor, TtsError> {
+    check_not_symlink_dir(dir, "voices_dir")?;
+    let path = voice_file_path(dir, voice_id)?;
+    let bytes = read_anchor_wav_bounded(&path)?;
+    let anchor = decode_anchor_wav(&bytes)?;
+    if anchor.meta.voice_id != voice_id {
+        return Err(TtsError::InvalidModel(
+            "anchor WAV voice_id does not match filename".into(),
+        ));
+    }
+    Ok(anchor)
 }
 
-fn builtin_anchor_file_path(voices_dir: &Path, voice_id: &str) -> Result<PathBuf, TtsError> {
+/// Scan `dir` for valid custom anchor WAVs, returning `(meta, content_digest)` without keeping PCM in RAM.
+pub fn load_all_custom_anchor_metas(dir: &Path) -> Vec<(StoredVoiceMeta, [u8; 16])> {
+    if !matches!(check_not_symlink_dir(dir, "voices_dir"), Ok(true)) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some(ANCHOR_WAV_EXTENSION) {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_valid_custom_voice_id(stem) {
+            continue;
+        }
+        let Ok(bytes) = read_anchor_wav_bounded(&path) else {
+            continue;
+        };
+        let Ok(anchor) = decode_anchor_wav(&bytes) else {
+            continue;
+        };
+        if anchor.meta.voice_id != stem {
+            continue;
+        }
+        let digest = anchor.content_digest();
+        out.push((anchor.meta, digest));
+    }
+    out.sort_by_key(|(m, _)| (m.created_at_ms, m.voice_id.clone()));
+    out.truncate(MAX_CUSTOM_VOICES);
+    out
+}
+
+pub fn delete_anchor_wav(dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
+    let path = voice_file_path(dir, voice_id)?;
+    if !check_not_symlink_dir(dir, "voices_dir")? {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(TtsError::InvalidArgument(
+                "refusing to delete symlink anchor WAV".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(TtsError::Internal(format!("stat anchor WAV failed: {e}"))),
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(TtsError::Internal(format!("delete anchor WAV failed: {e}"))),
+    }
+}
+
+pub fn load_builtin_anchor_wav(
+    voices_dir: &Path,
+    voice_id: &str,
+) -> Result<Option<VoiceAnchor>, TtsError> {
     if !is_valid_builtin_anchor_id(voice_id) {
         return Err(TtsError::InvalidArgument(format!(
             "invalid built-in anchor voice_id: {voice_id}"
         )));
     }
-    Ok(builtin_anchors_dir(voices_dir).join(format!("{voice_id}.bbvoice")))
-}
-
-/// Load a persisted built-in voice anchor from `<voices_dir>/anchors/<voice_id>.bbvoice`.
-///
-/// Rejects symlinks and gracefully returns `Ok(None)` (logging a diagnostic) on missing,
-/// corrupt, oversized, or architecture/dimension-mismatched files so startup never fails.
-pub fn load_builtin_anchor(
-    voices_dir: &Path,
-    voice_id: &str,
-    expected_arch_tag: u32,
-    expected_patch_size: usize,
-    expected_feat_dim: usize,
-) -> Result<Option<StoredVoiceRecord>, TtsError> {
-    let path = builtin_anchor_file_path(voices_dir, voice_id)?;
-    match fs::symlink_metadata(voices_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        Ok(_) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=voices_dir_symlink_or_non_dir voice={voice_id}")
-            });
-            return Ok(None);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=voices_dir_stat_err voice={voice_id} err={e}")
-            });
-            return Ok(None);
-        }
-    }
-
-    let anchors_dir = builtin_anchors_dir(voices_dir);
-    match fs::symlink_metadata(&anchors_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        Ok(_) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=anchors_dir_symlink_or_non_dir voice={voice_id}")
-            });
-            return Ok(None);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=anchors_dir_stat_err voice={voice_id} err={e}")
-            });
-            return Ok(None);
-        }
-    }
-
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
-        Ok(_) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=anchor_symlink_or_non_file voice={voice_id}")
-            });
-            return Ok(None);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=anchor_stat_err voice={voice_id} err={e}")
-            });
-            return Ok(None);
-        }
-    }
-
-    let bytes = match read_bbvoice_bounded(&path) {
-        Ok(b) => b,
-        Err(err) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=read_failed voice={voice_id} err={err}")
-            });
-            return Ok(None);
-        }
-    };
-    let rec = match decode_bbvoice_with_validator(&bytes, is_valid_builtin_anchor_id) {
-        Ok(r) => r,
-        Err(err) => {
-            crate::diagnostics::log(|| {
-                format!("stage=builtin_anchor_reject reason=decode_failed voice={voice_id} err={err}")
-            });
-            return Ok(None);
-        }
-    };
-    if rec.arch_tag != expected_arch_tag
-        || rec.patch_size != expected_patch_size
-        || rec.feat_dim != expected_feat_dim
-        || rec.meta.voice_id != voice_id
-        || rec.prompt_patches.is_empty()
-        || rec.prompt_patches.len() > MAX_STORED_PATCHES
-    {
-        crate::diagnostics::log(|| {
-            format!(
-                "stage=builtin_anchor_reject reason=mismatch voice={} file_voice={} arch={}/{} patch={}/{} feat={}/{} patches={}",
-                voice_id,
-                rec.meta.voice_id,
-                rec.arch_tag,
-                expected_arch_tag,
-                rec.patch_size,
-                expected_patch_size,
-                rec.feat_dim,
-                expected_feat_dim,
-                rec.prompt_patches.len(),
-            )
-        });
+    if !matches!(check_not_symlink_dir(voices_dir, "voices_dir"), Ok(true)) {
         return Ok(None);
     }
-    Ok(Some(rec))
+    let file_name = format!("{voice_id}.{ANCHOR_WAV_EXTENSION}");
+    // Bundled pack seeds (`bundled_anchors/`) take priority over local cold-generated anchors (`anchors/`).
+    for (dir, label) in [
+        (bundled_anchors_dir(voices_dir), "bundled_anchors_dir"),
+        (builtin_anchors_dir(voices_dir), "anchors_dir"),
+    ] {
+        if !matches!(check_not_symlink_dir(&dir, label), Ok(true)) {
+            continue;
+        }
+        let path = dir.join(&file_name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+            _ => continue,
+        }
+        let Ok(bytes) = read_anchor_wav_bounded(&path) else {
+            continue;
+        };
+        if let Ok(anchor) = decode_builtin_anchor_wav(&bytes) {
+            if anchor.meta.voice_id == voice_id {
+                return Ok(Some(anchor));
+            }
+        }
+    }
+    Ok(None)
 }
 
-/// Atomically persist a built-in voice anchor into `<voices_dir>/anchors/<voice_id>.bbvoice`.
-pub fn save_builtin_anchor_atomic(
+pub fn save_builtin_anchor_wav_atomic(
     voices_dir: &Path,
-    record: &StoredVoiceRecord,
+    anchor: &VoiceAnchor,
 ) -> Result<(), TtsError> {
-    let bytes =
-        encode_bbvoice_with_validator(record, is_valid_builtin_anchor_id, "built-in anchor voice_id")?;
-    let dest = builtin_anchor_file_path(voices_dir, &record.meta.voice_id)?;
-    if let Ok(meta) = fs::symlink_metadata(voices_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(TtsError::Internal(
-                "voices_dir is a symlink or non-directory".into(),
-            ));
-        }
-    }
+    let bytes = encode_builtin_anchor_wav(anchor)?;
+    let dest = builtin_anchor_file_path(voices_dir, &anchor.meta.voice_id)?;
+    check_not_symlink_dir(voices_dir, "voices_dir")?;
     let anchors_dir = builtin_anchors_dir(voices_dir);
-    if let Ok(meta) = fs::symlink_metadata(&anchors_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(TtsError::Internal(
-                "built-in anchors path is a symlink or non-directory".into(),
-            ));
-        }
-    }
+    check_not_symlink_dir(&anchors_dir, "anchors_dir")?;
     fs::create_dir_all(&anchors_dir)
         .map_err(|e| TtsError::Internal(format!("create built-in anchors dir failed: {e}")))?;
-    write_bbvoice_bytes_atomic(&anchors_dir, &record.meta.voice_id, &dest, &bytes)?;
+    write_bytes_atomic(&anchors_dir, &anchor.meta.voice_id, &dest, &bytes)?;
     Ok(())
 }
 
-/// Remove a persisted built-in voice anchor (`<voices_dir>/anchors/<voice_id>.bbvoice`).
-/// Returns `true` if a file was removed, `false` if no anchor existed. Never touches custom voices.
-pub fn clear_builtin_anchor(voices_dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
+pub fn clear_builtin_anchor_wav(voices_dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
     let path = builtin_anchor_file_path(voices_dir, voice_id)?;
-    match fs::symlink_metadata(voices_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        Ok(_) => {
-            return Err(TtsError::Internal(
-                "voices_dir is a symlink or non-directory".into(),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(TtsError::Internal(format!(
-                "stat voices_dir failed: {e}"
-            )));
-        }
+    if !check_not_symlink_dir(voices_dir, "voices_dir")? {
+        return Ok(false);
     }
     let anchors_dir = builtin_anchors_dir(voices_dir);
-    match fs::symlink_metadata(&anchors_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        Ok(_) => {
-            return Err(TtsError::Internal(
-                "built-in anchors path is a symlink or non-directory".into(),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(TtsError::Internal(format!(
-                "stat built-in anchors dir failed: {e}"
-            )));
-        }
+    if !check_not_symlink_dir(&anchors_dir, "anchors_dir")? {
+        return Ok(false);
     }
     match fs::symlink_metadata(&path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
@@ -607,11 +873,7 @@ pub fn clear_builtin_anchor(voices_dir: &Path, voice_id: &str) -> Result<bool, T
             ));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(TtsError::Internal(format!(
-                "stat built-in anchor failed: {e}"
-            )));
-        }
+        Err(e) => return Err(TtsError::Internal(format!("stat built-in anchor failed: {e}"))),
     }
     match fs::remove_file(&path) {
         Ok(()) => Ok(true),
@@ -622,321 +884,185 @@ pub fn clear_builtin_anchor(voices_dir: &Path, voice_id: &str) -> Result<bool, T
     }
 }
 
-/// Delete a persisted `.bbvoice` file by validated `voice_id`. Returns `true` if a file was removed.
-pub fn delete_bbvoice(dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
-    let path = voice_file_path(dir, voice_id)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(TtsError::Internal(format!("delete .bbvoice failed: {e}"))),
-    }
-}
-
-/// Read a `.bbvoice` file with a strict [`MAX_BBVOICE_FILE_BYTES`] upper bound to prevent OOM
-/// from malformed or oversized files on disk.
-pub fn read_bbvoice_bounded(path: &Path) -> Result<Vec<u8>, TtsError> {
-    let file = fs::File::open(path)
-        .map_err(|e| TtsError::Internal(format!("open .bbvoice failed: {e}")))?;
-    let mut buf = Vec::new();
-    file.take((MAX_BBVOICE_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| TtsError::Internal(format!("read .bbvoice failed: {e}")))?;
-    if buf.len() > MAX_BBVOICE_FILE_BYTES {
-        return Err(TtsError::InvalidModel(
-            ".bbvoice exceeds maximum allowed file size".into(),
-        ));
-    }
-    Ok(buf)
-}
-
-/// Load all valid `.bbvoice` records matching `(arch_tag, patch_size, feat_dim)` from `dir`.
-/// Corrupt or mismatched files are skipped safely so one bad file never breaks engine startup.
-pub fn load_all_bbvoices(
-    dir: &Path,
-    expected_arch_tag: u32,
-    expected_patch_size: usize,
-    expected_feat_dim: usize,
-) -> Vec<StoredVoiceRecord> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("bbvoice") {
-            continue;
-        }
-        if fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink() || !m.is_file())
-        {
-            continue;
-        }
-        let Ok(bytes) = read_bbvoice_bounded(&path) else {
-            continue;
-        };
-        let Ok(rec) = decode_bbvoice(&bytes) else {
-            continue;
-        };
-        if rec.arch_tag != expected_arch_tag
-            || rec.patch_size != expected_patch_size
-            || rec.feat_dim != expected_feat_dim
-        {
-            continue;
-        }
-        // Reject filename vs embedded voice_id mismatch to prevent shadowing.
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem != rec.meta.voice_id {
-            continue;
-        }
-        out.push(rec);
-    }
-    out.sort_by_key(|r| (r.meta.created_at_ms, r.meta.voice_id.clone()));
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn bbvoice_roundtrip_crc_corruption_and_atomic_dir_ops() {
-        let dir = std::env::temp_dir().join(format!(
-            "bellbird_voice_store_test_{}_{}",
-            std::process::id(),
-            now_epoch_ms()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-
-        let rec = StoredVoiceRecord {
-            meta: StoredVoiceMeta {
-                origin: Default::default(),
-                voice_id: "custom_narrator_01".into(),
-                display_name: "我的音色".into(),
-                language_tag: "zh-CN".into(),
-                preview_text: "窗外的雨轻轻敲着玻璃。".into(),
-                created_at_ms: 1_700_000_000_000,
-            },
-            arch_tag: VOICE_ARCH_VOXCPM2,
-            patch_size: 4,
-            feat_dim: 64,
-            prompt_patches: (0..8)
-                .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.003).sin()).collect())
-                .collect(),
-        };
-
-        let encoded = encode_bbvoice(&rec).expect("encode ok");
-        assert!(encoded.len() < 8 * 1024);
-        let decoded = decode_bbvoice(&encoded).expect("decode ok");
-        assert_eq!(decoded.meta.voice_id, rec.meta.voice_id);
-        assert_eq!(decoded.meta.display_name, rec.meta.display_name);
-        assert_eq!(decoded.prompt_patches.len(), 8);
-        for (a, b) in rec.prompt_patches[0].iter().zip(decoded.prompt_patches[0].iter()) {
-            assert!((a - b).abs() < 2e-3, "f16 drift too large: {a} vs {b}");
-        }
-
-        // Corrupt 1 payload byte -> CRC must reject
-        let mut bad = encoded.clone();
-        let last = bad.len() - 1;
-        bad[last] ^= 0x01;
-        assert!(decode_bbvoice(&bad).is_err());
-
-        // Reject bare prefix, path-traversal, and built-in voice IDs
-        assert!(!is_valid_custom_voice_id("custom_"));
-        assert!(!is_valid_custom_voice_id("../evil"));
-        assert!(!is_valid_custom_voice_id("voxcpm_default"));
-        assert!(is_valid_custom_voice_id("custom_abc123"));
-
-        // Finite f32 values in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf
-        for edge in [65520.0f32, 65535.0, -65520.0, -65535.0, 1e9, -1e9] {
-            let h = f16_from_f32_finite(edge);
-            assert!(
-                f16_to_f32(h).is_finite(),
-                "f16_from_f32_finite({edge}) produced non-finite {h:#x}"
-            );
-        }
-
-        // Reject non-zero reserved header bytes
-        let mut bad_reserved = encoded.clone();
-        bad_reserved[22] = 1;
-        assert!(decode_bbvoice(&bad_reserved).is_err());
-
-        // Save, load, and delete roundtrip on disk (including oversized file skip)
-        save_bbvoice_atomic(&dir, &rec).expect("save ok");
-        fs::write(dir.join("corrupt.bbvoice"), b"junk").unwrap();
-        let oversized_path = dir.join("custom_oversized.bbvoice");
-        fs::write(&oversized_path, vec![0u8; MAX_BBVOICE_FILE_BYTES + 16]).unwrap();
-        assert!(read_bbvoice_bounded(&oversized_path).is_err());
-        let loaded = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].meta.voice_id, "custom_narrator_01");
-        assert!(delete_bbvoice(&dir, "custom_narrator_01").expect("delete ok"));
-        assert!(!delete_bbvoice(&dir, "custom_narrator_01").expect("idempotent delete"));
-        assert!(load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64).is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn builtin_anchor_id_validation_rejects_custom_and_traversal() {
-        assert!(is_valid_builtin_anchor_id("voxcpm_default"));
-        assert!(is_valid_builtin_anchor_id("a"));
-        assert!(is_valid_builtin_anchor_id("narrator-01_zh"));
-        assert!(is_valid_builtin_anchor_id(&"a".repeat(48)));
-
-        assert!(!is_valid_builtin_anchor_id(""));
-        assert!(!is_valid_builtin_anchor_id(&"a".repeat(49)));
-        assert!(!is_valid_builtin_anchor_id("custom_"));
-        assert!(!is_valid_builtin_anchor_id("custom_narrator_01"));
-        assert!(!is_valid_builtin_anchor_id("../evil"));
-        assert!(!is_valid_builtin_anchor_id("sub/voice"));
-        assert!(!is_valid_builtin_anchor_id("sub\\voice"));
-        assert!(!is_valid_builtin_anchor_id("VoxCpm_Default"));
-        assert!(!is_valid_builtin_anchor_id("voxcpm_default.bbvoice"));
-        assert!(!is_valid_builtin_anchor_id("voxcpm default"));
-    }
-
-    #[test]
-    fn builtin_anchor_roundtrip_integrity_isolation_and_clear() {
-        let dir = std::env::temp_dir().join(format!(
-            "bellbird_builtin_anchor_test_{}_{}",
-            std::process::id(),
-            now_epoch_ms()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-
-        let mut patches: Vec<Vec<f32>> = (0..12)
-            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.004).cos()).collect())
+    fn sample_anchor(sr: u32, voice_id: &str, display_name: &str) -> VoiceAnchor {
+        let pcm: Vec<i16> = (0..(sr as usize))
+            .map(|i| ((i as f32 * 0.05).sin() * 12000.0) as i16)
             .collect();
-        canonicalize_patches_f16(&mut patches);
-
-        let anchor = StoredVoiceRecord {
+        VoiceAnchor {
             meta: StoredVoiceMeta {
-                origin: Default::default(),
-                voice_id: "voxcpm_default".into(),
-                display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+                schema_version: ANCHOR_SCHEMA_VERSION,
+                origin: AnchorOrigin::Cloned,
+                voice_id: voice_id.into(),
+                display_name: display_name.into(),
                 language_tag: "zh-CN".into(),
                 preview_text: DEFAULT_CUSTOM_PREVIEW_TEXT.into(),
-                created_at_ms: 1_700_000_000_001,
+                created_at_ms: 1_700_000_000_000,
+                transcript: Some(AnchorTranscript {
+                    text: "测试逐字稿".into(),
+                    language_tag: "zh-CN".into(),
+                    confirmed: true,
+                }),
             },
-            arch_tag: VOICE_ARCH_VOXCPM2,
-            patch_size: 4,
-            feat_dim: 64,
-            prompt_patches: patches.clone(),
-        };
+            sample_rate: sr,
+            pcm_i16: pcm,
+        }
+    }
 
-        // Missing dir / anchor returns Ok(None) cleanly
-        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("missing anchor should be Ok(None)")
-            .is_none());
+    #[test]
+    fn anchor_origin_discriminants_match_observation_abi() {
+        assert_eq!(AnchorOrigin::None as u8, 0);
+        assert_eq!(AnchorOrigin::Bundled as u8, 1);
+        assert_eq!(AnchorOrigin::ColdGen as u8, 2);
+        assert_eq!(AnchorOrigin::Cloned as u8, 3);
+        assert_eq!(AnchorOrigin::Designed as u8, 4);
+        assert_eq!(AnchorOrigin::Unknown as u8, 5);
+        assert_eq!(AnchorOrigin::Imported as u8, 6);
+    }
 
-        // Reject custom_* and path-traversal IDs across all built-in anchor APIs
-        assert!(load_builtin_anchor(&dir, "custom_abc", VOICE_ARCH_VOXCPM2, 4, 64).is_err());
-        assert!(load_builtin_anchor(&dir, "../evil", VOICE_ARCH_VOXCPM2, 4, 64).is_err());
-        assert!(clear_builtin_anchor(&dir, "custom_abc").is_err());
-        assert!(clear_builtin_anchor(&dir, "../evil").is_err());
-        let mut bad_custom = anchor.clone();
-        bad_custom.meta.voice_id = "custom_not_builtin".into();
-        assert!(save_builtin_anchor_atomic(&dir, &bad_custom).is_err());
+    #[test]
+    fn wav_roundtrip_all_sample_rates_even_and_odd_json() {
+        for sr in SUPPORTED_ANCHOR_SAMPLE_RATES {
+            for name in ["偶数名", "奇数名A"] {
+                let anchor = sample_anchor(sr, "custom_test_01", name);
+                let bytes = encode_anchor_wav(&anchor).expect("encode ok");
+                assert_eq!(&bytes[0..4], b"RIFF");
+                assert_eq!(&bytes[8..12], b"WAVE");
+                assert_eq!(
+                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize + 8,
+                    bytes.len()
+                );
+                let decoded = decode_anchor_wav(&bytes).expect("decode ok");
+                assert_eq!(decoded, anchor);
+            }
+        }
+    }
 
-        // Save and load round-trip -> bit-identical f16 patches!
-        save_builtin_anchor_atomic(&dir, &anchor).expect("save builtin anchor ok");
-        let anchor_path = builtin_anchors_dir(&dir).join("voxcpm_default.bbvoice");
-        assert!(anchor_path.is_file());
+    #[test]
+    fn strict_riff_and_version_guards_fail_fast() {
+        let anchor = sample_anchor(16_000, "custom_test_02", "测试");
+        let bytes = encode_anchor_wav(&anchor).expect("encode ok");
 
-        let loaded = load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("load builtin anchor ok")
-            .expect("anchor must be present");
-        assert_eq!(loaded.meta.voice_id, "voxcpm_default");
-        assert_eq!(loaded.arch_tag, VOICE_ARCH_VOXCPM2);
-        assert_eq!(loaded.patch_size, 4);
-        assert_eq!(loaded.feat_dim, 64);
-        assert_eq!(loaded.prompt_patches, patches);
+        // Truncated & trailing junk
+        assert!(decode_anchor_wav(&bytes[..bytes.len() - 1]).is_err());
+        let mut junk = bytes.clone();
+        junk.push(0);
+        assert!(decode_anchor_wav(&junk).is_err());
 
-        // Arch / patch_size / feat_dim mismatches gracefully return Ok(None)
-        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM15, 4, 64)
-            .expect("arch mismatch returns Ok(None)")
-            .is_none());
-        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 2, 64)
-            .expect("patch_size mismatch returns Ok(None)")
-            .is_none());
-        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 32)
-            .expect("feat_dim mismatch returns Ok(None)")
-            .is_none());
+        // Corrupt PCM byte -> CRC fails locally, external degrades to audio-only
+        let mut flipped = bytes.clone();
+        flipped[44] ^= 0x01;
+        assert!(decode_anchor_wav(&flipped).is_err());
+        let (sr, pcm, meta) = decode_external_anchor_wav(&flipped).expect("external fallback");
+        assert_eq!(sr, 16_000);
+        assert_eq!(pcm.len(), 16_000);
+        assert!(meta.is_none());
 
-        // Filename vs embedded meta.voice_id mismatch returns Ok(None)
-        let renamed_path = builtin_anchors_dir(&dir).join("other_voice.bbvoice");
-        fs::copy(&anchor_path, &renamed_path).unwrap();
-        assert!(load_builtin_anchor(&dir, "other_voice", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("voice_id mismatch returns Ok(None)")
-            .is_none());
+        // Unknown bban_version -> local fails, external degrades to audio-only
+        let bban_pos = 44 + 16_000 * 2;
+        let mut future_ver = bytes.clone();
+        future_ver[bban_pos + 8..bban_pos + 10].copy_from_slice(&2u16.to_le_bytes());
+        assert!(decode_anchor_wav(&future_ver).is_err());
+        let (_, _, meta) = decode_external_anchor_wav(&future_ver).expect("external fallback");
+        assert!(meta.is_none());
 
-        // CRC corruption returns Ok(None) without crashing init
-        let mut raw = fs::read(&anchor_path).unwrap();
-        let last = raw.len() - 1;
-        raw[last] ^= 0xFF;
-        fs::write(builtin_anchors_dir(&dir).join("corrupt_voice.bbvoice"), &raw).unwrap();
-        assert!(load_builtin_anchor(&dir, "corrupt_voice", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("corrupt CRC returns Ok(None)")
-            .is_none());
+        // External import forces confirmed = false and clears voice_id
+        let (_, _, ext_meta) = decode_external_anchor_wav(&bytes).expect("external ok");
+        let ext_meta = ext_meta.expect("valid bban parsed");
+        assert!(ext_meta.voice_id.is_empty());
+        assert_eq!(ext_meta.origin, AnchorOrigin::Imported);
+        assert!(!ext_meta.transcript.unwrap().confirmed);
 
-        // Oversized anchor returns Ok(None) without OOM
-        fs::write(
-            builtin_anchors_dir(&dir).join("oversized_voice.bbvoice"),
-            vec![0u8; MAX_BBVOICE_FILE_BYTES + 32],
-        )
-        .unwrap();
-        assert!(load_builtin_anchor(&dir, "oversized_voice", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("oversized file returns Ok(None)")
-            .is_none());
+        // 16 kHz > 10s (160_001 samples) must fail even though < 960_000 B
+        let mut over_10s = anchor.clone();
+        over_10s.pcm_i16 = vec![100i16; 160_001];
+        assert!(encode_anchor_wav(&over_10s).is_err());
+    }
 
-        // Symlink rejection (Unix)
+    #[test]
+    fn digest_excludes_display_name_and_shareable_export_strips_identity() {
+        let mut a = sample_anchor(48_000, "custom_alpha_01", "角色甲");
+        let d1 = a.digest_hex();
+        assert_eq!(d1.len(), 32);
+        a.meta.display_name = "角色乙".into();
+        a.meta.voice_id = "custom_beta_02".into();
+        assert_eq!(a.digest_hex(), d1);
+        a.meta.transcript.as_mut().unwrap().confirmed = false;
+        assert_ne!(a.digest_hex(), d1);
+
+        let shared = encode_shareable_anchor_wav(&a, false).expect("shareable encode");
+        let (sr, pcm, meta) = decode_external_anchor_wav(&shared).expect("external decode");
+        assert_eq!(sr, 48_000);
+        assert_eq!(pcm, a.pcm_i16);
+        let meta = meta.expect("meta present");
+        assert!(meta.voice_id.is_empty());
+        assert!(meta.transcript.is_none());
+    }
+
+    #[test]
+    fn disk_store_roundtrip_and_builtin_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_anchor_wav_test_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let custom = sample_anchor(24_000, "custom_disk_01", "磁盘测试");
+        save_anchor_wav_atomic(&dir, &custom).expect("save custom");
+        let metas = load_all_custom_anchor_metas(&dir);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].0.voice_id, "custom_disk_01");
+        assert_eq!(metas[0].1, custom.content_digest());
+        assert_eq!(load_custom_anchor_wav(&dir, "custom_disk_01").unwrap(), custom);
+
+        let mut builtin = sample_anchor(48_000, "voxcpm_default", "默认音色");
+        builtin.meta.origin = AnchorOrigin::ColdGen;
+        save_builtin_anchor_wav_atomic(&dir, &builtin).expect("save local cold-gen builtin");
+        assert_eq!(
+            load_builtin_anchor_wav(&dir, "voxcpm_default").unwrap(),
+            Some(builtin.clone())
+        );
+
+        // Bundled seed in `bundled_anchors/` takes priority over same-name local `anchors/`,
+        // and removing the bundled seed cleanly restores the local ColdGen anchor.
+        let mut bundled = sample_anchor(48_000, "voxcpm_default", "官方母带");
+        bundled.meta.origin = AnchorOrigin::Bundled;
+        bundled.pcm_i16[0] = 12345;
+        let bundled_dir = bundled_anchors_dir(&dir);
+        fs::create_dir_all(&bundled_dir).unwrap();
+        let bundled_path = bundled_dir.join("voxcpm_default.wav");
+        fs::write(&bundled_path, encode_builtin_anchor_wav(&bundled).unwrap()).unwrap();
+        assert_eq!(
+            load_builtin_anchor_wav(&dir, "voxcpm_default").unwrap(),
+            Some(bundled)
+        );
+        fs::remove_file(&bundled_path).unwrap();
+        assert_eq!(
+            load_builtin_anchor_wav(&dir, "voxcpm_default").unwrap(),
+            Some(builtin)
+        );
+
+        assert_eq!(load_all_custom_anchor_metas(&dir).len(), 1);
+        assert!(clear_builtin_anchor_wav(&dir, "voxcpm_default").unwrap());
+        assert!(delete_anchor_wav(&dir, "custom_disk_01").unwrap());
+        assert!(load_all_custom_anchor_metas(&dir).is_empty());
+
+        // Symlink voices_dir must never follow and delete files outside the sandbox.
         #[cfg(unix)]
         {
-            let sym_path = builtin_anchors_dir(&dir).join("symlink_voice.bbvoice");
-            std::os::unix::fs::symlink(&anchor_path, &sym_path).unwrap();
-            assert!(load_builtin_anchor(&dir, "symlink_voice", VOICE_ARCH_VOXCPM2, 4, 64)
-                .expect("symlink anchor returns Ok(None)")
-                .is_none());
-            let mut sym_rec = anchor.clone();
-            sym_rec.meta.voice_id = "symlink_voice".into();
-            assert!(save_builtin_anchor_atomic(&dir, &sym_rec).is_err());
-            assert!(clear_builtin_anchor(&dir, "symlink_voice").is_err());
-            let _ = fs::remove_file(&sym_path);
+            let outside = dir.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let victim = outside.join("custom_victim_01.wav");
+            fs::write(&victim, b"do-not-delete").unwrap();
+            let sym_dir = dir.join("sym_voices");
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            assert!(delete_anchor_wav(&sym_dir, "custom_victim_01").is_err());
+            assert!(victim.exists());
         }
-
-        // Total isolation from custom voice store & MAX_CUSTOM_VOICES
-        for i in 0..MAX_CUSTOM_VOICES {
-            let custom = StoredVoiceRecord {
-                meta: StoredVoiceMeta {
-                    origin: Default::default(),
-                    voice_id: format!("custom_voice_{i:02}"),
-                    display_name: format!("角色{i}"),
-                    language_tag: "zh-CN".into(),
-                    preview_text: DEFAULT_CUSTOM_PREVIEW_TEXT.into(),
-                    created_at_ms: 1_700_000_000_000 + i as u64,
-                },
-                arch_tag: VOICE_ARCH_VOXCPM2,
-                patch_size: 4,
-                feat_dim: 64,
-                prompt_patches: vec![patches[0].clone()],
-            };
-            save_bbvoice_atomic(&dir, &custom).expect("save custom voice ok");
-        }
-        // Even a stray built-in file copied into top-level voices_dir must never load as custom
-        fs::copy(&anchor_path, dir.join("voxcpm_default.bbvoice")).unwrap();
-        let all_customs = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
-        assert_eq!(all_customs.len(), MAX_CUSTOM_VOICES);
-        assert!(all_customs.iter().all(|r| r.meta.voice_id.starts_with("custom_")));
-
-        // Clear built-in anchor without touching any custom voice
-        assert!(clear_builtin_anchor(&dir, "voxcpm_default").expect("clear ok"));
-        assert!(!clear_builtin_anchor(&dir, "voxcpm_default").expect("idempotent clear"));
-        assert!(load_builtin_anchor(&dir, "voxcpm_default", VOICE_ARCH_VOXCPM2, 4, 64)
-            .expect("cleared anchor returns Ok(None)")
-            .is_none());
-        assert_eq!(
-            load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64).len(),
-            MAX_CUSTOM_VOICES
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }
