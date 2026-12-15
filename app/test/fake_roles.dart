@@ -21,7 +21,7 @@ class FakeRoles extends RoleApi {
   void emitRecording({
     String state = 'recording',
     required int elapsedMs,
-    int maxDurationMs = 15000,
+    int maxDurationMs = 10000,
     double rmsDb = -18.0,
     double peak = 0.5,
     bool limitReached = false,
@@ -130,7 +130,7 @@ class FakeRoles extends RoleApi {
   @override
   Future<int> startRecording() async {
     recordStarts++;
-    return 15000;
+    return 10000;
   }
 
   @override

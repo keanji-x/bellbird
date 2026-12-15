@@ -121,8 +121,12 @@ class RoleMedia(
                 if (start < 0 || end <= start || end > pcm.durationMs) {
                     return result.error("INVALID_RANGE", null, null)
                 }
-                val first = (start.toLong() * pcm.sampleRate / 1000).toInt()
-                val last = (end.toLong() * pcm.sampleRate / 1000).toInt()
+                if (call.method == "enroll" && end - start > VoiceRecorder.MAX_RECORD_SECONDS * 1_000) {
+                    return result.error("INVALID_RANGE", null, null)
+                }
+                val isFullClip = start == 0 && end.toLong() == pcm.durationMs
+                val first = if (isFullClip) 0 else (start.toLong() * pcm.sampleRate / 1000).toInt()
+                val last = if (isFullClip) pcm.samples.size else (end.toLong() * pcm.sampleRate / 1000).toInt().coerceAtMost(pcm.samples.size)
                 if (call.method == "play") {
                     val rev = ++playRevision
                     playingClipId = id
@@ -236,7 +240,7 @@ class RoleMedia(
                     reply.success(
                         mapOf(
                             "recording" to true,
-                            "sampleRate" to VoiceRecorder.SAMPLE_RATE,
+                            "sampleRate" to started.getOrThrow(),
                             "maxDurationMs" to (VoiceRecorder.MAX_RECORD_SECONDS * 1_000),
                         ),
                     )

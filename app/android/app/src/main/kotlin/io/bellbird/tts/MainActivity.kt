@@ -590,7 +590,7 @@ class MainActivity : FlutterActivity() {
             result.success(
                 mapOf(
                     "recording" to true,
-                    "sampleRate" to VoiceRecorder.SAMPLE_RATE,
+                    "sampleRate" to started.getOrThrow(),
                     "maxDurationMs" to (VoiceRecorder.MAX_RECORD_SECONDS * 1_000),
                 ),
             )

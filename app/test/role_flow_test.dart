@@ -708,16 +708,16 @@ void main() {
   );
 
   testWidgets(
-    'Reaching 15s limit auto-finishes recording and attaches cloned voice',
+    'Reaching 10s limit auto-finishes recording and attaches cloned voice',
     (tester) async {
-      final roles = _RecordingScriptRoles(nextDurationMs: 15000);
+      final roles = _RecordingScriptRoles(nextDurationMs: 10000);
       await open(tester, roles);
       await tap(tester, 'create_role');
       await tap(tester, 'role_record');
 
       roles.emitRecording(
         state: 'limit_reached',
-        elapsedMs: 15000,
+        elapsedMs: 10000,
         rmsDb: -14,
         peak: 0.8,
         limitReached: true,
@@ -725,8 +725,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('role_attachment')), findsOneWidget);
-      expect(find.textContaining('15.0 秒'), findsOneWidget);
-      expect(roles.enrolled?.duration, 15000);
+      expect(find.textContaining('10.0 秒'), findsOneWidget);
+      expect(roles.enrolled?.duration, 10000);
     },
   );
 
@@ -866,7 +866,7 @@ void main() {
       await tester.pump();
       roles.emitRecording(state: 'cancelled', elapsedMs: 0);
       await tester.pump();
-      startGate.complete(15000);
+      startGate.complete(10000);
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('inline_recording_card')), findsNothing);
       expect(roles.recordCancels, 1);

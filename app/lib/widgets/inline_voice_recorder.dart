@@ -9,7 +9,7 @@ import '../theme/morandi_palettes.dart';
 
 const int kInlineRecordBarCount = 36;
 const int kInlineRecordMinDurationMs = 1000;
-const int kInlineRecordDefaultMaxMs = 15000;
+const int kInlineRecordDefaultMaxMs = 10000;
 
 enum InlineRecordPhase { idle, starting, recording, cloning }
 

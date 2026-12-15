@@ -7,7 +7,10 @@
     <application
         android:label="Bellbird"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules">
 
         <!-- Optional Qualcomm FastRPC public native libraries so Hexagon HTP NPU offload can load
              libQnnHtpV*Stub.so under Android 12+ linker namespaces; safely ignored on non-Qualcomm devices. -->

@@ -27,12 +27,18 @@ class RoleTrim extends StatefulWidget {
 }
 
 class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
+  static const int _minSelectionMs = 1000;
+  static const int _maxSelectionMs = 10000;
+
   late ReferenceClip clip = widget.clip;
   double? _seekPosition;
   bool applied = false;
   bool loading = false;
-  late int start = widget.initial?.startMs ?? 0;
-  late int end = widget.initial?.endMs ?? clip.durationMs.clamp(0, 10000);
+  late int start = (widget.initial?.startMs ?? 0).clamp(0, clip.durationMs);
+  late int end = (widget.initial?.endMs ?? clip.durationMs).clamp(
+    start,
+    (start + _maxSelectionMs).clamp(0, clip.durationMs),
+  );
   bool authorized = false, playing = false, busy = false;
   String? error;
   int revision = 0;
@@ -143,9 +149,29 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
 
   void _set(int a, int b) {
     _stop();
+    var nextStart = a.clamp(0, clip.durationMs);
+    var nextEnd = b.clamp(0, clip.durationMs);
+    final movingStart = a != start && b == end;
+    if (movingStart) {
+      nextStart = nextStart.clamp(
+        0,
+        (nextEnd - _minSelectionMs).clamp(0, clip.durationMs),
+      );
+      if (nextEnd - nextStart > _maxSelectionMs) {
+        nextEnd = (nextStart + _maxSelectionMs).clamp(0, clip.durationMs);
+      }
+    } else {
+      nextEnd = nextEnd.clamp(
+        (nextStart + _minSelectionMs).clamp(0, clip.durationMs),
+        clip.durationMs,
+      );
+      if (nextEnd - nextStart > _maxSelectionMs) {
+        nextStart = (nextEnd - _maxSelectionMs).clamp(0, clip.durationMs);
+      }
+    }
     setState(() {
-      start = a.clamp(0, end - 1000);
-      end = b.clamp(start + 1000, clip.durationMs);
+      start = nextStart;
+      end = nextEnd;
       error = null;
     });
   }

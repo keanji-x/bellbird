@@ -79,7 +79,7 @@ class VoiceRecordingEvent {
   const VoiceRecordingEvent({
     required this.state,
     required this.elapsedMs,
-    this.maxDurationMs = 15000,
+    this.maxDurationMs = 10000,
     this.rmsDb = -60.0,
     this.peak = 0.0,
     this.limitReached = false,
@@ -96,7 +96,7 @@ class VoiceRecordingEvent {
     return VoiceRecordingEvent(
       state: data['state'] as String? ?? 'recording',
       elapsedMs: (data['elapsedMs'] as num?)?.toInt() ?? 0,
-      maxDurationMs: (data['maxDurationMs'] as num?)?.toInt() ?? 15000,
+      maxDurationMs: (data['maxDurationMs'] as num?)?.toInt() ?? 10000,
       rmsDb: (data['rmsDb'] as num?)?.toDouble() ?? -60.0,
       peak: (data['peak'] as num?)?.toDouble() ?? 0.0,
       limitReached: data['limitReached'] == true,
@@ -200,7 +200,7 @@ class RoleApi {
 
   Future<int> startRecording() async {
     final data = await _media.invokeMapMethod<String, dynamic>('recordStart');
-    return (data?['maxDurationMs'] as num?)?.toInt() ?? 15000;
+    return (data?['maxDurationMs'] as num?)?.toInt() ?? 10000;
   }
 
   Future<ReferenceClip?> stopRecording({String? name}) async {
