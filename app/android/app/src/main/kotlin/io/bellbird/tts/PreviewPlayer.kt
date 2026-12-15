@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -170,6 +171,7 @@ class PreviewPlayer(
                     AudioFormat.ENCODING_PCM_16BIT,
                 ).coerceAtLeast(EngineBridge.CHUNK_BYTES)
 
+                val trackBufferBytes = maxOf(minBufSize * 4, EngineBridge.CHUNK_BYTES * 4)
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -184,7 +186,7 @@ class PreviewPlayer(
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
-                    .setBufferSizeInBytes(maxOf(minBufSize * 4, EngineBridge.CHUNK_BYTES * 4))
+                    .setBufferSizeInBytes(trackBufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
@@ -199,6 +201,7 @@ class PreviewPlayer(
                 // Rust gates the first pull. Only prime the small hardware buffer here.
                 val prefillBytes = EngineBridge.CHUNK_BYTES * 2L
                 var totalWrittenBytes = 0L
+                var lastAmplitude = 0.0
 
                 while (generation.get() == myGen) {
                     val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
@@ -239,8 +242,10 @@ class PreviewPlayer(
                         if (!started) break
                     }
                     if (started && generation.get() == myGen) {
-                        val playedMs = track.playbackHeadPosition.toLong() * 1000L / EngineBridge.SAMPLE_RATE
+                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / EngineBridge.SAMPLE_RATE
                         val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
+                        val amp = computeRmsAmplitude(pcmBytes, bytesWritten)
+                        lastAmplitude = amp
                         emitState(
                             myGen, requestId,
                             playing = true,
@@ -248,36 +253,94 @@ class PreviewPlayer(
                             elapsedMs = elapsed,
                             totalMs = estimatedTotalMs,
                             completed = false,
-                            amplitude = computeRmsAmplitude(pcmBytes, bytesWritten),
+                            amplitude = amp,
                             htpActive = EngineBridge.isHtpActiveIfInitialized(),
                         )
                     }
                     if (isFinal) {
-                        // A clean zero-byte EOF (e.g. URL-only input stripped by Rust) is normal completion.
-                        completed = generation.get() == myGen
+                        // Keep AudioTrack PLAYING while draining buffered speech tail: AOSP resets
+                        // playbackHeadPosition to 0 immediately on stop() for PCM MODE_STREAM.
+                        // Append zero-PCM silence (not counted in totalWrittenFrames) so short clips
+                        // release AudioFlinger's FS_FILLING gate and long clips flush without underrun.
+                        val totalWrittenFrames = totalWrittenBytes / 2L
+                        if (started && totalWrittenFrames > 0L && generation.get() == myGen) {
+                            val bufferFrames = runCatching { track.bufferSizeInFrames }
+                                .getOrDefault((trackBufferBytes / 2).coerceAtLeast(1))
+                            val actualBufferBytes = maxOf(trackBufferBytes, bufferFrames * 2)
+                            val padBytes = previewDrainSilencePadBytes(
+                                totalWrittenBytes = totalWrittenBytes,
+                                bufferSizeInBytes = actualBufferBytes,
+                                minBufSize = minBufSize,
+                            )
+                            if (padBytes > 0L) {
+                                val silenceChunk = ByteArray(2_400) // 50ms @ 24kHz PCM16
+                                var padRemaining = padBytes
+                                while (padRemaining > 0L && generation.get() == myGen) {
+                                    val toWrite = minOf(padRemaining, silenceChunk.size.toLong()).toInt()
+                                    val written = track.write(silenceChunk, 0, toWrite, AudioTrack.WRITE_BLOCKING)
+                                    if (generation.get() != myGen) break
+                                    check(written >= 0) { "AudioTrack silence pad write failed: $written" }
+                                    if (written == 0) break
+                                    padRemaining -= written
+                                }
+                            }
+                            if (generation.get() == myGen) {
+                                val drained = drainAudioTrackPlayback(
+                                    totalFrames = totalWrittenFrames,
+                                    sampleRate = EngineBridge.SAMPLE_RATE,
+                                    bufferFrames = bufferFrames,
+                                    cancelled = { generation.get() != myGen },
+                                    headPosition = {
+                                        if (generation.get() != myGen) {
+                                            0L
+                                        } else {
+                                            track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                                        }
+                                    },
+                                    onProgress = { headFrames ->
+                                        if (generation.get() == myGen) {
+                                            val playedMs = headFrames * 1000L / EngineBridge.SAMPLE_RATE
+                                            val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
+                                            val remainingFrac = ((totalWrittenFrames - headFrames).toDouble() /
+                                                bufferFrames.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+                                            emitState(
+                                                myGen, requestId,
+                                                playing = true,
+                                                progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
+                                                elapsedMs = elapsed,
+                                                totalMs = estimatedTotalMs,
+                                                completed = false,
+                                                amplitude = lastAmplitude * remainingFrac,
+                                                htpActive = EngineBridge.isHtpActiveIfInitialized(),
+                                            )
+                                        }
+                                    },
+                                    nowMs = { SystemClock.elapsedRealtime() },
+                                )
+                                completed = drained && generation.get() == myGen
+                            }
+                        } else {
+                            // Clean zero-byte EOF (e.g. URL-only input stripped by Rust) is normal completion.
+                            completed = generation.get() == myGen
+                        }
                         break
                     }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Preview playback stopped: ${e.message}")
             } finally {
+                val underruns: Int?
                 synchronized(stateLock) {
                     if (activeCancelToken == cancelToken) activeCancelToken = 0L
                     if (activeTrack === track) activeTrack = null
-                }
-                val underruns = runCatching { track?.underrunCount }.getOrNull()
-                try {
-                    if (completed && track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        // Graceful drain on natural EOF so the final ~200-400ms tail is never truncated.
-                        track.stop()
-                    } else {
+                    underruns = runCatching { track?.underrunCount }.getOrNull()
+                    try {
                         track?.pause()
                         track?.flush()
-                    }
-                } catch (_: Exception) {
-                    completed = false
-                } finally {
-                    try { track?.release() } catch (_: Exception) {}
+                    } catch (_: Exception) {}
+                    try {
+                        track?.release()
+                    } catch (_: Exception) {}
                 }
                 if (completed) measurement.outcome = Outcome.DONE
                 if (streamHandle != 0L) measurement.capture(streamHandle)
@@ -308,19 +371,18 @@ class PreviewPlayer(
 
     fun stop(emitIdle: Boolean = true) {
         val stoppedGen = generation.incrementAndGet()
-        val track: AudioTrack?
         synchronized(stateLock) {
-            // The worker detaches under this same lock before freeing the handle.
+            // Serialize pause/flush with worker release() so AudioTrack is never touched after release.
             val token = activeCancelToken
             if (token != 0L) EngineBridge.nativeCancel(token)
-            track = activeTrack
+            val track = activeTrack
             activeCancelToken = 0L
             activeTrack = null
+            try {
+                track?.pause()
+                track?.flush()
+            } catch (_: Exception) {}
         }
-        try {
-            track?.pause()
-            track?.flush()
-        } catch (_: Exception) {}
         if (emitIdle) {
             emitState(stoppedGen, currentRequestId, playing = false, progress = -1.0, elapsedMs = -1, totalMs = -1, completed = false)
         }
