@@ -21,10 +21,18 @@ import java.util.concurrent.atomic.AtomicInteger
  * JVM unit tests.
  */
 internal object TtsMetadataResolver {
+    // Reserved synthetic metadata aliases (must not be used as concrete `.bbvoice` IDs in model packs).
+    internal const val DEFAULT_CHINESE_VOICE_ID = "zh_default"
     internal const val COLD_START_ENGLISH_VOICE_ID = "en_default"
+
+    private val SYNTHETIC_ALIAS_VOICE_IDS = setOf(
+        DEFAULT_CHINESE_VOICE_ID,
+        COLD_START_ENGLISH_VOICE_ID,
+    )
 
     private val COMPAT_BUILTIN_VOICE_IDS = setOf(
         VoicePreferences.DEFAULT_VOICE_ID,
+        DEFAULT_CHINESE_VOICE_ID,
         COLD_START_ENGLISH_VOICE_ID,
         "zh_story_warm",
         "zh_narrator_calm",
@@ -40,8 +48,19 @@ internal object TtsMetadataResolver {
         return if (isSafeVoiceId(trimmed)) trimmed else VoicePreferences.DEFAULT_VOICE_ID
     }
 
+    private fun primaryLanguageSubtag(lang: String?): String? {
+        val normalized = lang?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        val sep = normalized.indexOfAny(charArrayOf('-', '_'))
+        return if (sep >= 0) normalized.substring(0, sep) else normalized
+    }
+
+    internal fun isSupportedLanguage(lang: String?): Boolean = when (primaryLanguageSubtag(lang)) {
+        "zho", "zh", "cmn", "eng", "en" -> true
+        else -> false
+    }
+
     private fun isEnglishLanguage(lang: String?): Boolean {
-        val code = lang?.trim()?.lowercase(Locale.ROOT) ?: return false
+        val code = primaryLanguageSubtag(lang)
         return code == "eng" || code == "en"
     }
 
@@ -55,14 +74,77 @@ internal object TtsMetadataResolver {
     fun inferFallbackLanguageTag(voiceId: String): String =
         if (isEnglishVoiceId(voiceId)) "en-US" else "zh-CN"
 
+    /**
+     * Bilingual VoxCPM catalogs (VoxCPM 1.5 / 2: `voxcpm_default`, optional bundled non-English
+     * anchors, and optional `custom_*` clones) synthesize both Chinese and English with the user's
+     * active voice regardless of the voice's stored `languageTag`. Legacy multi-speaker catalogs
+     * (e.g. Qwen3-TTS) ship a dedicated built-in English voice (`en_narrator_studio`) and keep
+     * language-based speaker switching.
+     */
+    private fun usesMultilingualVoiceRouting(initializedVoices: List<VoiceEntry>): Boolean =
+        initializedVoices.any { it.voiceId == VoicePreferences.DEFAULT_VOICE_ID } &&
+            initializedVoices.none {
+                it.voiceId in SYNTHETIC_ALIAS_VOICE_IDS ||
+                    (!isSafeCustomVoiceId(it.voiceId) && it.languageTag.startsWith("en", ignoreCase = true))
+            }
+
+    private fun withDynamicLanguageAliases(voices: List<VoiceEntry>): List<VoiceEntry> {
+        val result = voices.toMutableList()
+        if (result.none { it.voiceId == DEFAULT_CHINESE_VOICE_ID }) {
+            result.add(
+                VoiceEntry(
+                    voiceId = DEFAULT_CHINESE_VOICE_ID,
+                    displayName = DEFAULT_CHINESE_VOICE_ID,
+                    languageTag = "zh-CN",
+                    previewText = "",
+                ),
+            )
+        }
+        if (result.none { it.voiceId == COLD_START_ENGLISH_VOICE_ID }) {
+            result.add(
+                VoiceEntry(
+                    voiceId = COLD_START_ENGLISH_VOICE_ID,
+                    displayName = COLD_START_ENGLISH_VOICE_ID,
+                    languageTag = "en-US",
+                    previewText = "",
+                ),
+            )
+        }
+        return result
+    }
+
+    private fun resolveLanguageMatchedVoice(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoice: VoiceEntry?,
+        isEnglish: Boolean,
+    ): String {
+        if (preferredVoice != null) {
+            val prefIsEn = preferredVoice.languageTag.startsWith("en", ignoreCase = true)
+            if (prefIsEn == isEnglish) return preferredVoice.voiceId
+        }
+        val langMatch = initializedVoices.firstOrNull {
+            it.languageTag.startsWith(if (isEnglish) "en" else "zh", ignoreCase = true)
+        }
+        return langMatch?.voiceId ?: preferredVoice?.voiceId ?: initializedVoices.first().voiceId
+    }
+
     fun resolveVoices(
         initializedVoices: List<VoiceEntry>,
         preferredVoiceId: String,
     ): List<VoiceEntry> {
-        if (initializedVoices.isNotEmpty()) return initializedVoices
+        // Expose stable dynamic language aliases (`zh_default`, `en_default`) in both cold and warm
+        // catalogs so cold-issued defaults always survive AOSP `setLanguage()` voice-list lookup
+        // across initialization, and bilingual VoxCPM clients track subsequent role changes.
+        if (initializedVoices.isNotEmpty()) {
+            return withDynamicLanguageAliases(initializedVoices)
+        }
         val preferred = normalizePreferredVoiceId(preferredVoiceId)
-        val englishVoiceId = if (isEnglishVoiceId(preferred)) preferred else COLD_START_ENGLISH_VOICE_ID
-        val ids = linkedSetOf(preferred, VoicePreferences.DEFAULT_VOICE_ID, englishVoiceId)
+        val ids = linkedSetOf(
+            DEFAULT_CHINESE_VOICE_ID,
+            COLD_START_ENGLISH_VOICE_ID,
+            preferred,
+            VoicePreferences.DEFAULT_VOICE_ID,
+        )
         return ids.map { id ->
             VoiceEntry(
                 voiceId = id,
@@ -80,7 +162,7 @@ internal object TtsMetadataResolver {
     ): Boolean {
         if (voiceName.isNullOrBlank()) return false
         if (initializedVoices.isNotEmpty()) {
-            // Honor exact catalog entries plus engine-issued cold-start / legacy built-in aliases
+            // Honor exact catalog entries plus engine-issued dynamic / legacy built-in aliases
             // that `resolveSynthesisVoiceName` maps cleanly onto an active initialized voice.
             return initializedVoices.any { it.voiceId == voiceName } ||
                 voiceName in COMPAT_BUILTIN_VOICE_IDS
@@ -96,26 +178,35 @@ internal object TtsMetadataResolver {
         preferredVoiceId: String,
         lang: String?,
     ): String {
+        val isEnglish = isEnglishLanguage(lang)
+        // Use stable dynamic language aliases during cold start and on bilingual VoxCPM catalogs so
+        // AOSP `setLanguage()` sees an exact locale match, never pins a stale concrete speaker into
+        // `mParams`, and dynamically follows the user's active cloned/default role at synthesis time.
+        if (initializedVoices.isEmpty() || usesMultilingualVoiceRouting(initializedVoices)) {
+            return if (isEnglish) COLD_START_ENGLISH_VOICE_ID else DEFAULT_CHINESE_VOICE_ID
+        }
+
+        val preferred = normalizePreferredVoiceId(preferredVoiceId)
+        val preferredVoice = initializedVoices.firstOrNull { it.voiceId == preferred }
+        return resolveLanguageMatchedVoice(initializedVoices, preferredVoice, isEnglish)
+    }
+
+    private fun resolveConcreteVoiceName(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoiceId: String,
+        lang: String?,
+    ): String {
         val preferred = normalizePreferredVoiceId(preferredVoiceId)
         val isEnglish = isEnglishLanguage(lang)
-        if (initializedVoices.isEmpty()) {
-            return if (isEnglish) {
-                if (isEnglishVoiceId(preferred)) preferred else COLD_START_ENGLISH_VOICE_ID
-            } else {
-                if (isEnglishVoiceId(preferred)) VoicePreferences.DEFAULT_VOICE_ID else preferred
-            }
-        }
-
         val preferredVoice = initializedVoices.firstOrNull { it.voiceId == preferred }
-        if (preferredVoice != null) {
-            val prefIsEn = preferredVoice.languageTag.startsWith("en", ignoreCase = true)
-            if (prefIsEn == isEnglish) return preferredVoice.voiceId
+
+        if (usesMultilingualVoiceRouting(initializedVoices)) {
+            return preferredVoice?.voiceId
+                ?: initializedVoices.firstOrNull { it.voiceId == VoicePreferences.DEFAULT_VOICE_ID }?.voiceId
+                ?: initializedVoices.first().voiceId
         }
 
-        val langMatch = initializedVoices.firstOrNull {
-            it.languageTag.startsWith(if (isEnglish) "en" else "zh", ignoreCase = true)
-        }
-        return langMatch?.voiceId ?: initializedVoices.first().voiceId
+        return resolveLanguageMatchedVoice(initializedVoices, preferredVoice, isEnglish)
     }
 
     fun resolveSynthesisVoiceName(
@@ -124,6 +215,23 @@ internal object TtsMetadataResolver {
         requestedVoiceName: String?,
         lang: String?,
     ): String {
+        if (initializedVoices.isEmpty()) {
+            // Empty-catalog fallback (e.g. voice JSON parse failure after init): preserve an
+            // explicit safe concrete voice request, never leak synthetic aliases (`zh_default`,
+            // `en_default`) to Rust, and fall back to a concrete preferred/default ID.
+            if (!requestedVoiceName.isNullOrBlank() &&
+                requestedVoiceName !in SYNTHETIC_ALIAS_VOICE_IDS &&
+                isSafeVoiceId(requestedVoiceName)
+            ) {
+                return requestedVoiceName
+            }
+            val preferred = normalizePreferredVoiceId(preferredVoiceId)
+            return if (preferred in SYNTHETIC_ALIAS_VOICE_IDS) {
+                VoicePreferences.DEFAULT_VOICE_ID
+            } else {
+                preferred
+            }
+        }
         if (!requestedVoiceName.isNullOrBlank() && initializedVoices.any { it.voiceId == requestedVoiceName }) {
             return requestedVoiceName
         }
@@ -133,7 +241,7 @@ internal object TtsMetadataResolver {
                 if (isEnglishVoiceId(requestedVoiceName)) "eng" else "zho"
             else -> null
         }
-        return resolveDefaultVoiceName(initializedVoices, preferredVoiceId, effectiveLang)
+        return resolveConcreteVoiceName(initializedVoices, preferredVoiceId, effectiveLang)
     }
 }
 
@@ -170,14 +278,12 @@ class BellbirdTtsService : TextToSpeechService() {
         ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
     }
 
-    override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {
-        val code = lang?.lowercase(Locale.ROOT) ?: return TextToSpeech.LANG_NOT_SUPPORTED
-        return when {
-            code == "zho" || code == "zh" || code == "cmn" -> TextToSpeech.LANG_COUNTRY_AVAILABLE
-            code == "eng" || code == "en" -> TextToSpeech.LANG_COUNTRY_AVAILABLE
-            else -> TextToSpeech.LANG_NOT_SUPPORTED
+    override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int =
+        if (TtsMetadataResolver.isSupportedLanguage(lang)) {
+            TextToSpeech.LANG_COUNTRY_AVAILABLE
+        } else {
+            TextToSpeech.LANG_NOT_SUPPORTED
         }
-    }
 
     override fun onLoadLanguage(lang: String?, country: String?, variant: String?): Int {
         return onIsLanguageAvailable(lang, country, variant)

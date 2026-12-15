@@ -24,59 +24,116 @@ class BellbirdTtsMetadataTest {
         voices: List<VoiceEntry>,
         preferred: String,
         lang: String?,
-        expectedLanguagePrefix: String,
+        expectedLocale: Locale,
+        postLoadVoices: List<VoiceEntry> = voices,
     ): String {
+        if (lang != null) {
+            assertTrue(
+                "onIsLanguageAvailable must accept lang=$lang",
+                TtsMetadataResolver.isSupportedLanguage(lang),
+            )
+        }
         val defaultName = TtsMetadataResolver.resolveDefaultVoiceName(voices, preferred, lang)
         assertTrue("default voice name for lang=$lang must not be blank", defaultName.isNotBlank())
         assertTrue(
             "onLoadVoice/onIsValidVoiceName must accept default voice '$defaultName' for lang=$lang",
-            TtsMetadataResolver.isValidVoiceName(voices, preferred, defaultName),
+            TtsMetadataResolver.isValidVoiceName(postLoadVoices, preferred, defaultName),
         )
-        val exposed = TtsMetadataResolver.resolveVoices(voices, preferred)
+        val exposed = TtsMetadataResolver.resolveVoices(postLoadVoices, preferred)
         val matchingEntry = exposed.firstOrNull { it.voiceId == defaultName }
         assertTrue(
             "onGetVoices must expose default voice '$defaultName' for lang=$lang (got ${exposed.map { it.voiceId }})",
             matchingEntry != null,
         )
-        assertTrue(
-            "voice '$defaultName' for lang=$lang should match '$expectedLanguagePrefix' (got ${matchingEntry!!.languageTag})",
-            matchingEntry.languageTag.startsWith(expectedLanguagePrefix, ignoreCase = true),
+        assertEquals(
+            "voice '$defaultName' for lang=$lang must match exact locale $expectedLocale",
+            expectedLocale,
+            Locale.forLanguageTag(matchingEntry!!.languageTag),
         )
         return defaultName
     }
 
+    private fun assertAospSetLanguageAndSynthesize(
+        defaultLookupVoices: List<VoiceEntry>,
+        postLoadVoices: List<VoiceEntry>,
+        warmCatalog: List<VoiceEntry>,
+        setLanguagePreferred: String,
+        synthesisPreferred: String,
+        lang: String?,
+        expectedDefaultName: String,
+        expectedLocale: Locale,
+        expectedSynthesizedVoiceId: String,
+    ) {
+        val defaultName = assertAospLanguageConsistency(
+            voices = defaultLookupVoices,
+            preferred = setLanguagePreferred,
+            lang = lang,
+            expectedLocale = expectedLocale,
+            postLoadVoices = postLoadVoices,
+        )
+        assertEquals(expectedDefaultName, defaultName)
+        val synthesized = TtsMetadataResolver.resolveSynthesisVoiceName(
+            initializedVoices = warmCatalog,
+            preferredVoiceId = synthesisPreferred,
+            requestedVoiceName = defaultName,
+            lang = lang,
+        )
+        assertEquals(expectedSynthesizedVoiceId, synthesized)
+        assertFalse(
+            "synthetic alias '$synthesized' must never reach Rust synthesis",
+            synthesized == TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID ||
+                synthesized == TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+        )
+        assertTrue(
+            "synthesized voice '$synthesized' must exist in warm catalog ${warmCatalog.map { it.voiceId }}",
+            warmCatalog.any { it.voiceId == synthesized },
+        )
+    }
+
     @Test
-    fun coldStartMetadata_handlesFreshLegacyCustomAndEnglishPreferencesWithoutFalseRejectsOrChinesePinning() {
-        // 1. Fresh install default (`voxcpm_default`): ZH gets voxcpm_default, EN gets en_default.
+    fun coldStartMetadata_handlesFreshLegacyCustomAndEnglishPreferencesWithoutFalseRejectsOrPinning() {
+        // 1. Fresh install default (`voxcpm_default`): ZH gets `zh_default`, EN gets `en_default`.
         assertEquals("voxcpm_default", VoicePreferences.DEFAULT_VOICE_ID)
         assertEquals(
-            "voxcpm_default",
-            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "zho", "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "zho", Locale.SIMPLIFIED_CHINESE),
         )
         assertEquals(
-            "voxcpm_default",
-            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "cmn", "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "cmn", Locale.SIMPLIFIED_CHINESE),
         )
         assertEquals(
-            "voxcpm_default",
-            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, null, "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "zh-CN", Locale.SIMPLIFIED_CHINESE),
+        )
+        assertEquals(
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, null, Locale.SIMPLIFIED_CHINESE),
         )
         assertEquals(
             TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "eng", "en"),
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "eng", Locale.US),
         )
         assertEquals(
             TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "en", "en"),
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, "en", Locale.US),
         )
+        assertEquals(
+            TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), VoicePreferences.DEFAULT_VOICE_ID, " en_US ", Locale.US),
+        )
+        assertFalse(TtsMetadataResolver.isSupportedLanguage(null))
+        assertFalse(TtsMetadataResolver.isSupportedLanguage(""))
+        assertFalse(TtsMetadataResolver.isSupportedLanguage("   "))
+        assertFalse(TtsMetadataResolver.isSupportedLanguage("fra"))
 
-        // 2. Legacy Qwen3 saved default (`zh_story_warm`): MUST still accept `voxcpm_default` & custom_*
-        //    and MUST NOT pin `zh_story_warm` onto English requests.
+        // 2. Legacy Qwen3 saved default (`zh_story_warm`): cold defaults stay on stable dynamic
+        //    aliases (`zh_default` / `en_default`), while legacy & custom IDs remain accepted.
         assertEquals(
-            "zh_story_warm",
-            assertAospLanguageConsistency(emptyList(), "zh_story_warm", "zho", "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), "zh_story_warm", "zho", Locale.SIMPLIFIED_CHINESE),
         )
-        val legacyEn = assertAospLanguageConsistency(emptyList(), "zh_story_warm", "eng", "en")
+        val legacyEn = assertAospLanguageConsistency(emptyList(), "zh_story_warm", "eng", Locale.US)
         assertEquals(TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID, legacyEn)
         assertFalse(legacyEn.startsWith("zh"))
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "zh_story_warm", "voxcpm_default"))
@@ -84,43 +141,55 @@ class BellbirdTtsMetadataTest {
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "zh_story_warm", "custom_18f01234_00"))
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "zh_story_warm", "en_narrator_studio"))
 
-        // 3. Saved custom voice preference (`custom_18f0_00`): accepted for ZH, never pinned for EN,
-        //    and other valid custom_* voices are also accepted during cold start.
+        // 3. Saved custom voice preference (`custom_18f0_00`): dynamic aliases avoid pinning,
+        //    and explicit custom_* voices remain accepted during cold start.
         assertEquals(
-            "custom_18f0_00",
-            assertAospLanguageConsistency(emptyList(), "custom_18f0_00", "zho", "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), "custom_18f0_00", "zho", Locale.SIMPLIFIED_CHINESE),
         )
         assertEquals(
             TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-            assertAospLanguageConsistency(emptyList(), "custom_18f0_00", "eng", "en"),
+            assertAospLanguageConsistency(emptyList(), "custom_18f0_00", "eng", Locale.US),
         )
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "custom_18f0_00", "custom_18f0_00"))
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "custom_18f0_00", "custom_other_99"))
         assertTrue(TtsMetadataResolver.isValidVoiceName(emptyList(), "custom_18f0_00", "voxcpm_default"))
 
-        // 4. Saved English preference (`en_narrator_studio`): honored for EN, never pinned for ZH.
+        // 4. Saved English preference (`en_narrator_studio`): cold defaults use dynamic aliases so
+        //    a cold -> warm VoxCPM2 upgrade never fails AOSP `setLanguage()`, while explicit
+        //    `en_narrator_studio` remains exposed and valid during cold start.
         assertEquals(
-            "en_narrator_studio",
-            assertAospLanguageConsistency(emptyList(), "en_narrator_studio", "eng", "en"),
+            TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), "en_narrator_studio", "eng", Locale.US),
         )
         assertEquals(
-            "voxcpm_default",
-            assertAospLanguageConsistency(emptyList(), "en_narrator_studio", "zho", "zh"),
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            assertAospLanguageConsistency(emptyList(), "en_narrator_studio", "zho", Locale.SIMPLIFIED_CHINESE),
         )
         val enVoices = TtsMetadataResolver.resolveVoices(emptyList(), "en_narrator_studio")
-        assertEquals(listOf("en_narrator_studio", "voxcpm_default"), enVoices.map { it.voiceId })
-        assertEquals(Locale.US, Locale.forLanguageTag(enVoices[0].languageTag))
-        assertEquals(Locale.SIMPLIFIED_CHINESE, Locale.forLanguageTag(enVoices[1].languageTag))
+        assertEquals(
+            listOf(
+                TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                "en_narrator_studio",
+                "voxcpm_default",
+            ),
+            enVoices.map { it.voiceId },
+        )
+        assertEquals(Locale.SIMPLIFIED_CHINESE, Locale.forLanguageTag(enVoices[0].languageTag))
+        assertEquals(Locale.US, Locale.forLanguageTag(enVoices[1].languageTag))
+        assertEquals(Locale.US, Locale.forLanguageTag(enVoices[2].languageTag))
+        assertEquals(Locale.SIMPLIFIED_CHINESE, Locale.forLanguageTag(enVoices[3].languageTag))
 
-        // 5. Blank or hostile preference normalizes cleanly to `voxcpm_default`.
+        // 5. Blank or hostile preference normalizes cleanly to dynamic aliases + `voxcpm_default`.
         for (badPref in listOf("", "   ", "../evil", "bad voice")) {
             assertEquals(
-                "voxcpm_default",
-                assertAospLanguageConsistency(emptyList(), badPref, "zho", "zh"),
+                TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                assertAospLanguageConsistency(emptyList(), badPref, "zho", Locale.SIMPLIFIED_CHINESE),
             )
             assertEquals(
                 TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-                assertAospLanguageConsistency(emptyList(), badPref, "eng", "en"),
+                assertAospLanguageConsistency(emptyList(), badPref, "eng", Locale.US),
             )
         }
 
@@ -150,7 +219,15 @@ class BellbirdTtsMetadataTest {
     fun initializedMetadata_switchesToExactCatalogAndResolvesColdStartSynthesisHandoff() {
         val multiLangVoices = listOf(zhCalm, zhStory, enStudio, customZh)
 
-        assertEquals(multiLangVoices, TtsMetadataResolver.resolveVoices(multiLangVoices, zhStory.voiceId))
+        // Warm legacy multi-speaker catalog keeps all native voices plus dynamic aliases (`zh_default`,
+        // `en_default`) so cold-issued defaults survive cold -> warm AOSP `getVoices()` lookups.
+        assertEquals(
+            multiLangVoices.map { it.voiceId } + listOf(
+                TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            ),
+            TtsMetadataResolver.resolveVoices(multiLangVoices, zhStory.voiceId).map { it.voiceId },
+        )
         assertEquals(customZh.voiceId, TtsMetadataResolver.resolveDefaultVoiceName(multiLangVoices, customZh.voiceId, "zho"))
         assertEquals(customZh.voiceId, TtsMetadataResolver.resolveDefaultVoiceName(multiLangVoices, customZh.voiceId, "zh"))
         assertEquals(customZh.voiceId, TtsMetadataResolver.resolveDefaultVoiceName(multiLangVoices, customZh.voiceId, null))
@@ -159,34 +236,77 @@ class BellbirdTtsMetadataTest {
         assertEquals(enStudio.voiceId, TtsMetadataResolver.resolveDefaultVoiceName(multiLangVoices, enStudio.voiceId, "eng"))
         assertEquals(zhCalm.voiceId, TtsMetadataResolver.resolveDefaultVoiceName(multiLangVoices, enStudio.voiceId, "zho"))
 
-        // Warm VoxCPM2 catalog honors active catalog entries AND engine-issued cold-start / legacy
-        // built-in aliases (`en_default`, `zh_story_warm`) while strictly rejecting deleted custom
-        // or unknown voice names.
+        // Warm VoxCPM2 catalog honors active catalog entries AND engine-issued dynamic / legacy
+        // built-in aliases (`zh_default`, `en_default`, `zh_story_warm`) while strictly rejecting
+        // deleted custom or unknown voice names.
         val voxVoices = listOf(voxDefault, customZh)
         assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, voxDefault.voiceId))
         assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, customZh.voiceId))
         assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, "zh_story_warm"))
+        assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID))
         assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID))
         assertFalse(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, "custom_deleted"))
         assertFalse(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, "nonexistent_voice"))
         assertFalse(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, ""))
         assertFalse(TtsMetadataResolver.isValidVoiceName(voxVoices, voxDefault.voiceId, null))
 
-        // Cold -> warm transition: voices issued during cold start (`en_default`, legacy `zh_story_warm`)
-        // remain accepted by `isValidVoiceName`/`onLoadVoice` after init completes and resolve cleanly
-        // in synthesis (even when `request.language` is omitted).
-        val coldIssuedEn = TtsMetadataResolver.resolveDefaultVoiceName(emptyList(), "zh_story_warm", "eng")
-        val coldIssuedZh = TtsMetadataResolver.resolveDefaultVoiceName(emptyList(), "zh_story_warm", "zho")
-        assertEquals(TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID, coldIssuedEn)
-        assertEquals("zh_story_warm", coldIssuedZh)
-        assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, "zh_story_warm", coldIssuedEn))
-        assertTrue(TtsMetadataResolver.isValidVoiceName(voxVoices, "zh_story_warm", coldIssuedZh))
+        // Cold -> warm AOSP `setLanguage()` race transitions: default voice returned while cold
+        // MUST pass warm `isValidVoiceName`, appear in warm `resolveVoices` with exact locale, and
+        // synthesize with the right concrete voice on BOTH legacy Qwen3 and VoxCPM2 catalogs.
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = emptyList(),
+            postLoadVoices = multiLangVoices,
+            warmCatalog = multiLangVoices,
+            setLanguagePreferred = zhStory.voiceId,
+            synthesisPreferred = zhStory.voiceId,
+            lang = "eng",
+            expectedDefaultName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            expectedLocale = Locale.US,
+            expectedSynthesizedVoiceId = enStudio.voiceId,
+        )
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = emptyList(),
+            postLoadVoices = multiLangVoices,
+            warmCatalog = multiLangVoices,
+            setLanguagePreferred = enStudio.voiceId,
+            synthesisPreferred = enStudio.voiceId,
+            lang = "zho",
+            expectedDefaultName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            expectedLocale = Locale.SIMPLIFIED_CHINESE,
+            expectedSynthesizedVoiceId = zhCalm.voiceId,
+        )
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = emptyList(),
+            postLoadVoices = voxVoices,
+            warmCatalog = voxVoices,
+            setLanguagePreferred = "en_narrator_studio",
+            synthesisPreferred = "en_narrator_studio",
+            lang = "eng",
+            expectedDefaultName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            expectedLocale = Locale.US,
+            expectedSynthesizedVoiceId = voxDefault.voiceId,
+        )
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = emptyList(),
+            postLoadVoices = voxVoices,
+            warmCatalog = voxVoices,
+            setLanguagePreferred = customZh.voiceId,
+            synthesisPreferred = customZh.voiceId,
+            lang = "zho",
+            expectedDefaultName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            expectedLocale = Locale.SIMPLIFIED_CHINESE,
+            expectedSynthesizedVoiceId = customZh.voiceId,
+        )
+
+        // Legacy cached aliases (`zh_story_warm`, `en_default`, `zh_default`) resolve cleanly even
+        // when `request.language` is omitted. On VoxCPM2, a missing/stale preference falls back to
+        // `voxcpm_default` instead of hijacking an unrelated custom clone.
         assertEquals(
-            customEn.voiceId,
+            voxDefault.voiceId,
             TtsMetadataResolver.resolveSynthesisVoiceName(
                 initializedVoices = listOf(voxDefault, customZh, customEn),
                 preferredVoiceId = "zh_story_warm",
-                requestedVoiceName = coldIssuedEn,
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
                 lang = null,
             ),
         )
@@ -195,38 +315,17 @@ class BellbirdTtsMetadataTest {
             TtsMetadataResolver.resolveSynthesisVoiceName(
                 initializedVoices = voxVoices,
                 preferredVoiceId = "zh_story_warm",
-                requestedVoiceName = coldIssuedZh,
+                requestedVoiceName = "zh_story_warm",
                 lang = null,
             ),
         )
-
-        // Post-init synthesis handoff: cold-start English placeholder (`en_default`) resolves cleanly
-        // to the real English voice when available, or bilingual `voxcpm_default` otherwise.
         assertEquals(
             enStudio.voiceId,
             TtsMetadataResolver.resolveSynthesisVoiceName(
                 initializedVoices = multiLangVoices,
                 preferredVoiceId = zhStory.voiceId,
                 requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-                lang = "eng",
-            ),
-        )
-        assertEquals(
-            customEn.voiceId,
-            TtsMetadataResolver.resolveSynthesisVoiceName(
-                initializedVoices = listOf(voxDefault, customZh, customEn),
-                preferredVoiceId = customZh.voiceId,
-                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-                lang = "eng",
-            ),
-        )
-        assertEquals(
-            voxDefault.voiceId,
-            TtsMetadataResolver.resolveSynthesisVoiceName(
-                initializedVoices = voxVoices,
-                preferredVoiceId = customZh.voiceId,
-                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
-                lang = "eng",
+                lang = null,
             ),
         )
 
@@ -247,6 +346,242 @@ class BellbirdTtsMetadataTest {
                 preferredVoiceId = voxDefault.voiceId,
                 requestedVoiceName = "custom_deleted_01",
                 lang = "zho",
+            ),
+        )
+    }
+
+    @Test
+    fun warmVoxCpmCatalog_routesBothLanguagesToActiveClonedVoiceAndPreservesAospContract() {
+        val voxVoices = listOf(voxDefault, customZh)
+        val multiCustomVoxVoices = listOf(voxDefault, customZh, customEn)
+        val enOnlyCustomVoxVoices = listOf(voxDefault, customEn)
+
+        // Warm VoxCPM2 exposes both dynamic aliases (`zh_default` -> zh-CN, `en_default` -> en-US)
+        // alongside concrete voices so AOSP `setLanguage()` always sees exact locale matches
+        // without pinning a concrete speaker into `mParams`.
+        assertEquals(
+            listOf(
+                voxDefault.voiceId,
+                customZh.voiceId,
+                TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            ),
+            TtsMetadataResolver.resolveVoices(voxVoices, customZh.voiceId).map { it.voiceId },
+        )
+
+        // Issue #35 regression: full AOSP `setLanguage()` + `onSynthesizeText()` sequence with a
+        // cloned `custom_*` voice (tagged `zh-CN` by default) routes English AND Chinese to `customZh`.
+        for (lang in listOf("eng", "en", "en-US")) {
+            assertAospSetLanguageAndSynthesize(
+                defaultLookupVoices = voxVoices,
+                postLoadVoices = voxVoices,
+                warmCatalog = voxVoices,
+                setLanguagePreferred = customZh.voiceId,
+                synthesisPreferred = customZh.voiceId,
+                lang = lang,
+                expectedDefaultName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                expectedLocale = Locale.US,
+                expectedSynthesizedVoiceId = customZh.voiceId,
+            )
+        }
+        for (lang in listOf("zho", "zh", "cmn", "zh-CN", null)) {
+            assertAospSetLanguageAndSynthesize(
+                defaultLookupVoices = voxVoices,
+                postLoadVoices = voxVoices,
+                warmCatalog = voxVoices,
+                setLanguagePreferred = customZh.voiceId,
+                synthesisPreferred = customZh.voiceId,
+                lang = lang,
+                expectedDefaultName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                expectedLocale = Locale.SIMPLIFIED_CHINESE,
+                expectedSynthesizedVoiceId = customZh.voiceId,
+            )
+        }
+
+        // Symmetric case: active `en-US`-tagged clone (`customEn`) is ALSO honored for Chinese
+        // `setLanguage(Locale.CHINA)` -> `zh_default` -> synthesis (`customEn`), never hijacked
+        // by `voxcpm_default`.
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = enOnlyCustomVoxVoices,
+            postLoadVoices = enOnlyCustomVoxVoices,
+            warmCatalog = enOnlyCustomVoxVoices,
+            setLanguagePreferred = customEn.voiceId,
+            synthesisPreferred = customEn.voiceId,
+            lang = "zho",
+            expectedDefaultName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+            expectedLocale = Locale.SIMPLIFIED_CHINESE,
+            expectedSynthesizedVoiceId = customEn.voiceId,
+        )
+        assertAospSetLanguageAndSynthesize(
+            defaultLookupVoices = enOnlyCustomVoxVoices,
+            postLoadVoices = enOnlyCustomVoxVoices,
+            warmCatalog = enOnlyCustomVoxVoices,
+            setLanguagePreferred = customEn.voiceId,
+            synthesisPreferred = customEn.voiceId,
+            lang = "eng",
+            expectedDefaultName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+            expectedLocale = Locale.US,
+            expectedSynthesizedVoiceId = customEn.voiceId,
+        )
+
+        // Direct synthesis calls with omitted/blank voice name or language still route to active clone.
+        for ((requested, lang) in listOf(
+            TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID to null,
+            TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID to null,
+            null to "eng",
+            "" to "eng",
+            null to "zho",
+            "" to "zho",
+        )) {
+            assertEquals(
+                "requested=$requested lang=$lang must honor active cloned voice",
+                customZh.voiceId,
+                TtsMetadataResolver.resolveSynthesisVoiceName(
+                    initializedVoices = voxVoices,
+                    preferredVoiceId = customZh.voiceId,
+                    requestedVoiceName = requested,
+                    lang = lang,
+                ),
+            )
+        }
+
+        // Dynamic role switching: a reader client initialized BEFORE cloning (`voxcpm_default`)
+        // holds `zh_default` or `en_default` and automatically tracks subsequent role switches
+        // (`voxcpm_default` -> `customZh` -> `customEn`) in BOTH Chinese and English.
+        for ((lang, alias, locale) in listOf(
+            Triple("eng", TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID, Locale.US),
+            Triple("zho", TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID, Locale.SIMPLIFIED_CHINESE),
+        )) {
+            for (nextPreferred in listOf(voxDefault.voiceId, customZh.voiceId, customEn.voiceId)) {
+                assertAospSetLanguageAndSynthesize(
+                    defaultLookupVoices = listOf(voxDefault),
+                    postLoadVoices = listOf(voxDefault),
+                    warmCatalog = multiCustomVoxVoices,
+                    setLanguagePreferred = voxDefault.voiceId,
+                    synthesisPreferred = nextPreferred,
+                    lang = lang,
+                    expectedDefaultName = alias,
+                    expectedLocale = locale,
+                    expectedSynthesizedVoiceId = nextPreferred,
+                )
+            }
+        }
+
+        // Explicit `setVoice` concrete voice requests always override the preferred role.
+        assertEquals(
+            customEn.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = multiCustomVoxVoices,
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = customEn.voiceId,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = voxVoices,
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = voxDefault.voiceId,
+                lang = "eng",
+            ),
+        )
+
+        // Deleted preferred voice on VoxCPM2 falls back deterministically to `voxcpm_default`,
+        // never picking an unrelated custom clone by language tag or list order.
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = voxVoices,
+                preferredVoiceId = "custom_deleted_01",
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = multiCustomVoxVoices,
+                preferredVoiceId = "custom_deleted_01",
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = listOf(customEn, customZh, voxDefault),
+                preferredVoiceId = "custom_deleted_01",
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+
+        // Empty-catalog synthesis policy (e.g. voice JSON parse failure after init):
+        // - Preserve explicit safe concrete requests.
+        // - Never leak synthetic aliases (`zh_default`, `en_default`) to Rust.
+        // - Reject malformed/whitespace-padded requests and fall back to concrete preferred/default.
+        assertEquals(
+            customEn.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = customEn.voiceId,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            customZh.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            customZh.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                lang = "zho",
+            ),
+        )
+        assertEquals(
+            customZh.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = customZh.voiceId,
+                requestedVoiceName = "voxcpm_default ",
+                lang = "zho",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = emptyList(),
+                preferredVoiceId = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                requestedVoiceName = TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID,
+                lang = "zho",
+            ),
+        )
+        assertEquals(
+            voxDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = listOf(voxDefault),
+                preferredVoiceId = voxDefault.voiceId,
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
             ),
         )
     }
