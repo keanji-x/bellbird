@@ -2084,11 +2084,12 @@ impl VoxCpm15Pipeline {
                     )
                 };
 
-                let sentences =
-                    StageTimer::new(Stage::Frontend, "cpu").measure(|| split_with_ranges(&text));
+                let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
+                let sentences = StageTimer::new(Stage::Frontend, "cpu")
+                    .measure(|| split_with_ranges_budget(&text, chunk_budget));
                 crate::diagnostics::log(|| {
                     format!(
-                        "stage=vox sentences={} reused={reused} bind_us={bind_us}",
+                        "stage=vox sentences={} budget={chunk_budget:?} reused={reused} bind_us={bind_us}",
                         sentences.len()
                     )
                 });
@@ -2558,7 +2559,7 @@ impl VoxCpm15Pipeline {
                         // Drop optional auto-prosody control tag when adding it would leave fewer
                         // than 64 HTP decode slots (never altering OFF or ManualOverride paths).
                         if from_auto_prosody && lm_offloaded {
-                            const HTP_MAX_SEQ: usize = 256;
+                            let htp_max_seq = eng.external_lm_max_seq().unwrap_or(256);
                             const MIN_HTP_DECODE_HEADROOM: usize = 64;
                             if let Some(ref ctrl) = sent_control {
                                 let ref_patches = active_prompt
@@ -2569,7 +2570,7 @@ impl VoxCpm15Pipeline {
                                     sentence,
                                     ctrl,
                                 );
-                                if exact_prefill + MIN_HTP_DECODE_HEADROOM > HTP_MAX_SEQ {
+                                if exact_prefill + MIN_HTP_DECODE_HEADROOM > htp_max_seq {
                                     sent_control = None;
                                 }
                             }
@@ -3244,6 +3245,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
         }
         let eng = guard.borrow_dependent();
         eng.has_loc_dit_b4() && !eng.execution_profile().offloads_lm()
+    }
+
+    fn stream_chunk_budget(&self) -> ChunkBudget {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        if guard.borrow_owner().2.is_poisoned() {
+            return ChunkBudget::Standard;
+        }
+        ChunkBudget::for_lm_max_seq(guard.borrow_dependent().external_lm_max_seq())
     }
 
     fn synthesize_stream(

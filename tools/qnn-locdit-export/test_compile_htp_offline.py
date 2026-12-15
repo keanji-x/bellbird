@@ -289,8 +289,8 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     for sg in lm_sgs:
         b = mig_dir / f"{sg}.ctx_qnn.bin"
         b.write_bytes(f"BIN_{sg}".encode("utf-8"))
-        (mig_dir / f"{sg}.ctx.onnx").write_bytes(_make_epctx_onnx(0, b.name))
-        (mig_dir / f"{sg}.pf16.ctx.onnx").write_bytes(_make_epctx_onnx(0, b.name))
+        (mig_dir / f"{sg}.ctx.onnx").write_bytes(_make_lm_epctx_onnx(b.name, 256))
+        (mig_dir / f"{sg}.pf16.ctx.onnx").write_bytes(_make_lm_epctx_onnx(b.name, 256))
 
     rc = cho.main(
         [
@@ -358,7 +358,13 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     bad253_dir = tmp_path / "mig_253"
     bad253_dir.mkdir()
     (bad253_dir / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
-        _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.53.0.260801")
+        _make_lm_epctx_onnx(
+            "embedded",
+            256,
+            ir_version=10,
+            ep_sdk_version="v2.53.0.260801",
+            embed_mode=1,
+        )
     )
     bad253_jobs = cho.plan_migration_jobs(bad253_dir, target, ["voxcpm2.base_lm.p0"])
     with pytest.raises(ValueError, match="2.53"):
@@ -493,4 +499,101 @@ def test_main_normal_compile_forwards_expected_qnn_sdk_and_uses_real_ctx_version
                 "--qnn-sdk-version",
                 "2.48.0",
             ]
+        )
+
+
+def _make_lm_epctx_onnx(
+    ctx_val: str,
+    lm_max_seq: int | None,
+    ir_version: int = 10,
+    ep_sdk_version: str = "v2.48.40.260702151143",
+    embed_mode: int = 0,
+    elem_type: int = 1,
+    dim_param: bytes | None = None,
+) -> bytes:
+    attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
+    attr_ctx = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, ctx_val.encode("utf-8"))
+    attr_sdk = _pb_bytes(1, b"ep_sdk_version") + _pb_bytes(4, ep_sdk_version.encode("utf-8"))
+    node = (
+        _pb_bytes(4, b"EPContext")
+        + _pb_bytes(5, attr_embed)
+        + _pb_bytes(5, attr_ctx)
+        + _pb_bytes(5, attr_sdk)
+    )
+    graph = _pb_bytes(1, node)
+    if lm_max_seq is not None or dim_param is not None:
+        dim2 = b""
+        if lm_max_seq is not None:
+            # Protobuf int64 negative values are 10-byte two's-complement varints.
+            dim2 += _pb_int(1, lm_max_seq & ((1 << 64) - 1))
+        if dim_param is not None:
+            dim2 += _pb_bytes(2, dim_param)
+        dims_payload = (
+            _pb_bytes(1, _pb_int(1, 1))
+            + _pb_bytes(1, _pb_int(1, 2))
+            + _pb_bytes(1, dim2)
+            + _pb_bytes(1, _pb_int(1, 128))
+        )
+        tensor_type = _pb_int(1, elem_type) + _pb_bytes(2, dims_payload)
+        type_proto = _pb_bytes(1, tensor_type)
+        k_in_0 = _pb_bytes(1, b"k_in_0") + _pb_bytes(2, type_proto)
+        graph += _pb_bytes(11, k_in_0)
+    return _pb_int(1, ir_version) + _pb_bytes(7, graph)
+
+
+def test_bundle_manifest_extracts_lm_max_seq_and_rejects_mismatch(tmp_path: Path) -> None:
+    out_dir = tmp_path / "graphs"
+    out_dir.mkdir()
+    (out_dir / "voxcpm2.base_lm.p0.ctx_qnn.bin").write_bytes(b"BIN_P0")
+    (out_dir / "voxcpm2.res_lm.ctx_qnn.bin").write_bytes(b"BIN_RES")
+    (out_dir / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512)
+    )
+    (out_dir / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512)
+    )
+    (out_dir / "voxcpm2.res_lm.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", 512)
+    )
+
+    jobs = cho.plan_migration_jobs(
+        out_dir, cho.HEXAGON_TARGETS["v79"], ["voxcpm2.base_lm.p0", "voxcpm2.res_lm"]
+    )
+    manifest = cho.build_accel_bundle_manifest(
+        out_dir, cho.HEXAGON_TARGETS["v79"], jobs, "0123456789abcdef0123456789abcdef"
+    )
+    assert manifest["compile_options"]["lm_max_seq"] == 512
+
+    # Sibling `.pf16.ctx.onnx` mismatch against primary `.ctx.onnx` must fail fast!
+    (out_dir / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 256)
+    )
+    with pytest.raises(ValueError, match="siblings disagree on LM static KV max_seq"):
+        cho.build_accel_bundle_manifest(
+            out_dir, cho.HEXAGON_TARGETS["v79"], jobs, "0123456789abcdef0123456789abcdef"
+        )
+    (out_dir / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512)
+    )
+
+    # Missing, dynamic (`dim_param`), negative, or non-FLOAT `k_in_0` on LM graph MUST fail closed!
+    for bad_bytes in (
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", None),
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", 512, dim_param=b"max_seq"),
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", -512),
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", 512, elem_type=10),
+    ):
+        (out_dir / "voxcpm2.res_lm.ctx.onnx").write_bytes(bad_bytes)
+        with pytest.raises(ValueError, match="missing a valid static FLOAT k_in_0"):
+            cho.build_accel_bundle_manifest(
+                out_dir, cho.HEXAGON_TARGETS["v79"], jobs, "0123456789abcdef0123456789abcdef"
+            )
+
+    # Mismatched KV window between shards must fail fast!
+    (out_dir / "voxcpm2.res_lm.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.res_lm.ctx_qnn.bin", 256)
+    )
+    with pytest.raises(ValueError, match="disagree on static KV max_seq"):
+        cho.build_accel_bundle_manifest(
+            out_dir, cho.HEXAGON_TARGETS["v79"], jobs, "0123456789abcdef0123456789abcdef"
         )

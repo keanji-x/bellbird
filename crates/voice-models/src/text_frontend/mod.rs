@@ -12,7 +12,7 @@
 //!    normalization, asymmetric empty-pair removal, and speakable-content guard.
 
 mod alignment;
-pub use alignment::plan_alignment_for_spoken;
+pub use alignment::{plan_alignment_for_spoken, plan_alignment_for_spoken_with_budget};
 
 mod emoji;
 mod mapping;
@@ -36,7 +36,7 @@ use prosody::{finalize_spoken, is_hard_wrap_join};
 const HARD_MAX_CHARS: usize = 64;
 /// Chunk 0 fast-start minimum for minimal Time-To-First-Audio (TTFA).
 const FAST_START_MIN_CHARS: usize = 10;
-/// Steady-state (Chunk 1..N) cross-sentence breath-group packing window.
+/// Steady-state (Chunk 1..N) cross-sentence breath-group packing window for `KV <= 256`.
 /// Consecutive short declarative sentences within the same paragraph pack up to
 /// `PACK_SOFT_MAX_CHARS` to cut cold-start resets while staying well below HTP 256 / AR drift.
 const PACK_MIN_CHARS: usize = 32;
@@ -47,6 +47,56 @@ const DIALOGUE_TURN_MIN_CHARS: usize = 6;
 const DIALOGUE_TURN_NEXT_MIN_SPEAKABLE: usize = 4;
 /// Mid-sentence clause split threshold (comma/colon/pause-run) when approaching `HARD_MAX_CHARS`.
 const CLAUSE_SPLIT_MIN_CHARS: usize = 52;
+
+/// Deterministic chunking budget selected from the active LM KV window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChunkBudget {
+    /// Conservative window for static HTP `KV <= 256` and CPU/Hybrid paths
+    /// (Chunk 1..N packs `32..=48` chars, clause split at `52`, hard cap at `64`).
+    #[default]
+    Standard,
+    /// Wider breath-group window unlocked when an active HTP LM supports `KV >= 512`
+    /// (Chunk 1..N packs `60..=90` chars, clause split at `96`, hard cap at `120`;
+    /// Chunk 0 remains fast-start `>= 10` chars for zero TTFA regression).
+    Extended,
+}
+
+impl ChunkBudget {
+    pub const fn for_lm_max_seq(lm_max_seq: Option<usize>) -> Self {
+        match lm_max_seq {
+            Some(m) if m >= 512 => Self::Extended,
+            _ => Self::Standard,
+        }
+    }
+
+    const fn pack_min_chars(self) -> usize {
+        match self {
+            Self::Standard => PACK_MIN_CHARS,
+            Self::Extended => 60,
+        }
+    }
+
+    const fn pack_soft_max_chars(self) -> usize {
+        match self {
+            Self::Standard => PACK_SOFT_MAX_CHARS,
+            Self::Extended => 90,
+        }
+    }
+
+    const fn clause_split_min_chars(self) -> usize {
+        match self {
+            Self::Standard => CLAUSE_SPLIT_MIN_CHARS,
+            Self::Extended => 96,
+        }
+    }
+
+    const fn hard_max_chars(self) -> usize {
+        match self {
+            Self::Standard => HARD_MAX_CHARS,
+            Self::Extended => 120,
+        }
+    }
+}
 
 /// Deterministic boundary classification emitted after each segmented chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,10 +466,22 @@ fn next_packable_sentence_chars(
 }
 
 pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
-    split_impl(raw_text, None)
+    split_with_ranges_budget(raw_text, ChunkBudget::Standard)
 }
 
-fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<Sentence> {
+pub(crate) fn split_with_ranges_budget(raw_text: &str, budget: ChunkBudget) -> Vec<Sentence> {
+    split_impl(raw_text, budget, None)
+}
+
+fn split_impl(
+    raw_text: &str,
+    budget: ChunkBudget,
+    mut trace: Option<&mut alignment::Trace>,
+) -> Vec<Sentence> {
+    let hard_max_chars = budget.hard_max_chars();
+    let clause_split_min_chars = budget.clause_split_min_chars();
+    let pack_min_chars = budget.pack_min_chars();
+    let pack_soft_max_chars = budget.pack_soft_max_chars();
     let mapped = preclean(raw_text);
     let text = mapped.text.as_str();
     let mut out = Vec::new();
@@ -495,7 +557,7 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
         let c = s.chars().next().unwrap();
 
         // A protected token or atomic punctuation run can exceed the soft limit; never cut mid-token.
-        if count > 0 && count + width > HARD_MAX_CHARS {
+        if count > 0 && count + width > hard_max_chars {
             emit(
                 &mut out,
                 &mut emitted_chunks,
@@ -544,7 +606,7 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
 
         let candidate_break = if is_dialogue_nl && count >= DIALOGUE_TURN_MIN_CHARS {
             Some(BreakKind::DialogueTurn)
-        } else if (count >= FAST_START_MIN_CHARS || count >= HARD_MAX_CHARS)
+        } else if (count >= FAST_START_MIN_CHARS || count >= hard_max_chars)
             && (is_terminal_run || split_on_nl)
         {
             if is_expressive_term {
@@ -552,7 +614,7 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
             } else {
                 Some(BreakKind::Sentence)
             }
-        } else if count >= HARD_MAX_CHARS || (count >= CLAUSE_SPLIT_MIN_CHARS && is_clause_punct) {
+        } else if count >= hard_max_chars || (count >= clause_split_min_chars && is_clause_punct) {
             Some(BreakKind::Clause)
         } else {
             None
@@ -586,18 +648,18 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
 
             // Steady-state (Chunk 1..N) cross-sentence breath-group packing:
             // keep Chunk 0 fast for minimal TTFA, and pack short declarative sentences within the
-            // same paragraph into [PACK_MIN_CHARS, PACK_SOFT_MAX_CHARS] chunks without crossing
+            // same paragraph into [pack_min_chars, pack_soft_max_chars] chunks without crossing
             // paragraph breaks, dialogue turns, or expressive terminators (`！`/`？`).
             let should_pack = emitted_chunks >= 1
                 && break_kind == BreakKind::Sentence
-                && count < PACK_MIN_CHARS
+                && count < pack_min_chars
                 && next_packable_sentence_chars(
                     &buf,
                     text,
                     pos,
                     line_chars,
                     chinese,
-                    PACK_SOFT_MAX_CHARS.saturating_sub(count),
+                    pack_soft_max_chars.saturating_sub(count),
                 )
                 .is_some();
 

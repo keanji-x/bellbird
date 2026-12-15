@@ -343,7 +343,11 @@ pub fn synthesize_batch_stream(
     }
     let eng = current_engine()?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
-    let alignment = ReaderAlignment::new(&sentences, cancel.clone());
+    let alignment = ReaderAlignment::new(
+        &sentences,
+        voice_models::text_frontend::ChunkBudget::Standard,
+        cancel.clone(),
+    );
     let stream = eng.pipeline.synthesize_batch_stream(
         sentences,
         voice_id,
@@ -411,7 +415,11 @@ pub fn synthesize_stream_with_intent(
         ProsodyControlIntent::ManualOverride(_) => None,
         ProsodyControlIntent::FollowSettings { .. } => Some(prosody::service_resolver()),
     };
-    let alignment = ReaderAlignment::new(std::slice::from_ref(&req.text), cancel.clone());
+    let alignment = ReaderAlignment::new(
+        std::slice::from_ref(&req.text),
+        eng.pipeline.stream_chunk_budget(),
+        cancel.clone(),
+    );
     let stream = eng
         .pipeline
         .synthesize_stream_with_intent(req, intent, resolver, cancel, thermal)?;

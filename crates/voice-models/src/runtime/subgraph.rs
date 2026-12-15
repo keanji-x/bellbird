@@ -22,9 +22,9 @@ mod plugin;
 mod tests;
 
 pub use plugin::{
-    parse_android_staged_manifest, read_bundle_manifest_subgraphs, resolve_voxcpm_accel_bundle,
-    resolve_voxcpm_htp_bundle, PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder,
-    ACCEL_STAGED_MANIFEST_FILENAME,
+    parse_android_staged_manifest, read_bundle_manifest_lm_max_seq, read_bundle_manifest_subgraphs,
+    resolve_voxcpm_accel_bundle, resolve_voxcpm_htp_bundle, PluginLmBackbone, PluginLocDiTSolver,
+    PluginPatchEncoder, ACCEL_STAGED_MANIFEST_FILENAME,
 };
 
 /// Compact `Copy` vendor-agnostic accelerator target tag (e.g. `"qnn:v79"`, `"vulkan:adreno"`).

@@ -455,6 +455,55 @@ int main() {
         assert(!voice_qnn::resolve_online_source_onnx(o_rdir, o_cdir, osg, nullptr));
     }
 
+    // 7. `compile_options.lm_max_seq` validation & extraction in `verify_precompiled_bundle_manifest`
+    {
+        const std::string kv_dir = tmp + "/kv512_bundle";
+        assert(::mkdir(kv_dir.c_str(), 0755) == 0);
+        const std::string ctx_name = "voxcpm2.base_lm.p0.ctx.onnx";
+        const std::string bin_name = "voxcpm2.base_lm.p0.ctx_qnn.bin";
+        write_file(kv_dir + "/" + bin_name, "FAKE_QNN_BIN_KV512");
+        write_file(kv_dir + "/" + ctx_name, make_epctx_onnx(0, bin_name, 10, "v2.48.40.260702151143"));
+        const std::string c_sha = voice_qnn::sha256_file_hex(kv_dir + "/" + ctx_name);
+        const std::string b_sha = voice_qnn::sha256_file_hex(kv_dir + "/" + bin_name);
+        const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
+
+        auto write_manifest = [&](const std::string& extra_opt) {
+            std::string json =
+                "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\","
+                "\"target_tag\":\"qnn:v79\",\"model_fp\":\"" + fp_hex + "\","
+                "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\","
+                "\"fp16_precision\":true,\"onnx_ir_version\":10" + extra_opt + "},"
+                "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.40\"},"
+                "\"subgraphs\":{\"voxcpm2.base_lm.p0\":{\"onnx_ir_version\":10,"
+                "\"qnn_sdk_version\":\"2.48.40\",\"files\":{\"" +
+                ctx_name + "\":\"" + c_sha + "\",\"" + bin_name + "\":\"" + b_sha + "\"}}}}";
+            write_file(kv_dir + "/accel_bundle_manifest.json", json);
+        };
+
+        // 7a. Legacy manifest omitting `lm_max_seq` -> succeeds with out_manifest_lm_max_seq == 0.
+        write_manifest("");
+        size_t parsed_kv = 999u;
+        std::string err;
+        assert(voice_qnn::verify_precompiled_bundle_manifest(
+            kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
+        assert(parsed_kv == 0u);
+
+        // 7b. Explicit `lm_max_seq: 512` -> succeeds with out_manifest_lm_max_seq == 512.
+        write_manifest(",\"lm_max_seq\":512");
+        assert(voice_qnn::verify_precompiled_bundle_manifest(
+            kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
+        assert(parsed_kv == 512u);
+
+        // 7c. Out-of-range or non-integer `lm_max_seq` MUST be rejected!
+        for (const char* bad : {",\"lm_max_seq\":32", ",\"lm_max_seq\":99999", ",\"lm_max_seq\":\"512\""}) {
+            write_manifest(bad);
+            err.clear();
+            assert(!voice_qnn::verify_precompiled_bundle_manifest(
+                kv_dir, fp, "qnn", "qnn:v79", "voxcpm2.base_lm.p0", ctx_name, "", &err, &parsed_kv));
+            assert(err.find("lm_max_seq") != std::string::npos);
+        }
+    }
+
     // Cleanup temp files
     std::string rm_cmd = "rm -rf " + tmp;
     (void)std::system(rm_cmd.c_str());

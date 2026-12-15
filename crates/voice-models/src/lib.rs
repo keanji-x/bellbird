@@ -150,6 +150,12 @@ pub trait VoicePipeline: Send + Sync {
         false
     }
 
+    /// Active text chunking budget for single-stream synthesis (`Standard` for `KV <= 256`,
+    /// `Extended` when an active HTP LM supports `KV >= 512`).
+    fn stream_chunk_budget(&self) -> text_frontend::ChunkBudget {
+        text_frontend::ChunkBudget::Standard
+    }
+
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,

@@ -7,9 +7,9 @@
 //   2. "voxcpm2.locdit.b4"  (batch_size in 1..=4, 5-in/1-out single-step denoiser)
 //   3. "voxcpm2.locenc.b1"  (batch_size == 1)
 //   4. "voxcpm2.locenc.b4"  (batch_size in 1..=4, zero-padded unused lanes)
-//   5. "voxcpm2.base_lm.p0" (batch_size == 1, 14L W4A16 RoPE static KV-256 shard)
-//   6. "voxcpm2.base_lm.p1" (batch_size == 1, 14L W4A16 RoPE static KV-256 shard + norm)
-//   7. "voxcpm2.res_lm"     (batch_size == 1,  8L W4A16 NoRoPE static KV-256 shard + norm)
+//   5. "voxcpm2.base_lm.p0" (batch_size == 1, 14L W4A16 RoPE static KV shard)
+//   6. "voxcpm2.base_lm.p1" (batch_size == 1, 14L W4A16 RoPE static KV shard + norm)
+//   7. "voxcpm2.res_lm"     (batch_size == 1,  8L W4A16 NoRoPE static KV shard + norm)
 
 #include "voice_accel_plugin.h"
 #include "voice_soc_arches.h"
@@ -58,7 +58,9 @@ constexpr size_t kFeatDim = 64;
 constexpr size_t kPatchElems = kPatchSize * kFeatDim;  // 256
 constexpr size_t kHiddenDim = 1024;
 constexpr size_t kLmHiddenDim = 2048;
-constexpr size_t kLmMaxSeq = 256;
+constexpr size_t kDefaultLmMaxSeq = 256;
+constexpr size_t kMinLmMaxSeq = 64;
+constexpr size_t kMaxLmMaxSeq = 4096;
 constexpr size_t kLmPrefillChunk = 16;
 constexpr size_t kLmKvHeads = 2;
 constexpr size_t kLmHeadDim = 128;
@@ -335,6 +337,45 @@ struct LmIoBindingTarget {
     std::vector<Ort::Value>*         out_tensors = nullptr;
 };
 
+bool detect_lm_max_seq(
+    Ort::Session&       session,
+    const std::string&  sg,
+    const char*         label,
+    size_t*             out_max_seq,
+    std::string*        err_out
+) {
+    Ort::AllocatorWithDefaultOptions alloc;
+    const size_t n_in = session.GetInputCount();
+    for (size_t i = 0; i < n_in; ++i) {
+        auto name_alloc = session.GetInputNameAllocated(i, alloc);
+        if (std::strcmp(name_alloc.get(), "k_in_0") != 0) {
+            continue;
+        }
+        const auto type_info = session.GetInputTypeInfo(i);
+        if (type_info.GetONNXType() != ONNX_TYPE_TENSOR) {
+            break;
+        }
+        const auto shape = type_info.GetTensorTypeAndShapeInfo().GetShape();
+        if (shape.size() == 4u && shape[0] == 1 &&
+            shape[1] == static_cast<int64_t>(kLmKvHeads) &&
+            shape[3] == static_cast<int64_t>(kLmHeadDim) &&
+            shape[2] >= static_cast<int64_t>(kMinLmMaxSeq) &&
+            shape[2] <= static_cast<int64_t>(kMaxLmMaxSeq)) {
+            *out_max_seq = static_cast<size_t>(shape[2]);
+            return true;
+        }
+        if (err_out != nullptr) {
+            *err_out = "voice_accel_open_v3(" + sg + "): " + label +
+                       " k_in_0 has invalid static KV shape";
+        }
+        return false;
+    }
+    if (err_out != nullptr) {
+        *err_out = "voice_accel_open_v3(" + sg + "): " + label + " missing k_in_0 input";
+    }
+    return false;
+}
+
 bool bind_lm_session_io(
     Ort::Session&            session,
     const Ort::MemoryInfo&   mem_info,
@@ -342,6 +383,7 @@ bool bind_lm_session_io(
     const char*              label,
     uint32_t                 layers,
     bool                     has_rope,
+    size_t                   lm_max_seq,
     size_t                   seq_len,
     const LmIoBindingTarget& target,
     std::string*             err_out
@@ -364,11 +406,11 @@ bool bind_lm_session_io(
     const std::array<int64_t, 3> shape_x{
         1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHiddenDim)};
     const std::array<int64_t, 4> shape_mask{
-        1, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmMaxSeq + seq_len)};
+        1, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(lm_max_seq + seq_len)};
     const std::array<int64_t, 4> shape_rope{
         1, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHeadDim)};
     const std::array<int64_t, 4> shape_kv_in{
-        1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(kLmMaxSeq),
+        1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(lm_max_seq),
         static_cast<int64_t>(kLmHeadDim)};
     const std::array<int64_t, 4> shape_kv_out{
         1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(seq_len),
@@ -578,15 +620,16 @@ struct QnnPluginHandle {
     // Pre-allocated static-KV LM shard buffers (zero heap allocation & zero KV FFI copy in run!)
     uint32_t lm_layers = 0u;
     bool lm_has_rope = false;
+    size_t lm_max_seq = kDefaultLmMaxSeq;
     uint32_t lm_kv_valid_len = 0u;
     uint32_t lm_kv_dirty_len = 0u;
     std::vector<float> lm_x_in_buf;    // 2048
     std::vector<float> lm_x_out_buf;   // 2048
-    std::vector<float> lm_mask_buf;    // MAX_SEQ + 1 (257)
+    std::vector<float> lm_mask_buf;    // lm_max_seq + 1
     std::vector<float> lm_cos_buf;     // 128
     std::vector<float> lm_sin_buf;     // 128
-    std::vector<std::vector<float>> lm_k_in_bufs;   // [L][2 * 256 * 128]
-    std::vector<std::vector<float>> lm_v_in_bufs;   // [L][2 * 256 * 128]
+    std::vector<std::vector<float>> lm_k_in_bufs;   // [L][2 * lm_max_seq * 128]
+    std::vector<std::vector<float>> lm_v_in_bufs;   // [L][2 * lm_max_seq * 128]
     std::vector<std::vector<float>> lm_k_out_bufs;  // [L][2 * 1 * 128]
     std::vector<std::vector<float>> lm_v_out_bufs;  // [L][2 * 1 * 128]
     std::vector<std::string> lm_in_name_strs;
@@ -596,11 +639,11 @@ struct QnnPluginHandle {
     std::vector<Ort::Value> lm_in_tensors;
     std::vector<Ort::Value> lm_out_tensors;
 
-    // Optional weight-shared m=16 chunked prefill session (shares KV-256 buffers & HTP weights with `session`).
+    // Optional weight-shared m=16 chunked prefill session (shares KV buffers & HTP weights with `session`).
     std::unique_ptr<Ort::Session> lm_pf16_session;
     std::vector<float> lm_pf16_x_in_buf;    // 16 * 2048
     std::vector<float> lm_pf16_x_out_buf;   // 16 * 2048
-    std::vector<float> lm_pf16_mask_buf;    // 16 * (256 + 16)
+    std::vector<float> lm_pf16_mask_buf;    // 16 * (lm_max_seq + 16)
     std::vector<float> lm_pf16_cos_buf;     // 16 * 128
     std::vector<float> lm_pf16_sin_buf;     // 16 * 128
     std::vector<std::vector<float>> lm_pf16_k_out_bufs;  // [L][2 * 16 * 128]
@@ -955,12 +998,13 @@ int32_t run_lm_shard(
             h, VOICE_ACCEL_ERR_UNSUP,
             "voice_accel_run(" + h->subgraph_id + "): LM shard requires batch_size=1");
     }
+    const size_t max_seq = h->lm_max_seq;
     const uint32_t pos = params->seq_pos;
-    if (pos >= kLmMaxSeq) {
+    if (pos >= max_seq) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run(" + h->subgraph_id + "): kv pos=" + std::to_string(pos) +
-                " >= max_seq=" + std::to_string(kLmMaxSeq));
+                " >= max_seq=" + std::to_string(max_seq));
     }
 
     const uint32_t expected_in = h->lm_has_rope ? 3u : 1u;
@@ -1011,11 +1055,11 @@ int32_t run_lm_shard(
             "voice_accel_run(" + h->subgraph_id + "): seq_len=" + std::to_string(seq_len) +
                 " out of range [1, " + std::to_string(kLmPrefillChunk) + "]");
     }
-    if (static_cast<size_t>(seq_len) > kLmMaxSeq - static_cast<size_t>(pos)) {
+    if (static_cast<size_t>(seq_len) > max_seq - static_cast<size_t>(pos)) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run(" + h->subgraph_id + "): pos+seq_len (" + std::to_string(pos) + "+" +
-                std::to_string(seq_len) + ") exceeds max_seq=" + std::to_string(kLmMaxSeq));
+                std::to_string(seq_len) + ") exceeds max_seq=" + std::to_string(max_seq));
     }
     if (!all_finite(t_x->data, static_cast<size_t>(seq_len) * kLmHiddenDim)) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-finite LM x_in");
@@ -1055,7 +1099,7 @@ int32_t run_lm_shard(
             pos,
             h->lm_kv_valid_len,
             h->lm_kv_dirty_len,
-            static_cast<uint32_t>(kLmMaxSeq),
+            static_cast<uint32_t>(max_seq),
             &clear_start,
             &clear_count,
             &new_valid,
@@ -1069,7 +1113,7 @@ int32_t run_lm_shard(
         const size_t clear_bytes = static_cast<size_t>(clear_count) * kLmHeadDim * sizeof(float);
         for (uint32_t li = 0; li < h->lm_layers; ++li) {
             for (size_t head = 0; head < kLmKvHeads; ++head) {
-                const size_t off = (head * kLmMaxSeq + static_cast<size_t>(clear_start)) * kLmHeadDim;
+                const size_t off = (head * max_seq + static_cast<size_t>(clear_start)) * kLmHeadDim;
                 std::memset(h->lm_k_in_bufs[li].data() + off, 0, clear_bytes);
                 std::memset(h->lm_v_in_bufs[li].data() + off, 0, clear_bytes);
             }
@@ -1084,13 +1128,13 @@ int32_t run_lm_shard(
         if (seq_len >= 2u && h->lm_pf16_session != nullptr) {
             // Fast weight-shared m=16 causal chunked prefill path.
             const size_t S = kLmPrefillChunk;
-            const size_t total_kv = kLmMaxSeq + S;
+            const size_t total_kv = max_seq + S;
             for (size_t q = 0; q < S; ++q) {
                 float* row = h->lm_pf16_mask_buf.data() + q * total_kv;
                 for (size_t s = 0; s < pos; ++s) row[s] = 0.0f;
-                for (size_t s = pos; s < kLmMaxSeq; ++s) row[s] = kLmMaskNeg;
-                for (size_t k = 0; k <= q; ++k) row[kLmMaxSeq + k] = 0.0f;
-                for (size_t k = q + 1; k < S; ++k) row[kLmMaxSeq + k] = kLmMaskNeg;
+                for (size_t s = pos; s < max_seq; ++s) row[s] = kLmMaskNeg;
+                for (size_t k = 0; k <= q; ++k) row[max_seq + k] = 0.0f;
+                for (size_t k = q + 1; k < S; ++k) row[max_seq + k] = kLmMaskNeg;
             }
 
             const size_t valid_x = static_cast<size_t>(seq_len) * kLmHiddenDim;
@@ -1122,11 +1166,11 @@ int32_t run_lm_shard(
                 h->lm_pf16_out_tensors.data(),
                 h->lm_pf16_out_names.size());
 
-            // Scatter ONLY valid [0..seq_len) tokens per head from [1, 2, 16, 128] into [1, 2, 256, 128].
+            // Scatter ONLY valid [0..seq_len) tokens per head from [1, 2, 16, 128] into [1, 2, max_seq, 128].
             const size_t copy_bytes = static_cast<size_t>(seq_len) * kLmHeadDim * sizeof(float);
             for (uint32_t li = 0; li < h->lm_layers; ++li) {
                 for (size_t head = 0; head < kLmKvHeads; ++head) {
-                    const size_t dst_off = (head * kLmMaxSeq + static_cast<size_t>(pos)) * kLmHeadDim;
+                    const size_t dst_off = (head * max_seq + static_cast<size_t>(pos)) * kLmHeadDim;
                     const size_t src_off = (head * S) * kLmHeadDim;
                     std::memcpy(
                         h->lm_k_in_bufs[li].data() + dst_off,
@@ -1146,10 +1190,10 @@ int32_t run_lm_shard(
                 for (size_t s = 0; s < cur_pos; ++s) {
                     h->lm_mask_buf[s] = 0.0f;
                 }
-                for (size_t s = cur_pos; s < kLmMaxSeq; ++s) {
+                for (size_t s = cur_pos; s < max_seq; ++s) {
                     h->lm_mask_buf[s] = kLmMaskNeg;
                 }
-                h->lm_mask_buf[kLmMaxSeq] = 0.0f;
+                h->lm_mask_buf[max_seq] = 0.0f;
 
                 std::memcpy(
                     h->lm_x_in_buf.data(),
@@ -1175,10 +1219,10 @@ int32_t run_lm_shard(
                     h->lm_out_tensors.data(),
                     h->lm_out_names.size());
 
-                // Scatter [1, KV=2, 1, HD=128] outputs into persistent [1, KV=2, MAX_SEQ=256, HD=128] KV buffers.
+                // Scatter [1, KV=2, 1, HD=128] outputs into persistent [1, KV=2, max_seq, HD=128] KV buffers.
                 for (uint32_t li = 0; li < h->lm_layers; ++li) {
                     for (size_t head = 0; head < kLmKvHeads; ++head) {
-                        const size_t dst_off = (head * kLmMaxSeq + static_cast<size_t>(cur_pos)) * kLmHeadDim;
+                        const size_t dst_off = (head * max_seq + static_cast<size_t>(cur_pos)) * kLmHeadDim;
                         const size_t src_off = head * kLmHeadDim;
                         std::memcpy(
                             h->lm_k_in_bufs[li].data() + dst_off,
@@ -1204,11 +1248,11 @@ int32_t run_lm_shard(
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         h->lm_kv_valid_len = 0u;
-        h->lm_kv_dirty_len = static_cast<uint32_t>(kLmMaxSeq);
+        h->lm_kv_dirty_len = static_cast<uint32_t>(max_seq);
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
     } catch (...) {
         h->lm_kv_valid_len = 0u;
-        h->lm_kv_dirty_len = static_cast<uint32_t>(kLmMaxSeq);
+        h->lm_kv_dirty_len = static_cast<uint32_t>(max_seq);
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LM exception");
     }
 }
@@ -1422,8 +1466,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         std::string pf16_path;
         const bool has_precompiled_cdir = (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx));
         const bool has_precompiled_rdir = (!isolated_cache_dir && (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx)));
+        const bool is_precompiled = (has_precompiled_cdir || has_precompiled_rdir);
+        size_t manifest_lm_max_seq = 0u;
 
-        if (has_precompiled_cdir || has_precompiled_rdir) {
+        if (is_precompiled) {
             const std::string bundle_dir = has_precompiled_cdir ? cdir : rdir;
             // For optional LM shards on Hybrid bundles whose valid manifest intentionally omits the
             // shard, return VOICE_ACCEL_ERR_UNSUP (while missing promised shards still fail with IO/INVALID).
@@ -1447,7 +1493,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
             std::string manifest_err;
             if (!voice_qnn::verify_precompiled_bundle_manifest(
-                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err)) {
+                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err, &manifest_lm_max_seq)) {
                 set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
                 return VOICE_ACCEL_ERR_INVALID;
             }
@@ -1643,18 +1689,38 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         } else if (is_lm_kind(kind)) {
             const uint32_t L = lm_shard_layers(kind);
             const bool has_rope = lm_shard_has_rope(kind);
+            size_t detected_max_seq = kDefaultLmMaxSeq;
+            std::string detect_err;
+            if (!detect_lm_max_seq(*h->session, sg, "LM", &detected_max_seq, &detect_err)) {
+                set_global_error(detect_err);
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+            if (manifest_lm_max_seq != 0u && detected_max_seq != manifest_lm_max_seq) {
+                set_global_error(
+                    "voice_accel_open_v3(" + sg + "): graph k_in_0 static KV max_seq=" +
+                    std::to_string(detected_max_seq) + " conflicts with manifest compile_options.lm_max_seq=" +
+                    std::to_string(manifest_lm_max_seq));
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+            if (is_precompiled && manifest_lm_max_seq == 0u && detected_max_seq < kDefaultLmMaxSeq) {
+                set_global_error(
+                    "voice_accel_open_v3(" + sg + "): legacy manifest graph k_in_0 static KV max_seq=" +
+                    std::to_string(detected_max_seq) + " < default " + std::to_string(kDefaultLmMaxSeq));
+                return VOICE_ACCEL_ERR_INVALID;
+            }
 
             h->lm_layers = L;
             h->lm_has_rope = has_rope;
+            h->lm_max_seq = detected_max_seq;
             h->lm_x_in_buf.assign(kLmHiddenDim, 0.0f);
             h->lm_x_out_buf.assign(kLmHiddenDim, 0.0f);
-            h->lm_mask_buf.assign(kLmMaxSeq + 1u, kLmMaskNeg);
-            h->lm_mask_buf[kLmMaxSeq] = 0.0f;
+            h->lm_mask_buf.assign(detected_max_seq + 1u, kLmMaskNeg);
+            h->lm_mask_buf[detected_max_seq] = 0.0f;
             if (has_rope) {
                 h->lm_cos_buf.assign(kLmHeadDim, 0.0f);
                 h->lm_sin_buf.assign(kLmHeadDim, 0.0f);
             }
-            const size_t kv_in_elems = kLmKvHeads * kLmMaxSeq * kLmHeadDim;
+            const size_t kv_in_elems = kLmKvHeads * detected_max_seq * kLmHeadDim;
             const size_t kv_out_elems = kLmKvHeads * 1u * kLmHeadDim;
             h->lm_k_in_bufs.resize(L);
             h->lm_v_in_bufs.resize(L);
@@ -1686,19 +1752,20 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
 
             std::string bind_err;
             if (!bind_lm_session_io(
-                    *h->session, h->mem_info, sg, "LM", L, has_rope, 1u, m1_target, &bind_err)) {
+                    *h->session, h->mem_info, sg, "LM", L, has_rope, detected_max_seq, 1u,
+                    m1_target, &bind_err)) {
                 set_global_error(bind_err);
                 return VOICE_ACCEL_ERR_INVALID;
             }
 
-            // Bind optional weight-shared m=16 chunked prefill session directly to the SAME KV-256 buffers.
+            // Bind optional weight-shared m=16 chunked prefill session directly to the SAME KV buffers.
             // Any pf16 scratch allocation or binding error gracefully degrades to m=1-only Full-NPU.
             if (h->lm_pf16_session != nullptr) {
                 try {
                     const size_t S = kLmPrefillChunk;
                     h->lm_pf16_x_in_buf.assign(S * kLmHiddenDim, 0.0f);
                     h->lm_pf16_x_out_buf.assign(S * kLmHiddenDim, 0.0f);
-                    h->lm_pf16_mask_buf.assign(S * (kLmMaxSeq + S), kLmMaskNeg);
+                    h->lm_pf16_mask_buf.assign(S * (detected_max_seq + S), kLmMaskNeg);
                     if (has_rope) {
                         h->lm_pf16_cos_buf.assign(S * kLmHeadDim, 1.0f);
                         h->lm_pf16_sin_buf.assign(S * kLmHeadDim, 0.0f);
@@ -1730,8 +1797,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
 
                     std::string pf16_err;
                     if (!bind_lm_session_io(
-                            *h->lm_pf16_session, h->mem_info, sg, "pf16 LM", L, has_rope, S,
-                            pf16_target, &pf16_err)) {
+                            *h->lm_pf16_session, h->mem_info, sg, "pf16 LM", L, has_rope,
+                            detected_max_seq, S, pf16_target, &pf16_err)) {
                         VOICE_QNN_LOGW(
                             "voice_accel_open_v3(%s): pf16 I/O binding failed (%s); continuing with m=1-only",
                             sg.c_str(), pf16_err.c_str());

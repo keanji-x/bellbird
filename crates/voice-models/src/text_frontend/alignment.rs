@@ -6,7 +6,7 @@ use voice_align::{AlignmentPlan, Atom};
 
 use super::mapping::{MappedText, Origin};
 use super::prosody::has_speakable_char;
-use super::{is_cjk, split_impl, split_with_ranges};
+use super::{is_cjk, split_impl, split_with_ranges_budget, ChunkBudget};
 
 // Budget per item (KiB): byte map + cleaned text 19, original EGC table 8,
 // current scalar origins 4, actual segment storage 10, compact atoms 3.
@@ -36,6 +36,27 @@ pub fn plan_alignment_for_spoken(
     leading_trim_utf16: u32,
     is_batch4: bool,
 ) -> AlignmentPlan {
+    plan_alignment_for_spoken_with_budget(
+        spoken_input,
+        leading_trim_utf16,
+        is_batch4,
+        ChunkBudget::Standard,
+    )
+}
+
+/// Same as [`plan_alignment_for_spoken`], using the caller pipeline's active [`ChunkBudget`] so
+/// alignment traces stay 1:1 with `KV >= 512` extended breath-group chunking on `B=1` streams.
+pub fn plan_alignment_for_spoken_with_budget(
+    spoken_input: &str,
+    leading_trim_utf16: u32,
+    is_batch4: bool,
+    budget: ChunkBudget,
+) -> AlignmentPlan {
+    let effective_budget = if is_batch4 {
+        ChunkBudget::Standard
+    } else {
+        budget
+    };
     if spoken_input.len() > MAX_BYTES
         || spoken_input.chars().count() > MAX_CHARS
         || leading_trim_utf16 > u16::MAX as u32 - spoken_input.encode_utf16().count() as u32
@@ -56,7 +77,7 @@ pub fn plan_alignment_for_spoken(
     let actual: Vec<String> = if is_batch4 {
         crate::voxcpm15::batch_alignment_segments(raw)
     } else {
-        split_with_ranges(raw)
+        split_with_ranges_budget(raw, effective_budget)
             .into_iter()
             .map(|s| s.spoken)
             .collect()
@@ -75,7 +96,7 @@ pub fn plan_alignment_for_spoken(
         word_end: None,
         plan: AlignmentPlan::new(),
     };
-    split_impl(raw, Some(&mut trace));
+    split_impl(raw, effective_budget, Some(&mut trace));
     if trace.actual.len() != 0 || trace.plan.atoms().is_empty() {
         trace.plan.reliable = false;
     }
@@ -344,7 +365,7 @@ mod tests {
             word_end: None,
             plan: AlignmentPlan::new(),
         };
-        split_impl("甲", Some(&mut trace));
+        split_impl("甲", ChunkBudget::Standard, Some(&mut trace));
         assert!(!trace.plan.reliable);
         assert!(!plan_alignment_for_spoken("甲", u32::MAX, false).reliable);
         assert!(!plan_alignment_for_spoken(&"甲".repeat(385), 0, false).reliable);

@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use unicode_segmentation::UnicodeSegmentation;
 use voice_align::{AlignmentMode, ItemAlignmentCollector};
 use voice_contract::CancelToken;
-use voice_models::text_frontend::plan_alignment_for_spoken;
+use voice_models::text_frontend::{plan_alignment_for_spoken_with_budget, ChunkBudget};
 
 // Keep no extra copy of the request. Check the caller's UTF-16 slice against
 // the actual synthesis input before accepting any origin information.
@@ -53,12 +53,17 @@ struct Tap {
 pub(super) struct ReaderAlignment {
     inputs: [Input; 4],
     count: usize,
+    chunk_budget: ChunkBudget,
     cancel: CancelToken,
     taps: Vec<Option<Tap>>,
 }
 
 impl ReaderAlignment {
-    pub(super) fn new(sentences: &[String], cancel: CancelToken) -> Self {
+    pub(super) fn new(
+        sentences: &[String],
+        chunk_budget: ChunkBudget,
+        cancel: CancelToken,
+    ) -> Self {
         let mut inputs = [Input::default(); 4];
         if sentences.len() <= inputs.len() {
             for (input, text) in inputs.iter_mut().zip(sentences) {
@@ -71,6 +76,7 @@ impl ReaderAlignment {
         Self {
             inputs,
             count: sentences.len(),
+            chunk_budget,
             cancel,
             taps: Vec::new(),
         }
@@ -87,6 +93,7 @@ impl ReaderAlignment {
         if count != expected || !(1..=4).contains(&count) || mode != AlignmentMode::WordDsp as u8 {
             return;
         }
+        let budget = self.chunk_budget;
         self.taps = (0..count)
             .map(|i| {
                 if self.cancel.is_cancelled() {
@@ -94,9 +101,10 @@ impl ReaderAlignment {
                 }
                 let (raw, leading) = item(i)?;
                 let spoken = self.inputs[i].spoken(raw, leading)?;
-                let plan =
-                    std::panic::catch_unwind(|| plan_alignment_for_spoken(spoken, leading, batch))
-                        .ok()?;
+                let plan = std::panic::catch_unwind(|| {
+                    plan_alignment_for_spoken_with_budget(spoken, leading, batch, budget)
+                })
+                .ok()?;
                 Some(Tap {
                     collector: ItemAlignmentCollector::new(plan)?,
                     done: false,

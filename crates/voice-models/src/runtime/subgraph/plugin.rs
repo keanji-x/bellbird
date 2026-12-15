@@ -594,6 +594,8 @@ pub struct PluginLmBackbone {
 
 impl PluginLmBackbone {
     pub const STATIC_MAX_SEQ: usize = 256;
+    pub const MIN_STATIC_MAX_SEQ: usize = 64;
+    pub const MAX_STATIC_MAX_SEQ: usize = 4096;
     pub const PREFILL_CHUNK: usize = 16;
     pub const HIDDEN_DIM: usize = 2048;
     pub const HEAD_DIM: usize = 128;
@@ -604,13 +606,24 @@ impl PluginLmBackbone {
         res_lm: AccelSubgraphHandle,
         health: Arc<AccelBackendHealth>,
     ) -> Self {
+        Self::with_max_seq(base_p0, base_p1, res_lm, Self::STATIC_MAX_SEQ, health)
+    }
+
+    pub fn with_max_seq(
+        base_p0: AccelSubgraphHandle,
+        base_p1: AccelSubgraphHandle,
+        res_lm: AccelSubgraphHandle,
+        max_seq: usize,
+        health: Arc<AccelBackendHealth>,
+    ) -> Self {
         let info = base_p0.info().clone();
+        let max_seq = max_seq.clamp(Self::MIN_STATIC_MAX_SEQ, Self::MAX_STATIC_MAX_SEQ);
         Self {
             base_p0,
             base_p1,
             res_lm,
             info,
-            max_seq: Self::STATIC_MAX_SEQ,
+            max_seq,
             health,
             session_gate: LmSessionGate::default(),
             cached_prefix: LmPrefixCacheState::default(),
@@ -1172,15 +1185,26 @@ const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
 
 /// Read the declared subgraph IDs from `backend_cache_dir/accel_bundle_manifest.json` (bounded <= 64 KiB).
 ///
+struct BundleManifestMeta {
+    subgraphs: Vec<String>,
+    lm_max_seq: Option<usize>,
+}
+
 /// Accepts both the production object form (`"subgraphs": { "<id>": { ... } }`) emitted by
 /// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
 /// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs
 /// (callers gracefully fall back to probing `backend_cache_dir` for graph files).
 pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
-    read_catalog(backend_cache_dir, &mut Catalog::default())
+    read_catalog(backend_cache_dir, &mut Catalog::default()).map(|m| m.subgraphs)
 }
 
-fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<Vec<String>> {
+/// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
+/// `64..=4096`). Legacy manifests omit this field (`None`), defaulting to `STATIC_MAX_SEQ = 256`.
+pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
+    read_catalog(backend_cache_dir, &mut Catalog::default()).and_then(|m| m.lm_max_seq)
+}
+
+fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<BundleManifestMeta> {
     use std::io::Read;
 
     let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
@@ -1198,8 +1222,17 @@ fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<Vec<S
     let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     catalog.manifest(&parsed);
     let root = parsed.as_object()?;
+    let lm_max_seq = root
+        .get("compile_options")
+        .and_then(|co| co.get("lm_max_seq"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| {
+            (PluginLmBackbone::MIN_STATIC_MAX_SEQ..=PluginLmBackbone::MAX_STATIC_MAX_SEQ)
+                .contains(&v)
+        });
     let subgraphs = root.get("subgraphs")?;
-    match subgraphs {
+    let declared = match subgraphs {
         serde_json::Value::Array(items) => {
             if items.is_empty() {
                 return None;
@@ -1212,7 +1245,7 @@ fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<Vec<S
                 }
                 out.push(s.to_string());
             }
-            Some(out)
+            out
         }
         serde_json::Value::Object(map) => {
             if map.is_empty() {
@@ -1225,10 +1258,14 @@ fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<Vec<S
                 }
                 out.push(key.clone());
             }
-            Some(out)
+            out
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(BundleManifestMeta {
+        subgraphs: declared,
+        lm_max_seq,
+    })
 }
 
 fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
@@ -1296,6 +1333,7 @@ pub fn resolve_voxcpm_accel_bundle(
         ep: ExecutionProfile,
         backend_cache_dir: std::path::PathBuf,
         manifest_subgraphs: Option<Vec<String>>,
+        manifest_lm_max_seq: Option<usize>,
     }
 
     // Candidate discovery loop: try plugins in priority order and commit ONLY after BOTH
@@ -1384,7 +1422,9 @@ pub fn resolve_voxcpm_accel_bundle(
         // Single authoritative manifest inspection scoped strictly to `backend_cache_dir`.
         // If a valid manifest is present and omits required `locdit.b1`, skip this candidate
         // cleanly BEFORE calling `voice_accel_open_v3`.
-        let manifest_subgraphs = read_catalog(&backend_cache_dir, &mut catalog);
+        let manifest_meta = read_catalog(&backend_cache_dir, &mut catalog);
+        let manifest_lm_max_seq = manifest_meta.as_ref().and_then(|m| m.lm_max_seq);
+        let manifest_subgraphs = manifest_meta.map(|m| m.subgraphs);
         catalog.publish();
         if let Some(ref declared) = manifest_subgraphs {
             if !declared.iter().any(|s| s == &locdit_b1_id) {
@@ -1416,6 +1456,7 @@ pub fn resolve_voxcpm_accel_bundle(
                     ep,
                     backend_cache_dir,
                     manifest_subgraphs,
+                    manifest_lm_max_seq,
                 });
                 break;
             }
@@ -1435,6 +1476,7 @@ pub fn resolve_voxcpm_accel_bundle(
         ep,
         backend_cache_dir,
         manifest_subgraphs,
+        manifest_lm_max_seq,
     }) = committed
     else {
         return VoxCpmHtpBundle { catalog, ..Default::default() };
@@ -1578,11 +1620,17 @@ pub fn resolve_voxcpm_accel_bundle(
         match shards {
             Ok((p0, p1, res)) => {
                 let target = base_ep.target().expect("committed HybridAccel has target");
+                let lm_max_seq = manifest_lm_max_seq.unwrap_or(PluginLmBackbone::STATIC_MAX_SEQ);
                 crate::diagnostics::log(|| format!(
-                    "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
+                    "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
                 ));
-                let lm: Arc<dyn LmBackboneAccel> =
-                    Arc::new(PluginLmBackbone::new(p0, p1, res, Arc::clone(&health)));
+                let lm: Arc<dyn LmBackboneAccel> = Arc::new(PluginLmBackbone::with_max_seq(
+                    p0,
+                    p1,
+                    res,
+                    lm_max_seq,
+                    Arc::clone(&health),
+                ));
                 (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {

@@ -470,3 +470,31 @@ fn cross_sentence_packing_and_typed_break_kinds() {
     assert_eq!(noise_para_parts[0].break_after, BreakKind::Paragraph);
     assert_eq!(noise_para_parts[1].break_after, BreakKind::End);
 }
+
+#[test]
+fn extended_kv512_chunk_budget_packs_wider_breath_groups_with_fast_start_and_alignment() {
+    assert_eq!(ChunkBudget::for_lm_max_seq(None), ChunkBudget::Standard);
+    assert_eq!(ChunkBudget::for_lm_max_seq(Some(256)), ChunkBudget::Standard);
+    assert_eq!(ChunkBudget::for_lm_max_seq(Some(512)), ChunkBudget::Extended);
+
+    let autumn = "十月的风吹过老巷的银杏树，树叶一片片落进青石板的缝隙里。街角那家旧书店的灯还亮着，店主低头整理着一摞泛黄的信纸。我推开门，铃铛轻轻响了一声，空气里飘着淡淡的松木与墨水味。你在信里说，今年冬天可能会下很大的雪。";
+    let std_parts = split_with_ranges_budget(autumn, ChunkBudget::Standard);
+    let ext_parts = split_with_ranges_budget(autumn, ChunkBudget::Extended);
+
+    // Chunk 0 stays fast-start on BOTH budgets (zero TTFA regression).
+    assert_eq!(ext_parts[0].spoken, std_parts[0].spoken);
+    // Steady-state Chunk 1 packs the remaining ~75 chars into a single breath group under Extended.
+    assert!(
+        ext_parts.len() < std_parts.len(),
+        "expected Extended budget to pack fewer chunks: std={} ext={}",
+        std_parts.len(),
+        ext_parts.len()
+    );
+    assert_eq!(ext_parts.len(), 2);
+    assert_eq!(ext_parts[0].break_after, BreakKind::Sentence);
+    assert_eq!(ext_parts[1].break_after, BreakKind::End);
+
+    // Alignment trace stays 100% reliable with the matching Extended budget.
+    let plan = plan_alignment_for_spoken_with_budget(autumn, 0, false, ChunkBudget::Extended);
+    assert!(plan.reliable);
+}

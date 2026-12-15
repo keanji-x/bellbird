@@ -49,8 +49,10 @@ def collect_lm_traces(
     calib_prompts: List[str],
     eval_prompt: str,
     calib_patches_npz: str,
+    max_seq: int = MAX_SEQ,
 ):
-    """Run authentic VoxCPM2 base_lm + residual_lm trajectories (text prefill + real patch steps)
+    """Run authentic VoxCPM2 base_lm + residual_lm trajectories (production `ref_isolated`
+    `[103, ref_patches, 104, (control?), text, 101, gen_patches]` + cold-start text prefill)
     in exact PyTorch FP32 and record per-layer activation traces for calibration + held-out eval."""
     import torch
     import torch.nn.functional as F
@@ -65,6 +67,8 @@ def collect_lm_traces(
     BASE_L = lm_cfg["num_hidden_layers"]
     RES_L = cfg["residual_lm_num_layers"]
     N_REP = HEADS // KV
+    REF_AUDIO_START_TOKEN = 103
+    REF_AUDIO_END_TOKEN = 104
 
     # Also load pre-encoded patch embeddings if available or encode real solved patches
     enc_cfg = cfg["encoder_config"]
@@ -143,16 +147,16 @@ def collect_lm_traces(
                 rec(tr, f"l{l}.q_rope", q4)
                 rec(tr, f"l{l}.k_rope", k4)
 
-        # Static KV-cache concat: [1, KV, MAX_SEQ, HD] + [1, KV, 1, HD] -> [1, KV, MAX_SEQ+1, HD]
+        # Static KV-cache concat: [1, KV, max_seq, HD] + [1, KV, 1, HD] -> [1, KV, max_seq+1, HD]
         kf = torch.cat([k_cache, k4], dim=2)
         vf = torch.cat([v_cache, v4], dim=2)
-        mask = torch.full((1, 1, 1, MAX_SEQ + 1), MASK_NEG, dtype=torch.float32)
+        mask = torch.full((1, 1, 1, max_seq + 1), MASK_NEG, dtype=torch.float32)
         if pos > 0:
             mask[:, :, :, :pos] = 0.0
-        mask[:, :, :, MAX_SEQ] = 0.0
+        mask[:, :, :, max_seq] = 0.0
 
-        ke = kf.unsqueeze(2).expand(-1, -1, N_REP, -1, -1).reshape(1, HEADS, MAX_SEQ + 1, HD)
-        ve = vf.unsqueeze(2).expand(-1, -1, N_REP, -1, -1).reshape(1, HEADS, MAX_SEQ + 1, HD)
+        ke = kf.unsqueeze(2).expand(-1, -1, N_REP, -1, -1).reshape(1, HEADS, max_seq + 1, HD)
+        ve = vf.unsqueeze(2).expand(-1, -1, N_REP, -1, -1).reshape(1, HEADS, max_seq + 1, HD)
         scores = torch.matmul(q4, ke.transpose(-2, -1)) * (1.0 / math.sqrt(float(HD)))
         scores_m = scores + mask
         if tr is not None:
@@ -191,24 +195,42 @@ def collect_lm_traces(
             rec(tr, f"l{l}.r2", r2)
         return r2, k4, v4
 
-    def run_utterance(prompt: str, p_slice: List[torch.Tensor], record: bool):
+    def run_utterance(
+        prompt: str,
+        gen_patches: List[torch.Tensor],
+        record: bool,
+        ref_patches: List[torch.Tensor] | None = None,
+        control_prompt: str | None = None,
+    ):
         tok_ids = tokenize_chinese_simple(prompt, vocab)
-        base_k = [torch.zeros((1, KV, MAX_SEQ, HD), dtype=torch.float32) for _ in range(BASE_L)]
-        base_v = [torch.zeros((1, KV, MAX_SEQ, HD), dtype=torch.float32) for _ in range(BASE_L)]
-        res_k = [torch.zeros((1, KV, MAX_SEQ, HD), dtype=torch.float32) for _ in range(RES_L)]
-        res_v = [torch.zeros((1, KV, MAX_SEQ, HD), dtype=torch.float32) for _ in range(RES_L)]
+        base_k = [torch.zeros((1, KV, max_seq, HD), dtype=torch.float32) for _ in range(BASE_L)]
+        base_v = [torch.zeros((1, KV, max_seq, HD), dtype=torch.float32) for _ in range(BASE_L)]
+        res_k = [torch.zeros((1, KV, max_seq, HD), dtype=torch.float32) for _ in range(RES_L)]
+        res_v = [torch.zeros((1, KV, max_seq, HD), dtype=torch.float32) for _ in range(RES_L)]
 
         bt = base_stats if record else None
         rt = res_stats if record else None
         eval_steps = []
 
-        # Sequence: text tokens + real audio patch embeddings
+        # Sequence matches production `prefill_sentence_ref_isolated`:
+        # optional `[103, ref_patches, 104]` + optional `({control})` + `target_text + 101` + `gen_patches`.
         seq_inputs: List[Tuple[torch.Tensor, bool]] = []
+        if ref_patches:
+            seq_inputs.append((sd["base_lm.embed_tokens.weight"][REF_AUDIO_START_TOKEN].view(1, 1, H), False))
+            for rp in ref_patches:
+                seq_inputs.append((rp.view(1, 1, H), True))
+            seq_inputs.append((sd["base_lm.embed_tokens.weight"][REF_AUDIO_END_TOKEN].view(1, 1, H), False))
+        if control_prompt:
+            ctrl_ids = tokenize_chinese_simple(f"({control_prompt})", vocab)[:-1]  # strip trailing 101
+            for tid in ctrl_ids:
+                seq_inputs.append((sd["base_lm.embed_tokens.weight"][tid].view(1, 1, H), False))
         for tid in tok_ids:
             emb = sd["base_lm.embed_tokens.weight"][tid].view(1, 1, H)
             seq_inputs.append((emb, False))
-        for pe in p_slice:
+        for pe in gen_patches:
             seq_inputs.append((pe.view(1, 1, H), True))
+        if len(seq_inputs) > max_seq:
+            seq_inputs = seq_inputs[:max_seq]
 
         with torch.inference_mode():
             for pos, (x_in, is_audio) in enumerate(seq_inputs):
@@ -250,17 +272,76 @@ def collect_lm_traces(
                     })
         return eval_steps
 
-    print(f"[calib] Collecting authentic base_lm (28L) + residual_lm (8L) traces across {len(calib_prompts)} prompts...", flush=True)
+    n_pe = len(patch_embeds)
+    def take_patches(offset: int, count: int) -> List[torch.Tensor]:
+        return [patch_embeds[(offset + j) % n_pe] for j in range(count)]
+
+    # Production `ref_isolated` calibration set covering:
+    # - `[103, ref_patches, 104]` voice anchor prefix + `({control})` style prefix
+    # - voiceless fricative sentence onsets (`十/四/青/丝/细/雪/风/声`)
+    # - long steady-state breath groups (70–95 chars, reaching pos ~150–200 when max_seq >= 512)
+    # - dialogue turns & expressive punctuation (`？！`)
+    ref_calib_specs = [
+        (
+            "十月的风吹过老巷的银杏树，树叶一片片落进青石板的缝隙里。",
+            take_patches(0, 28),
+            None,
+            take_patches(0, 18),
+        ),
+        (
+            "街角那家旧书店的灯还亮着，店主低头整理着一摞泛黄的信纸。我推开门，铃铛轻轻响了一声，空气里飘着淡淡的松木与墨水味。你在信里说，今年冬天可能会下很大的雪，四下静悄悄的，只听见钟表走动的细碎声响。",
+            take_patches(0, 28),
+            "温柔舒缓，娓娓道来",
+            take_patches(6, 28 if max_seq >= 512 else 14),
+        ),
+        (
+            "“师父，前面的山路起了大雾，咱们今晚还赶路吗？”少年压低声音问。老人停下脚步，望着远方微微发亮的灯火，轻声答道：“不急，等风停了再走。”",
+            take_patches(4, 24),
+            "沉稳低沉，娓娓道来",
+            take_patches(12, 24 if max_seq >= 512 else 14),
+        ),
+        (
+            "清晨七点十五分，室外气温零下三点五摄氏度，湿度百分之六十二。细雪顺着屋檐滑落，青石街上几乎没有行人，只有早班公交车缓缓驶过路口。",
+            take_patches(2, 26),
+            None,
+            take_patches(18, 22 if max_seq >= 512 else 12),
+        ),
+    ]
+
+    print(
+        f"[calib] Collecting authentic base_lm (28L) + residual_lm (8L) traces "
+        f"(max_seq={max_seq}, {len(ref_calib_specs)} ref_isolated + {len(calib_prompts)} cold-start)...",
+        flush=True,
+    )
     t0 = time.time()
+    for prompt, r_p, ctrl, g_p in ref_calib_specs:
+        run_utterance(prompt, g_p, record=True, ref_patches=r_p, control_prompt=ctrl)
     for i, p in enumerate(calib_prompts):
-        run_utterance(p, patch_embeds[i * 6 : (i + 1) * 6], record=True)
-    eval_steps = run_utterance(eval_prompt, patch_embeds[24:30], record=False)
+        run_utterance(p, take_patches(i * 6, 8), record=True, ref_patches=None, control_prompt=None)
+    eval_steps = run_utterance(
+        eval_prompt,
+        take_patches(24, 12),
+        record=False,
+        ref_patches=take_patches(0, 24),
+        control_prompt=None,
+    )
     print(f"[calib] Collected traces in {time.time() - t0:.1f}s (base keys={len(base_stats)}, res keys={len(res_stats)}, eval steps={len(eval_steps)})", flush=True)
     return base_stats, res_stats, eval_steps
 
 
-def save_lm_calib_cache(cache_path: str, base_stats: Dict[str, Tuple[float, float]], res_stats: Dict[str, Tuple[float, float]], eval_steps: List[dict]) -> None:
+CALIB_SCHEMA_VERSION = 2
+
+
+def save_lm_calib_cache(
+    cache_path: str,
+    base_stats: Dict[str, Tuple[float, float]],
+    res_stats: Dict[str, Tuple[float, float]],
+    eval_steps: List[dict],
+    max_seq: int = MAX_SEQ,
+) -> None:
     payload: Dict[str, np.ndarray] = {
+        "calib_schema_version": np.array(CALIB_SCHEMA_VERSION, dtype=np.int32),
+        "max_seq": np.array(int(max_seq), dtype=np.int32),
         "base_keys": np.array(list(base_stats.keys())),
         "base_minmax": np.array([base_stats[k] for k in base_stats], dtype=np.float32),
         "res_keys": np.array(list(res_stats.keys())),
@@ -273,11 +354,22 @@ def save_lm_calib_cache(cache_path: str, base_stats: Dict[str, Tuple[float, floa
         "eval_res_out": np.stack([s["res_out"] for s in eval_steps], axis=0),
     }
     np.savez(cache_path, **payload)
-    print(f"[calib] Cached streaming min/max stats + {len(eval_steps)} eval steps -> {cache_path}", flush=True)
+    print(
+        f"[calib] Cached streaming min/max stats (schema=v{CALIB_SCHEMA_VERSION}, max_seq={max_seq}, "
+        f"eval={len(eval_steps)}) -> {cache_path}",
+        flush=True,
+    )
 
 
-def load_lm_calib_cache(cache_path: str):
+def load_lm_calib_cache(cache_path: str, expected_max_seq: int):
     d = np.load(cache_path, allow_pickle=False)
+    schema = int(d["calib_schema_version"]) if "calib_schema_version" in d else 1
+    cached_max_seq = int(d["max_seq"]) if "max_seq" in d else None
+    if schema != CALIB_SCHEMA_VERSION or cached_max_seq != int(expected_max_seq):
+        raise ValueError(
+            f"Incompatible LM calib cache {cache_path}: schema={schema} (expected {CALIB_SCHEMA_VERSION}), "
+            f"max_seq={cached_max_seq} (expected {expected_max_seq})"
+        )
     base_stats = {str(k): (float(v[0]), float(v[1])) for k, v in zip(d["base_keys"], d["base_minmax"])}
     res_stats = {str(k): (float(v[0]), float(v[1])) for k, v in zip(d["res_keys"], d["res_minmax"])}
     eval_steps = []
@@ -290,7 +382,11 @@ def load_lm_calib_cache(cache_path: str):
             "res_x_in": d["eval_res_x_in"][i].copy(),
             "res_out": d["eval_res_out"][i].copy(),
         })
-    print(f"[calib] Loaded cached stats from {cache_path} (base={len(base_stats)}, res={len(res_stats)}, eval={len(eval_steps)})", flush=True)
+    print(
+        f"[calib] Loaded cached stats from {cache_path} "
+        f"(schema=v{schema}, max_seq={cached_max_seq}, base={len(base_stats)}, res={len(res_stats)}, eval={len(eval_steps)})",
+        flush=True,
+    )
     return base_stats, res_stats, eval_steps
 
 
@@ -309,6 +405,7 @@ def export_lm_shard_w4a16(
     down_bits: int = 8,
     v_bits: int = 8,
     w8_down_layers: Set[int] | None = None,
+    max_seq: int = MAX_SEQ,
 ) -> None:
     """Export a static-KV-cache opset-21 IR-10 W4/W8A16 per-channel ONNX shard (seq_len=1 decode or seq_len=16 prefill).
     Weight initializer names are 100% identical across seq_len values to enable QNN HTP weight sharing!"""
@@ -398,9 +495,9 @@ def export_lm_shard_w4a16(
     shape_1_h = add_const("shape_1_h", np.array([S, H], dtype=np.int64))
     shape_q_4d = add_const("shape_q_4d", np.array([1, S, HEADS, HD], dtype=np.int64))
     shape_kv_4d = add_const("shape_kv_4d", np.array([1, S, KV, HD], dtype=np.int64))
-    shape_kv_5d = add_const("shape_kv_5d", np.array([1, KV, 1, MAX_SEQ + S, HD], dtype=np.int64))
-    shape_kv_exp = add_const("shape_kv_exp", np.array([1, KV, HEADS // KV, MAX_SEQ + S, HD], dtype=np.int64))
-    shape_kv_h = add_const("shape_kv_h", np.array([1, HEADS, MAX_SEQ + S, HD], dtype=np.int64))
+    shape_kv_5d = add_const("shape_kv_5d", np.array([1, KV, 1, max_seq + S, HD], dtype=np.int64))
+    shape_kv_exp = add_const("shape_kv_exp", np.array([1, KV, HEADS // KV, max_seq + S, HD], dtype=np.int64))
+    shape_kv_h = add_const("shape_kv_h", np.array([1, HEADS, max_seq + S, HD], dtype=np.int64))
     shape_1_qdim = add_const("shape_1_qdim", np.array([S, Q_DIM], dtype=np.int64))
     shape_1_1_h = add_const("shape_1_1_h", np.array([1, S, H], dtype=np.int64))
     shape_1_1_ffn = add_const("shape_1_1_ffn", np.array([1, S, lm_cfg["intermediate_size"]], dtype=np.int64))
@@ -455,14 +552,14 @@ def export_lm_shard_w4a16(
     # Graph inputs & outputs
     inputs = [
         helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [1, S, H]),
-        helper.make_tensor_value_info("attn_mask", TensorProto.FLOAT, [1, 1, S, MAX_SEQ + S]),
+        helper.make_tensor_value_info("attn_mask", TensorProto.FLOAT, [1, 1, S, max_seq + S]),
     ]
     if has_rope:
         inputs.append(helper.make_tensor_value_info("cos_t", TensorProto.FLOAT, [1, 1, S, HD]))
         inputs.append(helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1, S, HD]))
     for li in range(N_LAYERS):
-        inputs.append(helper.make_tensor_value_info(f"k_in_{li}", TensorProto.FLOAT, [1, KV, MAX_SEQ, HD]))
-        inputs.append(helper.make_tensor_value_info(f"v_in_{li}", TensorProto.FLOAT, [1, KV, MAX_SEQ, HD]))
+        inputs.append(helper.make_tensor_value_info(f"k_in_{li}", TensorProto.FLOAT, [1, KV, max_seq, HD]))
+        inputs.append(helper.make_tensor_value_info(f"v_in_{li}", TensorProto.FLOAT, [1, KV, max_seq, HD]))
 
     outputs = [helper.make_tensor_value_info("x_out", TensorProto.FLOAT, [1, S, H])]
     for li in range(N_LAYERS):
@@ -604,13 +701,13 @@ def export_lm_shard_w4a16(
     onnx.checker.check_model(out_path)
     sz = os.path.getsize(out_path) / (1024.0 * 1024.0)
     print(
-        f"[export] Saved {out_path} ({sz:.2f} MiB, seq={S}, L{layer_start}..L{layer_end-1}, "
+        f"[export] Saved {out_path} ({sz:.2f} MiB, seq={S}, max_seq={max_seq}, L{layer_start}..L{layer_end-1}, "
         f"down_bits={down_bits}, v_bits={v_bits}, w8_down={sorted(w8_down_layers or ())}, fp16_down={sorted(fp16_down_layers)})",
         flush=True,
     )
 
 
-def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, sin_lm: np.ndarray):
+def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, sin_lm: np.ndarray, max_seq: int = MAX_SEQ):
     import onnxruntime as ort
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from export_real_locdit import calc_metrics
@@ -621,12 +718,12 @@ def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, s
     s_p1 = ort.InferenceSession(os.path.join(out_dir, "voxcpm2.base_lm.p1.onnx"), sess_options=so, providers=["CPUExecutionProvider"])
     s_res = ort.InferenceSession(os.path.join(out_dir, "voxcpm2.res_lm.onnx"), sess_options=so, providers=["CPUExecutionProvider"])
 
-    bk0 = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(14)]
-    bv0 = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(14)]
-    bk1 = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(14)]
-    bv1 = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(14)]
-    rk = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(8)]
-    rv = [np.zeros((1, 2, MAX_SEQ, 128), dtype=np.float32) for _ in range(8)]
+    bk0 = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(14)]
+    bv0 = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(14)]
+    bk1 = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(14)]
+    bv1 = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(14)]
+    rk = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(8)]
+    rv = [np.zeros((1, 2, max_seq, 128), dtype=np.float32) for _ in range(8)]
 
     base_refs, base_outs = [], []
     res_refs, res_outs = [], []
@@ -635,10 +732,10 @@ def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, s
 
     for st in eval_steps:
         pos = st["pos"]
-        mask = np.full((1, 1, 1, MAX_SEQ + 1), MASK_NEG, dtype=np.float32)
+        mask = np.full((1, 1, 1, max_seq + 1), MASK_NEG, dtype=np.float32)
         if pos > 0:
             mask[:, :, :, :pos] = 0.0
-        mask[:, :, :, MAX_SEQ] = 0.0
+        mask[:, :, :, max_seq] = 0.0
         ct = cos_lm[:, :, pos : pos + 1, :].astype(np.float32)
         st_s = sin_lm[:, :, pos : pos + 1, :].astype(np.float32)
 
@@ -746,6 +843,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
     ap.add_argument("--seq-len", type=int, default=1)
+    ap.add_argument("--max-seq", type=int, default=MAX_SEQ, help="Static KV cache length (e.g. 256 or 512)")
     ap.add_argument("--force", action="store_true")
     ap.add_argument(
         "--hf-dir",
@@ -767,6 +865,9 @@ def main():
 
     hf_dir = args.hf_dir
     out_dir = args.out_dir
+    max_seq = int(args.max_seq)
+    if not (64 <= max_seq <= 4096):
+        raise ValueError(f"--max-seq must be in [64, 4096], got {max_seq}")
     calib_npz = args.calib_npz or "./out/htp-onnx/_calib_v2_cache.npz"
     sf_path = os.path.join(hf_dir, "model.safetensors")
     w8_base = {int(x) for x in args.w8_base_down.split(",") if x.strip()}
@@ -777,7 +878,7 @@ def main():
 
     lm_cfg = cfg["lm_config"]
     cos_np, sin_np = build_longrope_tables(
-        lm_cfg["kv_channels"], MAX_SEQ, float(lm_cfg["rope_theta"]),
+        lm_cfg["kv_channels"], max_seq, float(lm_cfg["rope_theta"]),
         int(lm_cfg["max_position_embeddings"]),
         int(lm_cfg["rope_scaling"]["original_max_position_embeddings"]),
         lm_cfg["rope_scaling"]["short_factor"],
@@ -790,21 +891,30 @@ def main():
     ]
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
-    cache_path = args.cache_path or os.path.join(out_dir, "_lm_calib_cache.npz")
+    cache_path = args.cache_path or os.path.join(out_dir, f"_lm_calib_cache_kv{max_seq}.npz")
+    loaded_cache = None
     if os.path.exists(cache_path):
-        base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
+        try:
+            loaded_cache = load_lm_calib_cache(cache_path, expected_max_seq=max_seq)
+        except ValueError as exc:
+            if args.cache_path and not args.force:
+                raise
+            print(f"[calib] Regenerating stale cache ({exc})", flush=True)
+
+    if loaded_cache is not None:
+        base_trace, res_trace, eval_steps = loaded_cache
     else:
         if not os.path.exists(calib_npz):
             raise FileNotFoundError(
                 f"Calibration patches cache not found at '{calib_npz}' "
-                f"(and no cached LM stats at '{cache_path}'). "
+                f"(and no compatible LM stats at '{cache_path}'). "
                 "Producer-first workflow: run export_real_locdit.py first to generate "
                 "'./out/htp-onnx/_calib_v2_cache.npz', or pass --calib-npz <path>."
             )
         os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
         import torch
         from safetensors import safe_open
-        torch.set_num_threads(4)
+        torch.set_num_threads(min(8, os.cpu_count() or 4))
         with open(os.path.join(hf_dir, "tokenizer.json")) as f:
             vocab = json.load(f)["model"]["vocab"]
         sd_full = {}
@@ -814,9 +924,9 @@ def main():
                     sd_full[k] = f.get_tensor(k).float()
         base_trace, res_trace, eval_steps = collect_lm_traces(
             sd_full, cfg, vocab, torch.from_numpy(cos_np), torch.from_numpy(sin_np),
-            calib_prompts, eval_prompt, calib_npz,
+            calib_prompts, eval_prompt, calib_npz, max_seq=max_seq,
         )
-        save_lm_calib_cache(cache_path, base_trace, res_trace, eval_steps)
+        save_lm_calib_cache(cache_path, base_trace, res_trace, eval_steps, max_seq=max_seq)
         del sd_full
         gc.collect()
 
@@ -831,6 +941,7 @@ def main():
             sd_lazy, base_trace, "base_lm", 0, 14, has_rope=True, apply_final_norm=False,
             fp16_down_layers={2}, cfg=cfg, out_path=p0_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
+            max_seq=max_seq,
         )
         gc.collect()
         print(f"[mem] peak RSS after p0(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
@@ -839,6 +950,7 @@ def main():
             sd_lazy, base_trace, "base_lm", 14, 28, has_rope=True, apply_final_norm=True,
             fp16_down_layers={27}, cfg=cfg, out_path=p1_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
+            max_seq=max_seq,
         )
         gc.collect()
         print(f"[mem] peak RSS after p1(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
@@ -847,6 +959,7 @@ def main():
             sd_lazy, res_trace, "residual_lm", 0, 8, has_rope=False, apply_final_norm=True,
             fp16_down_layers=set(), cfg=cfg, out_path=res_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_res,
+            max_seq=max_seq,
         )
         gc.collect()
         print(f"[mem] peak RSS after res(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
@@ -854,7 +967,7 @@ def main():
     del sd_lazy
     gc.collect()
     if args.only in ("all", "verify"):
-        verify_lm_shards(out_dir, eval_steps, cos_np, sin_np)
+        verify_lm_shards(out_dir, eval_steps, cos_np, sin_np, max_seq=max_seq)
         print(f"[mem] peak RSS after verify: {rss_mb():.1f} MiB", flush=True)
 
 

@@ -51,7 +51,7 @@ use crate::runtime::subgraph::{
     PerfHint, VoxCpmHtpBundle,
 };
 use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
-use crate::text_frontend::split_with_ranges;
+use crate::text_frontend::{split_with_ranges_budget, ChunkBudget};
 use crate::{PcmStream, VoicePipeline};
 
 mod audio_vae;
@@ -1161,6 +1161,11 @@ impl<'a> VoxCpm15Engine<'a> {
         self.external_loc_enc_b4.is_some()
     }
 
+    /// Static KV sequence length limit of the active external (HTP) LM backbone, if offloaded.
+    pub fn external_lm_max_seq(&self) -> Option<usize> {
+        self.external_lm.as_ref().map(|lm| lm.max_seq())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_patches(
         &self,
@@ -2224,6 +2229,11 @@ impl<'a> VoxCpm15Engine<'a> {
                 Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
                 _ => cfg.perf_hint,
             };
+            let patch_steps = effective_patch_diffusion_steps(
+                step,
+                cfg.inference_timesteps,
+                self.dims.dit_mean_mode,
+            );
             let solved = locdit.measure(|| {
                 let solve_in = PatchSolveInput {
                     batch_size: 1,
@@ -2232,7 +2242,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     mu: &dit_mu,
                     prefix_cond: &prefix_cond,
                     init_noise: &init_noise,
-                    steps: cfg.inference_timesteps,
+                    steps: patch_steps,
                     cfg_scale: cfg.cfg_value,
                     use_cfg_zero_star: cfg.use_cfg_zero_star,
                     perf_hint: active_perf_hint,
@@ -3064,6 +3074,11 @@ impl<'a> VoxCpm15Engine<'a> {
                         *v = lane_rngs[b].next_normal() * cfg.temperature;
                     }
                 }
+                let patch_steps = effective_patch_diffusion_steps(
+                    step,
+                    cfg.inference_timesteps,
+                    self.dims.dit_mean_mode,
+                );
                 let solve_in = PatchSolveInput {
                     batch_size: n_act,
                     patch_size: p,
@@ -3071,7 +3086,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     mu: &mu_batch[..n_act * mu_dim],
                     prefix_cond: &prefix_batch[..n_act * pd],
                     init_noise: &noise_batch[..n_act * pd],
-                    steps: cfg.inference_timesteps,
+                    steps: patch_steps,
                     cfg_scale: cfg.cfg_value,
                     use_cfg_zero_star: cfg.use_cfg_zero_star,
                     perf_hint: active_perf_hint,
@@ -3293,12 +3308,13 @@ pub(crate) fn compute_prefill_effective_max_len(
         ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0) as usize;
     let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
     if let Some(max_seq) = ext_lm_max_seq {
-        if prefill_len + 1 >= max_seq {
+        let limit = max_seq.min(rope_max_seq);
+        if prefill_len + 1 >= limit {
             return Err(TtsError::InvalidArgument(format!(
-                "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={max_seq}"
+                "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={limit}"
             )));
         }
-        return Ok(base.min(max_seq - prefill_len));
+        return Ok(base.min(limit - prefill_len));
     }
     if prefill_len + 1 >= rope_max_seq {
         return Err(TtsError::InvalidArgument(format!(
@@ -3306,6 +3322,24 @@ pub(crate) fn compute_prefill_effective_max_len(
         )));
     }
     Ok(base.min(rope_max_seq - prefill_len))
+}
+
+/// Cold-start onset precision boost (`2b`): patches 0 and 1 start from zero `prefix_cond` and
+/// carry sentence-initial voiceless fricatives / plosives. When running standard Euler CFM
+/// (`!dit_mean_mode`) at fast steady-state step counts (e.g. `base_steps = 6`), elevate the first
+/// 2 patches to the official 10-step diffusion precision; steady patches (`step >= 2`) keep
+/// `base_steps`.
+#[inline]
+pub(crate) fn effective_patch_diffusion_steps(
+    step: usize,
+    base_steps: usize,
+    dit_mean_mode: bool,
+) -> usize {
+    if !dit_mean_mode && step < 2 && base_steps >= 4 {
+        base_steps.max(10)
+    } else {
+        base_steps
+    }
 }
 
 /// Guard against empty target text where `encode_tts_prompt` still appends `VOXCPM15_AUDIO_START_TOKEN`.
@@ -3319,5 +3353,27 @@ pub(crate) enum BatchPatchEvent {
     /// Reset AudioVAE/resampler between sub-segments of the same caller sentence without closing it.
     SegmentBreak { sentence_idx: usize },
     SentenceEnd { sentence_idx: usize },
+}
+
+#[cfg(test)]
+mod onset_step_tests {
+    use super::effective_patch_diffusion_steps;
+
+    #[test]
+    fn boosts_first_two_patches_in_standard_euler_mode() {
+        assert_eq!(effective_patch_diffusion_steps(0, 6, false), 10);
+        assert_eq!(effective_patch_diffusion_steps(1, 6, false), 10);
+        assert_eq!(effective_patch_diffusion_steps(2, 6, false), 6);
+        assert_eq!(effective_patch_diffusion_steps(10, 6, false), 6);
+        assert_eq!(effective_patch_diffusion_steps(0, 12, false), 12);
+    }
+
+    #[test]
+    fn does_not_boost_mean_mode_or_tiny_step_counts() {
+        assert_eq!(effective_patch_diffusion_steps(0, 6, true), 6);
+        assert_eq!(effective_patch_diffusion_steps(1, 6, true), 6);
+        assert_eq!(effective_patch_diffusion_steps(0, 2, false), 2);
+        assert_eq!(effective_patch_diffusion_steps(0, 3, false), 3);
+    }
 }
 

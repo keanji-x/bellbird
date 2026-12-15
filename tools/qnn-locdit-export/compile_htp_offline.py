@@ -300,6 +300,7 @@ class OnnxCtxMetadata:
     ep_sdk_versions: Tuple[str, ...]
     ep_context_count: int
     external_refs: Tuple[str, ...]
+    lm_max_seq: Optional[int] = None
 
 
 def _pb_read_varint(buf: memoryview, pos: int, end: int) -> tuple[int, int]:
@@ -393,6 +394,87 @@ def _pb_scan_sparse_tensor(buf: memoryview, start: int, end: int, refs: set[str]
             pos = _pb_skip(buf, pos, end, swt)
 
 
+def _pb_scan_value_info_for_k_in_0(buf: memoryview, start: int, end: int) -> Optional[int]:
+    """Parse ValueInfoProto for `k_in_0` (`[1, 2, MAX_SEQ, 128]`) and return static `MAX_SEQ`."""
+    pos = start
+    name = ""
+    type_bounds: Optional[tuple[int, int]] = None
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos, end)
+        f, wt = tag >> 3, tag & 7
+        if f == 1 and wt == 2:
+            s_start, s_end = _pb_read_len_bounds(buf, pos, end)
+            pos = s_end
+            if (s_end - s_start) <= 64:
+                name = bytes(buf[s_start:s_end]).decode("utf-8", errors="replace")
+        elif f == 2 and wt == 2:
+            type_bounds = _pb_read_len_bounds(buf, pos, end)
+            pos = type_bounds[1]
+        else:
+            pos = _pb_skip(buf, pos, end, wt)
+    if name != "k_in_0" or type_bounds is None:
+        return None
+    # TypeProto -> field 1: TypeProto.Tensor
+    tpos, tend = type_bounds
+    tensor_bounds: Optional[tuple[int, int]] = None
+    while tpos < tend:
+        tag, tpos = _pb_read_varint(buf, tpos, tend)
+        f, wt = tag >> 3, tag & 7
+        if f == 1 and wt == 2:
+            tensor_bounds = _pb_read_len_bounds(buf, tpos, tend)
+            tpos = tensor_bounds[1]
+        else:
+            tpos = _pb_skip(buf, tpos, tend, wt)
+    if tensor_bounds is None:
+        return None
+    # TypeProto.Tensor -> field 1: elem_type (1 = FLOAT), field 2: TensorShapeProto
+    spos, send = tensor_bounds
+    elem_type: Optional[int] = None
+    shape_bounds: Optional[tuple[int, int]] = None
+    while spos < send:
+        tag, spos = _pb_read_varint(buf, spos, send)
+        f, wt = tag >> 3, tag & 7
+        if f == 1 and wt == 0:
+            elem_type, spos = _pb_read_varint(buf, spos, send)
+        elif f == 2 and wt == 2:
+            shape_bounds = _pb_read_len_bounds(buf, spos, send)
+            spos = shape_bounds[1]
+        else:
+            spos = _pb_skip(buf, spos, send, wt)
+    if elem_type != 1 or shape_bounds is None:
+        return None
+    # TensorShapeProto -> repeated field 1: Dimension { field 1: dim_value, field 2: dim_param }
+    dpos, dend = shape_bounds
+    dims: List[Optional[int]] = []
+    while dpos < dend:
+        tag, dpos = _pb_read_varint(buf, dpos, dend)
+        f, wt = tag >> 3, tag & 7
+        if f == 1 and wt == 2:
+            dim_start, dim_end = _pb_read_len_bounds(buf, dpos, dend)
+            dpos = dim_end
+            dim_val: Optional[int] = None
+            has_dim_param = False
+            p = dim_start
+            while p < dim_end:
+                dtag, p = _pb_read_varint(buf, p, dim_end)
+                df, dwt = dtag >> 3, dtag & 7
+                if df == 1 and dwt == 0:
+                    dim_val, p = _pb_read_varint(buf, p, dim_end)
+                elif df == 2 and dwt == 2:
+                    has_dim_param = True
+                    p = _pb_skip(buf, p, dim_end, dwt)
+                else:
+                    p = _pb_skip(buf, p, dim_end, dwt)
+            dims.append(None if has_dim_param else dim_val)
+        else:
+            dpos = _pb_skip(buf, dpos, dend, wt)
+    if len(dims) == 4 and dims[0] == 1 and dims[1] == 2 and dims[3] == 128:
+        max_seq = dims[2]
+        if max_seq is not None and 64 <= max_seq <= 4096:
+            return int(max_seq)
+    return None
+
+
 def _pb_scan_graph(
     buf: memoryview,
     start: int,
@@ -400,6 +482,7 @@ def _pb_scan_graph(
     refs: set[str],
     ep_sdks: List[str],
     ep_count: List[int],
+    lm_max_seq_out: List[Optional[int]],
     depth: int,
 ) -> None:
     if depth > 8:
@@ -451,7 +534,9 @@ def _pb_scan_graph(
                             apos = t_end
                         elif af in (6, 11) and awt == 2:
                             g_start, g_end = _pb_read_len_bounds(buf, apos, aend)
-                            _pb_scan_graph(buf, g_start, g_end, refs, ep_sdks, ep_count, depth + 1)
+                            _pb_scan_graph(
+                                buf, g_start, g_end, refs, ep_sdks, ep_count, lm_max_seq_out, depth + 1
+                            )
                             apos = g_end
                         elif af in (22, 23) and awt == 2:
                             st_start, st_end = _pb_read_len_bounds(buf, apos, aend)
@@ -494,6 +579,12 @@ def _pb_scan_graph(
             t_start, t_end = _pb_read_len_bounds(buf, pos, end)
             _pb_scan_tensor(buf, t_start, t_end, refs)
             pos = t_end
+        elif gf == 11 and gwt == 2 and depth == 0:
+            v_start, v_end = _pb_read_len_bounds(buf, pos, end)
+            found = _pb_scan_value_info_for_k_in_0(buf, v_start, v_end)
+            if found is not None:
+                lm_max_seq_out[0] = found
+            pos = v_end
         elif gf == 15 and gwt == 2:
             st_start, st_end = _pb_read_len_bounds(buf, pos, end)
             _pb_scan_sparse_tensor(buf, st_start, st_end, refs)
@@ -523,6 +614,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                 refs: set[str] = set()
                 ep_sdks: List[str] = []
                 ep_count = [0]
+                lm_max_seq_out: List[Optional[int]] = [None]
                 ir_version: Optional[int] = None
                 pos = 0
                 saw_graph = False
@@ -533,7 +625,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                         ir_version, pos = _pb_read_varint(view, pos, size)
                     elif field == 7 and wt == 2:
                         g_start, g_end = _pb_read_len_bounds(view, pos, size)
-                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_count, 0)
+                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_count, lm_max_seq_out, 0)
                         pos = g_end
                         saw_graph = True
                     else:
@@ -553,6 +645,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
         ep_sdk_versions=tuple(sorted(set(ep_sdks))),
         ep_context_count=ep_count[0],
         external_refs=tuple(sorted(refs)),
+        lm_max_seq=lm_max_seq_out[0],
     )
 
 
@@ -631,6 +724,7 @@ def build_accel_bundle_manifest(
     )
     bundle_ir_versions: set[int] = set()
     bundle_sdk_versions: set[str] = set()
+    bundle_lm_max_seqs: set[int] = set()
     subgraphs: Dict[str, Any] = {}
 
     for job in jobs:
@@ -645,10 +739,18 @@ def build_accel_bundle_manifest(
 
         sg_ir_versions: set[int] = set()
         sg_sdk_versions: set[str] = set()
+        sg_lm_max_seqs: set[int] = set()
         for out_ctx in job.outputs:
             if not out_ctx.exists():
                 raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
             meta = inspect_onnx_ctx_file(out_ctx)
+            if job.is_lm:
+                if meta.lm_max_seq is None:
+                    raise ValueError(
+                        f"LM graph {out_ctx.name} is missing a valid static FLOAT k_in_0 "
+                        f"[1, 2, 64..4096, 128] input descriptor"
+                    )
+                sg_lm_max_seqs.add(meta.lm_max_seq)
             if meta.ir_version > max_ir_version:
                 raise ValueError(
                     f"Graph {out_ctx.name} has actual ONNX ir_version={meta.ir_version} > "
@@ -690,6 +792,11 @@ def build_accel_bundle_manifest(
             raise ValueError(
                 f"Subgraph {job.subgraph} siblings disagree on QNN SDK version: {sorted(sg_sdk_versions)}"
             )
+        if len(sg_lm_max_seqs) > 1:
+            raise ValueError(
+                f"Subgraph {job.subgraph} siblings disagree on LM static KV max_seq: {sorted(sg_lm_max_seqs)}"
+            )
+        bundle_lm_max_seqs.update(sg_lm_max_seqs)
         sg_ir = next(iter(sg_ir_versions))
         sg_sdk = next(iter(sg_sdk_versions))
         if job.is_lm and _is_blocked_qnn_lm_sdk(sg_sdk) and not allow_untested_qnn:
@@ -712,18 +819,25 @@ def build_accel_bundle_manifest(
         if len(bundle_sdk_versions) == 1
         else sorted(bundle_sdk_versions)[-1]
     )
+    if len(bundle_lm_max_seqs) > 1:
+        raise ValueError(
+            f"Bundle LM subgraphs disagree on static KV max_seq: {sorted(bundle_lm_max_seqs)}"
+        )
+    compile_options: Dict[str, Any] = {
+        "htp_arch": target.name,
+        "opt_mode": str(opt_mode),
+        "fp16_precision": True,
+        "onnx_ir_version": int(bundle_ir),
+    }
+    if len(bundle_lm_max_seqs) == 1:
+        compile_options["lm_max_seq"] = int(next(iter(bundle_lm_max_seqs)))
     return {
         "schema_version": 1,
         "runtime_abi": 3,
         "backend_id": "qnn",
         "target_tag": f"qnn:{target.name}",
         "model_fp": model_fp,
-        "compile_options": {
-            "htp_arch": target.name,
-            "opt_mode": str(opt_mode),
-            "fp16_precision": True,
-            "onnx_ir_version": int(bundle_ir),
-        },
+        "compile_options": compile_options,
         "runtime_compat": {
             "qnn_sdk_version": bundle_sdk,
         },

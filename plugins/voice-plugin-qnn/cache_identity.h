@@ -979,8 +979,12 @@ inline bool verify_precompiled_bundle_manifest(
     const std::string& subgraph_id,
     const std::string& primary_ctx_filename,
     const std::string& optional_pf16_filename,
-    std::string*       err_out
+    std::string*       err_out,
+    size_t*            out_manifest_lm_max_seq = nullptr
 ) {
+    if (out_manifest_lm_max_seq != nullptr) {
+        *out_manifest_lm_max_seq = 0u;
+    }
     const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
     std::string raw;
     if (!read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, err_out)) {
@@ -1037,6 +1041,14 @@ inline bool verify_precompiled_bundle_manifest(
         opt_ir->int_val < 1 || opt_ir->int_val > 10) {
         if (err_out) *err_out = "accel_bundle_manifest.json: invalid compile_options (require matching htp_arch, fp16_precision=true, opt_mode=1..3, onnx_ir_version=1..10)";
         return false;
+    }
+    size_t parsed_lm_max_seq = 0u;
+    if (const MiniJson* opt_kv = copts->get("lm_max_seq")) {
+        if (opt_kv->kind != MiniJson::Kind::Int || opt_kv->int_val < 64 || opt_kv->int_val > 4096) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid compile_options.lm_max_seq (expected integer in 64..4096)";
+            return false;
+        }
+        parsed_lm_max_seq = static_cast<size_t>(opt_kv->int_val);
     }
     const MiniJson* rcompat = root.get("runtime_compat");
     if (!rcompat || rcompat->kind != MiniJson::Kind::Object) {
@@ -1188,6 +1200,9 @@ inline bool verify_precompiled_bundle_manifest(
             if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch or symlink for '" + fname + "'";
             return false;
         }
+    }
+    if (out_manifest_lm_max_seq != nullptr) {
+        *out_manifest_lm_max_seq = parsed_lm_max_seq;
     }
     return true;
 }

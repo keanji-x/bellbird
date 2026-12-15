@@ -417,6 +417,32 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
         assert!(read_bundle_manifest_subgraphs(&dir).is_none());
     }
 
+    // 5. `read_bundle_manifest_lm_max_seq` parses valid compile_options.lm_max_seq and ignores invalid/legacy.
+    std::fs::write(
+        dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"compile_options":{"htp_arch":"v79","lm_max_seq":512},"subgraphs":{"voxcpm2.base_lm.p0":{"files":{}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(read_bundle_manifest_lm_max_seq(&dir), Some(512));
+
+    std::fs::write(
+        dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"compile_options":{"htp_arch":"v79"},"subgraphs":{"voxcpm2.base_lm.p0":{"files":{}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(read_bundle_manifest_lm_max_seq(&dir), None);
+
+    for bad_kv in ["0", "32", "99999", "\"512\""] {
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            format!(
+                r#"{{"schema_version":1,"compile_options":{{"lm_max_seq":{bad_kv}}},"subgraphs":{{"voxcpm2.base_lm.p0":{{"files":{{}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_bundle_manifest_lm_max_seq(&dir), None);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

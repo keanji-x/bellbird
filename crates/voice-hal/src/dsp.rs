@@ -188,11 +188,11 @@ fn snap_to_zero_crossing(samples: &[f32], target: usize, max_radius: usize) -> u
 /// - **High-confidence silence only**: a 10 ms frame is considered silent ONLY when
 ///   `rms < 0.0018` (~`-55 dBFS`) AND `peak < 0.0045`, preserving whispers and weak consonants.
 /// - **Leading trim (bounded `<= 240 ms`)**: buffers pre-trigger audio up to `240 ms`. When
-///   active speech triggers, retains a `~20 ms` pre-roll snapped to a zero crossing (`±2 ms`) with
-///   an `8 ms` cosine fade-in so plosives/fricatives are never swallowed and boundary clicks never
-///   occur. If the sentence ends or the `240 ms` window fills without triggering, conservatively
-///   bypasses and emits the buffered audio untouched so quiet utterances are never discarded and
-///   leading stall stays strictly bounded.
+///   active speech triggers, retains a `~45 ms` pre-roll snapped to a zero crossing (`±2 ms`) with
+///   an `8 ms` cosine fade-in so plosives and low-energy voiceless fricatives (`sh/s/f/x/q`) are
+///   never swallowed and boundary clicks never occur. If the sentence ends or the `240 ms` window
+///   fills without triggering, conservatively bypasses and emits the buffered audio untouched so
+///   quiet utterances are never discarded and leading stall stays strictly bounded.
 /// - **Trailing trim (bounded `<= 180 ms` holdback)**: once active, speech streams out immediately
 ///   while consecutive silent frames are held in a strictly bounded `180 ms` trailing buffer. On
 ///   every `push()`, any excess beyond `180 ms` drains promptly so intra-sentence pauses never stall
@@ -219,8 +219,8 @@ impl StreamingSilenceTrimmer {
     pub fn new(sample_rate: usize) -> Self {
         let sr = sample_rate.max(100);
         let frame_len = (sr / 100).max(1); // 10 ms
-        let pre_roll_len = (sr / 50).max(frame_len); // 20 ms
-        let fade_in_len = ((sr * 8) / 1000).max(1); // 8 ms (leaves 10..20 ms plosive pre-roll at unity)
+        let pre_roll_len = ((sr * 45) / 1000).max(frame_len); // 45 ms (protects unvoiced fricatives sh/s/f/x/q)
+        let fade_in_len = ((sr * 8) / 1000).max(1); // 8 ms (leaves ~37 ms onset pre-roll at unity)
         let release_len = ((sr * 25) / 1000).max(1); // 25 ms
         let fade_out_len = ((sr * 16) / 1000).max(1); // 16 ms smooth release taper
         let zc_radius = (sr * 2) / 1000; // ±2 ms zero-crossing alignment window
@@ -1370,11 +1370,11 @@ mod tests {
         let mut oneshot = oneshot_trimmer.push(&input);
         oneshot.extend_from_slice(&oneshot_trimmer.flush());
 
-        // Total margin over 500 ms speech should be ~45 ms (20 ms pre-roll + 25 ms release).
-        let expected_len = ms(500 + 45);
+        // Total margin over 500 ms speech should be ~70 ms (45 ms pre-roll + 25 ms release).
+        let expected_len = ms(500 + 70);
         assert!(
             (oneshot.len() as isize - expected_len as isize).abs() <= ms(10) as isize,
-            "trimmed len={} (~{:.1}ms), expected ~{} (~545ms)",
+            "trimmed len={} (~{:.1}ms), expected ~{} (~570ms)",
             oneshot.len(),
             oneshot.len() as f32 * 1000.0 / sr as f32,
             expected_len
@@ -1384,9 +1384,9 @@ mod tests {
         assert!(oneshot[0].abs() < 1e-4);
         assert!(oneshot.last().copied().unwrap().abs() < 1e-4);
 
-        // Pre-roll plosive precursor (located at 10..20ms of trimmed output, past the 6ms fade-in)
-        // must remain intact at unity gain!
-        let precursor_out = &oneshot[ms(10)..ms(20)];
+        // Pre-roll plosive precursor (10ms before vowel -> located at 35..45ms of trimmed output,
+        // well past the 8ms fade-in) must remain intact at unity gain!
+        let precursor_out = &oneshot[ms(35)..ms(45)];
         let peak_precursor = precursor_out
             .iter()
             .fold(0.0f32, |acc, &x| acc.max(x.abs()));
@@ -1408,6 +1408,38 @@ mod tests {
         let mut empty_st = StreamingSilenceTrimmer::new(sr);
         assert!(empty_st.push(&[]).is_empty());
         assert!(empty_st.flush().is_empty());
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_preserves_voiceless_fricative_onset() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // 165 ms pure silence + 35 ms soft voiceless fricative (`sh` onset below trigger, -58 dBFS)
+        // + 300 ms voiced vowel + 100 ms trailing silence.
+        let mut input = vec![0.0f32; ms(200)];
+        for (i, s) in input[ms(165)..ms(200)].iter_mut().enumerate() {
+            *s = 0.0012 * (TAU * 4500.0 * i as f32 / sr as f32).sin();
+        }
+        for i in 0..ms(300) {
+            input.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+        }
+        input.extend(std::iter::repeat_n(0.0f32, ms(100)));
+
+        let mut trimmer = StreamingSilenceTrimmer::new(sr);
+        let mut out = trimmer.push(&input);
+        out.extend_from_slice(&trimmer.flush());
+
+        // With 45 ms pre-roll, the 35 ms fricative lands at ~10..45 ms (entirely past the 8 ms
+        // fade-in) and must survive at full amplitude instead of being truncated by a 20 ms pre-roll.
+        let early_fricative = &out[ms(12)..ms(22)];
+        let early_peak = early_fricative
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            early_peak > 0.0011,
+            "early voiceless fricative onset was clipped: early_peak={early_peak}"
+        );
     }
 
     #[test]
@@ -2334,8 +2366,8 @@ mod tests {
         let mut oneshot = oneshot_tr.push(&input);
         oneshot.extend_from_slice(&oneshot_tr.flush());
 
-        // Snapping stays within ±2ms of the 20ms + 25ms = 45ms envelope margin.
-        let expected = ms(200 + 45);
+        // Snapping stays within ±2ms of the 45ms + 25ms = 70ms envelope margin.
+        let expected = ms(200 + 70);
         assert!(
             oneshot.len().abs_diff(expected) <= ms(4),
             "len={} expected ~{}",
