@@ -18,6 +18,7 @@ class VoiceHeader extends StatelessWidget {
     required this.amplitude,
     required this.onSelect,
     required this.onSettings,
+    this.onCreate,
   });
 
   final MorandiPalette palette;
@@ -28,16 +29,24 @@ class VoiceHeader extends StatelessWidget {
   final double amplitude;
   final VoidCallback? onSelect;
   final VoidCallback onSettings;
+  final VoidCallback? onCreate;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final showSettings = onSelect != null;
-    const backendWidth = 64.0;
-    final backendRight = showSettings ? 80.0 : 26.0;
-    final trailingWidth = htpActive != null
-        ? backendRight + backendWidth
-        : (showSettings ? 68.0 : 20.0);
+    final showCreate = onCreate != null;
+    const leftInset = 22.0;
+    const rightInset = 10.0;
+    const actionWidth = 48.0;
+    const backendWidth = 44.0;
+    const backendGap = 4.0;
+    final trailingWidth = rightInset +
+        (showSettings ? actionWidth : 0.0) +
+        (showCreate ? actionWidth : 0.0) +
+        (htpActive != null
+            ? backendWidth + (showSettings || showCreate ? backendGap : 0.0)
+            : 0.0);
     final height = compact ? 106.0 : 134.0;
     final settingsTop = (height - 48) * 0.595;
     return SizedBox(
@@ -50,73 +59,107 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
-              controlBounds: showSettings || htpActive != null
+              controlBounds: showSettings || showCreate || htpActive != null
                   ? Rect.fromLTRB(
-                      38,
+                      rightInset + 12,
                       settingsTop,
-                      trailingWidth - 10,
+                      trailingWidth,
                       settingsTop + 48,
                     )
                   : null,
             ),
           ),
-          if (htpActive case final active?)
-            Positioned(
-              right: backendRight,
-              top: settingsTop,
-              height: 48,
-              width: backendWidth,
-              child: Tooltip(
-                message: active ? s.npuActiveTooltip : s.cpuActiveTooltip,
-                triggerMode: TooltipTriggerMode.tap,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      PlayerIcon(
-                        active ? PlayerSymbol.npu : PlayerSymbol.cpu,
-                        size: 23,
-                        color: active ? palette.accent : palette.inkSecondary,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        active ? 'NPU' : 'CPU',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: .5,
-                          color: active ? palette.accent : palette.inkSecondary,
+          Positioned(
+            left: leftInset,
+            right: rightInset,
+            top: settingsTop,
+            height: 48,
+            child: Row(
+              children: [
+                Expanded(child: _title(s)),
+                if (htpActive != null || showCreate || showSettings)
+                  const SizedBox(width: 6),
+                if (htpActive case final active?) ...[
+                  SizedBox(
+                    key: const Key('header_backend_badge'),
+                    width: backendWidth,
+                    height: 48,
+                    child: Tooltip(
+                      message: active ? s.npuActiveTooltip : s.cpuActiveTooltip,
+                      triggerMode: TooltipTriggerMode.tap,
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              PlayerIcon(
+                                active ? PlayerSymbol.npu : PlayerSymbol.cpu,
+                                size: 13.5,
+                                color:
+                                    (active
+                                            ? palette.accent
+                                            : palette.inkSecondary)
+                                        .withValues(alpha: 0.92),
+                              ),
+                              const SizedBox(width: 2.5),
+                              Text(
+                                active ? 'NPU' : 'CPU',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w500,
+                                  letterSpacing: 0.3,
+                                  color:
+                                      (active
+                                              ? palette.accent
+                                              : palette.inkSecondary)
+                                          .withValues(alpha: 0.92),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              ),
+                  if (showCreate || showSettings)
+                    const SizedBox(width: backendGap),
+                ],
+                if (showCreate)
+                  IconButton(
+                    key: const Key('header_create_role_btn'),
+                    tooltip: s.newRoleTitle,
+                    onPressed: onCreate,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: actionWidth,
+                      height: 48,
+                    ),
+                    icon: PlayerIcon(
+                      PlayerSymbol.add,
+                      size: 21,
+                      color: palette.ink.withValues(alpha: 0.84),
+                    ),
+                  ),
+                if (showSettings)
+                  IconButton(
+                    key: const Key('system_settings_btn'),
+                    tooltip: s.systemSettingsTooltip,
+                    onPressed: onSettings,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: actionWidth,
+                      height: 48,
+                    ),
+                    icon: PlayerIcon(
+                      PlayerSymbol.settings,
+                      size: 22,
+                      color: palette.ink.withValues(alpha: 0.84),
+                    ),
+                  ),
+              ],
             ),
-          if (showSettings)
-            Positioned(
-              right: 20,
-              top: settingsTop,
-              child: IconButton(
-                key: const Key('system_settings_btn'),
-                tooltip: s.systemSettingsTooltip,
-                onPressed: onSettings,
-                constraints: const BoxConstraints.tightFor(
-                  width: 48,
-                  height: 48,
-                ),
-                icon: PlayerIcon(
-                  PlayerSymbol.settings,
-                  color: palette.ink.withValues(alpha: 0.84),
-                ),
-              ),
-            ),
-          Positioned(
-            left: 27,
-            right: trailingWidth + 8,
-            top: settingsTop,
-            child: _title(s),
           ),
         ],
       ),

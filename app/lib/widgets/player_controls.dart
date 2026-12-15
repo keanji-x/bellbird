@@ -280,7 +280,7 @@ class PlayerControls extends StatelessWidget {
                           : s.switchVoiceTooltip,
                       onPressed: onVoices,
                       icon: PlayerIcon(
-                        PlayerSymbol.list,
+                        PlayerSymbol.people,
                         color: pal.inkSecondary,
                       ),
                     ),

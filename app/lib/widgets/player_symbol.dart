@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-enum PlayerSymbol { edit, settings, list, waveform, cpu, npu }
+enum PlayerSymbol { edit, settings, people, add, waveform, cpu, npu }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
 class PlayerIcon extends StatelessWidget {
@@ -34,7 +34,7 @@ class _SymbolPainter extends CustomPainter {
     canvas.scale(size.width / 24);
     final stroke = Paint()
       ..color = color
-      ..strokeWidth = symbol == PlayerSymbol.list ? 1.65 : 1.4
+      ..strokeWidth = 1.4
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
@@ -119,10 +119,29 @@ class _SymbolPainter extends CustomPainter {
           );
           canvas.rotate(math.pi / 3);
         }
-      case PlayerSymbol.list:
-        for (final y in [6.0, 12.0, 18.0]) {
-          line(3, y, 21, y);
-        }
+      case PlayerSymbol.people:
+        stroke.strokeWidth = 1.45;
+        // Primary foreground person
+        canvas.drawCircle(const Offset(8.8, 8.6), 3.1, stroke);
+        canvas.drawPath(
+          Path()
+            ..moveTo(3.0, 19.6)
+            ..cubicTo(3.6, 15.5, 5.9, 14.1, 8.8, 14.1)
+            ..cubicTo(11.7, 14.1, 14.0, 15.5, 14.6, 19.6),
+          stroke,
+        );
+        // Companion background person with ~1u head clearance
+        canvas.drawCircle(const Offset(16.7, 9.4), 2.4, stroke);
+        canvas.drawPath(
+          Path()
+            ..moveTo(15.6, 14.7)
+            ..cubicTo(18.0, 14.7, 20.0, 16.0, 20.8, 19.4),
+          stroke,
+        );
+      case PlayerSymbol.add:
+        stroke.strokeWidth = 1.55;
+        line(12, 5.2, 12, 18.8);
+        line(5.2, 12, 18.8, 12);
       case PlayerSymbol.waveform:
         stroke.strokeWidth = 2.4;
         for (final (x, h) in [

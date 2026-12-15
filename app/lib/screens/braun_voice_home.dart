@@ -67,6 +67,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Timer? _confirmationTimer;
   Future<SettingsDestination>? _launch;
   bool _configuring = false;
+  bool _managingRole = false;
   int _refreshRevision = 0;
   EngineStatus _engineStatus = const EngineStatus(ready: false);
   DeviceModelGuideInfo? _modelGuideInfo;
@@ -628,74 +629,87 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _manageRole(VoiceItem? voice) async {
-    final api = _roleApi!;
-    final catalog = _catalog!;
-    final langController = _effectiveLanguageController;
-    final action = voice == null
-        ? RoleAction.edit
-        : await showRoleMenu(
-            context,
-            voice,
-            languageController: langController,
-          );
-    if (!mounted || action == null) return;
-    final deleting = action == RoleAction.delete;
-    if (deleting &&
-        !await confirmRoleDeletion(
-          context,
-          voice!,
-          voice.voiceId == _currentVoice.voiceId,
-          languageController: langController,
-        )) {
+    if (_managingRole ||
+        !mounted ||
+        ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
-    if (!mounted) return;
-    if (_phase.active) await _stopPreview();
-    if (!mounted) return;
+    final api = _roleApi;
+    final catalog = _catalog;
+    if (api == null || catalog == null) return;
+    _managingRole = true;
     try {
-      if (deleting) {
-        await api.delete(voice!.voiceId);
-      } else {
-        final saved = await Navigator.push<bool>(
-          context,
-          MaterialPageRoute(
-            builder: (_) => AppLanguageScope(
-              controller: langController,
-              child: RoleEditor(
-                api: api,
-                bridge: _bridge,
-                palette: voice?.palette ?? _currentVoice.palette,
-                catalog: catalog,
-                initial: voice,
-                copy: action == RoleAction.duplicate,
-                sentence: _passage.lines[_activeLineIndex()],
+      final langController = _effectiveLanguageController;
+      final action = voice == null
+          ? RoleAction.edit
+          : await showRoleMenu(
+              context,
+              voice,
+              languageController: langController,
+            );
+      if (!mounted || action == null) return;
+      final deleting = action == RoleAction.delete;
+      if (deleting &&
+          !await confirmRoleDeletion(
+            context,
+            voice!,
+            voice.voiceId == _currentVoice.voiceId,
+            languageController: langController,
+          )) {
+        return;
+      }
+      if (!mounted) return;
+      if (_phase.active) await _stopPreview();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      try {
+        if (deleting) {
+          await api.delete(voice!.voiceId);
+        } else {
+          final saved = await Navigator.push<bool>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => AppLanguageScope(
+                controller: langController,
+                child: RoleEditor(
+                  api: api,
+                  bridge: _bridge,
+                  palette: voice?.palette ?? _currentVoice.palette,
+                  catalog: catalog,
+                  initial: voice,
+                  copy: action == RoleAction.duplicate,
+                  sentence: _passage.lines[_activeLineIndex()],
+                ),
               ),
             ),
-          ),
-        );
-        if (saved != true) return;
-      }
-      final next = await api.load();
-      if (!mounted) return;
-      if (next == null) throw PlatformException(code: 'ROLE_UNAVAILABLE');
-      setState(() {
-        _fromPalette = _currentVoice.palette;
-        _catalog = next;
-        _voices = next.voices;
-        final selected = _voices.firstWhere(
-          (v) => v.voiceId == next.activeId,
-          orElse: () => _voices.first,
-        );
-        _setPreview(PreviewPhase.ready, voice: selected);
-      });
-    } on PlatformException {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(AppStrings.of(context).updateRoleFailedSnack)),
-        );
+          );
+          if (saved != true) return;
+        }
+        final next = await api.load();
+        if (!mounted) return;
+        if (next == null) throw PlatformException(code: 'ROLE_UNAVAILABLE');
+        setState(() {
+          _fromPalette = _currentVoice.palette;
+          _catalog = next;
+          _voices = next.voices;
+          final selected = _voices.firstWhere(
+            (v) => v.voiceId == next.activeId,
+            orElse: () => _voices.first,
+          );
+          _setPreview(PreviewPhase.ready, voice: selected);
+        });
+      } on PlatformException {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(AppStrings.of(context).updateRoleFailedSnack),
+            ),
+          );
+        }
+      } finally {
+        await api.cleanup();
       }
     } finally {
-      await api.cleanup();
+      _managingRole = false;
     }
   }
 
@@ -802,6 +816,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           playing: _phase == PreviewPhase.playing,
                           amplitude: _playback.value.amplitude,
                           onSelect: _voices.length > 1 ? _openVoiceSheet : null,
+                          onCreate: _catalog != null
+                              ? () => _manageRole(null)
+                              : null,
                           onSettings: _openSettings,
                         ),
                         Expanded(

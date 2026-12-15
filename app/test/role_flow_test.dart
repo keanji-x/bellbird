@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'package:qwen_voice/services/role_api.dart';
 
@@ -905,6 +906,174 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('这个名称已被使用'), findsOneWidget);
       expect(find.byKey(const Key('record_open_settings')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Header + quick-create opens role editor directly and hides when role catalog is unavailable',
+    (tester) async {
+      // 1. Unavailable catalog hides header + button.
+      final fallbackBridge = FakeVoicePlatformBridge(systemDefaultTts: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: BraunVoiceHome(bridge: fallbackBridge, roleApi: _FailedCatalog()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
+
+      // 2. Loaded role catalog shows header + and creates/activates a new role directly.
+      final roles = FakeRoles();
+      final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: BraunVoiceHome(
+            key: const ValueKey('loaded_roles'),
+            bridge: bridge,
+            roleApi: roles,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
+      // Double-tapping header + rapidly must only push one RoleEditor route.
+      await tester.tap(find.byKey(const Key('header_create_role_btn')));
+      await tester.tap(
+        find.byKey(const Key('header_create_role_btn')),
+        warnIfMissed: false,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('role_name')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('role_name')), '快捷角色');
+      await tester.enterText(find.byKey(const Key('role_prompt')), '清亮自然');
+      await tester.pumpAndSettle();
+      await tap(tester, 'role_save');
+
+      // Returned directly to Home (no stacked duplicate RoleEditor).
+      expect(find.byKey(const Key('role_name')), findsNothing);
+      expect(roles.active, 'role1');
+      expect(roles.items.last['displayName'], '快捷角色');
+    },
+  );
+
+  testWidgets(
+    'Header NPU badge, + button, and settings never overlap on 320dp phone at 1.35x text scale',
+    (tester) async {
+      tester.view.physicalSize = const Size(640, 1280);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
+
+      for (final locale in const [
+        Locale('zh', 'CN'),
+        Locale('en', 'US'),
+        Locale('es', 'ES'),
+      ]) {
+        tester.platformDispatcher.localeTestValue = locale;
+        final roles = FakeRoles();
+        final bridge = FakeVoicePlatformBridge(
+          systemDefaultTts: true,
+          engineStatus: const EngineStatus(ready: true, htpActive: true),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: const TextScaler.linear(1.35)),
+              child: child!,
+            ),
+            home: BraunVoiceHome(
+              key: ValueKey('header_${locale.languageCode}'),
+              bridge: bridge,
+              roleApi: roles,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final badgeRect = tester.getRect(
+          find.byKey(const Key('header_backend_badge')),
+        );
+        final createRect = tester.getRect(
+          find.byKey(const Key('header_create_role_btn')),
+        );
+        final settingsRect = tester.getRect(
+          find.byKey(const Key('system_settings_btn')),
+        );
+        expect(badgeRect.right, lessThanOrEqualTo(createRect.left));
+        expect(createRect.right, lessThanOrEqualTo(settingsRect.left));
+        expect(createRect.width, greaterThanOrEqualTo(48));
+        expect(settingsRect.width, greaterThanOrEqualTo(48));
+        expect(tester.takeException(), isNull);
+      }
+      addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+    },
+  );
+
+  testWidgets(
+    'Role list aligns play icons across custom and built-in rows, matches row heights, and isolates manage semantics',
+    (tester) async {
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        final roles = FakeRoles();
+        final bridge = await open(tester, roles);
+
+        final customRow = find.byKey(const ValueKey('voice_row_night0'));
+        final builtinRow = find.byKey(const ValueKey('voice_row_natural'));
+        final customPlay = find.descendant(
+          of: customRow,
+          matching: find.byIcon(Icons.play_arrow_rounded),
+        );
+        final builtinPlay = find.descendant(
+          of: builtinRow,
+          matching: find.byIcon(Icons.play_arrow_rounded),
+        );
+        final customManage = find.byKey(const ValueKey('manage_night0'));
+        expect(customPlay, findsOneWidget);
+        expect(builtinPlay, findsOneWidget);
+        expect(customManage, findsOneWidget);
+
+        // Uniform row height and >= 48x48 touch target on manage button.
+        final customRowRect = tester.getRect(customRow);
+        final builtinRowRect = tester.getRect(builtinRow);
+        final manageRect = tester.getRect(customManage);
+        expect(customRowRect.height, closeTo(builtinRowRect.height, 0.5));
+        expect(manageRect.width, greaterThanOrEqualTo(48));
+        expect(manageRect.height, greaterThanOrEqualTo(48));
+
+        // Manage semantics node must NOT be nested inside an ancestor clickable button.
+        final manageNode = tester.getSemantics(customManage);
+        var ancestor = manageNode.parent;
+        while (ancestor != null) {
+          expect(
+            ancestor.flagsCollection.isButton,
+            isFalse,
+            reason: 'manage button must be a sibling, not nested inside a button',
+          );
+          ancestor = ancestor.parent;
+        }
+
+        // Play indicators share the same right-aligned X axis, with manage to the left.
+        final customPlayX = tester.getCenter(customPlay).dx;
+        final builtinPlayX = tester.getCenter(builtinPlay).dx;
+        final manageX = manageRect.center.dx;
+        expect(customPlayX, closeTo(builtinPlayX, 0.5));
+        expect(manageX, lessThan(customPlayX));
+
+        // Tapping manage_clear ('•••') opens the manage sheet without switching active role or previewing.
+        await tap(tester, 'manage_clear');
+        expect(find.text('编辑角色'), findsOneWidget);
+        expect(roles.active, 'night0');
+        expect(bridge.lastPreviewVoiceId, isNull);
+      } finally {
+        semanticsHandle.dispose();
+      }
     },
   );
 }
