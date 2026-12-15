@@ -149,24 +149,30 @@ fn snap_to_zero_crossing(samples: &[f32], target: usize, max_radius: usize) -> u
     }
     let target = target.min(samples.len() - 1);
     let lo = target.saturating_sub(max_radius).max(1);
-    let hi = (target + max_radius).min(samples.len() - 1);
+    let hi = target.saturating_add(max_radius).min(samples.len() - 1);
     if lo > hi {
         return target;
     }
     let mut best_zc: Option<(usize, usize)> = None;
     let mut best_abs_idx = target;
-    let mut best_abs_val = samples[target].abs();
+    let mut best_abs_val = if samples[target].is_finite() {
+        samples[target].abs()
+    } else {
+        f32::INFINITY
+    };
     for i in lo..=hi {
         let prev = samples[i - 1];
         let cur = samples[i];
-        if prev.is_finite() && cur.is_finite() {
-            let dist = i.abs_diff(target);
-            if (prev <= 0.0 && cur >= 0.0) || (prev >= 0.0 && cur <= 0.0) {
-                let pick = if cur.abs() <= prev.abs() { i } else { i - 1 };
-                if best_zc.is_none_or(|(best_d, _)| dist < best_d) {
-                    best_zc = Some((dist, pick));
-                }
+        if prev.is_finite() && cur.is_finite()
+            && ((prev <= 0.0 && cur >= 0.0) || (prev >= 0.0 && cur <= 0.0))
+        {
+            let pick = if cur.abs() <= prev.abs() { i } else { i - 1 };
+            let pick_dist = pick.abs_diff(target);
+            if pick_dist <= max_radius && best_zc.is_none_or(|(best_d, _)| pick_dist < best_d) {
+                best_zc = Some((pick_dist, pick));
             }
+        }
+        if cur.is_finite() {
             let a = cur.abs();
             if a < best_abs_val {
                 best_abs_val = a;
@@ -2364,5 +2370,19 @@ mod tests {
         );
         let zeros = vec![0.0f32; 200];
         assert_eq!(snap_to_zero_crossing(&zeros, 80, 48), 80);
+
+        // NaN at target must fall back to a finite minimum-amplitude index rather than returning NaN.
+        let mut with_nan = vec![0.5f32; 20];
+        with_nan[10] = f32::NAN;
+        with_nan[12] = 0.05;
+        assert_eq!(snap_to_zero_crossing(&with_nan, 10, 4), 12);
+
+        // Pick distance must strictly honor <= max_radius and prefer exact target distance 0.
+        let mut tie_wave = vec![0.5f32; 20];
+        tie_wave[8] = -0.02;
+        tie_wave[9] = 0.4;
+        tie_wave[10] = 0.01;
+        tie_wave[11] = -0.4;
+        assert_eq!(snap_to_zero_crossing(&tie_wave, 10, 2), 10);
     }
 }

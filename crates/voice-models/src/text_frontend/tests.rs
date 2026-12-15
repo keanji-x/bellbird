@@ -425,4 +425,48 @@ fn cross_sentence_packing_and_typed_break_kinds() {
     assert!(BreakKind::Sentence.default_pause_ms() < BreakKind::Expressive.default_pause_ms());
     assert!(BreakKind::Expressive.default_pause_ms() < BreakKind::DialogueTurn.default_pause_ms());
     assert!(BreakKind::DialogueTurn.default_pause_ms() < BreakKind::Paragraph.default_pause_ms());
+
+    // 5. Lookahead honors protected titles (`Dr.`) and numeric decimals (`36.5℃`) so packing
+    //    never overshoots into mid-word HARD_MAX_CHARS cuts or breaks voice-align reliability.
+    let en = "First chunk here. Second chunk here. Dr. Smith walked down the very long hall quickly.";
+    let en_parts = split_with_ranges(en);
+    assert_eq!(
+        en_parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
+        [
+            "First chunk here.",
+            "Second chunk here.",
+            "Dr. Smith walked down the very long hall quickly.",
+        ]
+    );
+    assert!(plan_alignment_for_spoken(en, 0, false).reliable);
+
+    let cn_temp = "清晨的薄雾还未散去，街角很安静。今天室外阳光真的非常刺眼。实测温度已经达到36.5℃并且持续上升导致整条街道热浪滚滚让人实在难以忍受。";
+    let cn_temp_parts = split_with_ranges(cn_temp);
+    assert_eq!(cn_temp_parts.len(), 3);
+    assert_eq!(cn_temp_parts[1].spoken, "今天室外阳光真的非常刺眼。");
+    assert!(plan_alignment_for_spoken(cn_temp, 0, false).reliable);
+
+    // 6. Exact 64-char sentences, closing-punct terminators, and 64-char dialogue turns keep
+    //    their semantic BreakKind instead of downgrading to BreakKind::Clause.
+    let exact_exclam = format!("{}！下一句。", "甲".repeat(63));
+    let exact_exclam_parts = split_with_ranges(&exact_exclam);
+    assert_eq!(exact_exclam_parts.len(), 2);
+    assert_eq!(exact_exclam_parts[0].break_after, BreakKind::Expressive);
+
+    let exact_period = format!("{}。下一句。", "甲".repeat(64));
+    let exact_period_parts = split_with_ranges(&exact_period);
+    assert_eq!(exact_period_parts.len(), 2);
+    assert_eq!(exact_period_parts[0].break_after, BreakKind::Sentence);
+
+    let exact_dial = format!("“{}”\n“下一句说话。”", "甲".repeat(61));
+    let exact_dial_parts = split_with_ranges(&exact_dial);
+    assert_eq!(exact_dial_parts.len(), 2);
+    assert_eq!(exact_dial_parts[0].break_after, BreakKind::DialogueTurn);
+
+    // 7. Blank line after non-speakable noise still upgrades the preceding spoken chunk to Paragraph.
+    let noise_para = "第一句足够十个字。\n……\n\n下一段正文。";
+    let noise_para_parts = split_with_ranges(noise_para);
+    assert_eq!(noise_para_parts.len(), 2);
+    assert_eq!(noise_para_parts[0].break_after, BreakKind::Paragraph);
+    assert_eq!(noise_para_parts[1].break_after, BreakKind::End);
 }

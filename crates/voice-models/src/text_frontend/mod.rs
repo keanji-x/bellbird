@@ -258,69 +258,158 @@ fn peek_following_break(prev_buf: &str, rest: &str) -> Option<BreakKind> {
     None
 }
 
+struct TokenStep {
+    len: usize,
+    width: usize,
+    reading: Option<String>,
+    punct_run: Option<PunctRunKind>,
+}
+
+/// Decode one atomic token at `text[pos..]` (expanded audiobook reading, atomic punctuation run,
+/// protected ASCII/decimal/version/title token, or single Unicode scalar). Shared identically by
+/// `split_impl` and `next_packable_sentence_chars` so lookahead never disagrees with main splitting.
+fn next_token_step(text: &str, pos: usize, chinese: bool) -> TokenStep {
+    let s = &text[pos..];
+    let c = s.chars().next().unwrap();
+    let prev = text[..pos].chars().next_back();
+    let boundary = !prev.is_some_and(|p| {
+        p.is_ascii_alphanumeric()
+            || matches!(p, '.' | '_' | '-' | '−')
+            || (matches!(p, ':' | '：')
+                && text[..pos]
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|x| x.is_ascii_digit()))
+    });
+    let prefix = &text[..pos];
+    let ratio = prefix.ends_with("比分") || prefix.ends_with("比例") || prefix.ends_with("比值");
+    let reading = match c {
+        '第' => chapter(s),
+        '0'..='9' if boundary => date(s)
+            .or_else(|| temperature_range(s))
+            .or_else(|| temperature(s))
+            .or_else(|| chinese.then(|| percentage_range(s)).flatten())
+            .or_else(|| chinese.then(|| percentage(s)).flatten())
+            .or_else(|| (chinese && !ratio).then(|| clock(s)).flatten()),
+        '-' | '−' if boundary => temperature_range(s)
+            .or_else(|| temperature(s))
+            .or_else(|| chinese.then(|| percentage_range(s)).flatten())
+            .or_else(|| chinese.then(|| percentage(s)).flatten()),
+        _ => None,
+    };
+
+    let punct_run = if reading.is_none() {
+        match_atomic_punct_run(s)
+    } else {
+        None
+    };
+
+    let len = match (&reading, punct_run) {
+        (Some((len, _)), _) => *len,
+        (None, Some((len, _))) => len,
+        (None, None)
+            if c.is_ascii_alphanumeric()
+                && !prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '.') =>
+        {
+            protected(s).max(1)
+        }
+        (None, None) => c.len_utf8(),
+    };
+    let width = s[..len].chars().count();
+    TokenStep {
+        len,
+        width,
+        reading: reading.map(|(_, spoken)| spoken),
+        punct_run: punct_run.map(|(_, kind)| kind),
+    }
+}
+
 /// Deterministic lookahead for steady-state (Chunk 1..N) cross-sentence breath-group packing.
 /// Returns `Some(next_chars)` iff the immediately following sentence stays within the same
 /// paragraph, does not cross a dialogue-turn newline, contains speakable content, and fits inside
-/// `max_budget`.
-fn next_packable_sentence_chars(prev_buf: &str, rest: &str, max_budget: usize) -> Option<usize> {
-    if max_budget == 0 {
+/// `max_budget` under the exact same tokenization rules as `split_impl`.
+fn next_packable_sentence_chars(
+    prev_buf: &str,
+    text: &str,
+    start_pos: usize,
+    start_line_chars: usize,
+    chinese: bool,
+    max_budget: usize,
+) -> Option<usize> {
+    if max_budget == 0 || start_pos >= text.len() {
         return None;
     }
-    let trimmed = rest.trim_start_matches(' ');
-    if trimmed.is_empty() || match_blank_line_run(trimmed).is_some() {
+    let rest = &text[start_pos..];
+    let after_spaces = rest.trim_start_matches(' ');
+    if after_spaces.is_empty() || match_blank_line_run(after_spaces).is_some() {
         return None;
     }
-    if let Some(after_nl) = trimmed.strip_prefix('\n') {
+    if let Some(after_nl) = after_spaces.strip_prefix('\n') {
         if is_dialogue_turn_newline(prev_buf, after_nl) {
             return None;
         }
     }
-    let mut pos = 0usize;
+    let mut pos = start_pos;
+    let mut line_chars = start_line_chars;
     let mut width = 0usize;
     let mut speakable = 0usize;
-    while pos < trimmed.len() {
-        let s = &trimmed[pos..];
+    while pos < text.len() {
+        let s = &text[pos..];
         if match_blank_line_run(s).is_some() {
             break;
         }
-        if let Some((run_len, kind)) = match_atomic_punct_run(s) {
-            let run_chars = s[..run_len].chars().count();
-            width += run_chars;
-            pos += run_len;
+        let step = next_token_step(text, pos, chinese);
+        let tok = &text[pos..pos + step.len];
+        let ch = tok.chars().next()?;
+        if ch == '\n' {
+            let prev_char = if pos > start_pos {
+                text[..pos].chars().next_back()
+            } else {
+                prev_buf.chars().next_back()
+            };
+            let hard_wrap = is_hard_wrap_join(
+                line_chars,
+                prev_char,
+                text[pos + step.len..].trim_start_matches(' ').chars().next(),
+            );
+            width += step.width;
+            pos += step.len;
+            line_chars = 0;
             if width > max_budget {
                 return None;
             }
-            if kind == PunctRunKind::Terminal {
-                while let Some(close) = trimmed[pos..]
-                    .chars()
-                    .next()
-                    .filter(|&ch| is_closing_punct(ch))
-                {
-                    width += 1;
-                    pos += close.len_utf8();
-                    if width > max_budget {
-                        return None;
-                    }
-                }
-                break;
+            if hard_wrap {
+                continue;
             }
-            continue;
-        }
-        let ch = s.chars().next()?;
-        if ch == '\n' {
             if speakable > 0 {
                 break;
             }
-            pos += 1;
+            if is_dialogue_turn_newline(prev_buf, &text[pos..]) {
+                return None;
+            }
             continue;
         }
-        if is_speakable_scalar(ch) {
-            speakable += 1;
-        }
-        width += 1;
-        pos += ch.len_utf8();
+        speakable += tok.chars().filter(|&c| is_speakable_scalar(c)).count();
+        width += step.width;
+        pos += step.len;
+        line_chars += step.width;
         if width > max_budget {
             return None;
+        }
+        if step.punct_run == Some(PunctRunKind::Terminal) {
+            while let Some(close) = text[pos..]
+                .chars()
+                .next()
+                .filter(|&c| is_closing_punct(c))
+            {
+                width += 1;
+                pos += close.len_utf8();
+                if width > max_budget {
+                    return None;
+                }
+            }
+            break;
         }
     }
     (speakable > 0 && width <= max_budget).then_some(width)
@@ -374,6 +463,7 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
         // L3: explicit blank-line paragraph break always emits current chunk regardless of length.
         if let Some(blank_len) = match_blank_line_run(s) {
             pos += blank_len;
+            let prev_len = out.len();
             if !buf.is_empty() {
                 emit(
                     &mut out,
@@ -385,62 +475,24 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
                     trace.as_deref_mut(),
                 );
                 count = 0;
-            } else if let Some(prev) = out.last_mut() {
-                prev.break_after = BreakKind::Paragraph;
+            }
+            if out.len() == prev_len {
+                if let Some(prev) = out.last_mut() {
+                    prev.break_after = BreakKind::Paragraph;
+                }
             }
             line_chars = 0;
             start = pos;
             continue;
         }
 
+        let TokenStep {
+            len,
+            width,
+            reading,
+            punct_run,
+        } = next_token_step(text, pos, chinese);
         let c = s.chars().next().unwrap();
-        let prev = text[..pos].chars().next_back();
-        let boundary = !prev.is_some_and(|p| {
-            p.is_ascii_alphanumeric()
-                || matches!(p, '.' | '_' | '-' | '−')
-                || (matches!(p, ':' | '：')
-                    && text[..pos]
-                        .chars()
-                        .rev()
-                        .nth(1)
-                        .is_some_and(|x| x.is_ascii_digit()))
-        });
-        let prefix = &text[..pos];
-        let ratio =
-            prefix.ends_with("比分") || prefix.ends_with("比例") || prefix.ends_with("比值");
-        let reading = match c {
-            '第' => chapter(s),
-            '0'..='9' if boundary => date(s)
-                .or_else(|| temperature_range(s))
-                .or_else(|| temperature(s))
-                .or_else(|| chinese.then(|| percentage_range(s)).flatten())
-                .or_else(|| chinese.then(|| percentage(s)).flatten())
-                .or_else(|| (chinese && !ratio).then(|| clock(s)).flatten()),
-            '-' | '−' if boundary => temperature_range(s)
-                .or_else(|| temperature(s))
-                .or_else(|| chinese.then(|| percentage_range(s)).flatten())
-                .or_else(|| chinese.then(|| percentage(s)).flatten()),
-            _ => None,
-        };
-
-        let punct_run = if reading.is_none() {
-            match_atomic_punct_run(s)
-        } else {
-            None
-        };
-
-        let len = match (&reading, punct_run) {
-            (Some((len, _)), _) => *len,
-            (None, Some((len, _))) => len,
-            (None, None)
-                if c.is_ascii_alphanumeric()
-                    && !prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '.') =>
-            {
-                protected(s).max(1)
-            }
-            (None, None) => c.len_utf8(),
-        };
-        let width = s[..len].chars().count();
 
         // A protected token or atomic punctuation run can exceed the soft limit; never cut mid-token.
         if count > 0 && count + width > HARD_MAX_CHARS {
@@ -469,14 +521,9 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
             && next_line_speakable_chars(&text[pos + len..]) >= DIALOGUE_TURN_NEXT_MIN_SPEAKABLE;
 
         if let Some(trace) = trace.as_deref_mut() {
-            trace.record(
-                &mapped,
-                pos,
-                &s[..len],
-                reading.as_ref().map(|(_, s)| s.as_str()),
-            );
+            trace.record(&mapped, pos, &s[..len], reading.as_deref());
         }
-        if let Some((_, spoken)) = reading {
+        if let Some(spoken) = reading {
             buf.push_str(&spoken);
         } else {
             buf.push_str(&s[..len]);
@@ -489,23 +536,23 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
             line_chars += width;
         }
 
-        let is_terminal_run = punct_run.is_some_and(|(_, kind)| kind == PunctRunKind::Terminal);
+        let is_terminal_run = punct_run == Some(PunctRunKind::Terminal);
         let is_expressive_term = is_terminal_run && is_expressive_run(&s[..len]);
-        let is_pause_run = punct_run.is_some_and(|(_, kind)| kind == PunctRunKind::PauseRun);
+        let is_pause_run = punct_run == Some(PunctRunKind::PauseRun);
         let split_on_nl = c == '\n' && !is_hard_wrap_nl;
         let is_clause_punct = matches!(c, '，' | ',' | '：' | ':') || is_pause_run;
 
-        let candidate_break = if count >= HARD_MAX_CHARS {
-            Some(BreakKind::Clause)
-        } else if is_dialogue_nl && count >= DIALOGUE_TURN_MIN_CHARS {
+        let candidate_break = if is_dialogue_nl && count >= DIALOGUE_TURN_MIN_CHARS {
             Some(BreakKind::DialogueTurn)
-        } else if count >= FAST_START_MIN_CHARS && (is_terminal_run || split_on_nl) {
+        } else if (count >= FAST_START_MIN_CHARS || count >= HARD_MAX_CHARS)
+            && (is_terminal_run || split_on_nl)
+        {
             if is_expressive_term {
                 Some(BreakKind::Expressive)
             } else {
                 Some(BreakKind::Sentence)
             }
-        } else if count >= CLAUSE_SPLIT_MIN_CHARS && is_clause_punct {
+        } else if count >= HARD_MAX_CHARS || (count >= CLAUSE_SPLIT_MIN_CHARS && is_clause_punct) {
             Some(BreakKind::Clause)
         } else {
             None
@@ -519,6 +566,13 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
             {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.record(&mapped, pos, &text[pos..pos + close.len_utf8()], None);
+                }
+                if break_kind == BreakKind::Clause {
+                    if matches!(close, '！' | '!' | '？' | '?') {
+                        break_kind = BreakKind::Expressive;
+                    } else if matches!(close, '。' | '；') {
+                        break_kind = BreakKind::Sentence;
+                    }
                 }
                 buf.push(close);
                 pos += close.len_utf8();
@@ -539,7 +593,10 @@ fn split_impl(raw_text: &str, mut trace: Option<&mut alignment::Trace>) -> Vec<S
                 && count < PACK_MIN_CHARS
                 && next_packable_sentence_chars(
                     &buf,
-                    &text[pos..],
+                    text,
+                    pos,
+                    line_chars,
+                    chinese,
                     PACK_SOFT_MAX_CHARS.saturating_sub(count),
                 )
                 .is_some();
