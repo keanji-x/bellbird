@@ -80,10 +80,13 @@ impl Buffering {
         }
     }
 
+    /// Default low-latency streaming buffer (System TTS & AIDL B=1): zero startup gate so TTFA is
+    /// unaffected, paired with a 10 s pre-synthesis runway (~480 KB PCM16 @ 24 kHz) to absorb
+    /// mid-paragraph thermal or scheduler jitter without stalling playback.
     pub(crate) fn immediate() -> Self {
         Self {
             startup: Duration::ZERO,
-            capacity: Duration::from_secs(3),
+            capacity: Duration::from_secs(10),
             policy: Box::new(FixedBudget),
         }
     }

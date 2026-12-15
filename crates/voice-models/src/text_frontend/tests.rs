@@ -363,3 +363,66 @@ fn malformed_markup_and_long_inputs_preserve_invariants() {
         }
     }
 }
+
+#[test]
+fn cross_sentence_packing_and_typed_break_kinds() {
+    // 1. Chunk 0 stays short for fast TTFA; Chunk 1..N packs consecutive short declarative
+    //    sentences within [PACK_MIN_CHARS, PACK_SOFT_MAX_CHARS] (32..=48 chars).
+    let narration = "清晨的薄雾还未散去，街角很安静。风从巷口吹过。灯笼轻轻晃动。石板路泛着微光。远处传来几声犬吠。";
+    let parts = split_with_ranges(narration);
+    assert_eq!(
+        parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
+        [
+            "清晨的薄雾还未散去，街角很安静。",
+            "风从巷口吹过。灯笼轻轻晃动。石板路泛着微光。远处传来几声犬吠。",
+        ]
+    );
+    assert_eq!(parts[0].break_after, BreakKind::Sentence);
+    assert_eq!(parts[1].break_after, BreakKind::End);
+
+    // Alignment trace stays 100% reliable across packed breath groups.
+    let plan = plan_alignment_for_spoken(narration, 0, false);
+    assert!(plan.reliable);
+    assert!(!plan.atoms().is_empty());
+
+    // 2. Never packs across blank-line paragraph breaks, dialogue-turn newlines, or expressive
+    //    terminators (`！`/`？`, >= 10 chars), and emits typed BreakKind pauses in strict order.
+    let scene = "夜色如墨，老城安静下来。\n\n“你今天去哪儿了？”\n“我去了一趟青石老街。”\n他忍不住轻轻叹了口气！接着转身离开。";
+    let scene_parts = split_with_ranges(scene);
+    assert_eq!(
+        scene_parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
+        [
+            "夜色如墨，老城安静下来。",
+            "“你今天去哪儿了？”",
+            "“我去了一趟青石老街。”",
+            "他忍不住轻轻叹了口气！",
+            "接着转身离开。",
+        ]
+    );
+    assert_eq!(scene_parts[0].break_after, BreakKind::Paragraph);
+    assert_eq!(scene_parts[1].break_after, BreakKind::DialogueTurn);
+    assert_eq!(scene_parts[2].break_after, BreakKind::DialogueTurn);
+    assert_eq!(scene_parts[3].break_after, BreakKind::Expressive);
+    assert_eq!(scene_parts[4].break_after, BreakKind::End);
+
+    // 3. Raised comma-split threshold (52 chars): a 46-char sentence stays whole instead of
+    //    splitting mid-clause at 42, while a 55-char sentence splits with BreakKind::Clause.
+    let mid_46 = format!("{}，后面继续说。", "甲".repeat(43));
+    let mid_46_parts = split_with_ranges(&mid_46);
+    assert_eq!(mid_46_parts.len(), 1);
+    assert_eq!(mid_46_parts[0].break_after, BreakKind::End);
+
+    let long_comma = format!("{}，后面还有一整句需要说完。", "甲".repeat(52));
+    let long_comma_parts = split_with_ranges(&long_comma);
+    assert_eq!(long_comma_parts.len(), 2);
+    assert_eq!(long_comma_parts[0].break_after, BreakKind::Clause);
+    assert_eq!(long_comma_parts[1].break_after, BreakKind::End);
+
+    // 4. Pause duration hierarchy is strictly ordered and End is 0 ms.
+    assert_eq!(BreakKind::End.default_pause_ms(), 0);
+    assert!(BreakKind::End.default_pause_ms() < BreakKind::Clause.default_pause_ms());
+    assert!(BreakKind::Clause.default_pause_ms() < BreakKind::Sentence.default_pause_ms());
+    assert!(BreakKind::Sentence.default_pause_ms() < BreakKind::Expressive.default_pause_ms());
+    assert!(BreakKind::Expressive.default_pause_ms() < BreakKind::DialogueTurn.default_pause_ms());
+    assert!(BreakKind::DialogueTurn.default_pause_ms() < BreakKind::Paragraph.default_pause_ms());
+}

@@ -193,16 +193,25 @@ where
         return Err(TtsError::Cancelled);
     }
 
-    let sentences = if opts.force_single_sentence {
-        let trimmed = opts.text.trim();
-        if trimmed.is_empty() {
-            Vec::new()
+    let (sentences, sentence_breaks): (Vec<String>, Vec<crate::text_frontend::BreakKind>) =
+        if opts.force_single_sentence {
+            let trimmed = opts.text.trim();
+            if trimmed.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                (vec![trimmed.to_string()], vec![crate::text_frontend::BreakKind::End])
+            }
         } else {
-            vec![trimmed.to_string()]
-        }
-    } else {
-        StageTimer::new(Stage::Frontend, "cpu").measure(|| split_balanced_sentences(&opts.text))
-    };
+            let parts = StageTimer::new(Stage::Frontend, "cpu")
+                .measure(|| crate::text_frontend::split_with_ranges(&opts.text));
+            let mut texts = Vec::with_capacity(parts.len());
+            let mut breaks = Vec::with_capacity(parts.len());
+            for part in parts {
+                texts.push(part.spoken);
+                breaks.push(part.break_after);
+            }
+            (texts, breaks)
+        };
     if sentences.is_empty() {
         return Ok(ParagraphSynthStats::default());
     }
@@ -282,10 +291,27 @@ where
 
     let rate = opts.speech_rate.clamp(0.5, 2.5);
     let apply_sonic = (rate - 1.0).abs() >= 1e-3;
-    let scaled_pause_ms = scale_pause_ms(opts.inter_sentence_pause_ms, rate);
-    let pause_samples = (AUDIO_SAMPLE_RATE as usize * scaled_pause_ms) / 1000;
-    let silence_buf = if pause_samples > 0 {
-        vec![0.0f32; pause_samples]
+    let use_typed_pauses = opts.inter_sentence_pause_ms == INTER_SENTENCE_PAUSE_MS;
+    let pause_samples_for_idx = |sent_idx: usize| -> usize {
+        if sent_idx == 0 {
+            return 0;
+        }
+        let base_ms = if use_typed_pauses {
+            sentence_breaks
+                .get(sent_idx - 1)
+                .map_or(opts.inter_sentence_pause_ms, |b| b.default_pause_ms() as usize)
+        } else {
+            opts.inter_sentence_pause_ms
+        };
+        let scaled = scale_pause_ms(base_ms, rate);
+        (AUDIO_SAMPLE_RATE as usize * scaled) / 1000
+    };
+    let max_pause_samples = (1..sentences.len())
+        .map(&pause_samples_for_idx)
+        .max()
+        .unwrap_or(0);
+    let silence_buf = if max_pause_samples > 0 {
+        vec![0.0f32; max_pause_samples]
     } else {
         Vec::new()
     };
@@ -446,6 +472,7 @@ where
             }
             unified_pool.update_affinity_mask(&desired_mask);
 
+            let wave_start = sent_offset;
             let eff_batch = decision.batch_size.clamp(1, remaining);
             let chunk = &sentences[sent_offset..sent_offset + eff_batch];
             let batch_cfgs: Vec<ArGenerateConfig> = chunk
@@ -460,6 +487,7 @@ where
                 let c2w_b1_start = ctx.code2wav_ms;
                 let emit_b1_start = ctx.emit_wait_ms;
                 let cfg = &batch_cfgs[0];
+                let item_pause = pause_samples_for_idx(wave_start);
                 let mut all_f: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(cfg.max_frames);
                 let mut emitted = 0usize;
                 let mut sent_pause = false;
@@ -480,7 +508,7 @@ where
                         if pending >= threshold {
                             let p = if !sent_pause {
                                 sent_pause = true;
-                                pause_samples
+                                item_pause
                             } else {
                                 0
                             };
@@ -496,7 +524,7 @@ where
                     })?
                 };
                 if emitted < all_f.len() {
-                    let p = if !sent_pause { pause_samples } else { 0 };
+                    let p = if !sent_pause { item_pause } else { 0 };
                     ctx.decode_and_emit(&all_f, &mut emitted, p, active_eco_mode, live_level())?;
                 }
                 ctx.finish_sentence()?;
@@ -543,7 +571,7 @@ where
                                     if pending >= threshold {
                                         let p = if !lane_pause_sent[lane_idx] {
                                             lane_pause_sent[lane_idx] = true;
-                                            pause_samples
+                                            pause_samples_for_idx(wave_start + lane_idx)
                                         } else {
                                             0
                                         };
@@ -564,7 +592,7 @@ where
                                     if lane_emitted[next_emit] < lane_bufs[next_emit].len() {
                                         let p = if !lane_pause_sent[next_emit] {
                                             lane_pause_sent[next_emit] = true;
-                                            pause_samples
+                                            pause_samples_for_idx(wave_start + next_emit)
                                         } else {
                                             0
                                         };
@@ -591,7 +619,7 @@ where
                                     if pending >= threshold {
                                         let p = if !lane_pause_sent[cur] {
                                             lane_pause_sent[cur] = true;
-                                            pause_samples
+                                            pause_samples_for_idx(wave_start + cur)
                                         } else {
                                             0
                                         };

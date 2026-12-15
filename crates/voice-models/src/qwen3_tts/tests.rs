@@ -478,8 +478,9 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
         "cancel latency exceeded 20ms SLA: {cancel_ms:.2}ms"
     );
 
-    // Verify multi-sentence audiobook paragraph scheduler (S1 @ B=1 + S2..S5 @ Batch=4)
-    let para_text = "夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！他停下脚步，抬头望向黑沉沉的屋檐？片刻后，一阵急促的马蹄声从巷口传来。门扉吱呀一声被推开了。";
+    // Verify multi-sentence audiobook paragraph scheduler (S1 @ B=1 + S2..S5 @ Batch=4).
+    // Expressive / paragraph boundaries keep 5 distinct scheduler lanes so B=4 is fully exercised.
+    let para_text = "夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！他停下脚步，抬头望向黑沉沉的屋檐？片刻后，一阵急促的马蹄声从巷口传来！门扉吱呀一声被推开了。";
     let ar = Qwen3ArEngine::load(pipeline.container(), pipeline.repack_cache(), pipeline.profile().isa_tier)
         .expect("load AR");
     let c2w = Code2WavDecoder::load(pipeline.container()).expect("load C2W");

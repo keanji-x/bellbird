@@ -683,5 +683,8 @@ mod tests {
         assert!(
             Buffering::new(Duration::from_secs(5), Duration::from_secs(3), FixedBudget).is_err()
         );
+        let imm = Buffering::immediate();
+        assert_eq!(imm.startup, Duration::ZERO);
+        assert_eq!(imm.capacity, Duration::from_secs(10));
     }
 }

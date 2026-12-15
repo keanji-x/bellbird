@@ -2481,6 +2481,7 @@ impl VoxCpm15Pipeline {
                         //   explicit fallback delivery modulation.
                         // - On cold start (VoiceDesignPreview Sentence 1): forward `clean_control`
                         //   to synthesize the persona from text.
+                        let break_pause_ms = sentence_obj.break_after.default_pause_ms();
                         let (mut sent_control, sent_pause_ms, sent_gain_db, from_auto_prosody) =
                             if active_prompt.is_some() {
                                 if is_styled_voice_design {
@@ -2491,7 +2492,7 @@ impl VoxCpm15Pipeline {
                                             true,
                                             fallback_control.as_deref(),
                                         ),
-                                        INTER_SENTENCE_PAUSE_MS as u32,
+                                        break_pause_ms,
                                         0.0,
                                         false,
                                     )
@@ -2506,18 +2507,28 @@ impl VoxCpm15Pipeline {
                                         timeout_ms: 450,
                                     };
                                     if let Some(dec) = resolver.resolve(&req) {
+                                        let effective_pause = match sentence_obj.break_after {
+                                            crate::text_frontend::BreakKind::Clause => {
+                                                dec.pause_after_ms.min(break_pause_ms)
+                                            }
+                                            crate::text_frontend::BreakKind::Paragraph => {
+                                                dec.pause_after_ms.max(break_pause_ms)
+                                            }
+                                            crate::text_frontend::BreakKind::End => 0,
+                                            _ => dec.pause_after_ms,
+                                        };
                                         (
                                             dec.control_prompt
                                                 .as_deref()
                                                 .and_then(crate::style::sanitize_control_prompt),
-                                            dec.pause_after_ms,
+                                            effective_pause,
                                             dec.gain_db,
                                             true,
                                         )
                                     } else {
                                         (
                                             fallback_control.clone(),
-                                            INTER_SENTENCE_PAUSE_MS as u32,
+                                            break_pause_ms,
                                             0.0,
                                             false,
                                         )
@@ -2525,7 +2536,7 @@ impl VoxCpm15Pipeline {
                                 } else {
                                     (
                                         fallback_control.clone(),
-                                        INTER_SENTENCE_PAUSE_MS as u32,
+                                        break_pause_ms,
                                         0.0,
                                         false,
                                     )
@@ -2538,7 +2549,7 @@ impl VoxCpm15Pipeline {
                                         false,
                                         fallback_control.as_deref(),
                                     ),
-                                    INTER_SENTENCE_PAUSE_MS as u32,
+                                    break_pause_ms,
                                     0.0,
                                     false,
                                 )

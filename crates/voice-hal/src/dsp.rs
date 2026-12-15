@@ -140,20 +140,59 @@ pub fn scale_pause_ms(base_pause_ms: usize, speech_rate: f32) -> usize {
     scaled.clamp(min_floor, max_cap)
 }
 
+/// Find the sample index nearest to `target` within `±max_radius` that crosses zero (sign change
+/// between `samples[i - 1]` and `samples[i]`) or has minimum absolute amplitude. Guarantees
+/// click-free trim cuts without overlapping voiced speech (zero comb filtering / transient smear).
+fn snap_to_zero_crossing(samples: &[f32], target: usize, max_radius: usize) -> usize {
+    if samples.len() < 2 || max_radius == 0 {
+        return target.min(samples.len());
+    }
+    let target = target.min(samples.len() - 1);
+    let lo = target.saturating_sub(max_radius).max(1);
+    let hi = (target + max_radius).min(samples.len() - 1);
+    if lo > hi {
+        return target;
+    }
+    let mut best_zc: Option<(usize, usize)> = None;
+    let mut best_abs_idx = target;
+    let mut best_abs_val = samples[target].abs();
+    for i in lo..=hi {
+        let prev = samples[i - 1];
+        let cur = samples[i];
+        if prev.is_finite() && cur.is_finite() {
+            let dist = i.abs_diff(target);
+            if (prev <= 0.0 && cur >= 0.0) || (prev >= 0.0 && cur <= 0.0) {
+                let pick = if cur.abs() <= prev.abs() { i } else { i - 1 };
+                if best_zc.is_none_or(|(best_d, _)| dist < best_d) {
+                    best_zc = Some((dist, pick));
+                }
+            }
+            let a = cur.abs();
+            if a < best_abs_val {
+                best_abs_val = a;
+                best_abs_idx = i;
+            }
+        }
+    }
+    best_zc.map_or(best_abs_idx, |(_, idx)| idx)
+}
+
 /// Stateful per-sentence streaming leading & trailing air trimmer (`O(N)`, `< 0.2%` CPU).
 ///
 /// - **High-confidence silence only**: a 10 ms frame is considered silent ONLY when
 ///   `rms < 0.0018` (~`-55 dBFS`) AND `peak < 0.0045`, preserving whispers and weak consonants.
 /// - **Leading trim (bounded `<= 240 ms`)**: buffers pre-trigger audio up to `240 ms`. When
-///   active speech triggers, retains a `20 ms` pre-roll (with a `6 ms` cosine fade-in if leading
-///   silence was trimmed) so plosives/fricatives are never swallowed. If the sentence ends or the
-///   `240 ms` window fills without triggering, conservatively bypasses and emits the buffered audio
-///   untouched so quiet utterances are never discarded and leading stall stays strictly bounded.
+///   active speech triggers, retains a `~20 ms` pre-roll snapped to a zero crossing (`±2 ms`) with
+///   an `8 ms` cosine fade-in so plosives/fricatives are never swallowed and boundary clicks never
+///   occur. If the sentence ends or the `240 ms` window fills without triggering, conservatively
+///   bypasses and emits the buffered audio untouched so quiet utterances are never discarded and
+///   leading stall stays strictly bounded.
 /// - **Trailing trim (bounded `<= 180 ms` holdback)**: once active, speech streams out immediately
 ///   while consecutive silent frames are held in a strictly bounded `180 ms` trailing buffer. On
 ///   every `push()`, any excess beyond `180 ms` drains promptly so intra-sentence pauses never stall
 ///   downstream playback; on `flush()` at sentence end, trailing silence inside the `<= 180 ms`
-///   holdback is trimmed to a `25 ms` natural release ending with a `10 ms` cosine fade-out.
+///   holdback is trimmed to a `~25 ms` zero-crossing-aligned release ending with a `16 ms` cosine
+///   fade-out.
 pub struct StreamingSilenceTrimmer {
     sample_rate: usize,
     frame_len: usize,
@@ -161,6 +200,7 @@ pub struct StreamingSilenceTrimmer {
     fade_in_len: usize,
     release_len: usize,
     fade_out_len: usize,
+    zc_radius: usize,
     max_leading_buf_len: usize,
     max_holdback_len: usize,
     in_buf: Vec<f32>,
@@ -174,9 +214,10 @@ impl StreamingSilenceTrimmer {
         let sr = sample_rate.max(100);
         let frame_len = (sr / 100).max(1); // 10 ms
         let pre_roll_len = (sr / 50).max(frame_len); // 20 ms
-        let fade_in_len = ((sr * 6) / 1000).max(1); // 6 ms
+        let fade_in_len = ((sr * 8) / 1000).max(1); // 8 ms (leaves 10..20 ms plosive pre-roll at unity)
         let release_len = ((sr * 25) / 1000).max(1); // 25 ms
-        let fade_out_len = ((sr * 10) / 1000).max(1); // 10 ms
+        let fade_out_len = ((sr * 16) / 1000).max(1); // 16 ms smooth release taper
+        let zc_radius = (sr * 2) / 1000; // ±2 ms zero-crossing alignment window
         let max_leading_buf_len = ((sr * 240) / 1000).max(pre_roll_len); // 240 ms bounded leading window
         let max_holdback_len = ((sr * 180) / 1000).max(release_len); // 180 ms bounded trailing holdback
         Self {
@@ -186,6 +227,7 @@ impl StreamingSilenceTrimmer {
             fade_in_len,
             release_len,
             fade_out_len,
+            zc_radius,
             max_leading_buf_len,
             max_holdback_len,
             in_buf: Vec::new(),
@@ -210,13 +252,16 @@ impl StreamingSilenceTrimmer {
         leading_buf: &mut Vec<f32>,
         pre_roll_len: usize,
         fade_in_len: usize,
+        zc_radius: usize,
         out: &mut Vec<f32>,
     ) {
         if leading_buf.is_empty() {
             return;
         }
         if leading_buf.len() > pre_roll_len {
-            let drop_n = leading_buf.len() - pre_roll_len;
+            let nominal_drop = leading_buf.len() - pre_roll_len;
+            let max_drop = leading_buf.len().saturating_sub(fade_in_len);
+            let drop_n = snap_to_zero_crossing(leading_buf, nominal_drop, zc_radius).min(max_drop);
             leading_buf.drain(0..drop_n);
             apply_cosine_fade_in(leading_buf, fade_in_len);
         }
@@ -245,6 +290,7 @@ impl StreamingSilenceTrimmer {
                         &mut self.leading_buf,
                         self.pre_roll_len,
                         self.fade_in_len,
+                        self.zc_radius,
                         &mut out,
                     );
                     out.extend_from_slice(frame);
@@ -292,8 +338,8 @@ impl StreamingSilenceTrimmer {
     }
 
     /// Flush remaining buffered audio at sentence end, trimming trailing dead air inside the
-    /// bounded `<= 180 ms` holdback down to a natural `25 ms` release + `10 ms` cosine fade-out,
-    /// and reset cleanly for the next sentence.
+    /// bounded `<= 180 ms` holdback down to a natural `~25 ms` zero-crossing-aligned release +
+    /// `16 ms` cosine fade-out, and reset cleanly for the next sentence.
     pub fn flush(&mut self) -> Vec<f32> {
         let mut out = Vec::new();
         if !self.triggered {
@@ -302,6 +348,7 @@ impl StreamingSilenceTrimmer {
                     &mut self.leading_buf,
                     self.pre_roll_len,
                     self.fade_in_len,
+                    self.zc_radius,
                     &mut out,
                 );
                 out.extend_from_slice(&self.in_buf);
@@ -328,7 +375,10 @@ impl StreamingSilenceTrimmer {
         }
 
         if self.trailing_buf.len() > self.release_len {
-            self.trailing_buf.truncate(self.release_len);
+            let min_len = self.fade_out_len.min(self.trailing_buf.len());
+            let keep = snap_to_zero_crossing(&self.trailing_buf, self.release_len, self.zc_radius)
+                .clamp(min_len, self.trailing_buf.len());
+            self.trailing_buf.truncate(keep);
             apply_cosine_fade_out(&mut self.trailing_buf, self.fade_out_len);
         }
         if !self.trailing_buf.is_empty() {
@@ -2255,5 +2305,64 @@ mod tests {
         trimmed.extend_from_slice(&trimmer.flush());
         assert!(!trimmed.is_empty());
         assert!(trimmed.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_snaps_cuts_to_zero_crossings_with_smooth_envelope() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+        // Build [120ms sub-threshold 170Hz floor | 200ms active speech | 120ms sub-threshold 170Hz floor]
+        // so nominal drop/truncate points land on non-zero waveform phases.
+        let mut input = Vec::with_capacity(ms(440));
+        for i in 0..ms(120) {
+            input.push(0.0012 * (TAU * 170.0 * i as f32 / sr as f32 + 0.7).sin());
+        }
+        for i in 0..ms(200) {
+            input.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+        }
+        for i in 0..ms(120) {
+            input.push(0.0012 * (TAU * 170.0 * i as f32 / sr as f32 + 1.1).sin());
+        }
+
+        let mut oneshot_tr = StreamingSilenceTrimmer::new(sr);
+        let mut oneshot = oneshot_tr.push(&input);
+        oneshot.extend_from_slice(&oneshot_tr.flush());
+
+        // Snapping stays within ±2ms of the 20ms + 25ms = 45ms envelope margin.
+        let expected = ms(200 + 45);
+        assert!(
+            oneshot.len().abs_diff(expected) <= ms(4),
+            "len={} expected ~{}",
+            oneshot.len(),
+            expected
+        );
+        assert!(oneshot[0].abs() < 1e-4, "leading edge click: {}", oneshot[0]);
+        assert!(
+            oneshot.last().copied().unwrap().abs() < 1e-4,
+            "trailing edge click: {}",
+            oneshot.last().copied().unwrap()
+        );
+
+        // Streaming in arbitrary chunk sizes must remain bit-exact with single-shot.
+        let mut stream_tr = StreamingSilenceTrimmer::new(sr);
+        let mut streamed = Vec::new();
+        for ch in input.chunks(193) {
+            streamed.extend_from_slice(&stream_tr.push(ch));
+        }
+        streamed.extend_from_slice(&stream_tr.flush());
+        assert_eq!(streamed, oneshot);
+
+        // Unit check for snap_to_zero_crossing on a non-zero cosine peak and exact zeros.
+        let cos_wave: Vec<f32> = (0..200)
+            .map(|i| (TAU * 300.0 * i as f32 / sr as f32).cos())
+            .collect();
+        let snapped = snap_to_zero_crossing(&cos_wave, 80, 48);
+        assert!(
+            cos_wave[snapped].abs() < 0.08,
+            "expected zero crossing near 80, got idx={snapped} val={}",
+            cos_wave[snapped]
+        );
+        let zeros = vec![0.0f32; 200];
+        assert_eq!(snap_to_zero_crossing(&zeros, 80, 48), 80);
     }
 }
