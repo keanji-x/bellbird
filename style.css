@@ -873,3 +873,45 @@ html[lang="en"] #lines button.active {
   color: #ffe0af;
   font-weight: 600;
 }
+
+#support a + br + a {
+  font-weight: 400;
+}
+
+@media (max-width: 480px) {
+  #support thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #support, #support tbody {
+    display: block;
+  }
+  #support tr {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 2px 8px;
+    border-bottom: 1px solid #ffffff25;
+    padding: 10px 0;
+  }
+  #support td {
+    border: none;
+    padding: 0;
+  }
+  #support td:first-child {
+    grid-column: 1 / -1;
+    font-weight: 600;
+  }
+  #support td:nth-child(2) {
+    color: #c8d7e1;
+  }
+  #support br {
+    display: none;
+  }
+  #support a + br + a {
+    margin-left: 12px;
+  }
+}

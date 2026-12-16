@@ -34,7 +34,10 @@ const COPY = {
     faqSub: "模型包、系统朗读与离线使用",
     other: "其他芯片 / 不确定",
     ready:
-      "先装主程序，再装模型包。已有兼容模型包可继续使用。",
+      "稳定版先装主程序，再装模型包。已有兼容模型包可继续使用。",
+    previewOnly: "仅测试版 · 待真机验证",
+    previewNotes: "查看测试说明 ↗",
+    previewWarning: "请按说明配套安装测试版主程序与模型包，勿与稳定版混装。回退可能需要卸载。",
     missing: "该芯片暂无匹配的公开安装组合。请勿安装其他芯片的模型包。",
     detect: "不确定芯片型号？可用 Bellbird-Detect 在本机查看。",
     pkgCopy: {
@@ -79,7 +82,7 @@ const COPY = {
     faqs: [
       {
         q: "更新时需要重新下载模型吗？",
-        a: "请查看主程序发布说明。若已安装的模型包仍兼容，更新主程序即可。",
+        a: "同一渠道内，若主程序发布说明确认兼容旧模型包，只需更新主程序。稳定版与测试版请勿混装。",
       },
       {
         q: "模型包安装后为什么在手机桌面上找不到图标？",
@@ -119,7 +122,10 @@ const COPY = {
     faqSub: "ModelPacks, system TTS and offline use",
     other: "Other / unsure",
     ready:
-      "Install Core first, then the model pack. Keep your existing pack if compatible.",
+      "Stable release · Install Core first, then the model pack. Keep a compatible pack.",
+    previewOnly: "Preview only · Device testing pending",
+    previewNotes: "Preview notes ↗",
+    previewWarning: "Use the matching preview Core and ModelPack together. Do not mix with stable packages. Downgrading may require uninstalling.",
     missing:
       "No matching public package pair is available. Avoid installing a ModelPack for another chipset.",
     detect: "Unsure of your chipset? Check it locally with Bellbird-Detect.",
@@ -171,7 +177,7 @@ const COPY = {
     faqs: [
       {
         q: "Do I need to download the model again?",
-        a: "Check the Core release notes. If your installed model is compatible, update only Core.",
+        a: "Within the same channel, update only Core if its release notes confirm compatibility with your model pack. Keep stable and preview packages separate.",
       },
       {
         q: "Why does the ModelPack have no launcher icon?",
@@ -334,18 +340,28 @@ function renderPackageCard(pkg, t) {
 function renderPackages(t) {
   const container = document.getElementById("pkg-stage");
   const pair = packagePair(state.chip);
-  const packages = pair || [availableAsset("detect", "detect")].filter(Boolean);
+  const previewUrl = RELEASES.chips[state.chip]?.previewUrl;
   container.replaceChildren();
   if (state.chip !== "other") {
-    container.append(el("div", { className: "dl-notice", text: pair ? t.ready : t.missing }));
+    const status = pair ? t.ready : previewUrl ? t.previewOnly : t.missing;
+    container.append(el("div", { className: "dl-notice", text: status }));
   }
-  container.append(
-    el(
-      "div",
-      { className: "pkg-grid" },
-      ...packages.map((pkg) => renderPackageCard(pkg, t)),
-    ),
-  );
+  if (pair || !previewUrl) {
+    const packages = pair || [availableAsset("detect", "detect")].filter(Boolean);
+    container.append(
+      el("div", { className: "pkg-grid" },
+        ...packages.map((pkg) => renderPackageCard(pkg, t)),
+      ),
+    );
+  }
+  if (previewUrl) {
+    container.append(
+      el("p", { className: "step-sub" },
+        el("a", { className: "preview-link", href: previewUrl }, t.previewNotes),
+        " ", t.previewWarning,
+      ),
+    );
+  }
 }
 function renderGuideSteps(t) {
   const list = document.getElementById("guide-steps");
@@ -353,6 +369,9 @@ function renderGuideSteps(t) {
   list.replaceChildren();
 
   const ready = Boolean(packagePair(state.chip));
+  const guide = list.closest("section");
+  guide.hidden = !ready && Boolean(RELEASES.chips[state.chip]?.previewUrl);
+  if (guide.hidden) return;
   const items = ready ? t.split : t.check;
   sub.textContent = ready ? t.step3SubReady : t.step3SubOther;
   document.getElementById("step3-title").textContent = ready
@@ -389,9 +408,14 @@ function renderFaq(t) {
 function renderChipSelector(t) {
   const selected = RELEASES.chips[state.chip];
   document.getElementById("step1-title").textContent = t.step1Title;
-  document.getElementById("chip-detail").textContent = selected
-    ? selected.models.join(" / ") + " · " + selected.record[state.lang]
-    : t.detect;
+  const detail = document.getElementById("chip-detail");
+  detail.textContent = selected ? selected.models.join(" / ") : t.detect;
+  if (selected && (!selected.previewUrl || packagePair(state.chip))) {
+    const text = selected.record[state.lang];
+    detail.append(" · ", selected.evidenceUrl
+      ? el("a", { className: "preview-link", href: selected.evidenceUrl, text })
+      : text);
+  }
   if (picker.lang === state.lang) return;
   picker.lang = state.lang;
   picker.replaceChildren(new Option(t.other, "other"));

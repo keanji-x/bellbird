@@ -246,7 +246,7 @@ code {
 }
 
 /* Step sections */
-.dl-step {
+.dl-step:not([hidden]) {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -369,6 +369,12 @@ html[lang="en"] .step-head h2 {
 .dl-notice--info {
   border-color: rgba(168, 199, 228, 0.3);
   background: rgba(168, 199, 228, 0.09);
+}
+
+.preview-link {
+  color: #ffe0af;
+  text-decoration: underline;
+  white-space: nowrap;
 }
 
 .pkg-group {
