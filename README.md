@@ -45,19 +45,23 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 ## Device support and installation
 
 <!-- support:start -->
-[Download Qualcomm Core · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) first, then get the matching model pack. [Install guide](https://keanji-x.github.io/bellbird/download.html?lang=en)
+Stable release · [Download Qualcomm Core · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) first, then get the matching model pack. [Install guide](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
 | Chipset | Device history | Model pack |
 |---|---|---|
-| Snapdragon 8 Elite (SM8750) | Xiaomi 15 | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
-| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | Lenovo TB710FU · community | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
-| Snapdragon 8 Elite Gen 5 (SM8850) | Untested | Not released |
+| Snapdragon 8 Elite (SM8750) | Xiaomi 15 · prior test | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | [Lenovo TB710FU · community](https://github.com/keanji-x/bellbird/issues/17) | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
+| Snapdragon 8 Elite Gen 5 (SM8850) | Awaiting device tests | [Preview only](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1) |
 | Dimensity 9400+ (MT6991) | Detection only | Not released |
 | Snapdragon 8 Gen 2 (SM8550) | Untested | Not released |
 | Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 8+ only · Redmi K60 Hybrid | Not released |
+
+Use preview packs only with their matching preview Core. [model-v4-rc.1](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1)
+
+[Stable upgrade notes](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2)
 <!-- support:end -->
 
-For upgrades, check the [release notes](https://github.com/keanji-x/bellbird/releases/latest). Keep your model pack if compatible. Device history covers only the listed hardware and modes. See [Lenovo tablet report #17](https://github.com/keanji-x/bellbird/issues/17).
+Device history covers only the listed hardware and modes.
 
 ### Quick start
 

@@ -25,30 +25,48 @@ Track Android version codes per package, independently of recipe IDs and release
    If an upgrade is faulty, withdraw the recommendation and ship a fixed build with a higher
    version code. Android users may be unable to install an older build in place.
 
-## Update recommendations
+## One catalog, two channels
 
-Edit the asset tag and filename and the matching device references in the catalog.
-Use IDs from [soc_registry.toml](../crates/voice-hal/soc_registry.toml). Each download route
-represents one target. Use `also` for other SoC IDs on that route only if the same recommendation applies to all of them. Leave both core and model absent for unpublished targets.
-Record actual device history in both languages. Keep roadmap priorities in the READMEs.
+Edit [release-manifest.json](../build/release-manifest.json). Each channel pairs its own
+`core_qcom` with one `model_vNN` per supported architecture. Only stable includes Detect.
+Previews require an explicit `-rc.N` tag and GitHub prerelease status. Never select a model
+by the latest tag alone. Keep unchanged model tags when updating Core.
+
+Use [registry IDs](../crates/voice-hal/soc_registry.toml) for devices. Group IDs with
+`also` only when the same recommendation applies. The bilingual record describes device
+history. Link a public test report with `issue`. A prior test does not certify a new pair.
+Previews link to matching instructions and never replace stable APK links.
+
+Write a short bilingual summary per active tag in `notes`. Include any shared preview
+limitations in `preview_warning`. Keep historical tags outside the active catalog when
+retired. When only part of a model release remains recommended, add its tag to the
+optional top-level `frozen` array and remove its summary from `notes`. The old Release
+keeps its previous description while remaining APKs still receive integrity checks.
+Use a fresh output directory for each review. The generator manages entire titles and bodies of active releases. Review changes
+before publishing them. Save any hand-written information worth retaining in the catalog.
+
+## Review and publish
 
 ```sh
-python3 scripts/release_catalog.py --refresh
-python3 scripts/release_catalog.py --refresh --check
+python3 scripts/release_catalog.py --refresh --notes-dir dist/release-notes
 pytest -q scripts/test_release_catalog.py
+python3 scripts/release_catalog.py --refresh --check
 ```
 
-Refresh reads public GitHub metadata with gh. Review sizes and hashes against local signed
-artifacts. It checks that checksum files exist but does not verify APK signatures or run
-device tests. CI uses offline `--check` to detect drift in site/releases.js and both README
-tables. Test the download guide in both languages before merging. Never publish local build
-receipts or device identifiers.
+Compare the refreshed metadata with the signed artifacts. Refresh reads GitHub metadata
+and checks that checksum files exist. It cannot verify APK signatures or hardware.
+Offline CI checks the generated README tables and site/releases.js. Inspect both languages
+and check that unavailable devices never receive a mismatched APK.
 
-## Release notes template
+After approval, use the generated JSON for the intended release ID only. The JSON contains
+only the title and body. Do not change assets, tags, prerelease state or Latest in this step.
 
-- Audience and supported chipsets
-- Upgrade instructions including any required model or Core update
-- First installation via the [download guide](https://keanji-x.github.io/bellbird/download.html)
-- User-visible changes
-- Tested devices, exact Core and model versions, backend and known limitations
-- APKs, checksums and changelog
+```sh
+gh api --method PATCH "repos/keanji-x/bellbird/releases/$RELEASE_ID" \
+  --input "dist/release-notes/$TAG.json"
+python3 scripts/release_catalog.py --check-live
+```
+
+The live check compares all active titles, bodies, asset hashes, sizes and channels with
+the catalog. Merge the reviewed changes and deploy the matching site snapshot to
+`gh-pages`. Confirm the public download page uses the same catalog after deployment.
