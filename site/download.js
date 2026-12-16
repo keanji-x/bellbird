@@ -137,7 +137,7 @@ const COPY = {
         desc: "Checks device information only. It does not provide TTS.",
       },
     },
-    btnDownloadGithub: "Download from GitHub",
+    btnDownloadGithub: "Download APK",
     btnReleasePage: "Release notes",
     btnShaFile: "Checksums",
     split: [
@@ -421,6 +421,8 @@ function renderAll() {
 
   const listenLink = document.getElementById("nav-listen");
   listenLink.setAttribute("href", listenHref);
+  listenLink.setAttribute("aria-label", t.navListen);
+  listenLink.title = t.navListen;
   listenLink.querySelector(".nav-label").textContent = t.navListen;
 
   const langBtn = document.getElementById("lang-toggle");
