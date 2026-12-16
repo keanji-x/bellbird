@@ -1,4 +1,5 @@
 # 配置化打包 Bellbird Android APK 指南
+> 小米 15 v3 的历史复刻与候选量化流程见 [ModelPack 配方](../build/recipes/README.md)。
 
 **简体中文** · [English](BUILD_APK.md)
 

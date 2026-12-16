@@ -695,6 +695,7 @@ def export_calibrated_qdq_onnx(
     io_act_dtype: str | None = None,
     precision_tag: str | None = None,
     weight_bits: int = 8,
+    float_down_layers: tuple[int, ...] = (0,),
 ) -> None:
     """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocDiT V2.
 
@@ -1076,7 +1077,7 @@ def export_calibrated_qdq_onnx(
         nodes.append(helper.make_node("Mul", [silu_dq, up], [f"{p}_ffm"]))
 
         # L0 FFN injects the ~11,210 massive activation on token 2 while x_emb is ~1-4 (1000x ratio).
-        if l == 0:
+        if l in float_down_layers:
             down = float_linear(f"{p}_ffm", f"{lp}.mlp.down_proj.weight", f"{p}_down")
         else:
             ffm_dq, _, _ = qdq_act(f"{p}_ffm", f"{p}_ffm", f"{p}_ffm", ldtype)
@@ -1473,6 +1474,7 @@ def main():
         default="",
         help="Optional calibration trajectory cache (.npz); defaults to <out-dir>/_calib_v2_cache.npz",
     )
+    parser.add_argument("--float-down", default="0", help="Floating down projections for W8A16 export")
     args = parser.parse_args()
     calib_cache = args.calib_cache or os.path.join(args.out_dir, "_calib_v2_cache.npz")
 
@@ -1555,7 +1557,8 @@ def main():
     if "w8a16" in precisions:
         for bs in batch_sizes:
             p_out = os.path.join(args.out_dir, f"locdit_v2_real_b{bs}_w8a16.onnx")
-            export_calibrated_qdq_onnx(dit_ref, trace, p_out, dtype_act="uint16", batch_size=bs, precision_tag="w8a16")
+            export_calibrated_qdq_onnx(dit_ref, trace, p_out, dtype_act="uint16", batch_size=bs, precision_tag="w8a16",
+                                       float_down_layers=tuple(int(i) for i in args.float_down.split(",") if i.strip()))
             if bs == 1:
                 b1_verify_paths["W8A16"] = p_out
 

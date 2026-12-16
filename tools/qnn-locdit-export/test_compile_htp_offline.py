@@ -510,6 +510,7 @@ def _make_lm_epctx_onnx(
     embed_mode: int = 0,
     elem_type: int = 1,
     dim_param: bytes | None = None,
+    batch: int = 1,
 ) -> bytes:
     attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
     attr_ctx = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, ctx_val.encode("utf-8"))
@@ -529,7 +530,7 @@ def _make_lm_epctx_onnx(
         if dim_param is not None:
             dim2 += _pb_bytes(2, dim_param)
         dims_payload = (
-            _pb_bytes(1, _pb_int(1, 1))
+            _pb_bytes(1, _pb_int(1, batch))
             + _pb_bytes(1, _pb_int(1, 2))
             + _pb_bytes(1, dim2)
             + _pb_bytes(1, _pb_int(1, 128))
@@ -597,3 +598,94 @@ def test_bundle_manifest_extracts_lm_max_seq_and_rejects_mismatch(tmp_path: Path
         cho.build_accel_bundle_manifest(
             out_dir, cho.HEXAGON_TARGETS["v79"], jobs, "0123456789abcdef0123456789abcdef"
         )
+
+
+@pytest.mark.parametrize("suffix,batch", [("", 4), (".pf16", 4), (".b4", 1)])
+def test_lm_batch_must_match_context_name(tmp_path, suffix, batch):
+    name = "voxcpm2.res_lm" + suffix
+    ctx = tmp_path / f"{name}.ctx.onnx"
+    ctx.write_bytes(_make_lm_epctx_onnx("shared.bin", 512, batch=batch))
+    target = cho.HEXAGON_TARGETS["v79"]
+    jobs = cho.plan_migration_jobs(tmp_path, target, [name])
+    with pytest.raises(ValueError, match="k_in_0"):
+        cho.build_accel_bundle_manifest(tmp_path, target, jobs, "a" * 32)
+
+
+def test_derive_lm_b4(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    h = onnx.helper
+    src, dst = tmp_path / "lm.onnx", tmp_path / "lm.b4.onnx"
+    graph = h.make_graph(
+        [h.make_node("Reshape", ["x", "shape_out"], ["y"])], "lm",
+        [h.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 2])],
+        [h.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 2])],
+        [h.make_tensor("shape_out", onnx.TensorProto.INT64, [2], [1, 2])],
+    )
+    onnx.save(h.make_model(graph), src)
+    original = src.read_bytes()
+    cho.derive_lm_b4(src, dst)
+    assert src.read_bytes() == original
+    result = onnx.load(dst).graph
+    assert onnx.numpy_helper.to_array(result.initializer[0]).tolist() == [4, 2]
+    for value in (result.input[0], result.output[0]):
+        assert value.type.tensor_type.shape.dim[0].dim_value == 4
+    with pytest.raises(ValueError, match="batch 1"):
+        cho.derive_lm_b4(dst, src)
+
+
+def test_full_npu_b4_shared_groups(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    out = tmp_path / "graphs"
+    jobs = cho.plan_full_npu_b4(tmp_path, out)
+    assert [len(j.outputs) for j in jobs] == [3, 3, 3, 2, 2]
+    expected = []
+    for job in jobs:
+        for src in job.inputs:
+            src.touch()
+        for ctx in job.outputs:
+            expected.append((job, ctx))
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            assert opts["enable_htp_weight_sharing"] == "1"
+            assert opts["soc_model"] == "69"
+            assert ("htp_arch" in opts) == expected[0][0].is_lm
+
+    monkeypatch.setattr(cho, "check_export_receipt", lambda *_: {"test": True})
+
+    def session(path, sess_options):
+        job, ctx = expected.pop(0)
+        assert Path(path).is_file() and Path(path).stem == ctx.name.removesuffix(".ctx.onnx")
+        assert sess_options["ep.context_file_path"] == str(ctx)
+        assert sess_options["session.disable_cpu_ep_fallback"] == "1"
+        assert sess_options["ep.context_embed_mode"] == "0"
+        assert sess_options["ep.share_ep_contexts"] == "1"
+        assert sess_options.get("ep.stop_share_ep_contexts") == ("1" if ctx == job.outputs[-1] else None)
+        shared = f"{job.subgraph}.ctx_qnn.bin"
+        (out / shared).write_bytes(b"shared")
+        batch = 4 if ctx == job.outputs[-1] else 1
+        ctx.write_bytes(_make_lm_epctx_onnx(shared, 512, batch=batch)
+                        if job.is_lm else _make_epctx_onnx(0, shared))
+
+    ort = SimpleNamespace(
+        __version__="test", SessionOptions=Options, InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.4.0", "2.48.0"))
+    monkeypatch.setattr(cho, "derive_lm_b4", lambda src, dst: dst.touch())
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    assert cho.main(["--arch", "v79", "--full-npu-b4", "--in-dir", str(tmp_path),
+                     "--out-dir", str(out), "--model-fp", "a" * 32]) == 0
+    assert not expected
+    assert len(json.loads((out / "htp_manifest.json").read_text())["artifacts"]) == 18
+    bundle = json.loads((out / "accel_bundle_manifest.json").read_text())
+    names = list(cho.DEFAULT_LM_SHARDS + cho.DEFAULT_STANDALONE_GRAPHS)
+    names += [name.removesuffix(".b1") + ".b4" for name in names]
+    migration = cho.plan_migration_jobs(out, cho.HEXAGON_TARGETS["v79"], names)
+    assert bundle == cho.build_accel_bundle_manifest(out, cho.HEXAGON_TARGETS["v79"], migration, "a" * 32)
