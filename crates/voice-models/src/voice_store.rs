@@ -389,8 +389,8 @@ pub fn encode_builtin_anchor_wav(anchor: &VoiceAnchor) -> Result<Vec<u8>, TtsErr
     )
 }
 
-/// Encode a sanitized shareable WAV (strips local `voice_id`, `origin`, and `created_at_ms`;
-/// omits `transcript` unless explicitly authorized; preserves PCM zero-transcode).
+/// Encode a sanitized shareable WAV (strips local `voice_id`, `display_name`, `origin`, and
+/// `created_at_ms`; omits `transcript` unless explicitly authorized; preserves PCM zero-transcode).
 pub fn encode_shareable_anchor_wav(
     anchor: &VoiceAnchor,
     include_transcript: bool,
@@ -398,6 +398,7 @@ pub fn encode_shareable_anchor_wav(
     let mut sanitized = anchor.clone();
     sanitized.meta.schema_version = ANCHOR_SCHEMA_VERSION;
     sanitized.meta.voice_id.clear();
+    sanitized.meta.display_name = "Bellbird Voice".to_owned();
     sanitized.meta.origin = AnchorOrigin::Unknown;
     sanitized.meta.created_at_ms = 0;
     sanitized.meta.preview_text = default_preview_text_for_lang(&sanitized.meta.language_tag);
@@ -999,6 +1000,7 @@ mod tests {
         assert_eq!(pcm, a.pcm_i16);
         let meta = meta.expect("meta present");
         assert!(meta.voice_id.is_empty());
+        assert_eq!(meta.display_name, "Bellbird Voice");
         assert!(meta.transcript.is_none());
     }
 

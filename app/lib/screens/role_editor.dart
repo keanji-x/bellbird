@@ -14,7 +14,7 @@ import '../widgets/role_menu.dart';
 import '../widgets/sheet_container.dart';
 import 'role_trim.dart';
 
-enum _AttachmentAction { retrim, rerecord, replaceFile }
+enum _AttachmentAction { retrim, rerecord, replaceFile, importAnchor }
 
 class RoleEditor extends StatefulWidget {
   const RoleEditor({
@@ -171,7 +171,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     _recorder.removeListener(_onRecorderChanged);
     _recorder.dispose();
     if (_playingRaw) unawaited(widget.api.stop());
-    if (_saving) unawaited(widget.api.cancel());
+    if (_saving || _picking) unawaited(widget.api.cancel());
     if (_region case final region?) unawaited(widget.api.release(region.clip));
     unawaited(_stop());
     _name.dispose();
@@ -513,6 +513,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
               Icons.folder_open_rounded,
               _AttachmentAction.replaceFile,
             ),
+            (
+              s.importAnchorAction,
+              Icons.audio_file_outlined,
+              _AttachmentAction.importAnchor,
+            ),
           ];
           return SheetContainer(
             title: s.referenceAudioTitle,
@@ -552,6 +557,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         await _startRecording();
       case _AttachmentAction.replaceFile:
         await _import(replace: true);
+      case _AttachmentAction.importAnchor:
+        await _importAnchor();
     }
   }
 
@@ -615,6 +622,43 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       }
     } finally {
       if (clip != null && clip != _region?.clip) await widget.api.release(clip);
+      if (mounted) setState(() => _picking = false);
+    }
+  }
+
+  Future<void> _importAnchor() async {
+    if (_busyMedia) return;
+    FocusScope.of(context).unfocus();
+    _stopRaw();
+    _recorder.clearError();
+    setState(() {
+      _picking = true;
+      _error = null;
+    });
+    final old = _region;
+    try {
+      await _stop();
+      final nameHint = _name.text.trim().isEmpty ? null : _name.text.trim();
+      final imported = await widget.api.importAnchorWav(name: nameHint);
+      if (!mounted || imported == null) return;
+      setState(() {
+        _region = null;
+        _source = imported.voiceId;
+        _designed = false;
+        _designedPrompt = '';
+        if (_name.text.trim().isEmpty && imported.displayName.isNotEmpty) {
+          _name.text = imported.displayName;
+        }
+        _dirty = true;
+      });
+      if (old != null) await widget.api.release(old.clip);
+    } on PlatformException catch (e) {
+      if (mounted && e.code != 'CANCELLED') {
+        setState(() {
+          _error = AppStrings.of(context).importAnchorFailedError;
+        });
+      }
+    } finally {
       if (mounted) setState(() => _picking = false);
     }
   }
@@ -751,6 +795,22 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             icon: const Icon(Icons.attach_file_rounded, size: 19),
             label: Text(
               _picking ? s.importLoadingLabel : s.importAudioVideoLabel,
+              style: const TextStyle(fontSize: 14),
+            ),
+          ),
+          TextButton.icon(
+            key: const Key('role_import_anchor'),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              foregroundColor: color.withValues(alpha: 0.9),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            onPressed: _busyMedia || _saving ? null : _importAnchor,
+            icon: const Icon(Icons.audio_file_outlined, size: 19),
+            label: Text(
+              s.importAnchorAction,
               style: const TextStyle(fontSize: 14),
             ),
           ),

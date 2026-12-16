@@ -139,6 +139,32 @@ pub trait VoicePipeline: Send + Sync {
         Err(TtsError::UnknownVoice(voice_id.to_owned()))
     }
 
+    /// Import an external standard WAV (`PCM16 RIFF WAVE`, optional `bban` v1 chunk) as a new
+    /// local custom voice anchor (assigns a fresh `custom_*` ID, sets `origin = Imported`, and
+    /// resets `transcript.confirmed = false`).
+    fn import_anchor_wav(
+        &self,
+        _wav_bytes: &[u8],
+        _display_name_override: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
+        Err(TtsError::InvalidModel(
+            "external anchor WAV import is not supported by the active model".into(),
+        ))
+    }
+
+    /// Export a persisted custom voice as a sanitized, shareable standard WAV + `bban` v1 buffer
+    /// (strips local ID/origin/timestamp and omits `transcript` unless explicitly requested).
+    fn export_anchor_wav(
+        &self,
+        _voice_id: &str,
+        _include_transcript: bool,
+    ) -> Result<Vec<u8>, TtsError> {
+        Err(TtsError::InvalidModel(
+            "anchor WAV export is not supported by the active model".into(),
+        ))
+    }
+
     /// Whether this pipeline currently has an active, non-poisoned HTP accelerator backend.
     fn is_htp_active(&self) -> bool {
         false

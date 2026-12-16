@@ -258,6 +258,32 @@ class RoleApi {
       _media.invokeMethod<void>('release', {'clip': clip.id});
   Future<void> stop() => _media.invokeMethod<void>('stop');
   Future<void> cancel() => _media.invokeMethod<void>('cancel');
+
+  Future<({String voiceId, String displayName})?> importAnchorWav({
+    String? name,
+  }) async {
+    final data = await _media.invokeMapMethod<String, dynamic>('importAnchor', {
+      if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+    });
+    if (data == null) return null;
+    final id = data['voiceId'] as String?;
+    final displayName = data['displayName'] as String? ?? '';
+    if (id == null || id.isEmpty) throw PlatformException(code: 'IMPORT_ANCHOR');
+    return (voiceId: id, displayName: displayName);
+  }
+
+  Future<bool> exportAnchorWav(
+    String voiceId,
+    String suggestedName, {
+    bool includeTranscript = false,
+  }) async {
+    return await _media.invokeMethod<bool>('exportAnchor', {
+          'voiceId': voiceId,
+          'suggestedName': suggestedName,
+          'includeTranscript': includeTranscript,
+        }) ??
+        false;
+  }
   Future<void> cleanup() async {
     try {
       await _media.invokeMethod<void>('cleanup');

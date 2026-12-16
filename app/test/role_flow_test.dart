@@ -1076,6 +1076,34 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    'Import standard WAV anchor into a new role and export it from role menu',
+    (tester) async {
+      final roles = FakeRoles()
+        ..nextImportedAnchor = (
+          voiceId: 'custom_wav_share_1',
+          displayName: '外部分享声',
+        );
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+      await tap(tester, 'role_import_anchor');
+
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      await tap(tester, 'role_save');
+
+      expect(roles.items.last['displayName'], '外部分享声');
+      expect(roles.items.last['sourceId'], 'custom_wav_share_1');
+      final savedId = roles.items.last['id'] as String;
+
+      await tap(tester, 'voice_title_picker_trigger');
+      await tap(tester, 'manage_$savedId');
+      await tester.tap(find.text('导出标准音源 (.wav)'));
+      await tester.pumpAndSettle();
+
+      expect(roles.exportedAnchors, [('custom_wav_share_1', '外部分享声')]);
+    },
+  );
 }
 
 class _RecordingScriptRoles extends FakeRoles {

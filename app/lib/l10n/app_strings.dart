@@ -1008,6 +1008,31 @@ class AppStrings {
     es: 'Elegir otro archivo',
     zh: '更换文件',
   );
+  String get importAnchorAction => _pick(
+    en: 'Import WAV anchor',
+    es: 'Importar WAV',
+    zh: '导入标准音源',
+  );
+  String get importAnchorFailedError => _pick(
+    en: 'Invalid WAV anchor (requires mono 16-bit WAV ≤10 s).',
+    es: 'Archivo WAV no válido (WAV mono 16 bits ≤10 s).',
+    zh: '无法导入：仅支持单声道 16-bit、≤10 秒的标准 WAV 音源。',
+  );
+  String get roleActionExportAnchor => _pick(
+    en: 'Export WAV anchor',
+    es: 'Exportar WAV',
+    zh: '导出标准音源 (.wav)',
+  );
+  String get exportAnchorSuccessSnack => _pick(
+    en: 'WAV voice anchor exported.',
+    es: 'Ancla WAV exportada.',
+    zh: '标准音源 (.wav) 已导出。',
+  );
+  String get exportAnchorFailedSnack => _pick(
+    en: 'Failed to export WAV anchor.',
+    es: 'No se pudo exportar el WAV.',
+    zh: '导出标准音源失败，请稍后重试。',
+  );
   String get recordVoiceAction => _pick(
     en: 'Record voice',
     es: 'Grabar voz',

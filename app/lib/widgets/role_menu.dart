@@ -4,7 +4,7 @@ import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import 'sheet_container.dart';
 
-enum RoleAction { edit, duplicate, delete }
+enum RoleAction { edit, duplicate, exportAnchor, delete }
 
 Future<RoleAction?> showRoleMenu(
   BuildContext context,
@@ -62,6 +62,12 @@ Future<RoleAction?> showRoleMenu(
                 s.roleActionDuplicate,
                 Icons.copy_rounded,
               ),
+              if (voice.style!.source.isNotEmpty)
+                (
+                  RoleAction.exportAnchor,
+                  s.roleActionExportAnchor,
+                  Icons.ios_share_rounded,
+                ),
               (
                 RoleAction.delete,
                 s.roleActionDelete,
