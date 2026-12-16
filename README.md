@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="docs/assets/bellbird_hero.png" alt="Bellbird — On-Device Neural Voice Engine & Offline Android System TTS" width="100%">
+</p>
+
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
+</p>
+
 # Bellbird
 
 **Give every book a voice.**
@@ -8,7 +16,7 @@ Bellbird is an open-source, offline text-to-speech engine for Android. It uses V
 - **Listen in your reader.** Select Android system TTS in apps such as Reed, Legado or Moon+ Reader. Keep listening with the screen off.
 - **Create a voice.** Clone your own recording or describe the voice you want in words, such as “a warm voice reading a bedtime story at a gentle pace.”
 
-[▶ Listen to Harbor Dawn](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen) · [More voices](https://keanji-x.github.io/bellbird/en.html) · [简体中文](README.zh-CN.md)
+[▶ Listen to Harbor Dawn](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen)
 
 ## Download and install
 
