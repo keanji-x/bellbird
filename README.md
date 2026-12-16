@@ -44,24 +44,24 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 
 ## Device support and installation
 
-First installs require two APKs. For upgrades, check the [release notes](https://github.com/keanji-x/bellbird/releases/latest). Keep your existing model pack if compatible.
-
 <!-- support:start -->
-| Chipset | Model pack | Device history | Install |
-|---|---|---|---|
-| Snapdragon 8 Elite (SM8750) | Released | Xiaomi 15 | [Guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=v79) |
-| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | Released | Lenovo TB710FU · community | [Guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=v75) |
-| Snapdragon 8 Elite Gen 5 (SM8850) | Not released | Untested | — |
-| Dimensity 9400+ (MT6991) | Not released | Detection only | — |
-| Snapdragon 8 Gen 2 (SM8550) | Not released | Untested | — |
-| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | Not released | 8+ only · Redmi K60 Hybrid | — |
+[Download Qualcomm Core · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) first, then get the matching model pack. [Install guide](https://keanji-x.github.io/bellbird/download.html?lang=en)
+
+| Chipset | Device history | Model pack |
+|---|---|---|
+| Snapdragon 8 Elite (SM8750) | Xiaomi 15 | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | Lenovo TB710FU · community | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
+| Snapdragon 8 Elite Gen 5 (SM8850) | Untested | Not released |
+| Dimensity 9400+ (MT6991) | Detection only | Not released |
+| Snapdragon 8 Gen 2 (SM8550) | Untested | Not released |
+| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 8+ only · Redmi K60 Hybrid | Not released |
 <!-- support:end -->
 
-Device history covers the listed hardware and test modes only. See [community report #17](https://github.com/keanji-x/bellbird/issues/17) for the Lenovo tablet. Unsure which chipset you have? Find the detector in the [download guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=other).
+For upgrades, check the [release notes](https://github.com/keanji-x/bellbird/releases/latest). Keep your model pack if compatible. Device history covers only the listed hardware and modes. See [Lenovo tablet report #17](https://github.com/keanji-x/bellbird/issues/17).
 
 ### Quick start
 
-1. Open the guide for your chipset. Install Core first, then the model pack. The pack has no launcher icon.
+1. Install Core first, then the model pack. The pack has no launcher icon.
 2. Open Bellbird and select it as the preferred text-to-speech engine in Android settings.
 3. Choose system narration in your reader and play a book.
 

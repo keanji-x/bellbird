@@ -90,16 +90,21 @@ def catalog(data):
 
 def table(public, lang):
     zh = lang == "zh"
-    lines = ["| 芯片 | 公开模型包 | 真机记录 | 安装 |" if zh else
-             "| Chipset | Model pack | Device history | Install |", "|---|---|---|---|"]
-    for key, chip in public["chips"].items():
+    core = public["assets"]["core_qcom"]
+    guide = f"[{'安装指南' if zh else 'Install guide'}]({GUIDE}?lang={lang})"
+    app = f"[{'下载高通主程序' if zh else 'Download Qualcomm Core'} · {core['size']}]({core['downloadUrl']})"
+    intro = (f"首次安装先{app}，再下载对应的模型包。{guide}" if zh else
+             f"{app} first, then get the matching model pack. {guide}")
+    lines = [intro, "", "| 芯片 | 真机记录 | 模型包 |" if zh else
+             "| Chipset | Device history | Model pack |", "|---|---|---|"]
+    for chip in public["chips"].values():
         label = chip["name"] + " (" + " / ".join(chip["models"]) + ")"
-        action = "—"
-        status = "未发布" if zh else "Not released"
+        action = "未发布" if zh else "Not released"
         if chip["model"]:
-            status = "已发布" if zh else "Released"
-            action = f"[{'安装指南' if zh else 'Guide'}]({GUIDE}?lang={lang}&chip={key})"
-        lines.append(f"| {label} | {status} | {chip['record'][lang]} | {action} |")
+            asset = public["assets"][chip["model"]]
+            version = asset["version"].removeprefix("model-")
+            action = f"[↓ {version} · {asset['size']}]({asset['downloadUrl']})"
+        lines.append(f"| {label} | {chip['record'][lang]} | {action} |")
     return "\n".join(lines)
 
 
