@@ -58,10 +58,12 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "model": "model_v79",
+      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
       "record": {
-        "zh": "小米 15",
-        "en": "Xiaomi 15"
-      }
+        "zh": "小米 15 · 历史实测",
+        "en": "Xiaomi 15 · prior test"
+      },
+      "evidenceUrl": null
     },
     "v75": {
       "name": "Snapdragon 8 Gen 3",
@@ -71,10 +73,12 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "model": "model_v75",
+      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
       "record": {
         "zh": "联想 TB710FU · 社区",
         "en": "Lenovo TB710FU · community"
-      }
+      },
+      "evidenceUrl": "https://github.com/keanji-x/bellbird/issues/17"
     },
     "v81": {
       "name": "Snapdragon 8 Elite Gen 5",
@@ -83,10 +87,12 @@ const RELEASES = {
       ],
       "core": null,
       "model": null,
+      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
       "record": {
-        "zh": "待验证",
-        "en": "Untested"
-      }
+        "zh": "待真机验证",
+        "en": "Awaiting device tests"
+      },
+      "evidenceUrl": null
     },
     "mt6991": {
       "name": "Dimensity 9400+",
@@ -95,10 +101,12 @@ const RELEASES = {
       ],
       "core": null,
       "model": null,
+      "previewUrl": null,
       "record": {
         "zh": "仅识别",
         "en": "Detection only"
-      }
+      },
+      "evidenceUrl": null
     },
     "v73": {
       "name": "Snapdragon 8 Gen 2",
@@ -107,10 +115,12 @@ const RELEASES = {
       ],
       "core": null,
       "model": null,
+      "previewUrl": null,
       "record": {
         "zh": "待验证",
         "en": "Untested"
-      }
+      },
+      "evidenceUrl": null
     },
     "v69": {
       "name": "Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1",
@@ -120,10 +130,12 @@ const RELEASES = {
       ],
       "core": null,
       "model": null,
+      "previewUrl": null,
       "record": {
         "zh": "仅 8+ · 红米 K60 Hybrid",
         "en": "8+ only · Redmi K60 Hybrid"
-      }
+      },
+      "evidenceUrl": null
     }
   }
 };

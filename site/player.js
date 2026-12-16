@@ -1018,7 +1018,7 @@ if (en) {
   $("#download p").textContent =
     "Android · ARM64 · VoxCPM2 2.0B (48 kHz) On-Device NPU";
   $("#download ol").innerHTML =
-    "<li>Install Core, then the matching model pack. The pack has no launcher icon.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
+    "<li>For stable releases, install Core first, then the matching model pack. For previews, follow the preview notes and keep both packages on the same channel.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
   $("#download small").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
   $("#download .primary").textContent = "Identify your chipset ↗";
@@ -1209,14 +1209,32 @@ for (const [id, chip] of Object.entries(RELEASES.chips)) {
   const lang = en ? "en" : "zh";
   const row = support.tBodies[0].insertRow();
   row.insertCell().textContent = chip.name;
-  row.insertCell().textContent = chip.record[lang];
+  const stable = chip.core && chip.model;
+  const record = row.insertCell();
+  if (chip.evidenceUrl) {
+    const evidence = document.createElement("a");
+    evidence.href = chip.evidenceUrl;
+    evidence.textContent = chip.record[lang];
+    record.append(evidence);
+  } else {
+    record.textContent = chip.record[lang];
+  }
   const pack = row.insertCell();
-  if (chip.model) {
+  if (stable) {
     const link = document.createElement("a");
     link.href = `download.html?lang=${lang}&chip=${id}`;
-    link.textContent = en ? "Get ↗" : "下载 ↗";
+    link.textContent = en ? "Stable ↗" : "稳定版 ↗";
     pack.append(link);
-  } else {
+  }
+  if (chip.previewUrl) {
+    const notes = document.createElement("a");
+    notes.href = chip.previewUrl;
+    notes.textContent = stable
+      ? (en ? "Preview ↗" : "测试说明 ↗")
+      : (en ? "Preview only ↗" : "仅测试版 ↗");
+    if (stable) pack.append(document.createElement("br"));
+    pack.append(notes);
+  } else if (!stable) {
     pack.textContent = en ? "Unreleased" : "未发布";
   }
 }

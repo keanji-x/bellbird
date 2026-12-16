@@ -1,5 +1,5 @@
 {
-  "assets": {
+  "stable": {
     "core_qcom": {
       "tag": "v0.2.2",
       "file": "bellbird-v0.2.2-qcom-arm64.apk",
@@ -25,15 +25,39 @@
       "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d"
     }
   },
+  "preview": {
+    "core_qcom": {
+      "tag": "v0.3.0-rc.1",
+      "file": "bellbird-v0.3.0-rc.1-qcom-arm64.apk",
+      "bytes": 44529720,
+      "sha256": "85377af50f25a4bf39e6029bffd8155115b588c17f1040bda018de2f9408a0ec"
+    },
+    "model_v79": {
+      "tag": "model-v4-rc.1",
+      "file": "bellbird-model-v4-rc.1-sd8elite-v79.apk",
+      "bytes": 1621551193,
+      "sha256": "a208be629df67c0e6a887ecd1c46e6002e17eedfd88f28876986635ca1257423"
+    },
+    "model_v81": {
+      "tag": "model-v4-rc.1",
+      "file": "bellbird-model-v4-rc.1-sd8eliteg5-v81.apk",
+      "bytes": 1623087193,
+      "sha256": "9dd9ec630a3a9df8966e24484e98ad3586cee61fdde59492027212304304c28a"
+    },
+    "model_v75": {
+      "tag": "model-v4-rc.1",
+      "file": "bellbird-model-v4-rc.1-sd8gen3-v75.apk",
+      "bytes": 1622505561,
+      "sha256": "edc25bb4143e99baa09b1b0c2bb5ede56f9b861c5a553130e02e5e6cae946aa0"
+    }
+  },
   "devices": [
     {
       "soc": "sm8750",
       "record": {
-        "zh": "小米 15",
-        "en": "Xiaomi 15"
-      },
-      "core": "core_qcom",
-      "model": "model_v79"
+        "zh": "小米 15 · 历史实测",
+        "en": "Xiaomi 15 · prior test"
+      }
     },
     {
       "soc": "sm8650",
@@ -41,14 +65,13 @@
         "zh": "联想 TB710FU · 社区",
         "en": "Lenovo TB710FU · community"
       },
-      "core": "core_qcom",
-      "model": "model_v75"
+      "issue": 17
     },
     {
       "soc": "sm8850",
       "record": {
-        "zh": "待验证",
-        "en": "Untested"
+        "zh": "待真机验证",
+        "en": "Awaiting device tests"
       }
     },
     {
@@ -75,5 +98,13 @@
         "sm8450"
       ]
     }
-  ]
+  ],
+  "notes": {
+    "v0.2.2": "新增 5 秒设备自检、诊断报告和西班牙语界面。已有匹配模型包的用户只需更新主程序。\n\nAdds a five-second self-check, diagnostic reports and Spanish UI. Keep your existing compatible model pack.",
+    "model-v1": "VoxCPM2 2.0B 离线语音模型。安装后没有桌面图标，打开 Bellbird 即可加载。\n\nOffline VoxCPM2 2.0B data. Open Bellbird to load the pack. It has no launcher icon.",
+    "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
+    "v0.3.0-rc.1": "测试朗读流水线和单路、四路合成调度，连续播放和功耗仍待实测。\n\nTests streaming and batch scheduling. Continuous playback and power use have not been verified.",
+    "model-v4-rc.1": "测试 VoxCPM2 混合精度模型与 KV 512。模型包没有桌面图标。\n\nTests mixed-precision VoxCPM2 with KV 512. The pack has no launcher icon."
+  },
+  "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified."
 }
