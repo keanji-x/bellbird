@@ -7,6 +7,7 @@ const RELEASES = {
       "status": "available",
       "version": "v0.2.2",
       "fileName": "bellbird-v0.2.2-qcom-arm64.apk",
+      "bytes": 44436632,
       "size": "42.38 MiB",
       "sha256": "a0340ecf978b4ed89f76c1d106e9755087b9bbdbe14f81beaccf5c2856eaea62",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk",
@@ -19,6 +20,7 @@ const RELEASES = {
       "status": "available",
       "version": "model-v1",
       "fileName": "bellbird-model-v1-sd8elite-v79.apk",
+      "bytes": 1681376732,
       "size": "1.57 GiB",
       "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk",
@@ -31,6 +33,7 @@ const RELEASES = {
       "status": "available",
       "version": "model-v1",
       "fileName": "bellbird-model-v1-sd8gen3-v75.apk",
+      "bytes": 1613333980,
       "size": "1.50 GiB",
       "sha256": "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk",
@@ -43,6 +46,7 @@ const RELEASES = {
       "status": "available",
       "version": "detect-v0.2.0",
       "fileName": "Bellbird-Detect.apk",
+      "bytes": 2681611,
       "size": "2.56 MiB",
       "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk",
@@ -59,9 +63,11 @@ const RELEASES = {
       "core": "core_qcom",
       "model": "model_v79",
       "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
+      "unsupported": false,
+      "verifiedDevice": true,
       "record": {
-        "zh": "小米 15 · 历史实测",
-        "en": "Xiaomi 15 · prior test"
+        "zh": "小米 15",
+        "en": "Xiaomi 15"
       },
       "evidenceUrl": null
     },
@@ -74,9 +80,11 @@ const RELEASES = {
       "core": "core_qcom",
       "model": "model_v75",
       "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
+      "unsupported": false,
+      "verifiedDevice": false,
       "record": {
-        "zh": "联想 TB710FU · 社区",
-        "en": "Lenovo TB710FU · community"
+        "zh": "联想 TB710FU",
+        "en": "Lenovo TB710FU"
       },
       "evidenceUrl": "https://github.com/keanji-x/bellbird/issues/17"
     },
@@ -88,9 +96,11 @@ const RELEASES = {
       "core": null,
       "model": null,
       "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
+      "unsupported": false,
+      "verifiedDevice": false,
       "record": {
-        "zh": "待真机验证",
-        "en": "Awaiting device tests"
+        "zh": "",
+        "en": ""
       },
       "evidenceUrl": null
     },
@@ -102,9 +112,11 @@ const RELEASES = {
       "core": null,
       "model": null,
       "previewUrl": null,
+      "unsupported": true,
+      "verifiedDevice": false,
       "record": {
-        "zh": "仅识别",
-        "en": "Detection only"
+        "zh": "",
+        "en": ""
       },
       "evidenceUrl": null
     },
@@ -116,9 +128,11 @@ const RELEASES = {
       "core": null,
       "model": null,
       "previewUrl": null,
+      "unsupported": true,
+      "verifiedDevice": false,
       "record": {
-        "zh": "待验证",
-        "en": "Untested"
+        "zh": "",
+        "en": ""
       },
       "evidenceUrl": null
     },
@@ -131,11 +145,17 @@ const RELEASES = {
       "core": null,
       "model": null,
       "previewUrl": null,
+      "unsupported": true,
+      "verifiedDevice": false,
       "record": {
-        "zh": "仅 8+ · 红米 K60 Hybrid",
-        "en": "8+ only · Redmi K60 Hybrid"
+        "zh": "",
+        "en": ""
       },
       "evidenceUrl": null
     }
+  },
+  "scope": {
+    "zh": "仅支持下表列出的骁龙芯片，从小米 14 同代的骁龙 8 Gen 3 起。骁龙 8 Gen 2 及更早型号不支持。",
+    "en": "Only the listed Snapdragon chips are supported, starting with 8 Gen 3 (Xiaomi 14 generation). Snapdragon 8 Gen 2 and earlier are unsupported."
   }
 };

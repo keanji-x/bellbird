@@ -55,7 +55,7 @@ def package(key, asset, preview):
     if type(size) is not int or size <= 0 or not re.fullmatch("[a-f0-9]{64}", asset["sha256"]):
         raise ValueError(f"Invalid metadata: {key}")
     url = f"{BASE}/download/{tag}/"
-    return dict(id=key, kind=kind, status="available", version=tag, fileName=name,
+    return dict(id=key, kind=kind, status="available", version=tag, fileName=name, bytes=size,
                 size=f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.2f} MiB",
                 sha256=asset["sha256"], downloadUrl=url + name, sha256Url=url + checksum(asset),
                 releaseUrl=f"{BASE}/tag/{tag}")
@@ -101,28 +101,47 @@ def catalog(data):
         if key in chips:
             raise ValueError(f"Duplicate download route: {key}")
         model = "model_" + key
-        if (model in stable or model in preview) and any(
-            s["status"] == "detect_only" or s["vendor"] != "qualcomm" for s in group
+        unsupported = row.get("unsupported", False)
+        if type(unsupported) is not bool:
+            raise ValueError(f"Invalid support flag: {key}")
+        if (model in stable or model in preview) and (
+            unsupported or any(s["status"] == "detect_only" or s["vendor"] != "qualcomm" for s in group)
         ):
             raise ValueError(f"Unsupported route: {key}")
+        device = row.get("device", {})
+        verified = device.get("verified", False)
+        if type(verified) is not bool or (verified and soc["status"] != "verified"):
+            raise ValueError(f"Invalid device verification: {key}")
+        if device and (unsupported or not all(device.get(lang) for lang in ("zh", "en"))):
+            raise ValueError(f"Invalid device record: {key}")
         chips[key] = dict(
             name=" / ".join(s["marketing_name"] for s in group),
             models=[token for s in group for token in s["model_tokens"]],
             core="core_qcom" if model in stable else None,
             model=model if model in stable else None,
             previewUrl=preview.get(model, {}).get("releaseUrl"),
-            record=row["record"],
-            evidenceUrl=f"https://github.com/{REPO}/issues/{row['issue']}" if row.get("issue") else None,
+            unsupported=unsupported,
+            verifiedDevice=verified,
+            record={lang: device.get(lang, "") for lang in ("zh", "en")},
+            evidenceUrl=f"https://github.com/{REPO}/issues/{device['issue']}" if device.get("issue") else None,
         )
     known = {"detect", "core_qcom"} | {"model_" + k for k in chips}
     if (stable.keys() | preview.keys()) - known:
         raise ValueError("Unreferenced model pack")
     # Do not expose preview APKs as installable assets on the stable download page.
-    return dict(assets=stable, chips=chips), preview
+    return dict(assets=stable, chips=chips, scope=data["scope"]), preview
 
 
 def history(chip, lang):
-    note = chip["record"][lang] if lang else " / ".join(chip["record"][k] for k in ("zh", "en"))
+    record = chip["record"]
+    if lang:
+        note = record[lang] + (" ✓" if chip["verifiedDevice"] else "")
+    elif chip["verifiedDevice"]:
+        note = f"{record['zh']} · 历史实测 / {record['en']} · prior test"
+    elif chip["evidenceUrl"]:
+        note = f"{record['zh']} · 社区 / {record['en']} · community"
+    else:
+        note = " / ".join(filter(None, record.values()))
     if chip["evidenceUrl"]:
         return f"[{note}]({chip['evidenceUrl']})"
     return note
@@ -132,31 +151,42 @@ def label(chip):
     return chip["name"] + " (" + " / ".join(chip["models"]) + ")"
 
 
-def table(public, lang):
+def download(asset):
+    if not asset:
+        return ""
+    size = asset["bytes"]
+    amount = f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.2f} MB"
+    version = asset["version"].removeprefix("model-")
+    return f"[↓ {version} · {amount}]({asset['downloadUrl']})"
+
+
+def table(public, lang, preview):
     zh = lang == "zh"
-    core = public["assets"]["core_qcom"]
+    stable = public["assets"]
+    channels = [stable] + ([preview] if preview else [])
     guide = f"[{'安装指南' if zh else 'Install guide'}]({GUIDE}?lang={lang})"
-    app = f"[{'下载高通主程序' if zh else 'Download Qualcomm Core'} · {core['size']}]({core['downloadUrl']})"
-    intro = (f"稳定版先{app}，再下载对应的模型包。{guide}" if zh else
-             f"Stable release · {app} first, then get the matching model pack. {guide}")
-    lines = [intro, "", "| 芯片 | 真机记录 | 模型包 |" if zh else
-             "| Chipset | Device history | Model pack |", "|---|---|---|"]
-    for chip in public["chips"].values():
-        action = "未发布" if zh else "Not released"
-        if chip["model"]:
-            asset = public["assets"][chip["model"]]
-            version = asset["version"].removeprefix("model-")
-            action = f"[↓ {version} · {asset['size']}]({asset['downloadUrl']})"
-        elif chip["previewUrl"]:
-            action = f"[{'仅测试版' if zh else 'Preview only'}]({chip['previewUrl']})"
-        lines.append(f"| {label(chip)} | {history(chip, lang)} | {action} |")
-    previews = sorted({chip["previewUrl"] for chip in public["chips"].values() if chip["previewUrl"]})
-    if previews:
-        links = " · ".join(f"[{url.split('/')[-1]}]({url})" for url in previews)
-        lines += ["", ("测试版请按说明配套安装，勿与稳定版混装。" if zh else
-                       "Use preview packs only with their matching preview Core. ") + links]
-    stable_notes = "稳定版更新说明" if zh else "Stable upgrade notes"
-    lines += ["", f"[{stable_notes}]({core['releaseUrl']})"]
+    intro = ("先下载主程序，再从同一列选一个模型包。" if zh else
+             "Download Core and one matching pack from the same column.")
+    if preview:
+        intro += "测试版可能无法直接降级。" if zh else " Preview upgrades may prevent downgrade."
+    headings = ["下载", "实测机型"] if zh else ["Download", "Device history"]
+    for channel, title in zip(channels, ["稳定版", "测试版"] if zh else ["Stable", "Preview"]):
+        headings.append(f"[{title}]({channel['core_qcom']['releaseUrl']})")
+    lines = [public["scope"][lang], "", f"{intro} {guide}", "",
+             "| " + " | ".join(headings) + " |", "|" + "---|" * len(headings)]
+
+    def add_row(title, key, record=""):
+        cells = [download(channel.get(key)) for channel in channels]
+        lines.append("| " + " | ".join([title, record, *cells]) + " |")
+
+    add_row("高通主程序" if zh else "Qualcomm Core", "core_qcom")
+    for key, chip in sorted(public["chips"].items()):
+        if chip["model"] or chip["previewUrl"]:
+            add_row(label(chip), "model_" + key, history(chip, lang))
+    lines += ["", ("✓ 仅表示该机型有历史验证记录。"
+                  if zh else "✓ marks a previously verified device.")]
+    if preview:
+        lines[-1] += "测试版均待真机验证。" if zh else " All preview builds await device testing."
     return "\n".join(lines)
 
 
@@ -236,7 +266,7 @@ def main():
         path = ROOT / name
         before, after = path.read_text().split(START)
         _, after = after.split(END)
-        outputs[path] = before + START + "\n" + table(public, lang) + "\n" + END + after
+        outputs[path] = before + START + "\n" + table(public, lang, preview) + "\n" + END + after
     for path, content in outputs.items():
         if args.check:
             if not path.exists() or path.read_text() != content:

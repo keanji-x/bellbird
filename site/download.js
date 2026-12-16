@@ -38,6 +38,7 @@ const COPY = {
     previewOnly: "仅测试版 · 待真机验证",
     previewNotes: "查看测试说明 ↗",
     previewWarning: "请按说明配套安装测试版主程序与模型包，勿与稳定版混装。回退可能需要卸载。",
+    unsupported: "不支持此芯片。请勿安装其他芯片的模型包。",
     missing: "该芯片暂无匹配的公开安装组合。请勿安装其他芯片的模型包。",
     detect: "不确定芯片型号？可用 Bellbird-Detect 在本机查看。",
     pkgCopy: {
@@ -126,6 +127,7 @@ const COPY = {
     previewOnly: "Preview only · Device testing pending",
     previewNotes: "Preview notes ↗",
     previewWarning: "Use the matching preview Core and ModelPack together. Do not mix with stable packages. Downgrading may require uninstalling.",
+    unsupported: "This chipset is unsupported. Do not install a ModelPack for another chipset.",
     missing:
       "No matching public package pair is available. Avoid installing a ModelPack for another chipset.",
     detect: "Unsure of your chipset? Check it locally with Bellbird-Detect.",
@@ -339,9 +341,14 @@ function renderPackageCard(pkg, t) {
 
 function renderPackages(t) {
   const container = document.getElementById("pkg-stage");
-  const pair = packagePair(state.chip);
-  const previewUrl = RELEASES.chips[state.chip]?.previewUrl;
+  const chip = RELEASES.chips[state.chip];
   container.replaceChildren();
+  if (chip?.unsupported) {
+    container.append(el("div", { className: "dl-notice", text: `${chip.name} · ${t.unsupported}` }));
+    return;
+  }
+  const pair = packagePair(state.chip);
+  const previewUrl = chip?.previewUrl;
   if (state.chip !== "other") {
     const status = pair ? t.ready : previewUrl ? t.previewOnly : t.missing;
     container.append(el("div", { className: "dl-notice", text: status }));
@@ -370,7 +377,8 @@ function renderGuideSteps(t) {
 
   const ready = Boolean(packagePair(state.chip));
   const guide = list.closest("section");
-  guide.hidden = !ready && Boolean(RELEASES.chips[state.chip]?.previewUrl);
+  const chip = RELEASES.chips[state.chip];
+  guide.hidden = Boolean(chip?.unsupported || (!ready && chip?.previewUrl));
   if (guide.hidden) return;
   const items = ready ? t.split : t.check;
   sub.textContent = ready ? t.step3SubReady : t.step3SubOther;
@@ -410,18 +418,23 @@ function renderChipSelector(t) {
   document.getElementById("step1-title").textContent = t.step1Title;
   const detail = document.getElementById("chip-detail");
   detail.textContent = selected ? selected.models.join(" / ") : t.detect;
-  if (selected && (!selected.previewUrl || packagePair(state.chip))) {
-    const text = selected.record[state.lang];
+  if (selected?.record[state.lang] && !selected.unsupported) {
+    const text = selected.record[state.lang] + (selected.verifiedDevice ? " ✓" : "");
     detail.append(" · ", selected.evidenceUrl
       ? el("a", { className: "preview-link", href: selected.evidenceUrl, text })
       : text);
   }
-  if (picker.lang === state.lang) return;
+  if (picker.lang === state.lang && !picker.querySelector("option[hidden]")) return;
   picker.lang = state.lang;
   picker.replaceChildren(new Option(t.other, "other"));
   for (const [id, chip] of Object.entries(RELEASES.chips)) {
+    const listed = !chip.unsupported && (chip.core || chip.previewUrl);
+    if (!listed && id !== state.chip) continue;
     const label = chip.name.replaceAll(" / Snapdragon ", " / ");
-    picker.add(new Option(label, id));
+    const option = new Option(label, id);
+    // Keep the deep link visible in the closed control only.
+    option.hidden = option.disabled = !listed;
+    picker.add(option);
   }
   picker.value = state.chip;
 }
@@ -480,6 +493,7 @@ function renderAll() {
 
   document.getElementById("footer-license").textContent = t.footerLicense;
 
+  document.getElementById("release-scope").textContent = RELEASES.scope?.[state.lang] || "";
   renderChipSelector(t);
   renderPackages(t);
   renderGuideSteps(t);

@@ -1201,12 +1201,14 @@ document.onkeydown = (e) => {
   }
 };
 const support = $("#support");
+const lang = en ? "en" : "zh";
+$("#release-scope").textContent = RELEASES.scope?.[lang] || "";
 if (en) {
   const labels = ["Chipset", "Device history", "Model pack"];
   support.querySelectorAll("th").forEach((th, i) => (th.textContent = labels[i]));
 }
 for (const [id, chip] of Object.entries(RELEASES.chips)) {
-  const lang = en ? "en" : "zh";
+  if (chip.unsupported || (!chip.core && !chip.previewUrl)) continue;
   const row = support.tBodies[0].insertRow();
   row.insertCell().textContent = chip.name;
   const stable = chip.core && chip.model;
@@ -1219,6 +1221,7 @@ for (const [id, chip] of Object.entries(RELEASES.chips)) {
   } else {
     record.textContent = chip.record[lang];
   }
+  if (chip.verifiedDevice) record.append(" ✓");
   const pack = row.insertCell();
   if (stable) {
     const link = document.createElement("a");

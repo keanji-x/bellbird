@@ -13,18 +13,24 @@ def manifest():
 def test_routes(manifest):
     public, preview = catalog(manifest)
     for lang in ("zh", "en"):
-        text = table(public, lang)
+        text = table(public, lang, preview)
         assert text.count(GUIDE) == 1
         assert text.count(public["assets"]["core_qcom"]["downloadUrl"]) == 1
-        for chip in public["chips"].values():
-            row, = [line for line in text.splitlines() if line.startswith("| " + chip["name"] + " (")]
-            if chip["model"]:
-                assert public["assets"][chip["model"]]["downloadUrl"] in row
-            elif chip["previewUrl"]:
-                assert chip["previewUrl"] in row
-            else:
-                assert "/download/" not in row
-        assert all(asset["downloadUrl"] not in text for asset in preview.values())
+        for key, chip in public["chips"].items():
+            rows = [line for line in text.splitlines() if line.startswith("| " + chip["name"] + " (")]
+            if chip["unsupported"]:
+                assert not rows
+                continue
+            row, = rows
+            for cell, channel in zip(row.split("|")[3:5], [public["assets"], preview]):
+                asset = channel.get("model_" + key)
+                if asset:
+                    assert asset["downloadUrl"] in cell
+                    assert f"{asset['bytes'] / 1e9:.2f} GB" in cell
+                else:
+                    assert not cell.strip()
+        assert text.count(" MB]") == 2
+        assert text.count(preview["core_qcom"]["downloadUrl"]) == 1
 
 
 def test_duplicate_route(manifest):
@@ -89,6 +95,7 @@ def test_no_preview(manifest):
     public, preview = catalog(manifest)
     assert not public["chips"]["v81"]["previewUrl"]
     assert len(render_notes(manifest, public, preview)) == 3
+    assert "rc.1" not in table(public, "en", preview)
 
 
 def test_refresh_rejects_wrong_channel(manifest):
@@ -110,10 +117,10 @@ def test_active_channel_does_not_rewrite_partial_history(manifest):
 def test_upgrade_links_are_versioned(manifest):
     public, preview = catalog(manifest)
     for lang in ("zh", "en"):
-        text = table(public, lang)
+        text = table(public, lang, preview)
         assert "/latest" not in text
         assert public["assets"]["core_qcom"]["releaseUrl"] in text
-        assert preview["model_v81"]["releaseUrl"] in text
+        assert preview["core_qcom"]["releaseUrl"] in text
 
 
 def test_frozen_history_keeps_download_without_regenerating_notes(manifest):
@@ -123,3 +130,31 @@ def test_frozen_history_keeps_download_without_regenerating_notes(manifest):
     docs = render_notes(manifest, public, preview)
     assert "model-v1" not in docs
     assert public["assets"]["model_v79"]["downloadUrl"] in docs["v0.2.2"]["body"]
+
+
+def test_verified_device_is_explicit(manifest):
+    public, preview = catalog(manifest)
+    for lang, phone in [("en", "Xiaomi 15"), ("zh", "小米 15")]:
+        rows = [line for line in table(public, lang, preview).splitlines() if line.startswith("|")]
+        assert [r.split("|")[2].strip() for r in rows if "✓" in r] == [phone + " ✓"]
+        assert "issues/17" in next(r for r in rows if "SM8650" in r)
+        assert not next(r for r in rows if "SM8850" in r).split("|")[2].strip()
+    del manifest["devices"][0]["device"]
+    assert not catalog(manifest)[0]["chips"]["v79"]["verifiedDevice"]
+
+
+def test_unsupported_is_not_downloadable(manifest):
+    public, _ = catalog(manifest)
+    for key in ("v69", "v73", "mt6991"):
+        chip = public["chips"][key]
+        assert chip["unsupported"] and not any(chip[k] for k in ("core", "model", "previewUrl"))
+    manifest["devices"][0]["unsupported"] = True
+    with pytest.raises(ValueError, match="Unsupported"):
+        catalog(manifest)
+
+
+@pytest.mark.parametrize("value", [True, 1, "true"])
+def test_community_report_cannot_promote_chip(manifest, value):
+    manifest["devices"][1]["device"]["verified"] = value
+    with pytest.raises(ValueError, match="verification"):
+        catalog(manifest)

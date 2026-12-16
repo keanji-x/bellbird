@@ -45,23 +45,19 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 ## Device support and installation
 
 <!-- support:start -->
-Stable release · [Download Qualcomm Core · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) first, then get the matching model pack. [Install guide](https://keanji-x.github.io/bellbird/download.html?lang=en)
+Only the listed Snapdragon chips are supported, starting with 8 Gen 3 (Xiaomi 14 generation). Snapdragon 8 Gen 2 and earlier are unsupported.
 
-| Chipset | Device history | Model pack |
-|---|---|---|
-| Snapdragon 8 Elite (SM8750) | Xiaomi 15 · prior test | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
-| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | [Lenovo TB710FU · community](https://github.com/keanji-x/bellbird/issues/17) | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
-| Snapdragon 8 Elite Gen 5 (SM8850) | Awaiting device tests | [Preview only](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1) |
-| Dimensity 9400+ (MT6991) | Detection only | Not released |
-| Snapdragon 8 Gen 2 (SM8550) | Untested | Not released |
-| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 8+ only · Redmi K60 Hybrid | Not released |
+Download Core and one matching pack from the same column. Preview upgrades may prevent downgrade. [Install guide](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
-Use preview packs only with their matching preview Core. [model-v4-rc.1](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1)
+| Download | Device history | [Stable](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2) | [Preview](https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.1) |
+|---|---|---|---|
+| Qualcomm Core |  | [↓ v0.2.2 · 44.44 MB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) | [↓ v0.3.0-rc.1 · 44.53 MB](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | [Lenovo TB710FU](https://github.com/keanji-x/bellbird/issues/17) | [↓ v1 · 1.61 GB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk) |
+| Snapdragon 8 Elite (SM8750) | Xiaomi 15 ✓ | [↓ v1 · 1.68 GB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk) |
+| Snapdragon 8 Elite Gen 5 (SM8850) |  |  | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk) |
 
-[Stable upgrade notes](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2)
+✓ marks a previously verified device. All preview builds await device testing.
 <!-- support:end -->
-
-Device history covers only the listed hardware and modes.
 
 ### Quick start
 

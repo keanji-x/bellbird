@@ -33,8 +33,11 @@ Previews require an explicit `-rc.N` tag and GitHub prerelease status. Never sel
 by the latest tag alone. Keep unchanged model tags when updating Core.
 
 Use [registry IDs](../crates/voice-hal/soc_registry.toml) for devices. Group IDs with
-`also` only when the same recommendation applies. The bilingual record describes device
-history. Link a public test report with `issue`. A prior test does not certify a new pair.
+`also` only when the same recommendation applies. Use `device.zh` and `device.en` for the exact tested device. Set `device.verified`
+only for confirmed hardware with a verified registry entry. A community `device.issue`
+alone does not earn a checkmark. Omit `device` to leave the cell blank. A prior test
+does not certify a new pair. Mark retired routes `unsupported: true` to keep old links
+informative without recommending a package. README sizes use decimal MB and GB.
 Previews link to matching instructions and never replace stable APK links.
 
 Write a short bilingual summary per active tag in `notes`. Include any shared preview

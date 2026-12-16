@@ -43,23 +43,19 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 ## 设备支持与安装
 
 <!-- support:start -->
-稳定版先[下载高通主程序 · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk)，再下载对应的模型包。[安装指南](https://keanji-x.github.io/bellbird/download.html?lang=zh)
+仅支持下表列出的骁龙芯片，从小米 14 同代的骁龙 8 Gen 3 起。骁龙 8 Gen 2 及更早型号不支持。
 
-| 芯片 | 真机记录 | 模型包 |
-|---|---|---|
-| Snapdragon 8 Elite (SM8750) | 小米 15 · 历史实测 | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
-| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | [联想 TB710FU · 社区](https://github.com/keanji-x/bellbird/issues/17) | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
-| Snapdragon 8 Elite Gen 5 (SM8850) | 待真机验证 | [仅测试版](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1) |
-| Dimensity 9400+ (MT6991) | 仅识别 | 未发布 |
-| Snapdragon 8 Gen 2 (SM8550) | 待验证 | 未发布 |
-| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 仅 8+ · 红米 K60 Hybrid | 未发布 |
+先下载主程序，再从同一列选一个模型包。测试版可能无法直接降级。 [安装指南](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
-测试版请按说明配套安装，勿与稳定版混装。[model-v4-rc.1](https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1)
+| 下载 | 实测机型 | [稳定版](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2) | [测试版](https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.1) |
+|---|---|---|---|
+| 高通主程序 |  | [↓ v0.2.2 · 44.44 MB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk) | [↓ v0.3.0-rc.1 · 44.53 MB](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | [联想 TB710FU](https://github.com/keanji-x/bellbird/issues/17) | [↓ v1 · 1.61 GB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk) |
+| Snapdragon 8 Elite (SM8750) | 小米 15 ✓ | [↓ v1 · 1.68 GB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk) |
+| Snapdragon 8 Elite Gen 5 (SM8850) |  |  | [↓ v4-rc.1 · 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk) |
 
-[稳定版更新说明](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2)
+✓ 仅表示该机型有历史验证记录。测试版均待真机验证。
 <!-- support:end -->
-
-真机记录仅覆盖列出的机型和测试模式。
 
 ### 快速开始
 
