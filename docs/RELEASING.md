@@ -25,7 +25,7 @@ Track Android version codes per package, independently of recipe IDs and release
    If an upgrade is faulty, withdraw the recommendation and ship a fixed build with a higher
    version code. Android users may be unable to install an older build in place.
 
-## One catalog, two channels
+## One download set
 
 Edit [release-manifest.json](../build/release-manifest.json). Each channel pairs its own
 `core_qcom` with one `model_vNN` per supported architecture. Only stable includes Detect.
@@ -35,10 +35,16 @@ by the latest tag alone. Keep unchanged model tags when updating Core.
 Use [registry IDs](../crates/voice-hal/soc_registry.toml) for devices. Group IDs with
 `also` only when the same recommendation applies. Use `device.zh` and `device.en` for the exact tested device. Set `device.verified`
 only for confirmed hardware with a verified registry entry. A community `device.issue`
-alone does not earn a checkmark. Omit `device` to leave the cell blank. A prior test
+alone is a community report, not a project test. Omit `device` to leave the cell blank. A prior test
 does not certify a new pair. Mark retired routes `unsupported: true` to keep old links
 informative without recommending a package. README sizes use decimal MB and GB.
-Previews link to matching instructions and never replace stable APK links.
+Set `downloads` to the single set shown by both READMEs and the website. A preview
+selection does not change GitHub Latest or verify a device. The release pages continue
+to use their own matched files. Keep the upgrade warning and pending-test notice.
+
+[Phone search](../build/phones.json) maps exact models and series variants to registry IDs.
+Add aliases, a specification link, and an icon under `site/icons`. Split variants across
+entries when chipsets differ. Regenerate releases.js with the catalog command below.
 
 Write a short bilingual summary per active tag in `notes`. Include any shared preview
 limitations in `preview_warning`. Keep historical tags outside the active catalog when

@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="按安卓手机芯片查看 Bellbird 离线朗读安装包和检测方法。"
+      content="按手机型号或芯片下载 Bellbird 主程序和模型包。"
     />
     <meta property="og:site_name" content="Bellbird" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Bellbird · 选芯片下载引导" />
+    <meta property="og:title" content="Bellbird · 安装指南" />
     <meta
       property="og:description"
-      content="按手机芯片三步匹配 Bellbird 离线 AI 听书安装包（VoxCPM2 2.0B · 48 kHz 端侧 NPU）。"
+      content="按手机型号或芯片三步匹配 Bellbird 离线 AI 听书安装包（VoxCPM2 2.0B · 48 kHz 端侧 NPU）。"
     />
     <meta
       property="og:url"
@@ -23,9 +23,9 @@
       content="https://keanji-x.github.io/bellbird/social/zh.jpg"
     />
     <meta name="twitter:card" content="summary_large_image" />
-    <title>Bellbird · 选芯片下载引导</title>
+    <title>Bellbird · 安装指南</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=7" />
+    <link rel="stylesheet" href="download.css?v=8" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -50,6 +50,7 @@
       <nav class="dl-nav" aria-label="Primary">
         <a
           id="nav-listen"
+          aria-label="试听样片"
           class="dl-nav-link"
           href="./index.html?track=0#listen"
         >
@@ -86,87 +87,101 @@
     </header>
 
     <main class="dl-main">
-      <div class="chip-field">
-        <h1>
-          <svg class="chip-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <h1>安装 Bellbird</h1>
+      <section>
+        <svg aria-hidden="true" width="0" height="0" style="position: absolute">
+          <symbol id="soc" viewBox="0 0 24 24">
             <rect x="5" y="5" width="14" height="14" rx="3" />
             <rect x="9" y="9" width="6" height="6" rx="1" />
             <path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" />
+          </symbol>
+        </svg>
+        <div class="step-head">
+          <h2>
+            <span class="number">01</span
+            ><label for="chip" id="prompt">选择手机型号</label>
+          </h2>
+          <button id="switch" type="button">按芯片选</button>
+        </div>
+        <div class="pick">
+          <img id="phone" alt="" width="23" height="23" hidden />
+          <svg id="silicon" hidden aria-hidden="true"><use href="#soc" /></svg>
+          <svg id="glass" aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="10" cy="10" r="6.5" />
+            <path d="m15 15 6 6" />
           </svg>
-          <label for="chip-picker" id="step1-title">选择手机芯片</label>
-        </h1>
-        <p id="release-scope" class="step-sub"></p>
-        <div class="chip-control">
-          <select id="chip-picker" aria-describedby="release-scope chip-detail"></select>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
+          <input
+            id="chip"
+            type="text"
+            role="combobox"
+            aria-expanded="false"
+            aria-controls="results"
+            aria-autocomplete="list"
+            placeholder="搜索品牌、型号或芯片"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="reset" aria-label="清空选择" hidden>×</button>
         </div>
-        <p id="chip-detail" class="step-sub"></p>
-      </div>
-
-      <section class="dl-step" aria-labelledby="step2-title" aria-live="polite">
-        <div class="step-head">
-          <div>
-            <h2 id="step2-title">下载与支持状态</h2>
-          </div>
-        </div>
-        <div id="pkg-stage" class="pkg-group"></div>
-        <noscript>
-          <div class="dl-notice">
-            请启用 JavaScript 选择芯片，或查看
-            <a
-              href="https://github.com/keanji-x/bellbird/blob/main/README.zh-CN.md#设备支持与安装"
-              >设备支持与安装</a
-            >。
-          </div>
-        </noscript>
+        <div id="brands" aria-label="按品牌筛选"></div>
+        <div role="listbox" id="results" aria-label="匹配结果" hidden></div>
+        <p id="none" hidden role="status">
+          没找到对应型号。请核对完整名称，或按芯片选择。
+        </p>
+        <p id="match" hidden role="status">
+          <svg aria-hidden="true"><use href="#soc" /></svg
+          ><span id="chipName"></span>
+        </p>
+        <p id="variants" hidden></p>
       </section>
-
-      <section class="dl-step" aria-labelledby="step3-title">
+      <section>
         <div class="step-head">
-          <div>
-            <h2 id="step3-title">安装与检测指南</h2>
-            <p id="step3-sub" class="step-sub">按芯片查看操作步骤。</p>
-          </div>
+          <h2>
+            <span class="number">02</span
+            ><span id="install-title">安装主程序和模型包</span>
+          </h2>
         </div>
-        <ol id="guide-steps" class="guide-steps"></ol>
+        <p id="waiting" aria-live="polite">选择型号后即可下载。</p>
+        <div id="matched" hidden>
+          <details id="upgrade">
+            <summary>升级前须知</summary>
+            <p>
+              <span id="warning"
+                >覆盖安装后可能无法直接降级。请配套使用以下两个安装包。</span
+              >
+              <a id="notes">查看版本说明 ↗</a>
+            </p>
+          </details>
+          <div class="row">
+            <div><b>先装主程序</b></div>
+            <a class="btn btn--primary" id="core"></a>
+          </div>
+          <div class="row">
+            <div><b>再装模型包</b><small id="modelName"></small></div>
+            <a class="btn btn--primary" id="pack"></a>
+          </div>
+          <p class="tip">模型包没有桌面图标，安装后打开 Bellbird 即可。</p>
+        </div>
       </section>
-
-      <section class="dl-step" aria-labelledby="faq-title">
+      <section>
         <div class="step-head">
-          <div>
-            <h2 id="faq-title">常见问题</h2>
-            <p id="faq-sub" class="step-sub">模型包、系统朗读与离线使用</p>
-          </div>
+          <h2>
+            <span class="number">03</span
+            ><span id="listen-title">开始听书</span>
+          </h2>
         </div>
-        <div id="faq-list" class="faq-list"></div>
+        <p class="steps">
+          <strong>在 Bellbird 里</strong
+          >，点「设为手机朗读引擎」，将首选引擎设为 Bellbird。
+        </p>
+        <p class="steps">
+          <strong>在阅读器里</strong>，打开一本书，选择「系统朗读」或「系统
+          TTS」。
+        </p>
       </section>
     </main>
-
-    <footer class="dl-footer">
-      <div class="dl-footer-links">
-        <a id="footer-back" href="./index.html">返回试听首页</a>
-        <a
-          id="footer-releases"
-          href="https://github.com/keanji-x/bellbird/releases"
-          target="_blank"
-          rel="noopener"
-          >历史版本</a
-        >
-        <a
-          id="footer-support"
-          href="https://github.com/keanji-x/bellbird/blob/main/README.zh-CN.md#设备支持与安装"
-          target="_blank"
-          rel="noopener"
-          >设备支持与安装</a
-        >
-      </div>
-      <span id="footer-license">Apache-2.0 开源 · 100% 离线端侧语音</span>
-    </footer>
-
-    <script src="releases.js?v=3"></script>
-    <script src="download.js?v=11"></script>
+    <script src="releases.js?v=4"></script>
+    <script src="download.js?v=12"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

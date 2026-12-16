@@ -5,40 +5,53 @@ const RELEASES = {
       "id": "core_qcom",
       "kind": "core",
       "status": "available",
-      "version": "v0.2.2",
-      "fileName": "bellbird-v0.2.2-qcom-arm64.apk",
-      "bytes": 44436632,
-      "size": "42.38 MiB",
-      "sha256": "a0340ecf978b4ed89f76c1d106e9755087b9bbdbe14f81beaccf5c2856eaea62",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.2.2/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.2.2"
+      "version": "v0.3.0-rc.1",
+      "fileName": "bellbird-v0.3.0-rc.1-qcom-arm64.apk",
+      "bytes": 44529720,
+      "size": "44.5 MB",
+      "sha256": "85377af50f25a4bf39e6029bffd8155115b588c17f1040bda018de2f9408a0ec",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.1"
     },
     "model_v79": {
       "id": "model_v79",
       "kind": "model",
       "status": "available",
-      "version": "model-v1",
-      "fileName": "bellbird-model-v1-sd8elite-v79.apk",
-      "bytes": 1681376732,
-      "size": "1.57 GiB",
-      "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v1"
+      "version": "model-v4-rc.1",
+      "fileName": "bellbird-model-v4-rc.1-sd8elite-v79.apk",
+      "bytes": 1621551193,
+      "size": "1.62 GB",
+      "sha256": "a208be629df67c0e6a887ecd1c46e6002e17eedfd88f28876986635ca1257423",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
+    },
+    "model_v81": {
+      "id": "model_v81",
+      "kind": "model",
+      "status": "available",
+      "version": "model-v4-rc.1",
+      "fileName": "bellbird-model-v4-rc.1-sd8eliteg5-v81.apk",
+      "bytes": 1623087193,
+      "size": "1.62 GB",
+      "sha256": "9dd9ec630a3a9df8966e24484e98ad3586cee61fdde59492027212304304c28a",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
     },
     "model_v75": {
       "id": "model_v75",
       "kind": "model",
       "status": "available",
-      "version": "model-v1",
-      "fileName": "bellbird-model-v1-sd8gen3-v75.apk",
-      "bytes": 1613333980,
-      "size": "1.50 GiB",
-      "sha256": "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v1"
+      "version": "model-v4-rc.1",
+      "fileName": "bellbird-model-v4-rc.1-sd8gen3-v75.apk",
+      "bytes": 1622505561,
+      "size": "1.62 GB",
+      "sha256": "edc25bb4143e99baa09b1b0c2bb5ede56f9b861c5a553130e02e5e6cae946aa0",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
     },
     "detect": {
       "id": "detect",
@@ -47,7 +60,7 @@ const RELEASES = {
       "version": "detect-v0.2.0",
       "fileName": "Bellbird-Detect.apk",
       "bytes": 2681611,
-      "size": "2.56 MiB",
+      "size": "2.7 MB",
       "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk",
       "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk.sha256",
@@ -57,105 +70,274 @@ const RELEASES = {
   "chips": {
     "v79": {
       "name": "Snapdragon 8 Elite",
+      "nameZh": "骁龙 8 至尊版",
       "models": [
         "SM8750"
       ],
       "core": "core_qcom",
       "model": "model_v79",
-      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
       "unsupported": false,
       "verifiedDevice": true,
       "record": {
         "zh": "小米 15",
         "en": "Xiaomi 15"
       },
-      "evidenceUrl": null
+      "communityReport": false
     },
     "v75": {
       "name": "Snapdragon 8 Gen 3",
+      "nameZh": "骁龙 8 Gen 3",
       "models": [
         "SM8650",
         "SM8650Q"
       ],
       "core": "core_qcom",
       "model": "model_v75",
-      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
       "unsupported": false,
       "verifiedDevice": false,
       "record": {
         "zh": "联想 TB710FU",
         "en": "Lenovo TB710FU"
       },
-      "evidenceUrl": "https://github.com/keanji-x/bellbird/issues/17"
+      "communityReport": true
     },
     "v81": {
       "name": "Snapdragon 8 Elite Gen 5",
+      "nameZh": "骁龙 8 Elite Gen 5",
       "models": [
         "SM8850"
       ],
-      "core": null,
-      "model": null,
-      "previewUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1",
+      "core": "core_qcom",
+      "model": "model_v81",
       "unsupported": false,
       "verifiedDevice": false,
       "record": {
         "zh": "",
         "en": ""
       },
-      "evidenceUrl": null
+      "communityReport": false
     },
     "mt6991": {
       "name": "Dimensity 9400+",
+      "nameZh": "Dimensity 9400+",
       "models": [
         "MT6991"
       ],
       "core": null,
       "model": null,
-      "previewUrl": null,
       "unsupported": true,
       "verifiedDevice": false,
       "record": {
         "zh": "",
         "en": ""
       },
-      "evidenceUrl": null
+      "communityReport": false
     },
     "v73": {
       "name": "Snapdragon 8 Gen 2",
+      "nameZh": "骁龙 8 Gen 2",
       "models": [
         "SM8550"
       ],
       "core": null,
       "model": null,
-      "previewUrl": null,
       "unsupported": true,
       "verifiedDevice": false,
       "record": {
         "zh": "",
         "en": ""
       },
-      "evidenceUrl": null
+      "communityReport": false
     },
     "v69": {
       "name": "Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1",
+      "nameZh": "骁龙 8+ Gen 1 / 骁龙 8 Gen 1",
       "models": [
         "SM8475",
         "SM8450"
       ],
       "core": null,
       "model": null,
-      "previewUrl": null,
       "unsupported": true,
       "verifiedDevice": false,
       "record": {
         "zh": "",
         "en": ""
       },
-      "evidenceUrl": null
+      "communityReport": false
     }
   },
   "scope": {
-    "zh": "仅支持下表列出的骁龙芯片，从小米 14 同代的骁龙 8 Gen 3 起。骁龙 8 Gen 2 及更早型号不支持。",
-    "en": "Only the listed Snapdragon chips are supported, starting with 8 Gen 3 (Xiaomi 14 generation). Snapdragon 8 Gen 2 and earlier are unsupported."
-  }
+    "zh": "支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。",
+    "en": "Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported."
+  },
+  "phones": {
+    "小米": {
+      "icon": "xiaomi.png",
+      "aliases": [
+        "Xiaomi",
+        "mi"
+      ],
+      "devices": [
+        {
+          "model": "14 系列",
+          "variants": [
+            "14",
+            "14 Pro",
+            "14 Ultra"
+          ],
+          "arch": "v75"
+        },
+        {
+          "model": "15 系列",
+          "variants": [
+            "15",
+            "15 Pro",
+            "15 Ultra"
+          ],
+          "note": "不含 15S Pro",
+          "arch": "v79"
+        },
+        {
+          "model": "17 系列",
+          "variants": [
+            "17",
+            "17 Pro",
+            "17 Pro Max",
+            "17 Max",
+            "17 Ultra"
+          ],
+          "arch": "v81"
+        }
+      ]
+    },
+    "vivo": {
+      "icon": "vivo.png",
+      "devices": [
+        {
+          "model": "X200 Ultra",
+          "arch": "v79"
+        },
+        {
+          "model": "X300 Ultra",
+          "arch": "v81"
+        },
+        {
+          "model": "X Fold3 Pro",
+          "arch": "v75"
+        },
+        {
+          "model": "X Fold5",
+          "arch": "v75"
+        }
+      ]
+    },
+    "OPPO": {
+      "icon": "oppo.ico",
+      "background": "#fff",
+      "devices": [
+        {
+          "model": "Find X7 Ultra",
+          "arch": "v75"
+        },
+        {
+          "model": "Find X8 Ultra",
+          "arch": "v79"
+        },
+        {
+          "model": "Find X9 Ultra",
+          "arch": "v81"
+        },
+        {
+          "model": "Find N5",
+          "arch": "v79"
+        }
+      ]
+    },
+    "一加": {
+      "icon": "oneplus.ico",
+      "aliases": [
+        "OnePlus"
+      ],
+      "devices": [
+        {
+          "model": "12",
+          "arch": "v75"
+        },
+        {
+          "model": "13",
+          "arch": "v79"
+        },
+        {
+          "model": "15",
+          "arch": "v81"
+        }
+      ]
+    },
+    "三星": {
+      "icon": "samsung.png",
+      "aliases": [
+        "Samsung",
+        "Galaxy"
+      ],
+      "devices": [
+        {
+          "model": "Galaxy S25 系列",
+          "variants": [
+            "S25",
+            "S25+",
+            "S25 Ultra"
+          ],
+          "note": "不含 S25 FE",
+          "arch": "v79"
+        }
+      ]
+    },
+    "荣耀": {
+      "icon": "honor.ico",
+      "aliases": [
+        "Honor"
+      ],
+      "devices": [
+        {
+          "model": "Magic7 Pro",
+          "arch": "v79"
+        }
+      ]
+    },
+    "REDMI": {
+      "icon": "redmi.svg",
+      "aliases": [
+        "红米"
+      ],
+      "devices": [
+        {
+          "model": "K80",
+          "arch": "v75"
+        },
+        {
+          "model": "K80 Pro",
+          "arch": "v79"
+        }
+      ]
+    },
+    "iQOO": {
+      "icon": "iqoo.ico",
+      "devices": [
+        {
+          "model": "12",
+          "arch": "v75"
+        },
+        {
+          "model": "13",
+          "arch": "v79"
+        },
+        {
+          "model": "15",
+          "arch": "v81"
+        }
+      ]
+    }
+  },
+  "unverified": true
 };

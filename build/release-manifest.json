@@ -1,4 +1,5 @@
 {
+  "downloads": "preview",
   "stable": {
     "core_qcom": {
       "tag": "v0.2.2",
@@ -96,7 +97,7 @@
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
   "scope": {
-    "zh": "仅支持下表列出的骁龙芯片，从小米 14 同代的骁龙 8 Gen 3 起。骁龙 8 Gen 2 及更早型号不支持。",
-    "en": "Only the listed Snapdragon chips are supported, starting with 8 Gen 3 (Xiaomi 14 generation). Snapdragon 8 Gen 2 and earlier are unsupported."
+    "zh": "支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。",
+    "en": "Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported."
   }
 }
