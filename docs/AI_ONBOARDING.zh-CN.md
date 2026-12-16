@@ -309,7 +309,7 @@ git diff --exit-code -- crates/voice-contract/
 
 ### Phase 4B：提交「新增/更新 SoC PR」
 
-1. 检查当前分支（建议建新分支如 `feat/soc-<soc_id>`）并向用户展示 `git diff` 与测试通过结果（若新增或升格芯片，顺手同步更新 `README.zh-CN.md` 和 `README.md` 中的「设备与芯片支持地图」表格）。
+1. 检查当前分支（建议建新分支如 `feat/soc-<soc_id>`）并向用户展示 `git diff` 与测试通过结果（若新增或升格芯片，按[发布规范](RELEASING.md)更新发布目录并生成支持表）。
 2. 获得用户明确确认后，提交并创建 PR（若用户没有上游写权限，引导先 Fork 再提 PR，或用 `gh pr create --repo keanji-x/bellbird`）：
    - PR 标题示例：`hal: register <SoC型号> (<营销名>) as detect_only`
    - PR 正文附上 `Bellbird-Detect` 脱敏报告、勾选 `crates/voice-contract/` 0 改动与本地校验命令输出。

@@ -23,7 +23,7 @@
 
 Bellbird is an open-source, 100% offline Android AI reading engine built around **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (native 48 kHz)** with on-device NPU acceleration. It requires **zero `INTERNET` permission** and integrates directly as an Android system TTS engine for Moon+ Reader, ReadEra, Librera, Legado, and any reader app.
 
-**[🎧 Listen Online](https://keanji-x.github.io/bellbird/en.html)** · **[⬇️ Download Guide (`v0.2.2`)](https://keanji-x.github.io/bellbird/download.html?lang=en)** · **[📦 Releases (`v0.2.2` · `model-v1`)](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2)** · **[🔍 Check Your Phone (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ Device Map](#device-support-map)**
+**[Listen online](https://keanji-x.github.io/bellbird/en.html) · [Device support and installation](#device-support-and-installation) · [Release history](https://github.com/keanji-x/bellbird/releases)**
 
 ---
 
@@ -42,6 +42,29 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 
 ---
 
+## Device support and installation
+
+First installs require two APKs. For upgrades, check the [release notes](https://github.com/keanji-x/bellbird/releases/latest). Keep your existing model pack if compatible.
+
+<!-- support:start -->
+| Chipset | Model pack | Device history | Install |
+|---|---|---|---|
+| Snapdragon 8 Elite (SM8750) | Released | Xiaomi 15 | [Guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=v79) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | Released | Lenovo TB710FU · community | [Guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=v75) |
+| Snapdragon 8 Elite Gen 5 (SM8850) | Not released | Untested | — |
+| Dimensity 9400+ (MT6991) | Not released | Detection only | — |
+| Snapdragon 8 Gen 2 (SM8550) | Not released | Untested | — |
+| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | Not released | 8+ only · Redmi K60 Hybrid | — |
+<!-- support:end -->
+
+Device history covers the listed hardware and test modes only. See [community report #17](https://github.com/keanji-x/bellbird/issues/17) for the Lenovo tablet. Unsure which chipset you have? Find the detector in the [download guide](https://keanji-x.github.io/bellbird/download.html?lang=en&chip=other).
+
+### Quick start
+
+1. Open the guide for your chipset. Install Core first, then the model pack. The pack has no launcher icon.
+2. Open Bellbird and select it as the preferred text-to-speech engine in Android settings.
+3. Choose system narration in your reader and play a book.
+
 ## Why Bellbird
 
 - **Studio-grade native 48 kHz voices.** A `2.0B` speech language model renders crisp, expressive 48 kHz narration directly on your phone with steady timbre and natural breathing pauses for hours of effortless listening.
@@ -50,7 +73,7 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 
 ---
 
-## Real-Device Performance (Xiaomi 15 · Default APK `B=1` Full-NPU)
+## Real-Device Performance (Xiaomi 15 · Historical test `B=1` Full-NPU)
 
 | Metric | Unplugged Real-Device Result |
 | :--- | :--- |
@@ -59,60 +82,17 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 | **Speech Quality** | **`0.00%` CER / `0.00%` SER** (SenseVoice blind ASR, `DEL=0`, 48 kHz, 0 underruns) |
 | **Reading Power** | **`3.6–4.4 W`** in continuous screen-off Legado `1.2×` reading (`~21%/h`) · **`0.15 W`** idle (zero leak) |
 
-> **Note:** Experimental `B=4` batch burst-sleep reaches **`2.67×` RT / `2.50 W`** (shown in the banner card), and ongoing 2-step MeanFlow distillation targets bringing everyday `B=1` reading down to `1.5–2.0 W`. Full tables including Redmi K60 (`v69`) and community devices live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
----
+[Benchmark conditions and experimental results](docs/BENCHMARKS.md). Power varies with software, speech rate and device.
 
-## Download & Install
+## Roadmap
 
-Not sure which files match your phone? Open the **[Chipset Download Guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)**.
+- Prioritize offline NPU synthesis and continuous playback on Snapdragon 8 Elite Gen 5.
+- Investigate full-sentence NPU synthesis on Dimensity 9400+. No release date is scheduled.
 
-Bellbird uses a two-part install so future app updates stay tiny (`42.4 MiB`) without re-downloading 1.5 GiB model weights:
+## Contributing
 
-1. **Install the Qualcomm Core App (`42.4 MiB`)**: **[`bellbird-v0.2.2-qcom-arm64.apk`](https://github.com/keanji-x/bellbird/releases/tag/v0.2.2)** (covers all Hexagon `v69–v81` generations, 0 `INTERNET` permission).
-2. **Install your chipset's zero-code Model Pack ([`model-v1`](https://github.com/keanji-x/bellbird/releases/tag/model-v1))** *(no launcher icon by design — open Bellbird and it auto-detects the pack)*:
-   - **Snapdragon 8 Elite (`SM8750` · `qnn:v79`)** *(Xiaomi 15, OnePlus 13, iQOO 13, S25, etc.)*: [`bellbird-model-v1-sd8elite-v79.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) (`1.57 GiB` · Verified)
-   - **Snapdragon 8 Gen 3 / Tablet (`SM8650` / `SM8650Q` · `qnn:v75`)** *(Xiaomi 14, OnePlus 12, Lenovo TB710FU, etc.)*: [`bellbird-model-v1-sd8gen3-v75.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) (`1.50 GiB` · Community Test)
-3. Open **Bellbird** and tap **Set as phone speech engine** to enable it in your reader app.
-- **Other Android phones:** help us verify your chipset in 1 minute using the 2.56 MiB zero-permission [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) below!
-
----
-
-## Device Support Map
-
-> **How to read this table:** Match your phone by **Chipset** (first column) — brands don't matter. Install the shared **42.4 MiB Core App** + your chipset's **Model Pack** (or use the **[Chipset Download Guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)**).
-> *Note: `v79 / v75 / v73 / v69` are Qualcomm's internal Hexagon NPU architecture generations — just match by your Snapdragon marketing name.*
-
-**Legend:** 🟢 `Ready (Verified)` · 🟡 `Ready (Community Test)` · ⏳ `No Model Pack Yet` (submit a 1-min Detect report to help unlock)
-
-| Chipset | SoC Code (NPU Gen) | Status | What to Download / Next Step |
-| :--- | :--- | :---: | :--- |
-| **Snapdragon 8 Elite** | `SM8750` (`v79`) | 🟢 Verified | **[Core APK (`42.4 MiB`)](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk)** + **[8 Elite Model Pack (`1.57 GiB`)](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk)** *(Verified on Xiaomi 15)* |
-| **Snapdragon 8 Gen 3 / Tablet** | `SM8650` / `SM8650Q` (`v75`) | 🟡 Community Test | **[Core APK (`42.4 MiB`)](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk)** + **[8 Gen 3 Model Pack (`1.50 GiB`)](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk)** *(Community running on Lenovo TB710FU #17)* |
-| **Snapdragon 8+ Gen 1** | `SM8475` (`v69`) | 🟢 Verified | Hybrid NPU verified on Redmi K60 · Standalone Model Pack coming soon |
-| **Snapdragon 8 Elite Gen 5** | `SM8850` (`v81`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
-| **Snapdragon 8 Gen 2** | `SM8550` (`v73`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
-| **Snapdragon 8 Gen 1** | `SM8450` (`v69`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
-| **Snapdragon 8s / 7-Series** | `SM8735` / `SM8635` / `SM7*` | ⏳ No Pack Yet | Run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to help prioritize NPU support |
-| **MediaTek / Exynos / Tensor / Kirin** | `MT*` / Other ARM64 | ⏳ No Pack Yet | Run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) · ABI v3 NPU plugin slot open |
-| **Older Snapdragon (e.g. 865)** | `SM8250`, etc. | ⏳ CPU Only | Safe offline CPU fallback planned in future `-cpu-arm64` track |
-
-*(Source of truth for SoC matching: [`soc_registry.toml`](crates/voice-hal/soc_registry.toml).)*
-
-### Adapt Your Phone in 1 Minute (No Coding, No PC)
-
-- **Option 1 — Let Any AI Guide You:** Paste this into ChatGPT, Claude, Gemini, DeepSeek, Cursor, Claude Code, Codex, or Antigravity:
-  ```text
-  Please read this Bellbird AI Onboarding Playbook and help me detect and onboard my Android phone step by step:
-  https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
-  ```
-  *(If your AI can't fetch the URL, open [`docs/AI_ONBOARDING.md`](docs/AI_ONBOARDING.md), click **Copy raw file**, and paste it directly.)*
-- **Option 2 — Phone-Only (1 Minute):**
-  1. Download and install **[`Bellbird-Detect.apk` (v0.2.0, ~2.6 MB)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** ([Release & SHA-256](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) — 0 permissions, standalone app, never overwrites Bellbird).
-  2. Tap **Run Hardware Detect** (~2 seconds; `denied` or `not_found` in output is normal).
-  3. Tap **Copy MD** and paste into a **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
-
----
+See the [device verification guide](docs/AI_ONBOARDING.md) to contribute hardware results and the [release guide](docs/RELEASING.md) to maintain downloads.
 
 ## Architecture & Build from Source
 

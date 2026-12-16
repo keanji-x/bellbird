@@ -850,3 +850,26 @@ html[lang="en"] #lines button {
 html[lang="en"] #lines button.active {
   transform: scale(1.05);
 }
+
+#download {
+  width: min(570px, 96%);
+  padding: clamp(14px, 4vw, 28px);
+}
+#support {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 14px;
+}
+#support :is(th, td) {
+  padding: 9px 5px;
+  border-bottom: 1px solid #ffffff25;
+}
+#support :is(th, td):last-child {
+  white-space: nowrap;
+  text-align: right;
+}
+#support a {
+  color: #ffe0af;
+  font-weight: 600;
+}

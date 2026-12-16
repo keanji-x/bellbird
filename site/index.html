@@ -24,7 +24,7 @@
     <meta name="twitter:image:alt" content="Bellbird · 让每一本书，都娓娓道来。" />
     <title>Bellbird · 让每一本书，都娓娓道来。</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="style.css?v=5" />
+    <link rel="stylesheet" href="style.css?v=6" />
   </head>
   <body class="screen gallery">
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg">
@@ -100,7 +100,7 @@
       </nav>
     </header>
     <div class="top-links">
-      <a id="guide-top" href="download.html">下载引导</a>
+      <a id="guide-top" href="download.html?lang=zh">下载引导</a>
       <span class="top-sep" aria-hidden="true">·</span>
       <a id="locale" href="?lang=en" lang="en" hreflang="en">English</a>
     </div>
@@ -145,7 +145,7 @@
         </button>
       </div>
       <div class="home-guide">
-        <a id="guide-bottom" href="download.html"
+        <a id="guide-bottom" href="download.html?lang=zh"
           >不知道下哪个包？前往选芯片下载引导 ↗</a
         >
       </div>
@@ -210,24 +210,19 @@
       <form method="dialog">
         <button class="close" aria-label="关闭">×</button>
       </form>
-      <h2 id="install">让 Bellbird 读你自己的书</h2>
+      <h2 id="install">设备支持与安装</h2>
       <p>Android · ARM64 · 聚焦 VoxCPM2 2.0B（48 kHz）端侧 NPU 加速</p>
+      <table id="support">
+        <thead><tr><th>芯片</th><th>真机记录</th><th>模型包</th></tr></thead>
+        <tbody></tbody>
+      </table>
       <ol>
-        <li>
-          <b>先用 Bellbird-Detect 测芯片（可选）</b><br />下载 2.6 MB 零权限的
-          Bellbird-Detect.apk，1 分钟查看你手机的 NPU 适配状态并帮助社区点亮机型。
-        </li>
-        <li>
-          <b>安装 Bellbird 并启用系统朗读</b><br />安装 VoxCPM2 NPU
-          安装包后打开 Bellbird，按提示在安卓系统设置中设为首选语音引擎。
-        </li>
-        <li>
-          <b>回到阅读软件</b
-          ><br />在支持系统朗读的阅读器里打开一本书，选择系统语音，点朗读。
-        </li>
+        <li>首次安装先装主程序，再装匹配的模型包。模型包没有桌面图标。</li>
+        <li>打开 Bellbird，在 Android 设置中将它设为首选文字转语音引擎。</li>
+        <li>在阅读器中选择系统朗读。</li>
       </ol>
-      <a class="primary" href="download.html"
-        >按芯片选择安装包 · 下载引导 ↗</a
+      <a class="primary" href="download.html?lang=zh&amp;chip=other"
+        >不知道芯片型号？查看检测方法 ↗</a
       >
       <a
         class="secondary-link"
@@ -239,7 +234,8 @@
       <small>网页试听音频均在小米 15（VoxCPM2 2.0B 原生 48 kHz Full-NPU）真机离线直出。</small>
     </dialog>
     <audio preload="metadata"></audio>
-    <script src="player.js?v=5"></script>
+    <script src="releases.js"></script>
+    <script src="player.js?v=6"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

@@ -1,0 +1,79 @@
+{
+  "assets": {
+    "core_qcom": {
+      "tag": "v0.2.2",
+      "file": "bellbird-v0.2.2-qcom-arm64.apk",
+      "bytes": 44436632,
+      "sha256": "a0340ecf978b4ed89f76c1d106e9755087b9bbdbe14f81beaccf5c2856eaea62"
+    },
+    "model_v79": {
+      "tag": "model-v1",
+      "file": "bellbird-model-v1-sd8elite-v79.apk",
+      "bytes": 1681376732,
+      "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3"
+    },
+    "model_v75": {
+      "tag": "model-v1",
+      "file": "bellbird-model-v1-sd8gen3-v75.apk",
+      "bytes": 1613333980,
+      "sha256": "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb"
+    },
+    "detect": {
+      "tag": "detect-v0.2.0",
+      "file": "Bellbird-Detect.apk",
+      "bytes": 2681611,
+      "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d"
+    }
+  },
+  "devices": [
+    {
+      "soc": "sm8750",
+      "record": {
+        "zh": "小米 15",
+        "en": "Xiaomi 15"
+      },
+      "core": "core_qcom",
+      "model": "model_v79"
+    },
+    {
+      "soc": "sm8650",
+      "record": {
+        "zh": "联想 TB710FU · 社区",
+        "en": "Lenovo TB710FU · community"
+      },
+      "core": "core_qcom",
+      "model": "model_v75"
+    },
+    {
+      "soc": "sm8850",
+      "record": {
+        "zh": "待验证",
+        "en": "Untested"
+      }
+    },
+    {
+      "soc": "mt6991",
+      "record": {
+        "zh": "仅识别",
+        "en": "Detection only"
+      }
+    },
+    {
+      "soc": "sm8550",
+      "record": {
+        "zh": "待验证",
+        "en": "Untested"
+      }
+    },
+    {
+      "soc": "sm8475",
+      "record": {
+        "zh": "仅 8+ · 红米 K60 Hybrid",
+        "en": "8+ only · Redmi K60 Hybrid"
+      },
+      "also": [
+        "sm8450"
+      ]
+    }
+  ]
+}

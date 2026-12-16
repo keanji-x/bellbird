@@ -43,6 +43,9 @@ jobs:
       - name: Verify soc_registry.toml -> voice_soc_arches.h sync
         run: python3 scripts/gen_soc_arches_header.py --check
 
+      - name: Check release catalog and support tables
+        run: python3 scripts/release_catalog.py --check
+
       - name: Run Python unit tests
         run: |
           python3 -m pip install --upgrade pip
@@ -55,6 +58,7 @@ jobs:
             tools/qnn-locdit-export/test_lm_prefill.py \
             tools/qnn-locdit-export/test_export_common.py \
             scripts/test_verify_npu_summary.py \
+            scripts/test_release_catalog.py \
             scripts/test_build_apk.py
 
       - name: Install Rust stable toolchain
