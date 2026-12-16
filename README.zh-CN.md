@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="docs/assets/bellbird_hero_zh.png" alt="Bellbird — 端侧神经语音引擎与极简离线安卓系统 TTS" width="100%">
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a>
+</p>
+
 # Bellbird
 
 **让每一本书，都娓娓道来。**
@@ -8,7 +16,7 @@ Bellbird 是一款开源的 Android 离线朗读引擎。它用 VoxCPM2 在手�
 - **在熟悉的阅读器里听小说。** Bellbird 支持 Android 系统 TTS，可接入 Reed、阅读（Legado）、静读天下等阅读器，熄屏也能接着听。
 - **克隆音色，或用文字捏音色。** 用自己的录音克隆声音，也可以写一句「温暖的女声，语速稍慢，像在讲睡前故事」，设计喜欢的音色。
 
-[▶ 试听《秋风旧信》](https://keanji-x.github.io/bellbird/?track=0#listen)　·　[更多音色](https://keanji-x.github.io/bellbird/)　·　[English](https://github.com/keanji-x/bellbird/blob/main/README.md)
+[▶ 试听《秋风旧信》](https://keanji-x.github.io/bellbird/?track=0#listen)
 
 ## 下载与安装
 
