@@ -1,4 +1,5 @@
 {
+  "downloads": "preview",
   "stable": {
     "core_qcom": {
       "tag": "v0.2.2",
@@ -54,49 +55,37 @@
   "devices": [
     {
       "soc": "sm8750",
-      "record": {
-        "zh": "小米 15 · 历史实测",
-        "en": "Xiaomi 15 · prior test"
+      "device": {
+        "zh": "小米 15",
+        "en": "Xiaomi 15",
+        "verified": true
       }
     },
     {
       "soc": "sm8650",
-      "record": {
-        "zh": "联想 TB710FU · 社区",
-        "en": "Lenovo TB710FU · community"
-      },
-      "issue": 17
+      "device": {
+        "zh": "联想 TB710FU",
+        "en": "Lenovo TB710FU",
+        "issue": 17
+      }
     },
     {
-      "soc": "sm8850",
-      "record": {
-        "zh": "待真机验证",
-        "en": "Awaiting device tests"
-      }
+      "soc": "sm8850"
     },
     {
       "soc": "mt6991",
-      "record": {
-        "zh": "仅识别",
-        "en": "Detection only"
-      }
+      "unsupported": true
     },
     {
       "soc": "sm8550",
-      "record": {
-        "zh": "待验证",
-        "en": "Untested"
-      }
+      "unsupported": true
     },
     {
       "soc": "sm8475",
-      "record": {
-        "zh": "仅 8+ · 红米 K60 Hybrid",
-        "en": "8+ only · Redmi K60 Hybrid"
-      },
       "also": [
         "sm8450"
-      ]
+      ],
+      "unsupported": true
     }
   ],
   "notes": {
@@ -106,5 +95,9 @@
     "v0.3.0-rc.1": "测试朗读流水线和单路、四路合成调度，连续播放和功耗仍待实测。\n\nTests streaming and batch scheduling. Continuous playback and power use have not been verified.",
     "model-v4-rc.1": "测试 VoxCPM2 混合精度模型与 KV 512。模型包没有桌面图标。\n\nTests mixed-precision VoxCPM2 with KV 512. The pack has no launcher icon."
   },
-  "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified."
+  "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
+  "scope": {
+    "zh": "支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。",
+    "en": "Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported."
+  }
 }

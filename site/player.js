@@ -1002,7 +1002,7 @@ if (en) {
   const guideBottom = $("#guide-bottom");
   if (guideBottom) {
     guideBottom.textContent =
-      "Not sure which APK to pick? Identify your chipset ↗";
+      "Not sure which APK to pick? Find your phone ↗";
     guideBottom.href = "download.html?lang=en";
   }
   $("#slogan").innerHTML = "Give every <br>book a voice.";
@@ -1018,11 +1018,11 @@ if (en) {
   $("#download p").textContent =
     "Android · ARM64 · VoxCPM2 2.0B (48 kHz) On-Device NPU";
   $("#download ol").innerHTML =
-    "<li>For stable releases, install Core first, then the matching model pack. For previews, follow the preview notes and keep both packages on the same channel.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
+    "<li>Install Core first, then the matching model pack. The pack has no launcher icon.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
   $("#download small").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
-  $("#download .primary").textContent = "Identify your chipset ↗";
-  $("#download .primary").href = "download.html?lang=en&chip=other";
+  $("#download .primary").textContent = "Find your phone ↗";
+  $("#download .primary").href = "download.html?lang=en";
   const secondaryLink = $("#download .secondary-link");
   if (secondaryLink) secondaryLink.textContent = "Browse all GitHub Releases ↗";
   $("#picker strong").textContent = "Choose a voice";
@@ -1201,42 +1201,41 @@ document.onkeydown = (e) => {
   }
 };
 const support = $("#support");
+const lang = en ? "en" : "zh";
+$("#release-scope").textContent = RELEASES.scope[lang];
+const recordNames = {
+  project: en ? "Project test" : "项目实测",
+  community: en ? "Community report" : "社区反馈",
+};
+const key = $("#record-key");
+for (const [type, label] of Object.entries(recordNames)) {
+  const legend = document.createElement("span");
+  legend.className = "record-" + type;
+  legend.textContent = label;
+  key.append(legend);
+}
+if (RELEASES.unverified) {
+  key.append(en ? "Current build awaiting device tests" : "当前版本待验证");
+}
 if (en) {
   const labels = ["Chipset", "Device history", "Model pack"];
   support.querySelectorAll("th").forEach((th, i) => (th.textContent = labels[i]));
 }
 for (const [id, chip] of Object.entries(RELEASES.chips)) {
-  const lang = en ? "en" : "zh";
+  if (!chip.model) continue;
   const row = support.tBodies[0].insertRow();
-  row.insertCell().textContent = chip.name;
-  const stable = chip.core && chip.model;
+  row.insertCell().textContent = en ? chip.name : chip.nameZh;
   const record = row.insertCell();
-  if (chip.evidenceUrl) {
-    const evidence = document.createElement("a");
-    evidence.href = chip.evidenceUrl;
-    evidence.textContent = chip.record[lang];
-    record.append(evidence);
-  } else {
-    record.textContent = chip.record[lang];
+  const type = chip.verifiedDevice ? "project" : chip.communityReport ? "community" : null;
+  record.textContent = chip.record[lang];
+  if (type) {
+    record.className = "record-" + type;
+    record.setAttribute("aria-label", recordNames[type] + " " + record.textContent);
   }
-  const pack = row.insertCell();
-  if (stable) {
-    const link = document.createElement("a");
-    link.href = `download.html?lang=${lang}&chip=${id}`;
-    link.textContent = en ? "Stable ↗" : "稳定版 ↗";
-    pack.append(link);
-  }
-  if (chip.previewUrl) {
-    const notes = document.createElement("a");
-    notes.href = chip.previewUrl;
-    notes.textContent = stable
-      ? (en ? "Preview ↗" : "测试说明 ↗")
-      : (en ? "Preview only ↗" : "仅测试版 ↗");
-    if (stable) pack.append(document.createElement("br"));
-    pack.append(notes);
-  } else if (!stable) {
-    pack.textContent = en ? "Unreleased" : "未发布";
-  }
+  const link = document.createElement("a");
+  link.href = `download.html?lang=${lang}&chip=${id}`;
+  link.textContent = en ? "Install ↗" : "安装 ↗";
+  row.insertCell().append(link);
 }
 
 document.querySelectorAll(".setup").forEach(

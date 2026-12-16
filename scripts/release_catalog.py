@@ -55,7 +55,7 @@ def package(key, asset, preview):
     if type(size) is not int or size <= 0 or not re.fullmatch("[a-f0-9]{64}", asset["sha256"]):
         raise ValueError(f"Invalid metadata: {key}")
     url = f"{BASE}/download/{tag}/"
-    return dict(id=key, kind=kind, status="available", version=tag, fileName=name,
+    return dict(id=key, kind=kind, status="available", version=tag, fileName=name, bytes=size,
                 size=f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.2f} MiB",
                 sha256=asset["sha256"], downloadUrl=url + name, sha256Url=url + checksum(asset),
                 releaseUrl=f"{BASE}/tag/{tag}")
@@ -85,12 +85,41 @@ def channel(assets, preview):
     return packages
 
 
+def phone_choices(brands, routes, chips):
+    """Resolve phone names through registered SoCs, never infer from model numbers."""
+    result = {}
+    for brand, group in brands.items():
+        icon = group["icon"]
+        if not re.fullmatch(r"[a-z0-9-]+\.(png|ico|svg)", icon) or not (ROOT / "site/icons" / icon).is_file():
+            raise ValueError(f"Invalid icon for {brand}")
+        devices = []
+        seen = set()
+        for row in group["devices"]:
+            arch = routes.get(row["soc"])
+            if not arch or chips[arch]["unsupported"]:
+                raise ValueError(f"Invalid phone route for {brand} {row['model']}")
+            if row["model"] in seen or not row["source"].startswith("https://"):
+                raise ValueError(f"Duplicate phone or missing source for {brand}")
+            seen.add(row["model"])
+            if chips[arch]["model"]:
+                device = {k: v for k, v in row.items() if k not in ("source", "soc")}
+                devices.append(dict(device, arch=arch))
+        if devices:
+            result[brand] = dict(group, devices=devices)
+    return result
+
+
 def catalog(data):
     registry = tomllib.loads((ROOT / "crates/voice-hal/soc_registry.toml").read_text())
     socs = {s["id"]: s for s in registry["soc"]}
     stable = channel(data["stable"], False)
     preview = channel(data.get("preview"), True)
+    channels = {"stable": stable, "preview": preview}
+    selected = channels.get(data["downloads"])
+    if not selected:
+        raise ValueError("Missing download set")
     chips = {}
+    routes = {}
     for row in data["devices"]:
         soc = socs[row["soc"]]
         group = [soc] + [socs[key] for key in row.get("also", [])]
@@ -100,31 +129,59 @@ def catalog(data):
         key = f"v{arch}" if arch else soc["id"]
         if key in chips:
             raise ValueError(f"Duplicate download route: {key}")
+        for member in group:
+            routes[member["id"]] = key
         model = "model_" + key
-        if (model in stable or model in preview) and any(
-            s["status"] == "detect_only" or s["vendor"] != "qualcomm" for s in group
+        unsupported = row.get("unsupported", False)
+        if type(unsupported) is not bool:
+            raise ValueError(f"Invalid support flag: {key}")
+        if (model in stable or model in preview) and (
+            unsupported or any(s["status"] == "detect_only" or s["vendor"] != "qualcomm" for s in group)
         ):
             raise ValueError(f"Unsupported route: {key}")
+        device = row.get("device", {})
+        verified = device.get("verified", False)
+        if type(verified) is not bool or (verified and soc["status"] != "verified"):
+            raise ValueError(f"Invalid device verification: {key}")
+        if device and (unsupported or not all(device.get(lang) for lang in ("zh", "en"))):
+            raise ValueError(f"Invalid device record: {key}")
         chips[key] = dict(
             name=" / ".join(s["marketing_name"] for s in group),
+            nameZh=" / ".join("骁龙 8 至尊版" if s["marketing_name"] == "Snapdragon 8 Elite"
+                               else s["marketing_name"].replace("Snapdragon", "骁龙") for s in group),
             models=[token for s in group for token in s["model_tokens"]],
-            core="core_qcom" if model in stable else None,
-            model=model if model in stable else None,
-            previewUrl=preview.get(model, {}).get("releaseUrl"),
-            record=row["record"],
-            evidenceUrl=f"https://github.com/{REPO}/issues/{row['issue']}" if row.get("issue") else None,
+            core="core_qcom" if model in selected else None,
+            model=model if model in selected else None,
+            unsupported=unsupported,
+            verifiedDevice=verified,
+            record={lang: device.get(lang, "") for lang in ("zh", "en")},
+            communityReport=bool(device.get("issue")),
         )
     known = {"detect", "core_qcom"} | {"model_" + k for k in chips}
     if (stable.keys() | preview.keys()) - known:
         raise ValueError("Unreferenced model pack")
-    # Do not expose preview APKs as installable assets on the stable download page.
-    return dict(assets=stable, chips=chips), preview
+    phones = phone_choices(json.loads((ROOT / "build/phones.json").read_text()), routes, chips)
+    assets = dict(selected, detect=stable["detect"])
+    for key, item in assets.items():
+        size = item["bytes"]
+        amount = f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
+        assets[key] = dict(item, size=amount)
+    public = dict(assets=assets, chips=chips, scope=data["scope"], phones=phones,
+                  unverified=data["downloads"] == "preview")
+    return public, channels
 
 
 def history(chip, lang):
-    note = chip["record"][lang] if lang else " / ".join(chip["record"][k] for k in ("zh", "en"))
-    if chip["evidenceUrl"]:
-        return f"[{note}]({chip['evidenceUrl']})"
+    record = chip["record"]
+    if lang:
+        mark = "🟢 " if chip["verifiedDevice"] else "🟡 " if chip["communityReport"] else ""
+        note = mark + record[lang]
+    elif chip["verifiedDevice"]:
+        note = f"{record['zh']} · 历史实测 / {record['en']} · prior test"
+    elif chip["communityReport"]:
+        note = f"{record['zh']} · 社区 / {record['en']} · community"
+    else:
+        note = " / ".join(filter(None, record.values()))
     return note
 
 
@@ -135,39 +192,36 @@ def label(chip):
 def table(public, lang):
     zh = lang == "zh"
     core = public["assets"]["core_qcom"]
-    guide = f"[{'安装指南' if zh else 'Install guide'}]({GUIDE}?lang={lang})"
-    app = f"[{'下载高通主程序' if zh else 'Download Qualcomm Core'} · {core['size']}]({core['downloadUrl']})"
-    intro = (f"稳定版先{app}，再下载对应的模型包。{guide}" if zh else
-             f"Stable release · {app} first, then get the matching model pack. {guide}")
-    lines = [intro, "", "| 芯片 | 真机记录 | 模型包 |" if zh else
-             "| Chipset | Device history | Model pack |", "|---|---|---|"]
-    for chip in public["chips"].values():
-        action = "未发布" if zh else "Not released"
+    guide = f"[{'安装指南' if zh else 'Installation guide'} ↗]({GUIDE}?lang={lang})"
+    first = "安装 Android 主程序。" if zh else "Install the Android app."
+    second = "按芯片安装一个模型包。" if zh else "Install one model pack for your chipset."
+    lines = [
+        public["scope"][lang] + " " + guide, "",
+        f"1. **{first}** [{'下载' if zh else 'Download'} {core['size']} APK]({core['downloadUrl']})",
+        f"2. **{second}**", "",
+        "| 芯片 | 机型记录 | 模型包 |" if zh else "| Chipset | Device history | Model pack |",
+        "|---|---|---|",
+    ]
+    for key, chip in sorted(public["chips"].items()):
         if chip["model"]:
             asset = public["assets"][chip["model"]]
-            version = asset["version"].removeprefix("model-")
-            action = f"[↓ {version} · {asset['size']}]({asset['downloadUrl']})"
-        elif chip["previewUrl"]:
-            action = f"[{'仅测试版' if zh else 'Preview only'}]({chip['previewUrl']})"
-        lines.append(f"| {label(chip)} | {history(chip, lang)} | {action} |")
-    previews = sorted({chip["previewUrl"] for chip in public["chips"].values() if chip["previewUrl"]})
-    if previews:
-        links = " · ".join(f"[{url.split('/')[-1]}]({url})" for url in previews)
-        lines += ["", ("测试版请按说明配套安装，勿与稳定版混装。" if zh else
-                       "Use preview packs only with their matching preview Core. ") + links]
-    stable_notes = "稳定版更新说明" if zh else "Stable upgrade notes"
-    lines += ["", f"[{stable_notes}]({core['releaseUrl']})"]
-    return "\n".join(lines)
+            name = chip["nameZh" if zh else "name"]
+            lines.append(f"| {name} | {history(chip, lang)} | [↓ {asset['size']}]({asset['downloadUrl']}) |")
+    legend = "🟢 项目实测　🟡 社区反馈" if zh else "🟢 Project test · 🟡 Community report"
+    if public["unverified"]:
+        legend += "　·　当前版本待验证" if zh else " · Current build awaiting device tests"
+    return "\n".join([*lines, "", legend])
 
 
-def render_notes(data, public, preview):
-    """Generate only the releases named in the current catalog. Never rewrite retired tags."""
+def render_notes(data, public, channels):
+    """Keep each release paired with its own assets even when the download set changes."""
     notes = {}
     frozen = set(data.get("frozen", []))
-    models = {a["version"] for a in [*public["assets"].values(), *preview.values()] if a["kind"] == "model"}
+    models = {a["version"] for packages in channels.values() for a in packages.values() if a["kind"] == "model"}
     if not frozen <= models:
         raise ValueError("Only referenced historical model tags may be frozen")
-    for packages, testing in ((public["assets"], False), (preview, True)):
+    for name, packages in channels.items():
+        testing = name == "preview"
         if not packages:
             continue
         core = packages["core_qcom"]
@@ -190,8 +244,10 @@ def render_notes(data, public, preview):
                         " / Do not mix with stable builds. In-place downgrade may be unavailable.",
                         data["preview_warning"],
                     ]
-                else:
+                elif name == data["downloads"]:
                     lines.append(f"[安装指南 / Install guide]({GUIDE})")
+                else:
+                    lines.append("请配套使用下方两个安装包。 / Install the two matching APKs below.")
                 lines.append(f"**1. [下载主程序 / Download Core {core['version']} · "
                              f"{core['size']}]({core['downloadUrl']})**")
                 rows = ["**2. 只选一份模型包 / Choose one matching model pack**", "",
@@ -225,8 +281,8 @@ def main():
     if args.refresh:
         refresh(data["stable"], False, releases, data.get("frozen", []))
         refresh(data.get("preview", {}), True, releases, data.get("frozen", []))
-    public, preview = catalog(data)
-    notes = render_notes(data, public, preview)
+    public, channels = catalog(data)
+    notes = render_notes(data, public, channels)
     outputs = {
         MANIFEST: json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         ROOT / "site/releases.js": "// Generated by scripts/release_catalog.py\nconst RELEASES = "

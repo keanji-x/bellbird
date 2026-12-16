@@ -915,3 +915,21 @@ html[lang="en"] #lines button.active {
     margin-left: 12px;
   }
 }
+
+#record-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.record-project::before, .record-community::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  border-radius: 50%;
+  background: #80ce91;
+  margin-right: 0.4em;
+}
+.record-community::before {
+  background: #ffcc54;
+}
