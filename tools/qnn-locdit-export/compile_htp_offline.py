@@ -8,7 +8,7 @@ Compiles exported VoxCPM2 ONNX subgraphs into Android-ready QNN HTP context bina
 - Diffusion/encoder subgraphs (`voxcpm2.locdit.b1`, `voxcpm2.locenc.b1`): compiled as
   standalone embedded context graphs (`ep.context_embed_mode=1`).
 - --full-npu-b4 adds derived LM B4 decode and exported acoustic B4 graphs to
-  the five v79 sharing groups, with one external context per group.
+  the five W4A16 sharing groups, with one external context per group.
 - Emitted `.ctx.onnx` wrapper shells have `ir_version` capped at `10` for compatibility
   with Android `onnxruntime-android-qnn:1.29.0`.
 
@@ -1187,7 +1187,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--full-npu-b4", action="store_true",
-        help="Compile all v79 LM decode/PF16 + derived B4 and voxcpm2.{locdit,locenc}.b{1,4}.onnx.",
+        help="Compile all W4A16 LM decode/PF16 + derived B4 and voxcpm2.{locdit,locenc}.b{1,4}.onnx.",
     )
     p.add_argument(
         "--subgraphs",
@@ -1240,8 +1240,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     target = HEXAGON_TARGETS[args.arch]
     if args.full_npu_b4:
-        if args.arch != "v79" or args.subgraphs != list(DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS):
-            raise ValueError("--full-npu-b4 requires v79 and the default five subgraphs")
+        if not target.native_w4a16 or args.subgraphs != list(DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS):
+            raise ValueError("--full-npu-b4 requires native W4A16 and the default five subgraphs")
         if args.in_dir is None or args.emit_bundle_manifest_only:
             raise ValueError("--full-npu-b4 requires --in-dir and compilation mode")
         jobs = plan_full_npu_b4(args.in_dir, args.out_dir)

@@ -39,12 +39,21 @@ def load(name: str, root: Path = RECIPES) -> tuple[dict, dict]:
     lock = json.loads((root / f"{name}.lock.json").read_text(encoding="utf-8"))
     if digest(path) != lock["recipe_sha256"] or recipe["id"] != name:
         raise ValueError("Recipe ID or digest differs from the reviewed lock")
+    # Schema 1 included the historical build profile in the signed-off TOML.
+    # Keep the archive byte-identical without imposing that profile on new builds.
+    lock["archive_profile"] = recipe.pop("profile", None)
     validate(recipe)
     return recipe, lock
 
 
 def validate(recipe: dict) -> None:
     # Explicitly reject layouts which the current exporters cannot produce.
+    for section, keys in ((recipe, ("schema", "kv_length", "prefill_tokens")),
+                          (recipe["lm"], ("weight_bits", "v_bits", "down_bits")),
+                          (recipe["locdit"], ("weight_bits",)), (recipe["locenc"], ("weight_bits",))):
+        for key in keys:
+            if type(section[key]) is not int:
+                raise ValueError(f"{key} must be an integer")
     if not (recipe["schema"] == 1 and recipe["activation"] == "uint16"
             and recipe["embedding"] == "Q8_0_G32" and recipe["decode_batches"] == [1, 4]
             and recipe["prefill_tokens"] == 16 and recipe["lm"]["weight_bits"] == 4
@@ -52,10 +61,14 @@ def validate(recipe: dict) -> None:
         raise ValueError("Unsupported VoxCPM2 export layout")
     if any(recipe["lm"][field] not in (4, 8) for field in ("v_bits", "down_bits")):
         raise ValueError("Unsupported LM projection precision")
-    if recipe["profile"] != "voxcpm2-npu-v79" or not 64 <= recipe["kv_length"] <= 4096:
-        raise ValueError("Unsupported target or KV length")
+    if not 64 <= recipe["kv_length"] <= 4096:
+        raise ValueError("Unsupported KV length")
     if recipe["locdit"]["weight_bits"] != 8 or recipe["locenc"]["weight_bits"] not in (4, 8):
         raise ValueError("Unsupported acoustic quantization")
+    layers(recipe["lm"]["base_float_down"], 28)
+    layers(recipe["lm"]["res_float_down"], 8)
+    for module in ("locdit", "locenc"):
+        layers(recipe[module]["float_down"], 12)
     if type(recipe["locenc"]["retain_sensitive_int8"]) is not bool:
         raise ValueError("Expected a boolean LocEnc policy")
 
@@ -88,10 +101,31 @@ def resolve(name: str) -> tuple[dict, dict]:
     return load(name)
 
 
+# Empirical KV512 host limits. Require one hidden and per-head KV comparison per shard.
+PREFILL_LIMITS = {"hidden": 0.10, "kv": 0.15}
+
+
+def verify_prefill_report(report: dict, hashes: dict) -> None:
+    from compile_htp_offline import DEFAULT_LM_SHARDS
+    expected = {sg + suffix: hashes[sg + suffix] for sg in DEFAULT_LM_SHARDS
+                for suffix in (".onnx", ".pf16.onnx")}
+    if report.get("graphs") != expected or set(report.get("errors", {})) != set(DEFAULT_LM_SHARDS):
+        raise ValueError("Missing or stale PF16 verification")
+    for metrics in report["errors"].values():
+        for key, limit in PREFILL_LIMITS.items():
+            value = metrics.get(key)
+            if type(value) not in (int, float) or not 0 <= value <= limit:
+                raise ValueError(f"Invalid PF16 {key} error")
+
+
 def verify_export(receipt: dict, spec: dict, lock: dict) -> None:
     trial = (RECIPES / "candidates" / f"{spec['id']}.toml").is_file()
+    # Legacy receipts included the original profile inside the recipe.
+    actual = dict(receipt["recipe"])
+    if "profile" in actual and actual.pop("profile") != lock["archive_profile"]:
+        raise ValueError("Unexpected legacy export profile")
     # Python dict equality considers True == 1 and False == 0. Compare typed JSON.
-    same_recipe = json.dumps(receipt["recipe"], sort_keys=True) == json.dumps(spec, sort_keys=True)
+    same_recipe = json.dumps(actual, sort_keys=True) == json.dumps(spec, sort_keys=True)
     if (not same_recipe or receipt["candidate"] is not trial
             or receipt["base_recipe_sha256"] != lock["recipe_sha256"]
             or receipt["model_fp"] != lock["model_fp"]):
@@ -102,6 +136,7 @@ def verify_export(receipt: dict, spec: dict, lock: dict) -> None:
     if (set(inputs) != set(lock["inputs"]) or set(receipt["exporters"]) != set(EXPORTERS)
             or set(receipt["onnx"]) != required):
         raise ValueError("Incomplete export provenance")
+    verify_prefill_report(receipt.get("prefill", {}), receipt["onnx"])
     for name, expected in lock["inputs"].items():
         if name == "_lm_calib_cache.npz" and trial:
             continue
@@ -112,28 +147,68 @@ def verify_export(receipt: dict, spec: dict, lock: dict) -> None:
             raise ValueError("Invalid provenance digest")
 
 
-def pack_metadata(name: str, directory: Path) -> dict:
+def effective_precision(spec: dict) -> dict:
+    """Summarize backbone defaults and exceptions without implying NPU instruction types."""
+    lm, enc, dit = spec["lm"], spec["locenc"], spec["locdit"]
+    sensitive = 8 if enc["retain_sensitive_int8"] else enc["weight_bits"]
+    return {
+        "activation": spec["activation"], "embedding": spec["embedding"],
+        "lm": {"q_k_o_gate_up": lm["weight_bits"], "v": lm["v_bits"], "down": lm["down_bits"],
+               "base_float_down": lm["base_float_down"], "res_float_down": lm["res_float_down"]},
+        "locdit": {"default": dit["weight_bits"], "float_down": dit["float_down"], "output": "float"},
+        "locenc": {"default": enc["weight_bits"], "o_down": sensitive,
+                   "expected_float_down": enc["float_down"], "input_and_lm_projection": "float"},
+    }
+
+
+def policy_digest(spec: dict) -> str:
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def build_plan(name: str, profile: str, arch: str) -> dict:
+    from compile_htp_offline import HEXAGON_TARGETS
     spec, lock = resolve(name)
-    if (RECIPES / f"{name}.toml").is_file():
+    target = HEXAGON_TARGETS.get(arch)
+    if not target or not target.native_w4a16:
+        raise ValueError("Full-NPU B4 requires a registered native W4A16 target")
+    archive = profile == lock["archive_profile"] and (RECIPES / f"{name}.toml").is_file()
+    if profile != f"voxcpm2-npu-{arch}":
+        raise ValueError("ModelPack profile and architecture disagree")
+    return {"id": name, "policy_sha256": policy_digest(spec), "target_arch": arch,
+            "soc_model": target.soc_model, "archive": archive,
+            "kv_length": spec["kv_length"], "prefill_tokens": spec["prefill_tokens"],
+            "decode_batches": spec["decode_batches"], "precision": effective_precision(spec)}
+
+
+def pack_metadata(name: str, directory: Path, plan: dict) -> dict:
+    spec, lock = resolve(name)
+    if plan["policy_sha256"] != policy_digest(spec):
+        raise ValueError("Recipe changed since planning")
+    if plan["archive"]:
         return {"recipe": spec, "lock": lock}
     path = directory / "htp_manifest.json"
     if path.is_symlink() or not path.is_file():
         raise ValueError("Candidate requires htp_manifest.json")
     compiled = json.loads(path.read_text(encoding="utf-8"))
     verify_export(compiled["export"], spec, lock)
-    if (compiled["target_arch"] != "v79" or not re.fullmatch("[0-9a-f]{64}", compiled["compiler_sha256"])
-            or compiled["qnn_sdk_version"] != lock["qnn_sdk_version"]):
+    if (compiled["target_arch"] != plan["target_arch"]
+            or compiled["soc_model"] != plan["soc_model"]
+            or compiled["htp_arch"] != plan["target_arch"].removeprefix("v")
+            or not re.fullmatch("[0-9a-f]{64}", compiled["compiler_sha256"])
+            or not compiled["qnn_sdk_version"]):
         raise ValueError("Candidate compiler target or SDK mismatch")
     artifacts = {item["name"]: item["sha256"] for item in compiled["artifacts"]}
     if set(artifacts) != set(lock["files"]) or len(compiled["artifacts"]) != len(artifacts):
         raise ValueError("Candidate requires a complete shared graph set")
-    candidate_lock = {key: lock[key] for key in ("source_qtts_sha256", "slim_sha256", "model_fp", "qnn_sdk_version")}
+    candidate_lock = {key: lock[key] for key in ("source_qtts_sha256", "slim_sha256", "model_fp")}
+    candidate_lock["qnn_sdk_version"] = compiled["qnn_sdk_version"]
     return {"recipe": spec, "lock": {**candidate_lock, "files": artifacts},
             "candidate": True, "compiler": compiled}
 
 
 def layers(values: list[int], count: int) -> str:
-    if sorted(set(values)) != values or any(type(i) is not int or not 0 <= i < count for i in values):
+    if (not isinstance(values, list) or any(type(i) is not int or not 0 <= i < count for i in values)
+            or sorted(set(values)) != values):
         raise ValueError(f"Invalid layer selection: {values}")
     return ",".join(map(str, values))
 
@@ -149,11 +224,14 @@ def export_commands(recipe: dict, hf: Path, cache: Path, out: Path):
            "--retain-sensitive-int8" if enc["retain_sensitive_int8"] else "--no-retain-sensitive-int8",
            "--expect-float-down", layers(enc["float_down"], 12)]
     for size in (1, recipe["prefill_tokens"]):
-        yield ["export_real_lm.py", *common, "--cache-path", str(cache / "_lm_calib_cache.npz"),
+        command = ["export_real_lm.py", *common, "--cache-path", str(cache / "_lm_calib_cache.npz"),
                "--seq-len", str(size), "--max-seq", str(recipe["kv_length"]),
                "--down-bits", str(lm["down_bits"]), "--v-bits", str(lm["v_bits"]),
                "--base-float-down", layers(lm["base_float_down"], 28),
                "--res-float-down", layers(lm["res_float_down"], 8)]
+        if size == 16:
+            command.extend(["--prefill-report", str(out / "prefill.json")])
+        yield command
 
 
 def extract_reference(apk: Path, lock: dict, out: Path) -> None:
@@ -239,6 +317,8 @@ def record_export(recipe: dict, lock: dict, out: Path, trial: bool) -> None:
                "model_fp": lock["model_fp"],
                "base_recipe_sha256": lock["recipe_sha256"],
                "onnx": {name: digest(out / name) for name in sorted(names)}}
+    receipt["prefill"] = json.loads((out / "prefill.json").read_text(encoding="utf-8"))
+    verify_prefill_report(receipt["prefill"], receipt["onnx"])
     (out / "export-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 

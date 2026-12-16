@@ -54,3 +54,25 @@ python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --mode model-pack \
 ```
 
 旧的 v79 ModelPack --full-npu-b4 选项默认选择 voxcpm2-v3。普通 B1 构建不变。摘要防止误混文件；导出与编译回执必须来自可信构建环境，不能用作第三方签名凭证。
+
+## 跨设备规划
+
+设备能力来自 SoC 注册表和已有构建 profile。归档 v3 TOML 中的 profile 仅用于识别原始资产，读取时从量化策略中移除，保留原始配方文件与摘要。相同策略跨架构复用，编译后的权重和计算图必须逐目标验证。
+
+```bash
+for arch in v79 v81; do
+  for recipe in voxcpm2-v3 v3-locenc-mixed; do
+    python3 scripts/build-apk.py --no-local-config --mode model-pack \
+      --profile "voxcpm2-npu-$arch" --recipe "$recipe" \
+      --version v3 --build-number 3 --release-naming --plan --json
+  done
+done
+```
+
+查看 quantization_plan 里的 policy_sha256、precision、target_arch、soc_model 和 archive。precision 展示导出策略的默认位宽及例外，不能推断设备指令精度。LocEnc 的 expected_float_down 仅校验校准结果。只有原始 v79 与标准 v3 组合使用归档锁。其他组合按候选处理，必须提供匹配的目标架构、SoC 编译编号、SDK、导出回执与产物摘要。切换目标时将编译命令的 --arch 一起切换并使用独立目录。--plan 只验证配置，不代表数值门槛或真机验收通过。
+
+候选默认保存在 dist/candidates 下，按 profile、版本、配方 ID、策略摘要和构建号隔离。显式 --out-dir 也会追加这些子目录。APK 文件名含候选标记，Android 包名仍按 profile 固定，同目标安装候选会覆盖原模型，不能并存。对外发布必须另选新版本，不要直接分发测试包。
+
+预填充导出会用 ONNX Runtime CPU 对照 16 次单步推理，并用各自 KV 再解码一次。当前检查各位置隐藏向量与每头 KV 相对 L2，经验上限分别为 0.10 和 0.15，来自 v3 系列主机样本。该检查不能代替目标 NPU 的听感与性能验证。
+
+新候选的导出回执必须包含六个 LM 文件的摘要和逐分片 PF16 误差，编译和打包时都会检查。旧候选回执没有此证据，必须重新生成。v79 原始归档使用独立的锁定资产路径，不追认历史数值验收。

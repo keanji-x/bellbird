@@ -1936,7 +1936,7 @@ def test_v3_recipe_selects_complete_modelpack_and_rejects_incompatible_overrides
     assert len(plan.subgraphs) == len(set(plan.subgraphs)) == 10
     assert "voxcpm2.res_lm.b4" in plan.subgraphs
     assert plan.quantize_embed_q8 and plan.slim_npu
-    for extra in (["--profile", "voxcpm2-npu-v81"], ["--no-quantize-embed-q8"],
+    for extra in (["--profile", "voxcpm2-npu-v69"], ["--no-quantize-embed-q8"],
                   ["--mode", "core"], ["--graph-dir", "one", "--graph-dir", "two"]):
         with pytest.raises(ValueError):
             MOD.resolve_plan(MOD.parse_args(args + extra))
@@ -1952,10 +1952,42 @@ def test_recipe_rejects_mixed_artifacts_and_wrong_model(tmp_path, monkeypatch):
             "source_qtts_sha256": recipes.digest(model), "slim_sha256": "0" * 64}
     monkeypatch.setattr(recipes, "pack_metadata", lambda *_: {"lock": lock})
     graphs = {"test": [graph]}
-    MOD._verify_recipe_inputs("test", model, graphs)
+    MOD._verify_recipe_inputs({"id": "test"}, model, graphs)
     model.write_bytes(b"other")
     with pytest.raises(ValueError, match="qtts"):
-        MOD._verify_recipe_inputs("test", model, graphs)
+        MOD._verify_recipe_inputs({"id": "test"}, model, graphs)
     graph.write_bytes(b"different")
     with pytest.raises(ValueError, match="test.onnx"):
-        MOD._verify_recipe_inputs("test", model, graphs)
+        MOD._verify_recipe_inputs({"id": "test"}, model, graphs)
+
+
+@pytest.mark.parametrize("empty", ["", " ", "\t"])
+def test_empty_recipe_fails_even_when_full_b4_default_exists(empty):
+    with pytest.raises(ValueError, match="cannot be empty"):
+        MOD.resolve_plan(MOD.parse_args([
+            "--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "model-pack",
+            "--full-npu-b4", "--recipe", empty,
+        ]))
+
+
+def test_model_pack_recipe_target_matrix(tmp_path):
+    def plan(arch, name):
+        return MOD.resolve_plan(MOD.parse_args([
+            "--no-local-config", "--profile", f"voxcpm2-npu-{arch}", "--mode", "model-pack",
+            "--version", "v3", "--build-number", "3", "--release-naming",
+            "--recipe", name, "--out-dir", str(tmp_path),
+        ]))
+
+    matrix = {(a, r): plan(a, r) for a in ("v79", "v81")
+              for r in ("voxcpm2-v3", "v3-locenc-mixed")}
+    assert len({x.out_apk for x in matrix.values()}) == 4
+    assert len({x.out_dir for x in matrix.values()}) == 4
+    for (arch, name), entry in matrix.items():
+        meta = MOD.plan_to_dict(entry)["quantization_plan"]
+        assert entry.package_name == matrix[arch, "voxcpm2-v3"].package_name
+        assert meta["archive"] == (arch == "v79" and name == "voxcpm2-v3")
+        assert meta["soc_model"] == {"v79": "69", "v81": "87"}[arch]
+        assert meta["precision"]["locenc"]["o_down"] == (4 if name == "voxcpm2-v3" else 8)
+        assert meta["precision"] == matrix["v79", name].quantization_plan["precision"]
+        assert len(entry.subgraphs) == 10
+    assert matrix["v79", "voxcpm2-v3"].out_apk == tmp_path / "bellbird-model-v3-sd8elite-v79.apk"

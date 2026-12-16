@@ -47,11 +47,12 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx
+          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx onnxruntime
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \
             tools/qnn-locdit-export/test_model_recipe.py \
+            tools/qnn-locdit-export/test_lm_prefill.py \
             tools/qnn-locdit-export/test_export_common.py \
             scripts/test_verify_npu_summary.py \
             scripts/test_build_apk.py

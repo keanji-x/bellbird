@@ -62,6 +62,14 @@ def test_extract_requires_exact_apk_and_never_overwrites(tmp_path):
         recipe.extract_reference(apk, lock, tmp_path / "other")
 
 
+def prefill_report(inputs):
+    from compile_htp_offline import DEFAULT_LM_SHARDS
+    return {
+        "graphs": {n: h for n, h in inputs.items() if "_lm." in n},
+        "errors": {sg: {"hidden": 0.05, "kv": 0.1} for sg in DEFAULT_LM_SHARDS},
+    }
+
+
 def test_compilation_checks_every_input_against_export_receipt(tmp_path):
     import compile_htp_offline as compiler
 
@@ -75,6 +83,10 @@ def test_compilation_checks_every_input_against_export_receipt(tmp_path):
                 "inputs": lock["inputs"], "exporters": dict.fromkeys(recipe.EXPORTERS, "a" * 64)}
     with pytest.raises(FileNotFoundError):
         compiler.check_export_receipt(tmp_path, jobs, lock["model_fp"])
+    (tmp_path / "export-receipt.json").write_text(json.dumps(expected))
+    with pytest.raises(ValueError, match="PF16"):
+        compiler.check_export_receipt(tmp_path, jobs, lock["model_fp"])
+    expected["prefill"] = prefill_report(expected["onnx"])
     (tmp_path / "export-receipt.json").write_text(json.dumps(expected))
     assert compiler.check_export_receipt(tmp_path, jobs, lock["model_fp"]) == expected
     with pytest.raises(ValueError, match="fingerprint"):
@@ -97,20 +109,54 @@ def test_candidate_requires_matching_compilation_and_export(tmp_path):
 
     name = "v3-locenc-mixed"
     spec, lock = recipe.resolve(name)
+    plan = recipe.build_plan(name, "voxcpm2-npu-v79", "v79")
     with pytest.raises(ValueError, match="htp_manifest"):
-        recipe.pack_metadata(name, tmp_path)
+        recipe.pack_metadata(name, tmp_path, plan)
     inputs = {p.name: "a" * 64 for j in compiler.plan_full_npu_b4(tmp_path, tmp_path) for p in j.inputs}
     export = {"recipe": spec, "candidate": True, "base_recipe_sha256": lock["recipe_sha256"],
               "model_fp": lock["model_fp"], "inputs": lock["inputs"], "onnx": inputs,
               "exporters": dict.fromkeys(recipe.EXPORTERS, "a" * 64)}
-    compiled = {"target_arch": "v79", "compiler_sha256": "b" * 64, "export": export,
+    export["prefill"] = prefill_report(inputs)
+    compiled = {"target_arch": "v79", "htp_arch": "79", "soc_model": "69", "compiler_sha256": "b" * 64, "export": export,
                 "qnn_sdk_version": lock["qnn_sdk_version"],
                 "artifacts": [{"name": n, "sha256": "c" * 64} for n in lock["files"]]}
     path = tmp_path / "htp_manifest.json"
     path.write_text(json.dumps(compiled))
-    assert recipe.pack_metadata(name, tmp_path)["candidate"]
+    assert recipe.pack_metadata(name, tmp_path, plan)["candidate"]
+    other = recipe.build_plan(name, "voxcpm2-npu-v81", "v81")
+    with pytest.raises(ValueError, match="target"):
+        recipe.pack_metadata(name, tmp_path, other)
     for invalid in (False, 1, "true"):
         export["recipe"]["locenc"]["retain_sensitive_int8"] = invalid
         path.write_text(json.dumps(compiled))
         with pytest.raises(ValueError, match="selected recipe"):
-            recipe.pack_metadata(name, tmp_path)
+            recipe.pack_metadata(name, tmp_path, plan)
+
+
+@pytest.mark.parametrize("value", ["4.0", "true"])
+def test_invalid_integer_rejected_during_resolution(tmp_path, value):
+    path = tmp_path / "trial.toml"
+    path.write_text(f'base="voxcpm2-v3"\n[lm]\nv_bits={value}\n')
+    with pytest.raises(ValueError, match="integer"):
+        recipe.candidate(path)
+
+
+def test_archive_does_not_transfer_to_another_architecture(tmp_path):
+    plan = recipe.build_plan("voxcpm2-v3", "voxcpm2-npu-v81", "v81")
+    assert not plan["archive"]
+    with pytest.raises(ValueError, match="htp_manifest"):
+        recipe.pack_metadata("voxcpm2-v3", tmp_path, plan)
+
+def test_candidate_cannot_relabel_a_profile_or_reuse_stale_prefill_results():
+    import compile_htp_offline as compiler
+    with pytest.raises(ValueError, match="architecture disagree"):
+        recipe.build_plan("v3-locenc-mixed", "voxcpm2-npu-v79", "v81")
+    inputs = {p.name: "a" * 64 for job in compiler.plan_full_npu_b4(Path(), Path()) for p in job.inputs}
+    report = prefill_report(inputs)
+    report["graphs"]["voxcpm2.res_lm.pf16.onnx"] = "b" * 64
+    with pytest.raises(ValueError, match="stale PF16"):
+        recipe.verify_prefill_report(report, inputs)
+    report = prefill_report(inputs)
+    report["errors"]["voxcpm2.res_lm"]["kv"] = float("nan")
+    with pytest.raises(ValueError, match="Invalid PF16"):
+        recipe.verify_prefill_report(report, inputs)

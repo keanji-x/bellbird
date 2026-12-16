@@ -707,6 +707,82 @@ def export_lm_shard_w4a16(
     )
 
 
+def _check_prefill(name, reference, actual, limit):
+    """Bound relative L2 error separately for every position (and KV head)."""
+    if reference.shape != actual.shape or not reference.size:
+        raise ValueError(f"{name}: shape mismatch {reference.shape} vs {actual.shape}")
+    if not np.isfinite(reference).all() or not np.isfinite(actual).all():
+        raise ValueError(f"{name}: non-finite values")
+    ref = reference.astype(np.float64)
+    delta = np.linalg.norm(actual - ref, axis=-1)
+    error = np.max(delta / np.maximum(np.linalg.norm(ref, axis=-1), 1e-6))
+    if error > limit:
+        raise ValueError(f"{name}: relative L2 error {error:.6g} exceeds {limit}")
+    return error
+
+
+def verify_prefill(out_dir, eval_steps, cos_lm, sin_lm, max_seq, seq_len):
+    import onnxruntime as ort
+
+    from model_recipe import PREFILL_LIMITS
+    errors = {}
+    n = seq_len
+    steps = eval_steps[:n + 1]
+    if not 1 < n < max_seq or [s["pos"] for s in steps] != list(range(n + 1)):
+        raise ValueError(f"PF{n} verification requires consecutive positions 0..{n}")
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 8
+
+    def session(filename):
+        return ort.InferenceSession(os.path.join(out_dir, filename), sess_options=options,
+                                    providers=["CPUExecutionProvider"])
+
+    ref_input = pf_input = np.concatenate([s["base_x_in"] for s in steps], axis=1)
+    for shard, layers in (("base_lm.p0", 14), ("base_lm.p1", 14), ("res_lm", 8)):
+        prefix = f"voxcpm2.{shard}"
+        b1 = session(prefix + ".onnx")
+        pf = session(f"{prefix}.pf{n}.onnx")
+        keys = [f"{kind}_in_{i}" for i in range(layers) for kind in ("k", "v")]
+
+        def run(inputs, width):
+            cache = {k: np.zeros((1, 2, max_seq, 128), np.float32) for k in keys}
+            hidden = []
+            for pos in range(0, n + 1, width):
+                # Both paths decode one more token using their own populated cache.
+                end = min(pos + width, n + 1)
+                size = end - pos
+                mask = np.full((1, 1, size, max_seq + size), MASK_NEG, np.float32)
+                mask[..., :pos] = 0
+                mask[..., max_seq:] = np.triu(mask[..., max_seq:], k=1)
+                feed = dict(cache, x_in=inputs[:, pos:end], attn_mask=mask)
+                if shard != "res_lm":
+                    feed.update(cos_t=cos_lm[:, :, pos:end], sin_t=sin_lm[:, :, pos:end])
+                output, *updates = (pf if size > 1 else b1).run(None, feed)
+                if output.shape != feed["x_in"].shape:
+                    raise ValueError(f"{shard}: invalid hidden output shape {output.shape}")
+                hidden.append(output)
+                for key, update in zip(keys, updates, strict=True):
+                    target = cache[key][:, :, pos:end]
+                    if target.shape != update.shape:
+                        raise ValueError(f"{shard} {key}: invalid KV shape {update.shape}")
+                    target[:] = update
+            return np.concatenate(hidden, axis=1), cache
+
+        # For p1 keep each path’s own p0 output, including the decode token.
+        if shard == "res_lm":
+            ref_input = pf_input = np.concatenate([s["res_x_in"] for s in steps], axis=1)
+        ref_input, ref_cache = run(ref_input, 1)
+        pf_input, pf_cache = run(pf_input, n)
+        # KV512 mixed PF16 baseline peaks at 0.0782 hidden and 0.118 per KV head.
+        hidden_error = _check_prefill(shard, ref_input, pf_input, limit=PREFILL_LIMITS["hidden"])
+        kv_error = max(_check_prefill(f"{shard} {k}", ref_cache[k][:, :, :n + 1],
+                                       pf_cache[k][:, :, :n + 1], limit=PREFILL_LIMITS["kv"]) for k in keys)
+        print(f"[PF{n} + decode] {shard}: worst relative L2 hidden={hidden_error:.6g} KV={kv_error:.6g}", flush=True)
+        errors[prefix] = {"hidden": float(hidden_error), "kv": float(kv_error)}
+        del b1, pf, ref_cache, pf_cache
+    return errors
+
+
 def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, sin_lm: np.ndarray, max_seq: int = MAX_SEQ):
     import onnxruntime as ort
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -842,6 +918,7 @@ class LazySafeTensorDict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
+    ap.add_argument("--prefill-report", help="Record verified prefill graph hashes and errors")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--max-seq", type=int, default=MAX_SEQ, help="Static KV cache length (e.g. 256 or 512)")
     ap.add_argument("--force", action="store_true")
@@ -971,7 +1048,17 @@ def main():
     del sd_lazy
     gc.collect()
     if args.only in ("all", "verify"):
-        verify_lm_shards(out_dir, eval_steps, cos_np, sin_np, max_seq=max_seq)
+        if args.seq_len == 1:
+            verify_lm_shards(out_dir, eval_steps, cos_np, sin_np, max_seq=max_seq)
+        else:
+            errors = verify_prefill(out_dir, eval_steps, cos_np, sin_np, max_seq, args.seq_len)
+            if args.prefill_report:
+                from pathlib import Path
+                from model_recipe import digest
+                graphs = {name + suffix: digest(Path(out_dir) / (name + suffix))
+                          for name in errors for suffix in (".onnx", f".pf{args.seq_len}.onnx")}
+                with open(args.prefill_report, "x", encoding="utf-8") as report:
+                    json.dump({"graphs": graphs, "errors": errors}, report, indent=2)
         print(f"[mem] peak RSS after verify: {rss_mb():.1f} MiB", flush=True)
 
 
