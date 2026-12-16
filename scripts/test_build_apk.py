@@ -1926,3 +1926,36 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
                 accel_backend="qnn",
                 required_runtime_libs=expected_qcom_libs,
             )
+
+
+def test_v3_recipe_selects_complete_modelpack_and_rejects_incompatible_overrides():
+    args = ["--no-local-config", "--profile", "voxcpm2-npu-v79",
+            "--recipe", "voxcpm2-v3", "--mode", "model-pack"]
+    plan = MOD.resolve_plan(MOD.parse_args(args))
+    assert plan.recipe == "voxcpm2-v3"
+    assert len(plan.subgraphs) == len(set(plan.subgraphs)) == 10
+    assert "voxcpm2.res_lm.b4" in plan.subgraphs
+    assert plan.quantize_embed_q8 and plan.slim_npu
+    for extra in (["--profile", "voxcpm2-npu-v81"], ["--no-quantize-embed-q8"],
+                  ["--mode", "core"], ["--graph-dir", "one", "--graph-dir", "two"]):
+        with pytest.raises(ValueError):
+            MOD.resolve_plan(MOD.parse_args(args + extra))
+
+
+def test_recipe_rejects_mixed_artifacts_and_wrong_model(tmp_path, monkeypatch):
+    recipes = MOD._recipe_module()
+    model = tmp_path / "model.qtts"
+    model.write_bytes(b"model")
+    graph = tmp_path / "test.onnx"
+    graph.write_bytes(b"original")
+    lock = {"files": {graph.name: recipes.digest(graph)},
+            "source_qtts_sha256": recipes.digest(model), "slim_sha256": "0" * 64}
+    monkeypatch.setattr(recipes, "pack_metadata", lambda *_: {"lock": lock})
+    graphs = {"test": [graph]}
+    MOD._verify_recipe_inputs("test", model, graphs)
+    model.write_bytes(b"other")
+    with pytest.raises(ValueError, match="qtts"):
+        MOD._verify_recipe_inputs("test", model, graphs)
+    graph.write_bytes(b"different")
+    with pytest.raises(ValueError, match="test.onnx"):
+        MOD._verify_recipe_inputs("test", model, graphs)

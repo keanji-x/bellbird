@@ -195,6 +195,7 @@ class ResolvedPlan:
     bundle_prosody: bool
     allow_downgrade: bool
     keep_gradle_apk: bool
+    recipe: Optional[str] = None
 
 
 def _resolve_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
@@ -1153,7 +1154,16 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
 
     subgraphs = [validate_safe_basename(str(sg), label="subgraph id") for sg in accel.get("subgraphs", [])]
 
-    if getattr(args, "full_npu_b4", False):
+    recipe = getattr(args, "recipe", None)
+    if mode == "model-pack" and getattr(args, "full_npu_b4", False) and recipe is None:
+        recipe = "voxcpm2-v3"
+    if recipe:
+        spec, _ = _recipe_module().resolve(recipe)
+        if mode != "model-pack" or profile_id != spec["profile"] or target_tag != "qnn:v79":
+            raise ValueError("Recipe requires --mode model-pack and its v79 profile")
+        if not slim_npu or not quantize_embed_q8 or len(graph_dirs) != 1:
+            raise ValueError("Recipe requires slim Q8 and exactly one --graph-dir")
+    if recipe or getattr(args, "full_npu_b4", False):
         if not slim_npu or profile_id != "voxcpm2-npu-v79":
             raise ValueError("--full-npu-b4 requires the slim v79 profile")
         subgraphs.extend(f"{sg}.b4" for sg in FULL_NPU_SUBGRAPHS if "_lm" in sg)
@@ -1308,6 +1318,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         bundle_prosody=bundle_prosody,
         allow_downgrade=bool(args.allow_downgrade),
         keep_gradle_apk=bool(args.keep_gradle_apk),
+        recipe=recipe,
     )
 
 
@@ -1380,6 +1391,26 @@ def find_subgraph_artifacts(
                 files.append(cand)
         found[sg] = files
     return found, missing
+
+
+def _recipe_module():
+    tools_dir = str(REPO_ROOT / "tools" / "qnn-locdit-export")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import model_recipe
+    return model_recipe
+
+
+def _verify_recipe_inputs(name: str, qtts: Optional[Path], graphs: Dict[str, List[Path]]) -> None:
+    recipes = _recipe_module()
+    paths = [p for group in graphs.values() for p in group]
+    roots = {p.parent for p in paths}
+    if len(roots) != 1:
+        raise ValueError("Expected one recipe artifact directory")
+    lock = recipes.pack_metadata(name, roots.pop())["lock"]
+    recipes.verify_files(lock["files"], {p.name: p for p in paths})
+    if not qtts or recipes.digest(qtts) not in (lock["source_qtts_sha256"], lock["slim_sha256"]):
+        raise ValueError("Recipe source .qtts mismatch")
 
 
 def _import_compile_htp_offline():
@@ -1897,6 +1928,12 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             )
         else:
             found_graphs, missing_sgs = find_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
+            if plan.recipe and not missing_sgs:
+                try:
+                    _verify_recipe_inputs(plan.recipe, plan.model_qtts, found_graphs)
+                    checks.append(CheckItem("recipe", "ok", f"Verified locked inputs for {plan.recipe}"))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    checks.append(CheckItem("recipe", "fail", str(exc)))
             if missing_sgs:
                 checks.append(
                     CheckItem(
@@ -2595,6 +2632,11 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         effective_model_qtts = None if is_core else plan.model_qtts
         if is_core:
             qtts_info = None
+        elif plan.recipe and plan.model_qtts and (
+            _sha256_file(plan.model_qtts) == _recipe_module().resolve(plan.recipe)[1]["slim_sha256"]
+        ):
+            # Exact reference asset, already pruned. Re-verified before packaging.
+            _assert_direct_regular_file(plan.model_qtts)
         elif plan.slim_npu and plan.model_qtts is not None:
             if plan.accel_backend == "none":
                 raise ValueError("slim_npu=true requires a Full-NPU accel backend")
@@ -2623,6 +2665,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             effective_model_qtts = slim_dst
             qtts_info = inspect_qtts_header(effective_model_qtts)
 
+        recipe_receipt = None
         # Step 3: Prepare accel bundle & emit accel_bundle_manifest.json (All-in-One & ModelPack only)
         bundle_stage_dir = work_dir / "accel-bundle"
         if plan.accel_backend != "none" and not is_core:
@@ -2685,6 +2728,20 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 env=base_env,
                 label=f"[3/6] Emitting accel_bundle_manifest.json (fp={qtts_info.model_fp[:12]}...)",
             )
+
+            if plan.recipe:
+                recipes = _recipe_module()
+                recipe_receipt = recipes.pack_metadata(plan.recipe, plan.graph_dirs[0])
+                spec, lock = recipe_receipt["recipe"], recipe_receipt["lock"]
+                manifest = json.loads((bundle_stage_dir / "accel_bundle_manifest.json").read_text())
+                recipes.verify_files(lock["files"], {
+                    p.name: p for p in bundle_stage_dir.iterdir() if p.suffix in (".bin", ".onnx")
+                })
+                if (qtts_info.model_fp != lock["model_fp"]
+                        or recipes.digest(effective_model_qtts) != lock["slim_sha256"]
+                        or manifest["compile_options"]["lm_max_seq"] != spec["kv_length"]
+                        or manifest["runtime_compat"]["qnn_sdk_version"] != lock["qnn_sdk_version"]):
+                    raise ValueError("Staged model or QNN settings do not match the recipe")
 
         prosody_bundled_fp: Optional[str] = None
         effective_runtime_libs: List[str] = []
@@ -2878,6 +2935,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 pushed_paths.append(f"{serial}:{remote_prosody}")
 
         receipt = {
+            "quantization": recipe_receipt,
             "git_rev": git_rev,
             "mode": plan.mode,
             "package_name": plan.package_name,
@@ -2921,6 +2979,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
 def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
     return {
+        "recipe": plan.recipe,
         "mode": plan.mode,
         "package_name": plan.package_name,
         "profile_id": plan.profile_id,
@@ -3006,6 +3065,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Path overrides
     p.add_argument("--model", default=None, help="Override path to packed .qtts model.")
     p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.wav voice anchors to bundle.")
+    p.add_argument("--recipe", help="Use reviewed ModelPack recipe in build/recipes (implies B4)")
     p.add_argument("--full-npu-b4", action="store_true", help="Include shared v79 B4 decode and acoustic graphs")
     p.add_argument("--graph-dir", action="append", default=None, help="Override HTP graph directory (repeatable).")
     p.add_argument("--runtime-libs-dir", default=None, help="Override directory containing QNN/ORT arm64-v8a .so files.")

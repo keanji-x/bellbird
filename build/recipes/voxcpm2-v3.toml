@@ -1,0 +1,32 @@
+# Xiaomi 15 v3 reference. Projection indices are zero-based.
+# The digest lock is reviewed separately. Editing this file invalidates that lock.
+schema = 1
+id = "voxcpm2-v3"
+profile = "voxcpm2-npu-v79"
+embedding = "Q8_0_G32"
+activation = "uint16"
+kv_length = 512
+decode_batches = [1, 4]
+prefill_tokens = 16
+
+[lm]
+# q/k/o/gate/up use INT4. Keep v and down at INT8 for stability.
+weight_bits = 4
+v_bits = 8
+down_bits = 8
+# Floating down projections use the exporter's overflow protection.
+base_float_down = [2, 27]
+res_float_down = []
+
+[locdit]
+weight_bits = 8
+float_down = [0]
+float_output = true
+
+[locenc]
+# Original v3 did not retain INT8 o/down weights. Standalone exporter defaults stay conservative.
+retain_sensitive_int8 = false
+weight_bits = 4
+# Require calibration outlier detection to agree with this list.
+float_down = [0]
+float_to_lm = true

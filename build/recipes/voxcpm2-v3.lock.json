@@ -1,0 +1,50 @@
+{
+  "files": {
+    "voxcpm2.base_lm.p0.b4.ctx.onnx": "27d56cc032c32998efdcbfcea27729a04b37cd19d3a69e7d61a470102d565d7c",
+    "voxcpm2.base_lm.p0.ctx.onnx": "ae360b855311bc9a23a03c4b93be8c697c3c48edb2b759749f74955eed8f9604",
+    "voxcpm2.base_lm.p0.ctx_qnn.bin": "6a774577115923c7ea34fe740bb1bc7d273de22dd3c2f53be1eb925a011fe58d",
+    "voxcpm2.base_lm.p0.pf16.ctx.onnx": "03a34826516be8526c60c5bb5c1ab5296a2b4c7388073a3d1b79b6e997bd6f1b",
+    "voxcpm2.base_lm.p1.b4.ctx.onnx": "8ba3370c84794822f682b5a63efa7e5697037b312045f3a0d6e5f44b1639b381",
+    "voxcpm2.base_lm.p1.ctx.onnx": "29d6bae0faafbe78fd82af64338d2b7a6e3be3d3b2e8b282036cb05a0ee8a226",
+    "voxcpm2.base_lm.p1.ctx_qnn.bin": "9261af91918ccf61d95b8da24965035aab92e7d9313becc5497259a461dfb0db",
+    "voxcpm2.base_lm.p1.pf16.ctx.onnx": "fd8bd612933e880dbf468a666377ac981543567d2b9e908e6651f3703e4636e6",
+    "voxcpm2.locdit.b1.ctx.onnx": "f7ea6cd85b0305e9835bfda40979e1b9395bbcaa9c10af7cdcb529dc401b264b",
+    "voxcpm2.locdit.b1.ctx_qnn.bin": "5be8a33e5bb11e24ae591ba709ffc7bc17cf9c5109e4d74f3ec8b9ddb76585dc",
+    "voxcpm2.locdit.b4.ctx.onnx": "d932e35e4715c79fce9d46adf31ab129372416fd332feb3d247cb06fda9de1f9",
+    "voxcpm2.locenc.b1.ctx.onnx": "21acdec4af9f3e6c65ab9cd64bbb0025acc03f37fc35b4bce958d282af4ed312",
+    "voxcpm2.locenc.b1.ctx_qnn.bin": "6bd0335eac515cc104bf50432528025d308ce4f979af9ba61799faf78283ffda",
+    "voxcpm2.locenc.b4.ctx.onnx": "777dfccb39db869c0b1a2ebdc42c270efc5dc4229599c481fa339ec963518045",
+    "voxcpm2.res_lm.b4.ctx.onnx": "e191a4e5aac597cf09fb2fec11b2a65bf2ae3d5f968db515b738546baad7e812",
+    "voxcpm2.res_lm.ctx.onnx": "43ff106fce2a9e3b5535efbed68b66c010ac38b68859e439406f8fa6a992e30d",
+    "voxcpm2.res_lm.ctx_qnn.bin": "d19536431359b0228ebc79be3db45d4e5283192e42b0f0090a2c0bf54d326a28",
+    "voxcpm2.res_lm.pf16.ctx.onnx": "4a91db819e994d998e7d2383ad3ef73cfbf93e9aae24f36aa78882aaca251e4c"
+  },
+  "inputs": {
+    "_calib_v2_cache.npz": "27ca78a685997474dede94e96f24449a4c4dcb11394c2528e2c5c0696e9b2f7d",
+    "_lm_calib_cache.npz": "5b6046c9b5f85020c8f1444dbaad395440ab2a0edb715f0d48573b65de48f5da",
+    "config.json": "405f0dcd92f7feba6011ed4eac5c8d4f74cba9712f07fd5cfa3063bbdd95402c",
+    "model.safetensors": "f7f964cfa9da23653baec6e6f7750719977ad944ed9f95fe52fe3a620506891d",
+    "tokenizer.json": "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20"
+  },
+  "model_fp": "6e2691e2ae78566b1049c7555a5a1a3a",
+  "onnx": {
+    "locdit_v2_real_b1_w8a16.onnx": "0158d1263ec9c87daa68d1ed37b254ef9ad414b0dcc6fb12826b2319dcf08e4b",
+    "locdit_v2_real_b4_w8a16.onnx": "83e4c93b0687a743a83e1e159279c28ecde45ee84eb561e7ddbbe14ac0f2d147",
+    "locenc_v2_real_b1_w4a16.onnx": "4b5885c8ff7331bd8fa6561f40d634a40e5eb09ca827e82ce6d48c3bce9ba113",
+    "locenc_v2_real_b4_w4a16.onnx": "3e5a81a8db498127a4ffa5bca4a35aefe0af32bbdfd4109e59401f9ddf058068",
+    "voxcpm2.base_lm.p0.b4.onnx": "4970229966fb833bd67baddd355121d29f1d6cac1991e4f737a237fa09744d3c",
+    "voxcpm2.base_lm.p0.onnx": "30f9dae2456ba61412aed6d6d104e1d1f3fc67a3a835ecce54a3962a6481329d",
+    "voxcpm2.base_lm.p0.pf16.onnx": "2d10e876df54c08452c23ee99e79b014eb9b20b70d52f091c1e2424eb50ef445",
+    "voxcpm2.base_lm.p1.b4.onnx": "19de7f0f96e1611778e82672422ed761af93bcf538b8b85f64be0bec0abb7d9e",
+    "voxcpm2.base_lm.p1.onnx": "c8c04d5faa962940124bbafadb8ee00832d6e17eb9ddc771e741d2b8e72e3be9",
+    "voxcpm2.base_lm.p1.pf16.onnx": "f49b460b2e4992fe35b01e1f9fad465f4433500c9041b3e71f44bab037b6cffa",
+    "voxcpm2.res_lm.b4.onnx": "9321779cfe0e51b54698cb8e1425ffe56bc3e42ddaa610c8e9a905d3699adff5",
+    "voxcpm2.res_lm.onnx": "3fd324cb5a86d1b81d260d85b0c61fe2d03a27b9f76a1ac2b4c1a5cb8dac6110",
+    "voxcpm2.res_lm.pf16.onnx": "72b93a23caaa45881eacd6406282e5b812458f0f200ee6af3d1089eb79418e72"
+  },
+  "qnn_sdk_version": "2.48.40",
+  "recipe_sha256": "25de78baec98f430a478ff854a49fbfc6dce423ba45201d997c277ff8f3e2ece",
+  "reference_apk_sha256": "48568ec2f2c43386fa044f13c9577f61a82c11462babc78e0330717a2cffc6e6",
+  "slim_sha256": "79d9ee143d24900d170e7dc45c932f2bf28429204250ca5bcb7f2fa2e2e3e5e8",
+  "source_qtts_sha256": "b9ac4e151c2834d3f2e1aa87f03b2afbf256ef5cf4ba2609409f29db6e80b878"
+}

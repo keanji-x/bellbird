@@ -7,6 +7,8 @@ Compiles exported VoxCPM2 ONNX subgraphs into Android-ready QNN HTP context bina
   so decode and chunked prefill share a single `.ctx_qnn.bin` payload.
 - Diffusion/encoder subgraphs (`voxcpm2.locdit.b1`, `voxcpm2.locenc.b1`): compiled as
   standalone embedded context graphs (`ep.context_embed_mode=1`).
+- --full-npu-b4 adds derived LM B4 decode and exported acoustic B4 graphs to
+  the five v79 sharing groups, with one external context per group.
 - Emitted `.ctx.onnx` wrapper shells have `ir_version` capped at `10` for compatibility
   with Android `onnxruntime-android-qnn:1.29.0`.
 
@@ -120,10 +122,10 @@ _SAFE_SUBGRAPH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 @dataclass(frozen=True)
 class CompileJob:
-    """One offline compilation unit (standalone graph or weight-shared LM pair)."""
+    """One offline compilation unit (standalone graph or weight-sharing group)."""
 
     subgraph: str
-    kind: str  # "lm_weight_shared" | "standalone"
+    kind: str  # "lm_weight_shared" | "standalone" | "full_npu_b4"
     is_lm: bool
     inputs: Tuple[Path, ...]
     outputs: Tuple[Path, ...]
@@ -214,6 +216,43 @@ def plan_compile_jobs(
                 )
             )
     return jobs
+
+
+def plan_full_npu_b4(in_dir: Path, out_dir: Path) -> List[CompileJob]:
+    jobs = []
+    for sg in DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS:
+        lm = sg in DEFAULT_LM_SHARDS
+        b4 = sg.removesuffix(".b1") + ".b4"
+        sources = (sg, sg + ".pf16") if lm else (sg, b4)
+        # LM B4 is derived in a temporary directory during compilation.
+        contexts = (*sources, b4) if lm else sources
+        jobs.append(CompileJob(
+            sg, "full_npu_b4", lm,
+            tuple(in_dir / f"{name}.onnx" for name in sources),
+            tuple(out_dir / f"{name}.ctx.onnx" for name in contexts),
+        ))
+    return jobs
+
+
+def derive_lm_b4(src: Path, dst: Path) -> None:
+    """Expand the static batch axis of decode I/O, KV caches and reshape constants."""
+    import onnx
+
+    model = onnx.load(src)
+    for value in (*model.graph.input, *model.graph.output):
+        dims = value.type.tensor_type.shape.dim
+        if not dims or dims[0].dim_value != 1:
+            raise ValueError(f"{src.name}: expected batch 1 for {value.name}")
+        dims[0].dim_value = 4
+    for tensor in model.graph.initializer:
+        if tensor.name.startswith("shape_"):
+            shape = onnx.numpy_helper.to_array(tensor).copy()
+            if shape.ndim != 1 or not shape.size or shape[0] != 1:
+                raise ValueError(f"{src.name}: expected batch 1 for {tensor.name}")
+            shape[0] = 4
+            tensor.CopyFrom(onnx.numpy_helper.from_array(shape, tensor.name))
+    onnx.checker.check_model(model, full_check=True)
+    onnx.save(model, dst)
 
 
 def validate_inputs_and_dirs(in_dir: Path, out_dir: Path, jobs: Sequence[CompileJob]) -> None:
@@ -394,8 +433,8 @@ def _pb_scan_sparse_tensor(buf: memoryview, start: int, end: int, refs: set[str]
             pos = _pb_skip(buf, pos, end, swt)
 
 
-def _pb_scan_value_info_for_k_in_0(buf: memoryview, start: int, end: int) -> Optional[int]:
-    """Parse ValueInfoProto for `k_in_0` (`[1, 2, MAX_SEQ, 128]`) and return static `MAX_SEQ`."""
+def _pb_scan_value_info_for_k_in_0(buf: memoryview, start: int, end: int, batch: int) -> Optional[int]:
+    """Parse ValueInfoProto for `k_in_0` (`[batch, 2, MAX_SEQ, 128]`) and return static `MAX_SEQ`."""
     pos = start
     name = ""
     type_bounds: Optional[tuple[int, int]] = None
@@ -468,7 +507,7 @@ def _pb_scan_value_info_for_k_in_0(buf: memoryview, start: int, end: int) -> Opt
             dims.append(None if has_dim_param else dim_val)
         else:
             dpos = _pb_skip(buf, dpos, dend, wt)
-    if len(dims) == 4 and dims[0] in (1, 4) and dims[1] == 2 and dims[3] == 128:
+    if len(dims) == 4 and dims[0] == batch and dims[1] == 2 and dims[3] == 128:
         max_seq = dims[2]
         if max_seq is not None and 64 <= max_seq <= 4096:
             return int(max_seq)
@@ -484,6 +523,7 @@ def _pb_scan_graph(
     ep_count: List[int],
     lm_max_seq_out: List[Optional[int]],
     depth: int,
+    batch: int,
 ) -> None:
     if depth > 8:
         raise ValueError("ONNX subgraph recursion depth exceeded")
@@ -535,7 +575,7 @@ def _pb_scan_graph(
                         elif af in (6, 11) and awt == 2:
                             g_start, g_end = _pb_read_len_bounds(buf, apos, aend)
                             _pb_scan_graph(
-                                buf, g_start, g_end, refs, ep_sdks, ep_count, lm_max_seq_out, depth + 1
+                                buf, g_start, g_end, refs, ep_sdks, ep_count, lm_max_seq_out, depth + 1, batch
                             )
                             apos = g_end
                         elif af in (22, 23) and awt == 2:
@@ -581,7 +621,7 @@ def _pb_scan_graph(
             pos = t_end
         elif gf == 11 and gwt == 2 and depth == 0:
             v_start, v_end = _pb_read_len_bounds(buf, pos, end)
-            found = _pb_scan_value_info_for_k_in_0(buf, v_start, v_end)
+            found = _pb_scan_value_info_for_k_in_0(buf, v_start, v_end, batch)
             if found is not None:
                 lm_max_seq_out[0] = found
             pos = v_end
@@ -625,7 +665,9 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                         ir_version, pos = _pb_read_varint(view, pos, size)
                     elif field == 7 and wt == 2:
                         g_start, g_end = _pb_read_len_bounds(view, pos, size)
-                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_count, lm_max_seq_out, 0)
+                        batch = 4 if onnx_path.name.endswith(".b4.ctx.onnx") else 1
+                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_count,
+                                       lm_max_seq_out, 0, batch)
                         pos = g_end
                         saw_graph = True
                     else:
@@ -744,11 +786,13 @@ def build_accel_bundle_manifest(
             if not out_ctx.exists():
                 raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
             meta = inspect_onnx_ctx_file(out_ctx)
+            if job.kind == "full_npu_b4" and meta.external_refs != (f"{job.subgraph}.ctx_qnn.bin",):
+                raise ValueError(f"{out_ctx.name} must share {job.subgraph}.ctx_qnn.bin")
             if job.is_lm:
                 if meta.lm_max_seq is None:
                     raise ValueError(
                         f"LM graph {out_ctx.name} is missing a valid static FLOAT k_in_0 "
-                        f"[1, 2, 64..4096, 128] input descriptor"
+                        f"[{4 if out_ctx.name.endswith('.b4.ctx.onnx') else 1}, 2, 64..4096, 128] input descriptor"
                     )
                 sg_lm_max_seqs.add(meta.lm_max_seq)
             if meta.ir_version > max_ir_version:
@@ -805,6 +849,15 @@ def build_accel_bundle_manifest(
             )
         bundle_ir_versions.add(sg_ir)
         bundle_sdk_versions.add(sg_sdk)
+        if job.kind == "full_npu_b4":
+            # Runtime looks up B4 separately. PF16 stays with B1.
+            b4 = job.outputs[-1].name
+            shared = f"{job.subgraph}.ctx_qnn.bin"
+            subgraphs[b4.removesuffix(".ctx.onnx")] = {
+                "onnx_ir_version": sg_ir,
+                "qnn_sdk_version": sg_sdk,
+                "files": {b4: files.pop(b4), shared: files[shared]},
+            }
         subgraphs[job.subgraph] = {
             "onnx_ir_version": sg_ir,
             "qnn_sdk_version": sg_sdk,
@@ -929,6 +982,17 @@ def cap_ir_version(ctx_onnx_path: Path, max_ir_version: int) -> bool:
     return True
 
 
+def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str) -> Dict[str, Any]:
+    from model_recipe import resolve, verify_export, verify_files
+
+    receipt = json.loads((in_dir / "export-receipt.json").read_text(encoding="utf-8"))
+    if receipt["model_fp"] != model_fp:
+        raise ValueError("Export receipt model fingerprint mismatch")
+    verify_export(receipt, *resolve(receipt["recipe"]["id"]))
+    verify_files(receipt["onnx"], {p.name: p for job in jobs for p in job.inputs})
+    return receipt
+
+
 def execute_jobs(
     jobs: Sequence[CompileJob],
     target: HexagonTarget,
@@ -942,6 +1006,9 @@ def execute_jobs(
     expected_qnn_sdk_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
+    export = None
+    if any(j.kind == "full_npu_b4" for j in jobs):
+        export = check_export_receipt(in_dir, jobs, model_fp)
 
     import onnxruntime as ort
     import onnxruntime_qnn as oq
@@ -965,7 +1032,7 @@ def execute_jobs(
         clear_previous_outputs(out_dir, job)
         t0 = time.time()
 
-        if job.kind == "lm_weight_shared":
+        if job.kind in ("lm_weight_shared", "full_npu_b4"):
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
@@ -974,24 +1041,32 @@ def execute_jobs(
                 "enable_htp_fp16_precision": "1",
                 "enable_htp_weight_sharing": "1",
             }
-            sessions = []
-            try:
-                for idx, (inp, out_ctx) in enumerate(zip(job.inputs, job.outputs)):
-                    is_last = idx == len(job.inputs) - 1
-                    so = ort.SessionOptions()
-                    so.intra_op_num_threads = intra_threads
-                    so.inter_op_num_threads = 1
-                    so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-                    so.add_session_config_entry("ep.context_enable", "1")
-                    so.add_session_config_entry("ep.context_embed_mode", "0")
-                    so.add_session_config_entry("ep.context_file_path", str(out_ctx))
-                    so.add_session_config_entry("ep.share_ep_contexts", "1")
-                    if is_last:
-                        so.add_session_config_entry("ep.stop_share_ep_contexts", "1")
-                    so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
-                    sessions.append(ort.InferenceSession(str(inp), sess_options=so))
-            finally:
-                sessions.clear()
+            if job.kind == "full_npu_b4" and not job.is_lm:
+                del qnn_opts["htp_arch"]  # acoustic v3 uses soc_model alone
+            with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+                inputs = job.inputs
+                if job.kind == "full_npu_b4" and job.is_lm:
+                    b4 = Path(tmp) / f"{job.subgraph}.b4.onnx"
+                    derive_lm_b4(inputs[0], b4)
+                    inputs = (*inputs, b4)
+                sessions = []
+                try:
+                    for idx, (inp, out_ctx) in enumerate(zip(inputs, job.outputs, strict=True)):
+                        is_last = idx == len(inputs) - 1
+                        so = ort.SessionOptions()
+                        so.intra_op_num_threads = intra_threads
+                        so.inter_op_num_threads = 1
+                        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                        so.add_session_config_entry("ep.context_enable", "1")
+                        so.add_session_config_entry("ep.context_embed_mode", "0")
+                        so.add_session_config_entry("ep.context_file_path", str(out_ctx))
+                        so.add_session_config_entry("ep.share_ep_contexts", "1")
+                        if is_last:
+                            so.add_session_config_entry("ep.stop_share_ep_contexts", "1")
+                        so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
+                        sessions.append(ort.InferenceSession(str(inp), sess_options=so))
+                finally:
+                    sessions.clear()
         else:
             qnn_opts = {
                 "backend_type": "htp",
@@ -1069,6 +1144,9 @@ def execute_jobs(
         qnn_sdk_version=resolved_sdk_for_manifest,
         ir_version=resolved_ir_for_manifest,
     )
+    if export is not None:
+        manifest["export"] = export
+        manifest["compiler_sha256"] = sha256_file(Path(__file__))
     manifest_path = out_dir / "htp_manifest.json"
     fd, tmp_manifest = tempfile.mkstemp(
         dir=str(out_dir), prefix=".htp_manifest.", suffix=".tmp"
@@ -1106,6 +1184,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--qnn-sdk-version",
         default=None,
         help="Optional explicit QNN SDK version override; by default extracted directly from each graph's EPContext.ep_sdk_version.",
+    )
+    p.add_argument(
+        "--full-npu-b4", action="store_true",
+        help="Compile all v79 LM decode/PF16 + derived B4 and voxcpm2.{locdit,locenc}.b{1,4}.onnx.",
     )
     p.add_argument(
         "--subgraphs",
@@ -1157,7 +1239,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     target = HEXAGON_TARGETS[args.arch]
-    if args.emit_bundle_manifest_only:
+    if args.full_npu_b4:
+        if args.arch != "v79" or args.subgraphs != list(DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS):
+            raise ValueError("--full-npu-b4 requires v79 and the default five subgraphs")
+        if args.in_dir is None or args.emit_bundle_manifest_only:
+            raise ValueError("--full-npu-b4 requires --in-dir and compilation mode")
+        jobs = plan_full_npu_b4(args.in_dir, args.out_dir)
+    elif args.emit_bundle_manifest_only:
         jobs = plan_migration_jobs(args.out_dir, target, args.subgraphs)
     else:
         if args.in_dir is None:

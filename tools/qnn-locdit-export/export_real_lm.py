@@ -861,7 +861,11 @@ def main():
     ap.add_argument("--v-bits", type=int, choices=[4, 8], default=8)
     ap.add_argument("--w8-base-down", default="", help="Comma-separated base_lm layers kept in W8 down_proj")
     ap.add_argument("--w8-res-down", default="", help="Comma-separated res_lm layers kept in W8 down_proj")
+    ap.add_argument("--base-float-down", default="2,27")
+    ap.add_argument("--res-float-down", default="")
     args = ap.parse_args()
+    base_float = {int(i) for i in args.base_float_down.split(",") if i.strip()}
+    res_float = {int(i) for i in args.res_float_down.split(",") if i.strip()}
 
     hf_dir = args.hf_dir
     out_dir = args.out_dir
@@ -939,7 +943,7 @@ def main():
     if args.only in ("all", "p0") and (args.force or not os.path.exists(p0_path)):
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 0, 14, has_rope=True, apply_final_norm=False,
-            fp16_down_layers={2}, cfg=cfg, out_path=p0_path, seq_len=args.seq_len,
+            fp16_down_layers=base_float.intersection(range(14)), cfg=cfg, out_path=p0_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
             max_seq=max_seq,
         )
@@ -948,7 +952,7 @@ def main():
     if args.only in ("all", "p1") and (args.force or not os.path.exists(p1_path)):
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 14, 28, has_rope=True, apply_final_norm=True,
-            fp16_down_layers={27}, cfg=cfg, out_path=p1_path, seq_len=args.seq_len,
+            fp16_down_layers=base_float.intersection(range(14, 28)), cfg=cfg, out_path=p1_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
             max_seq=max_seq,
         )
@@ -957,7 +961,7 @@ def main():
     if args.only in ("all", "res") and (args.force or not os.path.exists(res_path)):
         export_lm_shard_w4a16(
             sd_lazy, res_trace, "residual_lm", 0, 8, has_rope=False, apply_final_norm=True,
-            fp16_down_layers=set(), cfg=cfg, out_path=res_path, seq_len=args.seq_len,
+            fp16_down_layers=res_float, cfg=cfg, out_path=res_path, seq_len=args.seq_len,
             down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_res,
             max_seq=max_seq,
         )

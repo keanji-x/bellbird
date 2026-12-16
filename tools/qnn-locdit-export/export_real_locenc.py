@@ -229,6 +229,7 @@ def export_locenc_qdq_onnx(
     dtype_act: str = "uint16",
     fp16_down_layers: Set[int] | None = None,
     weight_bits: int = 8,
+    retain_sensitive_int8: bool = True,
 ) -> None:
     """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocEnc + enc_to_lm_proj."""
     assert batch_size >= 1
@@ -320,7 +321,7 @@ def export_locenc_qdq_onnx(
         # Mixed-precision safety guard under W4: keep attention output (`o_proj`),
         # FFN down-projection (`down_proj`), and LM bridge (`enc_to_lm_proj`) in INT8
         # to preserve autoregressive conditioning fidelity and voice-cloning timbre.
-        is_sensitive_w8 = (
+        is_sensitive_w8 = retain_sensitive_int8 and (
             "o_proj" in w_key
             or "down_proj" in w_key
             or "enc_to_lm_proj" in w_key
@@ -622,8 +623,8 @@ def verify_locenc_models(
     max_pad_diff = max(pad_diffs)
 
     print("\n================ LOCENC HOST NUMERICAL VERIFICATION GATE ================")
-    print(f"[LocEnc B=1 W8A16] ({len(eval_patches)} held-out patches): cosine={cos1:.6f}  pearson={r1:.6f}  SNR={snr1:.2f} dB  max_abs={max1:.5f}")
-    print(f"[LocEnc B=4 W8A16] (4 held-out patches):           cosine={cos4:.6f}  pearson={r4:.6f}  SNR={snr4:.2f} dB  max_abs={max4:.5f}")
+    print(f"[LocEnc B=1 W{weight_bits}A16] ({len(eval_patches)} held-out patches): cosine={cos1:.6f}  pearson={r1:.6f}  SNR={snr1:.2f} dB  max_abs={max1:.5f}")
+    print(f"[LocEnc B=4 W{weight_bits}A16] (4 held-out patches):           cosine={cos4:.6f}  pearson={r4:.6f}  SNR={snr4:.2f} dB  max_abs={max4:.5f}")
     print(f"[LocEnc B=4 lane isolation] per-lane max_abs vs B=1 = {[round(d, 7) for d in lane_diffs]} (max={max_lane_diff:.2e})")
     print(f"[LocEnc B=4 zero-pad B=2]   active-lane max_abs vs B=1 = {[round(d, 7) for d in pad_diffs]} (max={max_pad_diff:.2e})")
     print("=========================================================================\n")
@@ -665,6 +666,8 @@ def main():
         default=8,
         help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (per-channel W4A16 for v73+/v79)",
     )
+    parser.add_argument("--retain-sensitive-int8", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--expect-float-down", help="Fail if calibration selects different floating layers")
     args = parser.parse_args()
     calib_cache = args.calib_cache or os.path.join(args.out_dir, "_calib_v2_cache.npz")
 
@@ -731,11 +734,17 @@ def main():
 
     fp16_down_layers = detect_outlier_down_layers(trace, enc_ref.LAYERS)
 
+    if args.expect_float_down is not None:
+        expected = {int(i) for i in args.expect_float_down.split(",") if i.strip()}
+        if set(fp16_down_layers) != expected:
+            raise ValueError(f"LocEnc floating layer drift: {fp16_down_layers} vs {expected}")
     ptag = "w4a16" if args.weight_bits == 4 else "w8a16"
     b1_path = os.path.join(args.out_dir, f"locenc_v2_real_b1_{ptag}.onnx")
     b4_path = os.path.join(args.out_dir, f"locenc_v2_real_b4_{ptag}.onnx")
-    export_locenc_qdq_onnx(enc_ref, trace, b1_path, batch_size=1, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits)
-    export_locenc_qdq_onnx(enc_ref, trace, b4_path, batch_size=4, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits)
+    export_locenc_qdq_onnx(enc_ref, trace, b1_path, batch_size=1, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits,
+                           retain_sensitive_int8=args.retain_sensitive_int8)
+    export_locenc_qdq_onnx(enc_ref, trace, b4_path, batch_size=4, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits,
+                           retain_sensitive_int8=args.retain_sensitive_int8)
 
     verify_locenc_models(enc_ref, eval_patches, b1_path, b4_path, weight_bits=args.weight_bits)
 

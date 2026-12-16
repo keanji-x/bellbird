@@ -1,0 +1,5 @@
+# Trial only. Reuse the locked source checkpoint, recalibrate the LM with current code.
+base = "voxcpm2-v3"
+
+[locenc]
+retain_sensitive_int8 = true

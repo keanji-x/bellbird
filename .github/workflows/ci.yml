@@ -51,6 +51,7 @@ jobs:
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \
+            tools/qnn-locdit-export/test_model_recipe.py \
             tools/qnn-locdit-export/test_export_common.py \
             scripts/test_verify_npu_summary.py \
             scripts/test_build_apk.py
