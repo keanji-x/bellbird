@@ -43,8 +43,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+QNN_TOOLS_DIR = str(REPO_ROOT / "tools" / "qnn-locdit-export")
+if QNN_TOOLS_DIR not in sys.path:
+    sys.path.insert(0, QNN_TOOLS_DIR)
+import qnn_targets
+import model_recipe
+import voxcpm_layout as layout
+
 PROFILES_DIR = REPO_ROOT / "build" / "profiles"
-SOC_REGISTRY_PATH = REPO_ROOT / "crates" / "voice-hal" / "soc_registry.toml"
+SOC_REGISTRY_PATH = qnn_targets.SOC_REGISTRY_PATH
 DEFAULT_LOCAL_CONFIG = REPO_ROOT / "build" / "local.toml"
 DEFAULT_PROFILE_ID = "voxcpm2-npu-v79"
 BUILD_MODES = ("all-in-one", "core", "model-pack")
@@ -62,18 +69,6 @@ COMMON_QNN_RUNTIME_LIBS = (
     "libonnxruntime.so",
     "libQnnHtp.so",
     "libQnnSystem.so",
-)
-FULL_NPU_LM_SUBGRAPHS = (
-    "voxcpm2.base_lm.p0",
-    "voxcpm2.base_lm.p1",
-    "voxcpm2.res_lm",
-)
-FULL_NPU_SUBGRAPHS = (
-    "voxcpm2.base_lm.p0",
-    "voxcpm2.base_lm.p1",
-    "voxcpm2.res_lm",
-    "voxcpm2.locdit.b1",
-    "voxcpm2.locenc.b1",
 )
 BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
 SAFE_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -365,18 +360,21 @@ def _load_soc_registry_hexagon_arches(
     """Parse `[[hexagon_arch]]` entries from `crates/voice-hal/soc_registry.toml`."""
     path = registry_path if registry_path is not None else SOC_REGISTRY_PATH
     _assert_direct_regular_file(path)
-    data = _load_toml(path)
-    arches: Dict[int, Dict[str, Any]] = {}
-    for entry in data.get("hexagon_arch", []):
-        arch_num = int(entry["arch"])
-        arches[arch_num] = {
-            "arch": arch_num,
-            "target_tag": str(entry["target_tag"]),
-            "native_w4a16": bool(entry.get("native_w4a16", False)),
-            "preferred_weight_bits": int(entry.get("preferred_weight_bits", 8)),
-            "default_qnn_soc_model": int(entry.get("default_qnn_soc_model", 0)),
+    targets = (
+        qnn_targets.HEXAGON_TARGETS
+        if registry_path is None and path == qnn_targets.SOC_REGISTRY_PATH
+        else qnn_targets.load_hexagon_targets(path)
+    )
+    return {
+        int(target.htp_arch): {
+            "arch": int(target.htp_arch),
+            "target_tag": target.target_tag,
+            "native_w4a16": target.native_w4a16,
+            "preferred_weight_bits": target.preferred_weight_bits,
+            "default_qnn_soc_model": int(target.soc_model),
         }
-    return arches
+        for target in targets.values()
+    }
 
 
 def _parse_hexagon_arch_num(raw: str) -> int:
@@ -1154,20 +1152,22 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     if recipe is not None and not recipe.strip():
         raise ValueError("--recipe cannot be empty")
     full_b4 = getattr(args, "full_npu_b4", False) or any(
-        sg.endswith(".b4") and "_lm" in sg for sg in subgraphs
+        sg in layout.LM_B4 for sg in subgraphs
     )
     if mode == "model-pack" and full_b4 and recipe is None:
         recipe = "voxcpm2-v3"
+    rebuild = getattr(args, "rebuild_recipe", False)
+    if rebuild and not recipe:
+        raise ValueError("--rebuild-recipe requires a ModelPack recipe")
     quantization_plan = None
     if recipe or full_b4:
         if not slim_npu or accel_backend != "qnn" or not qnn_arch_info or not qnn_arch_info["native_w4a16"]:
             raise ValueError("Full-NPU B4 requires a slim QNN profile with native W4A16")
-        extra = [sg.removesuffix(".b1") + ".b4" for sg in FULL_NPU_SUBGRAPHS]
-        subgraphs.extend(sg for sg in extra if sg not in subgraphs)
+        subgraphs.extend(sg for sg in layout.B4 if sg not in subgraphs)
     if recipe:
         if mode != "model-pack" or not quantize_embed_q8 or len(graph_dirs) != 1:
             raise ValueError("Recipe requires --mode model-pack, slim Q8 and exactly one --graph-dir")
-        quantization_plan = _recipe_module().build_plan(recipe, profile_id, normalized_hexagon_arch)
+        quantization_plan = model_recipe.build_plan(recipe, profile_id, normalized_hexagon_arch, rebuild=rebuild)
         if not quantization_plan["archive"]:
             # Preserve the Android package ID for upgrades; isolate test artifacts and receipts.
             validate_safe_basename(profile_id, label="profile id")
@@ -1193,10 +1193,10 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
                     f"slim_npu=true is incompatible with hexagon_arch={normalized_hexagon_arch!r}: "
                     f"crates/voice-hal/soc_registry.toml declares native_w4a16=false"
                 )
-        missing_full = [sg for sg in FULL_NPU_SUBGRAPHS if sg not in subgraphs]
+        missing_full = [sg for sg in layout.PRIMARY if sg not in subgraphs]
         if missing_full:
             raise ValueError(
-                f"slim_npu=true requires all 5 Full-NPU subgraphs {list(FULL_NPU_SUBGRAPHS)}; "
+                f"slim_npu=true requires all 5 Full-NPU subgraphs {list(layout.PRIMARY)}; "
                 f"missing {missing_full} in profile '{profile_id}'"
             )
 
@@ -1407,30 +1407,18 @@ def find_subgraph_artifacts(
     return found, missing
 
 
-def _recipe_module():
-    tools_dir = str(REPO_ROOT / "tools" / "qnn-locdit-export")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import model_recipe
-    return model_recipe
-
-
 def _verify_recipe_inputs(plan: Dict[str, Any], qtts: Optional[Path], graphs: Dict[str, List[Path]]) -> None:
-    recipes = _recipe_module()
     paths = [p for group in graphs.values() for p in group]
     roots = {p.parent for p in paths}
     if len(roots) != 1:
         raise ValueError("Expected one recipe artifact directory")
-    lock = recipes.pack_metadata(plan["id"], roots.pop(), plan)["lock"]
-    recipes.verify_files(lock["files"], {p.name: p for p in paths})
-    if not qtts or recipes.digest(qtts) not in (lock["source_qtts_sha256"], lock["slim_sha256"]):
+    lock = model_recipe.pack_metadata(plan["id"], roots.pop(), plan)["lock"]
+    model_recipe.verify_files(lock["files"], {p.name: p for p in paths})
+    if not qtts or model_recipe.digest(qtts) not in (lock["source_qtts_sha256"], lock["slim_sha256"]):
         raise ValueError("Recipe source .qtts mismatch")
 
 
 def _import_compile_htp_offline():
-    tools_dir = str(REPO_ROOT / "tools" / "qnn-locdit-export")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
     import compile_htp_offline  # type: ignore
 
     return compile_htp_offline
@@ -2647,7 +2635,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         if is_core:
             qtts_info = None
         elif plan.recipe and plan.model_qtts and (
-            _sha256_file(plan.model_qtts) == _recipe_module().resolve(plan.recipe)[1]["slim_sha256"]
+            _sha256_file(plan.model_qtts) == model_recipe.resolve(plan.recipe)[1]["slim_sha256"]
         ):
             # Exact reference asset, already pruned. Re-verified before packaging.
             _assert_direct_regular_file(plan.model_qtts)
@@ -2727,6 +2715,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     str(REPO_ROOT / "tools" / "qnn-locdit-export" / "compile_htp_offline.py"),
                     "--arch",
                     plan.hexagon_arch,
+                    *(["--profile", plan.profile_id] if plan.recipe else []),
                     "--out-dir",
                     str(bundle_stage_dir),
                     "--model-fp",
@@ -2744,15 +2733,14 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             )
 
             if plan.recipe:
-                recipes = _recipe_module()
-                recipe_receipt = recipes.pack_metadata(plan.recipe, plan.graph_dirs[0], plan.quantization_plan)
+                recipe_receipt = model_recipe.pack_metadata(plan.recipe, plan.graph_dirs[0], plan.quantization_plan)
                 spec, lock = recipe_receipt["recipe"], recipe_receipt["lock"]
                 manifest = json.loads((bundle_stage_dir / "accel_bundle_manifest.json").read_text())
-                recipes.verify_files(lock["files"], {
+                model_recipe.verify_files(lock["files"], {
                     p.name: p for p in bundle_stage_dir.iterdir() if p.suffix in (".bin", ".onnx")
                 })
                 if (qtts_info.model_fp != lock["model_fp"]
-                        or recipes.digest(effective_model_qtts) != lock["slim_sha256"]
+                        or model_recipe.digest(effective_model_qtts) != lock["slim_sha256"]
                         or manifest["compile_options"]["lm_max_seq"] != spec["kv_length"]
                         or manifest["runtime_compat"]["qnn_sdk_version"] != lock["qnn_sdk_version"]):
                     raise ValueError("Staged model or QNN settings do not match the recipe")
@@ -3081,6 +3069,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Path overrides
     p.add_argument("--model", default=None, help="Override path to packed .qtts model.")
     p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.wav voice anchors to bundle.")
+    p.add_argument("--rebuild-recipe", action="store_true", help="Require fresh compiler evidence even for an archived target")
     p.add_argument("--recipe", help="Use reviewed ModelPack recipe in build/recipes (implies B4)")
     p.add_argument("--full-npu-b4", action="store_true", help="Include shared v79 B4 decode and acoustic graphs")
     p.add_argument("--graph-dir", action="append", default=None, help="Override HTP graph directory (repeatable).")

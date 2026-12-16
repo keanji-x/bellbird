@@ -12,6 +12,9 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+import voxcpm_layout as layout
+from qnn_targets import resolve_target
+
 TOOLS = Path(__file__).resolve().parent
 RECIPES = TOOLS.parents[1] / "build" / "recipes"
 EXPORTERS = ("export_real_lm.py", "export_real_locenc.py", "export_real_locdit.py",
@@ -42,6 +45,7 @@ def load(name: str, root: Path = RECIPES) -> tuple[dict, dict]:
     # Schema 1 included the historical build profile in the signed-off TOML.
     # Keep the archive byte-identical without imposing that profile on new builds.
     lock["archive_profile"] = recipe.pop("profile", None)
+    lock["base_id"] = name
     validate(recipe)
     return recipe, lock
 
@@ -54,7 +58,7 @@ def validate(recipe: dict) -> None:
         for key in keys:
             if type(section[key]) is not int:
                 raise ValueError(f"{key} must be an integer")
-    if not (recipe["schema"] == 1 and recipe["activation"] == "uint16"
+    if not (recipe["schema"] == 1 and all(type(i) is int for i in recipe["decode_batches"]) and recipe["activation"] == "uint16"
             and recipe["embedding"] == "Q8_0_G32" and recipe["decode_batches"] == [1, 4]
             and recipe["prefill_tokens"] == 16 and recipe["lm"]["weight_bits"] == 4
             and recipe["locdit"]["float_output"] is True and recipe["locenc"]["float_to_lm"] is True):
@@ -106,10 +110,8 @@ PREFILL_LIMITS = {"hidden": 0.10, "kv": 0.15}
 
 
 def verify_prefill_report(report: dict, hashes: dict) -> None:
-    from compile_htp_offline import DEFAULT_LM_SHARDS
-    expected = {sg + suffix: hashes[sg + suffix] for sg in DEFAULT_LM_SHARDS
-                for suffix in (".onnx", ".pf16.onnx")}
-    if report.get("graphs") != expected or set(report.get("errors", {})) != set(DEFAULT_LM_SHARDS):
+    expected = {name: hashes[name] for name in layout.LM_INPUTS}
+    if report.get("graphs") != expected or set(report.get("errors", {})) != set(layout.LM_SHARDS):
         raise ValueError("Missing or stale PF16 verification")
     for metrics in report["errors"].values():
         for key, limit in PREFILL_LIMITS.items():
@@ -119,7 +121,7 @@ def verify_prefill_report(report: dict, hashes: dict) -> None:
 
 
 def verify_export(receipt: dict, spec: dict, lock: dict) -> None:
-    trial = (RECIPES / "candidates" / f"{spec['id']}.toml").is_file()
+    trial = spec["id"] != lock["base_id"]
     # Legacy receipts included the original profile inside the recipe.
     actual = dict(receipt["recipe"])
     if "profile" in actual and actual.pop("profile") != lock["archive_profile"]:
@@ -131,15 +133,11 @@ def verify_export(receipt: dict, spec: dict, lock: dict) -> None:
             or receipt["model_fp"] != lock["model_fp"]):
         raise ValueError("Export receipt does not match the selected recipe")
     inputs = receipt["inputs"]
-    from compile_htp_offline import plan_full_npu_b4
-    required = {p.name for job in plan_full_npu_b4(Path(), Path()) for p in job.inputs}
     if (set(inputs) != set(lock["inputs"]) or set(receipt["exporters"]) != set(EXPORTERS)
-            or set(receipt["onnx"]) != required):
+            or set(receipt["onnx"]) != layout.INPUTS):
         raise ValueError("Incomplete export provenance")
     verify_prefill_report(receipt.get("prefill", {}), receipt["onnx"])
-    for name, expected in lock["inputs"].items():
-        if name == "_lm_calib_cache.npz" and trial:
-            continue
+    for name, expected in calibration_inputs(lock).items():
         if inputs[name] != expected:
             raise ValueError(f"Source mismatch: {name}")
     for group in (inputs, receipt["exporters"], receipt["onnx"]):
@@ -162,19 +160,27 @@ def effective_precision(spec: dict) -> dict:
 
 
 def policy_digest(spec: dict) -> str:
-    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    # Names and graph layout affect artifact identity, not the precision policy.
+    return hashlib.sha256(json.dumps(effective_precision(spec), sort_keys=True).encode()).hexdigest()
 
 
-def build_plan(name: str, profile: str, arch: str) -> dict:
-    from compile_htp_offline import HEXAGON_TARGETS
+def calibration_inputs(lock: dict) -> dict:
+    # A rebuild generates current LM calibration data, even without a policy override.
+    return {k: v for k, v in lock["inputs"].items() if k != "_lm_calib_cache.npz"}
+
+
+def build_plan(name: str, profile: str, arch: str, *, rebuild: bool = False) -> dict:
     spec, lock = resolve(name)
-    target = HEXAGON_TARGETS.get(arch)
-    if not target or not target.native_w4a16:
+    return _resolved_plan(spec, lock, profile, arch, rebuild)
+
+
+def _resolved_plan(spec: dict, lock: dict, profile: str, arch: str, rebuild: bool) -> dict:
+    name = spec["id"]
+    target = resolve_target(arch, profile)
+    if not target.native_w4a16:
         raise ValueError("Full-NPU B4 requires a registered native W4A16 target")
-    archive = profile == lock["archive_profile"] and (RECIPES / f"{name}.toml").is_file()
-    if profile != f"voxcpm2-npu-{arch}":
-        raise ValueError("ModelPack profile and architecture disagree")
-    return {"id": name, "policy_sha256": policy_digest(spec), "target_arch": arch,
+    archive = not rebuild and profile == lock["archive_profile"] and name == lock["base_id"]
+    return {"id": name, "profile": profile, "policy_sha256": policy_digest(spec), "target_arch": arch,
             "soc_model": target.soc_model, "archive": archive,
             "kv_length": spec["kv_length"], "prefill_tokens": spec["prefill_tokens"],
             "decode_batches": spec["decode_batches"], "precision": effective_precision(spec)}
@@ -182,7 +188,7 @@ def build_plan(name: str, profile: str, arch: str) -> dict:
 
 def pack_metadata(name: str, directory: Path, plan: dict) -> dict:
     spec, lock = resolve(name)
-    if plan["policy_sha256"] != policy_digest(spec):
+    if plan != _resolved_plan(spec, lock, plan["profile"], plan["target_arch"], not plan["archive"]):
         raise ValueError("Recipe changed since planning")
     if plan["archive"]:
         return {"recipe": spec, "lock": lock}
@@ -198,7 +204,7 @@ def pack_metadata(name: str, directory: Path, plan: dict) -> dict:
             or not compiled["qnn_sdk_version"]):
         raise ValueError("Candidate compiler target or SDK mismatch")
     artifacts = {item["name"]: item["sha256"] for item in compiled["artifacts"]}
-    if set(artifacts) != set(lock["files"]) or len(compiled["artifacts"]) != len(artifacts):
+    if set(artifacts) != layout.ARTIFACTS or len(compiled["artifacts"]) != len(artifacts):
         raise ValueError("Candidate requires a complete shared graph set")
     candidate_lock = {key: lock[key] for key in ("source_qtts_sha256", "slim_sha256", "model_fp")}
     candidate_lock["qnn_sdk_version"] = compiled["qnn_sdk_version"]
@@ -224,7 +230,8 @@ def export_commands(recipe: dict, hf: Path, cache: Path, out: Path):
            "--retain-sensitive-int8" if enc["retain_sensitive_int8"] else "--no-retain-sensitive-int8",
            "--expect-float-down", layers(enc["float_down"], 12)]
     for size in (1, recipe["prefill_tokens"]):
-        command = ["export_real_lm.py", *common, "--cache-path", str(cache / "_lm_calib_cache.npz"),
+        command = ["export_real_lm.py", *common, "--cache-path", str(out / "_lm_calib_cache.npz"),
+               "--calib-npz", str(cache / "_calib_v2_cache.npz"),
                "--seq-len", str(size), "--max-seq", str(recipe["kv_length"]),
                "--down-bits", str(lm["down_bits"]), "--v-bits", str(lm["v_bits"]),
                "--base-float-down", layers(lm["base_float_down"], 28),
@@ -253,7 +260,7 @@ def extract_reference(apk: Path, lock: dict, out: Path) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--recipe", help="Recheck a frozen reference with current quality gates")
+    source.add_argument("--recipe", help="Registered policy ID. Export recalibrates; --extract-apk restores the archive")
     source.add_argument("--candidate", type=Path, help="Trial overrides, never update the reference")
     parser.add_argument("--extract-apk", type=Path, help="Restore immutable reference artifacts")
     parser.add_argument("--hf-dir", type=Path)
@@ -261,9 +268,12 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    recipe, lock = candidate(args.candidate) if args.candidate else load(args.recipe)
+    name = args.candidate.stem if args.candidate else args.recipe
+    if args.candidate and args.candidate.resolve() != (RECIPES / "candidates" / f"{name}.toml").resolve():
+        parser.error("Register the candidate under build/recipes/candidates before export")
+    recipe, lock = resolve(name)
     if args.extract_apk:
-        if args.candidate or args.dry_run or args.hf_dir or args.cache_dir:
+        if name != lock["base_id"] or args.dry_run or args.hf_dir or args.cache_dir:
             parser.error("--extract-apk needs only --recipe and --out-dir")
         extract_reference(args.extract_apk, lock, args.out_dir)
         print(f"Restored {len(lock['files'])} graph artifacts and slim model")
@@ -273,19 +283,10 @@ def main():
     if not __debug__:
         parser.error("Export verification requires Python assertions")
     commands = list(export_commands(recipe, args.hf_dir, args.cache_dir, args.out_dir))
-    if args.candidate:
-        # A private, initially absent cache is produced by decode and reused by PF16.
-        for cmd in commands:
-            if "--cache-path" in cmd:
-                cmd[cmd.index("--cache-path") + 1] = str(args.out_dir / "_lm_calib_cache.npz")
-                cmd.extend(["--calib-npz", str(args.cache_dir / "_calib_v2_cache.npz")])
     if args.dry_run:
         print(json.dumps(commands, indent=2))
         return
-    expected = lock["inputs"].copy()
-    if args.candidate:
-        # Historic caches without KV metadata must never be relabelled as schema v2.
-        expected.pop("_lm_calib_cache.npz")
+    expected = calibration_inputs(lock)
     verify_files(expected, {
         name: (args.cache_dir if name.endswith(".npz") else args.hf_dir) / name
         for name in expected
@@ -293,26 +294,20 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=False)
     for command in commands:
         subprocess.run([sys.executable, str(TOOLS / command[0]), *command[1:]], check=True)
-    record_export(recipe, lock, args.out_dir, bool(args.candidate))
+    record_export(recipe, lock, args.out_dir)
 
 
-def record_export(recipe: dict, lock: dict, out: Path, trial: bool) -> None:
-    raw = {p.name: p for p in out.glob("*.onnx")}
-    files = {k: v for k, v in lock["onnx"].items() if not k.endswith(".b4.onnx")}
-    if not trial:
-        verify_files(files, raw)
-    inputs = lock["inputs"].copy()
-    if trial:
-        inputs["_lm_calib_cache.npz"] = digest(out / "_lm_calib_cache.npz")
+def record_export(recipe: dict, lock: dict, out: Path) -> None:
+    inputs = calibration_inputs(lock)
+    inputs["_lm_calib_cache.npz"] = digest(out / "_lm_calib_cache.npz")
     for module in ("locdit", "locenc"):
         for width in recipe["decode_batches"]:
             src = out / f"{module}_v2_real_b{width}_w{recipe[module]['weight_bits']}a16.onnx"
             src.rename(out / f"voxcpm2.{module}.b{width}.onnx")
-    from compile_htp_offline import plan_full_npu_b4
-    names = {p.name for job in plan_full_npu_b4(out, out) for p in job.inputs}
+    names = layout.INPUTS
     if names != {p.name for p in out.glob("*.onnx")}:
         raise ValueError("Incomplete compiler input set")
-    receipt = {"recipe": recipe, "candidate": trial, "inputs": inputs,
+    receipt = {"recipe": recipe, "candidate": recipe["id"] != lock["base_id"], "inputs": inputs,
                "exporters": {name: digest(TOOLS / name) for name in EXPORTERS},
                "model_fp": lock["model_fp"],
                "base_recipe_sha256": lock["recipe_sha256"],
