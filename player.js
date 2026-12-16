@@ -1002,7 +1002,7 @@ if (en) {
   const guideBottom = $("#guide-bottom");
   if (guideBottom) {
     guideBottom.textContent =
-      "Not sure which APK to pick? Open Chipset Download Guide ↗";
+      "Not sure which APK to pick? Identify your chipset ↗";
     guideBottom.href = "download.html?lang=en";
   }
   $("#slogan").innerHTML = "Give every <br>book a voice.";
@@ -1014,15 +1014,15 @@ if (en) {
   $(".actions .setup").lastElementChild.textContent = " Android app";
   $(".actions .setup svg").nextSibling.textContent = "Get";
   $("#after").textContent = "Listen to your own books ↗";
-  $("#install").textContent = "Read with Bellbird";
+  $("#install").textContent = "Device support";
   $("#download p").textContent =
     "Android · ARM64 · VoxCPM2 2.0B (48 kHz) On-Device NPU";
   $("#download ol").innerHTML =
-    "<li><b>Check your phone with Bellbird-Detect</b><br>Install the 2.6 MB zero-permission Bellbird-Detect.apk to check NPU readiness and help adapt your chipset.</li><li><b>Install & enable Bellbird</b><br>Install the VoxCPM2 NPU APK and choose Bellbird as your preferred engine in Android’s text-to-speech settings.</li><li><b>Open your reader</b><br>Choose system text-to-speech in a compatible reading app.</li>";
+    "<li>Install Core, then the matching model pack. The pack has no launcher icon.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
   $("#download small").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
-  $("#download .primary").textContent = "Open Chipset Download Guide ↗";
-  $("#download .primary").href = "download.html?lang=en";
+  $("#download .primary").textContent = "Identify your chipset ↗";
+  $("#download .primary").href = "download.html?lang=en&chip=other";
   const secondaryLink = $("#download .secondary-link");
   if (secondaryLink) secondaryLink.textContent = "Browse all GitHub Releases ↗";
   $("#picker strong").textContent = "Choose a voice";
@@ -1200,6 +1200,27 @@ document.onkeydown = (e) => {
     $(".toggle").click();
   }
 };
+const support = $("#support");
+if (en) {
+  const labels = ["Chipset", "Device history", "Model pack"];
+  support.querySelectorAll("th").forEach((th, i) => (th.textContent = labels[i]));
+}
+for (const [id, chip] of Object.entries(RELEASES.chips)) {
+  const lang = en ? "en" : "zh";
+  const row = support.tBodies[0].insertRow();
+  row.insertCell().textContent = chip.name;
+  row.insertCell().textContent = chip.record[lang];
+  const pack = row.insertCell();
+  if (chip.model) {
+    const link = document.createElement("a");
+    link.href = `download.html?lang=${lang}&chip=${id}`;
+    link.textContent = en ? "Get ↗" : "下载 ↗";
+    pack.append(link);
+  } else {
+    pack.textContent = en ? "Unreleased" : "未发布";
+  }
+}
+
 document.querySelectorAll(".setup").forEach(
   (b) =>
     (b.onclick = () => {

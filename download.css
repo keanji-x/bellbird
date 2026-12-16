@@ -11,15 +11,7 @@
   --ink-muted: rgba(255, 250, 246, 0.58);
   --surface: rgba(13, 25, 40, 0.62);
   --surface-strong: rgba(15, 28, 44, 0.82);
-  --surface-hover: rgba(255, 255, 255, 0.08);
   --border: rgba(255, 250, 246, 0.15);
-  --border-strong: rgba(255, 250, 246, 0.28);
-  --ready: #9bc9a8;
-  --ready-bg: rgba(155, 201, 168, 0.14);
-  --upcoming: #e7c29a;
-  --upcoming-bg: rgba(231, 194, 154, 0.14);
-  --tool: #a8c7e4;
-  --tool-bg: rgba(168, 199, 228, 0.14);
   --radius-lg: 22px;
   --radius-md: 16px;
   --radius-pill: 999px;
@@ -188,7 +180,7 @@ code {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
+  white-space: nowrap;
   justify-content: flex-end;
 }
 
@@ -211,8 +203,11 @@ code {
     color 0.2s;
 }
 
-.dl-nav-link svg,
-.dl-lang-btn svg {
+.lang-short {
+  display: none;
+}
+
+.dl-nav-link svg {
   width: 15px;
   height: 15px;
   fill: currentColor;
@@ -236,69 +231,18 @@ code {
   gap: 36px;
 }
 
-/* Hero */
-.dl-hero {
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  padding: 10px 0 4px;
-}
-
-.dl-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 14px;
-  border-radius: var(--radius-pill);
-  border: 1px solid rgba(231, 194, 154, 0.34);
-  background: rgba(231, 194, 154, 0.1);
+.file-info summary {
   color: var(--accent);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
+  cursor: pointer;
+  padding: 10px 0;
 }
 
-.dl-hero h1 {
-  margin: 0;
-  font:
-    600 clamp(28px, 4.4vw, 44px) / 1.28 "Songti SC",
-    "Noto Serif CJK SC",
-    Georgia,
-    serif;
-  letter-spacing: 0.03em;
-  text-wrap: balance;
+.file-info .pkg-meta {
+  margin-bottom: 12px;
 }
 
-html[lang="en"] .dl-hero h1 {
-  font-family: Georgia, "Times New Roman", serif;
-  letter-spacing: -0.025em;
-  line-height: 1.18;
-}
-
-.dl-hero p {
-  margin: 0;
-  max-width: 640px;
-  color: var(--ink-soft);
-  font-size: clamp(14px, 1.5vw, 16px);
-  text-wrap: balance;
-}
-
-.dl-deeplink-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 14px;
-  border-radius: var(--radius-pill);
-  background: rgba(155, 201, 168, 0.14);
-  border: 1px solid rgba(155, 201, 168, 0.38);
-  color: #d8f0de;
+.file-info summary {
   font-size: 13px;
-}
-
-.dl-deeplink-note[hidden] {
-  display: none;
 }
 
 /* Step sections */
@@ -313,22 +257,6 @@ html[lang="en"] .dl-hero h1 {
   align-items: baseline;
   gap: 12px;
   flex-wrap: wrap;
-}
-
-.step-num {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: 1px solid rgba(231, 194, 154, 0.48);
-  background: rgba(231, 194, 154, 0.12);
-  color: var(--accent);
-  font:
-    600 13px/1 Georgia,
-    serif;
-  flex-shrink: 0;
 }
 
 .step-head h2 {
@@ -352,140 +280,68 @@ html[lang="en"] .step-head h2 {
   font-size: 13px;
 }
 
-/* Step 1: Chip selector grid (2 flagship + 3 secondary balanced 5-card grid) */
-.chip-grid {
+.chip-field {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 14px;
-}
-
-.chip-grid > .chip-card {
-  grid-column: span 2;
-}
-
-.chip-grid > .chip-card:nth-child(1),
-.chip-grid > .chip-card:nth-child(2) {
-  grid-column: span 3;
-}
-
-.chip-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  text-align: left;
-  gap: 10px;
-  padding: 20px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  transition:
-    transform 0.18s ease,
-    border-color 0.2s ease,
-    background 0.2s ease,
-    box-shadow 0.2s ease;
-}
-
-.chip-card:hover {
-  border-color: var(--border-strong);
-  background: rgba(20, 38, 59, 0.72);
-  transform: translateY(-2px);
-}
-
-.chip-card[aria-checked="true"] {
-  border-color: rgba(231, 194, 154, 0.78);
-  background: linear-gradient(
-    180deg,
-    rgba(231, 194, 154, 0.14),
-    rgba(15, 28, 44, 0.88) 65%
-  );
-  box-shadow:
-    0 12px 32px rgba(6, 15, 26, 0.36),
-    inset 0 1px 0 rgba(231, 194, 154, 0.32);
-}
-
-.chip-top {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.chip-index {
-  font:
-    600 12px/1 ui-monospace,
-    "SFMono-Regular",
-    Menlo,
-    monospace;
-  color: var(--accent);
-  opacity: 0.9;
-}
-
-.chip-title {
-  margin: 0;
-  font-size: 17px;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--ink);
-}
-
-.chip-code {
-  display: inline-block;
-  padding: 2px 8px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: rgba(255, 250, 246, 0.88);
-  font-size: 12px;
-}
-
-.chip-devices {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--ink-muted);
-}
-
-/* Badges */
-.badge {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.4;
-  white-space: nowrap;
+  min-width: 0;
 }
 
-.badge::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
+.chip-field h1 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0 0 4px;
+  font-size: clamp(20px, 3vw, 28px);
 }
 
-.badge--ready {
-  color: var(--ready);
-  background: var(--ready-bg);
-  border: 1px solid rgba(155, 201, 168, 0.34);
+.chip-control {
+  position: relative;
+  min-width: 0;
 }
 
-.badge--upcoming {
-  color: var(--upcoming);
-  background: var(--upcoming-bg);
-  border: 1px solid rgba(231, 194, 154, 0.34);
+.chip-field svg {
+  width: 1.1em;
+  height: 1.1em;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
 }
 
-.badge--tool {
-  color: var(--tool);
-  background: var(--tool-bg);
-  border: 1px solid rgba(168, 199, 228, 0.34);
+.chip-control svg {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  stroke-width: 2;
+}
+
+#chip-picker {
+  appearance: none;
+  color-scheme: dark;
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  padding: 10px 38px 10px 12px;
+  background: var(--surface-strong);
+  color: var(--ink);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  font: inherit;
+  font-size: 16px;
+}
+
+#chip-picker:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+#chip-detail {
+  color: var(--ink-soft);
 }
 
 .tag-pill {
@@ -593,13 +449,6 @@ html[lang="en"] .step-head h2 {
   border: 1px solid rgba(255, 255, 255, 0.08);
   font-size: 12px;
   color: var(--ink-muted);
-}
-
-.pkg-meta-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
 }
 
 .pkg-meta code {
@@ -816,34 +665,15 @@ html[lang="en"] .step-head h2 {
 }
 
 /* Tablet & mobile responsive */
-@media (max-width: 900px) {
-  .chip-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .chip-grid > .chip-card,
-  .chip-grid > .chip-card:nth-child(1),
-  .chip-grid > .chip-card:nth-child(2) {
-    grid-column: span 1;
-  }
-
-  .chip-grid > .chip-card:nth-child(5) {
-    grid-column: 1 / -1;
-  }
-}
-
 @media (max-width: 680px) {
-  .chip-grid,
   .guide-steps {
     grid-template-columns: 1fr;
   }
 
-  .chip-grid > .chip-card:nth-child(5) {
-    grid-column: auto;
-  }
 
   .dl-header {
-    padding: 16px 16px 6px;
+    gap: 8px;
+    padding: 10px 16px 4px;
   }
 
   .dl-brand {
@@ -857,22 +687,22 @@ html[lang="en"] .step-head h2 {
   }
 
   .dl-nav {
-    gap: 7px;
+    gap: 4px;
   }
 
   .dl-nav-link,
   .dl-lang-btn {
-    height: 34px;
-    padding: 0 11px;
-    font-size: 12.5px;
+    height: 44px;
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 13px;
   }
 
   .dl-main {
     padding: 18px 16px max(48px, env(safe-area-inset-bottom));
-    gap: 28px;
+    gap: 18px;
   }
 
-  .chip-card,
   .pkg-card {
     padding: 18px;
   }
@@ -891,15 +721,48 @@ html[lang="en"] .step-head h2 {
   }
 }
 
-@media (max-width: 420px) {
-  .dl-nav-link .nav-label-hide-xs {
+@media (max-width: 540px) {
+  .dl-nav {
+    gap: 0;
+  }
+
+  .dl-nav .nav-label {
     display: none;
   }
 
-  .dl-eyebrow {
-    font-size: 11px;
-    padding: 4px 11px;
+  .dl-nav-link,
+  .dl-lang-btn {
+    width: 44px;
+    padding: 0;
+    border-color: transparent;
+    background: transparent;
   }
+
+  .dl-nav-link svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .lang-short {
+    display: inline;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1;
+  }
+}
+
+@media (max-width: 340px) {
+  .dl-header {
+    padding-inline: 12px;
+  }
+
+  .dl-brand {
+    gap: 6px;
+    font-size: 17px;
+  }
+}
+
+@media (max-width: 420px) {
 
   .faq-item summary {
     padding: 14px 16px;
