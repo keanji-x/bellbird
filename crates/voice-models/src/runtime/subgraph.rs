@@ -580,6 +580,33 @@ fn validate_patch_encode_io(
 /// Holding `&mut dyn LmBackboneSession` statically guarantees no other stream can reset or
 /// overwrite the accelerator's persistent KV cache until the utterance ends or cancels.
 pub trait LmBackboneSession {
+    fn save_prefill_lane(
+        &mut self,
+        _lane: usize,
+        _len: usize,
+        _cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        Err(TtsError::InvalidArgument(
+            "LM batch prefill unsupported".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_lanes(
+        &mut self,
+        _ids: &[usize],
+        _positions: &[usize; 4],
+        _x: &[f32],
+        _rope: Option<(&[f32], &[f32])>,
+        _hint: PerfHint,
+        _out: &mut [f32],
+        _cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        Err(TtsError::InvalidArgument(
+            "LM batch decode unsupported".into(),
+        ))
+    }
+
     fn max_seq(&self) -> usize;
 
     /// Returns true if the accelerator's persistent KV buffer already holds the verified

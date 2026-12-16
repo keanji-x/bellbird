@@ -507,6 +507,7 @@ object EngineBridge {
         batchStreamPtr: Long,
         directBuffer: ByteBuffer,
         outMeta: IntArray,
+        runwaySeconds: Double,
     ): Int
 
     // Reader thread only. Enable before the first read and take before freeing the handle.

@@ -3359,7 +3359,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return false;
         }
         let eng = guard.borrow_dependent();
-        eng.has_loc_dit_b4() && !eng.execution_profile().offloads_lm()
+        eng.has_loc_dit_b4() && (!eng.execution_profile().offloads_lm() || eng.has_loc_enc_b4())
     }
 
     fn stream_chunk_budget(&self) -> ChunkBudget {
@@ -3455,7 +3455,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         }
         if !self.supports_batch4() {
             return Err(TtsError::InvalidArgument(
-                "Hybrid B=4 not active on current VoxCPM2 profile".into(),
+                "B=4 not active on current VoxCPM2 profile".into(),
             ));
         }
         if !speech_rate.is_finite() {
@@ -3513,10 +3513,18 @@ impl VoicePipeline for VoxCpm15Pipeline {
         let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(16);
         let cancel_worker = cancel.clone();
 
+        // First pull publishes AUTO feedback before the worker chooses a width.
+        // Fixed-width callers read without reporting and retain the old policy.
+        let (start_tx, start_rx) = mpsc::channel();
+        let runway = Arc::new(scheduler::PlaybackRunway::default());
+        let worker_runway = Arc::clone(&runway);
         let worker = std::thread::Builder::new()
             .name("voxcpm15-batch4".into())
             .spawn(move || {
                 let _permit = permit;
+                if !wait_for_batch_start(&start_rx, &cancel_worker) {
+                    return;
+                }
                 if cancel_worker.is_cancelled() {
                     let _ = send_batch_cancellable(
                         &tx,
@@ -3680,7 +3688,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
 
                 let (patch_tx, patch_rx) =
-                    mpsc::sync_channel::<super::BatchPatchEvent>(VOCODER_JOB_QUEUE_CAPACITY * 2);
+                    mpsc::sync_channel::<super::BatchPatchEvent>(VOCODER_JOB_QUEUE_CAPACITY * 4);
                 let p_frames = eng.dims.patch_size;
                 let native_sr = eng.dims.sample_rate;
                 let failed = Arc::new(AtomicBool::new(false));
@@ -3751,6 +3759,9 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             };
                             if !emit_bytes(sentence_idx, &out_tail, sentence_done) {
                                 return Err(TtsError::Cancelled);
+                            }
+                            if sentence_done {
+                                crate::diagnostics::log(|| format!("decoder finished owner={sentence_idx}"));
                             }
                             decoder.reset();
                             resampler.reset();
@@ -3857,6 +3868,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             &cfg,
                             &cancel_worker,
                             Some(&status),
+                            Some(&worker_runway),
                             |ev| match ev {
                                 super::BatchPatchEvent::Patch {
                                     sentence_idx: seg_idx,
@@ -3947,7 +3959,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
             })
             .map_err(|e| TtsError::Internal(format!("spawn voxcpm15-batch4 failed: {e}")))?;
 
-        Ok(Box::new(BatchChannelStream::new(rx, cancel, worker)))
+        let mut stream = BatchChannelStream::new(rx, cancel, worker);
+        stream.start = Some(start_tx);
+        stream.runway = runway;
+        Ok(Box::new(stream))
     }
 }
 
@@ -4029,6 +4044,18 @@ pub(crate) enum BatchStreamItem {
     Error(TtsError),
 }
 
+// Cancelling the token alone leaves the stream's start sender connected.
+fn wait_for_batch_start(start: &mpsc::Receiver<()>, cancel: &CancelToken) -> bool {
+    while !cancel.is_cancelled() {
+        match start.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(()) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    false
+}
+
 fn send_batch_cancellable(
     tx: &mpsc::SyncSender<BatchStreamItem>,
     mut item: BatchStreamItem,
@@ -4053,6 +4080,8 @@ fn send_batch_cancellable(
 }
 
 pub(crate) struct BatchChannelStream {
+    start: Option<mpsc::Sender<()>>,
+    runway: Arc<scheduler::PlaybackRunway>,
     rx: Option<mpsc::Receiver<BatchStreamItem>>,
     cancel: CancelToken,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -4067,6 +4096,8 @@ impl BatchChannelStream {
         worker: std::thread::JoinHandle<()>,
     ) -> Self {
         Self {
+            start: None,
+            runway: Arc::default(),
             rx: Some(rx),
             cancel,
             worker: Some(worker),
@@ -4080,6 +4111,7 @@ impl Drop for BatchChannelStream {
     fn drop(&mut self) {
         self.cancel.cancel();
         // Drop receiver first so a worker blocked on channel send wakes immediately on disconnect.
+        drop(self.start.take());
         drop(self.rx.take());
         if let Some(h) = self.worker.take() {
             let _ = h.join();
@@ -4088,6 +4120,10 @@ impl Drop for BatchChannelStream {
 }
 
 impl crate::BatchPcmStream for BatchChannelStream {
+    fn report_runway(&mut self, seconds: f64) {
+        self.runway.report(seconds);
+    }
+
     fn read_pcm_into(
         &mut self,
         out_buf: &mut [u8],
@@ -4101,6 +4137,9 @@ impl crate::BatchPcmStream for BatchChannelStream {
             ));
         }
 
+        if let Some(start) = self.start.take() {
+            let _ = start.send(());
+        }
         loop {
             if self.cancel.is_cancelled() {
                 self.finished = true;
@@ -4175,6 +4214,49 @@ impl crate::BatchPcmStream for BatchChannelStream {
 mod tests {
     use super::*;
     use crate::BatchPcmStream;
+
+    #[test]
+    fn cancelling_before_first_read_releases_worker_with_stream_alive() {
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (start, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            assert!(!wait_for_batch_start(&wait, &worker_cancel));
+            drop(tx);
+        });
+        let mut stream = BatchChannelStream::new(rx, cancel.clone(), worker);
+        stream.start = Some(start);
+
+        let output = stream.rx.as_ref().unwrap();
+        assert!(matches!(
+            output.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            output.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        stream.worker.take().unwrap().join().unwrap();
+        assert!(matches!(
+            stream.read_pcm_into(&mut [0; 2]),
+            Err(TtsError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn dropping_before_first_read_releases_waiting_worker() {
+        let (start, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            assert!(wait.recv().is_err());
+            drop(tx);
+        });
+        let mut stream = BatchChannelStream::new(rx, CancelToken::new(), worker);
+        stream.start = Some(start);
+        drop(stream);
+    }
 
     #[test]
     fn batch_channel_stream_propagates_cancel_error_and_panic() {

@@ -1153,6 +1153,12 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
 
     subgraphs = [validate_safe_basename(str(sg), label="subgraph id") for sg in accel.get("subgraphs", [])]
 
+    if getattr(args, "full_npu_b4", False):
+        if not slim_npu or profile_id != "voxcpm2-npu-v79":
+            raise ValueError("--full-npu-b4 requires the slim v79 profile")
+        subgraphs.extend(f"{sg}.b4" for sg in FULL_NPU_SUBGRAPHS if "_lm" in sg)
+        subgraphs.extend(["voxcpm2.locdit.b4", "voxcpm2.locenc.b4"])
+
     if slim_npu:
         if accel_backend == "none":
             raise ValueError(
@@ -3000,6 +3006,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Path overrides
     p.add_argument("--model", default=None, help="Override path to packed .qtts model.")
     p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.wav voice anchors to bundle.")
+    p.add_argument("--full-npu-b4", action="store_true", help="Include shared v79 B4 decode and acoustic graphs")
     p.add_argument("--graph-dir", action="append", default=None, help="Override HTP graph directory (repeatable).")
     p.add_argument("--runtime-libs-dir", default=None, help="Override directory containing QNN/ORT arm64-v8a .so files.")
     p.add_argument("--plugin-so", default=None, help="Path to prebuilt ABI v3 plugin .so (with plugin_mode=prebuilt).")

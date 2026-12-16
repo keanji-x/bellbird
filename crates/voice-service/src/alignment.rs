@@ -51,7 +51,7 @@ struct Tap {
 
 #[derive(Default)]
 pub(super) struct ReaderAlignment {
-    inputs: [Input; 4],
+    inputs: Vec<Input>,
     count: usize,
     chunk_budget: ChunkBudget,
     cancel: CancelToken,
@@ -64,15 +64,10 @@ impl ReaderAlignment {
         chunk_budget: ChunkBudget,
         cancel: CancelToken,
     ) -> Self {
-        let mut inputs = [Input::default(); 4];
-        if sentences.len() <= inputs.len() {
-            for (input, text) in inputs.iter_mut().zip(sentences) {
-                *input = Input {
-                    len: text.len(),
-                    fingerprint: fingerprint(text),
-                };
-            }
-        }
+        let inputs = sentences.iter().take(crate::MAX_BATCH_SENTENCES).map(|text| Input {
+            len: text.len(),
+            fingerprint: fingerprint(text),
+        }).collect();
         Self {
             inputs,
             count: sentences.len(),
@@ -90,7 +85,7 @@ impl ReaderAlignment {
         mut item: impl FnMut(usize) -> Option<(&'a str, u32)>,
     ) {
         let expected = std::mem::take(&mut self.count);
-        if count != expected || !(1..=4).contains(&count) || mode != AlignmentMode::WordDsp as u8 {
+        if count != expected || !(1..=crate::MAX_BATCH_SENTENCES).contains(&count) || mode != AlignmentMode::WordDsp as u8 {
             return;
         }
         let budget = self.chunk_budget;
@@ -152,5 +147,26 @@ impl ReaderAlignment {
         };
         std::panic::catch_unwind(|| tap.collector.finish(|| self.cancel.is_cancelled()))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_tracks_owners_across_wave_boundaries() {
+        let sentences: Vec<_> = (0..13).map(|i| format!("朗读第{i}句")).collect();
+        let mut align = ReaderAlignment::new(&sentences, ChunkBudget::Standard, CancelToken::new());
+        let mut seen = Vec::new();
+        align.enable(sentences.len(), AlignmentMode::WordDsp as u8, true, |i| {
+            seen.push(i);
+            Some((&sentences[i], 0))
+        });
+        assert_eq!(seen, (0..13).collect::<Vec<_>>());
+        assert_eq!(align.taps.len(), 13);
+        assert_eq!(align.inputs[12].spoken(&sentences[12], 0), Some("朗读第12句"));
+        align.abort();
+        assert!(align.taps.is_empty());
     }
 }

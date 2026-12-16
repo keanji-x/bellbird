@@ -140,7 +140,7 @@ def validate_subgraph_name(subgraph: str) -> str:
 
 def is_lm_subgraph(subgraph: str) -> bool:
     """Return True for any LM shard, including standalone `.pf16` variants."""
-    base_sg = subgraph.removesuffix(".pf16")
+    base_sg = subgraph.removesuffix(".pf16").removesuffix(".b4")
     return base_sg in DEFAULT_LM_SHARDS
 
 
@@ -468,7 +468,7 @@ def _pb_scan_value_info_for_k_in_0(buf: memoryview, start: int, end: int) -> Opt
             dims.append(None if has_dim_param else dim_val)
         else:
             dpos = _pb_skip(buf, dpos, dend, wt)
-    if len(dims) == 4 and dims[0] == 1 and dims[1] == 2 and dims[3] == 128:
+    if len(dims) == 4 and dims[0] in (1, 4) and dims[1] == 2 and dims[3] == 128:
         max_seq = dims[2]
         if max_seq is not None and 64 <= max_seq <= 4096:
             return int(max_seq)

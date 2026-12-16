@@ -26,7 +26,6 @@ internal object BatchStreamLimits {
     const val MAX_STANDARD_SPEECH_RATE = 2.5f
     const val UNITY_SPEECH_RATE_DEADBAND = 0.03f
     const val MAX_INTER_ITEM_PAUSE_MS = 2_000
-    const val MIN_B4_RUNWAY_SEC = 6.0
 
     // Mirror IBellbirdCallback.ERR_* constants for pure-JVM validation tests.
     const val ERR_INVALID_REQUEST = 1001
@@ -183,7 +182,6 @@ internal inline fun <T : Any> SafeCancelToken.useStream(
  */
 internal class PlaybackRunwayTracker(
     private val sampleRate: Int = 24_000,
-    private val minB4RunwaySec: Double = BatchStreamLimits.MIN_B4_RUNWAY_SEC,
     private val clockNs: () -> Long = { System.nanoTime() },
 ) {
     private val lock = Any()
@@ -249,7 +247,6 @@ internal class PlaybackRunwayTracker(
         }
     }
 
-    fun hasRunwayForBatch4(): Boolean = bufferedSeconds() >= minB4RunwaySec
 }
 
 /**
@@ -710,6 +707,14 @@ internal object BatchStreamValidator {
                 item
             }
         }
+    }
+
+    // Only group items that can share a native stream and a single style prompt.
+    fun planStreamRange(items: List<ValidatedBatchItem>, start: Int, mode: BatchMode): IntRange {
+        if (mode == BatchMode.LOW_LATENCY) return IntRange.EMPTY
+        val range = planNextBatch4Wave(items, start, BatchStreamLimits.MAX_BATCH_ITEMS)
+        val minimum = if (mode == BatchMode.AUTO) 4 else 2
+        return if (range.count() >= minimum) range else IntRange.EMPTY
     }
 
     /**

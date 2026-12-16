@@ -386,7 +386,7 @@ bool bind_lm_session_io(
     size_t                   lm_max_seq,
     size_t                   seq_len,
     const LmIoBindingTarget& target,
-    std::string*             err_out
+    std::string*             err_out, int64_t batch = 1
 ) {
     const size_t expected_in_count = (has_rope ? 4u : 2u) + 2u * static_cast<size_t>(layers);
     const size_t expected_out_count = 1u + 2u * static_cast<size_t>(layers);
@@ -404,16 +404,16 @@ bool bind_lm_session_io(
 
     Ort::AllocatorWithDefaultOptions alloc;
     const std::array<int64_t, 3> shape_x{
-        1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHiddenDim)};
+        batch, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHiddenDim)};
     const std::array<int64_t, 4> shape_mask{
-        1, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(lm_max_seq + seq_len)};
+        batch, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(lm_max_seq + seq_len)};
     const std::array<int64_t, 4> shape_rope{
-        1, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHeadDim)};
+        batch, 1, static_cast<int64_t>(seq_len), static_cast<int64_t>(kLmHeadDim)};
     const std::array<int64_t, 4> shape_kv_in{
-        1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(lm_max_seq),
+        batch, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(lm_max_seq),
         static_cast<int64_t>(kLmHeadDim)};
     const std::array<int64_t, 4> shape_kv_out{
-        1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(seq_len),
+        batch, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(seq_len),
         static_cast<int64_t>(kLmHeadDim)};
 
     target.in_tensors->clear();
@@ -586,6 +586,27 @@ bool bind_lm_session_io(
     return true;
 }
 
+struct BatchDecode {
+    std::unique_ptr<Ort::Session> session;
+    std::array<size_t, 4> positions{};
+    std::vector<float> lm_x_in_buf;    // 2048
+    std::vector<float> lm_x_out_buf;   // 2048
+    std::vector<float> lm_mask_buf;    // lm_max_seq + 1
+    std::vector<float> lm_cos_buf;     // 128
+    std::vector<float> lm_sin_buf;     // 128
+    std::vector<std::vector<float>> lm_k_in_bufs;   // [L][2 * lm_max_seq * 128]
+    std::vector<std::vector<float>> lm_v_in_bufs;   // [L][2 * lm_max_seq * 128]
+    std::vector<std::vector<float>> lm_k_out_bufs;  // [L][2 * 1 * 128]
+    std::vector<std::vector<float>> lm_v_out_bufs;  // [L][2 * 1 * 128]
+    std::vector<std::string> lm_in_name_strs;
+    std::vector<std::string> lm_out_name_strs;
+    std::vector<const char*> lm_in_names;
+    std::vector<const char*> lm_out_names;
+    std::vector<Ort::Value> lm_in_tensors;
+    std::vector<Ort::Value> lm_out_tensors;
+
+};
+
 struct QnnPluginHandle {
     SubgraphKind kind = SubgraphKind::LocDiTB1;
     uint32_t static_batch = 1u;
@@ -640,6 +661,7 @@ struct QnnPluginHandle {
     std::vector<Ort::Value> lm_out_tensors;
 
     // Optional weight-shared m=16 chunked prefill session (shares KV buffers & HTP weights with `session`).
+    std::unique_ptr<BatchDecode> b4;
     std::unique_ptr<Ort::Session> lm_pf16_session;
     std::vector<float> lm_pf16_x_in_buf;    // 16 * 2048
     std::vector<float> lm_pf16_x_out_buf;   // 16 * 2048
@@ -985,6 +1007,77 @@ int32_t run_locenc(
     } catch (...) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LocEnc exception");
     }
+}
+
+// Keep fixed physical lanes across decode steps, even when shorter sentences finish.
+int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
+                     const VoiceTensorIn* in, uint32_t ni, const VoiceTensorOut* out, uint32_t no) {
+    auto valid = [](const auto& t, const char* name, size_t n) {
+        return t.name && t.data && std::strcmp(t.name, name) == 0 && t.rank == 1 && t.dims[0] == n;
+    };
+    // ABI v3 max_batch is library-wide. This read-only query reports the actual
+    // per-shard capability after optional session creation and binding.
+    if (ni == 1 && no == 1 && valid(in[0], "query_b4", 1) && valid(out[0], "b4_ready", 1)) {
+        out[0].data[0] = h->b4 ? 1.0f : 0.0f;
+        return VOICE_ACCEL_OK;
+    }
+    if (!h->b4 || no != 1 || !out->data || !out->name || ni == 0)
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 unavailable or invalid descriptors");
+    std::lock_guard<std::mutex> lock(h->run_mu);
+    auto& b = *h->b4;
+    const size_t S = h->lm_max_seq, D = kLmHeadDim, H = kLmHiddenDim;
+    // Copy the verified B1 prefix once after each prefill. Decode never modifies B1 KV.
+    if (ni == 1 && valid(in[0],"save_lane",1) && valid(out[0],"saved",1)) {
+        const float lane = in[0].data[0];
+        if (!(lane >= 0 && lane < 4) || lane != static_cast<int>(lane) ||
+            h->lm_kv_valid_len == 0 || h->lm_kv_valid_len > S) return VOICE_ACCEL_ERR_INVALID;
+        const size_t id = static_cast<size_t>(lane);
+        b.positions[id] = h->lm_kv_valid_len;
+        const size_t count = kLmKvHeads*S*D;
+        for (size_t l=0; l<h->lm_layers; ++l) {
+            std::copy_n(h->lm_k_in_bufs[l].data(),count,b.lm_k_in_bufs[l].data()+id*count);
+            std::copy_n(h->lm_v_in_bufs[l].data(),count,b.lm_v_in_bufs[l].data()+id*count);
+        }
+        out[0].data[0] = static_cast<float>(b.positions[id]);
+        return VOICE_ACCEL_OK;
+    }
+    if (ni != (h->lm_has_rope ? 4u : 2u) || !valid(in[0],"x_in",4*H) ||
+        !valid(in[1],"positions",4) || !valid(out[0],"x_out",4*H) ||
+        (h->lm_has_rope && (!valid(in[2],"cos_t",4*D) || !valid(in[3],"sin_t",4*D))))
+        return VOICE_ACCEL_ERR_INVALID;
+    for (size_t i=0;i<4;++i) {
+        const float pos=in[1].data[i];
+        if (pos != -1 && (pos != b.positions[i] || b.positions[i]>=S || b.positions[i]==0))
+            return set_handle_error_cstr(h,VOICE_ACCEL_ERR_INVALID,"LM B4 position mismatch");
+        auto mask=b.lm_mask_buf.data()+i*(S+1);
+        const size_t n=pos==-1 ? 0 : b.positions[i];
+        std::fill(mask,mask+n,0.f);
+        std::fill(mask+n,mask+S,kLmMaskNeg);
+        mask[S]=0;
+    }
+    std::copy_n(in[0].data,4*H,b.lm_x_in_buf.data());
+    if (h->lm_has_rope) {
+        std::copy_n(in[2].data,4*D,b.lm_cos_buf.data());
+        std::copy_n(in[3].data,4*D,b.lm_sin_buf.data());
+    }
+    b.session->Run(h->run_opts_by_perf[params->perf_hint], b.lm_in_names.data(),
+                   b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
+                   b.lm_out_tensors.data(), b.lm_out_names.size());
+    if (!all_finite(b.lm_x_out_buf.data(),4*H)) return VOICE_ACCEL_ERR_RUNTIME;
+    for (size_t i=0;i<4;++i) {
+        if (in[1].data[i]==-1) continue;
+        const size_t pos=b.positions[i]++;
+        for (size_t l=0;l<h->lm_layers;++l) {
+            for (size_t head=0;head<kLmKvHeads;++head) {
+                const size_t row=i*kLmKvHeads+head;
+                const size_t dst=(row*S+pos)*D;
+                std::copy_n(b.lm_k_out_bufs[l].data()+row*D,D,b.lm_k_in_bufs[l].data()+dst);
+                std::copy_n(b.lm_v_out_bufs[l].data()+row*D,D,b.lm_v_in_bufs[l].data()+dst);
+            }
+        }
+    }
+    std::copy_n(b.lm_x_out_buf.data(),4*H,out[0].data);
+    return VOICE_ACCEL_OK;
 }
 
 int32_t run_lm_shard(
@@ -1463,7 +1556,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         // When `cache_dir` is a distinct staged directory (`isolated_cache_dir`, e.g. Android
         // `cacheDir/accel/qnn/gen_<hash>`), NEVER fall back to scanning `runtime_dir` for stale graphs!
         std::string load_path;
-        std::string pf16_path;
+        std::string pf16_path, b4_path;
         const bool has_precompiled_cdir = (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx));
         const bool has_precompiled_rdir = (!isolated_cache_dir && (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx)));
         const bool is_precompiled = (has_precompiled_cdir || has_precompiled_rdir);
@@ -1496,6 +1589,19 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err, &manifest_lm_max_seq)) {
                 set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
                 return VOICE_ACCEL_ERR_INVALID;
+            }
+            if (is_lm_kind(kind) && voice_qnn::manifest_declares_subgraph(bundle_dir, sg + ".b4") == 1) {
+                const std::string sibling = sg + ".b4.ctx.onnx";
+                size_t b4_seq = 0;
+                if (pf16_path.empty() || !voice_qnn::verify_precompiled_bundle_manifest(
+                        bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg + ".b4",
+                        sibling, "", &manifest_err, &b4_seq) || b4_seq != manifest_lm_max_seq) {
+                    // Never load an unverified sibling. The B1 graph and its external
+                    // weights have already passed independent manifest verification.
+                    VOICE_QNN_LOGW("%s: skipping invalid B4 sibling (%s)", sg.c_str(), manifest_err.c_str());
+                } else {
+                    b4_path = join_path(bundle_dir, sibling);
+                }
             }
         } else {
             // Online source-`.onnx` compilation is strictly opt-in for explicit non-Android CLI workflows.
@@ -1581,34 +1687,26 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             static std::mutex g_ort_share_mu;
             std::lock_guard<std::mutex> share_lock(g_ort_share_mu);
             auto opts_m1 = make_qnn_opts(/*share_ctx=*/true, /*stop_share=*/false);
-            auto opts_pf16 = make_qnn_opts(/*share_ctx=*/true, /*stop_share=*/true);
             h->session = std::make_unique<Ort::Session>(get_ort_env(), load_path.c_str(), opts_m1);
-            bool pf16_open_failed = false;
             try {
+                auto opts_pf16 = make_qnn_opts(true, b4_path.empty());
                 h->lm_pf16_session = std::make_unique<Ort::Session>(
                     get_ort_env(), pf16_path.c_str(), opts_pf16);
-            } catch (const std::exception& e) {
-                VOICE_QNN_LOGW(
-                    "voice_accel_open_v3(%s): pf16 session creation failed (%s); reopening m=1 standalone",
-                    sg.c_str(), e.what());
-                (void)e;
-                pf16_open_failed = true;
+                if (!b4_path.empty()) {
+                    auto opts_b4 = make_qnn_opts(true, true);
+                    h->b4 = std::make_unique<BatchDecode>();
+                    h->b4->session = std::make_unique<Ort::Session>(
+                        get_ort_env(), b4_path.c_str(), opts_b4);
+                }
             } catch (...) {
-                VOICE_QNN_LOGW(
-                    "voice_accel_open_v3(%s): pf16 session creation threw unknown exception; reopening m=1 standalone",
-                    sg.c_str());
-                pf16_open_failed = true;
-            }
-            if (pf16_open_failed) {
-                // `opts_m1` opened ORT's shared EP context slot with `share_ep_contexts=1` and
-                // `stop_share_ep_contexts=0`, and the failed `opts_pf16` open may not have
-                // closed it. Reopening standalone with `make_qnn_opts(true, true)` explicitly
-                // releases ORT's shared EP context slot opened by `opts_m1` before continuing m=1-only.
+                // Close the shared EP slot while still holding g_ort_share_mu.
+                // A failure of the standalone B1 retry must propagate to the caller.
+                VOICE_QNN_LOGW("%s: optional LM session failed, reopening B1", sg.c_str());
+                h->b4.reset();
                 h->lm_pf16_session.reset();
                 h->session.reset();
-                auto opts_standalone = make_qnn_opts(/*share_ctx=*/true, /*stop_share=*/true);
-                h->session = std::make_unique<Ort::Session>(
-                    get_ort_env(), load_path.c_str(), opts_standalone);
+                auto standalone = make_qnn_opts(true, true);
+                h->session = std::make_unique<Ort::Session>(get_ort_env(), load_path.c_str(), standalone);
             }
         } else {
             auto opts = make_qnn_opts(/*share_ctx=*/false, /*stop_share=*/false);
@@ -1758,6 +1856,47 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 return VOICE_ACCEL_ERR_INVALID;
             }
 
+            if (h->b4) {
+                try {
+                    auto& b = *h->b4;
+                    b.lm_x_in_buf.resize(4*kLmHiddenDim);
+                    b.lm_x_out_buf.resize(4*kLmHiddenDim);
+                    b.lm_mask_buf.resize(4*(detected_max_seq+1));
+                    if (has_rope) {
+                        b.lm_cos_buf.resize(4*kLmHeadDim);
+                        b.lm_sin_buf.resize(4*kLmHeadDim);
+                    }
+                    b.lm_k_in_bufs.resize(L, std::vector<float>(4*kv_in_elems));
+                    b.lm_v_in_bufs.resize(L, std::vector<float>(4*kv_in_elems));
+                    b.lm_k_out_bufs.resize(L, std::vector<float>(4*kv_out_elems));
+                    b.lm_v_out_bufs.resize(L, std::vector<float>(4*kv_out_elems));
+                    LmIoBindingTarget target{};
+                    target.x_in_buf = &b.lm_x_in_buf;
+                    target.x_out_buf = &b.lm_x_out_buf;
+                    target.mask_buf = &b.lm_mask_buf;
+                    target.cos_buf = &b.lm_cos_buf;
+                    target.sin_buf = &b.lm_sin_buf;
+                    target.k_in_bufs = &b.lm_k_in_bufs;
+                    target.v_in_bufs = &b.lm_v_in_bufs;
+                    target.k_out_bufs = &b.lm_k_out_bufs;
+                    target.v_out_bufs = &b.lm_v_out_bufs;
+                    target.in_name_strs = &b.lm_in_name_strs;
+                    target.in_names = &b.lm_in_names;
+                    target.in_tensors = &b.lm_in_tensors;
+                    target.out_name_strs = &b.lm_out_name_strs;
+                    target.out_names = &b.lm_out_names;
+                    target.out_tensors = &b.lm_out_tensors;
+
+                    if (!bind_lm_session_io(*b.session, h->mem_info, sg, "B4", L, has_rope,
+                                            detected_max_seq, 1, target, &bind_err, 4)) {
+                        VOICE_QNN_LOGW("%s: disabling B4 (%s)", sg.c_str(), bind_err.c_str());
+                        h->b4.reset();
+                    }
+                } catch (...) {
+                    VOICE_QNN_LOGW("%s: B4 buffer setup failed, keeping B1", sg.c_str());
+                    h->b4.reset();
+                }
+            }
             // Bind optional weight-shared m=16 chunked prefill session directly to the SAME KV buffers.
             // Any pf16 scratch allocation or binding error gracefully degrades to m=1-only Full-NPU.
             if (h->lm_pf16_session != nullptr) {
@@ -1889,6 +2028,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
             return run_locdit(h, params, inputs, n_in, outputs, n_out);
         }
         if (is_lm_kind(h->kind)) {
+            if (params->batch_size == 4) return run_lm_batch(h, params, inputs, n_in, outputs, n_out);
             return run_lm_shard(h, params, inputs, n_in, outputs, n_out);
         }
         return run_locenc(h, params, inputs, n_in, outputs, n_out);

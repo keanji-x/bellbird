@@ -60,6 +60,7 @@ mod backbone;
 mod local_modules;
 mod pipeline;
 mod voice_cache;
+mod scheduler;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -2841,12 +2842,13 @@ impl<'a> VoxCpm15Engine<'a> {
             cfg,
             cancel,
             None,
+            None,
             on_event,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_latents_sentences_batch_with_thermal<F>(
+    fn generate_latents_sentences_batch_with_thermal<F>(
         &self,
         ar_pool: &ClusterThreadPool,
         sentences: &[String],
@@ -2854,6 +2856,7 @@ impl<'a> VoxCpm15Engine<'a> {
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
         thermal_status: Option<&AtomicU8>,
+        feedback: Option<&scheduler::PlaybackRunway>,
         mut on_event: F,
     ) -> Result<(f64, f64, f64, f64, Vec<usize>), TtsError>
     where
@@ -2910,13 +2913,27 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut per_sentence_patches = vec![0usize; sentences.len()];
         let mut limited = None;
 
+        let mut lm_session = self
+            .external_lm
+            .as_deref()
+            .map(|lm| lm.acquire_session(cancel))
+            .transpose()?;
+        let mut positions = [0usize; 4];
+        let mut cos = vec![0.; 4 * self.dims.head_dim];
+        let mut sin = vec![0.; 4 * self.dims.head_dim];
+        let mut planner = scheduler::WavePlanner::default();
         let mut wave_start = 0usize;
         while wave_start < sentences.len() {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            let wave_end = (wave_start + batch_size).min(sentences.len());
-            let w = wave_end - wave_start;
+            let runway = feedback.and_then(scheduler::PlaybackRunway::remaining);
+            let w = planner.choose(&sentences[wave_start..], batch_size, runway);
+            let wave_end = wave_start + w;
+            let wave_clock = Instant::now();
+            crate::diagnostics::log(|| format!(
+                "wave start={wave_start} width={w} runway={runway:?}"
+            ));
 
             let mut base_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
             let mut res_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
@@ -2943,7 +2960,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     sentence,
                     active_prompt,
                     cfg,
-                    None,
+                    lm_session.as_deref_mut(),
                     &mut enc_seq_single,
                     &mut fsq_single,
                     &mut scratch,
@@ -2960,6 +2977,12 @@ impl<'a> VoxCpm15Engine<'a> {
                     continue;
                 };
 
+                if let Some(lm) = lm_session.as_deref_mut() {
+                    if w > 1 {
+                        lm.save_prefill_lane(b, pre.prefill_len, cancel)?;
+                    }
+                    positions[b] = pre.prefill_len;
+                }
                 lane_max_len[b] = pre.effective_max_len;
                 lane_lm_hidden[b] = pre.lm_hidden;
                 lane_res_hidden[b] = pre.res_hidden;
@@ -3175,23 +3198,55 @@ impl<'a> VoxCpm15Engine<'a> {
 
                 // 5. Batched LM step: base_lm -> FSQ -> fusion -> residual_lm
                 let t_lm = Instant::now();
-                let base_lm = self.base_lm.as_ref().ok_or_else(|| {
-                    TtsError::InvalidArgument(
-                        "batched VoxCPM requires CPU base_lm (disable FullHtpVox2)".into(),
-                    )
-                })?;
-                base_lm.decode_step_batch(
-                    &self.backend,
-                    pool,
-                    &arena,
-                    &self.rope,
-                    &next_active,
-                    &curr_embeds[..n_next * h],
-                    &mut base_kvs,
-                    &mut scratch,
-                    &mut next_lm_raw[..n_next * h],
-                    cancel,
-                )?;
+                if let Some(lm) = lm_session.as_deref_mut() {
+                    for &b in &next_active {
+                        let range = b * self.dims.head_dim..(b + 1) * self.dims.head_dim;
+                        self.rope.fill_cos_sin_full(
+                            positions[b],
+                            &mut cos[range.clone()],
+                            &mut sin[range],
+                        );
+                    }
+                    if w == 1 {
+                        lm.step_base(
+                            &curr_embeds[..h],
+                            positions[0],
+                            &cos[..self.dims.head_dim],
+                            &sin[..self.dims.head_dim],
+                            active_perf_hint,
+                            &mut next_lm_raw[..h],
+                            cancel,
+                        )?;
+                    } else {
+                        lm.decode_lanes(
+                            &next_active,
+                            &positions,
+                            &curr_embeds[..n_next * h],
+                            Some((&cos, &sin)),
+                            active_perf_hint,
+                            &mut next_lm_raw[..n_next * h],
+                            cancel,
+                        )?;
+                    }
+                } else {
+                    let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                        TtsError::InvalidArgument(
+                            "batched VoxCPM requires CPU base_lm (disable FullHtpVox2)".into(),
+                        )
+                    })?;
+                    base_lm.decode_step_batch(
+                        &self.backend,
+                        pool,
+                        &arena,
+                        &self.rope,
+                        &next_active,
+                        &curr_embeds[..n_next * h],
+                        &mut base_kvs,
+                        &mut scratch,
+                        &mut next_lm_raw[..n_next * h],
+                        cancel,
+                    )?;
+                }
                 self.fsq_layer.forward_batch(
                     &self.backend,
                     pool,
@@ -3220,23 +3275,48 @@ impl<'a> VoxCpm15Engine<'a> {
                         res_in_batch[i] = next_lm_hidden[i] + curr_embeds[i];
                     }
                 }
-                let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
-                    TtsError::InvalidArgument(
-                        "batched VoxCPM requires CPU residual_lm (disable FullHtpVox2)".into(),
-                    )
-                })?;
-                residual_lm.decode_step_batch(
-                    &self.backend,
-                    pool,
-                    &arena,
-                    &self.rope,
-                    &next_active,
-                    &res_in_batch[..n_next * h],
-                    &mut res_kvs,
-                    &mut scratch,
-                    &mut next_res_hidden[..n_next * h],
-                    cancel,
-                )?;
+                if let Some(lm) = lm_session.as_deref_mut() {
+                    if w == 1 {
+                        lm.step_res(
+                            &res_in_batch[..h],
+                            positions[0],
+                            active_perf_hint,
+                            &mut next_res_hidden[..h],
+                            cancel,
+                        )?;
+                    } else {
+                        lm.decode_lanes(
+                            &next_active,
+                            &positions,
+                            &res_in_batch[..n_next * h],
+                            None,
+                            active_perf_hint,
+                            &mut next_res_hidden[..n_next * h],
+                            cancel,
+                        )?;
+                    }
+                    for &b in &next_active {
+                        positions[b] += 1;
+                    }
+                } else {
+                    let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                        TtsError::InvalidArgument(
+                            "batched VoxCPM requires CPU residual_lm (disable FullHtpVox2)".into(),
+                        )
+                    })?;
+                    residual_lm.decode_step_batch(
+                        &self.backend,
+                        pool,
+                        &arena,
+                        &self.rope,
+                        &next_active,
+                        &res_in_batch[..n_next * h],
+                        &mut res_kvs,
+                        &mut scratch,
+                        &mut next_res_hidden[..n_next * h],
+                        cancel,
+                    )?;
+                }
                 for (j, &b) in next_active.iter().enumerate() {
                     lane_lm_hidden[b].copy_from_slice(&next_lm_hidden[j * h..(j + 1) * h]);
                     lane_res_hidden[b].copy_from_slice(&next_res_hidden[j * h..(j + 1) * h]);
@@ -3260,6 +3340,9 @@ impl<'a> VoxCpm15Engine<'a> {
             for b in 0..w {
                 per_sentence_patches[wave_start + b] = lane_latents[b].len() / pd;
             }
+            let elapsed = wave_clock.elapsed().as_secs_f64();
+            planner.observe(&sentences[wave_start..wave_end], elapsed);
+            crate::diagnostics::log(|| format!("wave queued end={wave_end} elapsed={elapsed:.3}"));
             wave_start = wave_end;
         }
 

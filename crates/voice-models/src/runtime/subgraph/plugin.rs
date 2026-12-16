@@ -593,6 +593,24 @@ pub struct PluginLmBackbone {
 }
 
 impl PluginLmBackbone {
+    // Optional QNN v3 query. Older plugins reject the query and retain B1.
+    fn batch4_ready(&self) -> bool {
+        let params = AccelRunParams::new(4, PerfHint::Balanced.to_abi());
+        [&self.base_p0, &self.base_p1, &self.res_lm]
+            .iter()
+            .all(|shard| {
+                let mut ready = [0.0];
+                shard
+                    .run(
+                        &params,
+                        &[TensorIn::new(c"query_b4", &[0.0], 1, [1, 0, 0, 0])],
+                        &mut [TensorOut::new(c"b4_ready", &mut ready, 1, [1, 0, 0, 0])],
+                    )
+                    .is_ok()
+                    && ready[0] == 1.0
+            })
+    }
+
     pub const STATIC_MAX_SEQ: usize = 256;
     pub const MIN_STATIC_MAX_SEQ: usize = 64;
     pub const MAX_STATIC_MAX_SEQ: usize = 4096;
@@ -659,7 +677,132 @@ impl LmBackboneAccel for PluginLmBackbone {
     }
 }
 
+// Serialize the whole operation, including validation of every shard. A partial
+// device write makes the cached KV prefix unsafe to advertise on the next stream.
+pub(super) fn guarded_batch_step(
+    health: &AccelBackendHealth,
+    prefix: &LmPrefixCacheState,
+    backend: &str,
+    cancel: &CancelToken,
+    step: impl FnOnce() -> Result<(), TtsError>,
+) -> Result<(), TtsError> {
+    health.execute_guarded_result("BatchLM", backend, cancel, step)
+        .inspect_err(|_| prefix.clear())
+}
+
 impl LmBackboneSession for PluginLmSession<'_> {
+    fn save_prefill_lane(
+        &mut self,
+        lane: usize,
+        len: usize,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let params = AccelRunParams::new(4, PerfHint::Balanced.to_abi());
+        guarded_batch_step(
+            &self.parent.health,
+            &self.parent.cached_prefix,
+            &self.parent.info.backend_name,
+            cancel,
+            || {
+                for shard in [
+                    &self.parent.base_p0,
+                    &self.parent.base_p1,
+                    &self.parent.res_lm,
+                ] {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let id = [lane as f32];
+                    let mut saved = [0.0];
+                    shard
+                        .run(
+                            &params,
+                            &[TensorIn::new(c"save_lane", &id, 1, [1, 0, 0, 0])],
+                            &mut [TensorOut::new(c"saved", &mut saved, 1, [1, 0, 0, 0])],
+                        )
+                        .map_err(|e| TtsError::Internal(format!("B4 snapshot: {e}")))?;
+                    if saved[0] != len as f32 {
+                        return Err(TtsError::Internal("B4 prefix length mismatch".into()));
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn decode_lanes(
+        &mut self,
+        ids: &[usize],
+        positions: &[usize; 4],
+        x: &[f32],
+        rope: Option<(&[f32], &[f32])>,
+        hint: PerfHint,
+        out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        const H: usize = PluginLmBackbone::HIDDEN_DIM;
+        const WIDTH: u32 = 4;
+        const X: u32 = WIDTH * H as u32;
+        const ROPE: u32 = WIDTH * PluginLmBackbone::HEAD_DIM as u32;
+        let params = AccelRunParams::new(4, hint.to_abi());
+        let mut slots = [-1f32; 4];
+        let mut hidden = vec![0f32; 4 * H];
+        let mut next = vec![f32::NAN; 4 * H];
+        if x.len() != ids.len() * H || out.len() != x.len() {
+            return Err(TtsError::InvalidArgument("invalid B4 input size".into()));
+        }
+        for (j, &b) in ids.iter().enumerate() {
+            if b >= 4 || slots[b] >= 0. || positions[b] >= self.parent.max_seq {
+                return Err(TtsError::InvalidArgument("invalid B4 position".into()));
+            }
+            slots[b] = positions[b] as f32;
+            hidden[b * H..(b + 1) * H].copy_from_slice(&x[j * H..(j + 1) * H]);
+        }
+        let shards: &[&AccelSubgraphHandle] = if rope.is_some() {
+            &[&self.parent.base_p0, &self.parent.base_p1]
+        } else {
+            &[&self.parent.res_lm]
+        };
+        guarded_batch_step(
+            &self.parent.health,
+            &self.parent.cached_prefix,
+            &self.parent.info.backend_name,
+            cancel,
+            || {
+                for shard in shards {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let mut inputs = vec![
+                        TensorIn::new(c"x_in", &hidden, 1, [X, 0, 0, 0]),
+                        TensorIn::new(c"positions", &slots, 1, [4, 0, 0, 0]),
+                    ];
+                    if let Some((cos, sin)) = rope {
+                        inputs.push(TensorIn::new(c"cos_t", cos, 1, [ROPE, 0, 0, 0]));
+                        inputs.push(TensorIn::new(c"sin_t", sin, 1, [ROPE, 0, 0, 0]));
+                    }
+                    next.fill(f32::NAN);
+                    shard
+                        .run(
+                            &params,
+                            &inputs,
+                            &mut [TensorOut::new(c"x_out", &mut next, 1, [X, 0, 0, 0])],
+                        )
+                        .map_err(|e| TtsError::Internal(format!("B4 decode: {e}")))?;
+                    if !next.iter().all(|v| v.is_finite()) {
+                        return Err(TtsError::Internal("invalid B4 LM output".into()));
+                    }
+                    std::mem::swap(&mut hidden, &mut next);
+                }
+                Ok(())
+            },
+        )?;
+        for (j, &b) in ids.iter().enumerate() {
+            out[j * H..(j + 1) * H].copy_from_slice(&hidden[b * H..(b + 1) * H]);
+        }
+        Ok(())
+    }
+
     fn max_seq(&self) -> usize {
         self.parent.max_seq
     }
@@ -1612,7 +1755,7 @@ pub fn resolve_voxcpm_accel_bundle(
         });
         (dit_b4, enc_b4)
     };
-    let try_open_full_lm = |base_ep: ExecutionProfile| -> (ExecutionProfile, Option<Arc<dyn LmBackboneAccel>>) {
+    let try_open_full_lm = |base_ep: ExecutionProfile| {
         let shards = open("voxcpm2.base_lm.p0").and_then(|p0| {
             open("voxcpm2.base_lm.p1")
                 .and_then(|p1| open("voxcpm2.res_lm").map(|res| (p0, p1, res)))
@@ -1621,27 +1764,43 @@ pub fn resolve_voxcpm_accel_bundle(
             Ok((p0, p1, res)) => {
                 let target = base_ep.target().expect("committed HybridAccel has target");
                 let lm_max_seq = manifest_lm_max_seq.unwrap_or(PluginLmBackbone::STATIC_MAX_SEQ);
-                crate::diagnostics::log(|| format!(
+                crate::diagnostics::log(|| {
+                    format!(
                     "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
-                ));
-                let lm: Arc<dyn LmBackboneAccel> = Arc::new(PluginLmBackbone::with_max_seq(
-                    p0,
-                    p1,
-                    res,
-                    lm_max_seq,
-                    Arc::clone(&health),
-                ));
+                )
+                });
+                let lm =
+                    PluginLmBackbone::with_max_seq(p0, p1, res, lm_max_seq, Arc::clone(&health));
                 (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {
-                crate::diagnostics::log(|| format!(
+                crate::diagnostics::log(|| {
+                    format!(
                     "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {base_ep}"
-                ));
+                )
+                });
                 (base_ep, None)
             }
         }
     };
 
+    // Both Auto and explicit FullAccel must agree on the complete usable graph set.
+    let finish_full = |ep, enc_b1: Option<Arc<dyn PatchEncoder>>, lm: Option<PluginLmBackbone>| {
+        let ready = plugin_supports_b4
+            && [
+                "voxcpm2.base_lm.p0.b4",
+                "voxcpm2.base_lm.p1.b4",
+                "voxcpm2.res_lm.b4",
+                &locdit_b4_id,
+                &locenc_b4_id,
+            ]
+            .iter()
+            .all(|id| in_bundle(id))
+            && lm.as_ref().is_some_and(PluginLmBackbone::batch4_ready);
+        let (dit_b4, enc_b4) = try_open_b4(ready, ready, enc_b1.is_some());
+        let lm = lm.map(|lm| Arc::new(lm) as Arc<dyn LmBackboneAccel>);
+        (ep, dit_b4, enc_b1, enc_b4, lm)
+    };
     let (ep, loc_dit_b4, loc_enc_b1, loc_enc_b4, lm_backbone) = match config.policy {
         AccelPolicy::CpuOnly => unreachable!("CpuOnly returned early"),
         AccelPolicy::Auto => {
@@ -1661,7 +1820,7 @@ pub fn resolve_voxcpm_accel_bundle(
             };
 
             if lm_backbone.is_some() {
-                (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+                finish_full(ep_after_lm, loc_enc_b1, lm_backbone)
             } else {
                 // FullAccel not selected or failed -> fall back to Hybrid B4 if present in bundle, else Hybrid B1.
                 let has_b4 = is_v2 && in_bundle(&locdit_b4_id);
@@ -1695,7 +1854,7 @@ pub fn resolve_voxcpm_accel_bundle(
             } else {
                 (ep, None)
             };
-            (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+            finish_full(ep_after_lm, loc_enc_b1, lm_backbone)
         }
     };
 

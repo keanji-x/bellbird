@@ -22,6 +22,22 @@ import kotlin.math.sin
 
 class BatchStreamSupportTest {
 
+    @Test
+    fun streamRange_spansWavesButStopsAtStyleEmptyAndSessionBoundaries() {
+        val items = MutableList(19) { ValidatedBatchItem(it, "token$it", "朗读", "朗读", null) }
+        items[13] = items[13].copy(effectiveControl = "轻声")
+        items[16] = items[16].copy(spokenText = "")
+        assertEquals(0..12, BatchStreamValidator.planStreamRange(items, 0, BatchMode.AUTO))
+        assertEquals(5..12, BatchStreamValidator.planStreamRange(items, 5, BatchMode.AUTO))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 10, BatchMode.AUTO))
+        assertEquals(14..15, BatchStreamValidator.planStreamRange(items, 14, BatchMode.BATCH4))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 16, BatchMode.AUTO))
+        assertEquals(17..18, BatchStreamValidator.planStreamRange(items, 17, BatchMode.BATCH4))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 0, BatchMode.LOW_LATENCY))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 0, BatchMode.AUTO.forVoice("custom_test")))
+    }
+
+
     // -------------------------------------------------------------------------
     // 1. SafeCancelToken concurrency & UAF elimination tests
     // -------------------------------------------------------------------------
@@ -103,35 +119,29 @@ class BatchStreamSupportTest {
         val nowNs = AtomicLong(1_000_000_000L)
         val tracker = PlaybackRunwayTracker(
             sampleRate = 24_000,
-            minB4RunwaySec = 6.0,
             clockNs = { nowNs.get() },
         )
 
         // Initially 0 runway
         assertEquals(0.0, tracker.bufferedSeconds(), 1e-6)
-        assertFalse(tracker.hasRunwayForBatch4())
 
         // Produce 10 seconds of 24kHz audio (240,000 samples)
         tracker.onSamplesProduced(240_000L)
         // Client reports consumed=24,000 (1s) at 1.0x -> 9.0s remaining runway
         tracker.reportProgress(consumedSamples = 24_000L, playbackRate = 1.0f)
         assertEquals(9.0, tracker.bufferedSeconds(), 1e-6)
-        assertTrue(tracker.hasRunwayForBatch4())
 
         // Client speeds up to 2.0x -> same 216,000 samples now equal only 4.5s wall time!
         tracker.reportProgress(consumedSamples = 24_000L, playbackRate = 2.0f)
         assertEquals(4.5, tracker.bufferedSeconds(), 1e-6)
-        assertFalse("Must drop below 6.0s threshold at 2.0x speed", tracker.hasRunwayForBatch4())
 
         // Advance wall clock by 1.0s without a new report -> conservatively extrapolates 2.0x drain -> 3.5s
         nowNs.addAndGet(1_000_000_000L)
         assertEquals(3.5, tracker.bufferedSeconds(), 1e-3)
-        assertFalse(tracker.hasRunwayForBatch4())
 
-        // Client pauses (playbackRate = 0f) with unconsumed buffer -> safe for B=4
+        // Client pauses (playbackRate = 0f) with unconsumed audio. Only the native scheduler decides batch width.
         tracker.reportProgress(consumedSamples = 100_000L, playbackRate = 0f)
         assertEquals(Double.POSITIVE_INFINITY, tracker.bufferedSeconds(), 0.0)
-        assertTrue(tracker.hasRunwayForBatch4())
     }
 
     @Test
@@ -139,19 +149,15 @@ class BatchStreamSupportTest {
         val nowNs = AtomicLong(10_000_000_000L)
         val tracker = PlaybackRunwayTracker(
             sampleRate = 24_000,
-            minB4RunwaySec = 6.0,
             clockNs = { nowNs.get() },
         )
 
         // Emit 8.0s of already time-scaled 24kHz PCM -> 8.0s real wall-clock runway (no double division).
         tracker.onSamplesProduced(8L * 24_000L)
         assertEquals(8.0, tracker.bufferedSeconds(), 1e-6)
-        assertTrue(tracker.hasRunwayForBatch4())
 
-        // After 3.0s elapsed wall time -> 5.0s left -> drops below 6.0s threshold.
         nowNs.addAndGet(3_000_000_000L)
         assertEquals(5.0, tracker.bufferedSeconds(), 1e-3)
-        assertFalse(tracker.hasRunwayForBatch4())
     }
 
     @Test

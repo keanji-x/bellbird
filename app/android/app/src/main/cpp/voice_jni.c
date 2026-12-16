@@ -243,6 +243,7 @@ extern VoiceStatus bellbird_synthesize_batch_stream(
     const VoiceCancelToken* cancel_token,
     VoiceBatchStreamHandle** out_handle
 );
+extern void bellbird_batch_report_runway(VoiceBatchStreamHandle* handle, double seconds);
 extern VoiceStatus bellbird_batch_read_pcm_into(
     VoiceBatchStreamHandle* handle,
     uint8_t* out_buf,
@@ -254,7 +255,7 @@ extern void bellbird_batch_stream_free(VoiceBatchStreamHandle* handle);
 // Private single-reader taps, paired with voice-service/src/ffi.rs.
 #define ALIGNMENT_WORD_DSP 1
 #define MAX_ALIGNMENT_INTS (384 * 3)
-#define MAX_ALIGNMENT_OWNERS 4
+#define MAX_ALIGNMENT_OWNERS BELLBIRD_MAX_BATCH_SENTENCES
 
 extern VoiceStatus bellbird_stream_enable_alignment(
     VoiceStreamHandle*, const char*, uint32_t, uint8_t);
@@ -517,7 +518,8 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchReadPcmInto(
     jclass clazz,
     jlong batch_stream_ptr,
     jobject direct_buffer,
-    jintArray j_out_meta
+    jintArray j_out_meta,
+    jdouble runway_seconds
 ) {
     (void)clazz;
     if (batch_stream_ptr == 0 || !direct_buffer || !j_out_meta) {
@@ -534,6 +536,9 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchReadPcmInto(
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
+    if (runway_seconds >= 0.0) {
+        bellbird_batch_report_runway((VoiceBatchStreamHandle*)(uintptr_t)batch_stream_ptr, runway_seconds);
+    }
     BellbirdBatchChunkMeta meta = {0, 0, 0, 0};
     VoiceStatus status = bellbird_batch_read_pcm_into(
         (VoiceBatchStreamHandle*)(uintptr_t)batch_stream_ptr,

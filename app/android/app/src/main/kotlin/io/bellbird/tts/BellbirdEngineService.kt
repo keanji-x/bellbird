@@ -677,18 +677,12 @@ class BellbirdEngineService : Service() {
                         continue
                     }
 
-                    val allowBatch4Now = batch4Supported && when (batchMode) {
-                        BatchMode.LOW_LATENCY -> false
-                        BatchMode.BATCH4 -> true
-                        BatchMode.AUTO -> session.runway.hasRunwayForBatch4()
-                    }
-                    val waveRange = if (allowBatch4Now) {
-                        BatchStreamValidator.planNextBatch4Wave(resolvedItems, itemIdx, 4)
-                    } else {
-                        IntRange.EMPTY
-                    }
-
-                    if (waveRange.count() >= 2) {
+                    // Stream a contiguous style run. Native scheduling chooses the actual
+                    // width at every inference boundary using the latest playback feedback.
+                    val waveRange = if (batch4Supported) {
+                        BatchStreamValidator.planStreamRange(resolvedItems, itemIdx, batchMode)
+                    } else IntRange.EMPTY
+                    if (!waveRange.isEmpty()) {
                         val waveStart = waveRange.first
                         val waveEndExclusive = waveRange.last + 1
                         val waveItems = resolvedItems.subList(waveStart, waveEndExclusive)
@@ -702,7 +696,7 @@ class BellbirdEngineService : Service() {
 
                         Log.i(
                             TAG,
-                            "Streaming ${session.sessionId} wave [$waveStart..${waveEndExclusive - 1}] via Hybrid B=4 " +
+                            "Streaming ${session.sessionId} range [$waveStart..${waveEndExclusive - 1}] mode=$batchMode " +
                                 "(runway=${"%.1f".format(session.runway.bufferedSeconds())}s)",
                         )
 
@@ -796,6 +790,7 @@ class BellbirdEngineService : Service() {
                                     batchHandle,
                                     directBuf,
                                     batchMetaBuf,
+                                    if (batchMode == BatchMode.AUTO) session.runway.bufferedSeconds() else -1.0,
                                 )
                                 if (readStatus == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
                                     return

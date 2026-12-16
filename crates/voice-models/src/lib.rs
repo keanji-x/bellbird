@@ -59,6 +59,9 @@ pub struct BatchChunkMeta {
 ///
 /// Guarantees a single `read_pcm_into` call never mixes audio from two different sentences.
 pub trait BatchPcmStream: Send {
+    /// Remaining playable wall time. Explicit fixed-width users omit this feedback.
+    fn report_runway(&mut self, _seconds: f64) {}
+
     fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<BatchChunkMeta>, TtsError>;
 }
 

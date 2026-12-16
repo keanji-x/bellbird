@@ -444,6 +444,17 @@ pub unsafe extern "C" fn bellbird_synthesize_batch_stream(
     }
 }
 
+/// Private Android bridge. The same reader owns feedback, PCM and alignment.
+///
+/// # Safety
+/// A non-null handle must be live and exclusively owned for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_batch_report_runway(handle: *mut BatchStreamHandle, seconds: f64) {
+    if let Some(stream) = handle.as_mut() {
+        stream.inner.report_runway(seconds);
+    }
+}
+
 /// Pull the next sentence-scoped PCM16 chunk from `handle` into caller-owned `out_buf`.
 ///
 /// # Safety
@@ -805,7 +816,7 @@ pub unsafe extern "C" fn bellbird_batch_stream_enable_alignment(
         return VoiceStatus::ErrInvalidArg;
     }
     (*handle).alignment.enable(count, mode, true, |i| {
-        // enable checks the actual owner count and the 1..=4 bound first.
+        // enable checks the actual owner count and the batch size bound first.
         if raw_texts_utf8.is_null()
             || !raw_texts_utf8.is_aligned()
             || leading_trims_utf16.is_null()

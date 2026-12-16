@@ -2666,3 +2666,27 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn batch_lm_failure_blocks_reopen_but_cancellation_releases_the_gate() {
+    let health = AccelBackendHealth::new();
+    let prefix = super::plugin::LmPrefixCacheState::default();
+    let gate = LmSessionGate::default();
+    let token = CancelToken::new();
+    for cancelled in [true, false] {
+        let permit = gate.try_acquire("qnn", &health, &token).unwrap();
+        prefix.mark(42, 4, 512);
+        let result = super::plugin::guarded_batch_step(&health, &prefix, "qnn", &token, || {
+            if cancelled {
+                Err(TtsError::Cancelled)
+            } else {
+                Err(TtsError::Internal("injected shard failure".into()))
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(health.is_poisoned(), !cancelled);
+        assert!(!prefix.has(42, 4, 512, false));
+        drop(permit);
+    }
+    assert!(gate.try_acquire("qnn", &health, &token).is_err());
+}

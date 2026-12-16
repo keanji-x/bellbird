@@ -1766,7 +1766,7 @@ fn parse_vox2_batch_config(args: &[String]) -> Result<(usize, AccelOffloadConfig
     if requested_batch > 1 && matches!(accel_cfg.policy, AccelPolicy::FullAccel) {
         return Err(format!(
             "Conflicting flags: --batch-size {requested_batch} cannot be combined with Full-Accel LM (--htp-lm / --accel-policy full). \
-             Full-Accel LM currently only supports B=1; use --accel-policy hybrid-b4 for multi-sentence B>1 or --batch-size 1 for Full-Accel LM."
+             Use --accel-policy auto to detect Full-Accel B4 capability, --accel-policy hybrid-b4 for Hybrid, or --batch-size 1 for explicit Full-Accel B=1."
         ));
     }
     Ok((requested_batch, accel_cfg))
@@ -1776,9 +1776,15 @@ fn plan_vox2_batch_execution(
     requested_batch: usize,
     exec_profile: voice_models::runtime::subgraph::ExecutionProfile,
     lock_voice: bool,
+    has_loc_dit_b4: bool,
+    has_loc_enc_b4: bool,
 ) -> Vox2BatchExecPlan {
     let offloads_lm = exec_profile.offloads_lm();
-    let use_single_sentence_loop = offloads_lm || (requested_batch == 1 && lock_voice);
+    let use_single_sentence_loop = if requested_batch == 1 {
+        offloads_lm || lock_voice
+    } else {
+        offloads_lm && !(has_loc_dit_b4 && has_loc_enc_b4)
+    };
     let effective_batch = if use_single_sentence_loop {
         1
     } else {
@@ -1944,7 +1950,13 @@ fn run_bench_vox2_batch(args: &[String]) {
     let mut total_vae_ms = 0.0f64;
     let t_session = Instant::now();
 
-    let exec_plan = plan_vox2_batch_execution(requested_batch, vox.execution_profile(), lock_voice);
+    let exec_plan = plan_vox2_batch_execution(
+        requested_batch,
+        vox.execution_profile(),
+        lock_voice,
+        vox.has_loc_dit_b4(),
+        vox.has_loc_enc_b4(),
+    );
     if exec_plan.requested_batch != exec_plan.effective_batch {
         eprintln!(
             "  [bench-vox2-batch] note: policy `{}` resolved to `{}` (offloads_lm={}); running effective_batch={} (requested_batch={})",
@@ -2380,6 +2392,19 @@ mod probe_device_tests {
     }
 
     #[test]
+    fn vox2_full_accel_batch_requires_both_b4_graphs() {
+        use voice_models::runtime::subgraph::{AccelTarget, ExecutionProfile};
+
+        let profile = ExecutionProfile::FullAccel(AccelTarget::from_tag("qnn:v79").unwrap());
+        for (dit, enc, expected) in [(true, true, 4), (true, false, 1), (false, true, 1)] {
+            let plan = super::plan_vox2_batch_execution(4, profile, false, dit, enc);
+            assert_eq!(plan.effective_batch, expected);
+            assert_eq!(plan.use_single_sentence_loop, expected == 1);
+            assert!(plan.offloads_lm);
+        }
+    }
+
+    #[test]
     fn vox2_batch_rejects_full_accel_conflicts_and_reports_effective_batch_truthfully() {
         use super::{
             format_vox2_benchmark_header, format_vox2_power_loop_header, parse_vox2_batch_config,
@@ -2401,7 +2426,7 @@ mod probe_device_tests {
         ] {
             let err = parse_vox2_batch_config(&svec(bad)).unwrap_err();
             assert!(
-                err.contains("B=1") && err.contains("hybrid-b4"),
+                err.contains("B=1") && err.contains("hybrid-b4") && err.contains("--accel-policy auto"),
                 "unexpected error for `{bad}`: {err}"
             );
         }
@@ -2431,10 +2456,10 @@ mod probe_device_tests {
             }
         );
 
-        // 3. Summary truth: Auto + requested_batch=4 resolving to FullAccel executes B=1 and reports BOTH
+        // 3. Summary truth: Auto + requested_batch=4 resolving to FullAccel without B4 graphs executes B=1 and reports BOTH
         let target_v79 = AccelTarget::from_tag("qnn:v79").unwrap();
         let p_auto_full =
-            plan_vox2_batch_execution(4, ExecutionProfile::FullAccel(target_v79), false);
+            plan_vox2_batch_execution(4, ExecutionProfile::FullAccel(target_v79), false, false, false);
         assert_eq!(p_auto_full.requested_batch, 4);
         assert_eq!(p_auto_full.effective_batch, 1);
         assert!(p_auto_full.offloads_lm);
@@ -2456,7 +2481,8 @@ mod probe_device_tests {
         assert!(bench_hdr.contains("htp_lm=true"));
 
         // 4. Summary truth: B=1 + FullAccel falling back to CpuOnly / HybridAccel MUST report htp_lm=false!
-        let p_fallback_cpu = plan_vox2_batch_execution(1, ExecutionProfile::CpuOnly, true);
+        let p_fallback_cpu =
+            plan_vox2_batch_execution(1, ExecutionProfile::CpuOnly, true, false, false);
         assert_eq!(p_fallback_cpu.requested_batch, 1);
         assert_eq!(p_fallback_cpu.effective_batch, 1);
         assert!(!p_fallback_cpu.offloads_lm);
@@ -2474,7 +2500,8 @@ mod probe_device_tests {
         assert!(fb_bench.contains("htp_lm=false"));
 
         // 5. Hybrid B4 executes B=4 and reports requested=4, effective=4, htp_lm=false
-        let p_hyb4 = plan_vox2_batch_execution(4, ExecutionProfile::HybridAccel(target_v79), false);
+        let p_hyb4 =
+            plan_vox2_batch_execution(4, ExecutionProfile::HybridAccel(target_v79), false, true, true);
         assert_eq!(p_hyb4.requested_batch, 4);
         assert_eq!(p_hyb4.effective_batch, 4);
         assert!(!p_hyb4.offloads_lm);
