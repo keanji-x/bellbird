@@ -12,12 +12,13 @@ use crate::runtime::subgraph::{
 };
 use crate::observation::{self, enter, Phase};
 use crate::voice_store::{
-    default_preview_text_for_lang, delete_anchor_wav, generate_custom_voice_id,
-    is_supported_anchor_sample_rate, is_valid_builtin_anchor_id, is_valid_custom_voice_id,
-    load_all_custom_anchor_metas, load_builtin_anchor_wav, load_custom_anchor_wav, now_epoch_ms,
-    sanitize_voice_display_name, save_anchor_wav_atomic, save_builtin_anchor_wav_atomic,
-    AnchorOrigin, AnchorTranscript, StoredVoiceMeta, VoiceAnchor, ANCHOR_SCHEMA_VERSION,
-    ANCHOR_WAV_EXTENSION, MAX_ANCHOR_DURATION_SECS, MAX_CUSTOM_VOICES,
+    decode_external_anchor_wav, default_preview_text_for_lang, delete_anchor_wav,
+    encode_shareable_anchor_wav, generate_custom_voice_id, is_supported_anchor_sample_rate,
+    is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_all_custom_anchor_metas,
+    load_builtin_anchor_wav, load_custom_anchor_wav, now_epoch_ms, sanitize_voice_display_name,
+    save_anchor_wav_atomic, save_builtin_anchor_wav_atomic, AnchorOrigin, AnchorTranscript,
+    StoredVoiceMeta, VoiceAnchor, ANCHOR_SCHEMA_VERSION, ANCHOR_WAV_EXTENSION,
+    MAX_ANCHOR_DURATION_SECS, MAX_ANCHOR_WAV_BYTES, MAX_CUSTOM_VOICES,
 };
 
 const CANONICAL_BUILTIN_ANCHOR_TEXT: &str =
@@ -1939,6 +1940,178 @@ pub(crate) fn snapshot_voice_prompt(
 }
 
 impl VoxCpm15Pipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn enroll_pcm_anchor(
+        &self,
+        display_name: &str,
+        pcm_i16: &[i16],
+        sample_rate: u32,
+        language_tag: Option<&str>,
+        origin: AnchorOrigin,
+        transcript: Option<AnchorTranscript>,
+        cancel: &CancelToken,
+    ) -> Result<StoredVoiceMeta, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !self.has_audio_encoder {
+            return Err(TtsError::InvalidModel(
+                "active VoxCPM model does not bundle AudioVAE encoder weights".into(),
+            ));
+        }
+        let clean_name = sanitize_voice_display_name(display_name)
+            .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
+
+        // Fail fast before heavy encoding if store is already at capacity.
+        if self
+            .custom_voices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            >= MAX_CUSTOM_VOICES
+        {
+            return Err(TtsError::InvalidArgument(format!(
+                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached; delete one before creating another"
+            )));
+        }
+
+        let dims = &self.load_stats.dims;
+        if !is_supported_anchor_sample_rate(sample_rate) {
+            return Err(TtsError::InvalidArgument(format!(
+                "unsupported anchor sample rate: {sample_rate} Hz (expected 16000/24000/44100/48000)"
+            )));
+        }
+        let max_anchor_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
+        let anchor_pcm_slice = &pcm_i16[..pcm_i16.len().min(max_anchor_samples)];
+        let patch_samples = dims.patch_size * dims.encoder_hop_length;
+        let (clean_pcm, ref_stats) = preprocess_reference_pcm16(
+            anchor_pcm_slice,
+            sample_rate,
+            dims.encode_sample_rate,
+            patch_samples,
+            super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        )?;
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+
+        let container = {
+            let cur = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&cur.borrow_owner().0)
+        };
+        let t_enc = Instant::now();
+        let _enc_guard = self.encode_gate.lock_cancellable(cancel)?;
+        let encoder = AudioVaeEncoder::load(&container, dims)?;
+        let ar_threads = self
+            .profile
+            .cooperative_mask(true)
+            .len()
+            .clamp(1, 4);
+        let pool = ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
+        let mut patches = encoder.encode_patches(&pool, &clean_pcm, dims.patch_size, cancel)?;
+        drop(pool);
+        drop(encoder);
+        drop(_enc_guard);
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        if patches.len() < crate::ref_audio::MIN_REF_PATCHES {
+            return Err(TtsError::InvalidArgument(
+                "encoded reference audio produced too few acoustic patches".into(),
+            ));
+        }
+        canonicalize_patches_f16(&mut patches);
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=voice_enroll origin={origin:?} patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} enc_ms={:.1}",
+                patches.len(),
+                ref_stats.input_secs,
+                ref_stats.trimmed_secs,
+                ref_stats.output_secs,
+                ref_stats.gain_applied,
+                enc_ms,
+            )
+        });
+
+        let lang = language_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or("zh-CN")
+            .to_owned();
+        let preview_text = default_preview_text_for_lang(&lang);
+
+        let _guard = self
+            .custom_voice_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let mut customs = self
+            .custom_voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if customs.len() >= MAX_CUSTOM_VOICES {
+            return Err(TtsError::InvalidArgument(format!(
+                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached"
+            )));
+        }
+        let voices_dir_guard = self.voices_dir.read().unwrap_or_else(|e| e.into_inner());
+        let mut voice_id = generate_custom_voice_id();
+        while customs.iter().any(|v| v.voice_id == voice_id)
+            || self.voices.iter().any(|v| v.voice_id == voice_id)
+            || voices_dir_guard
+                .as_ref()
+                .is_some_and(|dir| dir.join(format!("{voice_id}.{ANCHOR_WAV_EXTENSION}")).exists())
+        {
+            voice_id = generate_custom_voice_id();
+        }
+        let meta = StoredVoiceMeta {
+            schema_version: ANCHOR_SCHEMA_VERSION,
+            origin,
+            voice_id: voice_id.clone(),
+            display_name: clean_name,
+            language_tag: lang,
+            preview_text,
+            created_at_ms: now_epoch_ms(),
+            transcript,
+        };
+        let anchor = VoiceAnchor {
+            meta: meta.clone(),
+            sample_rate,
+            pcm_i16: anchor_pcm_slice.to_vec(),
+        };
+        let digest = anchor.content_digest();
+        if let Some(dir) = voices_dir_guard.as_ref() {
+            save_anchor_wav_atomic(dir, &anchor)?;
+        }
+        drop(voices_dir_guard);
+        save_vcache(
+            &self.cache_dir,
+            &container.model_fingerprint,
+            &digest,
+            dims.patch_size,
+            dims.feat_dim,
+            &patches,
+        );
+        // Lock order: custom_digests -> shared.prompts.
+        let mut digests = self
+            .custom_digests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        digests.insert(voice_id.clone(), digest);
+        self.shared.set_prompt(
+            &voice_id,
+            VoxCpmVoicePrompt {
+                origin,
+                prompt_text: String::new(),
+                prompt_patches: patches,
+                cached_feat_embeds: None,
+                encoder_normalized: true,
+            },
+        );
+        customs.push(meta.clone());
+        Ok(meta)
+    }
+
     /// Shared pull-mode streaming synthesis worker used by both normal locked-voice synthesis
     /// ([`VoiceAnchorMode::LockedVoice`]) and explicit unsaved Voice Design previews
     /// ([`VoiceAnchorMode::VoiceDesignPreview`]).
@@ -2971,6 +3144,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
         language_tag: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<StoredVoiceMeta, TtsError> {
+        self.enroll_pcm_anchor(
+            display_name,
+            pcm_i16,
+            sample_rate,
+            language_tag,
+            AnchorOrigin::Cloned,
+            None,
+            cancel,
+        )
+    }
+
+    fn import_anchor_wav(
+        &self,
+        wav_bytes: &[u8],
+        display_name_override: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<StoredVoiceMeta, TtsError> {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -2979,157 +3169,51 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 "active VoxCPM model does not bundle AudioVAE encoder weights".into(),
             ));
         }
-        let clean_name = sanitize_voice_display_name(display_name)
-            .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
+        if wav_bytes.is_empty() || wav_bytes.len() > MAX_ANCHOR_WAV_BYTES {
+            return Err(TtsError::InvalidArgument(format!(
+                "anchor WAV size must be 1..={MAX_ANCHOR_WAV_BYTES} bytes"
+            )));
+        }
+        let (sample_rate, pcm_i16, opt_meta) = decode_external_anchor_wav(wav_bytes)?;
+        let display_name = display_name_override
+            .and_then(sanitize_voice_display_name)
+            .or_else(|| {
+                opt_meta
+                    .as_ref()
+                    .and_then(|m| sanitize_voice_display_name(&m.display_name))
+            })
+            .unwrap_or_else(|| "导入音色".to_owned());
+        let language_tag = opt_meta.as_ref().map(|m| m.language_tag.clone());
+        let transcript = opt_meta.and_then(|m| m.transcript);
+        self.enroll_pcm_anchor(
+            &display_name,
+            &pcm_i16,
+            sample_rate,
+            language_tag.as_deref(),
+            AnchorOrigin::Imported,
+            transcript,
+            cancel,
+        )
+    }
 
-        // Fail fast before heavy encoding if store is already at capacity.
-        if self
-            .custom_voices
+    fn export_anchor_wav(
+        &self,
+        voice_id: &str,
+        include_transcript: bool,
+    ) -> Result<Vec<u8>, TtsError> {
+        if !is_valid_custom_voice_id(voice_id) {
+            return Err(TtsError::InvalidArgument(format!(
+                "cannot export non-custom voice_id: {voice_id}"
+            )));
+        }
+        let dir = self
+            .voices_dir
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
-            >= MAX_CUSTOM_VOICES
-        {
-            return Err(TtsError::InvalidArgument(format!(
-                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached; delete one before creating another"
-            )));
-        }
-
-        let dims = &self.load_stats.dims;
-        if !is_supported_anchor_sample_rate(sample_rate) {
-            return Err(TtsError::InvalidArgument(format!(
-                "unsupported anchor sample rate: {sample_rate} Hz (expected 16000/24000/44100/48000)"
-            )));
-        }
-        let max_anchor_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
-        let anchor_pcm_slice = &pcm_i16[..pcm_i16.len().min(max_anchor_samples)];
-        let patch_samples = dims.patch_size * dims.encoder_hop_length;
-        let (clean_pcm, ref_stats) = preprocess_reference_pcm16(
-            anchor_pcm_slice,
-            sample_rate,
-            dims.encode_sample_rate,
-            patch_samples,
-            super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
-        )?;
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-
-        // Lazily bind AudioVAE V2 Encoder against the already-mmap'd `.qtts` container, encode on
-        // Perf cores, and drop immediately afterward (0 residual RSS during steady-state playback).
-        let container = {
-            let cur = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(&cur.borrow_owner().0)
-        };
-        let t_enc = Instant::now();
-        let _enc_guard = self.encode_gate.lock_cancellable(cancel)?;
-        let encoder = AudioVaeEncoder::load(&container, dims)?;
-        let ar_threads = self
-            .profile
-            .cooperative_mask(true)
-            .len()
-            .clamp(1, 4);
-        let pool = ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
-        let mut patches = encoder.encode_patches(&pool, &clean_pcm, dims.patch_size, cancel)?;
-        drop(pool);
-        drop(encoder);
-        drop(_enc_guard);
-        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-        if patches.len() < crate::ref_audio::MIN_REF_PATCHES {
-            return Err(TtsError::InvalidArgument(
-                "encoded reference audio produced too few acoustic patches".into(),
-            ));
-        }
-        canonicalize_patches_f16(&mut patches);
-        crate::diagnostics::log(|| {
-            format!(
-                "stage=voice_enroll patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} enc_ms={:.1}",
-                patches.len(),
-                ref_stats.input_secs,
-                ref_stats.trimmed_secs,
-                ref_stats.output_secs,
-                ref_stats.gain_applied,
-                enc_ms,
-            )
-        });
-
-        let lang = language_tag
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or("zh-CN")
-            .to_owned();
-        let preview_text = default_preview_text_for_lang(&lang);
-
-        let _guard = self
-            .custom_voice_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        let mut customs = self
-            .custom_voices
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if customs.len() >= MAX_CUSTOM_VOICES {
-            return Err(TtsError::InvalidArgument(format!(
-                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached"
-            )));
-        }
-        let voices_dir_guard = self.voices_dir.read().unwrap_or_else(|e| e.into_inner());
-        let mut voice_id = generate_custom_voice_id();
-        while customs.iter().any(|v| v.voice_id == voice_id)
-            || self.voices.iter().any(|v| v.voice_id == voice_id)
-            || voices_dir_guard
-                .as_ref()
-                .is_some_and(|dir| dir.join(format!("{voice_id}.{ANCHOR_WAV_EXTENSION}")).exists())
-        {
-            voice_id = generate_custom_voice_id();
-        }
-        let meta = StoredVoiceMeta {
-            schema_version: ANCHOR_SCHEMA_VERSION,
-            origin: AnchorOrigin::Cloned,
-            voice_id: voice_id.clone(),
-            display_name: clean_name,
-            language_tag: lang,
-            preview_text,
-            created_at_ms: now_epoch_ms(),
-            transcript: None,
-        };
-        let anchor = VoiceAnchor {
-            meta: meta.clone(),
-            sample_rate,
-            pcm_i16: anchor_pcm_slice.to_vec(),
-        };
-        let digest = anchor.content_digest();
-        if let Some(dir) = voices_dir_guard.as_ref() {
-            save_anchor_wav_atomic(dir, &anchor)?;
-        }
-        drop(voices_dir_guard);
-        save_vcache(
-            &self.cache_dir,
-            &container.model_fingerprint,
-            &digest,
-            dims.patch_size,
-            dims.feat_dim,
-            &patches,
-        );
-        self.shared.set_prompt(
-            &voice_id,
-            VoxCpmVoicePrompt {
-                origin: AnchorOrigin::Cloned,
-                prompt_text: String::new(),
-                prompt_patches: patches,
-                cached_feat_embeds: None,
-                encoder_normalized: true,
-            },
-        );
-        self.custom_digests
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(voice_id, digest);
-        customs.push(meta.clone());
-        Ok(meta)
+            .clone()
+            .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_owned()))?;
+        let anchor = load_custom_anchor_wav(&dir, voice_id)?;
+        encode_shareable_anchor_wav(&anchor, include_transcript)
     }
 
     fn create_voice_from_style(

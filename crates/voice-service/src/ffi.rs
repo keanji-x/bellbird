@@ -15,11 +15,12 @@ use voice_hal::DeviceProfile;
 use crate::prosody::{global_prosody, inspect_model_file, validate_model_file_streaming};
 use crate::{
     batch_read_pcm_into, cancel, create_voice_from_pcm, create_voice_from_style,
-    delete_custom_voice, init_engine, is_htp_active, list_custom_voices, list_style_presets,
-    list_voices, notify_thermal_status, read_pcm_into, rename_custom_voice, set_voices_dir,
-    supports_batch4, supports_style_control, supports_voice_cloning, synthesize_batch_stream,
-    synthesize_stream_with_intent, synthesize_voice_design_preview, BatchStreamHandle,
-    StreamHandle, MAX_BATCH_SENTENCES, MAX_BATCH_TOTAL_BYTES,
+    delete_custom_voice, export_anchor_wav, import_anchor_wav, init_engine, is_htp_active,
+    list_custom_voices, list_style_presets, list_voices, notify_thermal_status, read_pcm_into,
+    rename_custom_voice, set_voices_dir, supports_batch4, supports_style_control,
+    supports_voice_cloning, synthesize_batch_stream, synthesize_stream_with_intent,
+    synthesize_voice_design_preview, BatchStreamHandle, StreamHandle, MAX_BATCH_SENTENCES,
+    MAX_BATCH_TOTAL_BYTES,
 };
 
 #[repr(C)]
@@ -748,6 +749,96 @@ pub unsafe extern "C" fn bellbird_rename_custom_voice(
             }
             Err(_) => VoiceStatus::ErrInternal,
         },
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: import an external standard WAV (`PCM16 RIFF WAVE`,
+/// optional `bban` v1 chunk) as a new local custom character voice.
+///
+/// # Safety
+/// - `wav_bytes` must point to at least `wav_len` readable bytes.
+/// - `display_name` may be null or a valid NUL-terminated UTF-8 C string.
+/// - `cancel_token` may be null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_voice_json` must be a valid writable non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_import_anchor_wav(
+    wav_bytes: *const u8,
+    wav_len: usize,
+    display_name: *const c_char,
+    cancel_token: *const CancelToken,
+    out_voice_json: *mut *mut c_char,
+) -> VoiceStatus {
+    if out_voice_json.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_voice_json = ptr::null_mut();
+    if wav_bytes.is_null()
+        || wav_len == 0
+        || wav_len > voice_models::voice_store::MAX_ANCHOR_WAV_BYTES
+    {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    let name_override = if display_name.is_null() {
+        None
+    } else {
+        match cstr_to_string(display_name) {
+            Ok(s) => Some(s),
+            Err(st) => return st,
+        }
+    };
+    let tok = match cancel_token.as_ref() {
+        Some(t) => t.clone(),
+        None => CancelToken::new(),
+    };
+    let bytes = std::slice::from_raw_parts(wav_bytes, wav_len);
+    match import_anchor_wav(bytes, name_override.as_deref(), &tok) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
+            Ok(c) => {
+                *out_voice_json = c.into_raw();
+                VoiceStatus::Ok
+            }
+            Err(_) => VoiceStatus::ErrInternal,
+        },
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: export a persisted custom voice as a sanitized, shareable
+/// standard WAV + `bban` v1 byte buffer into caller-provided `out_buf[..out_cap]`.
+///
+/// # Safety
+/// - `voice_id` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `out_buf` must point to at least `out_cap` writable bytes.
+/// - `out_len` must be a valid writable non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_export_anchor_wav(
+    voice_id: *const c_char,
+    include_transcript: u8,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> VoiceStatus {
+    if out_len.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_len = 0;
+    if out_buf.is_null() || out_cap == 0 {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    let id = match cstr_to_string(voice_id) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match export_anchor_wav(&id, include_transcript != 0) {
+        Ok(bytes) => {
+            *out_len = bytes.len();
+            if bytes.len() > out_cap {
+                return VoiceStatus::ErrInvalidArg;
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+            VoiceStatus::Ok
+        }
         Err(e) => map_err(e),
     }
 }
@@ -1597,6 +1688,54 @@ mod tests {
             assert_eq!(
                 bellbird_delete_custom_voice(ptr::null()),
                 VoiceStatus::ErrInvalidArg
+            );
+            let mut imported_json: *mut c_char = ptr::null_mut();
+            let dummy_wav = [0u8; 64];
+            assert_eq!(
+                bellbird_import_anchor_wav(ptr::null(), 64, ptr::null(), ptr::null(), &mut imported_json),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_import_anchor_wav(dummy_wav.as_ptr(), 0, ptr::null(), ptr::null(), &mut imported_json),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_import_anchor_wav(dummy_wav.as_ptr(), 64, ptr::null(), ptr::null(), ptr::null_mut()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_import_anchor_wav(
+                    dummy_wav.as_ptr(),
+                    64,
+                    bad_utf8.as_ptr().cast::<c_char>(),
+                    ptr::null(),
+                    &mut imported_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_import_anchor_wav(dummy_wav.as_ptr(), 64, ptr::null(), ptr::null(), &mut imported_json),
+                VoiceStatus::ErrInvalidModel
+            );
+            assert!(imported_json.is_null());
+
+            let mut exp_buf = [0u8; 64];
+            let mut exp_len: usize = 0;
+            assert_eq!(
+                bellbird_export_anchor_wav(ptr::null(), 0, exp_buf.as_mut_ptr(), exp_buf.len(), &mut exp_len),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_export_anchor_wav(c"custom_a".as_ptr(), 0, ptr::null_mut(), 64, &mut exp_len),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_export_anchor_wav(c"custom_a".as_ptr(), 0, exp_buf.as_mut_ptr(), 64, ptr::null_mut()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_export_anchor_wav(c"custom_a".as_ptr(), 0, exp_buf.as_mut_ptr(), exp_buf.len(), &mut exp_len),
+                VoiceStatus::ErrInvalidModel
             );
             assert_eq!(
                 bellbird_delete_custom_voice(c"custom_nonexistent".as_ptr()),

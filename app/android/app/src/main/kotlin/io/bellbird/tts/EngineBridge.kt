@@ -468,6 +468,21 @@ object EngineBridge {
     ): String?
 
     @JvmStatic
+    external fun nativeImportAnchorWav(
+        wavBytes: ByteArray,
+        displayName: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): String?
+
+    @JvmStatic
+    external fun nativeExportAnchorWav(
+        voiceId: String,
+        includeTranscript: Boolean,
+        outStatus: IntArray,
+    ): ByteArray?
+
+    @JvmStatic
     external fun nativeIsHtpActive(): Boolean
 
     @JvmStatic external fun nativeOpenSelfCheck(): Long
@@ -1459,6 +1474,80 @@ object EngineBridge {
                 errorMessage = "Failed to parse renamed voice metadata",
             )
         }
+    }
+
+    fun importAnchorWav(
+        context: Context,
+        wavBytes: ByteArray,
+        displayNameOverride: String? = null,
+        cancelTokenPtr: Long = 0L,
+    ): VoiceOperationResult {
+        if (!ensureInitialized(context)) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_NOT_INIT,
+                errorCode = "NOT_INITIALIZED",
+                errorMessage = lastInitError ?: "Voice engine is not initialized",
+            )
+        }
+        if (!nativeSupportsVoiceCloning()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_MODEL,
+                errorCode = "UNSUPPORTED",
+                errorMessage = "Active model does not support external voice anchors",
+            )
+        }
+        if (wavBytes.isEmpty() || wavBytes.size.toLong() > MAX_BUNDLED_ANCHOR_BYTES) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "Anchor WAV size out of bounds",
+            )
+        }
+        val outStatus = IntArray(1)
+        val rawJson = nativeImportAnchorWav(
+            wavBytes = wavBytes,
+            displayName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() },
+            cancelTokenPtr = cancelTokenPtr,
+            outStatus = outStatus,
+        )
+        val status = outStatus[0]
+        cachedVoices.afterMutation(status)
+        if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
+            return VoiceOperationResult(
+                status = effectiveStatus,
+                errorCode = mapStatusToErrorCode(effectiveStatus),
+                errorMessage = mapStatusToMessage(effectiveStatus, isAudioCreate = true),
+            )
+        }
+        val parsed = try {
+            parseCustomVoiceObject(JSONObject(rawJson))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse imported anchor voice JSON: ${e.message}")
+            null
+        }
+        return if (parsed != null) {
+            VoiceOperationResult(status = STATUS_OK, voice = parsed)
+        } else {
+            VoiceOperationResult(
+                status = STATUS_ERR_INTERNAL,
+                errorCode = "INTERNAL",
+                errorMessage = "Failed to parse imported anchor metadata",
+            )
+        }
+    }
+
+    fun exportAnchorWav(
+        context: Context,
+        voiceId: String,
+        includeTranscript: Boolean = false,
+    ): ByteArray? {
+        if (!ensureInitialized(context)) return null
+        val cleanId = voiceId.trim()
+        if (!isSafeCustomVoiceId(cleanId)) return null
+        val outStatus = IntArray(1)
+        val bytes = nativeExportAnchorWav(cleanId, includeTranscript, outStatus)
+        return if (outStatus[0] == STATUS_OK && bytes != null && bytes.isNotEmpty()) bytes else null
     }
 
     private fun parseCustomVoiceObject(obj: JSONObject): CustomVoiceEntry? {

@@ -662,6 +662,27 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       if (_phase.active) await _stopPreview();
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       try {
+        if (action == RoleAction.exportAnchor) {
+          final s = AppStrings.of(context);
+          try {
+            final exported = await api.exportAnchorWav(
+              voice!.style!.source,
+              s.voiceTitle(voice),
+            );
+            if (mounted && exported) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(s.exportAnchorSuccessSnack)),
+              );
+            }
+          } on PlatformException {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(s.exportAnchorFailedSnack)),
+              );
+            }
+          }
+          return;
+        }
         if (deleting) {
           await api.delete(voice!.voiceId);
         } else {

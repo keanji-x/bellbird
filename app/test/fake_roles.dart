@@ -17,6 +17,29 @@ class FakeRoles extends RoleApi {
   final StreamController<VoiceRecordingEvent> _recordEvents =
       StreamController<VoiceRecordingEvent>.broadcast();
   final List<(String prompt, String name)> designedCalls = [];
+  final List<(String voiceId, String suggestedName)> exportedAnchors = [];
+  ({String voiceId, String displayName})? nextImportedAnchor;
+
+  @override
+  Future<({String voiceId, String displayName})?> importAnchorWav({
+    String? name,
+  }) async {
+    return nextImportedAnchor ??
+        (
+          voiceId: 'custom_imported_1',
+          displayName: (name != null && name.isNotEmpty) ? name : '导入音色',
+        );
+  }
+
+  @override
+  Future<bool> exportAnchorWav(
+    String voiceId,
+    String suggestedName, {
+    bool includeTranscript = false,
+  }) async {
+    exportedAnchors.add((voiceId, suggestedName));
+    return true;
+  }
 
   void emitRecording({
     String state = 'recording',

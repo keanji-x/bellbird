@@ -306,6 +306,24 @@ pub fn rename_custom_voice(
     eng.pipeline.rename_custom_voice(voice_id, display_name)
 }
 
+/// Import an external standard WAV (`PCM16 RIFF WAVE`, optional `bban` v1 chunk) as a new
+/// local custom voice anchor.
+pub fn import_anchor_wav(
+    wav_bytes: &[u8],
+    display_name_override: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<StoredVoiceMeta, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline
+        .import_anchor_wav(wav_bytes, display_name_override, cancel)
+}
+
+/// Export a persisted custom voice as a sanitized, shareable standard WAV + `bban` v1 buffer.
+pub fn export_anchor_wav(voice_id: &str, include_transcript: bool) -> Result<Vec<u8>, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline.export_anchor_wav(voice_id, include_transcript)
+}
+
 /// Whether the currently initialized pipeline has an active, non-poisoned HTP accelerator backend.
 pub fn is_htp_active() -> bool {
     current_engine().is_ok_and(|eng| eng.pipeline.is_htp_active())

@@ -218,6 +218,20 @@ extern VoiceStatus bellbird_rename_custom_voice(
     const char* display_name,
     char** out_voice_json
 );
+extern VoiceStatus bellbird_import_anchor_wav(
+    const uint8_t* wav_bytes,
+    size_t wav_len,
+    const char* display_name,
+    const VoiceCancelToken* cancel_token,
+    char** out_voice_json
+);
+extern VoiceStatus bellbird_export_anchor_wav(
+    const char* voice_id,
+    uint8_t include_transcript,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_len
+);
 extern VoiceStatus bellbird_synthesize_stream_with_intent(
     const char* text,
     const char* voice_id,
@@ -816,6 +830,121 @@ Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice(
     jstring result = utf8_to_jstring(env, out_json);
     voice_free_string(out_json);
     return result;
+}
+
+#define BELLBIRD_MAX_ANCHOR_WAV_BYTES (1310720u)
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
+    JNIEnv* env,
+    jclass clazz,
+    jbyteArray j_wav_bytes,
+    jstring j_display_name,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!j_wav_bytes) {
+        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return NULL;
+    }
+    jsize wav_len = (*env)->GetArrayLength(env, j_wav_bytes);
+    if (wav_len <= 0 || (size_t)wav_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
+        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return NULL;
+    }
+    char* display_name = NULL;
+    if (j_display_name != NULL) {
+        display_name = jstring_to_utf8(env, j_display_name);
+        if (!display_name || (*env)->ExceptionCheck(env)) {
+            free(display_name);
+            write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            return NULL;
+        }
+    }
+    jbyte* wav_ptr = (*env)->GetByteArrayElements(env, j_wav_bytes, NULL);
+    if (!wav_ptr || (*env)->ExceptionCheck(env)) {
+        free(display_name);
+        if (wav_ptr) {
+            (*env)->ReleaseByteArrayElements(env, j_wav_bytes, wav_ptr, JNI_ABORT);
+        }
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+
+    char* out_json = NULL;
+    VoiceStatus status = bellbird_import_anchor_wav(
+        (const uint8_t*)wav_ptr,
+        (size_t)wav_len,
+        display_name,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &out_json
+    );
+
+    (*env)->ReleaseByteArrayElements(env, j_wav_bytes, wav_ptr, JNI_ABORT);
+    free(display_name);
+
+    write_out_status(env, j_out_status, status);
+    if (status != VOICE_OK || !out_json) {
+        if (out_json) {
+            voice_free_string(out_json);
+        }
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, out_json);
+    voice_free_string(out_json);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_voice_id,
+    jboolean j_include_transcript,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!j_voice_id) {
+        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return NULL;
+    }
+    char* voice_id = jstring_to_utf8(env, j_voice_id);
+    if (!voice_id || (*env)->ExceptionCheck(env)) {
+        free(voice_id);
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+    uint8_t* tmp = (uint8_t*)malloc(BELLBIRD_MAX_ANCHOR_WAV_BYTES);
+    if (!tmp) {
+        free(voice_id);
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+    size_t out_len = 0;
+    VoiceStatus status = bellbird_export_anchor_wav(
+        voice_id,
+        j_include_transcript ? 1u : 0u,
+        tmp,
+        BELLBIRD_MAX_ANCHOR_WAV_BYTES,
+        &out_len
+    );
+    free(voice_id);
+
+    write_out_status(env, j_out_status, status);
+    if (status != VOICE_OK || out_len == 0 || out_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
+        free(tmp);
+        return NULL;
+    }
+    jbyteArray out_arr = (*env)->NewByteArray(env, (jsize)out_len);
+    if (!out_arr || (*env)->ExceptionCheck(env)) {
+        free(tmp);
+        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, out_arr, 0, (jsize)out_len, (const jbyte*)tmp);
+    free(tmp);
+    return out_arr;
 }
 
 JNIEXPORT jint JNICALL
