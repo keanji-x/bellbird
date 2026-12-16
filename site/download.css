@@ -203,8 +203,11 @@ code {
     color 0.2s;
 }
 
-.dl-nav-link svg,
-.dl-lang-btn svg {
+.lang-short {
+  display: none;
+}
+
+.dl-nav-link svg {
   width: 15px;
   height: 15px;
   fill: currentColor;
@@ -719,11 +722,16 @@ html[lang="en"] .step-head h2 {
 }
 
 @media (max-width: 540px) {
-  .dl-nav-link .nav-label {
+  .dl-nav {
+    gap: 0;
+  }
+
+  .dl-nav .nav-label {
     display: none;
   }
 
-  .dl-nav-link {
+  .dl-nav-link,
+  .dl-lang-btn {
     width: 44px;
     padding: 0;
     border-color: transparent;
@@ -735,9 +743,11 @@ html[lang="en"] .step-head h2 {
     height: 20px;
   }
 
-  .dl-lang-btn {
-    min-width: 68px;
-    padding: 0 8px;
+  .lang-short {
+    display: inline;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1;
   }
 }
 
@@ -749,10 +759,6 @@ html[lang="en"] .step-head h2 {
   .dl-brand {
     gap: 6px;
     font-size: 17px;
-  }
-
-  .dl-nav {
-    gap: 0;
   }
 }
 

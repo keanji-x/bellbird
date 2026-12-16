@@ -426,7 +426,9 @@ function renderAll() {
   listenLink.querySelector(".nav-label").textContent = t.navListen;
 
   const langBtn = document.getElementById("lang-toggle");
-  langBtn.textContent = t.langSwitch;
+  langBtn.querySelector(".nav-label").textContent = t.langSwitch;
+  langBtn.querySelector(".lang-short").textContent = isEn ? "中" : "EN";
+  langBtn.title = t.langSwitch;
   langBtn.setAttribute("aria-label", t.langSwitchAria);
   langBtn.setAttribute("lang", isEn ? "zh-CN" : "en");
 
