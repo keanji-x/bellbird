@@ -31,86 +31,19 @@ import stat
 import sys
 import tempfile
 import time
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-
-@dataclass(frozen=True)
-class HexagonTarget:
-    """Declarative Qualcomm Hexagon HTP architecture bucket."""
-
-    name: str
-    htp_arch: str
-    soc_model: str
-    native_w4a16: bool
-    example_socs: str
-
-
-def _load_hexagon_targets_from_registry() -> Dict[str, HexagonTarget]:
-    """Load Hexagon HTP target buckets from the single source of truth `soc_registry.toml`."""
-    registry_path = Path(__file__).resolve().parents[2] / "crates" / "voice-hal" / "soc_registry.toml"
-    data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
-    schema_version = data.get("schema_version")
-    if type(schema_version) is not int or schema_version != 1:
-        raise RuntimeError(f"Unsupported soc_registry.toml schema_version: {schema_version!r}")
-    socs = data.get("soc", ())
-    targets: Dict[str, HexagonTarget] = {}
-    for entry in data.get("hexagon_arch", ()):
-        arch = entry["arch"]
-        soc_model = entry["default_qnn_soc_model"]
-        native_w4a16 = entry["native_w4a16"]
-        pref_bits = entry["preferred_weight_bits"]
-        example_socs = entry["example_socs"]
-        if type(arch) is not int or not (68 <= arch <= 99):
-            raise RuntimeError(f"Invalid Hexagon arch in soc_registry.toml: {arch!r}")
-        if type(soc_model) is not int or soc_model <= 0:
-            raise RuntimeError(f"Invalid default_qnn_soc_model for v{arch}: {soc_model!r}")
-        if type(native_w4a16) is not bool:
-            raise RuntimeError(f"native_w4a16 must be bool for v{arch}: {native_w4a16!r}")
-        if type(pref_bits) is not int or pref_bits != (4 if native_w4a16 else 8):
-            raise RuntimeError(f"Inconsistent preferred_weight_bits={pref_bits!r} for v{arch}")
-        if type(example_socs) is not str or not example_socs:
-            raise RuntimeError(f"example_socs must be non-empty str for v{arch}")
-        if not any(
-            s.get("vendor") == "qualcomm"
-            and type(s.get("hexagon_arch")) is int
-            and s.get("hexagon_arch") == arch
-            and type(s.get("qnn_soc_model")) is int
-            and s.get("qnn_soc_model") == soc_model
-            for s in socs
-        ):
-            raise RuntimeError(
-                f"default_qnn_soc_model={soc_model} for v{arch} matches no [[soc]] entry"
-            )
-        name = f"v{arch}"
-        if name in targets:
-            raise RuntimeError(f"Duplicate hexagon_arch {name} in soc_registry.toml")
-        targets[name] = HexagonTarget(
-            name=name,
-            htp_arch=str(arch),
-            soc_model=str(soc_model),
-            native_w4a16=native_w4a16,
-            example_socs=example_socs,
-        )
-    if not targets:
-        raise RuntimeError(f"No [[hexagon_arch]] entries found in {registry_path}")
-    return targets
-
-
-# Single source of truth: `crates/voice-hal/soc_registry.toml`.
-HEXAGON_TARGETS: Dict[str, HexagonTarget] = _load_hexagon_targets_from_registry()
-
-DEFAULT_LM_SHARDS: Tuple[str, ...] = (
-    "voxcpm2.base_lm.p0",
-    "voxcpm2.base_lm.p1",
-    "voxcpm2.res_lm",
+from qnn_targets import (
+    HEXAGON_TARGETS,
+    resolve_target,
+    HexagonTarget,
+    load_hexagon_targets as _load_hexagon_targets_from_registry,
 )
-DEFAULT_STANDALONE_GRAPHS: Tuple[str, ...] = (
-    "voxcpm2.locdit.b1",
-    "voxcpm2.locenc.b1",
-)
+
+import voxcpm_layout as layout
+from voxcpm_layout import LM_SHARDS as DEFAULT_LM_SHARDS, ACOUSTIC as DEFAULT_STANDALONE_GRAPHS
 
 # Validated on Xiaomi 15 (v79) end-to-end: onnxruntime-qnn 2.4.0 bundles QNN 2.48.0.
 # onnxruntime-qnn 2.9.0 (QNN 2.53.0) exhibits silent m=16 LM numerical drift/NaN on v79.
@@ -219,19 +152,14 @@ def plan_compile_jobs(
 
 
 def plan_full_npu_b4(in_dir: Path, out_dir: Path) -> List[CompileJob]:
-    jobs = []
-    for sg in DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS:
-        lm = sg in DEFAULT_LM_SHARDS
-        b4 = sg.removesuffix(".b1") + ".b4"
-        sources = (sg, sg + ".pf16") if lm else (sg, b4)
-        # LM B4 is derived in a temporary directory during compilation.
-        contexts = (*sources, b4) if lm else sources
-        jobs.append(CompileJob(
-            sg, "full_npu_b4", lm,
-            tuple(in_dir / f"{name}.onnx" for name in sources),
-            tuple(out_dir / f"{name}.ctx.onnx" for name in contexts),
-        ))
-    return jobs
+    return [
+        CompileJob(
+            group.primary, "full_npu_b4", group.lm,
+            tuple(in_dir / f"{name}.onnx" for name in group.sources),
+            tuple(out_dir / f"{name}.ctx.onnx" for name in group.contexts),
+        )
+        for group in layout.GROUPS
+    ]
 
 
 def derive_lm_b4(src: Path, dst: Path) -> None:
@@ -786,7 +714,7 @@ def build_accel_bundle_manifest(
             if not out_ctx.exists():
                 raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
             meta = inspect_onnx_ctx_file(out_ctx)
-            if job.kind == "full_npu_b4" and meta.external_refs != (f"{job.subgraph}.ctx_qnn.bin",):
+            if job.kind == "full_npu_b4" and meta.external_refs != (layout.WEIGHTS[job.subgraph],):
                 raise ValueError(f"{out_ctx.name} must share {job.subgraph}.ctx_qnn.bin")
             if job.is_lm:
                 if meta.lm_max_seq is None:
@@ -852,7 +780,7 @@ def build_accel_bundle_manifest(
         if job.kind == "full_npu_b4":
             # Runtime looks up B4 separately. PF16 stays with B1.
             b4 = job.outputs[-1].name
-            shared = f"{job.subgraph}.ctx_qnn.bin"
+            shared = layout.WEIGHTS[job.subgraph]
             subgraphs[b4.removesuffix(".ctx.onnx")] = {
                 "onnx_ir_version": sg_ir,
                 "qnn_sdk_version": sg_sdk,
@@ -1046,7 +974,7 @@ def execute_jobs(
             with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
                 inputs = job.inputs
                 if job.kind == "full_npu_b4" and job.is_lm:
-                    b4 = Path(tmp) / f"{job.subgraph}.b4.onnx"
+                    b4 = Path(tmp) / job.outputs[-1].name.replace(".ctx.onnx", ".onnx")
                     derive_lm_b4(inputs[0], b4)
                     inputs = (*inputs, b4)
                 sessions = []
@@ -1173,6 +1101,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         choices=sorted(HEXAGON_TARGETS.keys()),
         help="Target Hexagon architecture bucket (e.g. v75, v79, v81).",
     )
+    p.add_argument("--profile", help="Optional registered SoC profile, e.g. voxcpm2-npu-sm8750")
     p.add_argument(
         "--in-dir",
         default=None,
@@ -1192,7 +1121,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--subgraphs",
         nargs="+",
-        default=list(DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS),
+        default=list(layout.PRIMARY),
         help="Subgraph names to compile (default: all 5 VoxCPM2 subgraphs).",
     )
     p.add_argument(
@@ -1238,9 +1167,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    target = HEXAGON_TARGETS[args.arch]
+    target = resolve_target(args.arch, args.profile)
     if args.full_npu_b4:
-        if not target.native_w4a16 or args.subgraphs != list(DEFAULT_LM_SHARDS + DEFAULT_STANDALONE_GRAPHS):
+        if not target.native_w4a16 or args.subgraphs != list(layout.PRIMARY):
             raise ValueError("--full-npu-b4 requires native W4A16 and the default five subgraphs")
         if args.in_dir is None or args.emit_bundle_manifest_only:
             raise ValueError("--full-npu-b4 requires --in-dir and compilation mode")

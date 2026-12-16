@@ -689,3 +689,11 @@ def test_full_npu_b4_shared_groups(tmp_path, monkeypatch):
     names += [name.removesuffix(".b1") + ".b4" for name in names]
     migration = cho.plan_migration_jobs(out, cho.HEXAGON_TARGETS["v79"], names)
     assert bundle == cho.build_accel_bundle_manifest(out, cho.HEXAGON_TARGETS["v79"], migration, "a" * 32)
+
+
+def test_compiler_reexports_shared_registry():
+    import qnn_targets
+
+    assert cho.HEXAGON_TARGETS is qnn_targets.HEXAGON_TARGETS
+    assert cho.HexagonTarget is qnn_targets.HexagonTarget
+    assert cho._load_hexagon_targets_from_registry() == cho.HEXAGON_TARGETS

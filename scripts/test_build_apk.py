@@ -1943,7 +1943,7 @@ def test_v3_recipe_selects_complete_modelpack_and_rejects_incompatible_overrides
 
 
 def test_recipe_rejects_mixed_artifacts_and_wrong_model(tmp_path, monkeypatch):
-    recipes = MOD._recipe_module()
+    recipes = MOD.model_recipe
     model = tmp_path / "model.qtts"
     model.write_bytes(b"model")
     graph = tmp_path / "test.onnx"
@@ -1991,3 +1991,48 @@ def test_model_pack_recipe_target_matrix(tmp_path):
         assert meta["precision"] == matrix["v79", name].quantization_plan["precision"]
         assert len(entry.subgraphs) == 10
     assert matrix["v79", "voxcpm2-v3"].out_apk == tmp_path / "bellbird-model-v3-sd8elite-v79.apk"
+
+
+def test_custom_hexagon_registry_uses_shared_validation(tmp_path: Path):
+    path = tmp_path / "registry.toml"
+    source = """
+schema_version = 1
+[[hexagon_arch]]
+arch = 79
+target_tag = "qnn:v79"
+native_w4a16 = true
+preferred_weight_bits = 4
+default_qnn_soc_model = 123
+example_socs = "test"
+[[soc]]
+vendor = "qualcomm"
+hexagon_arch = 79
+qnn_soc_model = 123
+"""
+    path.write_text(source)
+    assert MOD._load_soc_registry_hexagon_arches(path) == {
+        79: dict(arch=79, target_tag="qnn:v79", native_w4a16=True,
+                 preferred_weight_bits=4, default_qnn_soc_model=123)
+    }
+    for old, new, error in (
+        ("bits = 4", "bits = 4.0", "preferred_weight_bits"),
+        ("true", "1", "native_w4a16"),
+        ("qnn:v79", "qnn:v81", "target_tag"),
+        ("qualcomm", "other", "matches no"),
+        ("schema_version = 1", "schema_version = true", "schema_version"),
+    ):
+        path.write_text(source.replace(old, new))
+        with pytest.raises(RuntimeError, match=error):
+            MOD._load_soc_registry_hexagon_arches(path)
+
+
+def test_archive_and_fresh_build_are_independent_of_recipe_name(tmp_path):
+    base = ["--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "model-pack",
+            "--recipe", "voxcpm2-v3", "--out-dir", str(tmp_path)]
+    original = MOD.resolve_plan(MOD.parse_args(base))
+    fresh = MOD.resolve_plan(MOD.parse_args(base + ["--rebuild-recipe"]))
+    assert original.quantization_plan["archive"] and not fresh.quantization_plan["archive"]
+    assert original.quantization_plan["policy_sha256"] == fresh.quantization_plan["policy_sha256"]
+    assert original.out_dir != fresh.out_dir
+    with pytest.raises(ValueError, match="htp_manifest"):
+        MOD.model_recipe.pack_metadata(fresh.recipe, tmp_path, fresh.quantization_plan)

@@ -76,3 +76,18 @@ done
 预填充导出会用 ONNX Runtime CPU 对照 16 次单步推理，并用各自 KV 再解码一次。当前检查各位置隐藏向量与每头 KV 相对 L2，经验上限分别为 0.10 和 0.15，来自 v3 系列主机样本。该检查不能代替目标 NPU 的听感与性能验证。
 
 新候选的导出回执必须包含六个 LM 文件的摘要和逐分片 PF16 误差，编译和打包时都会检查。旧候选回执没有此证据，必须重新生成。v79 原始归档使用独立的锁定资产路径，不追认历史数值验收。
+
+## 维护边界
+
+- 芯片身份和 QNN 编译编号只改 [SoC 注册表](../../crates/voice-hal/soc_registry.toml)。[目标解析器](../../tools/qnn-locdit-export/qnn_targets.py) 同时服务于编译和打包。架构 profile 使用默认编号。若同一架构需要不同编号，可将 profile ID 设为 `voxcpm2-npu-<注册表 id>`，在编译端同时指定相同的 `--profile` 和 `--arch`。显式芯片必须属于该架构并且已有兼容或验证记录。此选择不改变原有的硬件能力约束。
+- 基础图名只维护在 [Full-NPU 模板](../profiles/_voxcpm2_qnn_full.toml)。[布局模块](../../tools/qnn-locdit-export/voxcpm_layout.py) 由此生成 B4 图名、单步和预填充输入、输出及共享权重集合。归档锁只校验原包，不用来推断新编译的图集合。
+- 配方 ID 用于查找和命名。policy_sha256 只覆盖归一化后的有效精度及例外，改名不影响它。它不代表两份二进制相同。归档 TOML、模型和编译结果保留各自的摘要。
+- 复刻旧包使用 --extract-apk 和原始锁。重新导出使用 --recipe 加已登记的基线或候选 ID，一律在新的输出目录重新生成 LM 校准缓存，执行当前质量检查。--candidate 仍可指定已登记候选的文件路径。用原始配方重新导出仍可能触发 LocEnc 质量门槛，不会自动放宽。
+- 重建原目标时给打包器增加 --rebuild-recipe，强制使用新编译回执和候选输出目录。跨目标及候选配方默认如此。旧命令不加该参数仍能复刻 v79 原包。
+
+用同一套策略验证归档与重建的路径差异，下面只生成计划。
+
+```bash
+python3 scripts/build-apk.py --no-local-config --profile voxcpm2-npu-v79 \
+  --mode model-pack --recipe voxcpm2-v3 --rebuild-recipe --plan --json
+```

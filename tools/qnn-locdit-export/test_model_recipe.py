@@ -160,3 +160,37 @@ def test_candidate_cannot_relabel_a_profile_or_reuse_stale_prefill_results():
     report["errors"]["voxcpm2.res_lm"]["kv"] = float("nan")
     with pytest.raises(ValueError, match="Invalid PF16"):
         recipe.verify_prefill_report(report, inputs)
+
+
+def test_policy_identity_is_content_based(tmp_path):
+    from copy import deepcopy
+    spec, _ = recipe.resolve("voxcpm2-v3")
+    alias = dict(spec, id="alias", kv_length=256)
+    assert recipe.policy_digest(alias) == recipe.policy_digest(spec)
+    changed = deepcopy(alias)
+    changed["lm"]["v_bits"] = 4
+    assert recipe.policy_digest(changed) != recipe.policy_digest(spec)
+    for policy in (spec, changed):
+        decode = list(recipe.export_commands(policy, tmp_path, tmp_path / "old", tmp_path / "new"))[2]
+        assert decode[decode.index("--cache-path") + 1] == str(tmp_path / "new/_lm_calib_cache.npz")
+        assert "--calib-npz" in decode
+    with pytest.raises(ValueError):
+        recipe.validate(dict(spec, decode_batches=[True, 4]))
+
+
+def test_layout_covers_locked_archive_and_compiler():
+    import compile_htp_offline as compiler
+    import voxcpm_layout as layout
+    _, lock = recipe.load("voxcpm2-v3")
+    jobs = compiler.plan_full_npu_b4(Path(), Path())
+    assert layout.ARTIFACTS == set(lock["files"])
+    assert layout.INPUTS == {p.name for job in jobs for p in job.inputs}
+    assert layout.ARTIFACTS == {p.name for job in jobs for p in job.outputs} | set(layout.WEIGHTS.values())
+
+
+def test_registered_soc_resolves_without_reusing_arch_default():
+    from qnn_targets import resolve_target
+    assert resolve_target("v69", "voxcpm2-npu-sm8450").soc_model == "36"
+    assert resolve_target("v69").soc_model == "42"
+    with pytest.raises(ValueError):
+        resolve_target("v81", "voxcpm2-npu-sm8750")
