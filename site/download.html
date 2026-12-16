@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 选芯片下载引导</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=3" />
+    <link rel="stylesheet" href="download.css?v=4" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -85,26 +85,11 @@
     </header>
 
     <main class="dl-main">
-      <section class="dl-hero" aria-labelledby="hero-title">
-        <span id="hero-eyebrow" class="dl-eyebrow"
-          >Android · ARM64 · 100% 离线 · 零联网权限</span
-        >
-        <h1 id="hero-title">选好芯片，查看离线朗读安装指南。</h1>
-        <p id="hero-subtitle">
-          首次安装需要主程序和对应芯片的模型包。不确定型号时，可以先检测芯片。
-        </p>
-      </section>
-
-      <details id="chip-picker" open>
-        <summary id="step1-title">选择你的手机芯片</summary>
-        <p id="step1-sub" class="step-sub"></p>
-        <div
-          id="chip-grid"
-          class="chip-grid"
-          role="radiogroup"
-          aria-labelledby="step1-title"
-        ></div>
-      </details>
+      <div class="chip-field">
+        <h1><label for="chip-picker" id="step1-title">选择手机芯片</label></h1>
+        <select id="chip-picker" aria-describedby="chip-detail"></select>
+        <p id="chip-detail" class="step-sub"></p>
+      </div>
 
       <section class="dl-step" aria-labelledby="step2-title" aria-live="polite">
         <div class="step-head">
@@ -167,7 +152,7 @@
     </footer>
 
     <script src="releases.js"></script>
-    <script src="download.js?v=6"></script>
+    <script src="download.js?v=7"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

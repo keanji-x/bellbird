@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from release_catalog import MANIFEST, catalog, table
+from release_catalog import GUIDE, MANIFEST, catalog, table
 
 
 @pytest.fixture
@@ -14,9 +14,14 @@ def test_routes(manifest):
     public = catalog(manifest)
     for lang in ("zh", "en"):
         text = table(public, lang)
-        for key, chip in public["chips"].items():
-            assert chip["name"] in text
-            assert (f"chip={key})" in text) == bool(chip["model"])
+        assert text.count(GUIDE) == 1
+        assert text.count(public["assets"]["core_qcom"]["downloadUrl"]) == 1
+        for chip in public["chips"].values():
+            row, = [line for line in text.splitlines() if line.startswith("| " + chip["name"] + " (")]
+            if chip["model"]:
+                assert public["assets"][chip["model"]]["downloadUrl"] in row
+            else:
+                assert "https://" not in row
 
 
 def test_duplicate_route(manifest):

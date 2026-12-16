@@ -42,24 +42,24 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 ## 设备支持与安装
 
-首次安装需要两个 APK。已有用户请按[发版说明](https://github.com/keanji-x/bellbird/releases/latest)更新，兼容的模型包可以继续使用。
-
 <!-- support:start -->
-| 芯片 | 公开模型包 | 真机记录 | 安装 |
-|---|---|---|---|
-| Snapdragon 8 Elite (SM8750) | 已发布 | 小米 15 | [安装指南](https://keanji-x.github.io/bellbird/download.html?lang=zh&chip=v79) |
-| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | 已发布 | 联想 TB710FU · 社区 | [安装指南](https://keanji-x.github.io/bellbird/download.html?lang=zh&chip=v75) |
-| Snapdragon 8 Elite Gen 5 (SM8850) | 未发布 | 待验证 | — |
-| Dimensity 9400+ (MT6991) | 未发布 | 仅识别 | — |
-| Snapdragon 8 Gen 2 (SM8550) | 未发布 | 待验证 | — |
-| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 未发布 | 仅 8+ · 红米 K60 Hybrid | — |
+首次安装先[下载高通主程序 · 42.38 MiB](https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk)，再下载对应的模型包。[安装指南](https://keanji-x.github.io/bellbird/download.html?lang=zh)
+
+| 芯片 | 真机记录 | 模型包 |
+|---|---|---|
+| Snapdragon 8 Elite (SM8750) | 小米 15 | [↓ v1 · 1.57 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) |
+| Snapdragon 8 Gen 3 (SM8650 / SM8650Q) | 联想 TB710FU · 社区 | [↓ v1 · 1.50 GiB](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) |
+| Snapdragon 8 Elite Gen 5 (SM8850) | 待验证 | 未发布 |
+| Dimensity 9400+ (MT6991) | 仅识别 | 未发布 |
+| Snapdragon 8 Gen 2 (SM8550) | 待验证 | 未发布 |
+| Snapdragon 8+ Gen 1 / Snapdragon 8 Gen 1 (SM8475 / SM8450) | 仅 8+ · 红米 K60 Hybrid | 未发布 |
 <!-- support:end -->
 
-真机记录仅代表列出的机型和测试模式。联想平板见[社区记录 #17](https://github.com/keanji-x/bellbird/issues/17)。不清楚芯片型号？打开[下载指南](https://keanji-x.github.io/bellbird/download.html?lang=zh&chip=other)使用检测工具。
+已有用户请按[发版说明](https://github.com/keanji-x/bellbird/releases/latest)更新，兼容的模型包可继续使用。真机记录仅覆盖列出的机型和测试模式，见[联想平板实测 #17](https://github.com/keanji-x/bellbird/issues/17)。
 
 ### 快速开始
 
-1. 打开对应芯片的安装指南，先装主程序，再装模型包。模型包没有桌面图标。
+1. 先装主程序，再装模型包。模型包没有桌面图标。
 2. 打开 Bellbird，在 Android 系统设置里将它设为首选文字转语音引擎。
 3. 在阅读器里选择系统朗读，打开一本书试听。
 

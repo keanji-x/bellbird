@@ -1,4 +1,3 @@
-const CHIP_ORDER = [...Object.keys(RELEASES.chips), "other"];
 const CHIP_ALIASES = new Map([
   ["sd8elite", "v79"],
   ["8elite", "v79"],
@@ -25,13 +24,7 @@ const COPY = {
     navHome: "返回首页",
     langSwitch: "English",
     langSwitchAria: "Switch to English",
-    eyebrow: "Android · ARM64 · 离线朗读",
-    heroTitle: "选好芯片，查看离线朗读安装指南。",
-    heroSubtitle:
-      "首次安装需要主程序和对应芯片的模型包。不确定型号时，可以先检测芯片。",
-    changeChip: "更换芯片",
     step1Title: "选择你的手机芯片",
-    step1Sub: "请核对芯片名称和型号。同一系列的手机可能使用不同芯片。",
     step2Title: "下载与支持状态",
     step3Title: "安装并开始朗读",
     detectTitle: "确认芯片型号",
@@ -40,12 +33,8 @@ const COPY = {
     faqTitle: "常见问题",
     faqSub: "模型包、系统朗读与离线使用",
     other: "其他芯片 / 不确定",
-    unknown: "查看检测方法",
-    available: "已发布",
-    unavailable: "模型包未发布",
-    tool: "检测工具",
     ready:
-      "首次安装请先装主程序，再装模型包。升级前查看主程序发布说明，已有模型包仍兼容时只需更新主程序。",
+      "先装主程序，再装模型包。已有兼容模型包可继续使用。",
     missing: "该芯片暂无匹配的公开安装组合。请勿安装其他芯片的模型包。",
     detect: "不确定芯片型号？可用 Bellbird-Detect 在本机查看。",
     pkgCopy: {
@@ -119,15 +108,8 @@ const COPY = {
     navHome: "Home",
     langSwitch: "简体中文",
     langSwitchAria: "切换到简体中文",
-    eyebrow: "Android · ARM64 · 100% Offline · Zero Network Permission",
 
-    heroTitle: "Choose your chipset for installation instructions.",
-    heroSubtitle:
-      "First-time setup requires the Core app and a matching ModelPack. Unsure of your chipset? Check it first.",
-    changeChip: "Change chipset",
     step1Title: "Choose your chipset",
-    step1Sub:
-      "Check the chipset name and model. Phones in the same series can use different chips.",
     step2Title: "Downloads and availability",
     step3Title: "Install and start listening",
     detectTitle: "Check your chipset",
@@ -136,12 +118,8 @@ const COPY = {
     faqTitle: "Frequently asked questions",
     faqSub: "ModelPacks, system TTS and offline use",
     other: "Other / unsure",
-    unknown: "Check chipset",
-    available: "Available",
-    unavailable: "ModelPack unavailable",
-    tool: "Detection tool",
     ready:
-      "Install Core first, then the ModelPack. For upgrades, check the Core release notes. Update only Core if your installed model is still compatible.",
+      "Install Core first, then the model pack. Keep your existing pack if compatible.",
     missing:
       "No matching public package pair is available. Avoid installing a ModelPack for another chipset.",
     detect: "Unsure of your chipset? Check it locally with Bellbird-Detect.",
@@ -232,8 +210,7 @@ function resolveChip(searchParams) {
   const raw = (searchParams.get("chip") || "").trim().toLowerCase();
 
   const chip = CHIP_ALIASES.get(raw);
-  if (chip && RELEASES.chips[chip]) return { chip, fromParam: true };
-  return { chip: "other", fromParam: raw === "other" };
+  return chip && RELEASES.chips[chip] ? chip : "other";
 }
 function el(tag, attrs, ...children) {
   const node = document.createElement(tag);
@@ -306,21 +283,11 @@ function packagePair(id) {
   const model = availableAsset(chip.model, "model");
   return core && model ? [core, model] : null;
 }
-function getChipInfo(id, t) {
-  const chip = RELEASES.chips[id];
-  return chip
-    ? { title: chip.name, code: chip.models.join(" / ") }
-    : { title: t.other, code: t.unknown };
-}
 const initialParams = new URLSearchParams(location.search);
-const initialChipState = resolveChip(initialParams);
 const picker = document.getElementById("chip-picker");
-picker.open = !initialChipState.fromParam;
-picker.addEventListener("toggle", renderAll);
-
 const state = {
   lang: resolveLang(initialParams),
-  chip: initialChipState.chip,
+  chip: resolveChip(initialParams),
 };
 
 function syncUrl() {
@@ -331,12 +298,6 @@ function syncUrl() {
   history.replaceState(null, "", url);
 }
 
-function getChipBadge(id, t) {
-  if (id === "other") return { text: t.tool, tone: "tool" };
-  return packagePair(id)
-    ? { text: t.available, tone: "ready" }
-    : { text: t.unavailable, tone: "upcoming" };
-}
 function renderPackageCard(pkg, t) {
   const text = t.pkgCopy[pkg.kind];
   const link = (href, label) =>
@@ -374,11 +335,11 @@ function renderPackages(t) {
   const container = document.getElementById("pkg-stage");
   const pair = packagePair(state.chip);
   const packages = pair || [availableAsset("detect", "detect")].filter(Boolean);
-  container.replaceChildren(
-    el("div", {
-      className: "dl-notice",
-      text: pair ? t.ready : state.chip === "other" ? t.detect : t.missing,
-    }),
+  container.replaceChildren();
+  if (state.chip !== "other") {
+    container.append(el("div", { className: "dl-notice", text: pair ? t.ready : t.missing }));
+  }
+  container.append(
     el(
       "div",
       { className: "pkg-grid" },
@@ -426,65 +387,19 @@ function renderFaq(t) {
 }
 
 function renderChipSelector(t) {
-  const grid = document.getElementById("chip-grid");
-  grid.replaceChildren();
-
-  CHIP_ORDER.forEach((chipId, index) => {
-    const info = getChipInfo(chipId, t);
-    const badge = getChipBadge(chipId, t);
-    const active = state.chip === chipId;
-
-    const btn = el(
-      "button",
-      {
-        type: "button",
-        role: "radio",
-        className: "chip-card",
-        "aria-checked": active ? "true" : "false",
-        "data-chip": chipId,
-        onClick: () => selectChip(chipId),
-      },
-      el(
-        "div",
-        { className: "chip-top" },
-        el("span", {
-          className: "chip-index",
-          text: String(index + 1).padStart(2, "0"),
-        }),
-        el("span", {
-          className: `badge badge--${badge.tone}`,
-          text: badge.text,
-        }),
-      ),
-      el("h3", { className: "chip-title", text: info.title }),
-      el("code", { className: "chip-code", text: info.code }),
-      el("p", {
-        className: "chip-devices",
-        text: RELEASES.chips[chipId]?.record?.[state.lang] ?? "",
-      }),
-    );
-
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const nextId =
-          CHIP_ORDER[(CHIP_ORDER.indexOf(chipId) + 1) % CHIP_ORDER.length];
-        selectChip(nextId, true);
-        grid.querySelector(`[data-chip="${nextId}"]`)?.focus();
-      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prevId =
-          CHIP_ORDER[
-            (CHIP_ORDER.indexOf(chipId) + CHIP_ORDER.length - 1) %
-              CHIP_ORDER.length
-          ];
-        selectChip(prevId, true);
-        grid.querySelector(`[data-chip="${prevId}"]`)?.focus();
-      }
-    });
-
-    grid.append(btn);
-  });
+  const selected = RELEASES.chips[state.chip];
+  document.getElementById("step1-title").textContent = t.step1Title;
+  document.getElementById("chip-detail").textContent = selected
+    ? selected.models.join(" / ") + " · " + selected.record[state.lang]
+    : t.detect;
+  if (picker.lang === state.lang) return;
+  picker.lang = state.lang;
+  picker.replaceChildren(new Option(t.other, "other"));
+  for (const [id, chip] of Object.entries(RELEASES.chips)) {
+    const label = chip.name.replaceAll(" / Snapdragon ", " / ");
+    picker.add(new Option(label, id));
+  }
+  picker.value = state.chip;
 }
 
 function renderAll() {
@@ -513,16 +428,6 @@ function renderAll() {
   langBtn.setAttribute("aria-label", t.langSwitchAria);
   langBtn.setAttribute("lang", isEn ? "zh-CN" : "en");
 
-  document.getElementById("hero-eyebrow").textContent = t.eyebrow;
-  document.getElementById("hero-title").textContent = t.heroTitle;
-  document.getElementById("hero-subtitle").textContent = t.heroSubtitle;
-
-  const chip = getChipInfo(state.chip, t);
-  document.querySelector(".dl-hero").hidden = !picker.open;
-  document.getElementById("step1-title").textContent = picker.open
-    ? t.step1Title
-    : `${chip.title} (${chip.code}) · ${t.changeChip}`;
-  document.getElementById("step1-sub").textContent = t.step1Sub;
   document.getElementById("step2-title").textContent = t.step2Title;
 
   document.getElementById("faq-title").textContent = t.faqTitle;
@@ -553,14 +458,11 @@ function renderAll() {
   renderFaq(t);
 }
 
-function selectChip(chipId, keepOpen = false) {
-  if (!CHIP_ORDER.includes(chipId)) return;
-  state.chip = chipId;
-  if (!keepOpen) picker.open = false;
+picker.addEventListener("change", () => {
+  state.chip = picker.value;
   syncUrl();
   renderAll();
-  if (!keepOpen) picker.querySelector("summary").focus();
-}
+});
 
 document.getElementById("lang-toggle").addEventListener("click", () => {
   state.lang = state.lang === "en" ? "zh" : "en";
