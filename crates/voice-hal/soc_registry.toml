@@ -230,3 +230,21 @@ backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
 status = "detect_only"
+
+# --- First MediaTek entry (detect_only until community verification) ---
+# OnePlus Ace 5 Ultra / PLC110 (Android 16): ro.soc.model=MT6991,
+# Mali-G925-Immortalis MC12 with fp16/int8/cooperative_matrix Vulkan compute.
+# Vulkan compute is the only accelerator confirmed by the sanitized device report;
+# MTK-Neuron dlopen was not_found, so no NPU backend is claimed here.
+
+[[soc]]
+id = "mt6991"
+vendor = "mediatek"
+marketing_name = "Dimensity 9400+"
+model_tokens = ["MT6991"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "vulkan"
+target_tag = "vulkan:compute"
+hexagon_arch = 0
+status = "detect_only"
