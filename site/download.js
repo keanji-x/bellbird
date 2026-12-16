@@ -29,12 +29,10 @@ const COPY = {
     heroTitle: "选好芯片，查看离线朗读安装指南。",
     heroSubtitle:
       "首次安装需要主程序和对应芯片的模型包。不确定型号时，可以先检测芯片。",
-    deepLinkPrefix: "链接已选择",
-    deepLinkSuffix: "（可在下方切换）",
+    changeChip: "更换芯片",
     step1Title: "选择你的手机芯片",
     step1Sub: "请核对芯片名称和型号。同一系列的手机可能使用不同芯片。",
     step2Title: "下载与支持状态",
-    step2Sub: "只显示与所选芯片匹配的公开安装包，或可选的检测工具。",
     step3Title: "安装并开始朗读",
     detectTitle: "确认芯片型号",
     step3SubReady: "安装完成后，在阅读软件中选择系统朗读。",
@@ -50,7 +48,6 @@ const COPY = {
       "首次安装请先装主程序，再装模型包。升级前查看主程序发布说明，已有模型包仍兼容时只需更新主程序。",
     missing: "该芯片暂无匹配的公开安装组合。请勿安装其他芯片的模型包。",
     detect: "不确定芯片型号？可用 Bellbird-Detect 在本机查看。",
-    kindLabels: { core: "主程序", model: "模型包", detect: "检测工具" },
     pkgCopy: {
       core: { title: "Bellbird 主程序", desc: "提供朗读引擎和音色设置。" },
       model: {
@@ -62,9 +59,6 @@ const COPY = {
         desc: "仅用于查看设备信息，无法用于朗读。",
       },
     },
-    metaFile: "文件",
-    metaSize: "大小",
-    metaSha: "SHA-256",
     btnDownloadGithub: "从 GitHub 下载",
     btnReleasePage: "发布说明",
     btnShaFile: "校验文件",
@@ -130,13 +124,11 @@ const COPY = {
     heroTitle: "Choose your chipset for installation instructions.",
     heroSubtitle:
       "First-time setup requires the Core app and a matching ModelPack. Unsure of your chipset? Check it first.",
-    deepLinkPrefix: "Selected by link",
-    deepLinkSuffix: "(change below)",
+    changeChip: "Change chipset",
     step1Title: "Choose your chipset",
     step1Sub:
       "Check the chipset name and model. Phones in the same series can use different chips.",
     step2Title: "Downloads and availability",
-    step2Sub: "See matching public packages or the optional detection tool.",
     step3Title: "Install and start listening",
     detectTitle: "Check your chipset",
     step3SubReady: "After installation, select system TTS in your reader.",
@@ -153,7 +145,6 @@ const COPY = {
     missing:
       "No matching public package pair is available. Avoid installing a ModelPack for another chipset.",
     detect: "Unsure of your chipset? Check it locally with Bellbird-Detect.",
-    kindLabels: { core: "Core", model: "ModelPack", detect: "Detection tool" },
     pkgCopy: {
       core: {
         title: "Bellbird Core",
@@ -168,9 +159,6 @@ const COPY = {
         desc: "Checks device information only. It does not provide TTS.",
       },
     },
-    metaFile: "File",
-    metaSize: "Size",
-    metaSha: "SHA-256",
     btnDownloadGithub: "Download from GitHub",
     btnReleasePage: "Release notes",
     btnShaFile: "Checksums",
@@ -303,11 +291,6 @@ function makeChevronIcon() {
   return svg;
 }
 
-function shortSha(hash) {
-  if (!hash) return "";
-  return hash.length > 16 ? hash.slice(0, 8) + "…" + hash.slice(-6) : hash;
-}
-
 function availableAsset(id, kind) {
   const asset = RELEASES.assets[id];
   return asset?.kind === kind &&
@@ -331,11 +314,13 @@ function getChipInfo(id, t) {
 }
 const initialParams = new URLSearchParams(location.search);
 const initialChipState = resolveChip(initialParams);
+const picker = document.getElementById("chip-picker");
+picker.open = !initialChipState.fromParam;
+picker.addEventListener("toggle", renderAll);
 
 const state = {
   lang: resolveLang(initialParams),
   chip: initialChipState.chip,
-  deepLinked: initialChipState.fromParam,
 };
 
 function syncUrl() {
@@ -354,101 +339,34 @@ function getChipBadge(id, t) {
 }
 function renderPackageCard(pkg, t) {
   const text = t.pkgCopy[pkg.kind];
-  const tool = pkg.kind === "detect";
-  const statusText = tool ? t.tool : t.available;
-  const statusTone = tool ? "tool" : "ready";
-  const cardClass = "pkg-card pkg-card--primary";
-  const metaItems = [
-    el(
-      "span",
-      { className: "pkg-meta-item" },
-      `${t.metaFile}: `,
-      el("code", { text: pkg.fileName }),
+  const link = (href, label) =>
+    el("a", { className: "btn btn--ghost", href, target: "_blank", rel: "noopener" }, label);
+  return el(
+    "article",
+    { className: "pkg-card pkg-card--primary" },
+    el("div", { className: "pkg-head" },
+      el("h3", { className: "pkg-title", text: text.title }),
+      el("span", { className: "tag-pill", text: pkg.version }),
     ),
-    el(
-      "span",
-      { className: "pkg-meta-item" },
-      `${t.metaSize}: `,
-      el("strong", { text: pkg.size }),
-    ),
-  ];
-  if (pkg.sha256) {
-    metaItems.push(
-      el(
-        "span",
-        { className: "pkg-meta-item" },
-        `${t.metaSha}: `,
-        el("code", { text: shortSha(pkg.sha256), title: pkg.sha256 }),
-      ),
-    );
-  }
-
-  const actions = [];
-
-  actions.push(
-    el(
-      "a",
-      {
-        className: "btn btn--primary",
-        href: pkg.downloadUrl,
-        target: "_blank",
-        rel: "noopener",
-      },
+    el("p", { className: "pkg-desc", text: text.desc }),
+    el("a",
+      { className: "btn btn--primary", href: pkg.downloadUrl, target: "_blank", rel: "noopener" },
       makeDownloadIcon(),
       `${t.btnDownloadGithub} (${pkg.size})`,
     ),
-  );
-
-  if (pkg.releaseUrl) {
-    actions.push(
-      el(
-        "a",
-        {
-          className: "btn btn--ghost",
-          href: pkg.releaseUrl,
-          target: "_blank",
-          rel: "noopener",
-        },
-        t.btnReleasePage,
-      ),
-    );
-  }
-  if (pkg.sha256Url) {
-    actions.push(
-      el(
-        "a",
-        {
-          className: "btn btn--ghost",
-          href: pkg.sha256Url,
-          target: "_blank",
-          rel: "noopener",
-        },
-        t.btnShaFile,
-      ),
-    );
-  }
-  return el(
-    "article",
-    { className: cardClass },
     el(
-      "div",
-      { className: "pkg-head" },
-      el("span", { className: `badge badge--${statusTone}`, text: statusText }),
-      el("span", {
-        className: "tag-pill",
-        text: `${pkg.version} · ${t.kindLabels[pkg.kind]}`,
-      }),
+      "details",
+      { className: "file-info" },
+      el("summary", { text: t.btnReleasePage + " · SHA-256" }),
+      el("div", { className: "pkg-meta" },
+        el("code", { text: pkg.fileName }),
+        el("code", { text: pkg.sha256 }),
+      ),
+      el("div", { className: "pkg-actions" },
+        link(pkg.releaseUrl, t.btnReleasePage),
+        link(pkg.sha256Url, t.btnShaFile),
+      ),
     ),
-    el("h3", {
-      className: "pkg-title",
-      text:
-        pkg.kind === "model"
-          ? RELEASES.chips[state.chip].name + " · " + text.title
-          : text.title,
-    }),
-    el("p", { className: "pkg-desc", text: text.desc }),
-    el("div", { className: "pkg-meta" }, ...metaItems),
-    el("div", { className: "pkg-actions" }, ...actions),
   );
 }
 
@@ -551,7 +469,7 @@ function renderChipSelector(t) {
         e.preventDefault();
         const nextId =
           CHIP_ORDER[(CHIP_ORDER.indexOf(chipId) + 1) % CHIP_ORDER.length];
-        selectChip(nextId);
+        selectChip(nextId, true);
         grid.querySelector(`[data-chip="${nextId}"]`)?.focus();
       } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -560,7 +478,7 @@ function renderChipSelector(t) {
             (CHIP_ORDER.indexOf(chipId) + CHIP_ORDER.length - 1) %
               CHIP_ORDER.length
           ];
-        selectChip(prevId);
+        selectChip(prevId, true);
         grid.querySelector(`[data-chip="${prevId}"]`)?.focus();
       }
     });
@@ -599,23 +517,13 @@ function renderAll() {
   document.getElementById("hero-title").textContent = t.heroTitle;
   document.getElementById("hero-subtitle").textContent = t.heroSubtitle;
 
-  const deepBanner = document.getElementById("deeplink-banner");
-  if (state.deepLinked) {
-    const chipInfo = getChipInfo(state.chip, t);
-    deepBanner.hidden = false;
-    deepBanner.replaceChildren(
-      document.createTextNode(t.deepLinkPrefix + " "),
-      el("strong", { text: `${chipInfo.title} (${chipInfo.code})` }),
-      document.createTextNode(" " + t.deepLinkSuffix),
-    );
-  } else {
-    deepBanner.hidden = true;
-  }
-
-  document.getElementById("step1-title").textContent = t.step1Title;
+  const chip = getChipInfo(state.chip, t);
+  document.querySelector(".dl-hero").hidden = !picker.open;
+  document.getElementById("step1-title").textContent = picker.open
+    ? t.step1Title
+    : `${chip.title} (${chip.code}) · ${t.changeChip}`;
   document.getElementById("step1-sub").textContent = t.step1Sub;
   document.getElementById("step2-title").textContent = t.step2Title;
-  document.getElementById("step2-sub").textContent = t.step2Sub;
 
   document.getElementById("faq-title").textContent = t.faqTitle;
   document.getElementById("faq-sub").textContent = t.faqSub;
@@ -645,12 +553,13 @@ function renderAll() {
   renderFaq(t);
 }
 
-function selectChip(chipId) {
+function selectChip(chipId, keepOpen = false) {
   if (!CHIP_ORDER.includes(chipId)) return;
   state.chip = chipId;
-  state.deepLinked = false;
+  if (!keepOpen) picker.open = false;
   syncUrl();
   renderAll();
+  if (!keepOpen) picker.querySelector("summary").focus();
 }
 
 document.getElementById("lang-toggle").addEventListener("click", () => {

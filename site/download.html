@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 选芯片下载引导</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=2" />
+    <link rel="stylesheet" href="download.css?v=3" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -93,40 +93,23 @@
         <p id="hero-subtitle">
           首次安装需要主程序和对应芯片的模型包。不确定型号时，可以先检测芯片。
         </p>
-        <div
-          id="deeplink-banner"
-          class="dl-deeplink-note"
-          role="status"
-          hidden
-        ></div>
       </section>
 
-      <section class="dl-step" aria-labelledby="step1-title">
-        <div class="step-head">
-          <span class="step-num" aria-hidden="true">1</span>
-          <div>
-            <h2 id="step1-title">选择你的手机芯片</h2>
-            <p id="step1-sub" class="step-sub">
-              请核对芯片名称和型号。同一系列的手机可能使用不同芯片。
-            </p>
-          </div>
-        </div>
+      <details id="chip-picker" open>
+        <summary id="step1-title">选择你的手机芯片</summary>
+        <p id="step1-sub" class="step-sub"></p>
         <div
           id="chip-grid"
           class="chip-grid"
           role="radiogroup"
           aria-labelledby="step1-title"
         ></div>
-      </section>
+      </details>
 
       <section class="dl-step" aria-labelledby="step2-title" aria-live="polite">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">2</span>
           <div>
             <h2 id="step2-title">下载与支持状态</h2>
-            <p id="step2-sub" class="step-sub">
-              只显示与所选芯片匹配的公开安装包，或可选的检测工具。
-            </p>
           </div>
         </div>
         <div id="pkg-stage" class="pkg-group"></div>
@@ -143,7 +126,6 @@
 
       <section class="dl-step" aria-labelledby="step3-title">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">3</span>
           <div>
             <h2 id="step3-title">安装与检测指南</h2>
             <p id="step3-sub" class="step-sub">按芯片查看操作步骤。</p>
@@ -154,7 +136,6 @@
 
       <section class="dl-step" aria-labelledby="faq-title">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">?</span>
           <div>
             <h2 id="faq-title">常见问题</h2>
             <p id="faq-sub" class="step-sub">模型包、系统朗读与离线使用</p>
@@ -186,7 +167,7 @@
     </footer>
 
     <script src="releases.js"></script>
-    <script src="download.js?v=5"></script>
+    <script src="download.js?v=6"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>
