@@ -252,7 +252,7 @@ git diff --exit-code -- crates/voice-contract/
 
 ### Phase 4B: Open SoC PR
 
-1. Create a clean branch (e.g., `feat/soc-<id>`), show `git diff` and test results to the user (when adding or promoting a chipset, also update the Device & SoC Support Map tables in `README.md` and `README.zh-CN.md`).
+1. Create a clean branch (e.g., `feat/soc-<id>`), show `git diff` and test results to the user (when adding or promoting a chipset, follow the [release guide](RELEASING.md) to regenerate both support tables).
 2. After explicit confirmation, commit and open the PR (via `gh pr create --repo keanji-x/bellbird` or fork instructions), attaching the sanitized `Bellbird-Detect` report and confirming 0 diff in `crates/voice-contract/`.
 
 ---

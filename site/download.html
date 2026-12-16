@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Bellbird 安卓离线 AI 朗读引擎下载引导页：按手机芯片快速匹配安装包（v79 / v75 / v73 / v69 / Bellbird-Detect）。"
+      content="按安卓手机芯片查看 Bellbird 离线朗读安装包和检测方法。"
     />
     <meta property="og:site_name" content="Bellbird" />
     <meta property="og:type" content="website" />
@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 选芯片下载引导</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=2" />
+    <link rel="stylesheet" href="download.css?v=3" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -89,66 +89,46 @@
         <span id="hero-eyebrow" class="dl-eyebrow"
           >Android · ARM64 · 100% 离线 · 零联网权限</span
         >
-        <h1 id="hero-title">选好芯片，三步开始离线听书。</h1>
+        <h1 id="hero-title">选好芯片，查看离线朗读安装指南。</h1>
         <p id="hero-subtitle">
-          聚焦 VoxCPM2 2.0B（48 kHz）手机端侧 NPU 加速。选择你的芯片后，页面只高亮当前需要下载的包。
+          首次安装需要主程序和对应芯片的模型包。不确定型号时，可以先检测芯片。
         </p>
-        <div
-          id="deeplink-banner"
-          class="dl-deeplink-note"
-          role="status"
-          hidden
-        ></div>
       </section>
 
-      <section class="dl-step" aria-labelledby="step1-title">
-        <div class="step-head">
-          <span class="step-num" aria-hidden="true">1</span>
-          <div>
-            <h2 id="step1-title">选择你的手机芯片</h2>
-            <p id="step1-sub" class="step-sub">
-              Bellbird 按高通 Hexagon NPU 架构匹配，同一芯片不限手机品牌。
-            </p>
-          </div>
-        </div>
+      <details id="chip-picker" open>
+        <summary id="step1-title">选择你的手机芯片</summary>
+        <p id="step1-sub" class="step-sub"></p>
         <div
           id="chip-grid"
           class="chip-grid"
           role="radiogroup"
           aria-labelledby="step1-title"
         ></div>
-      </section>
+      </details>
 
       <section class="dl-step" aria-labelledby="step2-title" aria-live="polite">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">2</span>
           <div>
-            <h2 id="step2-title">下载为你匹配的安装包</h2>
-            <p id="step2-sub" class="step-sub">
-              仅高亮当前所选芯片需要的文件：高通全系主程序 + 对应芯片零代码模型包。
-            </p>
+            <h2 id="step2-title">下载与支持状态</h2>
           </div>
         </div>
         <div id="pkg-stage" class="pkg-group"></div>
         <noscript>
           <div class="dl-notice">
-            需要启用 JavaScript 以使用芯片交互筛选；您也可以直接访问
-            <a href="https://github.com/keanji-x/bellbird/releases"
-              >GitHub Releases</a
-            >
-            下载最新 APK。
+            请启用 JavaScript 选择芯片，或查看
+            <a
+              href="https://github.com/keanji-x/bellbird/blob/main/README.zh-CN.md#设备支持与安装"
+              >设备支持与安装</a
+            >。
           </div>
         </noscript>
       </section>
 
       <section class="dl-step" aria-labelledby="step3-title">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">3</span>
           <div>
-            <h2 id="step3-title">装好后 1 分钟开始听书</h2>
-            <p id="step3-sub" class="step-sub">
-              无需电脑、无需联网，直接接入系统朗读
-            </p>
+            <h2 id="step3-title">安装与检测指南</h2>
+            <p id="step3-sub" class="step-sub">按芯片查看操作步骤。</p>
           </div>
         </div>
         <ol id="guide-steps" class="guide-steps"></ol>
@@ -156,12 +136,9 @@
 
       <section class="dl-step" aria-labelledby="faq-title">
         <div class="step-head">
-          <span class="step-num" aria-hidden="true">?</span>
           <div>
             <h2 id="faq-title">常见问题</h2>
-            <p id="faq-sub" class="step-sub">
-              关于分级安装、系统 TTS 接入与离线隐私
-            </p>
+            <p id="faq-sub" class="step-sub">模型包、系统朗读与离线使用</p>
           </div>
         </div>
         <div id="faq-list" class="faq-list"></div>
@@ -176,27 +153,21 @@
           href="https://github.com/keanji-x/bellbird/releases"
           target="_blank"
           rel="noopener"
-          >GitHub Releases</a
+          >历史版本</a
         >
         <a
           id="footer-support"
-          href="https://github.com/keanji-x/bellbird/blob/main/README.zh-CN.md#设备与芯片支持地图"
+          href="https://github.com/keanji-x/bellbird/blob/main/README.zh-CN.md#设备支持与安装"
           target="_blank"
           rel="noopener"
-          >芯片支持地图</a
-        >
-        <a
-          id="footer-report"
-          href="https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml"
-          target="_blank"
-          rel="noopener"
-          >提交设备报告</a
+          >设备支持与安装</a
         >
       </div>
       <span id="footer-license">Apache-2.0 开源 · 100% 离线端侧语音</span>
     </footer>
 
-    <script src="download.js?v=4"></script>
+    <script src="releases.js"></script>
+    <script src="download.js?v=6"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>
