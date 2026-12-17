@@ -1,11 +1,11 @@
-//! Optional word alignment from the single reader's final 24 kHz mono PCM16.
+//! Optional word alignment from the single reader's native-rate mono PCM16.
 //! Positions are item-local samples, never synthesized milliseconds.
 
 use std::time::{Duration, Instant};
 
 pub const MAX_TOKENS: usize = 384;
 pub const MAX_TOKEN_INTS: usize = 3 * MAX_TOKENS;
-const HOP: usize = 240;
+const REFERENCE_HZ: u32 = 24_000;
 const MAX_HOPS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,14 +83,9 @@ struct Onset {
 }
 
 impl Onset {
-    fn sample(&mut self, x: f32) {
+    fn sample(&mut self, x: f32, coeff: [f32; 3]) {
         let mut prev = 0.;
-        for ((state, energy), alpha) in self
-            .low
-            .iter_mut()
-            .zip(&mut self.energy)
-            .zip([0.0755, 0.2696, 0.5894])
-        {
+        for ((state, energy), alpha) in self.low.iter_mut().zip(&mut self.energy).zip(coeff) {
             *state += alpha * (x - *state);
             let band = *state - prev;
             *energy += band * band;
@@ -99,16 +94,16 @@ impl Onset {
         self.energy[3] += (x - prev) * (x - prev);
     }
 
-    fn flush(&mut self) -> f32 {
+    fn flush(&mut self, hop: usize) -> f32 {
         // Require one hop above the noise floor. Reuse the four band energies
         // before resetting them, including the final zero-padded partial hop.
-        if !self.has_signal && self.energy.iter().sum::<f32>() >= HOP as f32 * 1e-4 {
+        if !self.has_signal && self.energy.iter().sum::<f32>() >= hop as f32 * 1e-4 {
             self.has_signal = true;
         }
         let mut flux = 0.;
         for (energy, prev) in self.energy.iter_mut().zip(&mut self.previous) {
             // Floor near -50 dBFS keeps quantization noise from creating onsets.
-            let log = (*energy / (HOP as f32 * 1e-5)).ln_1p();
+            let log = (*energy / (hop as f32 * 1e-5)).ln_1p();
             flux += (log - *prev).max(0.);
             *prev = log;
             *energy = 0.;
@@ -120,16 +115,32 @@ impl Onset {
 pub struct ItemAlignmentCollector {
     atoms: Box<[Atom]>,
     onset: Onset,
+    hop: usize,
+    coeff: [f32; 3],
     odf: Vec<f32>,
     samples: usize,
     valid: bool,
 }
 
 impl ItemAlignmentCollector {
-    pub fn new(plan: AlignmentPlan) -> Option<Self> {
+    /// Use the final PCM rate. Decline fractional 10 ms hops to avoid timing drift.
+    pub fn new(plan: AlignmentPlan, rate: u32) -> Option<Self> {
+        if !(8_000..=192_000).contains(&rate) || !rate.is_multiple_of(100) {
+            return None;
+        }
+        // Preserve the 24 kHz filter poles over equal wall-clock intervals.
+        let coeff = [0.0755f32, 0.2696, 0.5894].map(|alpha| {
+            if rate == REFERENCE_HZ {
+                alpha
+            } else {
+                1. - (1. - alpha).powf(REFERENCE_HZ as f32 / rate as f32)
+            }
+        });
         (plan.reliable && !plan.atoms.is_empty()).then(|| Self {
             atoms: plan.atoms.into_boxed_slice(),
             onset: Onset::default(),
+            hop: rate as usize / 100,
+            coeff,
             odf: Vec::with_capacity(MAX_HOPS),
             samples: 0,
             valid: true,
@@ -140,16 +151,17 @@ impl ItemAlignmentCollector {
     pub fn feed_pcm16_le(&mut self, bytes: &[u8]) {
         if !self.valid
             || !bytes.len().is_multiple_of(2)
-            || bytes.len() / 2 > MAX_HOPS * HOP - self.samples
+            || bytes.len() / 2 > MAX_HOPS * self.hop - self.samples
         {
             self.valid = false;
             return;
         }
         for &pair in bytes.as_chunks::<2>().0 {
-            self.onset.sample(i16::from_le_bytes(pair) as f32 / 32768.);
+            self.onset
+                .sample(i16::from_le_bytes(pair) as f32 / 32768., self.coeff);
             self.samples += 1;
-            if self.samples.is_multiple_of(HOP) {
-                self.odf.push(self.onset.flush());
+            if self.samples.is_multiple_of(self.hop) {
+                self.odf.push(self.onset.flush(self.hop));
             }
         }
     }
@@ -158,8 +170,8 @@ impl ItemAlignmentCollector {
         if !self.valid || self.samples == 0 || cancelled() {
             return Vec::new();
         }
-        if !self.samples.is_multiple_of(HOP) {
-            self.odf.push(self.onset.flush());
+        if !self.samples.is_multiple_of(self.hop) {
+            self.odf.push(self.onset.flush(self.hop));
         }
         // Without acoustic evidence the duration prior alone fabricates tokens.
         if !self.onset.has_signal {
@@ -276,7 +288,7 @@ impl ItemAlignmentCollector {
         origins[n] = self.samples;
         for row in (1..=n).rev() {
             col = parents[row][col] as usize;
-            origins[row - 1] = (origins[row - 1] + col) * HOP;
+            origins[row - 1] = (origins[row - 1] + col) * self.hop;
         }
         Some(origins)
     }
