@@ -109,6 +109,42 @@ pub unsafe extern "C" fn voice_init_from_fd(
     }
 }
 
+/// Private Android entry point. A null path selects the descriptor slice.
+///
+/// # Safety
+/// Cache and non-null path must be readable UTF-8 C strings. When path is null,
+/// the descriptor must cover the requested slice for the duration of init.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_init_native(
+    path: *const c_char,
+    fd: i32,
+    offset: u64,
+    len: u64,
+    cache: *const c_char,
+) -> VoiceStatus {
+    let source = if path.is_null() {
+        ModelSource::MemoryMappedFd { fd, offset, len }
+    } else {
+        match cstr_to_string(path) {
+            Ok(path) => ModelSource::FilePath(path),
+            Err(st) => return st,
+        }
+    };
+    let cache = match cstr_to_string(cache) {
+        Ok(cache) => cache,
+        Err(st) => return st,
+    };
+    match crate::init_with_output(source, cache, crate::OutputMode::Native) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bellbird_output_sample_rate() -> u32 {
+    crate::current_engine().map_or(0, |e| e.pipeline.output_sample_rate())
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1411,6 +1447,12 @@ mod tests {
                     VoiceStatus::Ok
                 );
             }
+            assert_eq!(bellbird_output_sample_rate(), voice_contract::AUDIO_SAMPLE_RATE);
+            // Reopening the same source cannot silently change the PCM contract.
+            assert_eq!(
+                bellbird_init_native(c"mock.qtts".as_ptr(), -1, 0, 0, cache),
+                VoiceStatus::ErrInvalidModel
+            );
             assert_eq!(
                 voice_init_from_path(c"other.qtts".as_ptr(), cache),
                 VoiceStatus::ErrInvalidModel

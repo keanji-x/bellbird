@@ -947,6 +947,9 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     return out_arr;
 }
 
+extern VoiceStatus bellbird_init_native(const char*, int32_t, uint64_t, uint64_t, const char*);
+extern uint32_t bellbird_output_sample_rate(void);
+
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
     JNIEnv* env,
@@ -962,7 +965,7 @@ Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
     const char* cache_dir = (*env)->GetStringUTFChars(env, j_cache_dir, NULL);
     VoiceStatus status = VOICE_ERR_INTERNAL;
     if (model_path && cache_dir) {
-        status = voice_init_from_path(model_path, cache_dir);
+        status = bellbird_init_native(model_path, -1, 0, 0, cache_dir);
     }
     if (model_path) {
         (*env)->ReleaseStringUTFChars(env, j_model_path, model_path);
@@ -989,7 +992,7 @@ Java_io_bellbird_tts_EngineBridge_nativeInitFromFd(
     const char* cache_dir = (*env)->GetStringUTFChars(env, j_cache_dir, NULL);
     VoiceStatus status = VOICE_ERR_INTERNAL;
     if (cache_dir) {
-        status = voice_init_from_fd((int32_t)fd, (uint64_t)offset, (uint64_t)len, cache_dir);
+        status = bellbird_init_native(NULL, (int32_t)fd, (uint64_t)offset, (uint64_t)len, cache_dir);
         (*env)->ReleaseStringUTFChars(env, j_cache_dir, cache_dir);
     }
     return (jint)status;
@@ -1419,4 +1422,11 @@ Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb(JNIEnv *env, jclass cl
     (void)env;
     (void)clazz;
     return bellbird_install_breadcrumb(fd);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeOutputSampleRate(JNIEnv* env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_output_sample_rate();
 }
