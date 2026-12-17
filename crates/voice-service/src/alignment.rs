@@ -101,7 +101,7 @@ impl ReaderAlignment {
                 })
                 .ok()?;
                 Some(Tap {
-                    collector: ItemAlignmentCollector::new(plan)?,
+                    collector: ItemAlignmentCollector::new(plan, voice_contract::AUDIO_SAMPLE_RATE)?,
                     done: false,
                 })
             })

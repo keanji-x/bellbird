@@ -1,0 +1,38 @@
+# VoxCPM2 playback consolidation
+
+The public stream still emits 24 kHz mono PCM16. Pass the delivered rate to
+the queue and alignment collector, even when the decoder runs at a different
+rate. A 10 ms hop contains 240, 441 or 480 samples at 24, 44.1 or 48 kHz.
+Partial hops retain their exact final frame offset. Unsupported hop sizes
+disable optional alignment. The audio stream remains available.
+
+## Review order
+
+1. Check timing independently of synthesis. Run `cargo test -p voice-align`
+   and `cargo test -p voice-models runtime::`. Verify startup, capacity,
+   low-watermark release and sample offsets with the same durations.
+2. Switch output only when the engine, JNI, Android TTS, preview, batch
+   metadata and reader clocks agree. Test cold metadata lookup, model pack
+   replacement, playback speed, cancellation and reconnect. Keep the public
+   C contract isolated from Android-specific changes.
+3. Compare the existing fixed batches with bounded four-slot refill and
+   ordered delivery. Record actual lane occupancy, first playable audio,
+   stalls, memory and energy per equal text. Check short and long requests,
+   including the 32/33 item boundary. Verify that changing scheduler order
+   preserves item ownership and uses independent decoder histories.
+4. Evaluate auxiliary diffusion graphs separately. Include cold preparation
+   and size in the decision. Retain the normal graph while preparing.
+
+## Evidence and limits
+
+The Xiaomi 15 prototype combined changes from several stages. Its reader
+opened a 48 kHz track without observed underruns. Occasional changes in
+voice, timing and clarity were still reported. Replay paired passages at
+fixed voice, speed and per-item seed, and listen to the worst segments in
+context. Count anomalies per 100 sentences separately from audio underruns.
+
+The nine-item prototype saved 10.33% in one scheduling comparison. A
+two-lane graph saved 44.03% locally but only 0.26% over an eighteen-item
+run. These results have different baselines. Neither measures battery
+savings. Keep GPU decoding, wider queues, reduced diffusion steps and
+stop-threshold changes out of this series.
