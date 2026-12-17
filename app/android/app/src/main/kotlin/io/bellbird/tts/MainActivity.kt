@@ -104,6 +104,28 @@ class MainActivity : FlutterActivity() {
                         if (call.arguments == selfCheckId.toString()) selfCheckClip = null
                         result.success(null)
                     }
+                    "getStartupSnapshot" -> {
+                        result.success(
+                            mapOf(
+                                "appLanguage" to VoicePreferences.getAppLanguage(applicationContext),
+                                "readingSetup" to mapOf(
+                                    "enabled" to VoicePreferences.isDefaultSystemTts(applicationContext),
+                                    "opened" to VoicePreferences.hasOpenedSetup(applicationContext),
+                                    "autoStart" to autoStartIntents().any(::canOpen),
+                                ),
+                                "paletteKey" to VoicePreferences.getLastUiPalette(applicationContext),
+                                "title" to VoicePreferences.getLastUiTitle(applicationContext),
+                            ),
+                        )
+                    }
+                    "saveUiAppearance" -> {
+                        VoicePreferences.saveLastUiAppearance(
+                            applicationContext,
+                            paletteKey = call.argument<String>("paletteKey"),
+                            title = call.argument<String>("title"),
+                        )
+                        result.success(null)
+                    }
                     "getDiagnosticSnapshot" -> {
                         Thread({
                             val snapshot = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
@@ -179,6 +201,7 @@ class MainActivity : FlutterActivity() {
                                     "supported" to supported,
                                     "activePresetId" to activeId,
                                     "canImport" to (supported && EngineBridge.supportsVoiceCloning(applicationContext)),
+                                    "baseSpeakerId" to EngineBridge.defaultBaseSpeakerId(),
                                     "presets" to all.map { it.toMap() },
                                 )
                                 runOnUiThread { result.success(payload) }
@@ -276,10 +299,16 @@ class MainActivity : FlutterActivity() {
                             applicationContext,
                             EngineBridge.listBuiltinStylePresets(),
                         )
+                        val requestedVoice = call.argument<String>("voiceId")
+                        val fallbackSpeaker = if (voiceDesign || (requestedVoice.isNullOrBlank() && explicitPrompt != null)) {
+                            EngineBridge.defaultBaseSpeakerId()
+                        } else {
+                            VoicePreferences.getDefaultVoiceId(applicationContext)
+                        }
                         when (
                             val resolved = resolvePreviewStartRequest(
-                                requestedVoiceId = call.argument<String>("voiceId"),
-                                defaultVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+                                requestedVoiceId = requestedVoice,
+                                defaultVoiceId = fallbackSpeaker,
                                 explicitPrompt = explicitPrompt,
                                 stylePresetId = presetId,
                                 voiceDesign = voiceDesign,

@@ -4,23 +4,21 @@ import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 
 class RoleCatalog {
-  const RoleCatalog(this.voices, this.activeId, this.canImport);
+  const RoleCatalog(
+    this.voices,
+    this.activeId,
+    this.canImport, {
+    this.baseSpeakerId = '',
+  });
   final List<VoiceItem> voices;
   final String activeId;
   final bool canImport;
+  final String baseSpeakerId;
 
   factory RoleCatalog.fromMap(Map<String, dynamic> data) {
     final all = (data['presets'] as List).cast<Map>().map((item) {
       final id = item['id'] as String;
       final name = item['displayName'] as String;
-      final palette = switch (id) {
-        'natural' => MorandiPalette.slateMist,
-        'brisk' => MorandiPalette.sageAsh,
-        'fast_crisp' => MorandiPalette.oatKhaki,
-        'calm_low' => MorandiPalette.lilacSmoke,
-        'warm_gentle' => MorandiPalette.dustyRose,
-        _ => MorandiPalette.forVoiceId(id),
-      };
       return VoiceItem(
         voiceId: id,
         rawDisplayName: name,
@@ -28,7 +26,7 @@ class RoleCatalog {
         genre: '',
         languageTag: 'zh-CN',
         previewText: '',
-        palette: palette,
+        palette: MorandiPalette.forVoiceId(id),
         style: VoiceStyle(
           prompt: item['controlPrompt'] as String? ?? '',
           source: item['sourceId'] as String? ?? '',
@@ -42,8 +40,9 @@ class RoleCatalog {
         ...all.where((v) => v.style!.custom).toList().reversed,
         ...all.where((v) => !v.style!.custom),
       ],
-      data['activePresetId'] as String? ?? 'natural',
+      data['activePresetId'] as String? ?? '',
       data['canImport'] == true,
+      baseSpeakerId: data['baseSpeakerId'] as String? ?? '',
     );
   }
 

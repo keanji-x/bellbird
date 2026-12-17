@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:qwen_voice/services/role_api.dart';
+import 'package:bellbird/services/role_api.dart';
 
 class FakeRoles extends RoleApi {
   String active = 'night0';
+  String baseSpeakerId = 'base_speaker';
+  int loadCalls = 0;
   bool importing = true;
   bool designSupported = true;
   bool released = false;
@@ -79,11 +81,15 @@ class FakeRoles extends RoleApi {
   ];
 
   @override
-  Future<RoleCatalog> load() async => RoleCatalog.fromMap({
-    'presets': items,
-    'activePresetId': active,
-    'canImport': importing,
-  });
+  Future<RoleCatalog> load() async {
+    loadCalls++;
+    return RoleCatalog.fromMap({
+      'presets': items,
+      'activePresetId': active,
+      'canImport': importing,
+      'baseSpeakerId': baseSpeakerId,
+    });
+  }
   @override
   Future<void> select(String id) async {
     active = id;

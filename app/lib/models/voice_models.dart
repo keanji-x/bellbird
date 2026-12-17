@@ -2,7 +2,6 @@ import '../theme/morandi_palettes.dart';
 
 /// A role id identifies a saved preset. A source id identifies the actual speaker.
 class VoiceStyle {
-  static const baseSpeaker = 'voxcpm_default';
   const VoiceStyle({
     required this.prompt,
     required this.source,
@@ -15,7 +14,7 @@ class VoiceStyle {
   final bool designed;
 }
 
-/// Parsed built-in voice metadata sourced from Rust `voice_list_voices_json()`.
+/// Voice or role metadata sourced from the active TTS engine.
 class VoiceItem {
   const VoiceItem({
     required this.voiceId,
@@ -28,6 +27,31 @@ class VoiceItem {
     this.style,
   });
 
+  /// Neutral model-agnostic boot/unavailable shell item. Never playable or
+  /// selectable as a real voice.
+  static const VoiceItem placeholder = VoiceItem(
+    voiceId: '',
+    rawDisplayName: 'Bellbird',
+    title: 'Bellbird',
+    genre: '',
+    languageTag: 'zh-CN',
+    previewText: '',
+    palette: MorandiPalette.defaultSurface,
+  );
+
+  static VoiceItem shell({
+    MorandiPalette palette = MorandiPalette.defaultSurface,
+    String title = 'Bellbird',
+  }) => VoiceItem(
+    voiceId: '',
+    rawDisplayName: title,
+    title: title,
+    genre: '',
+    languageTag: 'zh-CN',
+    previewText: '',
+    palette: palette,
+  );
+
   final String voiceId;
   final String rawDisplayName;
   final String title;
@@ -36,11 +60,13 @@ class VoiceItem {
   final String previewText;
   final MorandiPalette palette;
   final VoiceStyle? style;
-  String get speakerId => style == null
-      ? voiceId
-      : style!.source.isEmpty
-      ? VoiceStyle.baseSpeaker
-      : style!.source;
+
+  bool get isPlaceholder => voiceId.isEmpty;
+
+  /// Actual speaker ID sent to native synthesis. Empty string lets the active
+  /// native model resolve its own default speaker without hardcoding a model ID
+  /// in Flutter.
+  String get speakerId => style == null ? voiceId : style!.source;
 
   bool get isEnglish => languageTag.toLowerCase().startsWith('en');
 
@@ -54,9 +80,7 @@ class VoiceItem {
     return VoiceItem(
       voiceId: voiceId,
       rawDisplayName: rawName,
-      title: voiceId.startsWith('voxcpm')
-          ? parsed.$1.replaceFirst(RegExp(r'\s+默认音色$'), '')
-          : parsed.$1,
+      title: parsed.$1.replaceFirst(RegExp(r'\s+默认音色$'), ''),
       genre: parsed.$2,
       languageTag: lang,
       previewText: preview,
@@ -98,35 +122,6 @@ class VoiceItem {
         : '中文 · 精选';
     return (raw.trim(), fallbackSub);
   }
-
-  /// Default Day-1 fallback list for Flutter widget tests / non-Android hosts.
-  static List<VoiceItem> fallbackDefaults() => [
-    VoiceItem.fromJson(const {
-      'voice_id': 'zh_story_warm',
-      'display_name': '温润女播音（文学 / 都市）',
-      'language_tag': 'zh-CN',
-      'preview_text': '那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。',
-    }),
-    VoiceItem.fromJson(const {
-      'voice_id': 'zh_narrator_calm',
-      'display_name': '沉稳男旁白（悬疑 / 历史）',
-      'language_tag': 'zh-CN',
-      'preview_text': '夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。',
-    }),
-    VoiceItem.fromJson(const {
-      'voice_id': 'zh_youth_clear',
-      'display_name': '清朗青年音（玄幻 / 轻小说）',
-      'language_tag': 'zh-CN',
-      'preview_text': '少年抬起头望向云海深处，剑鸣声在山谷间久久回荡。',
-    }),
-    VoiceItem.fromJson(const {
-      'voice_id': 'en_narrator_studio',
-      'display_name': 'Studio English Narrator',
-      'language_tag': 'en-US',
-      'preview_text':
-          'Across the quiet harbor, the first morning light touched the sails.',
-    }),
-  ];
 }
 
 /// Curated literary sample passage (or user-authored custom audition text).
@@ -135,7 +130,6 @@ class SamplePassage {
     required this.id,
     required this.title,
     required this.lines,
-    this.preferredVoiceId,
     this.isCustom = false,
     this.languageCode = 'zh',
   });
@@ -143,7 +137,6 @@ class SamplePassage {
   final String id;
   final String title;
   final List<String> lines;
-  final String? preferredVoiceId;
   final bool isCustom;
   final String languageCode;
 
@@ -201,7 +194,6 @@ class SamplePassage {
     SamplePassage(
       id: 'autumn_letter',
       title: '秋风旧信',
-      preferredVoiceId: 'zh_story_warm',
       lines: [
         '窗外的银杏叶又落了一层',
         '十月的风吹过老屋的窗台',
@@ -215,7 +207,6 @@ class SamplePassage {
     SamplePassage(
       id: 'rainy_alley',
       title: '夜色青石街',
-      preferredVoiceId: 'zh_narrator_calm',
       lines: [
         '子夜的细雨敲打着旧屋檐',
         '巷口传来一阵沉缓的脚步声',
@@ -229,7 +220,6 @@ class SamplePassage {
     SamplePassage(
       id: 'cloud_sword',
       title: '云海剑鸣',
-      preferredVoiceId: 'zh_youth_clear',
       lines: [
         '清晨的雾气漫过石阶尽头',
         '少年抬起头望向云海深处',
@@ -243,7 +233,6 @@ class SamplePassage {
     SamplePassage(
       id: 'harbor_dawn',
       title: 'Harbor Dawn',
-      preferredVoiceId: 'en_narrator_studio',
       languageCode: 'en',
       lines: [
         'Across the quiet harbor at dawn,',
@@ -305,16 +294,14 @@ class SamplePassage {
   static SamplePassage get spanishDefault =>
       curatedPassages.firstWhere((p) => p.isSpanish);
 
-  static SamplePassage defaultForVoice(
-    String voiceId, {
+  static SamplePassage defaultForLanguage({
     String? languageCode,
-    bool preferEnglish = false,
+    String? voiceLanguageTag,
   }) {
-    for (final p in curatedPassages) {
-      if (p.preferredVoiceId == voiceId) return p;
-    }
-    final resolved = languageCode ?? (preferEnglish ? 'en' : 'zh');
-    return switch (resolved) {
+    final tag = voiceLanguageTag?.toLowerCase();
+    if (tag != null && tag.startsWith('en')) return englishDefault;
+    if (tag != null && tag.startsWith('es')) return spanishDefault;
+    return switch (languageCode) {
       'es' => spanishDefault,
       'en' => englishDefault,
       _ => curatedPassages.first,
@@ -396,14 +383,18 @@ class EngineStatus {
     this.modelName = '',
     this.error,
     this.htpActive,
+    this.supportsStyleControl = false,
+    this.supportsVoiceCloning = false,
   });
 
   final bool ready;
   final String modelName;
   final String? error;
 
-  // Missing on older native bridges. Unknown must not be presented as CPU.
+  // Unknown must never be presented as CPU.
   final bool? htpActive;
+  final bool supportsStyleControl;
+  final bool supportsVoiceCloning;
 
   EngineStatus withAcceleration(bool? active) {
     if (!ready || active == null || active == htpActive) return this;
@@ -412,6 +403,8 @@ class EngineStatus {
       modelName: modelName,
       error: error,
       htpActive: active,
+      supportsStyleControl: supportsStyleControl,
+      supportsVoiceCloning: supportsVoiceCloning,
     );
   }
 
@@ -421,6 +414,8 @@ class EngineStatus {
       htpActive: map['htpActive'] as bool?,
       modelName: (map['modelName'] as String?) ?? '',
       error: map['error'] as String?,
+      supportsStyleControl: map['supportsStyleControl'] == true,
+      supportsVoiceCloning: map['supportsVoiceCloning'] == true,
     );
   }
 }

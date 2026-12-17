@@ -7,11 +7,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:qwen_voice/models/diagnostic_snapshot.dart';
-import 'package:qwen_voice/models/model_guide_info.dart';
-import 'package:qwen_voice/models/reading_setup.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
+import 'package:bellbird/models/diagnostic_snapshot.dart';
+import 'package:bellbird/models/model_guide_info.dart';
+import 'package:bellbird/models/reading_setup.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
 import 'fake_roles.dart';
@@ -197,7 +197,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(
-      find.byKey(const ValueKey('voice_row_zh_narrator_calm')),
+      find.byKey(const ValueKey('voice_row_speaker_calm')),
       findsOneWidget,
     );
     await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
@@ -301,10 +301,10 @@ void main() {
     await tester.tap(find.text('沉稳男旁白'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 550));
-    expect(fakeUnenabled.defaultVoiceId, 'zh_narrator_calm');
+    expect(fakeUnenabled.defaultVoiceId, 'speaker_calm');
     expect(find.text('试听中'), findsNothing);
     await _saveRepaintBoundary(tester, boundaryKey, 'compare.png');
-    await tapKey('voice_row_zh_narrator_calm');
+    await tapKey('voice_row_speaker_calm');
     await _saveRepaintBoundary(tester, boundaryKey, 'chosen_picker.png');
     await tester.tapAt(const Offset(20, 40));
     await tester.pumpAndSettle();

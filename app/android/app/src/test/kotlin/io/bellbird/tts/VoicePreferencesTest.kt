@@ -24,7 +24,42 @@ class VoicePreferencesTest {
         override fun getBoolean(key: String?, defValue: Boolean): Boolean =
             (values[key] as? Boolean) ?: defValue
         override fun contains(key: String?): Boolean = values.containsKey(key)
-        override fun edit(): SharedPreferences.Editor = throw UnsupportedOperationException()
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = linkedMapOf<String, Any?>()
+            private var clearAll = false
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = null
+            }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) values.clear()
+                for ((k, v) in pending) {
+                    if (v == null) values.remove(k) else values[k] = v
+                }
+            }
+        }
         override fun registerOnSharedPreferenceChangeListener(
             listener: SharedPreferences.OnSharedPreferenceChangeListener?,
         ) {}
@@ -257,5 +292,25 @@ class VoicePreferencesTest {
                 InMemorySharedPreferences(mutableMapOf("default_voice_id" to "zh_story_warm")),
             ),
         )
+    }
+
+    @Test
+    fun lastUiAppearance_roundTripsTrimsTruncatesAndClearsBlanks() {
+        val prefs = InMemorySharedPreferences()
+        assertNull(VoicePreferences.getLastUiPalette(prefs))
+        assertNull(VoicePreferences.getLastUiTitle(prefs))
+
+        VoicePreferences.saveLastUiAppearance(prefs, " lilac_smoke ", "  沉稳低声  ")
+        assertEquals("lilac_smoke", VoicePreferences.getLastUiPalette(prefs))
+        assertEquals("沉稳低声", VoicePreferences.getLastUiTitle(prefs))
+
+        val longTitle = "😀".repeat(30)
+        VoicePreferences.saveLastUiAppearance(prefs, "slate_mist", longTitle)
+        assertEquals("slate_mist", VoicePreferences.getLastUiPalette(prefs))
+        assertEquals("😀".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiTitle(prefs))
+
+        VoicePreferences.saveLastUiAppearance(prefs, "   ", "")
+        assertNull(VoicePreferences.getLastUiPalette(prefs))
+        assertNull(VoicePreferences.getLastUiTitle(prefs))
     }
 }

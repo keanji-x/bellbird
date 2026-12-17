@@ -2,9 +2,9 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
-import 'package:qwen_voice/widgets/braun_speaker_grille.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/widgets/braun_speaker_grille.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -75,9 +75,12 @@ void main() {
   testWidgets(
     'Resume refreshes CPU status and hides unknown or unavailable backends',
     (tester) async {
-      final fake = FakeVoicePlatformBridge();
+      final fake = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(ready: true),
+      );
       await _mount(tester, fake);
       expect(find.text('CPU'), findsNothing);
+      expect(find.text('NPU'), findsNothing);
       Future<void> refresh(EngineStatus status) async {
         fake.engineStatus = status;
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -100,7 +103,7 @@ void main() {
       final ready = Completer<void>();
       final fake = FakeVoicePlatformBridge(
         initialization: ready.future,
-        defaultVoiceId: 'zh_narrator_calm',
+        defaultVoiceId: 'speaker_calm',
         speechRate: 1.5,
         autoPlay: false,
       );
@@ -115,7 +118,7 @@ void main() {
       ready.complete();
       await tester.pump();
       expect(fake.starts, 1);
-      expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+      expect(fake.lastPreviewVoiceId, 'speaker_calm');
       expect(fake.lastPreviewRate, 1.0);
       expect(_grillePlaying(tester), isFalse);
       await tester.pump(const Duration(milliseconds: 300));
@@ -200,7 +203,7 @@ void main() {
     await tester.tap(find.byKey(const Key('next_voice_btn')));
     await tester.pump();
     expect(fake.starts, 2);
-    expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+    expect(fake.lastPreviewVoiceId, 'speaker_calm');
     expect(fake.lastStart, 0);
     fake.emit(request: first);
     await tester.pump();
@@ -217,7 +220,7 @@ void main() {
       addTearDown(tester.platformDispatcher.clearLocaleTestValue);
       final fake = FakeVoicePlatformBridge(
         autoPlay: false,
-        voices: [VoiceItem.fallbackDefaults().first],
+        voices: [FakeVoicePlatformBridge.sampleSpeakers().first],
       );
       tester.view.physicalSize = const Size(640, 1280);
       tester.view.devicePixelRatio = 2;

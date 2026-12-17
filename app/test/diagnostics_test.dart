@@ -3,11 +3,11 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/l10n/app_strings.dart';
-import 'package:qwen_voice/models/diagnostic_snapshot.dart';
-import 'package:qwen_voice/screens/diagnostics_page.dart';
-import 'package:qwen_voice/services/tts_platform_channel.dart';
-import 'package:qwen_voice/theme/morandi_palettes.dart';
+import 'package:bellbird/l10n/app_strings.dart';
+import 'package:bellbird/models/diagnostic_snapshot.dart';
+import 'package:bellbird/screens/diagnostics_page.dart';
+import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/theme/morandi_palettes.dart';
 
 import 'fake_voice_platform_bridge.dart';
 

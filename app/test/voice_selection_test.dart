@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -23,19 +23,23 @@ class _DelayedPreferences extends FakeVoicePlatformBridge {
 }
 
 void main() {
-  testWidgets('Early next resolves against the saved voice, not the fallback', (
+  testWidgets('Early next resolves against the saved voice, not the initial shell', (
     tester,
   ) async {
     tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
     addTearDown(tester.platformDispatcher.clearLocaleTestValue);
     final fake = _DelayedPreferences();
     await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pump();
+    // During cold-start loading, single-voice shell hides voice switcher until hydrated.
+    expect(find.byKey(const Key('next_voice_btn')), findsNothing);
+    expect(fake.writes, isEmpty);
+    fake.initial.complete('speaker_calm');
+    await tester.pumpAndSettle();
+    expect(find.text('沉稳男旁白'), findsOneWidget);
     await tester.tap(find.byKey(const Key('next_voice_btn')));
     await tester.pump();
-    expect(fake.writes, isEmpty);
-    fake.initial.complete('zh_narrator_calm');
-    await tester.pump();
-    expect(fake.defaultVoiceId, 'zh_youth_clear');
+    expect(fake.defaultVoiceId, 'speaker_clear');
     fake.writes.single.complete();
     await tester.pumpAndSettle();
     expect(find.text('清朗青年音'), findsOneWidget);
@@ -44,12 +48,12 @@ void main() {
   testWidgets(
     'A delayed save cannot restart an earlier voice after rapid taps',
     (tester) async {
-      final fake = _DelayedPreferences()..initial.complete('zh_story_warm');
+      final fake = _DelayedPreferences()..initial.complete('speaker_warm');
       await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('voice_list_btn')));
       await tester.pumpAndSettle();
-      for (final voice in ['zh_narrator_calm', 'zh_youth_clear']) {
+      for (final voice in ['speaker_calm', 'speaker_clear']) {
         await tester.tap(find.byKey(ValueKey('voice_row_$voice')));
         await tester.pump();
       }
@@ -58,9 +62,9 @@ void main() {
       await tester.pump();
       fake.writes.first.complete();
       await tester.pump();
-      expect(fake.lastPreviewVoiceId, 'zh_youth_clear');
+      expect(fake.lastPreviewVoiceId, 'speaker_clear');
       expect(fake.lastPreviewVoiceId, fake.defaultVoiceId);
-      await tester.tap(find.byKey(const ValueKey('voice_row_zh_youth_clear')));
+      await tester.tap(find.byKey(const ValueKey('voice_row_speaker_clear')));
       await tester.pumpAndSettle();
     },
   );

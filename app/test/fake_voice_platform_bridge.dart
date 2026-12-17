@@ -1,24 +1,56 @@
 import 'dart:async';
 
-import 'package:qwen_voice/models/diagnostic_snapshot.dart';
-import 'package:qwen_voice/models/model_guide_info.dart';
-import 'package:qwen_voice/models/prosody_models.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/models/reading_setup.dart';
-import 'package:qwen_voice/services/tts_platform_channel.dart';
+import 'package:bellbird/models/diagnostic_snapshot.dart';
+import 'package:bellbird/models/model_guide_info.dart';
+import 'package:bellbird/models/prosody_models.dart';
+import 'package:bellbird/models/reading_setup.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/services/tts_platform_channel.dart';
 
 class FakeVoicePlatformBridge implements VoicePlatformBridge {
+  /// Generic multi-speaker test catalog decoupled from any production model.
+  static List<VoiceItem> sampleSpeakers() => [
+    VoiceItem.fromJson(const {
+      'voice_id': 'speaker_warm',
+      'display_name': '温润女播音（文学 / 都市）',
+      'language_tag': 'zh-CN',
+      'preview_text': '那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'speaker_calm',
+      'display_name': '沉稳男旁白（悬疑 / 历史）',
+      'language_tag': 'zh-CN',
+      'preview_text': '夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'speaker_clear',
+      'display_name': '清朗青年音（玄幻 / 轻小说）',
+      'language_tag': 'zh-CN',
+      'preview_text': '少年抬起头望向云海深处，剑鸣声在山谷间久久回荡。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'speaker_en',
+      'display_name': 'Studio English Narrator',
+      'language_tag': 'en-US',
+      'preview_text':
+          'Across the quiet harbor, the first morning light touched the sails.',
+    }),
+  ];
+
   FakeVoicePlatformBridge({
     this.systemDefaultTts = false,
-    this.defaultVoiceId = 'zh_story_warm',
+    this.defaultVoiceId = 'speaker_warm',
     this.speechRate = 1.0,
     this.appLanguage = 'system',
     this.autoPlay = true,
     this.initialization,
     this.voices,
+    this.cachedPaletteKey,
+    this.cachedTitle,
     this.engineStatus = const EngineStatus(
       ready: true,
-      modelName: 'qwen3_1.7b_customvoice.qtts',
+      modelName: 'model.qtts',
+      htpActive: true,
     ),
     this.deviceModelGuideInfo = const DeviceModelGuideInfo(
       socModel: 'SM8750',
@@ -43,15 +75,39 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String defaultVoiceId;
   double speechRate;
   String appLanguage;
+  String? cachedPaletteKey;
+  String? cachedTitle;
   List<VoiceItem>? voices;
   EngineStatus engineStatus;
   DeviceModelGuideInfo deviceModelGuideInfo;
   bool openExternalUrlResult = true;
   final List<String> openedExternalUrls = <String>[];
   int engineStatusCalls = 0;
+  int listVoicesCalls = 0;
   int diagnosticCalls = 0;
   SelfCheckVerdict? verdict;
   String? report = '## Bellbird diagnostics v2\n```text\nstreams=0\n```';
+
+  @override
+  Future<StartupSnapshot> getStartupSnapshot() async => StartupSnapshot(
+    appLanguage: appLanguage,
+    readingSetup: ReadingSetup(
+      enabled: systemDefaultTts,
+      opened: guideOpened,
+      autoStart: autoStartAvailable,
+    ),
+    paletteKey: cachedPaletteKey,
+    title: cachedTitle,
+  );
+
+  @override
+  Future<void> saveUiAppearance({
+    required String paletteKey,
+    required String title,
+  }) async {
+    cachedPaletteKey = paletteKey;
+    cachedTitle = title;
+  }
 
   @override
   Future<DiagnosticSnapshot?> getDiagnosticSnapshot() async {
@@ -109,8 +165,10 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<List<VoiceItem>> listVoices() async =>
-      voices ?? VoiceItem.fallbackDefaults();
+  Future<List<VoiceItem>> listVoices() async {
+    listVoicesCalls++;
+    return voices ?? sampleSpeakers();
+  }
 
   @override
   Future<ReadingSetup> readingSetup() async => ReadingSetup(
@@ -192,12 +250,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     bool completed = false,
     int? request,
     bool stopped = false,
+    bool? htpActive,
   }) {
     controller.add(
       PreviewPlaybackEvent(
         requestId: request ?? lastRequest,
         playing: !failed && !completed && !stopped,
         failed: failed,
+        htpActive: htpActive,
         progress: stopped ? -1 : lastStart,
         elapsedMs: 0,
         totalMs: 12000,
@@ -232,7 +292,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       intensity: intensity,
       selectedModelPath: modelPath ?? prosodyStatus.selectedModelPath,
       state: mode == 0 ? 'off' : 'ready',
-      activePath: mode == 2 ? (modelPath ?? prosodyStatus.selectedModelPath) : null,
+      activePath:
+          mode == 2 ? (modelPath ?? prosodyStatus.selectedModelPath) : null,
       models: prosodyStatus.models,
     );
     return prosodyStatus;

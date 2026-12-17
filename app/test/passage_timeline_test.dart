@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:qwen_voice/models/passage_timeline.dart';
-import 'package:qwen_voice/models/voice_models.dart';
+import 'package:bellbird/models/passage_timeline.dart';
+import 'package:bellbird/models/voice_models.dart';
 
 void main() {
   final passage = SamplePassage.custom('🌙\n听见风声\nOne more line');

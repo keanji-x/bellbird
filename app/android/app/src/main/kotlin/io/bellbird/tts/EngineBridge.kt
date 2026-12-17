@@ -376,7 +376,6 @@ object EngineBridge {
     private val PREFERRED_MODEL_NAMES = listOf(
         "model.qtts",
         "voxcpm2.qtts",
-        "qwen3_1.7b_customvoice.qtts",
         "voxcpm_1.5.qtts",
     )
 
@@ -1145,6 +1144,14 @@ object EngineBridge {
 
     /** Non-blocking voice list snapshot safe for Binder threads (zero locks, zero JNI). */
     fun listCachedVoices(): List<VoiceEntry> = initGate.listCachedVoices()
+
+    /**
+     * Single source of truth for the active model's default built-in speaker ID
+     * (never returns a cloned `custom_*` voice ID).
+     */
+    fun defaultBaseSpeakerId(): String =
+        initGate.listCachedVoices().firstOrNull { !isSafeCustomVoiceId(it.voiceId) }?.voiceId
+            ?: VoicePreferences.DEFAULT_VOICE_ID
 
     /**
      * Non-blocking voice snapshot for Binder metadata callbacks: reads the lock-free snapshot

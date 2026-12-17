@@ -279,17 +279,9 @@ class _RoleAvatar extends StatelessWidget {
       case 'fast_crisp':
         return 2;
       case 'calm_low':
-      case 'zh_narrator_calm':
         return 3;
       case 'warm_gentle':
-      case 'zh_story_warm':
         return 4;
-      case 'zh_night_soft':
-        return 5;
-      case 'zh_youth_clear':
-        return 6;
-      case 'en_narrator_studio':
-        return 7;
       default:
         final hash = voice.voiceId.codeUnits.fold<int>(
           19,

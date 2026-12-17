@@ -19,6 +19,8 @@ object VoicePreferences {
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
     private const val KEY_APP_LANGUAGE = "app_language"
+    private const val KEY_LAST_UI_PALETTE = "last_ui_palette"
+    private const val KEY_LAST_UI_TITLE = "last_ui_title"
     const val APP_LANGUAGE_SYSTEM = "system"
     const val APP_LANGUAGE_EN = "en"
     const val APP_LANGUAGE_ES = "es"
@@ -75,6 +77,40 @@ object VoicePreferences {
 
     fun setAppLanguage(context: Context, language: String?) {
         prefs(context).edit().putString(KEY_APP_LANGUAGE, normalizeAppLanguage(language)).apply()
+    }
+
+    internal fun getLastUiPalette(sharedPrefs: android.content.SharedPreferences): String? =
+        sharedPrefs.getString(KEY_LAST_UI_PALETTE, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun getLastUiPalette(context: Context): String? = getLastUiPalette(prefs(context))
+
+    internal fun getLastUiTitle(sharedPrefs: android.content.SharedPreferences): String? =
+        sharedPrefs.getString(KEY_LAST_UI_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun getLastUiTitle(context: Context): String? = getLastUiTitle(prefs(context))
+
+    fun saveLastUiAppearance(context: Context, paletteKey: String?, title: String?) =
+        saveLastUiAppearance(prefs(context), paletteKey, title)
+
+    internal fun saveLastUiAppearance(
+        sharedPrefs: android.content.SharedPreferences,
+        paletteKey: String?,
+        title: String?,
+    ) {
+        val cleanKey = paletteKey?.trim().orEmpty()
+        val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
+        val editor = sharedPrefs.edit()
+        if (cleanKey.isEmpty()) {
+            editor.remove(KEY_LAST_UI_PALETTE)
+        } else {
+            editor.putString(KEY_LAST_UI_PALETTE, cleanKey)
+        }
+        if (cleanTitle.isEmpty()) {
+            editor.remove(KEY_LAST_UI_TITLE)
+        } else {
+            editor.putString(KEY_LAST_UI_TITLE, cleanTitle)
+        }
+        editor.apply()
     }
 
     fun getLastModelSourceKey(context: Context): String? =

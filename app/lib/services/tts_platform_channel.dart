@@ -11,9 +11,49 @@ import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 
+/// Fast, model-agnostic local startup snapshot read without blocking on native
+/// engine initialization (`initLock`). Never caches hardware acceleration (`htpActive`).
+class StartupSnapshot {
+  const StartupSnapshot({
+    this.appLanguage = 'system',
+    this.readingSetup = const ReadingSetup(),
+    this.paletteKey,
+    this.title,
+  });
+
+  final String appLanguage;
+  final ReadingSetup readingSetup;
+  final String? paletteKey;
+  final String? title;
+
+  factory StartupSnapshot.fromMap(Map<dynamic, dynamic> map) {
+    final setupMap = map['readingSetup'];
+    final setup = setupMap is Map
+        ? ReadingSetup(
+            enabled: setupMap['enabled'] as bool?,
+            opened: setupMap['opened'] == true,
+            autoStart: setupMap['autoStart'] == true,
+          )
+        : const ReadingSetup();
+    final rawKey = (map['paletteKey'] as String?)?.trim();
+    final rawTitle = (map['title'] as String?)?.trim();
+    return StartupSnapshot(
+      appLanguage: (map['appLanguage'] as String?) ?? 'system',
+      readingSetup: setup,
+      paletteKey: (rawKey != null && rawKey.isNotEmpty) ? rawKey : null,
+      title: (rawTitle != null && rawTitle.isNotEmpty) ? rawTitle : null,
+    );
+  }
+}
+
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
+  Future<StartupSnapshot> getStartupSnapshot();
+  Future<void> saveUiAppearance({
+    required String paletteKey,
+    required String title,
+  });
   Future<DiagnosticSnapshot?> getDiagnosticSnapshot();
   Future<SelfCheckResult?> runSelfCheck();
   Future<bool?> exportSelfCheck(String runId);
@@ -70,6 +110,36 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   );
 
   @override
+  Future<StartupSnapshot> getStartupSnapshot() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'getStartupSnapshot',
+      );
+      if (raw == null) return const StartupSnapshot();
+      final snapshot = StartupSnapshot.fromMap(raw);
+      _cachedLanguage = AppLanguage.fromStorageKey(snapshot.appLanguage);
+      return snapshot;
+    } on Exception {
+      return const StartupSnapshot();
+    }
+  }
+
+  @override
+  Future<void> saveUiAppearance({
+    required String paletteKey,
+    required String title,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('saveUiAppearance', {
+        'paletteKey': paletteKey,
+        'title': title,
+      });
+    } on Exception {
+      // Best-effort UI hint persistence.
+    }
+  }
+
+  @override
   Future<DiagnosticSnapshot?> getDiagnosticSnapshot() async {
     final data = await _channel.invokeMapMethod<Object?, Object?>(
       'getDiagnosticSnapshot',
@@ -106,11 +176,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         'getEngineStatus',
       );
       if (raw == null) {
-        return const EngineStatus(ready: true);
+        return const EngineStatus(ready: false);
       }
       return EngineStatus.fromMap(raw);
-    } on MissingPluginException {
-      return const EngineStatus(ready: true);
     } catch (e) {
       return EngineStatus(
         ready: false,
@@ -151,30 +219,16 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     try {
       final raw = await _channel.invokeMethod<String>('listVoicesJson');
       if (raw == null || raw.isEmpty) {
-        return VoiceItem.fallbackDefaults();
+        return const [];
       }
       final decoded = jsonDecode(raw) as List<dynamic>;
-      final list = decoded
+      return decoded
           .whereType<Map<String, dynamic>>()
           .map(VoiceItem.fromJson)
+          .where((v) => !v.isPlaceholder)
           .toList();
-      if (list.isEmpty) return VoiceItem.fallbackDefaults();
-      // Place zh_story_warm first to open on the warm Morandi Dusty Rose signature view.
-      list.sort((a, b) {
-        const order = {
-          'zh_story_warm': 0,
-          'zh_narrator_calm': 1,
-          'zh_youth_clear': 2,
-          'zh_night_soft': 3,
-          'en_narrator_studio': 4,
-        };
-        return (order[a.voiceId] ?? 99).compareTo(order[b.voiceId] ?? 99);
-      });
-      return list;
-    } on MissingPluginException {
-      return VoiceItem.fallbackDefaults();
     } catch (_) {
-      return VoiceItem.fallbackDefaults();
+      return const [];
     }
   }
 
@@ -197,10 +251,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<String> getDefaultVoiceId() async {
     try {
-      return (await _channel.invokeMethod<String>('getDefaultVoiceId')) ??
-          'zh_story_warm';
+      return (await _channel.invokeMethod<String>('getDefaultVoiceId')) ?? '';
     } on Exception {
-      return 'zh_story_warm';
+      return '';
     }
   }
 

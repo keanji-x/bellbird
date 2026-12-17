@@ -79,53 +79,64 @@ class VoiceHeader extends StatelessWidget {
                 Expanded(child: _title(s)),
                 if (htpActive != null || showCreate || showSettings)
                   const SizedBox(width: 6),
-                if (htpActive case final active?) ...[
-                  SizedBox(
-                    key: const Key('header_backend_badge'),
-                    width: backendWidth,
-                    height: 48,
-                    child: Tooltip(
-                      message: active ? s.npuActiveTooltip : s.cpuActiveTooltip,
-                      triggerMode: TooltipTriggerMode.tap,
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              PlayerIcon(
-                                active ? PlayerSymbol.npu : PlayerSymbol.cpu,
-                                size: 13.5,
-                                color:
-                                    (active
-                                            ? palette.accent
-                                            : palette.inkSecondary)
-                                        .withValues(alpha: 0.92),
-                              ),
-                              const SizedBox(width: 2.5),
-                              Text(
-                                active ? 'NPU' : 'CPU',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w500,
-                                  letterSpacing: 0.3,
-                                  color:
-                                      (active
-                                              ? palette.accent
-                                              : palette.inkSecondary)
-                                          .withValues(alpha: 0.92),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  child: htpActive == null
+                      ? const SizedBox.shrink(key: ValueKey('backend_unknown'))
+                      : Padding(
+                          key: ValueKey('backend_${htpActive!}'),
+                          padding: EdgeInsets.only(
+                            right: showCreate || showSettings ? backendGap : 0,
+                          ),
+                          child: SizedBox(
+                            key: const Key('header_backend_badge'),
+                            width: backendWidth,
+                            height: 48,
+                            child: Tooltip(
+                              message: htpActive!
+                                  ? s.npuActiveTooltip
+                                  : s.cpuActiveTooltip,
+                              triggerMode: TooltipTriggerMode.tap,
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      PlayerIcon(
+                                        htpActive!
+                                            ? PlayerSymbol.npu
+                                            : PlayerSymbol.cpu,
+                                        size: 13.5,
+                                        color:
+                                            (htpActive!
+                                                    ? palette.accent
+                                                    : palette.inkSecondary)
+                                                .withValues(alpha: 0.92),
+                                      ),
+                                      const SizedBox(width: 2.5),
+                                      Text(
+                                        htpActive! ? 'NPU' : 'CPU',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w500,
+                                          letterSpacing: 0.3,
+                                          color:
+                                              (htpActive!
+                                                      ? palette.accent
+                                                      : palette.inkSecondary)
+                                                  .withValues(alpha: 0.92),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                  if (showCreate || showSettings)
-                    const SizedBox(width: backendGap),
-                ],
+                ),
                 if (showCreate)
                   IconButton(
                     key: const Key('header_create_role_btn'),

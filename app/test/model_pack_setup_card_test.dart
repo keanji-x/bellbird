@@ -1,11 +1,11 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/main.dart';
-import 'package:qwen_voice/models/model_guide_info.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
-import 'package:qwen_voice/services/tts_platform_channel.dart';
+import 'package:bellbird/main.dart';
+import 'package:bellbird/models/model_guide_info.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/services/tts_platform_channel.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -104,7 +104,7 @@ void main() {
         deviceModelGuideInfo: _sd8EliteGuide,
       );
 
-      await tester.pumpWidget(QwenVoiceApp(bridge: fake));
+      await tester.pumpWidget(BellbirdApp(bridge: fake));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
@@ -155,9 +155,10 @@ void main() {
       expect(find.text('仍未检测到可用模型包，请确认已完成安装'), findsOneWidget);
 
       // 5. After installing Model Pack, Recheck re-initializes and dismisses the card.
+      fake.voices = FakeVoicePlatformBridge.sampleSpeakers();
       fake.engineStatus = const EngineStatus(
         ready: true,
-        modelName: 'voxcpm2.qtts',
+        modelName: 'model.qtts',
         htpActive: true,
       );
       await tester.tap(find.byKey(const Key('model_guide_recheck_btn')));
@@ -191,7 +192,7 @@ void main() {
         deviceModelGuideInfo: _sd8Gen3TabletGuide,
       );
 
-      await tester.pumpWidget(QwenVoiceApp(bridge: fake));
+      await tester.pumpWidget(BellbirdApp(bridge: fake));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
@@ -240,7 +241,7 @@ void main() {
           deviceModelGuideInfo: _unknownSocGuide,
         );
         await tester.pumpWidget(
-          QwenVoiceApp(key: ValueKey('unknown_${locale.languageCode}'), bridge: fake),
+          BellbirdApp(key: ValueKey('unknown_${locale.languageCode}'), bridge: fake),
         );
         await tester.pumpAndSettle();
 
