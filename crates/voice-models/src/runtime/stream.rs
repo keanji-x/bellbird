@@ -1,6 +1,7 @@
 //! Admission, producer backpressure and pull-stream terminal state shared by both models.
 use super::buffering::{duration, BufferState, Buffering};
 use crate::PcmStream;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -64,6 +65,7 @@ pub(crate) enum StreamItem {
 /// Bytes ready inside Rust, including the partially consumed block. Android's
 /// playback position is unknown. Permit one oversized block on an empty queue.
 pub(crate) struct PcmBudget {
+    rate: NonZeroU32,
     state: std::sync::Mutex<BudgetState>,
     changed: std::sync::Condvar,
 }
@@ -78,7 +80,14 @@ struct BudgetState {
 
 impl Default for PcmBudget {
     fn default() -> Self {
+        Self::new(NonZeroU32::new(voice_contract::AUDIO_SAMPLE_RATE).unwrap())
+    }
+}
+
+impl PcmBudget {
+    fn new(rate: NonZeroU32) -> Self {
         Self {
+            rate,
             state: std::sync::Mutex::new(BudgetState {
                 bytes: 0,
                 paused: false,
@@ -88,9 +97,7 @@ impl Default for PcmBudget {
             changed: std::sync::Condvar::new(),
         }
     }
-}
 
-impl PcmBudget {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, BudgetState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -102,11 +109,11 @@ impl PcmBudget {
                 return Err(TtsError::Cancelled);
             }
             let state = BufferState {
-                queued: duration(q.bytes),
-                incoming: duration(n),
+                queued: duration(q.bytes, self.rate),
+                incoming: duration(n, self.rate),
                 paused: q.paused,
             };
-            let fits = duration(q.bytes.saturating_add(n)) <= q.config.capacity;
+            let fits = duration(q.bytes.saturating_add(n), self.rate) <= q.config.capacity;
             // A faulty custom policy must not poison the lock or unwind through FFI.
             let wait = q.bytes != 0
                 && (!fits
@@ -148,7 +155,7 @@ impl PcmBudget {
         let mut q = self.lock_state();
         // A producer blocked on either limit needs the reader to make progress.
         // A finished worker may have queued a short utterance, error or no Done.
-        while duration(q.bytes) < q.config.startup
+        while duration(q.bytes, self.rate) < q.config.startup
             && !q.paused
             && !q.release_start
             && !cancel.is_cancelled()
@@ -170,10 +177,11 @@ pub(crate) struct StreamSender {
 }
 
 impl StreamSender {
-    pub(crate) fn new(tx: SyncSender<StreamItem>) -> Self {
+    pub(crate) fn new(tx: SyncSender<StreamItem>, output_hz: u32) -> Self {
+        let rate = NonZeroU32::new(output_hz).expect("PCM output rate must be nonzero");
         Self {
             tx,
-            budget: Arc::default(),
+            budget: Arc::new(PcmBudget::new(rate)),
         }
     }
 
@@ -494,7 +502,7 @@ mod tests {
         run: impl FnOnce(StreamSender, CancelToken) + Send + 'static,
     ) -> WorkerPcmStream {
         let (tx, rx) = mpsc::sync_channel(slots);
-        let tx = StreamSender::new(tx);
+        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE);
         let budget = tx.budget();
         let cancel = CancelToken::new();
         let token = cancel.clone();
@@ -512,7 +520,8 @@ mod tests {
                 tx.send(StreamItem::PcmBytes(block), &token).unwrap();
             }
             tx.send(StreamItem::Done, &token).unwrap();
-        }).observed(obs.clone());
+        })
+        .observed(obs.clone());
         for expected in [0, 0, 1] {
             stream.read_pcm_into(&mut [0; 2]).unwrap().unwrap();
             assert_eq!(obs.update(|s| s.boundary), expected);
@@ -649,19 +658,33 @@ mod tests {
     #[test]
     fn watermark_waits_for_low_while_fixed_resumes_as_soon_as_it_fits() {
         use crate::runtime::buffering::FixedBudget;
+        check_watermarks(24_000);
+        check_watermarks(44_100);
+        check_watermarks(48_000);
+        assert!(
+            Buffering::new(Duration::from_secs(5), Duration::from_secs(3), FixedBudget).is_err()
+        );
+        let imm = Buffering::immediate();
+        assert_eq!(imm.startup, Duration::ZERO);
+        assert_eq!(imm.capacity, Duration::from_secs(10));
+    }
+
+    fn check_watermarks(hz: u32) {
+        use crate::runtime::buffering::FixedBudget;
+        let second = hz as usize * AUDIO_BYTES_PER_SAMPLE;
         for hysteresis in [true, false] {
-            let b = Arc::new(PcmBudget::default());
+            let b = Arc::new(PcmBudget::new(NonZeroU32::new(hz).unwrap()));
             b.state.lock().unwrap().config = if hysteresis {
                 Buffering::audiobook()
             } else {
                 Buffering::new(Duration::ZERO, Duration::from_secs(15), FixedBudget).unwrap()
             };
             let cancel = CancelToken::new();
-            b.reserve(15 * 48_000, &cancel).unwrap();
+            b.reserve(15 * second, &cancel).unwrap();
             let worker = b.clone();
             let (send, recv) = mpsc::channel();
             let join =
-                std::thread::spawn(move || send.send(worker.reserve(48_000, &cancel)).unwrap());
+                std::thread::spawn(move || send.send(worker.reserve(second, &cancel)).unwrap());
             let q = b.state.lock().unwrap();
             let (q, _) = b
                 .changed
@@ -669,22 +692,16 @@ mod tests {
                 .unwrap();
             assert!(q.paused);
             drop(q);
-            b.release(48_000);
+            b.release(second);
             if hysteresis {
                 assert_eq!(
                     recv.recv_timeout(Duration::from_millis(30)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
-                b.release(9 * 48_000);
+                b.release(9 * second);
             }
             assert_eq!(recv.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
             join.join().unwrap();
         }
-        assert!(
-            Buffering::new(Duration::from_secs(5), Duration::from_secs(3), FixedBudget).is_err()
-        );
-        let imm = Buffering::immediate();
-        assert_eq!(imm.startup, Duration::ZERO);
-        assert_eq!(imm.capacity, Duration::from_secs(10));
     }
 }

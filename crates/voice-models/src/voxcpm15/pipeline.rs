@@ -2233,7 +2233,7 @@ impl VoxCpm15Pipeline {
         };
         let permit = WorkerPermit::acquire_with_cap(&status, max_concurrent)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
-        let tx = StreamSender::new(tx);
+        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE);
         let budget = tx.budget();
 
         let observation = observation::Observation::default();
