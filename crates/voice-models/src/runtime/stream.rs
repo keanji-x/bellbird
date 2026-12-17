@@ -19,7 +19,10 @@ impl WorkerPermit {
         Self::acquire_with_cap(status, 2)
     }
 
-    pub(crate) fn acquire_with_cap(status: &AtomicU8, max_concurrent: usize) -> Result<Self, TtsError> {
+    pub(crate) fn acquire_with_cap(
+        status: &AtomicU8,
+        max_concurrent: usize,
+    ) -> Result<Self, TtsError> {
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
         Self::reserve(
             &ACTIVE,
@@ -78,6 +81,7 @@ struct BudgetState {
     config: Buffering,
 }
 
+#[cfg(test)]
 impl Default for PcmBudget {
     fn default() -> Self {
         Self::new(NonZeroU32::new(voice_contract::AUDIO_SAMPLE_RATE).unwrap())
@@ -177,12 +181,13 @@ pub(crate) struct StreamSender {
 }
 
 impl StreamSender {
-    pub(crate) fn new(tx: SyncSender<StreamItem>, output_hz: u32) -> Self {
-        let rate = NonZeroU32::new(output_hz).expect("PCM output rate must be nonzero");
-        Self {
+    pub(crate) fn new(tx: SyncSender<StreamItem>, output_hz: u32) -> Result<Self, TtsError> {
+        let rate = NonZeroU32::new(output_hz)
+            .ok_or_else(|| TtsError::InvalidArgument("zero PCM output rate".into()))?;
+        Ok(Self {
             tx,
             budget: Arc::new(PcmBudget::new(rate)),
-        }
+        })
     }
 
     pub(crate) fn budget(&self) -> Arc<PcmBudget> {
@@ -244,9 +249,10 @@ impl WorkerPcmStream {
         rx: Receiver<StreamItem>,
         cancel: CancelToken,
         worker: JoinHandle<()>,
+        budget: Arc<PcmBudget>,
     ) -> Self {
         Self {
-            budget: Arc::default(),
+            budget,
             rx: Some(rx),
             cancel,
             pending: Vec::new(),
@@ -256,11 +262,6 @@ impl WorkerPcmStream {
             state: ReadState::Data,
             worker: Some(worker),
         }
-    }
-
-    pub(crate) fn with_budget(mut self, budget: Arc<PcmBudget>) -> Self {
-        self.budget = budget;
-        self
     }
 
     pub(crate) fn observed(mut self, obs: crate::observation::Observation) -> Self {
@@ -386,6 +387,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     #[test]
+    fn stream_rejects_zero_output_rate() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        assert!(matches!(
+            StreamSender::new(tx, 0),
+            Err(TtsError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
     fn byte_budget_allows_large_first_chunk_and_unblocks_on_cancel() {
         let budget = Arc::new(PcmBudget::default());
         let token = CancelToken::new();
@@ -439,7 +449,7 @@ mod tests {
                     Err(TtsError::Cancelled)
                 );
             });
-            let stream = WorkerPcmStream::new(rx, token.clone(), worker);
+            let stream = WorkerPcmStream::new(rx, token.clone(), worker, Arc::default());
             ready_rx.recv().unwrap();
             let (done_tx, done_rx) = mpsc::channel();
             let dropper = std::thread::spawn(move || {
@@ -461,7 +471,8 @@ mod tests {
         let error = TtsError::Internal("decoder failed".into());
         tx.send(StreamItem::PcmBytes(vec![1, 2, 3, 4])).unwrap();
         tx.send(StreamItem::Error(error.clone())).unwrap();
-        let mut stream = WorkerPcmStream::new(rx, token.clone(), std::thread::spawn(|| {}));
+        let mut stream =
+            WorkerPcmStream::new(rx, token.clone(), std::thread::spawn(|| {}), Arc::default());
         let mut buf = [0; 3];
         for pair in [[1, 2], [3, 4]] {
             assert_eq!(
@@ -485,8 +496,12 @@ mod tests {
                 tx.send(StreamItem::Done).unwrap();
             }
             drop(tx);
-            let mut stream =
-                WorkerPcmStream::new(rx, CancelToken::new(), std::thread::spawn(|| {}));
+            let mut stream = WorkerPcmStream::new(
+                rx,
+                CancelToken::new(),
+                std::thread::spawn(|| {}),
+                Arc::default(),
+            );
             let result = stream.read_pcm_into(&mut [0; 2]);
             if done {
                 assert_eq!(result, Ok(None));
@@ -502,12 +517,12 @@ mod tests {
         run: impl FnOnce(StreamSender, CancelToken) + Send + 'static,
     ) -> WorkerPcmStream {
         let (tx, rx) = mpsc::sync_channel(slots);
-        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE);
+        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE).unwrap();
         let budget = tx.budget();
         let cancel = CancelToken::new();
         let token = cancel.clone();
         let worker = std::thread::spawn(move || run(tx, token));
-        let mut stream = WorkerPcmStream::new(rx, cancel, worker).with_budget(budget);
+        let mut stream = WorkerPcmStream::new(rx, cancel, worker, budget);
         stream.configure_buffering(config).unwrap();
         stream
     }

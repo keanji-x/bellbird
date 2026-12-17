@@ -395,7 +395,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
         let permit = WorkerPermit::acquire(&status)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
-        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE);
+        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE)?;
         let budget = tx.budget();
         let worker_cancel = cancel.clone();
         let text = req.text;
@@ -432,7 +432,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .map_err(|e| TtsError::Internal(format!("failed to spawn synthesis worker: {e}")))?;
 
         Ok(Box::new(
-            WorkerPcmStream::new(rx, cancel, worker).with_budget(budget),
+            WorkerPcmStream::new(rx, cancel, worker, budget),
         ))
     }
 }

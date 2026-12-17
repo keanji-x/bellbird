@@ -127,12 +127,16 @@ fn final_partial_hop_keeps_exact_sample_count() {
 #[test]
 fn analysis_clock_tracks_pcm_rate_across_chunks() {
     for rate in [24_000, 44_100, 48_000] {
-        let mut c = ItemAlignmentCollector::new(plan(1), rate).unwrap();
+        let mut c = ItemAlignmentCollector::new(plan(2), rate).unwrap();
         for bytes in voiced_pcm(rate as usize + 1).chunks(254) {
             c.feed_pcm16_le(bytes);
         }
         assert_eq!(c.odf.len(), 100);
-        assert_eq!(c.finish(|| false)[0].end_frame as usize, rate as usize + 1);
+        let tokens = c.finish(|| false);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].end_frame, tokens[1].start_frame);
+        assert_eq!(tokens[0].end_frame as u32 % (rate / 100), 0);
+        assert_eq!(tokens[1].end_frame as u32, rate + 1);
     }
     for rate in [0, 7_900, 22_050, u32::MAX] {
         assert!(ItemAlignmentCollector::new(plan(1), rate).is_none());
