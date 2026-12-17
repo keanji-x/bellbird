@@ -36,3 +36,16 @@ two-lane graph saved 44.03% locally but only 0.26% over an eighteen-item
 run. These results have different baselines. Neither measures battery
 savings. Keep GPU decoding, wider queues, reduced diffusion steps and
 stop-threshold changes out of this series.
+
+## Native output check
+
+Run `voice-cli stream-sim --qtts <model.qtts> --native-rate --out native.wav`
+and repeat without `--native-rate` for the public-format baseline. Compare
+the reported `output_hz` with the WAV header and compute duration from
+sample frames divided by that rate. The simulated pull size is 200 ms
+in either mode. No Android playback or energy measurement is implied.
+
+VoxCPM selects the decoder rate before opening streams. A matching rate
+borrows each decoder chunk without filtering or allocating a second copy.
+Silence trimming, speed adjustment and PCM16 conversion still run. Qwen
+already outputs 24 kHz. Public C clients continue to receive 24 kHz.

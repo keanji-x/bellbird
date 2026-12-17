@@ -291,11 +291,10 @@ const _: fn() = || {
     assert_send_sync::<PreparedVox>();
 };
 
-/// Production `VoxCPM 1.5` pipeline implementing the unified `VoicePipeline` trait.
-///
-/// Serves the frozen `24 kHz` `voice-contract` C-ABI via stateful `44.1 kHz -> 24 kHz`
-/// windowed-sinc resampling while running AR+LocDiT on Perf cores and causal AudioVAE on Prime cores.
+/// VoxCPM 1.5 and 2 stream mono PCM16. The public C contract uses 24 kHz.
+/// Consumers that query the final rate may select native output before synthesis.
 pub struct VoxCpm15Pipeline {
+    output_hz: u32,
     decoder_factory: Option<DecoderFactory<[f32]>>,
     prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
     npu_only: bool,
@@ -320,6 +319,13 @@ pub struct VoxCpm15Pipeline {
 }
 
 impl VoxCpm15Pipeline {
+    /// Select decoder-rate PCM before sharing the pipeline with stream workers.
+    #[must_use]
+    pub fn with_native_output(mut self) -> Self {
+        self.output_hz = self.load_stats.dims.sample_rate;
+        self
+    }
+
     /// Replace AudioVAE for new Rust streams. Input is time-major latent vectors.
     /// Return native-rate mono samples before resampling or time scaling.
     pub fn with_decoder_factory(mut self, factory: DecoderFactory<[f32]>) -> Self {
@@ -461,6 +467,7 @@ impl VoxCpm15Pipeline {
         };
 
         Ok(Self {
+            output_hz: AUDIO_SAMPLE_RATE,
             decoder_factory: None,
             prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
             npu_only,
@@ -2233,7 +2240,8 @@ impl VoxCpm15Pipeline {
         };
         let permit = WorkerPermit::acquire_with_cap(&status, max_concurrent)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
-        let tx = StreamSender::new(tx, voice_contract::AUDIO_SAMPLE_RATE)?;
+        let output_hz = self.output_hz;
+        let tx = StreamSender::new(tx, output_hz)?;
         let budget = tx.budget();
 
         let observation = observation::Observation::default();
@@ -2487,9 +2495,9 @@ impl VoxCpm15Pipeline {
                         let mut sonic = StageTimer::new(Stage::Sonic, "cpu");
                         let mut send = StageTimer::new(Stage::PcmSend, "cpu");
                         let mut resampler =
-                            StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                        let mut trimmer = StreamingSilenceTrimmer::new(AUDIO_SAMPLE_RATE as usize);
-                        let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                            StreamingResampler::new(native_sr, output_hz);
+                        let mut trimmer = StreamingSilenceTrimmer::new(output_hz as usize);
+                        let mut scaler = SonicStreamScaler::new(output_hz as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut active_gain_db = 0.0f32;
                         let mut emitted_first = false;
@@ -2497,13 +2505,13 @@ impl VoxCpm15Pipeline {
                         let mut batch_buf: Vec<f32> = Vec::new();
 
                         let mut first_send = true;
-                        let mut emit_24k = |samples_24k: &[f32], gain_db: f32| -> bool {
-                            if samples_24k.is_empty() {
+                        let mut emit_pcm = |samples: &[f32], gain_db: f32| -> bool {
+                            if samples.is_empty() {
                                 return true;
                             }
                             let mut bytes =
-                                vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
-                            let n = f32_to_pcm16_le_with_gain_limit(samples_24k, gain_db, &mut bytes);
+                                vec![0u8; samples.len() * AUDIO_BYTES_PER_SAMPLE];
+                            let n = f32_to_pcm16_le_with_gain_limit(samples, gain_db, &mut bytes);
                             bytes.truncate(n);
                             if first_send {
                                 first_send = false;
@@ -2525,10 +2533,10 @@ impl VoxCpm15Pipeline {
                              scaler: &mut SonicStreamScaler,
                              sonic: &mut StageTimer,
                              gain_db: f32,
-                             emit_24k: &mut dyn FnMut(&[f32], f32) -> bool|
+                             emit_pcm: &mut dyn FnMut(&[f32], f32) -> bool|
                              -> bool {
-                                let tail_24k = resample.measure(|| resampler.push(&[], true));
-                                let mut trimmed_tail = trimmer.push(&tail_24k);
+                                let tail = resample.measure(|| resampler.convert(&[], true));
+                                let mut trimmed_tail = trimmer.push(&tail);
                                 trimmed_tail.extend_from_slice(&trimmer.flush());
                                 let out_tail = if use_rate {
                                     let mut s = sonic.measure(|| scaler.push(&trimmed_tail, speech_rate));
@@ -2537,7 +2545,7 @@ impl VoxCpm15Pipeline {
                                 } else {
                                     trimmed_tail
                                 };
-                                emit_24k(&out_tail, gain_db)
+                                emit_pcm(&out_tail, gain_db)
                             };
 
                         while let Ok(msg) = patch_rx.recv() {
@@ -2604,15 +2612,15 @@ impl VoxCpm15Pipeline {
                                     let ms = begin.elapsed().as_secs_f64() * 1000.;
                                     voc_trace.update(|s| s.vae += ms);
                                     drop(phase);
-                                    let pcm_44k = decoded?;
-                                    let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
-                                    let trimmed_24k = trimmer.push(&pcm_24k);
-                                    let out_24k = if use_rate {
-                                        sonic.measure(|| scaler.push(&trimmed_24k, speech_rate))
+                                    let pcm_native = decoded?;
+                                    let pcm = resample.measure(|| resampler.convert(&pcm_native, false));
+                                    let trimmed = trimmer.push(&pcm);
+                                    let scaled = if use_rate {
+                                        sonic.measure(|| scaler.push(&trimmed, speech_rate))
                                     } else {
-                                        trimmed_24k
+                                        trimmed
                                     };
-                                    if !emit_24k(&out_24k, active_gain_db) {
+                                    if !emit_pcm(&scaled, active_gain_db) {
                                         return Err(TtsError::Cancelled);
                                     }
                                     emitted_first = true;
@@ -2621,7 +2629,7 @@ impl VoxCpm15Pipeline {
                             if let Some((pause_ms, scale_rate)) = break_pause {
                                 let clamped_ms = (pause_ms as usize).min(1500);
                                 let scaled_ms = scale_pause_ms(clamped_ms, scale_rate);
-                                let pause_samples = (AUDIO_SAMPLE_RATE as usize * scaled_ms) / 1000;
+                                let pause_samples = (output_hz as usize * scaled_ms) / 1000;
                                 let silence = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
                                 if !flush_tail(
                                     &mut resampler,
@@ -2630,7 +2638,7 @@ impl VoxCpm15Pipeline {
                                     &mut scaler,
                                     &mut sonic,
                                     active_gain_db,
-                                    &mut emit_24k,
+                                    &mut emit_pcm,
                                 ) || (!silence.is_empty()
                                     && !send_item_cancellable(
                                         &tx_voc,
@@ -2658,7 +2666,7 @@ impl VoxCpm15Pipeline {
                             &mut scaler,
                             &mut sonic,
                             active_gain_db,
-                            &mut emit_24k,
+                            &mut emit_pcm,
                         );
                         voc_trace.update(|s| s.total = Some(started.elapsed().as_secs_f64() * 1000.));
                         // Extra decode is confined to explicit public checks, after the last
@@ -3030,6 +3038,10 @@ impl VoxCpm15Pipeline {
 }
 
 impl VoicePipeline for VoxCpm15Pipeline {
+    fn output_sample_rate(&self) -> u32 {
+        self.output_hz
+    }
+
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
         if !self.load_stats.dims.is_v2 {
             return Err(TtsError::InvalidModel("self-check requires VoxCPM2".into()));
@@ -3534,6 +3546,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn crate::BatchPcmStream>, TtsError> {
+        let output_hz = self.output_hz;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -3793,24 +3806,24 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             Stage::AudioVae,
                         )?;
                         let mut resampler =
-                            StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                        let mut trimmer = StreamingSilenceTrimmer::new(AUDIO_SAMPLE_RATE as usize);
-                        let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                            StreamingResampler::new(native_sr, output_hz);
+                        let mut trimmer = StreamingSilenceTrimmer::new(output_hz as usize);
+                        let mut scaler = SonicStreamScaler::new(output_hz as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut batch_buf: Vec<f32> = Vec::new();
                         let mut emitted_any = false;
 
                         let emit_bytes = |sentence_idx: usize,
-                                          samples_24k: &[f32],
+                                          samples: &[f32],
                                           sentence_done: bool|
                          -> bool {
-                            if samples_24k.is_empty() && !sentence_done {
+                            if samples.is_empty() && !sentence_done {
                                 return true;
                             }
                             let mut bytes =
-                                vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
-                            if !samples_24k.is_empty() {
-                                let n = f32_to_pcm16_le_with_gain_limit(samples_24k, 0.0, &mut bytes);
+                                vec![0u8; samples.len() * AUDIO_BYTES_PER_SAMPLE];
+                            if !samples.is_empty() {
+                                let n = f32_to_pcm16_le_with_gain_limit(samples, 0.0, &mut bytes);
                                 bytes.truncate(n);
                             }
                             send_batch_cancellable(
@@ -3831,8 +3844,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                              trimmer: &mut StreamingSilenceTrimmer,
                                              scaler: &mut SonicStreamScaler|
                          -> Result<(), TtsError> {
-                            let tail_24k = resampler.push(&[], true);
-                            let mut trimmed_tail = trimmer.push(&tail_24k);
+                            let tail = resampler.convert(&[], true);
+                            let mut trimmed_tail = trimmer.push(&tail);
                             trimmed_tail.extend_from_slice(&trimmer.flush());
                             let out_tail = if use_rate {
                                 let mut s = scaler.push(&trimmed_tail, speech_rate);
@@ -3922,14 +3935,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         &voc_pool,
                                         &cancel_voc,
                                     )?;
-                                    let pcm_24k = resampler.push(&pcm_native, false);
-                                    let trimmed_24k = trimmer.push(&pcm_24k);
-                                    let out_24k = if use_rate {
-                                        scaler.push(&trimmed_24k, speech_rate)
+                                    let pcm = resampler.convert(&pcm_native, false);
+                                    let trimmed = trimmer.push(&pcm);
+                                    let scaled = if use_rate {
+                                        scaler.push(&trimmed, speech_rate)
                                     } else {
-                                        trimmed_24k
+                                        trimmed
                                     };
-                                    if !emit_bytes(sentence_idx, &out_24k, false) {
+                                    if !emit_bytes(sentence_idx, &scaled, false) {
                                         return Err(TtsError::Cancelled);
                                     }
                                     emitted_any = true;

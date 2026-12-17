@@ -334,9 +334,11 @@ impl VoxCpm15Dims {
         let sample_rate = vae["out_sample_rate"]
             .as_u64()
             .or_else(|| vae["sample_rate"].as_u64())
-            .map(|v| v as u32)
-            .unwrap_or(container.metadata.sample_rate)
-            .max(16_000);
+            .unwrap_or(u64::from(container.metadata.sample_rate));
+        if !(16_000..=192_000).contains(&sample_rate) {
+            return Err(TtsError::InvalidModel(format!("invalid decoder sample rate: {sample_rate}")));
+        }
+        let sample_rate = sample_rate as u32;
         let encode_sample_rate = vae["sample_rate"]
             .as_u64()
             .map(|v| v as u32)

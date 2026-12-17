@@ -72,6 +72,11 @@ pub trait VoicePipeline: Send + Sync {
         Err(TtsError::InvalidModel("self-check unsupported".into()))
     }
 
+    /// Rate of the final mono PCM delivered by single and batch streams.
+    fn output_sample_rate(&self) -> u32 {
+        voice_contract::AUDIO_SAMPLE_RATE
+    }
+
     fn pipeline_name(&self) -> &'static str;
     fn list_voices(&self) -> Vec<VoiceInfo>;
 

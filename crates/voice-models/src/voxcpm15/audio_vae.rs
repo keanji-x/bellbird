@@ -1505,17 +1505,19 @@ impl StreamingResampler {
 
     /// Push a chunk of input samples and emit resampled output samples.
     pub fn push(&mut self, input: &[f32], is_final: bool) -> Vec<f32> {
+        self.convert(input, is_final).into_owned()
+    }
+
+    /// Borrow decoder samples when the consumer accepts the native rate.
+    pub(super) fn convert<'a>(&mut self, input: &'a [f32], is_final: bool) -> std::borrow::Cow<'a, [f32]> {
         if self.in_rate_u32 == 0 || self.out_rate_u32 == 0 {
             if is_final {
                 self.reset();
             }
-            return Vec::new();
+            return std::borrow::Cow::Borrowed(&[]);
         }
         if self.in_rate_u32 == self.out_rate_u32 {
-            if is_final {
-                self.reset();
-            }
-            return input.to_vec();
+            return std::borrow::Cow::Borrowed(input);
         }
         self.history.extend_from_slice(input);
         let len = self.history.len();
@@ -1523,7 +1525,7 @@ impl StreamingResampler {
             if is_final {
                 self.reset();
             }
-            return Vec::new();
+            return std::borrow::Cow::Borrowed(&[]);
         }
 
         let safe_end_idx = if is_final {
@@ -1535,7 +1537,7 @@ impl StreamingResampler {
             if is_final {
                 self.reset();
             }
-            return Vec::new();
+            return std::borrow::Cow::Borrowed(&[]);
         }
 
         let remaining = safe_end_idx - self.sample_idx;
@@ -1587,7 +1589,7 @@ impl StreamingResampler {
         if is_final {
             self.reset();
         }
-        out
+        out.into()
     }
 }
 
@@ -1675,6 +1677,20 @@ mod tests {
         let mut bytes = [0u8; 2];
         voice_hal::f32_to_pcm16_le(&[sample], &mut bytes);
         i16::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn native_chunks_borrow_decoder_storage_and_leave_no_tail() {
+        let samples = [0.25, -0.75, 0.0, 0.5, 0.125];
+        for hz in [44_100, 48_000] {
+            let mut rs = StreamingResampler::new(hz, hz);
+            for chunk in samples.chunks(2) {
+                let output = rs.convert(chunk, false);
+                assert!(std::ptr::eq(output.as_ref(), chunk));
+            }
+            assert!(rs.convert(&[], true).is_empty());
+            assert_eq!(rs.convert(&samples, true).as_ref(), samples);
+        }
     }
 
     #[test]

@@ -91,7 +91,7 @@ fn main() {
             eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
             eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--batch-size 1|2|4] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
-            eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
+            eprintln!("  voice-cli stream-sim [--native-rate] --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
             std::process::exit(2);
         }
     }
@@ -625,7 +625,7 @@ fn read_peak_rss_mb() -> f64 {
     0.0
 }
 
-/// Write mono 24 kHz 16-bit PCM standard RIFF WAV file.
+/// Write mono 16-bit PCM standard RIFF WAV file.
 fn write_wav_pcm16_mono(path: &Path, sample_rate: u32, samples: &[f32]) -> std::io::Result<()> {
     let num_channels: u16 = 1;
     let bits_per_sample: u16 = 16;
@@ -1540,7 +1540,7 @@ fn run_stress(args: &[String]) {
 }
 
 /// Real-time Android `AudioTrack` streaming continuity simulator exercising the EXACT production
-/// 6-API pipeline (`init_engine` -> `synthesize_stream` -> `read_pcm_into` in 9600-byte 200ms chunks).
+/// 6-API pipeline (`init_engine` -> `synthesize_stream` -> `read_pcm_into` in 200 ms chunks).
 ///
 /// Tracks `TTFA`, `underrun_count`, `total_stall_ms`, `max_stall_ms`, and E2E `RTF` across one or
 /// more consecutive synthesis calls (to verify warm Prefix KV / VoxCPM voice-lock persistence!).
@@ -1582,10 +1582,15 @@ fn run_stream_sim(args: &[String]) {
             Qwen3TtsPipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
                 .expect("init Qwen3TtsPipeline"),
         ),
-        ModelArch::VoxCpm15 => Box::new(
-            VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
-                .expect("init VoxCpm15Pipeline"),
-        ),
+        ModelArch::VoxCpm15 => {
+            let vox = VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
+                .expect("init VoxCpm15Pipeline");
+            Box::new(if args.iter().any(|arg| arg == "--native-rate") {
+                vox.with_native_output()
+            } else {
+                vox
+            })
+        }
         ModelArch::ProsodyLm => {
             eprintln!("QTTS model is a prosody_lm director model, not a TTS engine");
             std::process::exit(2);
@@ -1622,7 +1627,9 @@ fn run_stream_sim(args: &[String]) {
     }
 
     let mut all_pcm_f32: Vec<f32> = Vec::new();
-    let bytes_per_sec = (AUDIO_SAMPLE_RATE as f64) * (AUDIO_BYTES_PER_SAMPLE as f64);
+    let output_hz = pipeline.output_sample_rate();
+    println!("  output_hz={output_hz}");
+    let bytes_per_sec = (output_hz as f64) * (AUDIO_BYTES_PER_SAMPLE as f64);
 
     for r in 0..rounds {
         let text = text_arg
@@ -1654,7 +1661,7 @@ fn run_stream_sim(args: &[String]) {
                 .expect("configure stream buffering");
         }
 
-        let mut buf = vec![0u8; 9600]; // Exact 200ms DirectByteBuffer chunk size from Bellbird!
+        let mut buf = vec![0u8; output_hz as usize / 5 * AUDIO_BYTES_PER_SAMPLE];
         let mut ttfa_ms: Option<f64> = None;
         let mut play_origin: Option<Instant> = None;
         let mut playhead_end_sec = 0.0f64;
@@ -1732,14 +1739,14 @@ fn run_stream_sim(args: &[String]) {
             read_vm_rss_mb(),
         );
         if out_wav.is_some() && r + 1 < rounds {
-            all_pcm_f32.resize(all_pcm_f32.len() + (AUDIO_SAMPLE_RATE as usize * 350) / 1000, 0.0);
+            all_pcm_f32.resize(all_pcm_f32.len() + (output_hz as usize * 350) / 1000, 0.0);
         }
     }
 
     if let Some(wav_path) = out_wav {
-        write_wav_pcm16_mono(&wav_path, AUDIO_SAMPLE_RATE, &all_pcm_f32)
+        write_wav_pcm16_mono(&wav_path, output_hz, &all_pcm_f32)
             .expect("write stream-sim WAV");
-        println!("  Saved streamed 24kHz WAV -> {}", wav_path.display());
+        println!("  Saved streamed {output_hz} Hz WAV -> {}", wav_path.display());
     }
 }
 
