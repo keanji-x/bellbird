@@ -1,5 +1,5 @@
 //! Vox streaming orchestration. AR and AudioVAE own independent thread pools.
-//! The bounded patch channel preserves ordering across sentence boundaries.
+//! Decoder histories are per segment. PCM leaves in caller order.
 use std::path::PathBuf;
 
 use super::audio_vae_encoder::AudioVaeEncoder;
@@ -3797,22 +3797,18 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     let audio_vae = &eng.audio_vae;
                     let factory = decoder_factory.as_ref();
 
+                    let segments = &batch_plan.segments;
+                    let total_owners = sentences.len();
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
                         let _ = voc_pool.pin_caller_slot();
-                        let mut decoder = DecoderSession::new(
-                            factory,
-                            || Box::new(AudioVaeStage::new(audio_vae)),
-                            audio_vae.hop_length,
-                            Stage::AudioVae,
-                        )?;
+                        let mut decoders: [Option<DecoderSession<'_, [f32]>>; 4] = std::array::from_fn(|_| None);
+                        // Injected backends may only support one session.
+                        let ahead_limit = if factory.is_none() { native_sr as usize * 8 } else { 0 };
                         let mut resampler =
                             StreamingResampler::new(native_sr, output_hz);
                         let mut trimmer = StreamingSilenceTrimmer::new(output_hz as usize);
                         let mut scaler = SonicStreamScaler::new(output_hz as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
-                        let mut batch_buf: Vec<f32> = Vec::new();
-                        let mut emitted_any = false;
-
                         let emit_bytes = |sentence_idx: usize,
                                           samples: &[f32],
                                           sentence_done: bool|
@@ -3837,198 +3833,91 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             )
                         };
 
-                        let flush_segment = |sentence_idx: usize,
-                                             sentence_done: bool,
-                                             decoder: &mut DecoderSession<'_, [f32]>,
-                                             resampler: &mut StreamingResampler,
-                                             trimmer: &mut StreamingSilenceTrimmer,
-                                             scaler: &mut SonicStreamScaler|
-                         -> Result<(), TtsError> {
-                            let tail = resampler.convert(&[], true);
-                            let mut trimmed_tail = trimmer.push(&tail);
-                            trimmed_tail.extend_from_slice(&trimmer.flush());
-                            let out_tail = if use_rate {
-                                let mut s = scaler.push(&trimmed_tail, speech_rate);
-                                s.extend_from_slice(&scaler.flush(speech_rate));
-                                s
-                            } else {
-                                trimmed_tail
-                            };
-                            if !emit_bytes(sentence_idx, &out_tail, sentence_done) {
-                                return Err(TtsError::Cancelled);
-                            }
-                            if sentence_done {
-                                crate::diagnostics::log(|| format!("decoder finished owner={sentence_idx}"));
-                            }
-                            decoder.reset();
-                            resampler.reset();
-                            trimmer.reset();
-                            scaler.reset();
-                            Ok(())
-                        };
-
-                        // Clean 1-slot peek loop guarantees decoder/resampler/trimmer/scaler are
-                        // ALWAYS reset across every segment/sentence boundary.
-                        let mut peeked: Option<super::BatchPatchEvent> = None;
-                        loop {
-                            let ev = match peeked.take() {
-                                Some(ev) => ev,
-                                None => match patch_rx.recv() {
-                                    Ok(ev) => ev,
-                                    Err(_) => break,
-                                },
-                            };
-                            if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
-                                return Err(TtsError::Cancelled);
-                            }
-                            match ev {
-                                super::BatchPatchEvent::SegmentBreak { sentence_idx } => {
-                                    flush_segment(
-                                        sentence_idx,
-                                        false,
-                                        &mut decoder,
-                                        &mut resampler,
-                                        &mut trimmer,
-                                        &mut scaler,
-                                    )?;
+                        let mut next_owner = 0;
+                        batch_decode::run(
+                            patch_rx,
+                            segments.len(),
+                            &cancel_voc,
+                            ahead_limit,
+                            |slot, start, input, patches| {
+                                if failed_voc.load(Ordering::Acquire) {
+                                    return Err(TtsError::Cancelled);
                                 }
-                                super::BatchPatchEvent::SentenceEnd { sentence_idx } => {
-                                    flush_segment(
-                                        sentence_idx,
-                                        true,
-                                        &mut decoder,
-                                        &mut resampler,
-                                        &mut trimmer,
-                                        &mut scaler,
-                                    )?;
-                                }
-                                super::BatchPatchEvent::Patch {
-                                    sentence_idx,
-                                    patch,
-                                } => {
-                                    batch_buf.clear();
-                                    batch_buf.extend_from_slice(&patch);
-                                    let mut batched_patches = 1usize;
-
-                                    if emitted_any {
-                                        while batched_patches < 4 {
-                                            match patch_rx.try_recv() {
-                                                Ok(super::BatchPatchEvent::Patch {
-                                                    sentence_idx: next_idx,
-                                                    patch: next_p,
-                                                }) if next_idx == sentence_idx => {
-                                                    batch_buf.extend_from_slice(&next_p);
-                                                    batched_patches += 1;
-                                                }
-                                                Ok(other) => {
-                                                    peeked = Some(other);
-                                                    break;
-                                                }
-                                                Err(_) => break,
-                                            }
+                                let decoder = match &mut decoders[slot] {
+                                    Some(decoder) => {
+                                        if start {
+                                            decoder.reset();
                                         }
+                                        decoder
                                     }
-
-                                    let pcm_native = decoder.decode(
-                                        &batch_buf,
-                                        batched_patches * p_frames,
-                                        &voc_pool,
-                                        &cancel_voc,
-                                    )?;
-                                    let pcm = resampler.convert(&pcm_native, false);
-                                    let trimmed = trimmer.push(&pcm);
-                                    let scaled = if use_rate {
-                                        scaler.push(&trimmed, speech_rate)
-                                    } else {
-                                        trimmed
-                                    };
-                                    if !emit_bytes(sentence_idx, &scaled, false) {
+                                    empty => empty.insert(DecoderSession::new(
+                                        factory,
+                                        || Box::new(AudioVaeStage::new(audio_vae)),
+                                        audio_vae.hop_length,
+                                        Stage::AudioVae,
+                                    )?),
+                                };
+                                decoder.decode(input, patches * p_frames, &voc_pool, &cancel_voc)
+                            },
+                            |index, pcm| {
+                                let segment = &segments[index];
+                                let owner = segment.owner_idx;
+                                // Punctuation-only inputs have no synthesis segment.
+                                while next_owner < owner {
+                                    if !emit_bytes(next_owner, &[], true) {
                                         return Err(TtsError::Cancelled);
                                     }
-                                    emitted_any = true;
+                                    next_owner += 1;
                                 }
+                                let end = pcm.is_none();
+                                let samples = resampler.convert(pcm.unwrap_or_default(), end);
+                                let mut trimmed = trimmer.push(&samples);
+                                if end {
+                                    trimmed.extend_from_slice(&trimmer.flush());
+                                }
+                                let mut out = if use_rate {
+                                    scaler.push(&trimmed, speech_rate)
+                                } else {
+                                    trimmed
+                                };
+                                if end {
+                                    if use_rate {
+                                        out.extend_from_slice(&scaler.flush(speech_rate));
+                                    }
+                                    resampler.reset();
+                                    trimmer.reset();
+                                    scaler.reset();
+                                }
+                                let done = end && segment.is_last_for_owner;
+                                if !emit_bytes(owner, &out, done) {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                if done {
+                                    next_owner += 1;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        for owner in next_owner..total_owners {
+                            if !emit_bytes(owner, &[], true) {
+                                return Err(TtsError::Cancelled);
                             }
                         }
                         Ok(())
                     });
 
-                    let seg_texts: Vec<String> =
-                        batch_plan.segments.iter().map(|seg| seg.text.clone()).collect();
-                    let mut next_owner_to_emit = 0usize;
-                    let total_owners = sentences.len();
-
-                    let ar_res = eng
-                        .generate_latents_sentences_batch_with_thermal(
-                            &ar_pool,
-                            &seg_texts,
-                            4,
-                            &cfg,
-                            &cancel_worker,
-                            Some(&status),
-                            Some(&worker_runway),
-                            |ev| match ev {
-                                super::BatchPatchEvent::Patch {
-                                    sentence_idx: seg_idx,
-                                    patch,
-                                } => {
-                                    let owner = batch_plan.segments[seg_idx].owner_idx;
-                                    while next_owner_to_emit < owner {
-                                        patch_tx
-                                            .send(super::BatchPatchEvent::SentenceEnd {
-                                                sentence_idx: next_owner_to_emit,
-                                            })
-                                            .map_err(|_| TtsError::Cancelled)?;
-                                        next_owner_to_emit += 1;
-                                    }
-                                    patch_tx
-                                        .send(super::BatchPatchEvent::Patch {
-                                            sentence_idx: owner,
-                                            patch,
-                                        })
-                                        .map_err(|_| TtsError::Cancelled)
-                                }
-                                super::BatchPatchEvent::SentenceEnd {
-                                    sentence_idx: seg_idx,
-                                } => {
-                                    let seg = &batch_plan.segments[seg_idx];
-                                    let owner = seg.owner_idx;
-                                    while next_owner_to_emit < owner {
-                                        patch_tx
-                                            .send(super::BatchPatchEvent::SentenceEnd {
-                                                sentence_idx: next_owner_to_emit,
-                                            })
-                                            .map_err(|_| TtsError::Cancelled)?;
-                                        next_owner_to_emit += 1;
-                                    }
-                                    if seg.is_last_for_owner {
-                                        next_owner_to_emit = owner + 1;
-                                        patch_tx
-                                            .send(super::BatchPatchEvent::SentenceEnd {
-                                                sentence_idx: owner,
-                                            })
-                                            .map_err(|_| TtsError::Cancelled)
-                                    } else {
-                                        patch_tx
-                                            .send(super::BatchPatchEvent::SegmentBreak {
-                                                sentence_idx: owner,
-                                            })
-                                            .map_err(|_| TtsError::Cancelled)
-                                    }
-                                }
-                                super::BatchPatchEvent::SegmentBreak { .. } => Ok(()),
-                            },
-                        )
-                        .and_then(|_| {
-                            while next_owner_to_emit < total_owners {
-                                patch_tx
-                                    .send(super::BatchPatchEvent::SentenceEnd {
-                                        sentence_idx: next_owner_to_emit,
-                                    })
-                                    .map_err(|_| TtsError::Cancelled)?;
-                                next_owner_to_emit += 1;
-                            }
-                            Ok(())
-                        });
+                    let seg_texts: Vec<_> =
+                        segments.iter().map(|seg| seg.text.clone()).collect();
+                    let ar_res = eng.generate_latents_sentences_batch_with_thermal(
+                        &ar_pool,
+                        &seg_texts,
+                        4,
+                        &cfg,
+                        &cancel_worker,
+                        Some(&status),
+                        Some(&worker_runway),
+                        |event| patch_tx.send(event).map_err(|_| TtsError::Cancelled),
+                    ).map(|_| ());
                     if ar_res.is_err() {
                         failed.store(true, Ordering::Release);
                     }

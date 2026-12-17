@@ -63,3 +63,27 @@ VoxCPM selects the decoder rate before opening streams. A matching rate
 borrows each decoder chunk without filtering or allocating a second copy.
 Silence trimming, speed adjustment and PCM16 conversion still run. Qwen
 already outputs 24 kHz. Public C clients continue to receive 24 kHz.
+
+## Bounded refill candidate
+
+The four physical LM slots retain their own KV positions. Only a live
+Full-NPU B4 stream with sufficient reported playback time may replace a
+finished lane. A replacement can be at most seven segments ahead of the
+oldest active segment. Its noise seed, stop counter and onset steps belong
+to the segment. Adjacent rows with different step counts run separately on
+the existing graphs. No auxiliary graphs are required.
+
+A single AudioVAE worker favors the first unplayed segment. During gaps it
+can decode up to three later segments, each with independent causal history.
+At eight seconds of queued native samples it stops speculative decoding
+(the last call can add up to two patches). A custom decoder factory uses
+one session. Only in-order audio enters the output DSP. Subsegments reset
+decoder and DSP state; only the last one closes its original item.
+
+For validation, compare the same Core before and after this change with
+one unchanged v4 pack. Use both nine and eighteen items, then 58 items
+with mixed lengths, empty items and split inputs. Test slow reads, stop
+and restart. With profiling enabled, compare the wave's initial width,
+segment range, rounds and full rounds. Do not infer B4 utilization from
+graph loading. Check per-item boundaries, first audio, playback gaps, peak
+memory and unexpected speech before using elapsed time to decide on rollout.

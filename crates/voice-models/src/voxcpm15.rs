@@ -61,6 +61,7 @@ mod local_modules;
 mod pipeline;
 mod voice_cache;
 mod scheduler;
+mod batch_decode;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
@@ -2753,9 +2754,6 @@ impl<'a> VoxCpm15Engine<'a> {
                     BatchPatchEvent::Patch { patch, .. } => patch_tx
                         .send(BatchVocMsg::Patch(patch))
                         .map_err(|_| TtsError::Cancelled),
-                    BatchPatchEvent::SegmentBreak { .. } => patch_tx
-                        .send(BatchVocMsg::SentenceBreak)
-                        .map_err(|_| TtsError::Cancelled),
                     BatchPatchEvent::SentenceEnd { sentence_idx } => {
                         if sentence_idx + 1 < total_sentences {
                             patch_tx
@@ -2832,11 +2830,15 @@ impl<'a> VoxCpm15Engine<'a> {
         batch_size: usize,
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
-        on_event: F,
+        mut on_event: F,
     ) -> Result<(f64, f64, f64, f64, Vec<usize>), TtsError>
     where
         F: FnMut(BatchPatchEvent) -> Result<(), TtsError>,
     {
+        // The offline renderer owns one sequential decoder. Defer later lanes
+        // only until their predecessors finish; the live pipeline consumes ready patches.
+        let mut pending = std::collections::BTreeMap::<usize, Vec<BatchPatchEvent>>::new();
+        let mut front = 0;
         self.generate_latents_sentences_batch_with_thermal(
             ar_pool,
             sentences,
@@ -2845,7 +2847,28 @@ impl<'a> VoxCpm15Engine<'a> {
             cancel,
             None,
             None,
-            on_event,
+            |event| {
+                let id = event.index();
+                if id != front {
+                    pending.entry(id).or_default().push(event);
+                    return Ok(());
+                }
+                let ended = matches!(event, BatchPatchEvent::SentenceEnd { .. });
+                on_event(event)?;
+                if !ended {
+                    return Ok(());
+                }
+                front += 1;
+                while let Some(events) = pending.remove(&front) {
+                    for event in events {
+                        if matches!(event, BatchPatchEvent::SentenceEnd { .. }) {
+                            front += 1;
+                        }
+                        on_event(event)?;
+                    }
+                }
+                Ok(())
+            },
         )
     }
 
@@ -2872,7 +2895,6 @@ impl<'a> VoxCpm15Engine<'a> {
         let p = self.dims.patch_size;
         let d = self.dims.feat_dim;
         let pd = p * d;
-        let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
         let fsq_dim = self.dims.fsq_latent_dim;
 
         let arena = StaticArena::new(8 * 1024 * 1024);
@@ -2931,121 +2953,92 @@ impl<'a> VoxCpm15Engine<'a> {
             }
             let runway = feedback.and_then(scheduler::PlaybackRunway::remaining);
             let w = planner.choose(&sentences[wave_start..], batch_size, runway);
-            let wave_end = wave_start + w;
             let wave_clock = Instant::now();
-            crate::diagnostics::log(|| format!(
-                "wave start={wave_start} width={w} runway={runway:?}"
-            ));
-
-            let mut base_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
-            let mut res_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
-            let mut lane_lm_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
-            let mut lane_res_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
-            let mut lane_prefix_cond: Vec<Vec<f32>> = vec![vec![0.0f32; pd]; w];
-            let mut lane_latents: Vec<Vec<f32>> = vec![Vec::new(); w];
-            let mut lane_rngs: Vec<RngState> = Vec::with_capacity(w);
-            let mut lane_max_len: Vec<usize> = vec![0usize; w];
-            let mut lane_finished: Vec<bool> = vec![false; w];
-            let mut lane_patches_sent: Vec<usize> = vec![0usize; w];
+            let mut next = wave_start;
+            let mut owners = [0usize; 4];
+            let mut rounds = 0;
+            let mut full_rounds = 0;
             let mut active: Vec<usize> = Vec::with_capacity(w);
+            let mut base_kvs = Vec::with_capacity(w);
+            let mut res_kvs = Vec::with_capacity(w);
+            let mut lane_lm_hidden = vec![Vec::new(); w];
+            let mut lane_res_hidden = vec![Vec::new(); w];
+            let mut lane_prefix_cond = vec![Vec::new(); w];
+            let mut lane_rngs: [_; 4] = std::array::from_fn(|_| RngState::new(0));
+            let mut lane_max_len = [0; 4];
 
-            // Stage 1: Per-sentence Prefill into independent (base_kv[b], res_kv[b])
-            let t_pre = Instant::now();
-            for b in 0..w {
-                let global_idx = wave_start + b;
-                let sentence = &sentences[global_idx];
-                lane_rngs.push(RngState::new(cfg.seed.wrapping_add(global_idx as u64)));
-
-                let Some(pre) = self.prefill_sentence(
-                    ar_pool,
-                    &arena,
-                    sentence,
-                    active_prompt,
-                    cfg,
-                    lm_session.as_deref_mut(),
-                    &mut enc_seq_single,
-                    &mut fsq_single,
-                    &mut scratch,
-                    cancel,
-                )?
-                else {
-                    base_kvs.push(BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, 64));
-                    res_kvs.push(BackboneKvCache::new(
-                        self.dims.residual_lm_layers,
-                        kv_dim,
-                        64,
-                    ));
-                    lane_finished[b] = true;
-                    continue;
-                };
-
-                if let Some(lm) = lm_session.as_deref_mut() {
-                    if w > 1 {
-                        lm.save_prefill_lane(b, pre.prefill_len, cancel)?;
-                    }
-                    positions[b] = pre.prefill_len;
-                }
-                lane_max_len[b] = pre.effective_max_len;
-                lane_lm_hidden[b] = pre.lm_hidden;
-                lane_res_hidden[b] = pre.res_hidden;
-                lane_prefix_cond[b] = pre.prefix_cond;
-                if pre.base_kv.len < self.rope.max_seq && pre.effective_max_len > 0 {
-                    active.push(b);
-                } else {
-                    lane_finished[b] = true;
-                }
-                base_kvs.push(pre.base_kv);
-                res_kvs.push(pre.res_kv);
-            }
-            prefill_ms += t_pre.elapsed().as_secs_f64() * 1000.0;
-
-            let mut current_stream_lane = 0usize;
-            let mut flush_stream = |current_stream_lane: &mut usize,
-                                    lane_latents: &[Vec<f32>],
-                                    lane_patches_sent: &mut [usize],
-                                    lane_finished: &[bool]|
-             -> Result<(), TtsError> {
-                while *current_stream_lane < w {
-                    let b = *current_stream_lane;
-                    let global_idx = wave_start + b;
-                    let ready = lane_latents[b].len() / pd;
-                    while lane_patches_sent[b] < ready {
-                        let idx = lane_patches_sent[b];
-                        let slice = &lane_latents[b][idx * pd..(idx + 1) * pd];
-                        on_event(BatchPatchEvent::Patch {
-                            sentence_idx: global_idx,
-                            patch: slice.to_vec(),
-                        })?;
-                        lane_patches_sent[b] += 1;
-                    }
-                    if lane_finished[b] {
-                        on_event(BatchPatchEvent::SentenceEnd {
-                            sentence_idx: global_idx,
-                        })?;
-                        *current_stream_lane += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(())
-            };
-
-            // Flush any empty leading sentences immediately
-            flush_stream(
-                &mut current_stream_lane,
-                &lane_latents,
-                &mut lane_patches_sent,
-                &lane_finished,
-            )?;
-
-            // Stage 2: Batched Patch Loop with Active-Lane Compaction
-            let wave_max_steps = lane_max_len.iter().copied().max().unwrap_or(0);
-            for step in 0..wave_max_steps {
-                if active.is_empty() {
-                    break;
-                }
+            // Keep physical KV slots stable when compacting the active input rows.
+            // Recheck playback headroom before admitting any replacement.
+            loop {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
+                }
+                let t_pre = Instant::now();
+                while active.len() < w && next < sentences.len() {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    if next >= wave_start + w {
+                        let Some(&oldest) = active.first() else { break };
+                        if lm_session.is_none() || !planner.can_refill(
+                            w,
+                            next - owners[oldest],
+                            &sentences[next],
+                            feedback.and_then(scheduler::PlaybackRunway::remaining),
+                        ) {
+                            break;
+                        }
+                    }
+                    let b = scheduler::free_slot(w, &active)?;
+                    let global_idx = next;
+                    next += 1;
+                    owners[b] = global_idx;
+                    let sentence = &sentences[global_idx];
+                    lane_rngs[b] = RngState::new(cfg.seed.wrapping_add(global_idx as u64));
+
+                    let Some(pre) = self.prefill_sentence(
+                        ar_pool,
+                        &arena,
+                        sentence,
+                        active_prompt,
+                        cfg,
+                        lm_session.as_deref_mut(),
+                        &mut enc_seq_single,
+                        &mut fsq_single,
+                        &mut scratch,
+                        cancel,
+                    )?
+                    else {
+                        on_event(BatchPatchEvent::SentenceEnd { sentence_idx: global_idx })?;
+                        continue;
+                    };
+
+                    if pre.base_kv.len >= self.rope.max_seq || pre.effective_max_len == 0 {
+                        on_event(BatchPatchEvent::SentenceEnd { sentence_idx: global_idx })?;
+                        continue;
+                    }
+                    if let Some(lm) = lm_session.as_deref_mut() {
+                        if w > 1 {
+                            lm.save_prefill_lane(b, pre.prefill_len, cancel)?;
+                        }
+                        positions[b] = pre.prefill_len;
+                    }
+                    lane_max_len[b] = pre.effective_max_len;
+                    lane_lm_hidden[b] = pre.lm_hidden;
+                    lane_res_hidden[b] = pre.res_hidden;
+                    lane_prefix_cond[b] = pre.prefix_cond;
+                    active.push(b);
+                    if b == base_kvs.len() {
+                        base_kvs.push(pre.base_kv);
+                        res_kvs.push(pre.res_kv);
+                    } else {
+                        base_kvs[b] = pre.base_kv;
+                        res_kvs[b] = pre.res_kv;
+                    }
+                }
+                prefill_ms += t_pre.elapsed().as_secs_f64() * 1000.0;
+                if active.is_empty() {
+                    break;
                 }
                 let pool = crate::runtime::thermal::frame_pool(ar_pool, &mut limited, thermal_status);
                 let active_perf_hint = match thermal_status
@@ -3055,6 +3048,10 @@ impl<'a> VoxCpm15Engine<'a> {
                     _ => cfg.perf_hint,
                 };
                 let n_act = active.len();
+                rounds += 1;
+                if n_act == 4 {
+                    full_rounds += 1;
+                }
 
                 // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj
                 let t_proj = Instant::now();
@@ -3101,38 +3098,51 @@ impl<'a> VoxCpm15Engine<'a> {
                         *v = lane_rngs[b].next_normal() * cfg.temperature;
                     }
                 }
-                let patch_steps = effective_patch_diffusion_steps(
-                    step,
+                // New lanes keep their own onset schedule. Only equal-step rows
+                // share an existing graph; no padding with a different time condition.
+                let steps = |row: usize| effective_patch_diffusion_steps(
+                    per_sentence_patches[owners[active[row]]],
                     cfg.inference_timesteps,
                     self.dims.dit_mean_mode,
                 );
-                let solve_in = PatchSolveInput {
-                    batch_size: n_act,
-                    patch_size: p,
-                    feat_dim: d,
-                    mu: &mu_batch[..n_act * mu_dim],
-                    prefix_cond: &prefix_batch[..n_act * pd],
-                    init_noise: &noise_batch[..n_act * pd],
-                    steps: patch_steps,
-                    cfg_scale: cfg.cfg_value,
-                    use_cfg_zero_star: cfg.use_cfg_zero_star,
-                    perf_hint: active_perf_hint,
-                };
-                self.solve_loc_dit_patches(
-                    pool,
-                    &arena,
-                    &solve_in,
-                    dit_bufs.as_mut(),
-                    &mut scratch,
-                    &mut pred_patches[..n_act * pd],
-                    cancel,
-                )?;
+                let mut begin = 0;
+                while begin < n_act {
+                    let patch_steps = steps(begin);
+                    let mut end = begin + 1;
+                    while end < n_act && steps(end) == patch_steps {
+                        end += 1;
+                    }
+                    let solve_in = PatchSolveInput {
+                        batch_size: end - begin,
+                        patch_size: p,
+                        feat_dim: d,
+                        mu: &mu_batch[begin * mu_dim..end * mu_dim],
+                        prefix_cond: &prefix_batch[begin * pd..end * pd],
+                        init_noise: &noise_batch[begin * pd..end * pd],
+                        steps: patch_steps,
+                        cfg_scale: cfg.cfg_value,
+                        use_cfg_zero_star: cfg.use_cfg_zero_star,
+                        perf_hint: active_perf_hint,
+                    };
+                    self.solve_loc_dit_patches(
+                        pool,
+                        &arena,
+                        &solve_in,
+                        dit_bufs.as_mut(),
+                        &mut scratch,
+                        &mut pred_patches[begin * pd..end * pd],
+                        cancel,
+                    )?;
+                    begin = end;
+                }
                 locdit_ms += t_dit.elapsed().as_secs_f64() * 1000.0;
 
                 // 3. Store patches and evaluate StopPredictor BEFORE advancing LMs!
                 for (a, &b) in active.iter().enumerate() {
                     let patch_slice = &pred_patches[a * pd..(a + 1) * pd];
-                    lane_latents[b].extend_from_slice(patch_slice);
+                    let sentence_idx = owners[b];
+                    on_event(BatchPatchEvent::Patch { sentence_idx, patch: patch_slice.to_vec() })?;
+                    per_sentence_patches[sentence_idx] += 1;
                     lane_prefix_cond[b].copy_from_slice(patch_slice);
                 }
 
@@ -3153,27 +3163,19 @@ impl<'a> VoxCpm15Engine<'a> {
                 let mut next_active_pairs: Vec<(usize, usize)> = Vec::with_capacity(n_act);
                 let mut next_active: Vec<usize> = Vec::with_capacity(n_act);
                 for (a, &b) in active.iter().enumerate() {
+                    let step = per_sentence_patches[owners[b]] - 1;
                     let hit_stop = step > cfg.min_len && stop_flags[a];
                     let hit_cap =
                         step + 1 >= lane_max_len[b] || base_kvs[b].len + 1 >= self.rope.max_seq;
                     if hit_stop || hit_cap {
-                        lane_finished[b] = true;
+                        on_event(BatchPatchEvent::SentenceEnd { sentence_idx: owners[b] })?;
                     } else {
                         next_active_pairs.push((a, b));
                         next_active.push(b);
                     }
                 }
 
-                // Stream newly produced patches & flush completed lanes to AudioVAE!
-                flush_stream(
-                    &mut current_stream_lane,
-                    &lane_latents,
-                    &mut lane_patches_sent,
-                    &lane_finished,
-                )?;
-
                 if next_active.is_empty() {
-                    active.clear();
                     break;
                 }
                 let n_next = next_active.len();
@@ -3328,24 +3330,12 @@ impl<'a> VoxCpm15Engine<'a> {
                 active = next_active;
             }
 
-            // Mark any remaining lanes finished (e.g. if wave_max_steps reached) & flush all
-            for f in lane_finished.iter_mut() {
-                *f = true;
-            }
-            flush_stream(
-                &mut current_stream_lane,
-                &lane_latents,
-                &mut lane_patches_sent,
-                &lane_finished,
-            )?;
-
-            for b in 0..w {
-                per_sentence_patches[wave_start + b] = lane_latents[b].len() / pd;
-            }
             let elapsed = wave_clock.elapsed().as_secs_f64();
-            planner.observe(&sentences[wave_start..wave_end], elapsed);
-            crate::diagnostics::log(|| format!("wave queued end={wave_end} elapsed={elapsed:.3}"));
-            wave_start = wave_end;
+            planner.observe(&sentences[wave_start..next], elapsed);
+            crate::diagnostics::log(|| format!(
+                "wave start={wave_start} width={w} end={next} rounds={rounds} full={full_rounds} elapsed={elapsed:.3} runway={runway:?}"
+            ));
+            wave_start = next;
         }
 
         Ok((prefill_ms, lm_ms, locdit_ms, locenc_ms, per_sentence_patches))
@@ -3435,10 +3425,16 @@ pub(crate) fn is_empty_prompt_tokens(target_tokens: &[u32], target_text_len: usi
     target_text_len == 0 || target_tokens.is_empty()
 }
 
+impl BatchPatchEvent {
+    fn index(&self) -> usize {
+        match *self {
+            Self::Patch { sentence_idx, .. } | Self::SentenceEnd { sentence_idx } => sentence_idx,
+        }
+    }
+}
+
 pub(crate) enum BatchPatchEvent {
     Patch { sentence_idx: usize, patch: Vec<f32> },
-    /// Reset AudioVAE/resampler between sub-segments of the same caller sentence without closing it.
-    SegmentBreak { sentence_idx: usize },
     SentenceEnd { sentence_idx: usize },
 }
 
