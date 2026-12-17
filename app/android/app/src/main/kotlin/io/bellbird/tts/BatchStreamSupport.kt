@@ -12,7 +12,7 @@ import kotlin.math.sqrt
  * (`testReleaseUnitTest`).
  */
 internal object BatchStreamLimits {
-    const val API_VERSION = 1
+    const val API_VERSION = 2
     const val MAX_BATCH_ITEMS = 256
     const val MAX_ITEM_CHARS = 2_000
     const val MAX_TOTAL_CHARS = 65_536
@@ -176,12 +176,12 @@ internal inline fun <T : Any> SafeCancelToken.useStream(
  * - When the client explicitly reports progress via `IBellbirdSession.reportPlaybackProgress`,
  *   extrapolates conservatively using the client-reported external `playbackRate`:
  *   `bufferedSeconds = (producedSamples - consumedSamples) / (sampleRate * reportedPlaybackRate)`.
- * - When no external playback speed has been reported, engine-emitted 24 kHz PCM is already
+ * - When no external playback speed has been reported, engine-emitted PCM is already
  *   time-scaled by the synthesizer, so playable runway drains at real-time clock `1.0x`
  *   (preventing double rate division).
  */
 internal class PlaybackRunwayTracker(
-    private val sampleRate: Int = 24_000,
+    private val sampleRate: Int,
     private val clockNs: () -> Long = { System.nanoTime() },
 ) {
     private val lock = Any()
@@ -233,7 +233,7 @@ internal class PlaybackRunwayTracker(
             val remainingSamples = (producedSamples - estimatedConsumed).coerceAtLeast(0L)
             remainingSamples.toDouble() / (sampleRate.toDouble() * rate)
         } else {
-            // Engine-emitted 24 kHz PCM is already time-scaled; do not divide by synthesis rate a
+            // Engine-emitted native-rate PCM is already time-scaled; do not divide by synthesis rate a
             // second time when the client has not reported an external player speed multiplier.
             val elapsedSec = if (firstAudioEmittedNs == 0L) {
                 0.0
@@ -254,18 +254,18 @@ internal class PlaybackRunwayTracker(
  * arbitrary chunk sizes never drop tail bytes or skew pause timestamps.
  */
 internal class RmsPauseScanner(
-    private val sampleRate: Int = 24_000,
+    private val sampleRate: Int,
 ) {
     companion object {
         const val FRAME_BYTES = 2 // 16-bit signed LE PCM mono
-        const val WINDOW_SAMPLES = 480 // 20ms @ 24kHz
-        const val WINDOW_BYTES = WINDOW_SAMPLES * FRAME_BYTES
         const val SILENCE_RMS_THRESHOLD = 0.014
         const val SPEECH_RMS_THRESHOLD = 0.024
         const val MIN_PAUSE_WINDOWS = 4 // >= 80ms silence valley
     }
 
-    private val remainder = ByteArray(WINDOW_BYTES)
+    private val windowSamples = (sampleRate / 50).also { require(it > 0) }
+    private val windowBytes = windowSamples * FRAME_BYTES
+    private val remainder = ByteArray(windowBytes)
     private var remainderLen = 0
     private var processedSamples = 0L
     private var seenSpeech = false
@@ -280,23 +280,23 @@ internal class RmsPauseScanner(
 
         // Complete any partial 20ms window carried over from the previous chunk.
         if (remainderLen > 0) {
-            val need = WINDOW_BYTES - remainderLen
+            val need = windowBytes - remainderLen
             val take = minOf(need, end - pos)
             System.arraycopy(pcm, pos, remainder, remainderLen, take)
             remainderLen += take
             pos += take
-            if (remainderLen == WINDOW_BYTES) {
+            if (remainderLen == windowBytes) {
                 analyzeWindow(remainder, 0)
                 remainderLen = 0
             }
         }
 
-        while (pos + WINDOW_BYTES <= end) {
+        while (pos + windowBytes <= end) {
             analyzeWindow(pcm, pos)
-            pos += WINDOW_BYTES
+            pos += windowBytes
         }
 
-        // Save any trailing < 960B remainder for the next chunk.
+        // Save any trailing partial window for the next chunk.
         val leftover = end - pos
         if (leftover > 0) {
             System.arraycopy(pcm, pos, remainder, 0, leftover)
@@ -305,7 +305,7 @@ internal class RmsPauseScanner(
     }
 
     private fun analyzeWindow(buf: ByteArray, offset: Int) {
-        val rms = computeNormalizedRms(buf, offset, WINDOW_BYTES)
+        val rms = computeNormalizedRms(buf, offset, windowBytes)
         val winSample = processedSamples
         if (rms >= SPEECH_RMS_THRESHOLD) {
             if (seenSpeech && quietRunWindows >= MIN_PAUSE_WINDOWS) {
@@ -320,7 +320,7 @@ internal class RmsPauseScanner(
             }
             quietRunWindows++
         }
-        processedSamples += WINDOW_SAMPLES
+        processedSamples += windowSamples
     }
 
     fun finish(): IntArray = pausesMs.toIntArray()
@@ -834,13 +834,13 @@ internal object PackedAlignmentEncoder {
 
     // Rust checks grapheme boundaries against the raw input. Recheck both axes
     // against this owner's actual PCM and text before publishing a mapping.
-    fun encode(pauses: IntArray, tokens: IntArray?, textLength: Int, samples: Long): IntArray {
+    fun encode(pauses: IntArray, tokens: IntArray?, textLength: Int, samples: Long, sampleRate: Int): IntArray {
         if (tokens == null || tokens.size !in 3..MAX_TOKEN_INTS || tokens.size % 3 != 0 ||
             pauses.size > MAX_PAUSES || samples <= 0L
         ) return pauses
         var previousPause = 0
         for (ms in pauses) {
-            if (ms < previousPause || ms.toLong() * 24L > samples) return pauses
+            if (ms < previousPause || ms.toLong() * sampleRate > samples * 1000L) return pauses
             previousPause = ms
         }
         var previousEnd = 0

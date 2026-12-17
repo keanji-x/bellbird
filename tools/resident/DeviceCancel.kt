@@ -16,7 +16,7 @@ fun main(args: Array<String>) {
     val stopService = service.javaClass.getDeclaredMethod("onStop").apply { isAccessible = true }
     val pool = Executors.newSingleThreadExecutor()
     val status = IntArray(1)
-    val buffer = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+    val buffer = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
     val meta = IntArray(2)
     val voices = org.json.JSONArray(EngineBridge.nativeListVoicesJson())
     val ids = List(voices.length()) { voices.getJSONObject(it).getString("voice_id") }

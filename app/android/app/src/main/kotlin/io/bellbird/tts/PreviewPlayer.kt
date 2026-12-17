@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * In-app foreground preview player wired to the exact same Rust `EngineBridge` singleton.
- * Plays 24kHz PCM16 Mono via AudioTrack with <20ms cancel and live progress callbacks
+ * Plays native-rate PCM16 Mono via AudioTrack with <20ms cancel and live progress callbacks
  * so the Braun Vertical Glass Vernier needle moves in real sync with audio playback.
  */
 class PreviewPlayer(
@@ -97,8 +97,8 @@ class PreviewPlayer(
 
             val statusBuf = IntArray(1)
             val metaBuf = IntArray(2)
-            val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
-            val pcmBytes = ByteArray(EngineBridge.CHUNK_BYTES)
+            val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
+            val pcmBytes = ByteArray(EngineBridge.chunkBytes)
 
             var streamHandle = 0L
             var track: AudioTrack? = null
@@ -114,7 +114,7 @@ class PreviewPlayer(
                 null
             }
 
-            val measurement = Diagnostics.streams.begin(Route.PREVIEW)
+            val measurement = Diagnostics.streams.begin(Route.PREVIEW, EngineBridge.outputHz)
             try {
                 val supportsStyleControl = EngineBridge.supportsStyleControl(context)
                 val effectiveRate = resolveEffectiveSpeechRate(rate, supportsStyleControl)
@@ -166,12 +166,12 @@ class PreviewPlayer(
 
                 measurement.outcome = Outcome.PLAYBACK_FAILED
                 val minBufSize = AudioTrack.getMinBufferSize(
-                    EngineBridge.SAMPLE_RATE,
+                    EngineBridge.outputHz,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(EngineBridge.CHUNK_BYTES)
+                ).coerceAtLeast(EngineBridge.chunkBytes)
 
-                val trackBufferBytes = maxOf(minBufSize * 4, EngineBridge.CHUNK_BYTES * 4)
+                val trackBufferBytes = maxOf(minBufSize * 4, EngineBridge.chunkBytes * 4)
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -181,7 +181,7 @@ class PreviewPlayer(
                     )
                     .setAudioFormat(
                         AudioFormat.Builder()
-                            .setSampleRate(EngineBridge.SAMPLE_RATE)
+                            .setSampleRate(EngineBridge.outputHz)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
@@ -199,7 +199,7 @@ class PreviewPlayer(
 
                 var started = false
                 // Rust gates the first pull. Only prime the small hardware buffer here.
-                val prefillBytes = EngineBridge.CHUNK_BYTES * 2L
+                val prefillBytes = EngineBridge.chunkBytes * 2L
                 var totalWrittenBytes = 0L
                 var lastAmplitude = 0.0
 
@@ -242,7 +242,7 @@ class PreviewPlayer(
                         if (!started) break
                     }
                     if (started && generation.get() == myGen) {
-                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / EngineBridge.SAMPLE_RATE
+                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / EngineBridge.outputHz
                         val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
                         val amp = computeRmsAmplitude(pcmBytes, bytesWritten)
                         lastAmplitude = amp
@@ -273,7 +273,7 @@ class PreviewPlayer(
                                 minBufSize = minBufSize,
                             )
                             if (padBytes > 0L) {
-                                val silenceChunk = ByteArray(2_400) // 50ms @ 24kHz PCM16
+                                val silenceChunk = ByteArray(EngineBridge.outputHz * 2 / 20) // 50 ms
                                 var padRemaining = padBytes
                                 while (padRemaining > 0L && generation.get() == myGen) {
                                     val toWrite = minOf(padRemaining, silenceChunk.size.toLong()).toInt()
@@ -287,7 +287,7 @@ class PreviewPlayer(
                             if (generation.get() == myGen) {
                                 val drained = drainAudioTrackPlayback(
                                     totalFrames = totalWrittenFrames,
-                                    sampleRate = EngineBridge.SAMPLE_RATE,
+                                    sampleRate = EngineBridge.outputHz,
                                     bufferFrames = bufferFrames,
                                     cancelled = { generation.get() != myGen },
                                     headPosition = {
@@ -299,7 +299,7 @@ class PreviewPlayer(
                                     },
                                     onProgress = { headFrames ->
                                         if (generation.get() == myGen) {
-                                            val playedMs = headFrames * 1000L / EngineBridge.SAMPLE_RATE
+                                            val playedMs = headFrames * 1000L / EngineBridge.outputHz
                                             val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
                                             val remainingFrac = ((totalWrittenFrames - headFrames).toDouble() /
                                                 bufferFrames.coerceAtLeast(1)).coerceIn(0.0, 1.0)

@@ -5,7 +5,7 @@ import io.bellbird.tts.api.IBellbirdCallback;
 import io.bellbird.tts.api.IBellbirdSession;
 
 /**
- * Frozen Bellbird Cross-Process Local Voice Engine Contract (v1).
+ * Bellbird Cross-Process Local Voice Engine Contract (v2).
  *
  * Designed for zero-INTERNET-permission local Binder IPC between `io.bellbird.tts`
  * and local audio/accessibility/media clients:
@@ -25,18 +25,21 @@ import io.bellbird.tts.api.IBellbirdSession;
  *   1007=ERR_BUSY, 1099=ERR_INTERNAL.
  */
 interface IBellbirdEngine {
-    /** Returns the frozen contract API version (1). */
+    /** Returns the native-rate contract API version (2). */
     int getApiVersion();
 
     /**
      * Non-blocking snapshot of cached engine metadata and runtime capabilities (safe to call
-     * on Binder threads; triggers background init if not yet initialized without blocking):
+     * on Binder threads). While ok=false, sampleRate is absent. Wait for ok=true
+     * before opening a session or allocating the playback track. An early open
+     * returns ERR_ENGINE_NOT_READY. Refresh metadata after every reconnect.
      * {
      *   "ok": true,
-     *   "apiVersion": 1,
+     *   "apiVersion": 2,
      *   "modelName": "voxcpm2.qtts",
      *   "htpActive": true,
-     *   "sampleRate": 24000,
+     *   "sampleRate": 48000,
+     *   "pcmEncoding": "pcm_s16le",
      *   "channels": 1,
      *   "maxBatchItems": 256,
      *   "maxItemChars": 2000,
@@ -69,11 +72,12 @@ interface IBellbirdEngine {
     boolean warmupVoice(String voiceId, String optionsJson);
 
     /**
-     * Opens a continuous `24kHz PCM16 Mono LE` batch audio stream written into [pcmWritePipe].
+     * Opens a continuous native-rate PCM16 mono LE batch audio stream written into [pcmWritePipe].
      * Bellbird takes ownership of closing [pcmWritePipe] on completion, rejection, or cancellation.
      *
      * [requestJson]:
      * {
+     *   "expectedSampleRate": 48000, // optional. Must match getEngineInfoJson().sampleRate.
      *   "sessionId": "session_1",
      *   "voiceId": "voxcpm_default",
      *   "speechRate": 1.0,              // finite float, clamped to [0.5, 2.0]
