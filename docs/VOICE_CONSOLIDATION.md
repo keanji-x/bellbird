@@ -1,10 +1,24 @@
 # VoxCPM2 playback consolidation
 
-The public stream still emits 24 kHz mono PCM16. Pass the delivered rate to
+The public C stream still emits 24 kHz mono PCM16. Pass the delivered rate to
 the queue and alignment collector, even when the decoder runs at a different
 rate. A 10 ms hop contains 240, 441 or 480 samples at 24, 44.1 or 48 kHz.
 Partial hops retain their exact final frame offset. Unsupported hop sizes
 disable optional alignment. The audio stream remains available.
+
+## Android output contract
+
+The JNI initializer uses the model bound to the process, whether it came
+from a path or an APK file descriptor. A second initializer cannot switch
+the process between public C and native output modes. System TTS, preview,
+the self-check WAV and batch playback use the same mono PCM16 rate.
+
+For AIDL v2, wait for `getEngineInfoJson().ok` before opening a track.
+The cold snapshot omits `sampleRate`. An early open closes the supplied
+pipe and reports `ERR_ENGINE_NOT_READY`. Retry with a new pipe once ready.
+An optional integer `expectedSampleRate` mismatch is an invalid request.
+Use `onSessionStarted` to verify the rate before consuming audio. Reconnect
+and refresh metadata after an engine or model pack replacement.
 
 ## Review order
 

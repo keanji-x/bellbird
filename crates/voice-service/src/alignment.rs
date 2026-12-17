@@ -51,6 +51,7 @@ struct Tap {
 
 #[derive(Default)]
 pub(super) struct ReaderAlignment {
+    rate: u32,
     inputs: Vec<Input>,
     count: usize,
     chunk_budget: ChunkBudget,
@@ -60,6 +61,7 @@ pub(super) struct ReaderAlignment {
 
 impl ReaderAlignment {
     pub(super) fn new(
+        rate: u32,
         sentences: &[String],
         chunk_budget: ChunkBudget,
         cancel: CancelToken,
@@ -69,6 +71,7 @@ impl ReaderAlignment {
             fingerprint: fingerprint(text),
         }).collect();
         Self {
+            rate,
             inputs,
             count: sentences.len(),
             chunk_budget,
@@ -101,7 +104,7 @@ impl ReaderAlignment {
                 })
                 .ok()?;
                 Some(Tap {
-                    collector: ItemAlignmentCollector::new(plan, voice_contract::AUDIO_SAMPLE_RATE)?,
+                    collector: ItemAlignmentCollector::new(plan, self.rate)?,
                     done: false,
                 })
             })
@@ -157,7 +160,7 @@ mod tests {
     #[test]
     fn alignment_tracks_owners_across_wave_boundaries() {
         let sentences: Vec<_> = (0..13).map(|i| format!("朗读第{i}句")).collect();
-        let mut align = ReaderAlignment::new(&sentences, ChunkBudget::Standard, CancelToken::new());
+        let mut align = ReaderAlignment::new(48_000, &sentences, ChunkBudget::Standard, CancelToken::new());
         let mut seen = Vec::new();
         align.enable(sentences.len(), AlignmentMode::WordDsp as u8, true, |i| {
             seen.push(i);

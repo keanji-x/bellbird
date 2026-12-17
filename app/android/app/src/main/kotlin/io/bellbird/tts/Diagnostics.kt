@@ -75,7 +75,7 @@ internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
     private val first = AtomicBoolean(true)
 
-    fun begin(route: Route) = StreamMeasurement(route, first.getAndSet(false), this)
+    fun begin(route: Route, sampleRate: Int) = StreamMeasurement(route, first.getAndSet(false), this, sampleRate)
 
     @Synchronized fun record(entry: StreamFacts) {
         if (entries.size == 3) entries.removeFirst()
@@ -89,8 +89,9 @@ internal class StreamMeasurement(
     private val route: Route,
     private val first: Boolean,
     private val history: RecentStreams,
+    private val sampleRate: Int,
 ) {
-    private val meter = PcmMeter()
+    private val meter = PcmMeter(sampleRate)
     private val start = System.nanoTime()
     private var latency: Long? = null
     private var observation: Observation? = null
@@ -111,7 +112,7 @@ internal class StreamMeasurement(
         return StreamFacts(
             route, first, if (cancelled) Outcome.CANCELLED else outcome,
             latency, underruns?.takeIf { route == Route.PREVIEW && it >= 0 }, meter.finish(),
-            observation, samples * 1000.0 / EngineBridge.SAMPLE_RATE,
+            observation, samples * 1000.0 / sampleRate,
         ).also { if (route != Route.SELF_CHECK) history.record(it) }
     }
 }

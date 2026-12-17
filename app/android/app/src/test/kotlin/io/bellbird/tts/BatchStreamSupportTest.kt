@@ -773,7 +773,7 @@ class BatchStreamSupportTest {
     // synthesize zero frames, so sample counts here are independent of spokenText.
     private fun render(raw: RawBatchRequest, vararg frames: Int): RenderedSlice {
         val request = validate(raw)
-        val runway = PlaybackRunwayTracker()
+        val runway = PlaybackRunwayTracker(24_000)
         val output = ByteArrayOutputStream()
         val writer = SlicePcmWriter(request, output, runway, 24_000)
         assertEquals(request.items.size, frames.size)
@@ -894,7 +894,7 @@ class BatchStreamSupportTest {
                 throw IOException("close")
             }
         }
-        val writer = SlicePcmWriter(validate(baseRawRequest()), pipe, PlaybackRunwayTracker(), 24_000)
+        val writer = SlicePcmWriter(validate(baseRawRequest()), pipe, PlaybackRunwayTracker(24_000), 24_000)
         fun runSession() {
             writer.stream(
                 isStopped = { false },
@@ -955,7 +955,7 @@ class BatchStreamSupportTest {
                 if (failure != Failure.NONE) throw IOException("CLOSE")
             }
         }
-        val runway = PlaybackRunwayTracker()
+        val runway = PlaybackRunwayTracker(24_000)
         val writer = SlicePcmWriter(validate(raw), output, runway, 24_000)
         writer.stream(
             isStopped = { guard.isCancelled() || replaced },
@@ -1018,15 +1018,15 @@ class BatchStreamSupportTest {
             tokens[3 * i + 1] = i * 10
             tokens[3 * i + 2] = (i + 1) * 10
         }
-        val packed = PackedAlignmentEncoder.encode(pauses, tokens, 384, 3840)
+        val packed = PackedAlignmentEncoder.encode(pauses, tokens, 384, 3840, 24_000)
         assertEquals(1284, packed.size)
         assertArrayEquals(intArrayOf(-0x42420101, 1, 128, 384) + pauses + tokens, packed)
-        assertSame(pauses, PackedAlignmentEncoder.encode(pauses, tokens + intArrayOf(1, 2, 3), 385, 4000))
+        assertSame(pauses, PackedAlignmentEncoder.encode(pauses, tokens + intArrayOf(1, 2, 3), 385, 4000, 24_000))
         val extraPause = pauses + 128
-        assertSame(extraPause, PackedAlignmentEncoder.encode(extraPause, tokens, 384, 3840))
+        assertSame(extraPause, PackedAlignmentEncoder.encode(extraPause, tokens, 384, 3840, 24_000))
         assertArrayEquals(
             intArrayOf(-0x42420101, 1, 0, 1, 1, 0, 240000),
-            PackedAlignmentEncoder.encode(intArrayOf(), intArrayOf(1, 0, 240000), 1, 240000),
+            PackedAlignmentEncoder.encode(intArrayOf(), intArrayOf(1, 0, 240000), 1, 240000, 24_000),
         )
     }
 
@@ -1038,10 +1038,35 @@ class BatchStreamSupportTest {
             intArrayOf(3, 0, 10), intArrayOf(1, 0, 101), intArrayOf(1, 0, 5, 1, 5, 10),
             intArrayOf(1, 0, 5, 0x10002, 4, 10),
         )) {
-            assertSame(pauses, PackedAlignmentEncoder.encode(pauses, bad, 2, 100))
+            assertSame(pauses, PackedAlignmentEncoder.encode(pauses, bad, 2, 100, 24_000))
         }
         for (bad in listOf(intArrayOf(-1), intArrayOf(2, 1), intArrayOf(5))) {
-            assertSame(bad, PackedAlignmentEncoder.encode(bad, intArrayOf(1, 0, 1), 1, 100))
+            assertSame(bad, PackedAlignmentEncoder.encode(bad, intArrayOf(1, 0, 1), 1, 100, 24_000))
+        }
+    }
+
+    @Test
+    fun nativeRateClocksMeasureTheSamePlaybackTime() {
+        for (rate in listOf(24_000, 44_100, 48_000)) {
+            val tracker = PlaybackRunwayTracker(rate) { 0L }
+            tracker.onSamplesProduced(4L * rate)
+            tracker.reportProgress(rate.toLong(), 1f)
+            assertEquals(3.0, tracker.bufferedSeconds(), 0.001)
+
+            val silence = ByteArray(rate / 5)
+            val tone = ByteArray(rate / 5) { 0x40 }
+            val scanner = RmsPauseScanner(rate)
+            scanner.feed(tone)
+            scanner.feed(silence)
+            scanner.feed(tone)
+            assertArrayEquals(intArrayOf(150), scanner.finish())
+
+            val pauses = intArrayOf(100)
+            val frames = rate / 10 - 1
+            val packed = PackedAlignmentEncoder.encode(
+                pauses, intArrayOf(1, 0, frames), 1, frames.toLong(), rate,
+            )
+            assertSame(pauses, packed)
         }
     }
 }

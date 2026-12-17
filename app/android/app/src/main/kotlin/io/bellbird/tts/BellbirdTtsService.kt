@@ -249,8 +249,8 @@ internal object TtsMetadataResolver {
  * Pure-native Android System TTS Service (~180 lines).
  *
  * IRON RULE: Never starts FlutterEngine during background audiobook playback.
- * Streams 24kHz PCM16 Mono directly from Rust `libvoice_engine.so` via a reusable
- * 9.6KB DirectByteBuffer (200ms/chunk) with <20ms atomic `onStop()` cancellation.
+ * Streams native-rate PCM16 Mono directly from Rust `libvoice_engine.so` via a reusable
+ * DirectByteBuffer (200ms/chunk) with <20ms atomic `onStop()` cancellation.
  */
 class BellbirdTtsService : TextToSpeechService() {
     companion object {
@@ -264,9 +264,9 @@ class BellbirdTtsService : TextToSpeechService() {
     @Volatile
     private var activeCancelToken: Long = 0L
 
-    // Single reusable zero-copy DirectByteBuffer (9.6KB = 200ms @ 24kHz PCM16 Mono)
-    private val directPcmBuffer: ByteBuffer = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
-    private val transferBytes = ByteArray(EngineBridge.CHUNK_BYTES)
+    // Single reusable zero-copy DirectByteBuffer (200 ms native-rate PCM16 Mono)
+    private val directPcmBuffer by lazy { ByteBuffer.allocateDirect(EngineBridge.chunkBytes) }
+    private val transferBytes by lazy { ByteArray(EngineBridge.chunkBytes) }
     private val metaBuf = IntArray(2)
     private val statusBuf = IntArray(1)
 
@@ -335,7 +335,8 @@ class BellbirdTtsService : TextToSpeechService() {
         val started = if (profile) System.nanoTime() else 0L
         val text = spokenText(request.charSequenceText?.toString().orEmpty())
         if (text.isEmpty()) {
-            callback.start(EngineBridge.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
+            // No samples follow. Complete the Android callback without loading a model.
+            callback.start(24_000, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
             callback.done()
             return
         }
@@ -392,7 +393,7 @@ class BellbirdTtsService : TextToSpeechService() {
         var callbackNs = 0L
         var maxCallbackNs = 0L
         var acceptedBytes = 0L
-        val measurement = Diagnostics.streams.begin(Route.SYSTEM)
+        val measurement = Diagnostics.streams.begin(Route.SYSTEM, EngineBridge.outputHz)
         val wakeLock = acquireSynthesisWakeLock()
         try {
             if (generation.get() != myGen) {
@@ -433,7 +434,7 @@ class BellbirdTtsService : TextToSpeechService() {
 
             measurement.outcome = Outcome.REJECTED
             if (callback.start(
-                    EngineBridge.SAMPLE_RATE,
+                    EngineBridge.outputHz,
                     AudioFormat.ENCODING_PCM_16BIT,
                     EngineBridge.CHANNELS,
                 ) != TextToSpeech.SUCCESS
@@ -441,7 +442,8 @@ class BellbirdTtsService : TextToSpeechService() {
                 return
             }
 
-            val maxChunk = callback.maxBufferSize.coerceAtLeast(1024)
+            val maxChunk = callback.maxBufferSize and -2
+            if (maxChunk < 2) { callback.error(); return }
             while (true) {
                 val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
                 if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {

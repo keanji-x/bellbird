@@ -20,9 +20,9 @@ internal data class PcmHealth(
  * include that fraction in Q4, so even the last sample is audited. Window
  * counts make the sub-ms slop explicit. Never retain per-sample magnitudes.
  */
-internal class PcmMeter {
+internal class PcmMeter(sampleRate: Int) {
+    private val binSamples = (sampleRate / 1000).also { require(it > 0) }
     private companion object {
-        const val BIN = EngineBridge.SAMPLE_RATE / 1000
         const val BINS = 1001
     }
 
@@ -41,9 +41,9 @@ internal class PcmMeter {
         var offset = 0
         val limit = minOf(bytes.size, length)
         while (offset + 1 < limit) {
-            val index = (total / BIN % BINS).toInt()
-            val used = (total % BIN).toInt()
-            val n = minOf(BIN - used, (limit - offset) / 2)
+            val index = (total / binSamples % BINS).toInt()
+            val used = (total % binSamples).toInt()
+            val n = minOf(binSamples - used, (limit - offset) / 2)
             var e = 0L
             var d = 0L
             var hits = 0
@@ -81,15 +81,15 @@ internal class PcmMeter {
         val count = end - start
         if (count <= 0) return null
         var e = 0L
-        var d = -leading[(start / BIN % BINS).toInt()]
+        var d = -leading[(start / binSamples % BINS).toInt()]
         var hits = 0
         var pos = start
         while (pos < end) {
-            val i = (pos / BIN % BINS).toInt()
+            val i = (pos / binSamples % BINS).toInt()
             e += energy[i]
             d += differences[i]
             hits += steps[i]
-            pos += BIN
+            pos += binSamples
         }
         return Quarter(count.toInt(), db(e, count), if (e == 0L || count < 2) null else d / (4.0 * e), hits)
     }
@@ -98,18 +98,18 @@ internal class PcmMeter {
         previous = 0
         if (total == 0L) return null
         // Keep the v1 110–120 ms tail comparable across upgrades.
-        val start = maxOf(0L, ((total - 1) / (BIN * 10) - 11) * BIN * 10)
+        val start = maxOf(0L, ((total - 1) / (binSamples * 10) - 11) * binSamples * 10)
         val tail = window(start, total)!!
         var body = power
         var pos = start
         while (pos < total) {
-            body -= energy[(pos / BIN % BINS).toInt()]
-            pos += BIN
+            body -= energy[(pos / binSamples % BINS).toInt()]
+            pos += binSamples
         }
-        val aligned = total - total % BIN
+        val aligned = total - total % binSamples
         val quarters = List(4) { i ->
-            val begin = aligned - (4 - i) * 250 * BIN
-            window(begin, if (i == 3) total else begin + 250 * BIN)
+            val begin = aligned - (4 - i) * 250 * binSamples
+            window(begin, if (i == 3) total else begin + 250 * binSamples)
         }
         return PcmHealth(
             peak, clips, jumps, if (start == 0L) null else db(body, start),

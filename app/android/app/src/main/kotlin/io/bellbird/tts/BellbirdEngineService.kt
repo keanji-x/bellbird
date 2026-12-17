@@ -196,7 +196,8 @@ class BellbirdEngineService : Service() {
                 .put("apiVersion", API_VERSION)
                 .put("modelName", modelName)
                 .put("htpActive", htpActive)
-                .put("sampleRate", EngineBridge.SAMPLE_RATE)
+                .apply { if (ready) put("sampleRate", EngineBridge.outputHz) }
+                .put("pcmEncoding", "pcm_s16le")
                 .put("channels", EngineBridge.CHANNELS)
                 .put("maxBatchItems", MAX_BATCH_ITEMS)
                 .put("maxItemChars", MAX_ITEM_CHARS)
@@ -275,15 +276,23 @@ class BellbirdEngineService : Service() {
             val callingUid = Binder.getCallingUid()
             val callerPkg = resolveCallerPackage(callingUid)
 
-            val rawRequest = parseRawBatchRequest(requestJson)
-            if (rawRequest == null) {
-                Log.w(TAG, "Invalid openBatchStream JSON from $callerPkg")
+            val parsed = runCatching { JSONObject(requestJson) }.getOrNull()
+            val sessionId = parsed?.optString("sessionId").orEmpty().trim()
+            fun reject(code: Int, message: String): Nothing? {
                 closeQuietly(pcmWritePipe)
-                safeCallback {
-                    callback.onSessionError("", ERR_INVALID_REQUEST, "Malformed request JSON")
-                }
+                safeCallback { callback.onSessionError(sessionId, code, message) }
                 return null
             }
+            if (parsed == null) return reject(ERR_INVALID_REQUEST, "Malformed request JSON")
+            if (!EngineBridge.isInitialized()) {
+                EngineBridge.triggerAsyncInit(applicationContext)
+                return reject(ERR_ENGINE_NOT_READY, "Wait for engine metadata before opening a stream")
+            }
+            if (parsed.has("expectedSampleRate") && parsed.opt("expectedSampleRate") != EngineBridge.outputHz) {
+                return reject(ERR_INVALID_REQUEST, "Output rate does not match expectedSampleRate")
+            }
+            val rawRequest = parseRawBatchRequest(parsed)
+                ?: return reject(ERR_INVALID_REQUEST, "Invalid batch request")
 
             val knownPresets = listStylePresetsSafe().associate {
                 it.id to it.toBatchStylePresetMeta()
@@ -328,7 +337,7 @@ class BellbirdEngineService : Service() {
 
             val myGen = generation.incrementAndGet()
             val runway = PlaybackRunwayTracker(
-                sampleRate = EngineBridge.SAMPLE_RATE,
+                sampleRate = EngineBridge.outputHz,
             )
             val session = ActiveBatchSession(
                 gen = myGen,
@@ -473,12 +482,7 @@ class BellbirdEngineService : Service() {
         super.onDestroy()
     }
 
-    private fun parseRawBatchRequest(requestJson: String): RawBatchRequest? {
-        val parsed = try {
-            JSONObject(requestJson)
-        } catch (_: Exception) {
-            return null
-        }
+    private fun parseRawBatchRequest(parsed: JSONObject): RawBatchRequest? {
         val sessionId = parsed.optString("sessionId", "").trim()
             .ifEmpty { "s_${System.nanoTime()}" }
         val voiceId = parsed.optString("voiceId", "").trim()
@@ -575,8 +579,8 @@ class BellbirdEngineService : Service() {
         deathRecipient: IBinder.DeathRecipient,
     ) {
         var wakeLock: PowerManager.WakeLock? = null
-        val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
-        val pcmBytes = ByteArray(EngineBridge.CHUNK_BYTES)
+        val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
+        val pcmBytes = ByteArray(EngineBridge.chunkBytes)
         val statusBuf = IntArray(1)
         val metaBuf = IntArray(2)
         val batchMetaBuf = IntArray(4)
@@ -621,7 +625,7 @@ class BellbirdEngineService : Service() {
             safeCallback {
                 callback.onSessionStarted(
                     session.sessionId,
-                    EngineBridge.SAMPLE_RATE,
+                    EngineBridge.outputHz,
                     EngineBridge.CHANNELS,
                 )
             }
@@ -631,7 +635,7 @@ class BellbirdEngineService : Service() {
             val supportsStyle = EngineBridge.nativeSupportsStyleControl()
 
             val writer = SlicePcmWriter(
-                request, ParcelFileDescriptor.AutoCloseOutputStream(session.pipe), session.runway, EngineBridge.SAMPLE_RATE,
+                request, ParcelFileDescriptor.AutoCloseOutputStream(session.pipe), session.runway, EngineBridge.outputHz,
             )
             writer.stream(
                 isStopped = { isSessionStopped(session) },
@@ -722,7 +726,7 @@ class BellbirdEngineService : Service() {
                             val uttStartSamples = LongArray(waveItems.size)
                             val uttSampleCounts = LongArray(waveItems.size)
                             val scanners = if (request.detectPauses) {
-                                Array(waveItems.size) { RmsPauseScanner(EngineBridge.SAMPLE_RATE) }
+                                Array(waveItems.size) { RmsPauseScanner(EngineBridge.outputHz) }
                             } else {
                                 null
                             }
@@ -749,7 +753,7 @@ class BellbirdEngineService : Service() {
                                 val item = waveItems[localIdx]
                                 val samples = uttSampleCounts[localIdx]
                                 val pauses = scanners?.get(localIdx)?.finish() ?: IntArray(0)
-                                val payload = PackedAlignmentEncoder.encode(pauses, tokens, item.rawText.length, samples)
+                                val payload = PackedAlignmentEncoder.encode(pauses, tokens, item.rawText.length, samples, EngineBridge.outputHz)
                                 safeCallback {
                                     callback.onUtteranceMapped(
                                         session.sessionId,
@@ -873,9 +877,9 @@ class BellbirdEngineService : Service() {
 
                     val rawToken = EngineBridge.nativeCancelTokenNew()
                     var uttSamples = 0L
-                    val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.SAMPLE_RATE) else null
+                    val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.outputHz) else null
 
-                    val measurement = Diagnostics.streams.begin(Route.AIDL_SINGLE)
+                    val measurement = Diagnostics.streams.begin(Route.AIDL_SINGLE, EngineBridge.outputHz)
                     val payload = session.cancelToken.useStream(
                         token = rawToken,
                         open = {
@@ -962,7 +966,7 @@ class BellbirdEngineService : Service() {
                             }.getOrNull()
                         } else null
                         val pauses = scanner?.finish() ?: IntArray(0)
-                        PackedAlignmentEncoder.encode(pauses, tokens, currentItem.rawText.length, uttSamples)
+                        PackedAlignmentEncoder.encode(pauses, tokens, currentItem.rawText.length, uttSamples, EngineBridge.outputHz)
                     } ?: return
 
                     if (isSessionStopped(session)) return
@@ -1114,7 +1118,7 @@ class BellbirdEngineService : Service() {
         }
         val statusBuf = IntArray(1)
         val metaBuf = IntArray(2)
-        val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+        val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
         var streamHandle = 0L
         return try {
             streamHandle = EngineBridge.nativeSynthesizeStream(

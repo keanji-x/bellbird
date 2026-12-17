@@ -19,7 +19,7 @@ class DiagnosticsTest {
     }
 
     private fun measure(bytes: ByteArray, chunk: Int = bytes.size): PcmHealth {
-        val meter = PcmMeter()
+        val meter = PcmMeter(24_000)
         for (offset in bytes.indices step chunk) {
             val part = bytes.copyOfRange(offset, minOf(bytes.size, offset + chunk))
             meter.add(part, part.size)
@@ -55,8 +55,8 @@ class DiagnosticsTest {
     }
 
     @Test fun shortSilentAndPartialBinsHaveExplicitMissingValues() {
-        assertNull(PcmMeter().finish())
-        val meter = PcmMeter()
+        assertNull(PcmMeter(24_000).finish())
+        val meter = PcmMeter(24_000)
         meter.add(byteArrayOf(1, 0, 127, 127), 2)
         val single = meter.finish()!!
         assertEquals(1, single.peakAbs)
@@ -77,7 +77,7 @@ class DiagnosticsTest {
         for (token in listOf(0L, 1L, 2L)) {
             val guard = SafeCancelToken(cancelFn = {}, freeFn = {})
             if (token == 2L) guard.cancel()
-            val measurement = history.begin(Route.AIDL_SINGLE)
+            val measurement = history.begin(Route.AIDL_SINGLE, 24_000)
             guard.useStream(
                 token, open = { 0L }, free = { error("no stream to free") },
                 onFinish = { measurement.finish(guard.isCancelled()) },
@@ -91,12 +91,12 @@ class DiagnosticsTest {
     @Test fun historyHasFixedCapacityDetachedSnapshotsAndNoSystemTrackCounter() {
         val history = RecentStreams()
         assertTrue(history.snapshot().isEmpty())
-        history.begin(Route.SYSTEM).finish(true, 77)
+        history.begin(Route.SYSTEM, 24_000).finish(true, 77)
         val before = history.snapshot()
         assertNull(before.single().underruns)
         assertTrue(before.single().first)
         assertEquals(Outcome.CANCELLED, before.single().outcome)
-        repeat(4) { history.begin(Route.PREVIEW).finish(false, it) }
+        repeat(4) { history.begin(Route.PREVIEW, 24_000).finish(false, it) }
         assertEquals(listOf(3, 2, 1), history.snapshot().map { it.underruns })
         assertTrue(history.snapshot().none { it.first })
         assertEquals(1, before.size)
@@ -112,7 +112,7 @@ class DiagnosticsTest {
                     start.await()
                     val bytes = pcm(16) { id }
                     repeat(500) {
-                        val stream = history.begin(Route.PREVIEW)
+                        val stream = history.begin(Route.PREVIEW, 24_000)
                         stream.add(bytes, bytes.size)
                         stream.finish(false, id)
                         val snapshot = history.snapshot()

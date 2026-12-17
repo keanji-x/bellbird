@@ -42,11 +42,16 @@ class PublicSelfCheckTest {
     }
 
     @Test fun wavIsBoundedMonoPcmWithoutMetadata() {
-        for (size in listOf(-2, 0, 3, 240002)) {
-            assertTrue(runCatching { PublicSelfCheck.wavHeader(size) }.isFailure)
+        for (rate in listOf(24_000, 44_100, 48_000)) checkHeader(rate)
+    }
+
+    private fun checkHeader(rate: Int) {
+        val maxBytes = rate * 10
+        for (size in listOf(-2, 0, 3, maxBytes + 2)) {
+            assertTrue(runCatching { PublicSelfCheck.wavHeader(size, rate) }.isFailure)
         }
-        for (size in listOf(2, 240000)) {
-            val header = ByteBuffer.wrap(PublicSelfCheck.wavHeader(size)).order(ByteOrder.LITTLE_ENDIAN)
+        for (size in listOf(2, maxBytes)) {
+            val header = ByteBuffer.wrap(PublicSelfCheck.wavHeader(size, rate)).order(ByteOrder.LITTLE_ENDIAN)
             assertEquals(44, header.capacity())
             assertEquals("RIFF", String(header.array(), 0, 4))
             assertEquals(36 + size, header.getInt(4))
@@ -54,8 +59,8 @@ class PublicSelfCheckTest {
             assertEquals(16, header.getInt(16))
             assertEquals(1, header.getShort(20).toInt())
             assertEquals(1, header.getShort(22).toInt())
-            assertEquals(24000, header.getInt(24))
-            assertEquals(48000, header.getInt(28))
+            assertEquals(rate, header.getInt(24))
+            assertEquals(rate * 2, header.getInt(28))
             assertEquals(2, header.getShort(32).toInt())
             assertEquals(16, header.getShort(34).toInt())
             assertEquals("data", String(header.array(), 36, 4))

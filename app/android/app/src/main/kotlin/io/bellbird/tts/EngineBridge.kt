@@ -380,9 +380,14 @@ object EngineBridge {
         "voxcpm_1.5.qtts",
     )
 
-    const val SAMPLE_RATE = 24_000
+    // Rust binds one immutable output format per engine process. Read only after init.
+    val outputHz: Int by lazy {
+        nativeOutputSampleRate().also { check(it > 0) { "PCM format unavailable" } }
+    }
     const val CHANNELS = 1
-    const val CHUNK_BYTES = 9_600 // 200ms @ 24kHz PCM16 Mono
+    val chunkBytes: Int get() = outputHz / 5 * 2 // 200 ms mono PCM16
+
+    @JvmStatic private external fun nativeOutputSampleRate(): Int
 
     const val STATUS_OK = 0
     const val STATUS_ERR_NOT_INIT = 1
@@ -1083,9 +1088,7 @@ object EngineBridge {
             },
         )
 
-        if (outcome != null) {
-            return@ensureInitialized true
-        }
+        if (outcome != null) return@ensureInitialized true
 
         if (Diagnostics.engine.init == InitState.LOADING) {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)

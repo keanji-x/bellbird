@@ -3,7 +3,7 @@ package io.bellbird.tts.api;
 /**
  * Non-blocking oneway callback from Bellbird's batch synthesis worker back to the client.
  *
- * All sample indices (`startSample`, `sampleCount`, `totalSamples`) are 0-based 24 kHz mono
+ * All sample indices (`startSample`, `sampleCount`, `totalSamples`) are 0-based native-rate mono
  * PCM16 frame offsets within the continuous stream written to `pcmWritePipe`, including any
  * client-requested `interItemPauseMs` silence inserted between items.
  */
@@ -18,7 +18,7 @@ oneway interface IBellbirdCallback {
     const int ERR_BUSY = 1007;
     const int ERR_INTERNAL = 1099;
 
-    /** Emitted once the stream is ready and PCM output is about to begin. */
+    /** Configure playback at exactly this rate. The rate is fixed for the entire session. */
     void onSessionStarted(String sessionId, int sampleRate, int channels);
 
     /** Emitted right before the first PCM sample of [utteranceId] is written to the pipe. */

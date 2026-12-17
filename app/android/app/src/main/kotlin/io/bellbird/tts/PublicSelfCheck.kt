@@ -35,31 +35,30 @@ internal class SelfCheckGate {
 }
 
 /** Only the fixed native entry point can produce an exportable recording. */
-internal class PublicSelfCheck private constructor(private val pcm: ByteArray, private val size: Int) {
+internal class PublicSelfCheck private constructor(private val pcm: ByteArray, private val size: Int, private val rate: Int) {
     fun writeTo(output: OutputStream) {
-        output.write(wavHeader(size))
+        output.write(wavHeader(size, rate))
         output.write(pcm, 0, size)
     }
 
     companion object {
-        private const val RATE = EngineBridge.SAMPLE_RATE
-        internal const val MAX_BYTES = RATE * 2 * 5
+        private fun maxBytes(rate: Int) = rate * 2 * 5
 
-        internal fun wavHeader(size: Int): ByteArray {
-            require(size in 2..MAX_BYTES && size % 2 == 0)
+        internal fun wavHeader(size: Int, rate: Int): ByteArray {
+            require(size in 2..maxBytes(rate) && size % 2 == 0)
             return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
                 .put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray())
-                .putInt(16).putShort(1).putShort(1).putInt(RATE).putInt(RATE * 2)
+                .putInt(16).putShort(1).putShort(1).putInt(rate).putInt(rate * 2)
                 .putShort(2).putShort(16).put("data".toByteArray()).putInt(size).array()
         }
 
         fun run(context: Context): PublicSelfCheck? {
             // Keep cold initialization out of the standardized synthesis timer.
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
-            val measurement = Diagnostics.streams.begin(Route.SELF_CHECK)
+            if (!ready) return null
+            val measurement = Diagnostics.streams.begin(Route.SELF_CHECK, EngineBridge.outputHz)
             var handle = 0L
             try {
-                if (!ready) return null
                 measurement.outcome = Outcome.REJECTED
                 handle = EngineBridge.nativeOpenSelfCheck()
                 if (handle == 0L) return null
@@ -81,10 +80,11 @@ internal class PublicSelfCheck private constructor(private val pcm: ByteArray, p
         }
 
         private fun read(handle: Long, measurement: StreamMeasurement): PublicSelfCheck? {
-            val buffer = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+            val buffer = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
             val chunk = ByteArray(buffer.capacity())
             val meta = IntArray(2)
-            val pcm = ByteArray(MAX_BYTES)
+            val rate = EngineBridge.outputHz
+            val pcm = ByteArray(maxBytes(rate))
             var size = 0
             // Keep at most the first five seconds. Require a successful EOF even if
             // the utterance runs slightly long, so a late error cannot publish a clip.
@@ -96,19 +96,19 @@ internal class PublicSelfCheck private constructor(private val pcm: ByteArray, p
                 val final = meta[1] != 0
                 if (count !in 0..chunk.size || count % 2 != 0 || (count == 0 && !final)) return null
                 total += count
-                if (total > MAX_BYTES * 3) return null
+                if (total > pcm.size * 3) return null
                 if (count > 0) {
                     buffer.position(0)
                     buffer.get(chunk, 0, count)
                     measurement.add(chunk, count)
-                    val keep = minOf(count, MAX_BYTES - size)
+                    val keep = minOf(count, pcm.size - size)
                     chunk.copyInto(pcm, size, 0, keep)
                     size += keep
                 }
                 if (final) {
                     if (size == 0) return null
                     measurement.outcome = Outcome.DONE
-                    return PublicSelfCheck(pcm, size)
+                    return PublicSelfCheck(pcm, size, rate)
                 }
             }
         }

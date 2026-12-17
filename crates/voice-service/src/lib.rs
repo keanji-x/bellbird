@@ -44,7 +44,14 @@ pub struct BatchStreamHandle {
     alignment: ReaderAlignment,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Contract,
+    Native,
+}
+
 struct EngineState {
+    output: OutputMode,
     profile: DeviceProfile,
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
@@ -116,8 +123,8 @@ fn shared_thermal() -> Arc<AtomicU8> {
         .clone()
 }
 
-fn check_source(engine: &EngineState, key: &SourceKey) -> Result<(), TtsError> {
-    if engine.source == *key {
+fn check_source(engine: &EngineState, key: &SourceKey, output: OutputMode) -> Result<(), TtsError> {
+    if engine.source == *key && engine.output == output {
         Ok(())
     } else {
         Err(TtsError::AlreadyInitialized)
@@ -128,15 +135,19 @@ fn check_source(engine: &EngineState, key: &SourceKey) -> Result<(), TtsError> {
 /// never duplicate 1.5 GB model loads, while sharing a persistent `GLOBAL_THERMAL` atomic
 /// that captures OS thermal notifications even before/during initialization.
 pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
+    init_with_output(source, cache_dir, OutputMode::Contract)
+}
+
+fn init_with_output(source: ModelSource, cache_dir: String, output: OutputMode) -> Result<(), TtsError> {
     let key = SourceKey::new(&source)?;
     if let Some(engine) = GLOBAL_ENGINE.get() {
-        return check_source(engine, &key);
+        return check_source(engine, &key, output);
     }
     let _init_guard = INIT_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(engine) = GLOBAL_ENGINE.get() {
-        return check_source(engine, &key);
+        return check_source(engine, &key, output);
     }
     let thermal = shared_thermal();
     let profile = DeviceProfile::probe();
@@ -156,10 +167,14 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
                 Qwen3TtsPipeline::from_container(container, cache_path, profile.clone())?
                     .with_thermal_status(thermal.clone()),
             ),
-            ModelArch::VoxCpm15 => Arc::new(
-                VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
-                    .with_thermal_status(thermal.clone()),
-            ),
+            ModelArch::VoxCpm15 => {
+                let vox = VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
+                    .with_thermal_status(thermal.clone());
+                Arc::new(match output {
+                    OutputMode::Native => vox.with_native_output(),
+                    OutputMode::Contract => vox,
+                })
+            }
             ModelArch::ProsodyLm => {
                 return Err(TtsError::InvalidModel(
                     "prosody_lm model cannot be loaded as the primary TTS engine".into(),
@@ -191,13 +206,14 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
     }
 
     let engine = EngineState {
+        output,
         profile,
         pipeline,
         thermal,
         source: key,
     };
     if let Err(loser) = GLOBAL_ENGINE.set(engine) {
-        return check_source(current_engine()?, &loser.source);
+        return check_source(current_engine()?, &loser.source, loser.output);
     }
     // Close the init_engine vs concurrent set_voices_dir race: if another thread updated
     // GLOBAL_VOICES_DIR between our snapshot above and GLOBAL_ENGINE.set, apply it now.
@@ -362,6 +378,7 @@ pub fn synthesize_batch_stream(
     let eng = current_engine()?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let alignment = ReaderAlignment::new(
+        eng.pipeline.output_sample_rate(),
         &sentences,
         voice_models::text_frontend::ChunkBudget::Standard,
         cancel.clone(),
@@ -434,6 +451,7 @@ pub fn synthesize_stream_with_intent(
         ProsodyControlIntent::FollowSettings { .. } => Some(prosody::service_resolver()),
     };
     let alignment = ReaderAlignment::new(
+        eng.pipeline.output_sample_rate(),
         std::slice::from_ref(&req.text),
         eng.pipeline.stream_chunk_budget(),
         cancel.clone(),
