@@ -7,7 +7,26 @@ from release_catalog import GUIDE, MANIFEST, catalog, refresh, render_notes, tab
 
 @pytest.fixture
 def manifest():
-    return json.loads(MANIFEST.read_text())
+    # Exercise future stable releases independently of the live preview-only setup.
+    data = json.loads(MANIFEST.read_text())
+    if "archive" in data:
+        data["stable"] = data.pop("archive")
+    return data
+
+
+def test_preview_only(manifest):
+    manifest["archive"] = manifest.pop("stable")
+    public, channels = catalog(manifest)
+    assert "stable" not in channels
+    assert public["assets"]["core_qcom"]["version"] == manifest["preview"]["core_qcom"]["tag"]
+    docs = render_notes(manifest, public, channels)
+    assert "v0.2.2" not in docs and "model-v1" not in docs
+    assert "Archived" not in docs["detect-v0.2.0"]["name"]
+    assert "稳定版" not in docs[manifest["preview"]["core_qcom"]["tag"]]["body"]
+    for choice in ("archive", "stable"):
+        manifest["downloads"] = choice
+        with pytest.raises(ValueError, match="Archived"):
+            catalog(manifest)
 
 
 @pytest.mark.parametrize("choice", ["stable", "preview"])

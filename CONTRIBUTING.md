@@ -10,7 +10,7 @@ Thank you for your interest in contributing to **Bellbird** — a local, offline
 
 | Level | Who it is for / 适合人群 | Time | Guide / 指南 |
 | :--- | :--- | :---: | :--- |
-| **Level 0 — Device Hardware Report** | Anyone with an Android phone (no PC, no ADB, 0 permissions) | ~1 min | Download [Bellbird-Detect.apk](https://github.com/keanji-x/bellbird/releases/latest) → tap **Run Hardware Detect** → **Copy MD** → open a [Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) |
+| **Level 0 — Device Hardware Report** | Anyone with an Android phone (no PC, no ADB, 0 permissions) | ~1 min | Download [Bellbird-Detect.apk](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk) → tap **Run Hardware Detect** → **Copy MD** → open a [Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) |
 | **Level 1 — SoC Registry & Benchmarks** | Developers adding a new SoC to `soc_registry.toml`, promoting `detect_only → verified`, or updating device benchmarks | ~10–30 min | [docs/CONTRIBUTING_NPU.md](docs/CONTRIBUTING_NPU.md) · [简体中文](docs/CONTRIBUTING_NPU.zh-CN.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 | **Level 2 — Standalone NPU Plugin (ABI v3)** | Engineers building an isolated backend plugin (`libvoice_plugin_<backend>.so`) for Qualcomm / MediaTek / Exynos / Vulkan / LiteRT | Days | Start from [plugins/voice-plugin-template/](plugins/voice-plugin-template/) and validate with `voice-cli verify-plugin --execute` |
 
