@@ -1,4 +1,4 @@
-https://github.com/user-attachments/assets/bd59c031-c031-4c3c-8c64-9ac0e1c7668f
+https://github.com/user-attachments/assets/77ac439b-33ad-436b-aca7-c312dbc2bb0a
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a>
