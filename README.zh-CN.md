@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="docs/assets/bellbird_hero_zh.png" alt="Bellbird — 端侧神经语音引擎与极简离线安卓系统 TTS" width="100%">
-</p>
+https://github.com/user-attachments/assets/bd59c031-c031-4c3c-8c64-9ac0e1c7668f
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a>
