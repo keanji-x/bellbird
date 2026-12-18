@@ -30,6 +30,90 @@ bool _grillePlaying(WidgetTester tester) => tester
     .isPlaying;
 
 void main() {
+  final setup = find.byKey(const Key('open_tts_settings_btn'));
+  final retry = find.byKey(const Key('preview_retry'));
+  for (final ms in [16, 80, 160, 260]) {
+    testWidgets('Setup stays tappable $ms ms after preview failure', (
+      tester,
+    ) async {
+      final fake = FakeVoicePlatformBridge();
+      await _mount(tester, fake);
+      await tester.pumpAndSettle();
+      final original = tester.getRect(setup);
+      await _toggle(tester);
+      fake.emit(failed: true);
+      await tester.pump();
+      await tester.pump(Duration(milliseconds: ms));
+      expect(tester.getRect(setup), original);
+      expect(tester.getRect(retry).overlaps(original), isFalse);
+      await tester.tapAt(original.center);
+      await tester.pumpAndSettle();
+      expect(find.text('前往系统设置'), findsOneWidget);
+      expect(fake.starts, 1);
+    });
+  }
+
+  testWidgets('A stale retry cannot start audio after visiting settings', (
+    tester,
+  ) async {
+    final fake = FakeVoicePlatformBridge();
+    await _mount(tester, fake);
+    await tester.pumpAndSettle();
+    await _toggle(tester);
+    fake.emit(failed: true);
+    await tester.pumpAndSettle();
+    final staleRetry = tester.widget<TextButton>(retry).onPressed!;
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('语音设置'))).pop();
+    await tester.pumpAndSettle();
+    staleRetry();
+    await tester.pump();
+    expect(fake.starts, 1);
+    await tester.tap(retry);
+    await tester.pump();
+    expect(fake.starts, 2);
+  });
+
+  for (final playing in [false, true]) {
+    testWidgets('Setup stops preview before guide (playing=$playing)', (
+      tester,
+    ) async {
+      final fake = FakeVoicePlatformBridge(autoPlay: playing);
+      await _mount(tester, fake);
+      await tester.pumpAndSettle();
+      await _toggle(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(setup);
+      await tester.pumpAndSettle();
+      expect(fake.stopCount, 1);
+      fake.emit();
+      fake.emit(failed: true);
+      await tester.pump();
+      await tester.tap(find.text('前往系统设置'));
+      await tester.pumpAndSettle();
+      expect(fake.openedTtsSettings, isTrue);
+      expect(fake.starts, 1);
+      expect(_grillePlaying(tester), isFalse);
+      expect(retry, findsNothing);
+    });
+  }
+
+  testWidgets('Settings cancels queued preview before hydration', (
+    tester,
+  ) async {
+    final ready = Completer<void>();
+    final fake = FakeVoicePlatformBridge(initialization: ready.future);
+    await _mount(tester, fake);
+    await _toggle(tester);
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pump();
+    ready.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('语音设置'), findsOneWidget);
+    expect(fake.starts, 0);
+  });
+
   testWidgets(
     'Show only reported acceleration and ignore stale preview events',
     (tester) async {

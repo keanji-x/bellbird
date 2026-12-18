@@ -23,6 +23,7 @@ class PreviewPlayer(
 ) {
     companion object {
         private const val TAG = "PreviewPlayer"
+        private val previews = PreviewQueue()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -74,7 +75,7 @@ class PreviewPlayer(
         var estimatedTotalMs = ((nonWsFull * 180.0 / initialRate).toLong()).coerceIn(1_500L, 120_000L)
         var baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
 
-        val thread = Thread({
+        previews.submit({ generation.get() == myGen }) {
             val cancelToken = try {
                 if (EngineBridge.ensureInitialized(context)) EngineBridge.nativeCancelTokenNew() else 0L
             } catch (e: Exception) {
@@ -84,13 +85,13 @@ class PreviewPlayer(
             if (cancelToken == 0L) {
                 emitState(myGen, requestId, playing = false, progress = clampedStart,
                     elapsedMs = baseElapsedMs, totalMs = estimatedTotalMs, completed = false, failed = true)
-                return@Thread
+                return@submit
             }
 
             synchronized(stateLock) {
                 if (generation.get() != myGen) {
                     EngineBridge.nativeCancelTokenFree(cancelToken)
-                    return@Thread
+                    return@submit
                 }
                 activeCancelToken = cancelToken
             }
@@ -114,8 +115,16 @@ class PreviewPlayer(
                 null
             }
 
+            var admitted = false
             val measurement = Diagnostics.streams.begin(Route.PREVIEW, EngineBridge.outputHz)
             try {
+                if (EngineBridge.isHtpActiveIfInitialized()) {
+                    admitted = PlaybackAdmission.npu.enter { generation.get() != myGen }
+                    if (!admitted || generation.get() != myGen) {
+                        if (generation.get() == myGen) Log.w(TAG, "Preview waiting for system TTS timed out")
+                        return@submit
+                    }
+                }
                 val supportsStyleControl = EngineBridge.supportsStyleControl(context)
                 val effectiveRate = resolveEffectiveSpeechRate(rate, supportsStyleControl)
                 estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
@@ -157,7 +166,7 @@ class PreviewPlayer(
                 }
                 if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
                     Log.w(TAG, "Preview synthesize failed: status=${statusBuf[0]}")
-                    return@Thread
+                    return@submit
                 }
 
                 check(EngineBridge.nativeEnableAudiobookBuffer(streamHandle) == EngineBridge.STATUS_OK) {
@@ -192,7 +201,7 @@ class PreviewPlayer(
 
                 synchronized(stateLock) {
                     if (generation.get() != myGen) {
-                        return@Thread
+                        return@submit
                     }
                     activeTrack = track
                 }
@@ -224,7 +233,7 @@ class PreviewPlayer(
                         var offset = 0
                         while (offset < bytesWritten && generation.get() == myGen) {
                             val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
-                            if (generation.get() != myGen) return@Thread
+                            if (generation.get() != myGen) return@submit
                             check(written > 0) { "AudioTrack write failed: $written" }
                             offset += written
                             totalWrittenBytes += written
@@ -235,7 +244,7 @@ class PreviewPlayer(
                     // final packet contains no samples.
                     if (!started && totalWrittenBytes > 0 && (totalWrittenBytes >= prefillBytes || isFinal)) {
                         synchronized(stateLock) {
-                            if (generation.get() != myGen) return@Thread
+                            if (generation.get() != myGen) return@submit
                             track.play()
                             started = track.playState == AudioTrack.PLAYSTATE_PLAYING
                         }
@@ -343,9 +352,18 @@ class PreviewPlayer(
                     } catch (_: Exception) {}
                 }
                 if (completed) measurement.outcome = Outcome.DONE
-                if (streamHandle != 0L) measurement.capture(streamHandle)
+                try {
+                    if (streamHandle != 0L) {
+                        try {
+                            measurement.capture(streamHandle)
+                        } finally {
+                            EngineBridge.nativeStreamFree(streamHandle)
+                        }
+                    }
+                } finally {
+                    if (admitted) PlaybackAdmission.npu.leave()
+                }
                 measurement.finish(cancelled || generation.get() != myGen, underruns)
-                if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
@@ -364,9 +382,7 @@ class PreviewPlayer(
                     )
                 }
             }
-        }, "bellbird-preview-$myGen")
-        thread.isDaemon = true
-        thread.start()
+        }
     }
 
     fun stop(emitIdle: Boolean = true) {

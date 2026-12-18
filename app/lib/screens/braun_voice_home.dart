@@ -493,10 +493,25 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     return route;
   }
 
-  Future<void> _enableReading({bool showGuide = false}) async {
+  Future<void> _openSettings() => _enableReading(openSheet: true);
+
+  Future<void> _enableReading({bool openSheet = false}) async {
     if (_configuring) return;
     _configuring = true;
     try {
+      // Invalidate queued starts and delayed voice selections before navigation.
+      if (_phase.active) {
+        await _stopPreview();
+        if (!mounted) return;
+      } else {
+        setState(() => ++_requestId);
+      }
+      var showGuide = false;
+      if (openSheet) {
+        final action = await _showSettingsSheet();
+        if (!mounted || action == null) return;
+        showGuide = action == ReadingSettingsAction.guide;
+      }
       if (!showGuide && _reading.prompt == ReadingPrompt.unknown) {
         await _refreshSystemTtsStatus();
         if (!mounted || _reading.prompt != ReadingPrompt.unknown) return;
@@ -556,6 +571,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     if (!_engineStatus.ready) return;
     // MethodChannel writes are ordered. Only the latest tap should start audio.
+    final requestAtSelection = _requestId;
     final revision = ++_selectionRevision;
     _pendingVoice = voice;
     try {
@@ -582,7 +598,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final keep =
         _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
     final play =
-        (_phase.active || fromSheet) &&
+        (_phase.active || (fromSheet && requestAtSelection == _requestId)) &&
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
     // Before audio starts, the visual focus may be a placeholder line.
     final resume = switch (_phase) {
@@ -624,6 +640,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _startPreview({required double startProgress}) async {
+    if (_configuring) return;
     final id = ++_requestId;
     _retryProgress = startProgress.clamp(0.0, 0.92);
     if (_loading) {
@@ -843,7 +860,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  Future<void> _openSettings() async {
+  Future<ReadingSettingsAction?> _showSettingsSheet() async {
     final action = await showReadingSettings(
       context: context,
       palette: _currentVoice.palette,
@@ -853,7 +870,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       languageController: _effectiveLanguageController,
       onSelectLanguage: _selectAppLanguage,
     );
-    if (!mounted || action == null) return;
+    if (!mounted || action == null) return null;
     if (action == ReadingSettingsAction.diagnostics) {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
@@ -866,9 +883,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           ),
         ),
       );
-      return;
+      return null;
     }
-    await _enableReading(showGuide: action == ReadingSettingsAction.guide);
+    return action;
   }
 
   int _activeLineIndex() {
@@ -920,6 +937,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                 child: LayoutBuilder(
                   builder: (context, bounds) {
                     final compact = bounds.maxHeight < 640;
+                    final request = _requestId;
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -972,7 +990,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                             onSettings: _openSettings,
                             onEnable: _enableReading,
                             onSkip: _switchVoiceByDelta,
-                            onPlay: _togglePlayPause,
+                            onPlay: () {
+                              if (mounted && request == _requestId) {
+                                _togglePlayPause();
+                              }
+                            },
                             onVoices: _openVoiceSheet,
                           ),
                         ],

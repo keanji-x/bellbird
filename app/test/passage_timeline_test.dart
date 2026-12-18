@@ -3,6 +3,17 @@ import 'package:bellbird/models/passage_timeline.dart';
 import 'package:bellbird/models/voice_models.dart';
 
 void main() {
+  test('Autumn opening flows across two lines without shifting seeks', () {
+    final sample = SamplePassage.curatedPassages.first;
+    final timeline = PassageTimeline(sample);
+    expect(timeline.text, startsWith('窗外的银杏叶又落了一层，十月的风吹过老屋的窗台\n'));
+    for (var i = 0; i < sample.lines.length; i++) {
+      final offset = (timeline.startOf(i) * timeline.text.length).floor();
+      expect(timeline.text.substring(offset), startsWith(sample.lines[i]));
+    }
+    expect(SamplePassage.custom('一行\n二行').fullText, '一行\n二行');
+  });
+
   final passage = SamplePassage.custom('🌙\n听见风声\nOne more line');
   final timeline = PassageTimeline(passage);
 
