@@ -296,7 +296,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         requestId: id,
         voiceId: _hasReferenceMedia || _hasMatchingDesignedAnchor
             ? _source
-            : VoiceStyle.baseSpeaker,
+            : widget.catalog.baseSpeakerId,
         text: _sentence,
         speechRate: 1,
         controlPrompt: _hasMatchingDesignedAnchor ? '' : _description,

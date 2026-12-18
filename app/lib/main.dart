@@ -5,25 +5,26 @@ import 'l10n/app_strings.dart';
 import 'screens/braun_voice_home.dart';
 import 'services/role_api.dart';
 import 'services/tts_platform_channel.dart';
+import 'theme/morandi_palettes.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-  runApp(const QwenVoiceApp());
+  runApp(const BellbirdApp());
 }
 
-class QwenVoiceApp extends StatefulWidget {
-  const QwenVoiceApp({super.key, this.bridge, this.roleApi});
+class BellbirdApp extends StatefulWidget {
+  const BellbirdApp({super.key, this.bridge, this.roleApi});
 
   final VoicePlatformBridge? bridge;
   final RoleApi? roleApi;
 
   @override
-  State<QwenVoiceApp> createState() => _QwenVoiceAppState();
+  State<BellbirdApp> createState() => _BellbirdAppState();
 }
 
-class _QwenVoiceAppState extends State<QwenVoiceApp> {
+class _BellbirdAppState extends State<BellbirdApp> {
   final AppLanguageController _languageController = AppLanguageController();
 
   @override
@@ -50,7 +51,7 @@ class _QwenVoiceAppState extends State<QwenVoiceApp> {
               useMaterial3: true,
               brightness: Brightness.dark,
               colorScheme: ColorScheme.fromSeed(
-                seedColor: const Color(0xFFF3B6A5),
+                seedColor: MorandiPalette.defaultSurface.accent,
                 brightness: Brightness.dark,
               ),
               fontFamilyFallback: const [

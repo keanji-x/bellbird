@@ -1,10 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Curated Giorgio Morandi matte architectural palettes for each built-in voice.
-/// Smoothly interpolated via [MorandiPalette.lerp] when switching voices (450ms).
+/// Curated Giorgio Morandi matte architectural palettes for voices and roles.
+/// Single source of truth for palette identity, startup persistence keys, and
+/// deterministic voice/role color resolution.
 @immutable
 class MorandiPalette {
   const MorandiPalette({
+    required this.key,
     required this.name,
     required this.surfaceTop,
     required this.surfaceBottom,
@@ -13,6 +15,7 @@ class MorandiPalette {
     required this.inkSecondary,
   });
 
+  final String key;
   final String name;
   final Color surfaceTop;
   final Color surfaceBottom;
@@ -29,6 +32,7 @@ class MorandiPalette {
   );
 
   static const MorandiPalette dustyRose = MorandiPalette(
+    key: 'dusty_rose',
     name: '暮玫瑰',
     surfaceTop: Color(0xFF895F67),
     surfaceBottom: Color(0xFF30212B),
@@ -38,6 +42,7 @@ class MorandiPalette {
   );
 
   static const MorandiPalette slateMist = MorandiPalette(
+    key: 'slate_mist',
     name: '雾海蓝',
     surfaceTop: Color(0xFF426E89),
     surfaceBottom: Color(0xFF112A40),
@@ -47,6 +52,7 @@ class MorandiPalette {
   );
 
   static const MorandiPalette sageAsh = MorandiPalette(
+    key: 'sage_ash',
     name: '松石绿',
     surfaceTop: Color(0xFF50786E),
     surfaceBottom: Color(0xFF162F2D),
@@ -56,6 +62,7 @@ class MorandiPalette {
   );
 
   static const MorandiPalette oatKhaki = MorandiPalette(
+    key: 'oat_khaki',
     name: '暖檀褐',
     surfaceTop: Color(0xFF846E5A),
     surfaceBottom: Color(0xFF302623),
@@ -65,6 +72,7 @@ class MorandiPalette {
   );
 
   static const MorandiPalette lilacSmoke = MorandiPalette(
+    key: 'lilac_smoke',
     name: '暮烟紫',
     surfaceTop: Color(0xFF71668B),
     surfaceBottom: Color(0xFF2C243E),
@@ -72,6 +80,10 @@ class MorandiPalette {
     ink: Color(0xFFF9F4FF),
     inkSecondary: Color(0xFFDCD2EC),
   );
+
+  /// Neutral model-agnostic default surface used during fresh cold start and
+  /// missing-model setup states.
+  static const MorandiPalette defaultSurface = slateMist;
 
   static const List<MorandiPalette> orderedFallbacks = [
     dustyRose,
@@ -81,21 +93,33 @@ class MorandiPalette {
     lilacSmoke,
   ];
 
+  static MorandiPalette? byKey(String? key) {
+    if (key == null || key.isEmpty) return null;
+    for (final palette in orderedFallbacks) {
+      if (palette.key == key) return palette;
+    }
+    return null;
+  }
+
+  /// Single source of truth for resolving any voice or style preset ID to a
+  /// deterministic Morandi palette without coupling to a single model family.
   static MorandiPalette forVoiceId(String voiceId) {
-    if (voiceId.startsWith('voxcpm')) {
-      return slateMist;
+    if (voiceId.isEmpty ||
+        voiceId == 'default' ||
+        voiceId.endsWith('_default')) {
+      return defaultSurface;
     }
     switch (voiceId) {
-      case 'zh_story_warm':
-        return dustyRose;
-      case 'zh_narrator_calm':
+      case 'natural':
         return slateMist;
-      case 'zh_youth_clear':
+      case 'brisk':
         return sageAsh;
-      case 'zh_night_soft':
-        return lilacSmoke;
-      case 'en_narrator_studio':
+      case 'fast_crisp':
         return oatKhaki;
+      case 'calm_low':
+        return lilacSmoke;
+      case 'warm_gentle':
+        return dustyRose;
       default:
         final hash = voiceId.codeUnits.fold<int>(0, (acc, c) => acc * 31 + c);
         return orderedFallbacks[hash.abs() % orderedFallbacks.length];
@@ -104,6 +128,7 @@ class MorandiPalette {
 
   static MorandiPalette lerp(MorandiPalette a, MorandiPalette b, double t) {
     return MorandiPalette(
+      key: t < 0.5 ? a.key : b.key,
       name: t < 0.5 ? a.name : b.name,
       surfaceTop: Color.lerp(a.surfaceTop, b.surfaceTop, t)!,
       surfaceBottom: Color.lerp(a.surfaceBottom, b.surfaceBottom, t)!,

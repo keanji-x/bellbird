@@ -47,9 +47,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
 
-  List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
+  List<VoiceItem> _voices = const [];
   late final _playback = ValueNotifier<VoicePlayback>((
-    voice: _voices.first,
+    voice: VoiceItem.placeholder,
     phase: PreviewPhase.loading,
     amplitude: 0.0,
   ));
@@ -80,16 +80,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   double _progress = 0.0;
   int _totalSeconds = 12;
 
-  MorandiPalette _fromPalette = MorandiPalette.dustyRose;
+  MorandiPalette _fromPalette = MorandiPalette.defaultSurface;
+  int _paletteEpoch = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _bridge = widget.bridge ?? AndroidVoicePlatformBridge();
-    _timeline = PassageTimeline(
-      SamplePassage.defaultForVoice(_voices.first.voiceId),
-    );
+    _timeline = PassageTimeline(SamplePassage.defaultForLanguage());
     _recomputeEstimatedSeconds();
     _subscribePlayback();
     _voiceLoad = _hydrateFromNative();
@@ -143,10 +142,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _lastLanguageCode = languageCode;
     if (previous == null || previous == languageCode) return;
     if (!_passage.isCustom) {
-      final expected = SamplePassage.defaultForVoice(
-        _currentVoice.voiceId,
-        languageCode: languageCode,
-      );
+      final expected = _defaultPassageFor(_currentVoice, languageCode);
       if (expected.id != _passage.id) {
         _timeline = PassageTimeline(expected);
         _progress = 0.0;
@@ -158,10 +154,34 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
   }
 
+  SamplePassage _defaultPassageFor(VoiceItem voice, String languageCode) {
+    final voiceLang = voice.style == null && !voice.isPlaceholder
+        ? voice.languageTag
+        : null;
+    return SamplePassage.defaultForLanguage(
+      languageCode: languageCode,
+      voiceLanguageTag: voiceLang,
+    );
+  }
+
+  void _saveUiAppearance(VoiceItem voice) {
+    if (voice.isPlaceholder) return;
+    final localizedTitle = AppStrings.forLocale(
+      Locale(_languageCodeForContext()),
+    ).voiceTitle(voice);
+    unawaited(
+      _bridge.saveUiAppearance(
+        paletteKey: voice.palette.key,
+        title: localizedTitle,
+      ),
+    );
+  }
+
   Future<void> _selectAppLanguage(AppLanguage next) async {
     _languageRevision++;
     _effectiveLanguageController.setPreference(next);
     await _bridge.setAppLanguage(next.storageKey);
+    if (mounted) _saveUiAppearance(_currentVoice);
   }
 
   @override
@@ -249,52 +269,89 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<void> _hydrateFromNative() async {
     final revision = _refreshRevision;
     final langRevision = _languageRevision;
-    final (
-      engineStatus,
-      loadedVoices,
-      setup,
-      savedDefaultVoiceId,
-      catalog,
-      savedLanguage,
-    ) = await (
-      _bridge.getEngineStatus(),
-      _bridge.listVoices(),
-      _bridge.readingSetup(),
-      _bridge.getDefaultVoiceId(),
-      _readRoles(),
-      _bridge.getAppLanguage(),
-    ).wait;
-    if (!mounted) return;
-    final modelGuide = engineStatus.ready
-        ? null
-        : await _bridge.getDeviceModelGuideInfo();
-    if (!mounted) return;
 
+    // Stage 1: restore language and last-known neutral
+    // appearance without waiting on EngineBridge.ensureInitialized().
+    final startup = await _bridge.getStartupSnapshot();
+    if (!mounted) return;
     if (langRevision == _languageRevision) {
       _effectiveLanguageController.setPreference(
-        AppLanguage.fromStorageKey(savedLanguage),
+        AppLanguage.fromStorageKey(startup.appLanguage),
       );
     }
+    final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
+    if (_loading && (cachedPalette != null || startup.title != null)) {
+      final shellVoice = VoiceItem.shell(
+        palette: cachedPalette ?? MorandiPalette.defaultSurface,
+        title: startup.title ?? VoiceItem.placeholder.title,
+      );
+      setState(() {
+        _fromPalette = shellVoice.palette;
+        _paletteEpoch++;
+        _playback.value = (voice: shellVoice, phase: _phase, amplitude: 0.0);
+        if (!_passage.isCustom) {
+          _timeline = PassageTimeline(
+            _defaultPassageFor(shellVoice, _languageCodeForContext()),
+          );
+          _recomputeEstimatedSeconds();
+        }
+      });
+    }
 
-    final voices =
-        catalog?.voices ??
-        (loadedVoices.isNotEmpty ? loadedVoices : VoiceItem.fallbackDefaults());
-    final matchedIdx = voices.indexWhere(
-      (v) => v.voiceId == (catalog?.activeId ?? savedDefaultVoiceId),
-    );
-    final initialIdx = matchedIdx >= 0 ? matchedIdx : 0;
-    final activeVoice = voices[initialIdx];
+    // Stage 2 (authoritative): wait once on engine init, then load the catalog
+    // strictly according to reported engine capabilities.
+    final engineStatus = await _bridge.getEngineStatus();
+    if (!mounted) return;
+
+    if (!engineStatus.ready) {
+      final modelGuide = await _bridge.getDeviceModelGuideInfo();
+      if (!mounted) return;
+      final languageCode = _languageCodeForContext();
+      setState(() {
+        if (revision == _refreshRevision) {
+          _engineStatus = engineStatus;
+          _modelGuideInfo = modelGuide;
+          _reading.refresh(startup.readingSetup, modelReady: false);
+        }
+        _catalog = null;
+        _voices = const [];
+        _loading = false;
+        _fromPalette = MorandiPalette.defaultSurface;
+        _paletteEpoch++;
+        _playback.value = (
+          voice: VoiceItem.placeholder,
+          phase: PreviewPhase.ready,
+          amplitude: 0.0,
+        );
+        if (!_passage.isCustom) {
+          _timeline = PassageTimeline(
+            _defaultPassageFor(VoiceItem.placeholder, languageCode),
+          );
+        }
+        _recomputeEstimatedSeconds();
+      });
+      return;
+    }
+
+    final (catalog, voices, activeId) = await _loadVoices(engineStatus);
+    if (!mounted) return;
+    final matchedIdx = voices.indexWhere((v) => v.voiceId == activeId);
+    final activeVoice = voices.isEmpty
+        ? VoiceItem.placeholder
+        : voices[matchedIdx >= 0 ? matchedIdx : 0];
     final languageCode = _languageCodeForContext();
+    _saveUiAppearance(activeVoice);
 
     setState(() {
       if (revision == _refreshRevision) {
         _engineStatus = engineStatus;
-        _modelGuideInfo = engineStatus.ready ? null : modelGuide;
-        _reading.refresh(setup, modelReady: engineStatus.ready);
+        _modelGuideInfo = null;
+        _reading.refresh(startup.readingSetup, modelReady: true);
       }
       _catalog = catalog;
       _voices = voices;
       _loading = false;
+      _fromPalette = activeVoice.palette;
       _playback.value = (
         voice: activeVoice,
         phase: _phase == PreviewPhase.queued
@@ -302,17 +359,43 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             : PreviewPhase.ready,
         amplitude: 0.0,
       );
-      _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(
-            activeVoice.voiceId,
-            languageCode: languageCode,
-          ),
+          _defaultPassageFor(activeVoice, languageCode),
         );
       }
       _recomputeEstimatedSeconds();
     });
+  }
+
+  Future<(RoleCatalog?, List<VoiceItem>, String)> _loadVoices(
+    EngineStatus status,
+  ) async {
+    if (status.supportsStyleControl && _roleApi != null) {
+      final catalog = await _readRoles();
+      if (catalog != null && catalog.voices.isNotEmpty) {
+        return (catalog, catalog.voices, catalog.activeId);
+      }
+    }
+    final (voices, defaultId) = await (
+      _bridge.listVoices(),
+      _bridge.getDefaultVoiceId(),
+    ).wait;
+    return (null, voices, defaultId);
+  }
+
+  bool get _voicesUnavailable =>
+      !_loading && _engineStatus.ready && _voices.isEmpty;
+
+  Future<void> _reloadVoices() async {
+    if (_loading) return;
+    ++_refreshRevision;
+    setState(() {
+      _loading = true;
+      _setPreview(PreviewPhase.loading);
+    });
+    _voiceLoad = _hydrateFromNative();
+    await _voiceLoad;
   }
 
   Future<void> _refreshSystemTtsStatus() async {
@@ -332,11 +415,21 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (!mounted || revision != _refreshRevision) return;
     final guide = status.ready ? null : await _bridge.getDeviceModelGuideInfo();
     if (!mounted || revision != _refreshRevision) return;
-    final becameReady = !_loading && !_engineStatus.ready && status.ready;
     setState(() {
       _engineStatus = status;
       _modelGuideInfo = status.ready ? null : guide;
       _reading.refresh(setup, modelReady: status.ready);
+      if (!status.ready) {
+        _catalog = null;
+        _voices = const [];
+        _fromPalette = MorandiPalette.defaultSurface;
+        _paletteEpoch++;
+        _playback.value = (
+          voice: VoiceItem.placeholder,
+          phase: PreviewPhase.ready,
+          amplitude: 0.0,
+        );
+      }
     });
     _confirmationTimer?.cancel();
     if (_reading.prompt == ReadingPrompt.confirmed) {
@@ -344,11 +437,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         if (mounted) setState(_reading.dismissConfirmation);
       });
     }
-    if (becameReady) {
-      _loading = true;
-      _voiceLoad = _hydrateFromNative();
-      await _voiceLoad;
-    }
+    if (_voicesUnavailable) await _reloadVoices();
   }
 
   void _showGuideSnack(String message) {
@@ -360,8 +449,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _openModelGuideUrl() async {
     final url =
-        _modelGuideInfo?.downloadUrl ??
-        DeviceModelGuideInfo.defaultDownloadUrl;
+        _modelGuideInfo?.downloadUrl ?? DeviceModelGuideInfo.defaultDownloadUrl;
     final opened = await _bridge.openExternalUrl(url);
     if (!opened && mounted) {
       await Clipboard.setData(ClipboardData(text: url));
@@ -372,8 +460,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _copyModelGuideUrl() async {
     final url =
-        _modelGuideInfo?.downloadUrl ??
-        DeviceModelGuideInfo.defaultDownloadUrl;
+        _modelGuideInfo?.downloadUrl ?? DeviceModelGuideInfo.defaultDownloadUrl;
     HapticFeedback.selectionClick();
     await Clipboard.setData(ClipboardData(text: url));
     if (!mounted) return;
@@ -480,7 +567,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     } on PlatformException {
       if (mounted && revision == _selectionRevision) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(AppStrings.of(context).switchVoiceFailedSnack)),
+          SnackBar(
+            content: Text(AppStrings.of(context).switchVoiceFailedSnack),
+          ),
         );
       }
       return;
@@ -502,6 +591,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _ => _timeline.startOf(_activeLineIndex()),
     };
     final languageCode = _languageCodeForContext();
+    _saveUiAppearance(voice);
     setState(() {
       _fromPalette = _currentVoice.palette;
       if (_catalog case final catalog?) {
@@ -509,17 +599,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           catalog.voices,
           voice.voiceId,
           catalog.canImport,
+          baseSpeakerId: catalog.baseSpeakerId,
         );
       }
       _setPreview(PreviewPhase.ready, voice: voice);
       _progress = 0;
       if (!keep) {
-        _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(
-            voice.voiceId,
-            languageCode: languageCode,
-          ),
-        );
+        _timeline = PassageTimeline(_defaultPassageFor(voice, languageCode));
       }
       _recomputeEstimatedSeconds();
     });
@@ -545,7 +631,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       await _voiceLoad;
       if (!mounted || id != _requestId) return;
     }
-    if (!_engineStatus.ready) {
+    if (!_engineStatus.ready || _currentVoice.isPlaceholder) {
       setState(() => _setPreview(PreviewPhase.ready));
       HapticFeedback.lightImpact();
       return;
@@ -555,12 +641,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _setPreview(PreviewPhase.generating);
     });
     try {
+      final resolvedSpeaker = _currentVoice.speakerId.isNotEmpty
+          ? _currentVoice.speakerId
+          : (_catalog?.baseSpeakerId ?? '');
       final isSavedDesigned =
           _currentVoice.style?.designed == true &&
-          _currentVoice.speakerId.startsWith('custom_');
+          resolvedSpeaker.startsWith('custom_');
       await _bridge.startPreview(
         requestId: id,
-        voiceId: _currentVoice.speakerId,
+        voiceId: resolvedSpeaker,
         controlPrompt: isSavedDesigned ? '' : _currentVoice.style?.prompt,
         voiceDesign: false,
         text: _timeline.text,
@@ -707,7 +796,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
         final next = await api.load();
         if (!mounted) return;
-        if (next == null) throw PlatformException(code: 'ROLE_UNAVAILABLE');
+        if (next == null || next.voices.isEmpty) {
+          throw PlatformException(code: 'ROLE_UNAVAILABLE');
+        }
         setState(() {
           _fromPalette = _currentVoice.palette;
           _catalog = next;
@@ -716,6 +807,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             (v) => v.voiceId == next.activeId,
             orElse: () => _voices.first,
           );
+          _saveUiAppearance(selected);
           _setPreview(PreviewPhase.ready, voice: selected);
         });
       } on PlatformException {
@@ -767,7 +859,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         MaterialPageRoute(
           builder: (_) => AppLanguageScope(
             controller: _effectiveLanguageController,
-            child: DiagnosticsPage(bridge: _bridge, palette: _currentVoice.palette),
+            child: DiagnosticsPage(
+              bridge: _bridge,
+              palette: _currentVoice.palette,
+            ),
           ),
         ),
       );
@@ -798,6 +893,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Widget build(BuildContext context) {
     final targetPalette = _currentVoice.palette;
     final content = TweenAnimationBuilder<MorandiPalette>(
+      key: ValueKey(_paletteEpoch),
       tween: MorandiPaletteTween(begin: _fromPalette, end: targetPalette),
       duration: const Duration(milliseconds: 450),
       curve: Curves.easeOutCubic,
@@ -842,40 +938,44 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                               : null,
                           onSettings: _openSettings,
                         ),
-                        Expanded(
-                          child: !_loading && !_engineStatus.ready
-                              ? ModelPackSetupCard(
-                                  palette: pal,
-                                  compact: compact,
-                                  engineStatus: _engineStatus,
-                                  guide:
-                                      _modelGuideInfo ??
-                                      DeviceModelGuideInfo.fallback(),
-                                  rechecking: _recheckingModel,
-                                  onOpenDownload: _openModelGuideUrl,
-                                  onCopyLink: _copyModelGuideUrl,
-                                  onRecheck: _recheckModelPack,
-                                )
-                              : _buildReader(pal),
-                        ),
-                        PlayerControls(
-                          palette: pal,
-                          compact: compact,
-                          phase: _phase,
-                          singleVoice: _voices.length == 1,
-                          roleMode: _catalog != null,
-                          showWaitHint: _showWaitHint,
-                          engineStatus: _engineStatus,
-                          prompt: _reading.prompt,
-                          hideMissingModelNotice:
-                              !_loading && !_engineStatus.ready,
-                          onEdit: _openExcerptSheet,
-                          onSettings: _openSettings,
-                          onEnable: _enableReading,
-                          onSkip: _switchVoiceByDelta,
-                          onPlay: _togglePlayPause,
-                          onVoices: _openVoiceSheet,
-                        ),
+                        if (_voicesUnavailable)
+                          Expanded(child: _voiceLoadError(pal))
+                        else ...[
+                          Expanded(
+                            child: !_loading && !_engineStatus.ready
+                                ? ModelPackSetupCard(
+                                    palette: pal,
+                                    compact: compact,
+                                    engineStatus: _engineStatus,
+                                    guide:
+                                        _modelGuideInfo ??
+                                        DeviceModelGuideInfo.fallback(),
+                                    rechecking: _recheckingModel,
+                                    onOpenDownload: _openModelGuideUrl,
+                                    onCopyLink: _copyModelGuideUrl,
+                                    onRecheck: _recheckModelPack,
+                                  )
+                                : _buildReader(pal),
+                          ),
+                          PlayerControls(
+                            palette: pal,
+                            compact: compact,
+                            phase: _phase,
+                            singleVoice: _voices.length <= 1,
+                            roleMode: _catalog != null,
+                            showWaitHint: _showWaitHint,
+                            engineStatus: _engineStatus,
+                            prompt: _reading.prompt,
+                            hideMissingModelNotice:
+                                !_loading && !_engineStatus.ready,
+                            onEdit: _openExcerptSheet,
+                            onSettings: _openSettings,
+                            onEnable: _enableReading,
+                            onSkip: _switchVoiceByDelta,
+                            onPlay: _togglePlayPause,
+                            onVoices: _openVoiceSheet,
+                          ),
+                        ],
                         SizedBox(
                           height: compact ? 12 : bounds.maxHeight * 0.076,
                         ),
@@ -893,6 +993,31 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     return AppLanguageScope(
       controller: _effectiveLanguageController,
       child: content,
+    );
+  }
+
+  Widget _voiceLoadError(MorandiPalette palette) {
+    final strings = AppStrings.of(context);
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(strings.voicesUnavailable, style: TextStyle(color: palette.ink)),
+          TextButton(
+            key: const Key('system_settings_btn'),
+            onPressed: _openSettings,
+            child: Text(
+              strings.voiceSettingsTitle,
+              style: TextStyle(color: palette.ink),
+            ),
+          ),
+          TextButton(
+            key: const Key('retry_voice_load'),
+            onPressed: _reloadVoices,
+            child: Text(strings.retry, style: TextStyle(color: palette.accent)),
+          ),
+        ],
+      ),
     );
   }
 

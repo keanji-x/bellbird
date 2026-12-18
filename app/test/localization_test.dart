@@ -3,14 +3,14 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/l10n/app_strings.dart';
-import 'package:qwen_voice/main.dart';
-import 'package:qwen_voice/models/reading_setup.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
-import 'package:qwen_voice/services/role_api.dart';
-import 'package:qwen_voice/services/tts_platform_channel.dart';
-import 'package:qwen_voice/widgets/reading_settings_sheet.dart';
+import 'package:bellbird/l10n/app_strings.dart';
+import 'package:bellbird/main.dart';
+import 'package:bellbird/models/reading_setup.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/services/role_api.dart';
+import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/widgets/reading_settings_sheet.dart';
 
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
@@ -137,7 +137,7 @@ void main() {
 
     final roles = FakeRoles()..active = 'natural';
     final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
-    await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+    await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
     await tester.pumpAndSettle();
 
     // VoxCPM2 built-in preset & default audition passage render in English.
@@ -167,7 +167,7 @@ void main() {
     tester.platformDispatcher.localesTestValue = const [Locale('ja', 'JP')];
     tester.platformDispatcher.localeTestValue = const Locale('ja', 'JP');
     await tester.pumpWidget(
-      QwenVoiceApp(
+      BellbirdApp(
         key: const ValueKey('ja_app'),
         bridge: FakeVoicePlatformBridge(systemDefaultTts: false),
         roleApi: FakeRoles()..active = 'natural',
@@ -190,7 +190,7 @@ void main() {
 
     final roles = FakeRoles()..active = 'natural';
     final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
-    await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+    await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
     await tester.pumpAndSettle();
 
     expect(find.text('标准自然'), findsOneWidget);
@@ -210,7 +210,7 @@ void main() {
 
     final roles = FakeRoles()..active = 'natural';
     final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
-    await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+    await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
     await tester.pumpAndSettle();
 
     expect(find.text('Natural'), findsOneWidget);
@@ -261,7 +261,7 @@ void main() {
 
     // Simulate cold restart with persisted 'zh' on an English device.
     await tester.pumpWidget(
-      QwenVoiceApp(
+      BellbirdApp(
         key: const ValueKey('restarted_zh'),
         bridge: bridge,
         roleApi: roles,
@@ -294,7 +294,7 @@ void main() {
       appLanguage: 'en',
     );
     await tester.pumpWidget(
-      QwenVoiceApp(
+      BellbirdApp(
         key: const ValueKey('en_override_on_zh'),
         bridge: enOverrideBridge,
         roleApi: FakeRoles()..active = 'natural',
@@ -352,7 +352,7 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         systemDefaultTts: false,
         autoPlay: false,
-        engineStatus: const EngineStatus(ready: true, htpActive: true),
+        engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
       );
 
       await tester.pumpWidget(
@@ -362,7 +362,7 @@ void main() {
             padding: EdgeInsets.only(top: 40, bottom: 24),
             textScaler: TextScaler.linear(1.35),
           ),
-          child: QwenVoiceApp(bridge: bridge, roleApi: roles),
+          child: BellbirdApp(bridge: bridge, roleApi: roles),
         ),
       );
       await tester.pumpAndSettle();
@@ -570,7 +570,7 @@ void main() {
 
     final roles = _SlowEnrollRoles();
     final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
-    await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+    await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('voice_list_btn')));
@@ -618,7 +618,7 @@ void main() {
         final roles = FakeRoles()..active = 'natural';
         final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
         await tester.pumpWidget(
-          QwenVoiceApp(
+          BellbirdApp(
             key: ValueKey('es_${locale.countryCode}'),
             bridge: bridge,
             roleApi: roles,
@@ -662,7 +662,7 @@ void main() {
 
       final roles = FakeRoles()..active = 'natural';
       final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
-      await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
@@ -694,7 +694,7 @@ void main() {
       tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
       await tester.pumpWidget(
-        QwenVoiceApp(
+        BellbirdApp(
           key: const ValueKey('restarted_es'),
           bridge: bridge,
           roleApi: roles,
@@ -726,7 +726,7 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         systemDefaultTts: false,
         autoPlay: false,
-        engineStatus: const EngineStatus(ready: true, htpActive: true),
+        engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
       )
         ..report = '## Bellbird diagnostics v2\n```text\nverdict=HEALTHY\n```';
 
@@ -737,7 +737,7 @@ void main() {
             padding: EdgeInsets.only(top: 40, bottom: 24),
             textScaler: TextScaler.linear(1.35),
           ),
-          child: QwenVoiceApp(bridge: bridge, roleApi: roles),
+          child: BellbirdApp(bridge: bridge, roleApi: roles),
         ),
       );
       await tester.pumpAndSettle();

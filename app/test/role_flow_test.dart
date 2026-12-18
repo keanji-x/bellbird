@@ -3,9 +3,9 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:qwen_voice/models/voice_models.dart';
-import 'package:qwen_voice/screens/braun_voice_home.dart';
-import 'package:qwen_voice/services/role_api.dart';
+import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/services/role_api.dart';
 
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
@@ -254,7 +254,7 @@ void main() {
       await tester.ensureVisible(wave);
       await tester.tapAt(tester.getCenter(wave) - const Offset(90, 0));
       await tester.pumpAndSettle();
-      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPreviewVoiceId, 'base_speaker');
       expect(bridge.lastPrompt, '语气温柔，速度慢一些');
       expect(bridge.lastVoiceDesign, isTrue);
       expect(bridge.lastPreviewRate, 1.0);
@@ -448,7 +448,7 @@ void main() {
       await tester.ensureVisible(wave);
       await tester.tap(wave);
       await tester.pumpAndSettle();
-      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPreviewVoiceId, 'base_speaker');
       expect(bridge.lastPrompt, '年轻甜美少女，嗓音清脆软萌');
       expect(bridge.lastVoiceDesign, isTrue);
 
@@ -522,7 +522,7 @@ void main() {
       await tester.ensureVisible(wave);
       await tester.tap(wave);
       await tester.pumpAndSettle();
-      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPreviewVoiceId, 'base_speaker');
       expect(bridge.lastPrompt, '沉稳中年男声，低沉磁性');
       expect(bridge.lastVoiceDesign, isTrue);
 
@@ -621,7 +621,7 @@ void main() {
       await tester.tap(find.byKey(const Key('play_pause_btn')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPreviewVoiceId, 'base_speaker');
       expect(bridge.lastPrompt, '沉稳克制，语调低沉舒缓');
       expect(bridge.lastVoiceDesign, isFalse);
 
@@ -977,7 +977,7 @@ void main() {
         final roles = FakeRoles();
         final bridge = FakeVoicePlatformBridge(
           systemDefaultTts: true,
-          engineStatus: const EngineStatus(ready: true, htpActive: true),
+          engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
         );
         await tester.pumpWidget(
           MaterialApp(

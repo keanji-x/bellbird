@@ -178,7 +178,7 @@ class AppStrings {
   /// Localized display title for built-in voices and style presets.
   /// Custom user-named roles always preserve the user's exact name.
   String voiceTitle(VoiceItem voice) {
-    if (voice.style?.custom == true) return voice.title;
+    if (voice.isPlaceholder || voice.style?.custom == true) return voice.title;
     if (isZh) return voice.title;
     if (isEs) {
       return switch (voice.voiceId) {
@@ -187,10 +187,6 @@ class AppStrings {
         'fast_crisp' => 'Rápida y nítida',
         'calm_low' => 'Serena y grave',
         'warm_gentle' => 'Cálida y suave',
-        'zh_story_warm' => 'Narradora cálida',
-        'zh_narrator_calm' => 'Narrador sereno',
-        'zh_youth_clear' => 'Voz joven clara',
-        'zh_night_soft' => 'Voz nocturna suave',
         _ => voice.title,
       };
     }
@@ -200,10 +196,6 @@ class AppStrings {
       'fast_crisp' => 'Fast & Crisp',
       'calm_low' => 'Calm & Deep',
       'warm_gentle' => 'Warm & Gentle',
-      'zh_story_warm' => 'Warm Storyteller',
-      'zh_narrator_calm' => 'Calm Narrator',
-      'zh_youth_clear' => 'Clear Youth',
-      'zh_night_soft' => 'Soft Night',
       _ => voice.title,
     };
   }
@@ -509,6 +501,12 @@ class AppStrings {
     en: 'Could not open GitHub',
     es: 'No se pudo abrir GitHub',
     zh: '无法打开 GitHub',
+  );
+
+  String get voicesUnavailable => _pick(
+    en: 'Could not load voices.',
+    es: 'No se pudieron cargar las voces.',
+    zh: '暂时无法加载音色',
   );
 
   String get retry => _pick(en: 'Retry', es: 'Reintentar', zh: '重试');
