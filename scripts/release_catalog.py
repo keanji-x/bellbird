@@ -112,9 +112,12 @@ def phone_choices(brands, routes, chips):
 def catalog(data):
     registry = tomllib.loads((ROOT / "crates/voice-hal/soc_registry.toml").read_text())
     socs = {s["id"]: s for s in registry["soc"]}
-    stable = channel(data["stable"], False)
+    base = "archive" if "archive" in data else "stable"
+    if base == "archive" and ("stable" in data or data["downloads"] != "preview"):
+        raise ValueError("Archived builds cannot be selected for downloads")
+    stable = channel(data[base], False)
     preview = channel(data.get("preview"), True)
-    channels = {"stable": stable, "preview": preview}
+    channels = {base: stable, "preview": preview}
     selected = channels.get(data["downloads"])
     if not selected:
         raise ValueError("Missing download set")
@@ -220,13 +223,14 @@ def render_notes(data, public, channels):
     models = {a["version"] for packages in channels.values() for a in packages.values() if a["kind"] == "model"}
     if not frozen <= models:
         raise ValueError("Only referenced historical model tags may be frozen")
+    retired = {a["version"] for a in channels.get("archive", {}).values() if a["kind"] != "detect"}
     for name, packages in channels.items():
         testing = name == "preview"
         if not packages:
             continue
         core = packages["core_qcom"]
         for tag, asset in {a["version"]: a for a in packages.values()}.items():
-            if tag in frozen:
+            if tag in frozen or tag in retired:
                 continue
             kind = asset["kind"]
             product = {"detect": "Detect", "core": "Core", "model": "ModelPack"}[kind]
@@ -240,8 +244,8 @@ def render_notes(data, public, channels):
                     title += " · 待真机验证 / Unverified preview"
                     lines += [
                         "**测试版 · 待真机验证 / Preview · Not yet device-tested**",
-                        "请勿与稳定版混装。覆盖安装后可能无法直接降级。"
-                        " / Do not mix with stable builds. In-place downgrade may be unavailable.",
+                        "请使用下方配套的主程序和模型包。覆盖安装后可能无法直接降级。"
+                        " / Use the matching Core and model pack below. In-place downgrade may be unavailable.",
                         data["preview_warning"],
                     ]
                 elif name == data["downloads"]:
@@ -262,7 +266,7 @@ def render_notes(data, public, channels):
                 lines.append("\n".join(rows))
             lines += [data["notes"][tag], f"[SHA-256 · {product}]({asset['sha256Url']})"]
             notes[tag] = {"name": title, "body": "\n\n".join(lines)}
-    if set(data["notes"]) != set(notes):
+    if set(data["notes"]) != set(notes) | retired:
         raise ValueError("Release summaries must match managed tags")
     return notes
 
@@ -279,7 +283,9 @@ def main():
     data = json.loads(MANIFEST.read_text())
     releases = {}
     if args.refresh:
-        refresh(data["stable"], False, releases, data.get("frozen", []))
+        base = "archive" if "archive" in data else "stable"
+        active = {"detect": data[base]["detect"]} if base == "archive" else data[base]
+        refresh(active, base == "archive", releases, data.get("frozen", []))
         refresh(data.get("preview", {}), True, releases, data.get("frozen", []))
     public, channels = catalog(data)
     notes = render_notes(data, public, channels)

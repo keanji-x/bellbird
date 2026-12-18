@@ -1,6 +1,6 @@
 {
   "downloads": "preview",
-  "stable": {
+  "archive": {
     "core_qcom": {
       "tag": "v0.2.2",
       "file": "bellbird-v0.2.2-qcom-arm64.apk",
