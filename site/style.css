@@ -137,8 +137,9 @@ main {
   align-self: center;
   width: 100%;
   max-width: 920px;
-  height: clamp(322px, 54vh, 680px);
-  grid-template-rows: repeat(7, 1fr);
+  min-height: clamp(322px, 54vh, 680px);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
 }
 #lines button {
   font-size: clamp(15px, min(1.8vw, 2.7vh), 27px);
@@ -405,12 +406,12 @@ dialog small {
     font-size: 17px;
   }
   #lines {
-    height: 50svh;
-    min-height: 295px;
-    max-height: 520px;
+    min-height: clamp(295px, 50svh, 520px);
   }
   #lines button {
-    font-size: min(5.1vw, 23px);
+    font-size: min(4.6vw, 21px);
+    padding-inline: 6px;
+    line-height: 1.3;
     letter-spacing: 0.035em;
   }
   main {
@@ -463,8 +464,8 @@ dialog small {
 }
 #lines button {
   justify-self: center;
-  width: max-content;
-  max-width: 100%;
+  width: fit-content;
+  max-width: 94%;
 }
 #lines {
   justify-items: center;
@@ -842,7 +843,7 @@ html[lang="en"] #lines button {
   letter-spacing: 0;
   font-family: Georgia, "Times New Roman", serif;
   font-size: clamp(16px, min(4.65vw, 3.55vh), 38px);
-  max-width: 88vw;
+  max-width: min(100%, 88vw);
   white-space: normal;
   line-height: 1.2;
   text-wrap: balance;
