@@ -503,6 +503,12 @@ class AppStrings {
     zh: '无法打开 GitHub',
   );
 
+  String get voicesUnavailable => _pick(
+    en: 'Could not load voices.',
+    es: 'No se pudieron cargar las voces.',
+    zh: '暂时无法加载音色',
+  );
+
   String get retry => _pick(en: 'Retry', es: 'Reintentar', zh: '重试');
   String get systemTtsEnabledShort => _pick(
     en: 'Enabled',

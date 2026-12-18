@@ -528,7 +528,7 @@ void main() {
     final roles = FakeRoles()..active = 'natural';
     final bridge = FakeVoicePlatformBridge(
       systemDefaultTts: false,
-      engineStatus: const EngineStatus(ready: true, htpActive: true),
+      engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
     );
     await tester.pumpWidget(
       RepaintBoundary(
@@ -647,7 +647,7 @@ void main() {
     tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
     final narrowBridge = FakeVoicePlatformBridge(
       systemDefaultTts: true,
-      engineStatus: const EngineStatus(ready: true, htpActive: true),
+      engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
     )..verdict = SelfCheckVerdict.healthy
       ..report = File('android/app/src/test/resources/diagnostics-v2.md')
         .readAsStringSync()
@@ -752,7 +752,7 @@ void main() {
     final roles = FakeRoles()..active = 'natural';
     final bridge = FakeVoicePlatformBridge(
       systemDefaultTts: false,
-      engineStatus: const EngineStatus(ready: true, htpActive: true),
+      engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
     );
     await tester.pumpWidget(
       RepaintBoundary(
@@ -836,7 +836,7 @@ void main() {
     tester.view.devicePixelRatio = 2.0;
     final narrowEsBridge = FakeVoicePlatformBridge(
       systemDefaultTts: true,
-      engineStatus: const EngineStatus(ready: true, htpActive: true),
+      engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
     )
       ..verdict = SelfCheckVerdict.healthy
       ..report = File('android/app/src/test/resources/diagnostics-v2.md')

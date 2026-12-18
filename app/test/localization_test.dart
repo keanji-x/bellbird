@@ -352,7 +352,7 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         systemDefaultTts: false,
         autoPlay: false,
-        engineStatus: const EngineStatus(ready: true, htpActive: true),
+        engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
       );
 
       await tester.pumpWidget(
@@ -726,7 +726,7 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         systemDefaultTts: false,
         autoPlay: false,
-        engineStatus: const EngineStatus(ready: true, htpActive: true),
+        engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
       )
         ..report = '## Bellbird diagnostics v2\n```text\nverdict=HEALTHY\n```';
 

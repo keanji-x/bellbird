@@ -977,7 +977,7 @@ void main() {
         final roles = FakeRoles();
         final bridge = FakeVoicePlatformBridge(
           systemDefaultTts: true,
-          engineStatus: const EngineStatus(ready: true, htpActive: true),
+          engineStatus: const EngineStatus(ready: true, htpActive: true, supportsStyleControl: true),
         );
         await tester.pumpWidget(
           MaterialApp(

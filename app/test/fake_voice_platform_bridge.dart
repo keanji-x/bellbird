@@ -50,6 +50,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     this.engineStatus = const EngineStatus(
       ready: true,
       modelName: 'model.qtts',
+      supportsStyleControl: true,
       htpActive: true,
     ),
     this.deviceModelGuideInfo = const DeviceModelGuideInfo(

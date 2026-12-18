@@ -29,6 +29,46 @@ class _BlockingRoles extends FakeRoles {
 }
 
 void main() {
+  for (final resume in [false, true]) {
+    testWidgets('empty voice list recovers on ${resume ? "resume" : "retry"}', (
+      tester,
+    ) async {
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        autoPlay: false,
+        engineStatus: const EngineStatus(ready: true, htpActive: true),
+      );
+      final roles = FakeRoles();
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
+      await tester.pumpAndSettle();
+      final retry = find.byKey(const Key('retry_voice_load'));
+      final play = find.byKey(const Key('play_pause_btn'));
+      expect(retry, findsOneWidget);
+      expect(play, findsNothing);
+      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('model_pack_setup_card')), findsNothing);
+
+      bridge.voices = FakeVoicePlatformBridge.sampleSpeakers();
+      if (resume) {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      } else {
+        await tester.tap(retry);
+      }
+      await tester.pumpAndSettle();
+      expect(roles.loadCalls, 0);
+      expect(bridge.listVoicesCalls, 2);
+      expect(retry, findsNothing);
+      await tester.tap(play);
+      await tester.pump();
+      expect(bridge.lastPreviewVoiceId, bridge.defaultVoiceId);
+      bridge.emit(completed: true);
+      await tester.pumpAndSettle();
+    });
+  }
+
   testWidgets(
     '4-stage lifecycle: fresh cold start stays neutral Slate Mist without NPU, auto-hydrates NPU on ready, tracks playback fallback, and refreshes on resume',
     (tester) async {
@@ -58,7 +98,9 @@ void main() {
 
       // Stage 1 (First frame during ensureInitialized):
       // Neutral Slate Mist shell, no Dusty Rose pink, no legacy fake voice, no NPU/CPU badge.
-      final headerLoading = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
+      final headerLoading = tester.widget<VoiceHeader>(
+        find.byType(VoiceHeader),
+      );
       expect(headerLoading.palette.key, MorandiPalette.defaultSurface.key);
       expect(headerLoading.htpActive, isNull);
       expect(find.text('Bellbird'), findsOneWidget);
@@ -152,7 +194,10 @@ void main() {
       // Still loading engine, yet palette, title, and English passage already match!
       final headerStage1 = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
       expect(headerStage1.palette.key, MorandiPalette.lilacSmoke.key);
-      expect(headerStage1.palette.surfaceTop, MorandiPalette.lilacSmoke.surfaceTop);
+      expect(
+        headerStage1.palette.surfaceTop,
+        MorandiPalette.lilacSmoke.surfaceTop,
+      );
       expect(headerStage1.htpActive, isNull);
       expect(find.text('Calm & Deep'), findsOneWidget);
       expect(find.text('Across the quiet harbor at dawn,'), findsOneWidget);
@@ -205,7 +250,9 @@ void main() {
         ),
       );
 
-      await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: bridge)));
+      await tester.pumpWidget(
+        MaterialApp(home: BraunVoiceHome(bridge: bridge)),
+      );
       await tester.pumpAndSettle();
 
       expect(bridge.listVoicesCalls, 1);
@@ -291,7 +338,11 @@ void main() {
         if (call.method == 'getStartupSnapshot') {
           return {
             'appLanguage': 'es',
-            'readingSetup': {'enabled': true, 'opened': true, 'autoStart': false},
+            'readingSetup': {
+              'enabled': true,
+              'opened': true,
+              'autoStart': false,
+            },
             'paletteKey': 'sage_ash',
             'title': 'Ágil',
           };
