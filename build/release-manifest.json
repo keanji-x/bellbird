@@ -28,10 +28,10 @@
   },
   "preview": {
     "core_qcom": {
-      "tag": "v0.3.0-rc.1",
-      "file": "bellbird-v0.3.0-rc.1-qcom-arm64.apk",
-      "bytes": 44529720,
-      "sha256": "85377af50f25a4bf39e6029bffd8155115b588c17f1040bda018de2f9408a0ec"
+      "tag": "v0.3.0-rc.2",
+      "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+      "bytes": 44535660,
+      "sha256": "78dac5f1fe02748ca7d829392e9dcf198f660cf8db6f6ebb663b3f74b5d4e9a1"
     },
     "model_v79": {
       "tag": "model-v4-rc.1",
@@ -92,7 +92,7 @@
     "v0.2.2": "新增 5 秒设备自检、诊断报告和西班牙语界面。已有匹配模型包的用户只需更新主程序。\n\nAdds a five-second self-check, diagnostic reports and Spanish UI. Keep your existing compatible model pack.",
     "model-v1": "VoxCPM2 2.0B 离线语音模型。安装后没有桌面图标，打开 Bellbird 即可加载。\n\nOffline VoxCPM2 2.0B data. Open Bellbird to load the pack. It has no launcher icon.",
     "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
-    "v0.3.0-rc.1": "测试朗读流水线和单路、四路合成调度，连续播放和功耗仍待实测。\n\nTests streaming and batch scheduling. Continuous playback and power use have not been verified.",
+    "v0.3.0-rc.2": "启动时先显示界面，再加载模型。修复重试或返回应用后音色列表为空的问题，按模型原生采样率播放。已安装 RC1 和匹配模型包的用户只需更新主程序。\n\nThe app displays its interface while the model loads. This fixes empty voice lists after retrying or resuming the app and plays audio at the model’s native sample rate. RC1 users with a matching model pack only need to update Core.",
     "model-v4-rc.1": "测试 VoxCPM2 混合精度模型与 KV 512。模型包没有桌面图标。\n\nTests mixed-precision VoxCPM2 with KV 512. The pack has no launcher icon."
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
