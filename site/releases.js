@@ -5,14 +5,14 @@ const RELEASES = {
       "id": "core_qcom",
       "kind": "core",
       "status": "available",
-      "version": "v0.3.0-rc.1",
-      "fileName": "bellbird-v0.3.0-rc.1-qcom-arm64.apk",
-      "bytes": 44529720,
+      "version": "v0.3.0-rc.2",
+      "fileName": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+      "bytes": 44535660,
       "size": "44.5 MB",
-      "sha256": "85377af50f25a4bf39e6029bffd8155115b588c17f1040bda018de2f9408a0ec",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.1"
+      "sha256": "78dac5f1fe02748ca7d829392e9dcf198f660cf8db6f6ebb663b3f74b5d4e9a1",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.2"
     },
     "model_v79": {
       "id": "model_v79",

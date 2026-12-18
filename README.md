@@ -23,7 +23,7 @@ Bellbird is an open-source, offline text-to-speech engine for Android. It uses V
 <!-- support:start -->
 Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
-1. **Install the Android app.** [Download 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk)
+1. **Install the Android app.** [Download 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
 2. **Install one model pack for your chipset.**
 
 | Chipset | Device history | Model pack |

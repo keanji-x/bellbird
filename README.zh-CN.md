@@ -23,7 +23,7 @@ Bellbird 是一款开源的 Android 离线朗读引擎。它用 VoxCPM2 在手�
 <!-- support:start -->
 支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
-1. **安装 Android 主程序。** [下载 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.1/bellbird-v0.3.0-rc.1-qcom-arm64.apk)
+1. **安装 Android 主程序。** [下载 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
 2. **按芯片安装一个模型包。**
 
 | 芯片 | 机型记录 | 模型包 |
