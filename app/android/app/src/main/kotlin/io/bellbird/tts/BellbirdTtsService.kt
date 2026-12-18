@@ -386,6 +386,7 @@ class BellbirdTtsService : TextToSpeechService() {
             return
         }
 
+        var admitted = false
         var streamHandle = 0L
         var openedUs = -1L
         var firstReadUs = -1L
@@ -400,6 +401,19 @@ class BellbirdTtsService : TextToSpeechService() {
                 measurement.outcome = Outcome.CANCELLED
                 callback.done()
                 return
+            }
+            if (EngineBridge.isHtpActiveIfInitialized()) {
+                admitted = PlaybackAdmission.npu.enter { generation.get() != myGen }
+                if (generation.get() != myGen) {
+                    measurement.outcome = Outcome.CANCELLED
+                    callback.done()
+                    return
+                }
+                if (!admitted) {
+                    Log.w(TAG, "System TTS waiting for preview timed out")
+                    callback.error(TextToSpeech.ERROR_SERVICE)
+                    return
+                }
             }
             streamHandle = if (supportsStyleControl) {
                 EngineBridge.nativeSynthesizeStreamWithIntent(
@@ -503,9 +517,16 @@ class BellbirdTtsService : TextToSpeechService() {
                     activeCancelToken = 0L
                 }
             }
-            if (streamHandle != 0L) {
-                measurement.capture(streamHandle)
-                EngineBridge.nativeStreamFree(streamHandle)
+            try {
+                if (streamHandle != 0L) {
+                    try {
+                        measurement.capture(streamHandle)
+                    } finally {
+                        EngineBridge.nativeStreamFree(streamHandle)
+                    }
+                }
+            } finally {
+                if (admitted) PlaybackAdmission.npu.leave()
             }
             if (cancelToken != 0L) {
                 EngineBridge.nativeCancelTokenFree(cancelToken)

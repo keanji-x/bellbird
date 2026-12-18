@@ -130,6 +130,7 @@ class SamplePassage {
     required this.id,
     required this.title,
     required this.lines,
+    this.joinOpening = false,
     this.isCustom = false,
     this.languageCode = 'zh',
   });
@@ -137,13 +138,19 @@ class SamplePassage {
   final String id;
   final String title;
   final List<String> lines;
+  final bool joinOpening;
   final bool isCustom;
   final String languageCode;
 
   bool get isEnglish => languageCode == 'en';
   bool get isSpanish => languageCode == 'es';
 
-  String get fullText => lines.join('\n');
+  // A comma occupies one UTF-16 unit like the display newline, so line seeks
+  // stay aligned while the opening is synthesized as one continuous phrase.
+  String get fullText {
+    final text = lines.join('\n');
+    return joinOpening ? text.replaceFirst('\n', '，') : text;
+  }
 
   /// Split user-edited free text cleanly into readable lyric lines.
   factory SamplePassage.custom(String rawText, {String title = '自定义试听'}) {
@@ -193,6 +200,7 @@ class SamplePassage {
   static const List<SamplePassage> curatedPassages = [
     SamplePassage(
       id: 'autumn_letter',
+      joinOpening: true,
       title: '秋风旧信',
       lines: [
         '窗外的银杏叶又落了一层',

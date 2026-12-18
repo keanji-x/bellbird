@@ -47,22 +47,30 @@ class PlayerControls extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final showCardLayout = !engineStatus.ready && !_busy && hideMissingModelNotice;
+    final showCardLayout =
+        !engineStatus.ready && !_busy && hideMissingModelNotice;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (!engineStatus.ready && !_busy && !hideMissingModelNotice)
           _modelNotice(s),
         SizedBox(
-          height: showCardLayout ? (compact ? 6 : 12) : (compact ? 66 : 110),
+          height: showCardLayout ? (compact ? 6 : 12) : (compact ? 100 : 110),
           child: showCardLayout
               ? const SizedBox.shrink()
               : Center(
                   child: FractionallySizedBox(
                     widthFactor: 0.78,
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 240),
-                      child: _setupPrompt(s),
+                    // Never replace a setup tap target with a playback action.
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        SizedBox(
+                          height: 48,
+                          child: Center(child: _previewStatus(s)),
+                        ),
+                        SizedBox(height: 48, child: _setupPrompt(s)),
+                      ],
                     ),
                   ),
                 ),
@@ -86,7 +94,7 @@ class PlayerControls extends StatelessWidget {
     );
   }
 
-  Widget _setupPrompt(AppStrings s) {
+  Widget _previewStatus(AppStrings s) {
     if (_busy) {
       if (!showWaitHint) return const SizedBox.shrink();
       return Semantics(
@@ -127,6 +135,10 @@ class PlayerControls extends StatelessWidget {
         ),
       );
     }
+    return const SizedBox.shrink();
+  }
+
+  Widget _setupPrompt(AppStrings s) {
     if (!engineStatus.ready || prompt == ReadingPrompt.hidden) {
       return const SizedBox.shrink();
     }
