@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
     Frontend,
-    Code2Wav,
     AudioVae,
     LocDit,
     Resample,
@@ -16,7 +15,6 @@ impl Stage {
     fn key(self) -> &'static str {
         match self {
             Self::Frontend => "frontend",
-            Self::Code2Wav => "code2wav",
             Self::AudioVae => "audiovae",
             Self::LocDit => "locdit",
             Self::Resample => "resample",

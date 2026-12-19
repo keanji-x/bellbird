@@ -20,8 +20,6 @@ use voice_models::mock::MockPipeline;
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::qtts_format::{ModelArch, QttsContainer};
 #[cfg(feature = "kleidiai-backend")]
-use voice_models::qwen3_tts::Qwen3TtsPipeline;
-#[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
@@ -163,10 +161,6 @@ fn init_with_output(source: ModelSource, cache_dir: String, output: OutputMode) 
         let cache_path = std::path::Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
-            ModelArch::Qwen3Tts => Arc::new(
-                Qwen3TtsPipeline::from_container(container, cache_path, profile.clone())?
-                    .with_thermal_status(thermal.clone()),
-            ),
             ModelArch::VoxCpm15 => {
                 let vox = VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
                     .with_thermal_status(thermal.clone());

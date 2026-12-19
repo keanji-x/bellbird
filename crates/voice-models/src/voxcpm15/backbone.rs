@@ -194,6 +194,29 @@ pub(super) struct MiniCpmBackbone<'a> {
     pub(super) use_rope: bool,
 }
 
+fn check_layer_indices(
+    container: &QttsContainer,
+    prefix: &str,
+    count: usize,
+) -> Result<(), TtsError> {
+    for entry in &container.tensors {
+        if let Some(suffix) = entry.name.strip_prefix(prefix) {
+            if suffix
+                .split('.')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(|i| i >= count)
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "unexpected layer tensor {}",
+                    entry.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
@@ -209,7 +232,7 @@ impl<'a> MiniCpmBackbone<'a> {
         use_rope: bool,
         dims: &VoxCpm15Dims,
     ) -> Result<Self, TtsError> {
-        crate::qwen3_ar::check_layer_indices(container, &format!("{prefix}.layers."), num_layers)?;
+        check_layer_indices(container, &format!("{prefix}.layers."), num_layers)?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             layers.push(MiniCpmBlock::load(

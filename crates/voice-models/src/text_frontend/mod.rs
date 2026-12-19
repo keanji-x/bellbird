@@ -139,7 +139,7 @@ pub(crate) struct Sentence {
     pub(crate) break_after: BreakKind,
 }
 
-pub(crate) fn split_sentences(text: &str) -> Vec<String> {
+pub fn split_sentences(text: &str) -> Vec<String> {
     split_with_ranges(text)
         .into_iter()
         .map(|s| s.spoken)

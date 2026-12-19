@@ -6,21 +6,19 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use voice_contract::{CancelToken, ModelSource, AUDIO_SAMPLE_RATE};
 use voice_hal::{dsp::SonicTimeScaler, ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::code2wav::{Code2WavDecoder, Code2WavTapCache};
 use voice_models::qtts_format::{ModelArch, QttsContainer};
-use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
-use voice_models::qwen3_tts::split_balanced_sentences;
-use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
+use voice_models::runtime::decoder::{AudioVaeStage, StreamingDecoder};
 use voice_models::runtime::subgraph::{
     resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PatchSolveInput, PerfHint,
 };
 use voice_models::runtime::VocoderPrecision;
+use voice_models::text_frontend::split_sentences;
 use voice_models::voxcpm15::{
     fill_deterministic_gaussian, AudioVaeDecoder, StreamingResampler, VoxCpm15Dims,
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 
-pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic (only `locdit` supports accelerator offload; frontend, qwen-ar, vox-ar, code2wav, audiovae, resample, sonic are CPU-only) [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR (locdit only)] [--graph-dir DIR (locdit only)] [--accel-policy auto|cpu|hybrid|hybrid-b4|full (locdit only; CPU-only stages accept only `cpu`)] [--accel-perf burst|sustained|balanced|eco (locdit only)] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|vox-ar|locdit|audiovae|resample|sonic (only `locdit` supports accelerator offload; frontend, vox-ar, audiovae, resample, sonic are CPU-only) [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR (locdit only)] [--graph-dir DIR (locdit only)] [--accel-policy auto|cpu|hybrid|hybrid-b4|full (locdit only; CPU-only stages accept only `cpu`)] [--accel-perf burst|sustained|balanced|eco (locdit only)] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options<'a> {
@@ -109,14 +107,13 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         return Err("benchmark parameter out of range".into());
     }
     match opts.stage {
-        "qwen-ar" | "vox-ar" | "locdit" if opts.repack.is_none() || opts.qtts.is_none() => {
+        "vox-ar" | "locdit" if opts.repack.is_none() || opts.qtts.is_none() => {
             return Err("AR/locdit requires --qtts and --repack-dir".into());
         }
-        "code2wav" | "audiovae" if opts.qtts.is_none() => {
+        "audiovae" if opts.qtts.is_none() => {
             return Err("decoder requires --qtts".into());
         }
-        "code2wav" | "audiovae" | "frontend" | "sonic" | "resample" | "qwen-ar" | "vox-ar"
-        | "locdit" => {}
+        "audiovae" | "frontend" | "sonic" | "resample" | "vox-ar" | "locdit" => {}
         _ => return Err("missing or unsupported stage".into()),
     }
     if opts.stage != "locdit" {
@@ -256,7 +253,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                 1,
                 "paragraphs",
                 "sentences",
-                || Ok((Instant::now(), split_balanced_sentences(&text))),
+                || Ok((Instant::now(), split_sentences(&text))),
                 |sentences| {
                     Ok(checksum(
                         sentences.iter().flat_map(|s| s.bytes().chain([0])),
@@ -299,7 +296,7 @@ pub fn run(args: &[String]) -> Result<Value> {
             let path = opts.qtts.ok_or("missing model")?;
             let container = QttsContainer::open(&ModelSource::FilePath(path.into()))?;
             match (opts.stage, container.arch()) {
-                ("qwen-ar", ModelArch::Qwen3Tts) | ("vox-ar", ModelArch::VoxCpm15) => {
+                ("vox-ar", ModelArch::VoxCpm15) => {
                     let profile = DeviceProfile::probe();
                     let cache = container.open_or_build_repack_cache(
                         std::path::Path::new(opts.repack.ok_or("missing --repack-dir")?),
@@ -311,53 +308,29 @@ pub fn run(args: &[String]) -> Result<Value> {
                         Some(opts.threads),
                     );
                     let text = "窗外的银杏叶又落了一层。".to_owned();
-                    if opts.stage == "qwen-ar" {
-                        let ar = Qwen3ArEngine::load(&container, &cache, profile.isa_tier)?;
-                        let cfg = ArGenerateConfig {
-                            text,
-                            min_frames: opts.frames,
-                            max_frames: opts.frames,
-                            ..Default::default()
-                        };
-                        opts.measure(
-                            "cpu",
-                            pool.num_threads(),
-                            "rvq_frames",
-                            "rvq_frames",
-                            || Ok((Instant::now(), ar.generate_codes(&pool, &cfg)?.frames)),
-                            |frames| {
-                                Ok(checksum(
-                                    frames.iter().flatten().flat_map(|code| code.to_le_bytes()),
-                                ))
-                            },
-                        )
-                    } else {
-                        let ar = VoxCpm15Engine::load(&container, &cache, profile.isa_tier)?;
-                        let cfg = VoxCpmGenerateConfig {
-                            text,
-                            min_len: opts.frames - 1,
-                            max_len: opts.frames,
-                            retry_badcase: false,
-                            ..Default::default()
-                        };
-                        let cancel = CancelToken::new();
-                        opts.measure(
-                            "cpu",
-                            pool.num_threads(),
-                            "latent_patches",
-                            "latent_values",
-                            || {
-                                Ok((
-                                    Instant::now(),
-                                    ar.generate_latents_streaming(&pool, &cfg, &cancel, |_, _| {
-                                        Ok(())
-                                    })?
+                    let ar = VoxCpm15Engine::load(&container, &cache, profile.isa_tier)?;
+                    let cfg = VoxCpmGenerateConfig {
+                        text,
+                        min_len: opts.frames - 1,
+                        max_len: opts.frames,
+                        retry_badcase: false,
+                        ..Default::default()
+                    };
+                    let cancel = CancelToken::new();
+                    opts.measure(
+                        "cpu",
+                        pool.num_threads(),
+                        "latent_patches",
+                        "latent_values",
+                        || {
+                            Ok((
+                                Instant::now(),
+                                ar.generate_latents_streaming(&pool, &cfg, &cancel, |_, _| Ok(()))?
                                     .0,
-                                ))
-                            },
-                            float_checksum,
-                        )
-                    }
+                            ))
+                        },
+                        float_checksum,
+                    )
                 }
                 ("locdit", ModelArch::VoxCpm15) => {
                     let profile = DeviceProfile::probe();
@@ -439,32 +412,6 @@ pub fn run(args: &[String]) -> Result<Value> {
                     report["peak_rss_mb"] = json!(super::read_peak_rss_mb());
                     Ok(report)
                 }
-                ("code2wav", ModelArch::Qwen3Tts) => {
-                    let precision = opts.vocoder_precision.unwrap_or(VocoderPrecision::Fp16);
-                    let taps = opts
-                        .repack
-                        .map(|dir| {
-                            Code2WavTapCache::open_with_precision(
-                                &container,
-                                std::path::Path::new(dir),
-                                precision,
-                            )
-                        })
-                        .transpose()?;
-                    let decoder = Code2WavDecoder::load_with_tap_cache(&container, taps.as_ref())?;
-                    let size = decoder.dims.codebook_size;
-                    if decoder.dims.num_codebooks != 16 || !(1..=65536).contains(&size) {
-                        return Err("unsupported codebook dimensions".into());
-                    }
-                    let codes: Vec<[u16; 16]> = (0..opts.frames)
-                        .map(|i| std::array::from_fn(|j| ((i * 997 + j * 31) % size) as u16))
-                        .collect();
-                    let mut report =
-                        opts.decoder(Code2WavStage::new(&decoder), codes.as_slice(), "rvq_frames")?;
-                    report["tap_cache"] = json!(taps.is_some());
-                    report["int8_tensors"] = json!(taps.as_ref().map_or(0, |t| t.int8_tensor_count()));
-                    Ok(report)
-                }
                 ("audiovae", ModelArch::VoxCpm15) => {
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
                     let precision = opts.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
@@ -521,7 +468,7 @@ mod tests {
             "--stage locdit --qtts f --repack-dir c --accel-policy cpu --no-htp-lm",
             "--stage locdit --qtts f --repack-dir c --timesteps 0",
             "--stage locdit --qtts f --repack-dir c --timesteps 65",
-            "--stage code2wav --qtts f --vocoder-precision bf16",
+            "--stage audiovae --qtts f --vocoder-precision bf16",
             // Fixed CPU-only stages MUST reject accelerator flags instead of silently ignoring them
             "--stage vox-ar --qtts f --repack-dir c --plugin-dir /tmp/p",
             "--stage vox-ar --qtts f --repack-dir c --graph-dir /tmp/g",
@@ -530,8 +477,6 @@ mod tests {
             "--stage vox-ar --qtts f --repack-dir c --accel-policy hybrid",
             "--stage vox-ar --qtts f --repack-dir c --accel-perf balanced",
             "--stage vox-ar --qtts f --repack-dir c --htp-lm",
-            "--stage qwen-ar --qtts f --repack-dir c --plugin-dir /tmp/p",
-            "--stage code2wav --qtts f --accel-policy auto",
             "--stage audiovae --qtts f --graph-dir /tmp/g",
             "--stage sonic --accel-perf eco",
         ] {
@@ -560,15 +505,15 @@ mod tests {
         assert_eq!(ok2.accel.policy, AccelPolicy::CpuOnly);
         assert_eq!(ok2.accel.initial_perf_hint, PerfHint::Eco);
 
-        let c2w_args = args("--stage code2wav --qtts f.qtts --vocoder-precision auto");
-        assert_eq!(
-            parse(&c2w_args).unwrap().vocoder_precision,
-            Some(VocoderPrecision::Auto)
-        );
         let vae_args = args("--stage audiovae --qtts f.qtts --vocoder-precision fp16");
         assert_eq!(
             parse(&vae_args).unwrap().vocoder_precision,
             Some(VocoderPrecision::Fp16)
+        );
+        let vae_auto = args("--stage audiovae --qtts f.qtts --vocoder-precision auto");
+        assert_eq!(
+            parse(&vae_auto).unwrap().vocoder_precision,
+            Some(VocoderPrecision::Auto)
         );
     }
 

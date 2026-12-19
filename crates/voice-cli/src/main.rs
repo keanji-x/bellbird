@@ -1,15 +1,12 @@
-//! Developer CLI & Xiaomi 15 Benchmark Harness (`voice-cli`).
+//! Developer CLI & Benchmark Harness (`voice-cli`).
 //!
 //! Subcommands:
-//! - `voice-cli` / `voice-cli smoke`          : Run 6-API Mock end-to-end streaming smoke check
-//! - `voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F]` : Benchmark 5L Code Predictor (L<=16)
-//! - `voice-cli inspect-qtts <path> [--repack-dir <dir>]`          : Validate `.qtts` container & test online ISA Repack
-//! - `voice-cli synth-codes --qtts <path> --repack-dir <dir> --text <txt> [--speaker uncle_fu] [--max-frames 80] [--out-codes <file.bin>]`
-//! - `voice-cli synth --qtts <path> --repack-dir <dir> --text <txt> [--speaker uncle_fu] [--mode auto|single|paragraph] [--rate 1.0] --out <file.wav>`
-//! - `voice-cli bench-paragraph --qtts <path> --repack-dir <dir> [--text <paragraph>] [--batch-size 4] [--out <file.wav>]`
+//! - `voice-cli` / `voice-cli smoke`                      : Run 6-API Mock end-to-end streaming smoke check
+//! - `voice-cli inspect-qtts <path> [--repack-dir <dir>]` : Validate `.qtts` container & test online ISA Repack
+//! - `voice-cli synth --qtts <path> --repack-dir <dir> --text <txt> [--rate 1.0] --out <file.wav>`
+//! - `voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> ...`
 
 mod bench_stage;
-mod code_predictor_bench;
 mod render_demo;
 mod verify_plugin;
 
@@ -24,20 +21,14 @@ use voice_contract::{
 };
 use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
 use voice_hal::dsp::SonicTimeScaler;
-use crate::code_predictor_bench::{CodePredictorConfig, CodePredictorRunner};
 use voice_hal::{has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::code2wav::{Code2WavDecoder, Code2WavTapCache};
 use voice_models::qtts_format::{ModelArch, QttsContainer};
-use voice_models::qwen3_ar::{write_codes_bin, ArGenerateConfig, Qwen3ArEngine};
-use voice_models::qwen3_tts::{
-    resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
-    ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
-};
 use voice_models::runtime::buffering::{Buffering, FixedBudget};
 use voice_models::runtime::subgraph::{
     resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PerfHint,
 };
 use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
+use voice_models::text_frontend::split_sentences;
 use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
@@ -58,7 +49,6 @@ fn main() {
 
     match cmd {
         "smoke" => run_smoke(),
-        "bench-cp" => run_bench_cp(&args[2..]),
         "bench-stage" => match bench_stage::run(&args[2..]) {
             Ok(report) => println!("{report}"),
             Err(error) => {
@@ -67,9 +57,7 @@ fn main() {
             }
         },
         "inspect-qtts" => run_inspect_qtts(&args[2..]),
-        "synth-codes" => run_synth_codes(&args[2..]),
         "synth" => run_synth(&args[2..]),
-        "bench-paragraph" => run_bench_paragraph(&args[2..]),
         "bench-vox2-batch" => run_bench_vox2_batch(&args[2..]),
         "stress" => run_stress(&args[2..]),
         "stream-sim" => run_stream_sim(&args[2..]),
@@ -85,11 +73,8 @@ fn main() {
             eprintln!("  voice-cli probe-device [--json] [--markdown] [--skip-bench] [--bench-ms <ms>] [--out-json <file>] [--out-md <file>]");
             eprintln!("  {}", verify_plugin::USAGE);
             eprintln!("  {}", bench_stage::USAGE);
-            eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
-            eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
-            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] --out <file.wav>");
-            eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--rate 1.0] [--timesteps 6] [--cfg 2.0] [--threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] --out <file.wav>");
             eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--batch-size 1|2|4] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
             eprintln!("  voice-cli stream-sim [--native-rate] --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
             std::process::exit(2);
@@ -291,54 +276,6 @@ pub(crate) fn parse_accel_offload_config(
     })
 }
 
-fn run_bench_cp(args: &[String]) {
-    let profile = DeviceProfile::probe();
-    print_profile(&profile);
-
-    let batch = parse_usize_flag(args, "--batch", 1);
-    let threads = parse_usize_flag(args, "--threads", profile.ar_worker_cores().len().min(6));
-    let frames = parse_usize_flag(args, "--frames", 5);
-    let warmup = parse_usize_flag(args, "--warmup", 1);
-
-    let cfg = CodePredictorConfig::qwen3_tts_12hz_official();
-    println!(
-        "\nPreparing official 5L Code Predictor (L={} H={} I={} heads={}/{} steps={} vocab={})...",
-        cfg.num_layers,
-        cfg.hidden_size,
-        cfg.intermediate_size,
-        cfg.num_heads,
-        cfg.num_kv_heads,
-        cfg.num_steps,
-        cfg.vocab_size
-    );
-    let t_init = Instant::now();
-    let runner = CodePredictorRunner::synthetic(cfg, profile.isa_tier).expect("init cp runner");
-    println!(
-        "Repacked 5L Q4_0_G32 backbone ({:.2} MB) + 15x Q8_0 lm_heads in {:.1} ms",
-        runner.backbone_weight_bytes() as f64 / (1024.0 * 1024.0),
-        t_init.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(threads));
-    let report = runner.benchmark(&pool, batch, warmup, frames);
-    println!(
-        "CodePredictor Bench [backend={} isa={:?} threads={} batch={} frames={}]:\n  \
-         total={:.2}ms | per_batch_frame={:.2}ms | per_effective_frame={:.2}ms | CP_RTF={:.4}\n  \
-         kv_cache={:.1}KB (L<=16) | sample_codes[0..5]={:?}",
-        report.backend_name,
-        report.isa_tier,
-        report.threads,
-        report.batch_size,
-        report.frames_run,
-        report.total_ms,
-        report.ms_per_batch_frame,
-        report.ms_per_effective_frame,
-        report.cp_effective_rtf,
-        report.kv_cache_kb,
-        &report.sample_codes[..report.sample_codes.len().min(5)],
-    );
-}
-
 fn reject_prosody_lm_for_tts_cli(container: &QttsContainer, cmd: &str) {
     if container.arch() == ModelArch::ProsodyLm {
         eprintln!(
@@ -450,149 +387,6 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn run_synth_codes(args: &[String]) {
-    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
-        eprintln!("Missing required --qtts <path>");
-        std::process::exit(2);
-    });
-    let repack_dir = parse_string_flag(args, "--repack-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
-    let text = parse_string_flag(args, "--text")
-        .unwrap_or_else(|| "你好，欢迎收听有声书。".to_string());
-    let speaker = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
-    let language = parse_string_flag(args, "--language").unwrap_or_else(|| "chinese".to_string());
-    let max_frames = parse_usize_flag(args, "--max-frames", 80);
-    let out_codes = parse_string_flag(args, "--out-codes").map(PathBuf::from);
-    let greedy = has_flag(args, "--greedy");
-    let streaming_text = has_flag(args, "--streaming-text");
-    let seed = parse_string_flag(args, "--seed")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(42);
-    let temperature = parse_string_flag(args, "--temperature")
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(0.9);
-
-    let profile = DeviceProfile::probe();
-    print_profile(&profile);
-    let default_threads = profile.ar_worker_cores().len().clamp(1, 6);
-    let threads = parse_usize_flag(args, "--threads", default_threads);
-
-    let t_load = Instant::now();
-    let container =
-        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
-    reject_prosody_lm_for_tts_cli(&container, "synth-codes");
-    let open_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-
-    let t_repack = Instant::now();
-    let repack = container
-        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
-        .expect("open/build repack cache");
-    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
-
-    let t_eng = Instant::now();
-    let engine =
-        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let eng_ms = t_eng.elapsed().as_secs_f64() * 1000.0;
-
-    println!(
-        "\nLoaded Qwen3-TTS AR Engine [backend={} isa={:?} threads={}]:\n  \
-         open={:.2}ms | repack={:.2}ms (hit={}) | bind={:.2}ms\n  \
-         Talker: {}L H={} I={} heads={}/{} hd={} codec_vocab={}\n  \
-         CodePredictor: {}L H={} I={} heads={}/{} hd={} steps={} vocab={}",
-        engine.backend_name(),
-        profile.isa_tier,
-        threads,
-        open_ms,
-        repack_ms,
-        repack.was_cache_hit(),
-        eng_ms,
-        engine.dims.talker_layers,
-        engine.dims.talker_hidden,
-        engine.dims.talker_intermediate,
-        engine.dims.talker_heads,
-        engine.dims.talker_kv_heads,
-        engine.dims.talker_head_dim,
-        engine.dims.talker_codec_vocab,
-        engine.dims.cp_layers,
-        engine.dims.cp_hidden,
-        engine.dims.cp_intermediate,
-        engine.dims.cp_heads,
-        engine.dims.cp_kv_heads,
-        engine.dims.cp_head_dim,
-        engine.dims.cp_steps,
-        engine.dims.cp_vocab,
-    );
-
-    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(threads));
-    let mut cfg = ArGenerateConfig {
-        text: text.clone(),
-        speaker: speaker.clone(),
-        language: language.clone(),
-        max_frames,
-        non_streaming_mode: !streaming_text,
-        seed,
-        temperature,
-        subtalker_temperature: temperature,
-        ..Default::default()
-    };
-    if greedy {
-        cfg.do_sample = false;
-        cfg.subtalker_do_sample = false;
-    }
-
-    let out = engine
-        .generate_codes(&pool, &cfg)
-        .expect("AR generate_codes failed");
-
-    let t = &out.timing;
-    let audio_s = (out.frames.len() as f64) / 12.5;
-    let unique_cb0: std::collections::HashSet<u16> = out.frames.iter().map(|f| f[0]).collect();
-
-    println!(
-        "\nAR Synthesis Result:\n  \
-         text={:?} (tokens={}) | speaker={} (id={:?}) | language={} (id={:?}) | mode={}\n  \
-         frames={} ({:.2}s @ 12.5Hz) | stopped_by_eos={} | unique_cb0={}/{}\n  \
-         Timing: Prefill={:.2}ms ({} tok) | Talker={:.2}ms/frame ({:.2}ms) | CodePredictor={:.2}ms/frame ({:.2}ms)\n  \
-         Total={:.2}ms | Steady AR={:.2}ms/frame | AR_RTF={:.4}",
-        text,
-        out.text_tokens.len(),
-        speaker,
-        out.speaker_id,
-        language,
-        out.language_id,
-        if cfg.non_streaming_mode { "non-streaming" } else { "streaming" },
-        out.frames.len(),
-        audio_s,
-        out.stopped_by_eos,
-        unique_cb0.len(),
-        out.frames.len(),
-        t.prefill_ms,
-        t.prefill_tokens,
-        t.talker_ms_per_frame(),
-        t.talker_decode_ms,
-        t.cp_ms_per_frame(),
-        t.cp_total_ms,
-        t.total_ms,
-        t.total_ms_per_frame(),
-        t.steady_ar_rtf(),
-    );
-
-    let preview = out.frames.len().min(6);
-    for (i, frame) in out.frames.iter().take(preview).enumerate() {
-        println!("  frame[{i:02}]: {:?}", frame);
-    }
-
-    if let Some(out_path) = out_codes {
-        write_codes_bin(&out_path, &out.frames).expect("write --out-codes");
-        println!(
-            "Wrote [{}, 16] codes to {}",
-            out.frames.len(),
-            out_path.display()
-        );
-    }
-}
-
 fn read_peak_rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
     {
@@ -697,36 +491,18 @@ fn run_synth(args: &[String]) {
         .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
     let text = parse_string_flag(args, "--text")
         .unwrap_or_else(|| "你好，欢迎收听有声书。".to_string());
-    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
-    let (resolved_spk, auto_lang) = resolve_voice_and_language(&speaker_arg, &text);
-    let speaker = if resolved_spk.is_empty() {
-        speaker_arg.clone()
-    } else {
-        resolved_spk.to_string()
-    };
-    let language = parse_string_flag(args, "--language").unwrap_or_else(|| auto_lang.to_string());
-    let mode = parse_string_flag(args, "--mode").unwrap_or_else(|| "auto".to_string());
     let rate = parse_string_flag(args, "--rate")
         .and_then(|s| s.parse::<f32>().ok())
         .unwrap_or(1.0)
         .clamp(0.5, 2.5);
-    let max_frames = parse_usize_flag(args, "--max-frames", 120);
     let out_wav = parse_string_flag(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/qwen3_synth.wav"));
-    let greedy = has_flag(args, "--greedy");
-    let no_chunk = has_flag(args, "--no-chunk");
+        .unwrap_or_else(|| PathBuf::from("/tmp/voxcpm_synth.wav"));
     let seed = parse_string_flag(args, "--seed")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(42);
-    let temperature = parse_string_flag(args, "--temperature")
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(0.9);
-    let batch_size_override = parse_optional_usize_flag(args, "--batch-size");
     let ar_b1_threads_override = parse_optional_usize_flag(args, "--threads");
-    let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
-    let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
     let accel_cfg = parse_accel_offload_config(args, AccelPolicy::Auto, PerfHint::Sustained, None)
         .unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -744,364 +520,12 @@ fn run_synth(args: &[String]) {
     reject_prosody_lm_for_tts_cli(&container, "synth");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
-    let t_repack = Instant::now();
-    let repack = container
-        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
-        .expect("open/build repack cache");
-    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
-
-    if container.arch() == ModelArch::VoxCpm15 {
-        let timesteps = parse_usize_flag(args, "--timesteps", 6);
-        let cfg_value = parse_string_flag(args, "--cfg")
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(2.0);
-        let vox_temp = parse_string_flag(args, "--temperature")
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0);
-        let max_patches = parse_usize_flag(args, "--max-patches", 2000);
-        let no_retry = has_flag(args, "--no-retry");
-
-        let t_bind = Instant::now();
-        let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-        let htp_bundle = resolve_voxcpm_htp_bundle(
-            &profile,
-            &repack_dir,
-            container.model_fingerprint,
-            dims_preview.is_v2,
-            dims_preview.dit_mean_mode,
-            &accel_cfg,
+    if container.arch() != ModelArch::VoxCpm15 {
+        eprintln!(
+            "Unsupported .qtts model architecture for synth: {}",
+            container.arch()
         );
-        let exec_profile = htp_bundle.profile;
-        let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
-        let vox = VoxCpm15Engine::load_with_bundle_and_precision(
-            &container,
-            &repack,
-            profile.isa_tier,
-            &shared,
-            &htp_bundle,
-            vocoder_precision.unwrap_or(VocoderPrecision::Auto),
-        )
-        .expect("load VoxCpm15Engine");
-        let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
-
-        let vox_cfg = VoxCpmGenerateConfig {
-            text: text.clone(),
-            max_len: max_patches,
-            inference_timesteps: timesteps,
-            cfg_value,
-            temperature: vox_temp,
-            retry_badcase: !no_retry,
-            seed,
-            perf_hint: htp_perf,
-            ..Default::default()
-        };
-
-        let (mut pcm_f32, stats) = vox
-            .synthesize_native_44k(
-                &profile,
-                &vox_cfg,
-                ar_b1_threads_override,
-                voc_threads_override,
-                &CancelToken::new(),
-            )
-            .expect("VoxCPM synthesis failed");
-
-        let native_sr = vox.dims.sample_rate;
-        if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
-            let scaler = SonicTimeScaler::new(native_sr as usize);
-            pcm_f32 = scaler.process(&pcm_f32, rate);
-        }
-
-        let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
-        let peak_rss_mb = read_peak_rss_mb();
-        write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write WAV file");
-
-        let model_label = if vox.dims.is_v2 {
-            "VoxCPM2"
-        } else {
-            "VoxCPM 1.5"
-        };
-        println!(
-            "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} loc_enc_backend={} htp_perf={}] -> {}\n  \
-             text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \
-             cpu_loc_dit_loaded={} | cpu_loc_enc_loaded={} | threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
-             open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
-             prefill_ms={:.2} | lm_ms={:.2} | locdit_ms={:.2} | locenc_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2}\n  \
-             wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
-            model_label,
-            vox.backend_name(),
-            profile.isa_tier,
-            exec_profile,
-            vox.loc_dit_backend_name(),
-            stats.loc_enc_backend,
-            htp_perf,
-            out_wav.display(),
-            stats.text_tokens,
-            stats.patches_generated,
-            stats.stopped_by_head,
-            timesteps,
-            cfg_value,
-            rate,
-            vox.has_cpu_loc_dit(),
-            stats.cpu_loc_enc_loaded,
-            stats.ar_threads,
-            stats.vocoder_threads,
-            pcm_f32.len(),
-            native_sr,
-            non_finite,
-            peak,
-            open_ms,
-            repack_ms,
-            repack.was_cache_hit(),
-            bind_ms,
-            stats.ttfa_ms,
-            stats.prefill_ms,
-            stats.lm_ms,
-            stats.locdit_ms,
-            stats.locenc_ms,
-            stats.ar_dit_ms,
-            stats.vae_ms,
-            stats.wall_ms,
-            stats.audio_sec,
-            stats.rtf,
-            peak_rss_mb,
-            rms_db,
-        );
-        return;
-    }
-
-    let ar_engine =
-        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w_taps = Code2WavTapCache::open_with_precision(
-        &container,
-        Path::new(&repack_dir),
-        vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
-    )
-    .expect("open/build Code2WavTapCache");
-    let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
-        .expect("load Code2WavDecoder");
-
-    if no_chunk && mode != "paragraph" {
-        let ar_threads = ar_b1_threads_override
-            .unwrap_or_else(|| profile.ar_worker_cores_for_batch(1).len().clamp(1, 6));
-        let voc_threads = voc_threads_override
-            .unwrap_or_else(|| profile.vocoder_worker_cores().len().clamp(1, 4));
-        let ar_pool =
-            ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
-        let voc_pool =
-            ClusterThreadPool::for_role(&profile, ClusterRole::VocoderAsync, Some(voc_threads));
-
-        let mut cfg = ArGenerateConfig {
-            text: text.clone(),
-            speaker: speaker.clone(),
-            language: language.clone(),
-            max_frames,
-            seed,
-            temperature,
-            subtalker_temperature: temperature,
-            ..Default::default()
-        };
-        if greedy {
-            cfg.do_sample = false;
-            cfg.subtalker_do_sample = false;
-        }
-
-        let t_synth = Instant::now();
-        let ar_out = ar_engine
-            .generate_codes(&ar_pool, &cfg)
-            .expect("AR generate_codes failed");
-        let s1_ms = t_synth.elapsed().as_secs_f64() * 1000.0;
-        let t_c2w = Instant::now();
-        let mut pcm_f32 = c2w
-            .decode_codes(&voc_pool, &ar_out.frames)
-            .expect("Code2Wav decode failed");
-        let code2wav_ms = t_c2w.elapsed().as_secs_f64() * 1000.0;
-
-        if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
-            let scaler = SonicTimeScaler::new(AUDIO_SAMPLE_RATE as usize);
-            pcm_f32 = scaler.process(&pcm_f32, rate);
-        }
-
-        let wall_ms = t_synth.elapsed().as_secs_f64() * 1000.0;
-        let audio_sec = (pcm_f32.len() as f64) / (AUDIO_SAMPLE_RATE as f64);
-        let rtf = if audio_sec > 1e-6 {
-            wall_ms / (audio_sec * 1000.0)
-        } else {
-            0.0
-        };
-        let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
-        let peak_rss_mb = read_peak_rss_mb();
-
-        write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
-        println!(
-            "\nQwen3-TTS E2E Synthesis Complete [mode=no-chunk] -> {}\n  \
-             sentences=1 | batch_size=1 | speaker={} | lang={} | rate={:.2}x\n  \
-             frames={} | stopped_by_eos={} | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
-             open_ms={:.2} | repack_ms={:.2} (hit={}) | ttfa_ms={:.2} | s1_ms={:.2} | batch_ar_ms=0.00 | code2wav_ms={:.2}\n  \
-             wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
-            out_wav.display(),
-            speaker,
-            language,
-            rate,
-            ar_out.frames.len(),
-            ar_out.stopped_by_eos,
-            pcm_f32.len(),
-            non_finite,
-            peak,
-            open_ms,
-            repack_ms,
-            repack.was_cache_hit(),
-            wall_ms,
-            s1_ms,
-            code2wav_ms,
-            wall_ms,
-            audio_sec,
-            rtf,
-            peak_rss_mb,
-            rms_db,
-        );
-        return;
-    }
-
-    let force_single = match mode.as_str() {
-        "single" => true,
-        "paragraph" => false,
-        _ => split_balanced_sentences(&text).len() < 2,
-    };
-
-    let opts = ParagraphSynthOptions {
-        text: text.clone(),
-        speaker: speaker.clone(),
-        language: language.clone(),
-        speech_rate: rate,
-        thermal: ThermalLevel::None,
-        max_frames_per_sentence: Some(max_frames),
-        batch_size_override,
-        ar_b1_threads_override,
-        ar_batch_threads_override,
-        vocoder_threads_override: voc_threads_override,
-        eco_cool_mode: !has_flag(args, "--burst"),
-        force_single_sentence: force_single,
-        do_sample: !greedy,
-        subtalker_do_sample: !greedy,
-        temperature,
-        seed,
-        inter_sentence_pause_ms: pause_ms,
-        ..Default::default()
-    };
-
-    let (pcm_f32, stats) = synthesize_paragraph_f32(
-        &ar_engine,
-        &c2w,
-        &profile,
-        &opts,
-        &CancelToken::new(),
-    )
-    .expect("Qwen3-TTS synthesis failed");
-
-    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
-    let peak_rss_mb = read_peak_rss_mb();
-    write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
-
-    let effective_mode = if stats.sentences >= 2 && stats.batch_size >= 2 {
-        "paragraph-batch"
-    } else if stats.sentences >= 2 {
-        "paragraph-seq"
-    } else {
-        "single-stream"
-    };
-
-    println!(
-        "\nQwen3-TTS E2E Synthesis Complete [mode={}] -> {}\n  \
-         sentences={} | batch_size={} | threads(b1={}, batch={}, voc={}) | speaker={} | lang={} | rate={:.2}x\n  \
-         frames={} (s1={}, batch={}) | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
-         open_ms={:.2} | repack_ms={:.2} (hit={}) | ttfa_ms={:.2} | s1_ms={:.2} | batch_ar_ms={:.2} | code2wav_ms={:.2}\n  \
-         wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
-        effective_mode,
-        out_wav.display(),
-        stats.sentences,
-        stats.batch_size,
-        stats.ar_b1_threads,
-        stats.ar_batch_threads,
-        stats.vocoder_threads,
-        speaker,
-        language,
-        rate,
-        stats.total_frames,
-        stats.s1_frames,
-        stats.batch_frames,
-        pcm_f32.len(),
-        non_finite,
-        peak,
-        open_ms,
-        repack_ms,
-        repack.was_cache_hit(),
-        stats.ttfa_ms,
-        stats.s1_ms,
-        stats.batch_ar_ms,
-        stats.code2wav_ms,
-        stats.wall_ms,
-        stats.audio_sec,
-        stats.rtf,
-        peak_rss_mb,
-        rms_db,
-    );
-}
-
-fn run_bench_paragraph(args: &[String]) {
-    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
-        eprintln!("Missing required --qtts <path>");
         std::process::exit(2);
-    });
-    let repack_dir = parse_string_flag(args, "--repack-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
-    let text = parse_string_flag(args, "--text")
-        .unwrap_or_else(|| DEFAULT_AUDIOBOOK_PARAGRAPH.to_string());
-    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
-    let (resolved_spk, auto_lang) = resolve_voice_and_language(&speaker_arg, &text);
-    let speaker = if resolved_spk.is_empty() {
-        speaker_arg.clone()
-    } else {
-        resolved_spk.to_string()
-    };
-    let language = parse_string_flag(args, "--language").unwrap_or_else(|| auto_lang.to_string());
-    let rate = parse_string_flag(args, "--rate")
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(1.0)
-        .clamp(0.5, 2.5);
-    let max_frames = parse_usize_flag(args, "--max-frames", 120);
-    let out_wav = parse_string_flag(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/qwen3_paragraph.wav"));
-    let greedy = has_flag(args, "--greedy");
-    let compare_b1 = has_flag(args, "--compare-b1");
-    let seed = parse_string_flag(args, "--seed")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(42);
-    let temperature = parse_string_flag(args, "--temperature")
-        .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(0.9);
-    let batch_size_override = parse_optional_usize_flag(args, "--batch-size");
-    let ar_b1_threads_override = parse_optional_usize_flag(args, "--threads");
-    let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
-    let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
-    let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
-    let vocoder_precision = parse_vocoder_precision_flag(args);
-
-    let profile = DeviceProfile::probe();
-    print_profile(&profile);
-
-    let t_open = Instant::now();
-    let container =
-        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
-    reject_prosody_lm_for_tts_cli(&container, "bench-paragraph");
-    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-
-    if container.arch() == ModelArch::VoxCpm15 {
-        drop(container);
-        run_bench_vox2_batch(args);
-        return;
     }
 
     let t_repack = Instant::now();
@@ -1110,148 +534,122 @@ fn run_bench_paragraph(args: &[String]) {
         .expect("open/build repack cache");
     let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
 
-    let ar_engine =
-        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w_taps = Code2WavTapCache::open_with_precision(
-        &container,
-        Path::new(&repack_dir),
-        vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
-    )
-    .expect("open/build Code2WavTapCache");
-    let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
-        .expect("load Code2WavDecoder");
+    let timesteps = parse_usize_flag(args, "--timesteps", 6);
+    let cfg_value = parse_string_flag(args, "--cfg")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(2.0);
+    let vox_temp = parse_string_flag(args, "--temperature")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0);
+    let max_patches = parse_usize_flag(args, "--max-patches", 2000);
+    let no_retry = has_flag(args, "--no-retry");
 
-    let opts = ParagraphSynthOptions {
+    let t_bind = Instant::now();
+    let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
+    let htp_bundle = resolve_voxcpm_htp_bundle(
+        &profile,
+        &repack_dir,
+        container.model_fingerprint,
+        dims_preview.is_v2,
+        dims_preview.dit_mean_mode,
+        &accel_cfg,
+    );
+    let exec_profile = htp_bundle.profile;
+    let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
+    let vox = VoxCpm15Engine::load_with_bundle_and_precision(
+        &container,
+        &repack,
+        profile.isa_tier,
+        &shared,
+        &htp_bundle,
+        vocoder_precision.unwrap_or(VocoderPrecision::Auto),
+    )
+    .expect("load VoxCpm15Engine");
+    let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
+
+    let vox_cfg = VoxCpmGenerateConfig {
         text: text.clone(),
-        speaker: speaker.clone(),
-        language: language.clone(),
-        speech_rate: rate,
-        thermal: ThermalLevel::None,
-        max_frames_per_sentence: Some(max_frames),
-        batch_size_override,
-        ar_b1_threads_override,
-        ar_batch_threads_override,
-        vocoder_threads_override: voc_threads_override,
-        eco_cool_mode: !has_flag(args, "--burst"),
-        force_single_sentence: false,
-        do_sample: !greedy,
-        subtalker_do_sample: !greedy,
-        temperature,
+        max_len: max_patches,
+        inference_timesteps: timesteps,
+        cfg_value,
+        temperature: vox_temp,
+        retry_badcase: !no_retry,
         seed,
-        inter_sentence_pause_ms: pause_ms,
+        perf_hint: htp_perf,
         ..Default::default()
     };
 
-    let (pcm_f32, stats) = synthesize_paragraph_f32(
-        &ar_engine,
-        &c2w,
-        &profile,
-        &opts,
-        &CancelToken::new(),
-    )
-    .expect("bench-paragraph failed");
-
-    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
-    let peak_rss_mb = read_peak_rss_mb();
-    write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
-
-    let s1_ms_per_frame = if stats.s1_frames > 0 {
-        stats.s1_ms / stats.s1_frames as f64
-    } else {
-        0.0
-    };
-    let batch_ms_per_eff_frame = if stats.batch_frames > 0 {
-        stats.batch_ar_ms / stats.batch_frames as f64
-    } else {
-        0.0
-    };
-    let batch_ar_rtf = batch_ms_per_eff_frame / 80.0;
-
-    println!(
-        "\nAudiobook Paragraph Benchmark [backend={} isa={:?}] -> {}",
-        ar_engine.backend_name(),
-        profile.isa_tier,
-        out_wav.display(),
-    );
-    for (i, s) in stats.sentence_texts.iter().enumerate() {
-        let role = if i == 0 { "S1(B=1 stream)" } else { "Batch(S2..Sn)" };
-        println!(
-            "  [{:02}] {:<14} frames={:3} eos={:<5} text={:?}",
-            i + 1,
-            role,
-            stats.per_sentence_frames.get(i).copied().unwrap_or(0),
-            stats.per_sentence_eos.get(i).copied().unwrap_or(false),
-            s,
-        );
-    }
-    println!(
-        "  sentences={} | batch_size={} | threads(b1={}, batch={}, voc={}) | speaker={} | lang={} | rate={:.2}x\n  \
-         open_ms={:.2} | repack_ms={:.2} (hit={})\n  \
-         S1:    frames={} | s1_ms={:.2} ({:.2} ms/frame) | ttfa_ms={:.2}\n  \
-         Batch: frames={} | batch_ar_ms={:.2} ({:.2} ms/eff_frame, batch_ar_rtf={:.4})\n  \
-         Voc:   code2wav_ms={:.2} | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
-         E2E:   wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
-        stats.sentences,
-        stats.batch_size,
-        stats.ar_b1_threads,
-        stats.ar_batch_threads,
-        stats.vocoder_threads,
-        speaker,
-        language,
-        rate,
-        open_ms,
-        repack_ms,
-        repack.was_cache_hit(),
-        stats.s1_frames,
-        stats.s1_ms,
-        s1_ms_per_frame,
-        stats.ttfa_ms,
-        stats.batch_frames,
-        stats.batch_ar_ms,
-        batch_ms_per_eff_frame,
-        batch_ar_rtf,
-        stats.code2wav_ms,
-        pcm_f32.len(),
-        non_finite,
-        peak,
-        stats.wall_ms,
-        stats.audio_sec,
-        stats.rtf,
-        peak_rss_mb,
-        rms_db,
-    );
-
-    if compare_b1 && stats.batch_size >= 2 {
-        let mut b1_opts = opts;
-        b1_opts.batch_size_override = Some(1);
-        let (_, b1_stats) = synthesize_paragraph_f32(
-            &ar_engine,
-            &c2w,
+    let (mut pcm_f32, stats) = vox
+        .synthesize_native_44k(
             &profile,
-            &b1_opts,
+            &vox_cfg,
+            ar_b1_threads_override,
+            voc_threads_override,
             &CancelToken::new(),
         )
-        .expect("bench-paragraph B=1 baseline failed");
-        let ar_speedup = if stats.batch_ar_ms > 1e-6 {
-            b1_stats.batch_ar_ms / stats.batch_ar_ms
-        } else {
-            1.0
-        };
-        let e2e_speedup = if stats.rtf > 1e-6 {
-            b1_stats.rtf / stats.rtf
-        } else {
-            1.0
-        };
-        println!(
-            "  Compare vs B=1 sequential: b1_rest_ar_ms={:.2} -> batch_ar_ms={:.2} ({:.2}x AR speedup) | b1_rtf={:.4} -> batch_rtf={:.4} ({:.2}x E2E speedup)",
-            b1_stats.batch_ar_ms,
-            stats.batch_ar_ms,
-            ar_speedup,
-            b1_stats.rtf,
-            stats.rtf,
-            e2e_speedup,
-        );
+        .expect("VoxCPM synthesis failed");
+
+    let native_sr = vox.dims.sample_rate;
+    if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
+        let scaler = SonicTimeScaler::new(native_sr as usize);
+        pcm_f32 = scaler.process(&pcm_f32, rate);
     }
+
+    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+    let peak_rss_mb = read_peak_rss_mb();
+    write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write WAV file");
+
+    let model_label = if vox.dims.is_v2 {
+        "VoxCPM2"
+    } else {
+        "VoxCPM 1.5"
+    };
+    println!(
+        "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} loc_enc_backend={} htp_perf={}] -> {}\n  \
+         text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \
+         cpu_loc_dit_loaded={} | cpu_loc_enc_loaded={} | threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+         open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
+         prefill_ms={:.2} | lm_ms={:.2} | locdit_ms={:.2} | locenc_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2}\n  \
+         wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+        model_label,
+        vox.backend_name(),
+        profile.isa_tier,
+        exec_profile,
+        vox.loc_dit_backend_name(),
+        stats.loc_enc_backend,
+        htp_perf,
+        out_wav.display(),
+        stats.text_tokens,
+        stats.patches_generated,
+        stats.stopped_by_head,
+        timesteps,
+        cfg_value,
+        rate,
+        vox.has_cpu_loc_dit(),
+        stats.cpu_loc_enc_loaded,
+        stats.ar_threads,
+        stats.vocoder_threads,
+        pcm_f32.len(),
+        native_sr,
+        non_finite,
+        peak,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+        bind_ms,
+        stats.ttfa_ms,
+        stats.prefill_ms,
+        stats.lm_ms,
+        stats.locdit_ms,
+        stats.locenc_ms,
+        stats.ar_dit_ms,
+        stats.vae_ms,
+        stats.wall_ms,
+        stats.audio_sec,
+        stats.rtf,
+        peak_rss_mb,
+        rms_db,
+    );
 }
 
 const STRESS_NOVEL_PARAGRAPHS: &[&str] = &[
@@ -1298,14 +696,11 @@ fn run_stress(args: &[String]) {
     let repack_dir = parse_string_flag(args, "--repack-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
-    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
     let rounds = parse_usize_flag(args, "--rounds", 3).max(1);
     let timesteps = parse_usize_flag(args, "--timesteps", 6);
-    let max_frames = parse_usize_flag(args, "--max-frames", 120);
     let paced_speed = parse_string_flag(args, "--paced")
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|&v| v > 0.0);
-    let burst_mode = has_flag(args, "--burst");
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
     let seed_base = parse_string_flag(args, "--seed")
         .and_then(|s| s.parse::<u64>().ok())
@@ -1363,7 +758,7 @@ fn run_stress(args: &[String]) {
             let sr = vox.dims.sample_rate;
             for p_idx in 0..total_paras {
                 let text = STRESS_NOVEL_PARAGRAPHS[p_idx % STRESS_NOVEL_PARAGRAPHS.len()];
-                let sentences = split_balanced_sentences(text);
+                let sentences = split_sentences(text);
                 let mut para_wall_ms = 0.0f64;
                 let mut para_audio_sec = 0.0f64;
                 let mut para_ttfa = 0.0f64;
@@ -1420,84 +815,6 @@ fn run_stress(args: &[String]) {
                 }
             }
             sr
-        }
-        ModelArch::Qwen3Tts => {
-            let vocoder_precision = parse_vocoder_precision_flag(args);
-            let ar_engine =
-                Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-            let c2w_taps = Code2WavTapCache::open_with_precision(
-                &container,
-                Path::new(&repack_dir),
-                vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
-            )
-            .expect("open/build Code2WavTapCache");
-            let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
-                .expect("load Code2WavDecoder");
-            let (resolved_spk, auto_lang) =
-                resolve_voice_and_language(&speaker_arg, STRESS_NOVEL_PARAGRAPHS[0]);
-            let speaker = if resolved_spk.is_empty() {
-                speaker_arg.clone()
-            } else {
-                resolved_spk.to_string()
-            };
-            for p_idx in 0..total_paras {
-                let text = STRESS_NOVEL_PARAGRAPHS[p_idx % STRESS_NOVEL_PARAGRAPHS.len()];
-                let opts = ParagraphSynthOptions {
-                    text: text.to_string(),
-                    speaker: speaker.clone(),
-                    language: auto_lang.to_string(),
-                    max_frames_per_sentence: Some(max_frames),
-                    eco_cool_mode: !burst_mode,
-                    seed: seed_base + (p_idx * 16) as u64,
-                    ..Default::default()
-                };
-                let (pcm, st) = synthesize_paragraph_f32(
-                    &ar_engine,
-                    &c2w,
-                    &profile,
-                    &opts,
-                    &CancelToken::new(),
-                )
-                .expect("Qwen3 stress synth");
-                min_rtf = min_rtf.min(st.rtf);
-                max_rtf = max_rtf.max(st.rtf);
-                total_audio_sec += st.audio_sec;
-                total_wall_ms += st.wall_ms;
-                let rss = read_vm_rss_mb();
-                let peak_rss = read_peak_rss_mb();
-                let temp = read_battery_temp_c();
-                if let Some(t) = temp {
-                    temp_peak = temp_peak.max(t);
-                }
-                println!(
-                    "  [para {}/{}] chars={} audio={:.2}s wall={:.2}s (s1={:.2}s b4_ar={:.2}s c2w={:.2}s) rtf={:.4} ttfa={:.1}ms vm_rss={:.1}MB peak_rss={:.1}MB temp={}",
-                    p_idx + 1,
-                    total_paras,
-                    text.chars().count(),
-                    st.audio_sec,
-                    st.wall_ms / 1000.0,
-                    st.s1_ms / 1000.0,
-                    st.batch_ar_ms / 1000.0,
-                    st.code2wav_ms / 1000.0,
-                    st.rtf,
-                    st.ttfa_ms,
-                    rss,
-                    peak_rss,
-                    temp.map(|t| format!("{t:.1}C")).unwrap_or_else(|| "n/a".into()),
-                );
-                if out_wav.is_some() {
-                    all_pcm.extend_from_slice(&pcm);
-                    all_pcm.resize(all_pcm.len() + (AUDIO_SAMPLE_RATE as usize * 300) / 1000, 0.0);
-                }
-                if let Some(spd) = paced_speed {
-                    let play_ms = (st.audio_sec * 1000.0) / spd;
-                    let sleep_ms = (play_ms - st.wall_ms).max(0.0) as u64;
-                    if sleep_ms > 0 && p_idx + 1 < total_paras {
-                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                    }
-                }
-            }
-            AUDIO_SAMPLE_RATE
         }
         ModelArch::ProsodyLm => {
             eprintln!("QTTS model is a prosody_lm director model, not a TTS engine");
@@ -1578,10 +895,6 @@ fn run_stream_sim(args: &[String]) {
     reject_prosody_lm_for_tts_cli(&container, "stream-sim");
     let cache_path = Path::new(&repack_dir);
     let pipeline: Box<dyn VoicePipeline> = match container.arch() {
-        ModelArch::Qwen3Tts => Box::new(
-            Qwen3TtsPipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
-                .expect("init Qwen3TtsPipeline"),
-        ),
         ModelArch::VoxCpm15 => {
             let vox = VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
                 .expect("init VoxCpm15Pipeline");
@@ -1872,7 +1185,7 @@ fn run_bench_vox2_batch(args: &[String]) {
     let use_legado_corpus = has_flag(args, "--legado");
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
     let sentences: Vec<String> = match parse_string_flag(args, "--text") {
-        Some(t) => split_balanced_sentences(&t),
+        Some(t) => split_sentences(&t),
         None if use_legado_corpus => vec![
             "推开木门，微凉的夜风迎面吹了进来。".to_string(),
             "他低头看了眼掌心的铜钥匙，没有说话。".to_string(),
