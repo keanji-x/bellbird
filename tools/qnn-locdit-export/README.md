@@ -58,3 +58,8 @@ Do **not** maintain per-phone model folders. Compile once per Hexagon architectu
 - **Weight sharing requires x86_64 offline compilation**:
   Android ORT QNN EP forbids on-device weight sharing; compiling `(m=1, m=16)` offline yields
   exact `1.00x` shared `.ctx_qnn.bin` payloads (~1.07 GiB instead of 2.17 GiB).
+
+## Experimental QAIRT 2.53 upgrade
+
+See [the v79 investigation](QNN_253.md) for the PF16 residual layout experiment,
+synthetic reproduction and on-device timing data. Release builds retain the SDK guard.

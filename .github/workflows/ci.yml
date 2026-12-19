@@ -56,6 +56,7 @@ jobs:
             tools/qnn-locdit-export/test_compile_htp_offline.py \
             tools/qnn-locdit-export/test_model_recipe.py \
             tools/qnn-locdit-export/test_lm_prefill.py \
+            tools/qnn-locdit-export/test_qnn253.py \
             tools/qnn-locdit-export/test_export_common.py \
             scripts/test_verify_npu_summary.py \
             scripts/test_release_catalog.py \
