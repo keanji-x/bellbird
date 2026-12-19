@@ -379,18 +379,26 @@ impl VoxCpmTokenizer {
     }
 
     /// Sanitize and encode a VoxCPM2 `({control})` prefix tag without matching special tokens,
-    /// enforcing [`crate::style::MAX_CONTROL_PROMPT_TOKENS`] so byte-fallback inputs can never
-    /// overflow the 256-slot static HTP LM KV window.
+    /// enforcing [`crate::style::MAX_CONTROL_PROMPT_TOKENS`] with balanced enclosing parentheses.
     pub fn encode_control_tag(&self, raw_control: &str) -> Vec<u32> {
+        self.encode_control_tag_with_budget(raw_control, crate::style::MAX_CONTROL_PROMPT_TOKENS)
+    }
+
+    /// Same as [`Self::encode_control_tag`], enforcing a caller-specified `max_tokens` ceiling so
+    /// pathological UTF-8 byte-fallback prompts can never starve a tight static HTP KV window.
+    pub fn encode_control_tag_with_budget(&self, raw_control: &str, max_tokens: usize) -> Vec<u32> {
+        if max_tokens < 2 {
+            return Vec::new();
+        }
         let Some(clean) = crate::style::sanitize_control_prompt(raw_control) else {
             return Vec::new();
         };
         let norm = Self::normalize_input_text(&clean);
         let full = self.encode_plain(&format!("({norm})"), true);
-        if full.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
+        if full.len() <= max_tokens {
             return full;
         }
-        // Shrink by Unicode scalar char until the closed `({prefix})` fits the hard token budget.
+        // Shrink by Unicode scalar char until the closed `({prefix})` fits the token budget.
         let chars: Vec<char> = norm.chars().collect();
         let mut hi = chars.len().saturating_sub(1);
         while hi > 0 {
@@ -398,7 +406,7 @@ impl VoxCpmTokenizer {
             let trimmed = prefix.trim_end();
             if !trimmed.is_empty() {
                 let candidate = self.encode_plain(&format!("({trimmed})"), true);
-                if candidate.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
+                if candidate.len() <= max_tokens {
                     return candidate;
                 }
             }

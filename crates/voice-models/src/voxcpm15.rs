@@ -552,6 +552,11 @@ pub(crate) const STYLE_PROMPT_KEY_SEP: &str = "\u{1f}style\u{1f}";
 /// voice keys or enrolled custom voice prompts.
 pub(crate) const MAX_STYLE_PROMPT_CACHE_ENTRIES: usize = 16;
 
+/// Maximum number of raw 48 kHz Voice Design preview anchors (~460 KB PCM each) retained in
+/// `VoxCpmSharedCache` for guaranteed preview-to-save reuse. Eviction removes the entire style
+/// entry atomically so a cached preview anchor never loses its persistence PCM.
+pub(crate) const MAX_DESIGN_AUDIO_CACHE_ENTRIES: usize = 4;
+
 /// Derive a deterministic prompt cache key for a synthesis or Voice Design request.
 ///
 /// - Normal synthesis (`synthesize_stream_with_intent`, `synthesize_batch_stream`) ALWAYS keys by
@@ -583,6 +588,8 @@ pub(crate) fn is_style_prompt_cache_key(key: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct CachedVoicePrompt {
+    // Keep the waveform and EOS flag with the exact preview version until eviction.
+    design_audio: Option<(Vec<i16>, bool)>,
     health: Option<(f64, u64, bool)>,
     version: u64,
     prompt: VoxCpmVoicePrompt,
@@ -619,6 +626,7 @@ impl VoxCpmSharedCache {
             .map(|entry| (entry.version, entry.prompt.clone()))
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_prompt(
         &self,
         cache_key: &str,
@@ -632,6 +640,15 @@ impl VoxCpmSharedCache {
         &self,
         cache_key: &str,
         candidate: VoxCpmVoicePrompt,
+    ) -> Option<(u64, VoxCpmVoicePrompt, bool)> {
+        self.publish_anchor(cache_key, candidate, None)
+    }
+
+    fn publish_anchor(
+        &self,
+        cache_key: &str,
+        candidate: VoxCpmVoicePrompt,
+        design_audio: Option<(Vec<i16>, bool)>,
     ) -> Option<(u64, VoxCpmVoicePrompt, bool)> {
         // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
         // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
@@ -669,10 +686,35 @@ impl VoxCpmSharedCache {
                 prompts.remove(&evict_key);
             }
         }
+        if design_audio.is_some() {
+            // Keep raw 48 kHz persistence PCM bounded (~1.8 MB max). Evict the entire oldest
+            // design-audio entry atomically so a cached preview anchor never outlives its PCM.
+            loop {
+                let audio_count = prompts
+                    .values()
+                    .filter(|entry| entry.design_audio.is_some())
+                    .count();
+                if audio_count < MAX_DESIGN_AUDIO_CACHE_ENTRIES {
+                    break;
+                }
+                let oldest_audio_key = prompts
+                    .iter()
+                    .filter(|(k, entry)| {
+                        is_style_prompt_cache_key(k) && entry.design_audio.is_some()
+                    })
+                    .min_by_key(|(_, entry)| entry.version)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_audio_key else {
+                    break;
+                };
+                prompts.remove(&evict_key);
+            }
+        }
         let version = self.next_version();
         prompts.insert(
             cache_key.to_owned(),
             CachedVoicePrompt {
+                design_audio,
                 health: None,
                 version,
                 prompt: candidate.clone(),
@@ -681,11 +723,35 @@ impl VoxCpmSharedCache {
         Some((version, candidate, true))
     }
 
+    pub(crate) fn cached_design(
+        &self,
+        key: &str,
+    ) -> Option<(u64, VoxCpmVoicePrompt, Vec<i16>, bool)> {
+        let prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = prompts.get(key)?;
+        let (pcm, stopped) = entry.design_audio.as_ref()?;
+        Some((entry.version, entry.prompt.clone(), pcm.clone(), *stopped))
+    }
+
+    pub(crate) fn remove_design_if_version(&self, key: &str, expected_version: u64) -> bool {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        if prompts
+            .get(key)
+            .is_some_and(|entry| entry.version == expected_version)
+        {
+            prompts.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
         prompts.insert(
             voice_id.to_owned(),
             CachedVoicePrompt {
+                design_audio: None,
                 health: None,
                 version: self.next_version(),
                 prompt,
@@ -1344,20 +1410,22 @@ impl<'a> VoxCpm15Engine<'a> {
     }
 
     /// Compute the exact prefill token length for a VoxCPM2 controlled utterance using the exact
-    /// same `encode_control_tag` + `encode_tts_prompt_after_control` encoding path as prefill.
+    /// same `resolve_ref_controlled_prompt_tokens` budgeting path as prefill.
     pub fn exact_controlled_prefill_len(
         &self,
         ref_patches: usize,
         sentence: &str,
         control: &str,
     ) -> usize {
-        let control_tokens = self.tokenizer.encode_control_tag(control);
-        let (target_tokens, _) = if control_tokens.is_empty() {
-            self.tokenizer.encode_tts_prompt(sentence)
-        } else {
-            self.tokenizer.encode_tts_prompt_after_control(sentence)
-        };
         let ref_len = ref_patches.min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
+        let (control_tokens, target_tokens, _) = resolve_ref_controlled_prompt_tokens(
+            &self.tokenizer,
+            ref_len,
+            sentence,
+            Some(control),
+            self.rope.max_seq,
+            self.external_lm_max_seq(),
+        );
         ref_len + 2 + control_tokens.len() + target_tokens.len()
     }
 
@@ -1381,20 +1449,19 @@ impl<'a> VoxCpm15Engine<'a> {
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
 
-        let control_tokens: Vec<u32> = cfg
-            .style_control
-            .as_deref()
-            .map(|raw| self.tokenizer.encode_control_tag(raw))
-            .unwrap_or_default();
-        let (target_tokens, target_text_len) = if control_tokens.is_empty() {
-            self.tokenizer.encode_tts_prompt(sentence)
-        } else {
-            self.tokenizer.encode_tts_prompt_after_control(sentence)
-        };
+        let ref_len = pr.prompt_patches.len().min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
+        let ext_lm_max_seq = ext_lm.as_deref().map(|lm| lm.max_seq());
+        let (control_tokens, target_tokens, target_text_len) = resolve_ref_controlled_prompt_tokens(
+            &self.tokenizer,
+            ref_len,
+            sentence,
+            cfg.style_control.as_deref(),
+            self.rope.max_seq,
+            ext_lm_max_seq,
+        );
         if is_empty_prompt_tokens(&target_tokens, target_text_len) {
             return Ok(None);
         }
-        let ref_len = pr.prompt_patches.len().min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
         let prefix_len = ref_len + 2 + control_tokens.len(); // 103 + ref_len + 104 + control_tokens
         let prefill_len = prefix_len + target_tokens.len();
 
@@ -1403,7 +1470,7 @@ impl<'a> VoxCpm15Engine<'a> {
             target_text_len,
             cfg,
             self.rope.max_seq,
-            ext_lm.as_deref().map(|lm| lm.max_seq()),
+            ext_lm_max_seq,
         )?;
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
         let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
@@ -3349,6 +3416,50 @@ impl<'a> VoxCpm15Engine<'a> {
         }
 
         Ok((prefill_ms, lm_ms, locdit_ms, locenc_ms, per_sentence_patches))
+    }
+}
+
+/// Minimum decode slots preserved when adding a delivery control tag on a static HTP LM KV window.
+pub(crate) const MIN_HTP_CONTROL_DECODE_HEADROOM: usize = 64;
+
+/// Encode `({control})` + spoken `sentence` tokens for a VoxCPM2 reference-isolated prefill,
+/// dynamically shrinking or dropping `control_tokens` on static HTP LM windows (`ext_lm_max_seq`)
+/// so manual, saved-clone, AutoProsody, and batch control prefixes can never overflow prefill or
+/// starve decode headroom (`>= 64` slots).
+pub(crate) fn resolve_ref_controlled_prompt_tokens(
+    tokenizer: &VoxCpmTokenizer,
+    ref_len: usize,
+    sentence: &str,
+    style_control: Option<&str>,
+    rope_max_seq: usize,
+    ext_lm_max_seq: Option<usize>,
+) -> (Vec<u32>, Vec<u32>, usize) {
+    let Some(raw) = style_control else {
+        let (target_tokens, target_text_len) = tokenizer.encode_tts_prompt(sentence);
+        return (Vec::new(), target_tokens, target_text_len);
+    };
+    let (after_tokens, after_text_len) = tokenizer.encode_tts_prompt_after_control(sentence);
+    let base_budget = match ext_lm_max_seq {
+        Some(m) if m <= 256 => crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
+        _ => crate::style::MAX_CONTROL_PROMPT_TOKENS,
+    };
+    let effective_budget = match ext_lm_max_seq {
+        Some(max_seq) => {
+            let limit = max_seq.min(rope_max_seq);
+            let reserved = ref_len
+                .saturating_add(2)
+                .saturating_add(after_tokens.len())
+                .saturating_add(MIN_HTP_CONTROL_DECODE_HEADROOM);
+            base_budget.min(limit.saturating_sub(reserved))
+        }
+        None => base_budget,
+    };
+    let control_tokens = tokenizer.encode_control_tag_with_budget(raw, effective_budget);
+    if control_tokens.is_empty() {
+        let (target_tokens, target_text_len) = tokenizer.encode_tts_prompt(sentence);
+        (Vec::new(), target_tokens, target_text_len)
+    } else {
+        (control_tokens, after_tokens, after_text_len)
     }
 }
 

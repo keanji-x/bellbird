@@ -1,5 +1,12 @@
 import '../theme/morandi_palettes.dart';
 
+/// Shared role-editor input and storage bounds mirrored in `VoicePreferences` and Rust `style.rs`.
+abstract final class RoleLimits {
+  static const int maxNameChars = 24;
+  static const int maxPromptChars = 64;
+  static const int maxCustomRoles = 24;
+}
+
 /// A role id identifies a saved preset. A source id identifies the actual speaker.
 class VoiceStyle {
   const VoiceStyle({

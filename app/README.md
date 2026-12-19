@@ -58,5 +58,5 @@ flutter build apk --debug --target-platform android-arm64
 - [RoleApi](lib/services/role_api.dart) 将预设 ID 与用于合成的声音 ID 分开。角色可包含文字、参考声音或两者。编辑页用独立的负请求编号试听，点击句子可换词，点击整条波形控制播放。草稿不会切换当前角色。保存新角色后自动使用，未命名时生成名称。修改其他角色时维持原选择。
 - [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
 - 确认截取后，原生层先创建可试听的本地声音。编辑器关闭和启动时回收不再被引用的编辑器声音。复制角色共用同一声音。保存后只保留声音特征和风格，不复制完整源文件；要重新截取已保存角色，请重新选择素材。
-- [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 32 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
+- [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
 - 运行 `flutter test` 后可查看 `build/review/roles/`。测试使用模拟平台事件与参考音轨，覆盖导入授权、失败重试、复制与删除、草稿回退、窄屏和长素材选段。实机需另验音轨解码、克隆质量、重启恢复、系统服务发声与不同模型兼容性。

@@ -1,9 +1,9 @@
 //! Reference audio preprocessing for high-quality zero-shot voice cloning (`VoxCPM2`).
 //!
 //! Prepares raw user-imported or microphone-recorded mono PCM16 audio into a clean,
-//! loudness-normalized, silence-trimmed `16 kHz` float slice bounded to `<= 32` patches
-//! (`5.12 s`), preventing silent starts, excessive dead air, or volume extremes from
-//! degrading reference timbre quality.
+//! loudness-normalized, silence-trimmed `16 kHz` float slice bounded to `<= max_patches`
+//! (e.g., `30` patches = `4.80 s` for VoxCPM2), preventing silent starts, excessive dead air, or
+//! volume extremes from degrading reference timbre quality.
 
 use voice_contract::TtsError;
 
@@ -18,6 +18,9 @@ pub const MAX_INPUT_DURATION_SECS: usize = 60;
 
 /// Minimum effective speech duration after VAD trimming (6 patches = 0.96 s @ 16 kHz).
 pub const MIN_REF_PATCHES: usize = 6;
+
+/// Crossfade duration applied across compressed internal pause splices (milliseconds).
+const PAUSE_XFADE_MS: usize = 8;
 
 /// Target RMS level (`-20 dBFS`) and safe peak ceiling (`-0.9 dBFS`) after normalization.
 const TARGET_SPEECH_RMS: f32 = 0.10;
@@ -40,7 +43,7 @@ pub struct RefAudioStats {
 /// 3. Resamples to `target_sample_rate` (e.g. `16_000 Hz`) via windowed-sinc resampling.
 /// 4. Trims leading/trailing silence and compresses long internal pauses (`> 360 ms -> 160 ms`)
 ///    using adaptive 20 ms energy VAD.
-/// 5. Selects the cleanest contiguous `<= max_patches` (`5.12 s`) window if longer.
+/// 5. Selects the cleanest contiguous `<= max_patches` (e.g. `4.80 s` for VoxCPM2) window if longer.
 /// 6. Applies gentle RMS loudness normalization with strict peak clamping (`<= 0.90`).
 pub fn preprocess_reference_pcm16(
     pcm_i16: &[i16],
@@ -162,18 +165,9 @@ pub fn preprocess_reference_pcm16(
             } else {
                 run_len
             };
-            // Take half from the left edge and half from the right edge of the pause to preserve transitions.
-            let left_take = take_frames / 2;
-            let right_take = take_frames - left_take;
-            if left_take > 0 {
-                trimmed.extend_from_slice(
-                    &resampled[run_start * frame_len..(run_start + left_take) * frame_len],
-                );
-            }
-            if right_take > 0 {
-                let r_start = f - right_take;
-                trimmed.extend_from_slice(&resampled[r_start * frame_len..f * frame_len]);
-            }
+            let pause = &resampled[run_start * frame_len..f * frame_len];
+            let fade_samples = ((target_sample_rate as usize) * PAUSE_XFADE_MS) / 1_000;
+            append_pause(&mut trimmed, pause, take_frames * frame_len, fade_samples);
         }
     }
 
@@ -267,6 +261,24 @@ pub fn preprocess_reference_pcm16(
     ))
 }
 
+/// Blend only a compressed pause. Borrow `fade` samples (8 ms) from its discarded middle so
+/// the retained length and subsequent patch alignment stay unchanged.
+fn append_pause(out: &mut Vec<f32>, pause: &[f32], keep: usize, fade: usize) {
+    if keep >= pause.len() {
+        out.extend_from_slice(pause);
+        return;
+    }
+    let left = keep / 2;
+    let right = pause.len() - (keep - left);
+    let fade = fade.min(right - left).min(keep - left);
+    out.extend_from_slice(&pause[..left]);
+    for i in 0..fade {
+        let t = (i + 1) as f32 / (fade + 1) as f32;
+        out.push(pause[left + i] * (1.0 - t) + pause[right + i] * t);
+    }
+    out.extend_from_slice(&pause[right + fade..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +310,22 @@ mod tests {
             preprocess_reference_pcm16(&too_short, 4_000, 16_000, 2560, 32),
             Err(TtsError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn pause_splice_smooths_offset_without_changing_length() {
+        let mut pause = vec![0.002; 8000];
+        pause[4000..].fill(-0.002);
+        let mut out = Vec::new();
+        append_pause(&mut out, &pause, 2560, 128);
+        assert_eq!(out.len(), 2560);
+        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.00004));
+        out.clear();
+        append_pause(&mut out, &pause, pause.len(), 128);
+        assert_eq!(out, pause);
+        out.clear();
+        append_pause(&mut out, &pause, pause.len() + 64, 128);
+        assert_eq!(out, pause);
     }
 
     #[test]

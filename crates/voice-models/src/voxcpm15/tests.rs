@@ -771,6 +771,12 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
             "merges": ["▁ (", "▁ 你"]
         }
     }"#;
+    // Byte fallback is enabled only for complete vocabularies.
+    let mut fixture: serde_json::Value = serde_json::from_str(json).unwrap();
+    for byte in 0..256 {
+        fixture["model"]["vocab"][format!("<0x{byte:02X}>")] = (200 + byte).into();
+    }
+    let json = fixture.to_string();
     let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("parse tokenizer");
     let full = tok.encode("(快)你好");
     let mut split = tok.encode_control_tag("快");
@@ -789,21 +795,86 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
     assert_eq!(injected.first().copied(), Some(32)); // ▁(
     assert_eq!(injected.last().copied(), Some(31)); // )
 
-    // 32 x 4-byte UTF-8 emojis (128+ byte-fallback tokens uncapped) must stay within hard token budget
-    // while keeping balanced enclosing parentheses, leaving ample headroom inside 256-slot HTP KV.
+    // Full 64-char CJK prompt fits untruncated within MAX_CONTROL_PROMPT_TOKENS (80).
+    let long = "快".repeat(crate::style::MAX_CONTROL_PROMPT_CHARS);
+    let encoded = tok.encode_control_tag(&long);
+    assert_eq!(encoded.len(), long.chars().count() + 2);
+    assert_eq!(encoded.first().copied(), Some(32)); // ▁(
+    assert_eq!(encoded.last().copied(), Some(31)); // )
+
+    // Pathological 4-byte UTF-8 byte-fallback emojis truncate cleanly with balanced parens
+    // under both the full budget (80) and the 256-slot HTP delivery budget (48).
     let emojis = "😀".repeat(32);
-    let capped = tok.encode_control_tag(&emojis);
-    assert!(!capped.is_empty());
-    assert!(
-        capped.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS,
-        "control_tokens exceeded hard budget: {} > {}",
-        capped.len(),
-        crate::style::MAX_CONTROL_PROMPT_TOKENS
+    let capped_full = tok.encode_control_tag(&emojis);
+    assert!(!capped_full.is_empty());
+    assert!(capped_full.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS);
+    assert_eq!(capped_full.first().copied(), Some(32));
+    assert_eq!(capped_full.last().copied(), Some(31));
+
+    let capped_256 = tok.encode_control_tag_with_budget(
+        &emojis,
+        crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
     );
-    assert_eq!(capped.first().copied(), Some(32)); // ▁(
-    assert_eq!(capped.last().copied(), Some(31)); // )
-    let worst_case_prefix_len = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + capped.len();
-    assert!(worst_case_prefix_len <= 58, "prefix_len too large for 256-slot HTP KV: {worst_case_prefix_len}");
+    assert!(!capped_256.is_empty());
+    assert!(capped_256.len() <= crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
+    assert_eq!(capped_256.first().copied(), Some(32));
+    assert_eq!(capped_256.last().copied(), Some(31));
+    let worst_case_256_prefix = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + capped_256.len();
+    assert!(
+        worst_case_256_prefix <= 80,
+        "256-slot HTP delivery prefix_len too large: {worst_case_256_prefix}"
+    );
+
+    // Combined 256-slot HTP prefill test: even when a 60-char out-of-vocab CJK sentence expands
+    // to 180 byte-fallback tokens alongside a 46-char control prompt, dynamic headroom budgeting
+    // shrinks/drops control tokens so prefill never overflows 256 slots.
+    let gen_cfg = VoxCpmGenerateConfig::default();
+    let long_ctrl = "快".repeat(46);
+    let oov_60 = "测".repeat(60); // 60 * 3 UTF-8 bytes = 180 byte-fallback tokens
+    let (ctrl_oov, tgt_oov, tgt_len_oov) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        &oov_60,
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert!(ctrl_oov.is_empty(), "oversized sentence must drop control prefix");
+    let oov_prefill = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + ctrl_oov.len() + tgt_oov.len();
+    assert!(oov_prefill < 256, "oov prefill overflowed 256: {oov_prefill}");
+    assert!(compute_prefill_effective_max_len(oov_prefill, tgt_len_oov, &gen_cfg, 4096, Some(256)).is_ok());
+
+    // Mid-size byte-fallback sentence (~140 target tokens) shrinks control cleanly while keeping
+    // at least MIN_HTP_CONTROL_DECODE_HEADROOM (64) decode slots.
+    let oov_46 = "测".repeat(46); // 138 byte-fallback tokens + 1 audio_start = 139
+    let (ctrl_mid, tgt_mid, tgt_len_mid) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        &oov_46,
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert!(!ctrl_mid.is_empty());
+    assert_eq!(ctrl_mid.first().copied(), Some(32));
+    assert_eq!(ctrl_mid.last().copied(), Some(31));
+    let mid_prefill = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + ctrl_mid.len() + tgt_mid.len();
+    assert!(
+        mid_prefill + MIN_HTP_CONTROL_DECODE_HEADROOM <= 256,
+        "mid prefill starved decode headroom: {mid_prefill}"
+    );
+    assert!(compute_prefill_effective_max_len(mid_prefill, tgt_len_mid, &gen_cfg, 4096, Some(256)).is_ok());
+
+    // Normal short sentence preserves the full 48-token compact delivery control budget on KV=256.
+    let (ctrl_short, _, _) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        "你好",
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert_eq!(ctrl_short.len(), crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
 
     // Prefix hash tracks control_tokens so switching presets always forces KV cache invalidation,
     // while identical (ref_patches, control_tokens) deterministically hits.
@@ -821,7 +892,7 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
 #[test]
 fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_double_application() {
     use pipeline::{
-        is_valid_preview_capture_latents, select_sentence_control_for_mode, snapshot_voice_prompt,
+        select_sentence_control_for_mode, snapshot_voice_prompt,
         VoiceAnchorMode,
     };
 
@@ -884,16 +955,13 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
             select_sentence_control_for_mode(
                 VoiceAnchorMode::LockedVoice,
                 false,
-                true,
                 Some(preset),
             ),
             Some(preset.to_owned())
         );
     }
 
-    // 2. Explicit `VoiceDesignPreview` uses isolated style-scoped key, applies control ONLY on
-    //    cold start (`has_active_prompt == false`), and suppresses control (`None`) once locked
-    //    (Sentence 2..N after capture OR warm preview cache hit) -> ZERO double-application!
+    // The design instruction belongs to anchor generation only, even on the first sentence.
     let design_desc = "年轻甜美少女，嗓音清脆软萌";
     let (design_key, cold_snap) = snapshot_voice_prompt(
         &builtin,
@@ -910,16 +978,6 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
         select_sentence_control_for_mode(
             VoiceAnchorMode::VoiceDesignPreview,
             false,
-            false,
-            Some(design_desc),
-        ),
-        Some(design_desc.to_owned())
-    );
-    assert_eq!(
-        select_sentence_control_for_mode(
-            VoiceAnchorMode::VoiceDesignPreview,
-            false,
-            true,
             Some(design_desc),
         ),
         None
@@ -958,15 +1016,6 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
     assert_eq!(custom_key, custom_id);
     assert!(custom_snap.is_some());
 
-    // 3. Streaming preview capture validation rejects short/near-zero/non-finite latents and
-    //    accepts healthy >= 10-patch latents.
-    assert!(!is_valid_preview_capture_latents(&vec![vec![0.4f32; 8]; 9], 30));
-    assert!(!is_valid_preview_capture_latents(&vec![vec![0.4f32; 8]; 31], 30));
-    assert!(!is_valid_preview_capture_latents(&vec![vec![0.01f32; 8]; 12], 30));
-    let mut nan_patches = vec![vec![0.4f32; 8]; 12];
-    nan_patches[3][2] = f32::NAN;
-    assert!(!is_valid_preview_capture_latents(&nan_patches, 30));
-    assert!(is_valid_preview_capture_latents(&vec![vec![0.35f32; 8]; 12], 30));
 }
 
 #[test]
@@ -1036,206 +1085,4 @@ fn assess_anchor_waveform_health_detects_whisper_clipping_buzz_nonfinite_and_hea
 
     // Penalty ranking prefers mild whisper over heavy buzz/clipping for fail-open selection.
     assert!(h_whisper.penalty_score() < h_buzz.penalty_score());
-}
-
-#[test]
-fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoiced_or_cancel() {
-    use super::voice_cache::canonicalize_patches_f16;
-    use pipeline::refine_preview_captured_patches_with;
-
-    let patch_size = 4usize;
-    let feat_dim = 8usize;
-    let pd = patch_size * feat_dim;
-    let raw_patches: Vec<Vec<f32>> = (0..12)
-        .map(|p| (0..pd).map(|j| 0.25 + (p * pd + j) as f32 * 1e-4).collect())
-        .collect();
-    let sr = 48_000.0f32;
-    let healthy_wave: Vec<f32> = (0..4800)
-        .map(|i| (0.12 * std::f32::consts::SQRT_2) * (2.0 * PI * 220.0 * (i as f32) / sr).sin())
-        .collect();
-    let whisper_wave: Vec<f32> = (0..4800)
-        .map(|i| 0.008 * (2.0 * PI * 220.0 * (i as f32) / sr).sin())
-        .collect();
-    let buzz_wave: Vec<f32> = (0..4800)
-        .map(|i| if i % 2 == 0 { 0.45 } else { -0.45 })
-        .collect();
-    let cancel = CancelToken::new();
-
-    // 1. Unhealthy S1 waveforms (whisper / metallic buzz) MUST be rejected (`Ok(None)`)
-    //    without invoking `AudioVaeEncoder`.
-    for bad_wave in [&whisper_wave, &buzz_wave] {
-        let mut reencode_called = false;
-        let out = refine_preview_captured_patches_with(
-            raw_patches.clone(),
-            true,
-            patch_size,
-            feat_dim,
-            true,
-            &cancel,
-            |flat, t_frames, _| {
-                assert_eq!(t_frames, raw_patches.len() * patch_size);
-                assert_eq!(flat.len(), raw_patches.len() * pd);
-                Ok(bad_wave.clone())
-            },
-            |_, _| {
-                reencode_called = true;
-                Ok(Some(raw_patches.clone()))
-            },
-        )
-        .expect("unhealthy capture should skip publish rather than error");
-        assert!(out.is_none());
-        assert!(!reencode_called);
-    }
-
-    // 2. When `has_audio_encoder == true` and VAD/encoder returns `Ok(None)` (unvoiced S1),
-    //    MUST return `Ok(None)` instead of locking raw LocDiT patches.
-    let unvoiced = refine_preview_captured_patches_with(
-        raw_patches.clone(),
-        true,
-        patch_size,
-        feat_dim,
-        true,
-        &cancel,
-        |_, _, _| Ok(healthy_wave.clone()),
-        |pcm, _| {
-            assert_eq!(pcm.len(), healthy_wave.len());
-            Ok(None)
-        },
-    )
-    .expect("unvoiced reencode skip must return Ok(None)");
-    assert!(unvoiced.is_none());
-
-    // 3. Non-cancel decode failure skips publish cleanly without invoking re-encode.
-    let mut reencode_after_decode_err = false;
-    let decode_skip = refine_preview_captured_patches_with(
-        raw_patches.clone(),
-        true,
-        patch_size,
-        feat_dim,
-        true,
-        &cancel,
-        |_, _, _| Err(TtsError::Internal("synthetic decode error".into())),
-        |_, _| {
-            reencode_after_decode_err = true;
-            Ok(Some(raw_patches.clone()))
-        },
-    )
-    .expect("non-cancel decode error must skip publish cleanly");
-    assert!(decode_skip.is_none());
-    assert!(!reencode_after_decode_err);
-
-    // 4. Healthy v2 capture with `has_audio_encoder == true` returns f16-canonicalized
-    //    `AudioVaeEncoder` re-encoded patches (not raw LocDiT patches).
-    let reencoded_raw: Vec<Vec<f32>> = (0..10)
-        .map(|p| (0..pd).map(|j| -0.3333333 + (p + j) as f32 * 0.001).collect())
-        .collect();
-    let mut expected_reencoded = reencoded_raw.clone();
-    canonicalize_patches_f16(&mut expected_reencoded);
-    let (refined, refined_normalized) = refine_preview_captured_patches_with(
-        raw_patches.clone(),
-        true,
-        patch_size,
-        feat_dim,
-        true,
-        &cancel,
-        |_, _, _| Ok(healthy_wave.clone()),
-        |_, _| Ok(Some(reencoded_raw.clone())),
-    )
-    .expect("healthy v2 reencode must succeed")
-    .expect("healthy v2 reencode must return refined patches");
-    assert_eq!(refined, expected_reencoded);
-    assert!(refined_normalized);
-
-    // 5. Healthy v2 capture without bundled encoder (`has_audio_encoder == false`) keeps
-    //    health-checked raw patches (f16-canonicalized) and skips re-encode.
-    let mut expected_raw = raw_patches.clone();
-    canonicalize_patches_f16(&mut expected_raw);
-    let mut reencode_without_enc = false;
-    let (no_enc, no_enc_normalized) = refine_preview_captured_patches_with(
-        raw_patches.clone(),
-        true,
-        patch_size,
-        feat_dim,
-        false,
-        &cancel,
-        |_, _, _| Ok(healthy_wave.clone()),
-        |_, _| {
-            reencode_without_enc = true;
-            Ok(None)
-        },
-    )
-    .expect("healthy no-encoder v2 path must succeed")
-    .expect("healthy no-encoder v2 path must return canonicalized patches");
-    assert_eq!(no_enc, expected_raw);
-    assert!(!no_enc_normalized);
-    assert!(!reencode_without_enc);
-
-    // 6. Non-v2 (VoxCPM 1.5) skips v2 decode/reencode and returns f16-canonicalized patches.
-    let mut decode_on_v15 = false;
-    let (v15, v15_normalized) = refine_preview_captured_patches_with(
-        raw_patches.clone(),
-        false,
-        patch_size,
-        feat_dim,
-        true,
-        &cancel,
-        |_, _, _| {
-            decode_on_v15 = true;
-            Ok(healthy_wave.clone())
-        },
-        |_, _| Ok(None),
-    )
-    .expect("v1.5 path must succeed")
-    .expect("v1.5 path must return canonicalized patches");
-    assert_eq!(v15, expected_raw);
-    assert!(!v15_normalized);
-    assert!(!decode_on_v15);
-
-    // 7. Cancellation propagates cleanly before decode, during decode, and during re-encode.
-    let pre_cancel = CancelToken::new();
-    pre_cancel.cancel();
-    assert_eq!(
-        refine_preview_captured_patches_with(
-            raw_patches.clone(),
-            true,
-            patch_size,
-            feat_dim,
-            true,
-            &pre_cancel,
-            |_, _, _| Ok(healthy_wave.clone()),
-            |_, _| Ok(Some(reencoded_raw.clone())),
-        )
-        .unwrap_err(),
-        TtsError::Cancelled
-    );
-
-    assert_eq!(
-        refine_preview_captured_patches_with(
-            raw_patches.clone(),
-            true,
-            patch_size,
-            feat_dim,
-            true,
-            &cancel,
-            |_, _, _| Err(TtsError::Cancelled),
-            |_, _| Ok(Some(reencoded_raw.clone())),
-        )
-        .unwrap_err(),
-        TtsError::Cancelled
-    );
-
-    assert_eq!(
-        refine_preview_captured_patches_with(
-            raw_patches,
-            true,
-            patch_size,
-            feat_dim,
-            true,
-            &cancel,
-            |_, _, _| Ok(healthy_wave.clone()),
-            |_, _| Err(TtsError::Cancelled),
-        )
-        .unwrap_err(),
-        TtsError::Cancelled
-    );
 }

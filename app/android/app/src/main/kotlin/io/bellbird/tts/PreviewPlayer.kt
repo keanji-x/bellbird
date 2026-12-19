@@ -138,6 +138,7 @@ class PreviewPlayer(
                         VoicePreferences.resolveActiveControlPrompt(
                             context,
                             EngineBridge.listBuiltinStylePresets(),
+                            voiceId,
                         )
                     }
                     val intentMode = when {

@@ -203,10 +203,12 @@ class VoicePreferencesTest {
                 "custom_style_presets_json" to customJson,
             ),
         )
-        assertNull(VoicePreferences.resolveActiveControlPrompt(designedPrefs, builtins))
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(designedPrefs, builtins, savedDesigned.sourceId),
+        )
         assertNull(VoicePreferences.effectiveDeliveryPrompt(savedDesigned))
 
-        // 2. Built-in preset -> returns sanitized controlPrompt cleanly.
+        // 2. Built-in preset -> returns sanitized controlPrompt only for its backing default voice.
         val builtinPrefs = InMemorySharedPreferences(
             mutableMapOf(
                 "default_style_preset_id" to "calm_low",
@@ -215,7 +217,18 @@ class VoicePreferencesTest {
         )
         assertEquals(
             "沉稳克制，语调低沉舒缓",
-            VoicePreferences.resolveActiveControlPrompt(builtinPrefs, builtins),
+            VoicePreferences.resolveActiveControlPrompt(
+                builtinPrefs,
+                builtins,
+                VoicePreferences.DEFAULT_VOICE_ID,
+            ),
+        )
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(
+                builtinPrefs,
+                builtins,
+                clonedWithDelivery.sourceId,
+            ),
         )
 
         // 3. Built-in neutral ("natural") -> null.
@@ -225,9 +238,16 @@ class VoicePreferencesTest {
                 "custom_style_presets_json" to customJson,
             ),
         )
-        assertNull(VoicePreferences.resolveActiveControlPrompt(naturalPrefs, builtins))
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(
+                naturalPrefs,
+                builtins,
+                VoicePreferences.DEFAULT_VOICE_ID,
+            ),
+        )
 
-        // 4. Cloned reference role (sourceIsDesigned=false) -> preserves sanitized delivery prompt.
+        // 4. Cloned reference role (sourceIsDesigned=false) -> preserves sanitized delivery prompt
+        //    only when the requested voice matches its sourceId.
         val clonedPrefs = InMemorySharedPreferences(
             mutableMapOf(
                 "default_style_preset_id" to "custom_cloned_role",
@@ -236,10 +256,13 @@ class VoicePreferencesTest {
         )
         assertEquals(
             "语速偏快，自然流畅",
-            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins),
+            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins, clonedWithDelivery.sourceId),
+        )
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins, savedDesigned.sourceId),
         )
 
-        // 5. Text-only role without saved sourceId -> still resolves sanitized prompt.
+        // 5. Text-only role without saved sourceId -> resolves sanitized prompt only on default voice.
         val unanchoredPrefs = InMemorySharedPreferences(
             mutableMapOf(
                 "default_style_preset_id" to "custom_text_only",
@@ -248,7 +271,18 @@ class VoicePreferencesTest {
         )
         assertEquals(
             "温柔舒缓，娓娓道来",
-            VoicePreferences.resolveActiveControlPrompt(unanchoredPrefs, builtins),
+            VoicePreferences.resolveActiveControlPrompt(
+                unanchoredPrefs,
+                builtins,
+                VoicePreferences.DEFAULT_VOICE_ID,
+            ),
+        )
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(
+                unanchoredPrefs,
+                builtins,
+                clonedWithDelivery.sourceId,
+            ),
         )
     }
 
