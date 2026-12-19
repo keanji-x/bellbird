@@ -45,9 +45,6 @@ from qnn_targets import (
 import voxcpm_layout as layout
 from voxcpm_layout import LM_SHARDS as DEFAULT_LM_SHARDS, ACOUSTIC as DEFAULT_STANDALONE_GRAPHS
 
-# Validated on Xiaomi 15 (v79) end-to-end: onnxruntime-qnn 2.4.0 bundles QNN 2.48.0.
-# onnxruntime-qnn 2.9.0 (QNN 2.53.0) exhibits silent m=16 LM numerical drift/NaN on v79.
-BLOCKED_QNN_MAJOR_MINORS: Tuple[Tuple[int, int], ...] = ((2, 53),)
 ANDROID_COMPAT_IR_VERSION: int = 10
 
 _SAFE_SUBGRAPH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -84,23 +81,6 @@ def _parse_major_minor(version: str) -> Optional[Tuple[int, int]]:
     if not m:
         return None
     return int(m.group(1)), int(m.group(2))
-
-
-def validate_qnn_sdk_version(
-    qnn_sdk_version: Optional[str],
-    has_lm_jobs: bool,
-    allow_untested_qnn: bool = False,
-) -> None:
-    """Refuse known-broken QNN SDK versions for LM compilation unless overridden."""
-    if not qnn_sdk_version or not has_lm_jobs or allow_untested_qnn:
-        return
-    mm = _parse_major_minor(qnn_sdk_version)
-    if mm in BLOCKED_QNN_MAJOR_MINORS:
-        raise RuntimeError(
-            f"Refusing known-broken QNN SDK {qnn_sdk_version!r} for LM graphs "
-            f"(causes silent m=16 numerical drift/NaN on v79). Use onnxruntime-qnn==2.4.0 "
-            f"(QNN 2.48.x) or pass --allow-untested-qnn to override."
-        )
 
 
 def plan_compile_jobs(
@@ -254,11 +234,6 @@ def normalize_qnn_sdk_version(raw: Optional[str]) -> str:
     return f"{major}.{minor}.{patch}" if patch is not None else f"{major}.{minor}.0"
 
 
-def _is_blocked_qnn_lm_sdk(normalized_sdk: str) -> bool:
-    mm = _parse_major_minor(normalized_sdk)
-    return mm == (2, 53)
-
-
 @dataclass(frozen=True)
 class OnnxCtxMetadata:
     """Verified metadata extracted directly from an ONNX `.ctx.onnx` protobuf via zero-copy mmap."""
@@ -268,6 +243,7 @@ class OnnxCtxMetadata:
     ep_context_count: int
     external_refs: Tuple[str, ...]
     lm_max_seq: Optional[int] = None
+    residual_layout: Optional[str] = None
 
 
 def _pb_read_varint(buf: memoryview, pos: int, end: int) -> tuple[int, int]:
@@ -561,6 +537,83 @@ def _pb_scan_graph(
             pos = _pb_skip(buf, pos, end, gwt)
 
 
+def _pb_scan_metadata_prop(buf: memoryview, start: int, end: int) -> tuple[str, str]:
+    pos = start
+    key = ""
+    val = ""
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos, end)
+        f, wt = tag >> 3, tag & 7
+        if f in (1, 2) and wt == 2:
+            s_start, s_end = _pb_read_len_bounds(buf, pos, end)
+            pos = s_end
+            if (s_end - s_start) <= 512:
+                sv = bytes(buf[s_start:s_end]).decode("utf-8", errors="replace")
+                if f == 1:
+                    key = sv
+                else:
+                    val = sv
+        else:
+            pos = _pb_skip(buf, pos, end, wt)
+    return key, val
+
+
+def read_onnx_metadata_props(onnx_path: Path) -> Dict[str, str]:
+    """Zero-copy mmap scan of ONNX ModelProto field 14 (`metadata_props`) without reading graph weights."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(onnx_path), open_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unreadable or symlink ONNX file {onnx_path}: {exc}") from exc
+    props: Dict[str, str] = {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular ONNX file: {onnx_path}")
+        size = st.st_size
+        if size <= 0 or size > 2 * 1024 * 1024 * 1024:
+            raise ValueError(f"Invalid ONNX file size ({size} bytes): {onnx_path}")
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+        try:
+            view = memoryview(mm)
+            try:
+                pos = 0
+                while pos < size:
+                    tag, pos = _pb_read_varint(view, pos, size)
+                    field, wt = tag >> 3, tag & 7
+                    if field == 14 and wt == 2:
+                        m_start, m_end = _pb_read_len_bounds(view, pos, size)
+                        k, v = _pb_scan_metadata_prop(view, m_start, m_end)
+                        if k:
+                            props[k] = v
+                        pos = m_end
+                    else:
+                        pos = _pb_skip(view, pos, size, wt)
+            finally:
+                view.release()
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+    return props
+
+
+def validate_pf16_inputs(jobs: Sequence[CompileJob]) -> None:
+    """Require every LM `.pf16.onnx` input to carry verified 4D residual layout metadata."""
+    for job in jobs:
+        if not job.is_lm:
+            continue
+        for inp in job.inputs:
+            if inp.name.endswith(".pf16.onnx"):
+                actual = read_onnx_metadata_props(inp).get(layout.PF16_RESIDUAL_LAYOUT_KEY)
+                if actual != layout.PF16_RESIDUAL_LAYOUT_VALUE:
+                    raise ValueError(
+                        f"LM prefill graph {inp.name} is missing required 4D residual layout metadata "
+                        f"({layout.PF16_RESIDUAL_LAYOUT_KEY}={layout.PF16_RESIDUAL_LAYOUT_VALUE!r}, "
+                        f"got {actual!r}); re-export with current export_real_lm.py."
+                    )
+
+
 def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
     """Single-fd O_NOFOLLOW + fstat + zero-copy mmap scan for ONNX IR, EPContext SDK version, and external refs."""
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -584,6 +637,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                 ep_count = [0]
                 lm_max_seq_out: List[Optional[int]] = [None]
                 ir_version: Optional[int] = None
+                residual_layout: Optional[str] = None
                 pos = 0
                 saw_graph = False
                 while pos < size:
@@ -598,6 +652,12 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                                        lm_max_seq_out, 0, batch)
                         pos = g_end
                         saw_graph = True
+                    elif field == 14 and wt == 2:
+                        m_start, m_end = _pb_read_len_bounds(view, pos, size)
+                        k, v = _pb_scan_metadata_prop(view, m_start, m_end)
+                        if k == layout.PF16_RESIDUAL_LAYOUT_KEY:
+                            residual_layout = v
+                        pos = m_end
                     else:
                         pos = _pb_skip(view, pos, size, wt)
             finally:
@@ -616,6 +676,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
         ep_context_count=ep_count[0],
         external_refs=tuple(sorted(refs)),
         lm_max_seq=lm_max_seq_out[0],
+        residual_layout=residual_layout,
     )
 
 
@@ -679,12 +740,11 @@ def build_accel_bundle_manifest(
     opt_mode: str = "3",
     max_ir_version: int = ANDROID_COMPAT_IR_VERSION,
     qnn_sdk_version: Optional[str] = None,
-    allow_untested_qnn: bool = False,
 ) -> Dict[str, Any]:
     """Build runtime-verified `accel_bundle_manifest.json` from REAL graph metadata.
 
     Reads actual `ir_version` and `EPContext.ep_sdk_version` from every `.ctx.onnx` / `.pf16.ctx.onnx`,
-    cross-checks them against deployment compatibility policy (IR ceiling & known-broken QNN 2.53.x LM),
+    cross-checks them against deployment compatibility policy (IR ceiling),
     and refuses unknown/unparseable SDK versions rather than fabricating defaults.
     """
     explicit_sdk: Optional[str] = (
@@ -739,6 +799,16 @@ def build_accel_bundle_manifest(
                     f"Graph {out_ctx.name} mixes multiple EPContext SDK versions: {meta.ep_sdk_versions}"
                 )
             actual_sdk = meta.ep_sdk_versions[0]
+            if (
+                job.is_lm
+                and out_ctx.name.endswith(".pf16.ctx.onnx")
+                and _parse_major_minor(actual_sdk) == (2, 53)
+                and meta.residual_layout != layout.PF16_RESIDUAL_LAYOUT_VALUE
+            ):
+                raise ValueError(
+                    f"Graph {out_ctx.name} compiled with QNN {actual_sdk} is missing verified 4D "
+                    f"residual layout metadata ({layout.PF16_RESIDUAL_LAYOUT_KEY}={layout.PF16_RESIDUAL_LAYOUT_VALUE!r})"
+                )
             if explicit_sdk is not None and actual_sdk != explicit_sdk:
                 raise ValueError(
                     f"Graph {out_ctx.name} actual ep_sdk_version={actual_sdk} conflicts with "
@@ -771,10 +841,6 @@ def build_accel_bundle_manifest(
         bundle_lm_max_seqs.update(sg_lm_max_seqs)
         sg_ir = next(iter(sg_ir_versions))
         sg_sdk = next(iter(sg_sdk_versions))
-        if job.is_lm and _is_blocked_qnn_lm_sdk(sg_sdk) and not allow_untested_qnn:
-            raise ValueError(
-                f"Subgraph {job.subgraph} was compiled with known-broken QNN SDK {sg_sdk} (2.53.x LM guard)"
-            )
         bundle_ir_versions.add(sg_ir)
         bundle_sdk_versions.add(sg_sdk)
         if job.kind == "full_npu_b4":
@@ -910,6 +976,34 @@ def cap_ir_version(ctx_onnx_path: Path, max_ir_version: int) -> bool:
     return True
 
 
+def stamp_onnx_metadata(onnx_path: Path, key: str, value: str) -> None:
+    """Atomically set a `ModelProto.metadata_props` entry on a `.ctx.onnx` shell."""
+    import onnx
+
+    model = onnx.load(str(onnx_path), load_external_data=False)
+    for entry in model.metadata_props:
+        if entry.key == key:
+            if entry.value == value:
+                return
+            entry.value = value
+            break
+    else:
+        model.metadata_props.add(key=key, value=value)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(onnx_path.parent),
+        prefix=f".{onnx_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    try:
+        onnx.save(model, tmp_name)
+        os.replace(tmp_name, onnx_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
 def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str) -> Dict[str, Any]:
     from model_recipe import resolve, verify_export, verify_files
 
@@ -929,11 +1023,11 @@ def execute_jobs(
     opt_mode: str,
     intra_threads: int,
     ir_version: int,
-    allow_untested_qnn: bool,
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
+    validate_pf16_inputs(jobs)
     export = None
     if any(j.kind == "full_npu_b4" for j in jobs):
         export = check_export_receipt(in_dir, jobs, model_fp)
@@ -942,10 +1036,6 @@ def execute_jobs(
     import onnxruntime_qnn as oq
 
     ort_qnn_pkg_ver, wheel_qnn_sdk_family = _detect_qnn_versions()
-    has_lm_jobs = any(j.is_lm for j in jobs)
-    validate_qnn_sdk_version(
-        wheel_qnn_sdk_family, has_lm_jobs, allow_untested_qnn=allow_untested_qnn
-    )
 
     qnn_dir = Path(oq.__file__).resolve().parent
     ep_lib = qnn_dir / "libonnxruntime_providers_qnn.so"
@@ -1016,6 +1106,10 @@ def execute_jobs(
 
         for out_ctx in job.outputs:
             cap_ir_version(out_ctx, ir_version)
+            if job.is_lm and out_ctx.name.endswith(".pf16.ctx.onnx"):
+                stamp_onnx_metadata(
+                    out_ctx, layout.PF16_RESIDUAL_LAYOUT_KEY, layout.PF16_RESIDUAL_LAYOUT_VALUE
+                )
 
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
@@ -1026,9 +1120,9 @@ def execute_jobs(
 
     bundle: Optional[Dict[str, Any]] = None
     if model_fp:
-        # `wheel_qnn_sdk_family` is ONLY a coarse pre-compile guard (e.g. wheel 2.4.0 bundles
-        # QNN 2.48.40, not 2.48.0). Extract the exact `EPContext.ep_sdk_version` from each
-        # compiled `.ctx.onnx`, enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
+        # `wheel_qnn_sdk_family` is ONLY a coarse wheel-family fallback (e.g. wheel 2.9.0 bundles
+        # QNN 2.53.x). Extract the exact `EPContext.ep_sdk_version` from each compiled `.ctx.onnx`,
+        # enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
@@ -1037,7 +1131,6 @@ def execute_jobs(
             opt_mode=opt_mode,
             max_ir_version=ir_version,
             qnn_sdk_version=expected_qnn_sdk_version,
-            allow_untested_qnn=allow_untested_qnn,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(
@@ -1143,11 +1236,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Max ONNX ir_version for Android ORT 1.29 compatibility (default: 10).",
     )
     p.add_argument(
-        "--allow-untested-qnn",
-        action="store_true",
-        help="Override the guard blocking known-broken QNN SDK versions (e.g. 2.53.x).",
-    )
-    p.add_argument(
         "--model-fp",
         default="",
         help="32-hex model fingerprint (required for non-dry-run builds and --emit-bundle-manifest-only).",
@@ -1208,7 +1296,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             opt_mode=args.opt_mode,
             max_ir_version=args.ir_version,
             qnn_sdk_version=args.qnn_sdk_version,
-            allow_untested_qnn=args.allow_untested_qnn,
         )
         bundle_path = args.out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(
@@ -1233,7 +1320,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         opt_mode=args.opt_mode,
         intra_threads=args.threads,
         ir_version=args.ir_version,
-        allow_untested_qnn=args.allow_untested_qnn,
         model_fp=model_fp,
         expected_qnn_sdk_version=args.qnn_sdk_version,
     )

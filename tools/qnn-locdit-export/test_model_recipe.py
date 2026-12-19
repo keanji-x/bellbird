@@ -65,6 +65,7 @@ def test_extract_requires_exact_apk_and_never_overwrites(tmp_path):
 def prefill_report(inputs):
     from compile_htp_offline import DEFAULT_LM_SHARDS
     return {
+        "residual_layout": "4d",
         "graphs": {n: h for n, h in inputs.items() if "_lm." in n},
         "errors": {sg: {"hidden": 0.05, "kv": 0.1} for sg in DEFAULT_LM_SHARDS},
     }
@@ -154,6 +155,14 @@ def test_candidate_cannot_relabel_a_profile_or_reuse_stale_prefill_results():
     inputs = {p.name: "a" * 64 for job in compiler.plan_full_npu_b4(Path(), Path()) for p in job.inputs}
     report = prefill_report(inputs)
     report["graphs"]["voxcpm2.res_lm.pf16.onnx"] = "b" * 64
+    with pytest.raises(ValueError, match="stale PF16"):
+        recipe.verify_prefill_report(report, inputs)
+    report = prefill_report(inputs)
+    report.pop("residual_layout")
+    with pytest.raises(ValueError, match="stale PF16"):
+        recipe.verify_prefill_report(report, inputs)
+    report = prefill_report(inputs)
+    report["residual_layout"] = "2d"
     with pytest.raises(ValueError, match="stale PF16"):
         recipe.verify_prefill_report(report, inputs)
     report = prefill_report(inputs)

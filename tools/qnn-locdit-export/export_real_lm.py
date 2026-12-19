@@ -28,6 +28,7 @@ from export_common import (
     default_voxcpm2_hf_dir,
     make_int4_initializer,
 )
+from voxcpm_layout import PF16_RESIDUAL_LAYOUT_KEY, PF16_RESIDUAL_LAYOUT_VALUE
 
 
 def compute_act_qparams_u16(rmin: float, rmax: float) -> Tuple[np.float32, np.uint16]:
@@ -493,6 +494,7 @@ def export_lm_shard_w4a16(
     sl_ax3 = add_const("sl_ax3", np.array([3], dtype=np.int64))
 
     shape_1_h = add_const("shape_1_h", np.array([S, H], dtype=np.int64))
+    shape_s_1_1_h = add_const("shape_s_1_1_h", np.array([S, 1, 1, H], dtype=np.int64)) if S > 1 else None
     shape_q_4d = add_const("shape_q_4d", np.array([1, S, HEADS, HD], dtype=np.int64))
     shape_kv_4d = add_const("shape_kv_4d", np.array([1, S, KV, HD], dtype=np.int64))
     shape_kv_5d = add_const("shape_kv_5d", np.array([1, KV, 1, max_seq + S, HD], dtype=np.int64))
@@ -548,6 +550,22 @@ def export_lm_shard_w4a16(
         nodes.append(helper.make_node("Mul", [rot, sin_name], [ms]))
         nodes.append(helper.make_node("Add", [mc, ms], [out]))
         return qdq_u16(out, trace_key, f"{tag}_q")
+
+    def residual_add_qdq(lhs: str, rhs: str, raw_name: str, trace_key: str, q_tag: str) -> str:
+        # QNN 2.53 HTP produces non-finite values on Hexagon v79 for 2D [S, H] quantized prefill
+        # residual Add + QDQ; reshaping to [S, 1, 1, H] across Add + QDQ avoids the bug while
+        # remaining equivalent on CPU ORT, QNN 2.48, and QNN 2.53.
+        if S == 1:
+            nodes.append(helper.make_node("Add", [lhs, rhs], [raw_name]))
+            return qdq_u16(raw_name, trace_key, q_tag)
+        lhs_4d, rhs_4d = f"{raw_name}_lhs_4d", f"{raw_name}_rhs_4d"
+        nodes.append(helper.make_node("Reshape", [lhs, shape_s_1_1_h], [lhs_4d]))
+        nodes.append(helper.make_node("Reshape", [rhs, shape_s_1_1_h], [rhs_4d]))
+        nodes.append(helper.make_node("Add", [lhs_4d, rhs_4d], [raw_name]))
+        dq_4d = qdq_u16(raw_name, trace_key, q_tag)
+        dq_2d = f"{raw_name}_dq_2d"
+        nodes.append(helper.make_node("Reshape", [dq_4d, shape_1_h], [dq_2d]))
+        return dq_2d
 
     # Graph inputs & outputs
     inputs = [
@@ -633,8 +651,7 @@ def export_lm_shard_w4a16(
         attn_dq = qdq_u16(f"l{l}_attn2d", f"l{l}.attn", f"l{l}_atq")
 
         ao = qlinear_pc(attn_dq, f"{p}.self_attn.o_proj.weight", f"l{l}.o_proj", f"l{l}_o", bits=4)
-        nodes.append(helper.make_node("Add", [cur, ao], [f"l{l}_r1"]))
-        r1_dq = qdq_u16(f"l{l}_r1", f"l{l}.r1", f"l{l}_r1q")
+        r1_dq = residual_add_qdq(cur, ao, f"l{l}_r1", f"l{l}.r1", f"l{l}_r1q")
 
         r1_max = max(abs(trace[f"l{l}.r1"][0]), abs(trace[f"l{l}.r1"][1]))
         h2 = rmsnorm(r1_dq, f"{p}.post_attention_layernorm.weight", f"l{l}.post_norm", f"l{l}_post", r1_max)
@@ -676,8 +693,7 @@ def export_lm_shard_w4a16(
             ffm_dq = qdq_u16(f"l{l}_ffm", f"l{l}.ffm", f"l{l}_ffmq")
             d_bits = 8 if (w8_down_layers is not None and l in w8_down_layers) else down_bits
             d = qlinear_pc(ffm_dq, f"{p}.mlp.down_proj.weight", f"l{l}.down", f"l{l}_d", bits=d_bits)
-            nodes.append(helper.make_node("Add", [r1_dq, d], [f"l{l}_r2"]))
-            cur = qdq_u16(f"l{l}_r2", f"l{l}.r2", f"l{l}_r2q")
+            cur = residual_add_qdq(r1_dq, d, f"l{l}_r2", f"l{l}.r2", f"l{l}_r2q")
 
     if apply_final_norm:
         last_max = max(abs(trace[f"l{layer_end - 1}.r2"][0]), abs(trace[f"l{layer_end - 1}.r2"][1])) * last_layer_scale
@@ -694,6 +710,8 @@ def export_lm_shard_w4a16(
     )
     del graph
     model.ir_version = 10
+    if S > 1:
+        model.metadata_props.add(key=PF16_RESIDUAL_LAYOUT_KEY, value=PF16_RESIDUAL_LAYOUT_VALUE)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     onnx.save(model, out_path)
     del model
@@ -742,6 +760,8 @@ def verify_prefill(out_dir, eval_steps, cos_lm, sin_lm, max_seq, seq_len):
         prefix = f"voxcpm2.{shard}"
         b1 = session(prefix + ".onnx")
         pf = session(f"{prefix}.pf{n}.onnx")
+        if pf.get_modelmeta().custom_metadata_map.get(PF16_RESIDUAL_LAYOUT_KEY) != PF16_RESIDUAL_LAYOUT_VALUE:
+            raise ValueError(f"{shard}: PF{n} graph missing 4D residual layout metadata")
         keys = [f"{kind}_in_{i}" for i in range(layers) for kind in ("k", "v")]
 
         def run(inputs, width):
@@ -1058,7 +1078,11 @@ def main():
                 graphs = {name + suffix: digest(Path(out_dir) / (name + suffix))
                           for name in errors for suffix in (".onnx", f".pf{args.seq_len}.onnx")}
                 with open(args.prefill_report, "x", encoding="utf-8") as report:
-                    json.dump({"graphs": graphs, "errors": errors}, report, indent=2)
+                    json.dump(
+                        {"residual_layout": PF16_RESIDUAL_LAYOUT_VALUE, "graphs": graphs, "errors": errors},
+                        report,
+                        indent=2,
+                    )
         print(f"[mem] peak RSS after verify: {rss_mb():.1f} MiB", flush=True)
 
 

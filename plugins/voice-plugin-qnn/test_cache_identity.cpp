@@ -165,7 +165,7 @@ int main() {
     assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
-    // 3c2. fp16_precision=false, mismatched actual graph SDK/IR, IR>10, and v2.53.x LM MUST fail!
+    // 3c2. fp16_precision=false, mismatched actual graph SDK/IR, and IR>10 MUST fail; v2.53.x LM MUST pass!
     const std::string bad_fp16 =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
         "\"model_fp\":\"" + fp_hex + "\","
@@ -187,19 +187,19 @@ int main() {
     write_file(bdir + "/accel_bundle_manifest.json", bad_sdk_mismatch);
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
-    // LM graph with v2.53.0.xxx (leading `v`) MUST FAIL!
+    // LM graph with v2.53.0.xxx (leading `v`) MUST PASS!
     const std::string lm_sg = "voxcpm2.base_lm.p0";
     const std::string lm_ctx = lm_sg + ".ctx.onnx";
     write_file(bdir + "/" + lm_ctx, make_epctx_onnx(1, "embedded", 10, "v2.53.0.260801"));
     const std::string lm_sha = voice_qnn::sha256_file_hex(bdir + "/" + lm_ctx);
-    const std::string bad_lm_253 =
+    const std::string ok_lm_253 =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
         "\"model_fp\":\"" + fp_hex + "\","
         "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
         "\"runtime_compat\":{\"qnn_sdk_version\":\"v2.53.0.260801\"},"
         "\"subgraphs\":{\"" + lm_sg + "\":{\"files\":{\"" + lm_ctx + "\":\"" + lm_sha + "\"}}}}";
-    write_file(bdir + "/accel_bundle_manifest.json", bad_lm_253);
-    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+    write_file(bdir + "/accel_bundle_manifest.json", ok_lm_253);
+    assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", lm_sg, lm_ctx, "", &merr));
     // Actual graph with ir_version=13 (> 10 compat ceiling) MUST FAIL!
     const std::string ir13_ctx = "ir13.ctx.onnx";

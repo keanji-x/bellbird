@@ -52,3 +52,5 @@ INPUTS = frozenset(name + ".onnx" for g in GROUPS for name in g.sources)
 LM_INPUTS = frozenset(name + ".onnx" for g in GROUPS if g.lm for name in g.sources)
 WEIGHTS = {g.primary: g.weights for g in GROUPS}
 ARTIFACTS = frozenset(name + ".ctx.onnx" for g in GROUPS for name in g.contexts) | frozenset(WEIGHTS.values())
+PF16_RESIDUAL_LAYOUT_KEY = "bellbird.residual_layout"
+PF16_RESIDUAL_LAYOUT_VALUE = "4d"

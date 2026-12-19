@@ -1,16 +1,149 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 np = pytest.importorskip("numpy")
-pytest.importorskip("onnx")
+onnx = pytest.importorskip("onnx")
 ort = pytest.importorskip("onnxruntime")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import export_real_lm as lm
 
 
-@pytest.mark.parametrize("fault", [None, "hidden", "kv", "decode", "nan", "missing", "short"])
+def _tiny_lm_fixture():
+    h, heads, kv, hd, inter = 32, 4, 2, 8, 64
+    cfg = {
+        "lm_config": {
+            "hidden_size": h,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv,
+            "kv_channels": hd,
+            "intermediate_size": inter,
+            "rms_norm_eps": 1e-6,
+        }
+    }
+    rng = np.random.default_rng(42)
+
+    def w(shape, scale=0.05):
+        return lm._NpTensorWrap(rng.normal(0.0, scale, shape).astype(np.float32))
+
+    sd = {"base_lm.norm.weight": lm._NpTensorWrap(np.ones(h, np.float32))}
+    trace = {"final_norm": (-4.0, 4.0)}
+    trace_keys = (
+        "in", "in_norm", "q", "k", "v", "q_rope", "k_rope",
+        "scores", "scores_m", "attn", "o_proj", "r1",
+        "post_norm", "gate", "up", "silu", "ffm", "down", "r2",
+    )
+    for l in range(2):
+        p = f"base_lm.layers.{l}"
+        sd[f"{p}.input_layernorm.weight"] = lm._NpTensorWrap(np.ones(h, np.float32))
+        sd[f"{p}.post_attention_layernorm.weight"] = lm._NpTensorWrap(np.ones(h, np.float32))
+        sd[f"{p}.self_attn.q_proj.weight"] = w((heads * hd, h))
+        sd[f"{p}.self_attn.k_proj.weight"] = w((kv * hd, h))
+        sd[f"{p}.self_attn.v_proj.weight"] = w((kv * hd, h))
+        sd[f"{p}.self_attn.o_proj.weight"] = w((h, heads * hd))
+        sd[f"{p}.mlp.gate_proj.weight"] = w((inter, h))
+        sd[f"{p}.mlp.up_proj.weight"] = w((inter, h))
+        sd[f"{p}.mlp.down_proj.weight"] = w((h, inter))
+        for k in trace_keys:
+            trace[f"l{l}.{k}"] = (lm.MASK_NEG, 4.0) if k == "scores_m" else (-4.0, 4.0)
+    return cfg, sd, trace, rng
+
+
+def test_export_lm_shard_4d_prefill_residual_layout(tmp_path):
+    max_seq, seq_len = 32, 16
+    cfg, sd, trace, rng = _tiny_lm_fixture()
+    lm_cfg = cfg["lm_config"]
+    h, kv, hd = lm_cfg["hidden_size"], lm_cfg["num_key_value_heads"], lm_cfg["kv_channels"]
+
+    s1_path = tmp_path / "tiny.onnx"
+    s16_path = tmp_path / "tiny.pf16.onnx"
+    for seq, path in ((1, s1_path), (seq_len, s16_path)):
+        lm.export_lm_shard_w4a16(
+            sd, trace, "base_lm", 0, 2, has_rope=True, apply_final_norm=True,
+            fp16_down_layers={1}, cfg=cfg, out_path=str(path), seq_len=seq, max_seq=max_seq,
+        )
+
+    m1 = onnx.load(str(s1_path))
+    m16 = onnx.load(str(s16_path))
+    onnx.checker.check_model(m1, full_check=True)
+    onnx.checker.check_model(m16, full_check=True)
+
+    meta1 = {p.key: p.value for p in m1.metadata_props}
+    meta16 = {p.key: p.value for p in m16.metadata_props}
+    assert lm.PF16_RESIDUAL_LAYOUT_KEY not in meta1
+    assert meta16.get(lm.PF16_RESIDUAL_LAYOUT_KEY) == lm.PF16_RESIDUAL_LAYOUT_VALUE
+
+    inits_1 = {t.name: t for t in m1.graph.initializer}
+    inits_16 = {t.name: t for t in m16.graph.initializer}
+    assert "shape_s_1_1_h" not in inits_1
+    assert "shape_s_1_1_h" in inits_16
+    assert onnx.numpy_helper.to_array(inits_16["shape_s_1_1_h"]).tolist() == [seq_len, 1, 1, h]
+
+    # All non-shape initializers must be byte-identical across s=1 and s=16 for HTP weight sharing.
+    non_shape_1 = {k: v.SerializeToString() for k, v in inits_1.items() if not k.startswith("shape_")}
+    non_shape_16 = {k: v.SerializeToString() for k, v in inits_16.items() if not k.startswith("shape_")}
+    assert non_shape_1 == non_shape_16
+
+    by_out = {n.output[0]: n for n in m16.graph.node}
+    for raw in ("l0_r1", "l0_r2", "l1_r1"):
+        add = by_out[raw]
+        assert add.op_type == "Add" and list(add.input) == [f"{raw}_lhs_4d", f"{raw}_rhs_4d"]
+        for side in add.input:
+            resh = by_out[side]
+            assert resh.op_type == "Reshape" and resh.input[1] == "shape_s_1_1_h"
+        dq_2d = by_out[f"{raw}_dq_2d"]
+        assert dq_2d.op_type == "Reshape" and dq_2d.input[1] == "shape_1_h"
+        dq = by_out[dq_2d.input[0]]
+        q = by_out[dq.input[0]]
+        assert dq.op_type == "DequantizeLinear" and q.op_type == "QuantizeLinear" and q.input[0] == raw
+
+    fp16_r1_3 = by_out["l1_r1_3"]
+    assert fp16_r1_3.op_type == "Reshape" and list(fp16_r1_3.input) == ["l1_r1", "shape_1_1_h"]
+    assert "l1_r2_lhs_4d" not in by_out
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 1
+    sess1 = ort.InferenceSession(str(s1_path), sess_options=so, providers=["CPUExecutionProvider"])
+    sess16 = ort.InferenceSession(str(s16_path), sess_options=so, providers=["CPUExecutionProvider"])
+
+    x = rng.normal(0.0, 0.2, (1, seq_len, h)).astype(np.float32)
+    angles = rng.uniform(-np.pi, np.pi, (1, 1, seq_len, hd)).astype(np.float32)
+    cos_t, sin_t = np.cos(angles), np.sin(angles)
+    kv_keys = [f"{kind}_in_{i}" for i in range(2) for kind in ("k", "v")]
+
+    cache1 = {k: np.zeros((1, kv, max_seq, hd), np.float32) for k in kv_keys}
+    xs1 = []
+    for pos in range(seq_len):
+        mask = np.full((1, 1, 1, max_seq + 1), lm.MASK_NEG, np.float32)
+        mask[..., :pos] = 0.0
+        mask[..., max_seq] = 0.0
+        feed = dict(
+            cache1,
+            x_in=x[:, pos : pos + 1],
+            attn_mask=mask,
+            cos_t=cos_t[:, :, pos : pos + 1],
+            sin_t=sin_t[:, :, pos : pos + 1],
+        )
+        out, *updates = sess1.run(None, feed)
+        xs1.append(out)
+        for key, upd in zip(kv_keys, updates, strict=True):
+            cache1[key][:, :, pos : pos + 1] = upd
+    ref_x = np.concatenate(xs1, axis=1)
+
+    mask16 = np.full((1, 1, seq_len, max_seq + seq_len), lm.MASK_NEG, np.float32)
+    mask16[..., max_seq:] = np.triu(mask16[..., max_seq:], k=1)
+    feed16 = {k: np.zeros((1, kv, max_seq, hd), np.float32) for k in kv_keys}
+    feed16.update(x_in=x, attn_mask=mask16, cos_t=cos_t, sin_t=sin_t)
+    pf_x, *pf_updates = sess16.run(None, feed16)
+
+    lm._check_prefill("tiny_x", ref_x, pf_x, limit=1e-2)
+    for key, upd in zip(kv_keys, pf_updates, strict=True):
+        lm._check_prefill(f"tiny_{key}", cache1[key][:, :, :seq_len], upd, limit=1e-2)
+
+
+@pytest.mark.parametrize("fault", [None, "hidden", "kv", "decode", "nan", "missing", "short", "layout"])
 def test_prefill_vs_decode(monkeypatch, tmp_path, fault):
     calls = []
 
@@ -20,6 +153,12 @@ def test_prefill_vs_decode(monkeypatch, tmp_path, fault):
             self.prefill = ".pf16." in self.name
             if fault == "missing" and self.prefill:
                 raise FileNotFoundError(path)
+
+        def get_modelmeta(self):
+            props = {}
+            if self.prefill and fault != "layout":
+                props[lm.PF16_RESIDUAL_LAYOUT_KEY] = lm.PF16_RESIDUAL_LAYOUT_VALUE
+            return SimpleNamespace(custom_metadata_map=props)
 
         def run(self, names, feed):
             calls.append(self.name)

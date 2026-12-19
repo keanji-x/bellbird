@@ -548,13 +548,11 @@ inline bool read_regular_file_bounded(
 //   2. `TensorProto` (initializers, sparse_initializer values/indices, and node attribute `t`/`tensors`)
 //      with `data_location == 1` (EXTERNAL) -> `external_data["location"]`
 //   3. Nested `GraphProto` subgraphs in node attributes `g`/`graphs` (bounded recursion depth <= 8).
-// Normalize a QNN SDK version string (e.g. `v2.48.40.260702151143` -> `2.48.40`, major=2, minor=48).
+// Normalize a QNN SDK version string (e.g. `v2.53.0.260801` -> `2.53.0`).
 // Returns false on empty, `unknown`, or malformed inputs rather than fabricating defaults.
 inline bool normalize_qnn_sdk_version(
     const std::string& raw,
-    std::string* out_norm,
-    int* out_major = nullptr,
-    int* out_minor = nullptr
+    std::string* out_norm
 ) {
     size_t i = 0;
     while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) ++i;
@@ -592,8 +590,6 @@ inline bool normalize_qnn_sdk_version(
     if (out_norm) {
         *out_norm = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
     }
-    if (out_major) *out_major = maj;
-    if (out_minor) *out_minor = min;
     return true;
 }
 
@@ -1057,14 +1053,11 @@ inline bool verify_precompiled_bundle_manifest(
     }
     const MiniJson* qnn_ver = rcompat->get("qnn_sdk_version");
     std::string bundle_norm_sdk;
-    int bundle_sdk_maj = 0, bundle_sdk_min = 0;
     if (!qnn_ver || qnn_ver->kind != MiniJson::Kind::String ||
-        !normalize_qnn_sdk_version(qnn_ver->str_val, &bundle_norm_sdk, &bundle_sdk_maj, &bundle_sdk_min)) {
+        !normalize_qnn_sdk_version(qnn_ver->str_val, &bundle_norm_sdk)) {
         if (err_out) *err_out = "accel_bundle_manifest.json: missing or unrecognized runtime_compat.qnn_sdk_version";
         return false;
     }
-    const bool is_lm_sg = (subgraph_id.find(".base_lm.") != std::string::npos ||
-                           subgraph_id.find(".res_lm") != std::string::npos);
 
     const std::string expected_fp = hex_fingerprint16(model_fp);
     if (!mfp || mfp->kind != MiniJson::Kind::String || mfp->str_val != expected_fp) {
@@ -1089,19 +1082,12 @@ inline bool verify_precompiled_bundle_manifest(
         expected_sg_ir = sg_ir->int_val;
     }
     std::string expected_sg_sdk = bundle_norm_sdk;
-    int expected_sg_maj = bundle_sdk_maj;
-    int expected_sg_min = bundle_sdk_min;
     if (const MiniJson* sg_sdk = sg_entry->get("qnn_sdk_version")) {
         if (sg_sdk->kind != MiniJson::Kind::String ||
-            !normalize_qnn_sdk_version(sg_sdk->str_val, &expected_sg_sdk, &expected_sg_maj, &expected_sg_min)) {
+            !normalize_qnn_sdk_version(sg_sdk->str_val, &expected_sg_sdk)) {
             if (err_out) *err_out = "accel_bundle_manifest.json: invalid per-subgraph qnn_sdk_version";
             return false;
         }
-    }
-    if (is_lm_sg && ((expected_sg_maj == 2 && expected_sg_min == 53) ||
-                     (bundle_sdk_maj == 2 && bundle_sdk_min == 53))) {
-        if (err_out) *err_out = "accel_bundle_manifest.json: refusing known-broken QNN 2.53.x LM bundle";
-        return false;
     }
     const MiniJson* files = sg_entry->get("files");
     if (!files || files->kind != MiniJson::Kind::Object || files->obj_val.empty()) {
@@ -1149,15 +1135,6 @@ inline bool verify_precompiled_bundle_manifest(
             return false;
         }
         const std::string& actual_sdk = *meta.ep_sdk_versions.begin();
-        int amaj = 0, amin = 0;
-        if (!normalize_qnn_sdk_version(actual_sdk, nullptr, &amaj, &amin)) {
-            if (err_out) *err_out = "accel_bundle_manifest.json: unrecognized actual ep_sdk_version";
-            return false;
-        }
-        if (is_lm_sg && amaj == 2 && amin == 53) {
-            if (err_out) *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' uses known-broken QNN 2.53.x SDK";
-            return false;
-        }
         if (actual_sdk != expected_sg_sdk) {
             if (err_out) {
                 *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' actual ep_sdk_version=" +

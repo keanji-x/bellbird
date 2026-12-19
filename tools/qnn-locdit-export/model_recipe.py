@@ -111,7 +111,9 @@ PREFILL_LIMITS = {"hidden": 0.10, "kv": 0.15}
 
 def verify_prefill_report(report: dict, hashes: dict) -> None:
     expected = {name: hashes[name] for name in layout.LM_INPUTS}
-    if report.get("graphs") != expected or set(report.get("errors", {})) != set(layout.LM_SHARDS):
+    if (report.get("residual_layout") != layout.PF16_RESIDUAL_LAYOUT_VALUE
+            or report.get("graphs") != expected
+            or set(report.get("errors", {})) != set(layout.LM_SHARDS)):
         raise ValueError("Missing or stale PF16 verification")
     for metrics in report["errors"].values():
         for key, limit in PREFILL_LIMITS.items():
