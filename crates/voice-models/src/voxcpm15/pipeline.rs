@@ -587,19 +587,20 @@ impl VoxCpm15Pipeline {
             stopped,
             encoder_normalized,
         } = synthesize_and_normalize_cold_anchor(
-                &ref_text,
-                None,
-                CANONICAL_BUILTIN_ANCHOR_SEED,
-                max_lock_patches,
-                container,
-                has_audio_encoder,
-                eng,
-                ar_pool,
-                encode_gate,
-                perf_hint,
-                thermal_status,
-                cancel,
-            )?;
+            &ref_text,
+            None,
+            ColdAnchorPolicy::FailOpen,
+            CANONICAL_BUILTIN_ANCHOR_SEED,
+            max_lock_patches,
+            container,
+            has_audio_encoder,
+            eng,
+            ar_pool,
+            encode_gate,
+            perf_hint,
+            thermal_status,
+            cancel,
+        )?;
         let cached_embeds =
             eng.preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)?;
         if cancel.is_cancelled() {
@@ -926,14 +927,15 @@ fn try_reencode_anchor_waveform(
     Ok(Some(encoded))
 }
 
-fn cached_design(shared: &VoxCpmSharedCache, key: &str) -> Option<(VoxCpmVoicePrompt, Vec<i16>, bool)> {
-    let prompts = shared.prompts.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = prompts.get(key)?;
-    let (pcm, stopped) = entry.design_audio.as_ref()?;
-    Some((entry.prompt.clone(), pcm.clone(), *stopped))
-}
-
 type DesignAudio = (Vec<i16>, bool);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdAnchorPolicy {
+    /// Built-in neutral anchor: prefer healthy waveform, fail open to best finite candidate.
+    FailOpen,
+    /// User-authored Voice Design anchor: require a decoded healthy waveform across seed retries.
+    RequireHealthy,
+}
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_design_anchor(
@@ -949,12 +951,24 @@ fn prepare_design_anchor(
     cancel: &CancelToken,
 ) -> Result<(VoxCpmVoicePrompt, Option<DesignAudio>), TtsError> {
     let anchor = synthesize_and_normalize_cold_anchor(
-        &canonical_anchor_text(voice), Some(control), CANONICAL_BUILTIN_ANCHOR_SEED,
-        super::VOXCPM2_REF_PREFIX_MAX_PATCHES, container, has_encoder, eng,
-        pool, gate, hint, Some(status), cancel,
+        &canonical_anchor_text(voice),
+        Some(control),
+        ColdAnchorPolicy::RequireHealthy,
+        CANONICAL_BUILTIN_ANCHOR_SEED,
+        super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        container,
+        has_encoder,
+        eng,
+        pool,
+        gate,
+        hint,
+        Some(status),
+        cancel,
     )?;
     if has_encoder && (!anchor.encoder_normalized || anchor.pcm_i16.is_none()) {
-        return Err(TtsError::Internal("voice design anchor failed encoder verification".into()));
+        return Err(TtsError::Internal(
+            "voice design anchor failed encoder verification".into(),
+        ));
     }
     let embeds = eng.preencode_prompt_patches(pool, &anchor.patches, hint, cancel)?;
     if cancel.is_cancelled() {
@@ -970,48 +984,28 @@ fn prepare_design_anchor(
     Ok((prompt, anchor.pcm_i16.map(|pcm| (pcm, anchor.stopped))))
 }
 
-struct ColdAnchorOutput {
+struct ColdAnchorCandidate {
     patches: Vec<Vec<f32>>,
-    pcm_i16: Option<Vec<i16>>,
+    pcm: Option<Vec<f32>>,
+    health: AnchorHealth,
     stopped: bool,
-    encoder_normalized: bool,
 }
 
-/// Synthesize a cold-start acoustic anchor with up to 3 deterministic seed attempts, checking
-/// decoded waveform acoustic health (`assess_anchor_waveform_health`) and aligning VoxCPM2
-/// anchors into `-20 dBFS` `AudioVaeEncoder` latent space when encoder weights are bundled.
 #[allow(clippy::too_many_arguments)]
-fn synthesize_and_normalize_cold_anchor(
-    ref_text: &str,
-    style_control: Option<&str>,
+fn select_cold_anchor_candidate_with<FGen, FDec>(
+    is_v2: bool,
+    pd: usize,
     base_seed: u64,
     max_lock_patches: usize,
-    container: &QttsContainer,
-    has_audio_encoder: bool,
-    eng: &VoxCpm15Engine,
-    ar_pool: &ClusterThreadPool,
-    encode_gate: &BuiltinAnchorGate,
-    perf_hint: PerfHint,
-    thermal_status: Option<&AtomicU8>,
+    policy: ColdAnchorPolicy,
     cancel: &CancelToken,
-) -> Result<ColdAnchorOutput, TtsError> {
-    let pd = eng.dims.patch_size * eng.dims.feat_dim;
-    // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
-    // never wastes AR steps on tail patches that would be truncated anyway. On VoxCPM 1.5 the
-    // prompt pairs `ref_text` with full utterance latents, so allow `+1` to detect overflow.
-    let lock_max_len = if eng.dims.is_v2 {
-        max_lock_patches
-    } else {
-        max_lock_patches + 1
-    };
-
-    struct ColdAnchorCandidate {
-        patches: Vec<Vec<f32>>,
-        pcm: Option<Vec<f32>>,
-        health: AnchorHealth,
-        stopped: bool,
-    }
-
+    mut generate_fn: FGen,
+    mut decode_fn: FDec,
+) -> Result<ColdAnchorCandidate, TtsError>
+where
+    FGen: FnMut(u64) -> Result<(Vec<Vec<f32>>, usize, bool), TtsError>,
+    FDec: FnMut(&[Vec<f32>]) -> Result<Vec<f32>, TtsError>,
+{
     let mut best_candidate: Option<ColdAnchorCandidate> = None;
     let mut last_invalid_detail = String::new();
 
@@ -1020,39 +1014,12 @@ fn synthesize_and_normalize_cold_anchor(
             return Err(TtsError::Cancelled);
         }
         let seed = base_seed.wrapping_add(offset);
-        let lock_cfg = VoxCpmGenerateConfig {
-            text: ref_text.to_owned(),
-            max_len: lock_max_len,
-            retry_badcase: false,
-            seed,
-            prompt: None,
-            perf_hint,
-            style_control: style_control.map(str::to_owned),
-            ..Default::default()
-        };
-        let mut ref_patches: Vec<Vec<f32>> = Vec::with_capacity(max_lock_patches);
-        let mut emitted_patches = 0usize;
-        let (_latents, stopped, _tok_n, _pre_ms, _ar_ms) = eng.generate_latents_with_thermal(
-            ar_pool,
-            &lock_cfg,
-            cancel,
-            thermal_status,
-            |_idx, patch| {
-                if cancel.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
-                emitted_patches += 1;
-                if ref_patches.len() < max_lock_patches {
-                    ref_patches.push(patch.to_vec());
-                }
-                Ok(())
-            },
-        )?;
+        let (ref_patches, emitted_patches, stopped) = generate_fn(seed)?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
 
-        let v15_incomplete = !eng.dims.is_v2 && (!stopped || emitted_patches > max_lock_patches);
+        let v15_incomplete = !is_v2 && (!stopped || emitted_patches > max_lock_patches);
         if ref_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
             || v15_incomplete
             || !ref_patches
@@ -1066,18 +1033,14 @@ fn synthesize_and_normalize_cold_anchor(
             continue;
         }
 
-        let mut flat = Vec::with_capacity(ref_patches.len() * pd);
-        for p in &ref_patches {
-            flat.extend_from_slice(p);
-        }
-        let t_frames = ref_patches.len() * eng.dims.patch_size;
-        let pcm_opt = match eng.audio_vae.decode_full(ar_pool, &flat, t_frames, cancel) {
+        let pcm_opt = match decode_fn(&ref_patches) {
             Ok(pcm) => Some(pcm),
             Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
             Err(err) => {
                 crate::diagnostics::log(|| {
                     format!("stage=cold_anchor_decode_skip attempt={attempt} seed={seed} err={err}")
                 });
+                last_invalid_detail = format!("attempt={attempt} seed={seed} decode_err={err}");
                 None
             }
         };
@@ -1118,7 +1081,7 @@ fn synthesize_and_normalize_cold_anchor(
                     });
                 }
             }
-        } else if best_candidate.is_none() {
+        } else if policy == ColdAnchorPolicy::FailOpen && best_candidate.is_none() {
             let fallback_health = AnchorHealth {
                 sample_count: 0,
                 rms: 0.0,
@@ -1139,22 +1102,111 @@ fn synthesize_and_normalize_cold_anchor(
         }
     }
 
-    let Some(ColdAnchorCandidate {
-        patches: mut chosen_patches,
-        pcm: chosen_pcm,
-        health,
-        stopped,
-    }) = best_candidate
-    else {
+    let Some(chosen) = best_candidate else {
         return Err(TtsError::Internal(format!(
             "cold anchor synthesis produced invalid patches across {} attempts ({last_invalid_detail})",
             COLD_ANCHOR_SEED_OFFSETS.len()
         )));
     };
 
-    if style_control.is_some() && !health.is_healthy {
+    if policy == ColdAnchorPolicy::RequireHealthy
+        && (!chosen.health.is_healthy || chosen.pcm.is_none())
+    {
         return Err(TtsError::Internal("no healthy voice design anchor".into()));
     }
+
+    Ok(chosen)
+}
+
+struct ColdAnchorOutput {
+    patches: Vec<Vec<f32>>,
+    pcm_i16: Option<Vec<i16>>,
+    stopped: bool,
+    encoder_normalized: bool,
+}
+
+/// Synthesize a cold-start acoustic anchor with up to 3 deterministic seed attempts, checking
+/// decoded waveform acoustic health (`assess_anchor_waveform_health`) and aligning VoxCPM2
+/// anchors into `-20 dBFS` `AudioVaeEncoder` latent space when encoder weights are bundled.
+#[allow(clippy::too_many_arguments)]
+fn synthesize_and_normalize_cold_anchor(
+    ref_text: &str,
+    style_control: Option<&str>,
+    policy: ColdAnchorPolicy,
+    base_seed: u64,
+    max_lock_patches: usize,
+    container: &QttsContainer,
+    has_audio_encoder: bool,
+    eng: &VoxCpm15Engine,
+    ar_pool: &ClusterThreadPool,
+    encode_gate: &BuiltinAnchorGate,
+    perf_hint: PerfHint,
+    thermal_status: Option<&AtomicU8>,
+    cancel: &CancelToken,
+) -> Result<ColdAnchorOutput, TtsError> {
+    let pd = eng.dims.patch_size * eng.dims.feat_dim;
+    // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
+    // never wastes AR steps on tail patches that would be truncated anyway. On VoxCPM 1.5 the
+    // prompt pairs `ref_text` with full utterance latents, so allow `+1` to detect overflow.
+    let lock_max_len = if eng.dims.is_v2 {
+        max_lock_patches
+    } else {
+        max_lock_patches + 1
+    };
+
+    let ColdAnchorCandidate {
+        patches: mut chosen_patches,
+        pcm: chosen_pcm,
+        health,
+        stopped,
+    } = select_cold_anchor_candidate_with(
+        eng.dims.is_v2,
+        pd,
+        base_seed,
+        max_lock_patches,
+        policy,
+        cancel,
+        |seed| {
+            let lock_cfg = VoxCpmGenerateConfig {
+                text: ref_text.to_owned(),
+                max_len: lock_max_len,
+                retry_badcase: false,
+                seed,
+                prompt: None,
+                perf_hint,
+                style_control: style_control.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut ref_patches: Vec<Vec<f32>> = Vec::with_capacity(max_lock_patches);
+            let mut emitted_patches = 0usize;
+            let (_latents, stopped, _tok_n, _pre_ms, _ar_ms) = eng.generate_latents_with_thermal(
+                ar_pool,
+                &lock_cfg,
+                cancel,
+                thermal_status,
+                |_idx, patch| {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    emitted_patches += 1;
+                    if ref_patches.len() < max_lock_patches {
+                        ref_patches.push(patch.to_vec());
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok((ref_patches, emitted_patches, stopped))
+        },
+        |ref_patches| {
+            let mut flat = Vec::with_capacity(ref_patches.len() * pd);
+            for p in ref_patches {
+                flat.extend_from_slice(p);
+            }
+            let t_frames = ref_patches.len() * eng.dims.patch_size;
+            eng.audio_vae.decode_full(ar_pool, &flat, t_frames, cancel)
+        },
+    )?;
+
     if chosen_pcm.is_some() {
         observation::record(|s| s.anchor_health = Some(health.summary()));
     }
@@ -2020,6 +2072,12 @@ impl VoxCpm15Pipeline {
         } else {
             anchor_mode
         };
+        // Never allow AutoProsody to inject per-sentence tags on top of a baked Voice Design preview.
+        let active_prosody = if anchor_mode == VoiceAnchorMode::VoiceDesignPreview {
+            None
+        } else {
+            active_prosody
+        };
         let builtin_voice_info = if !is_custom_voice {
             self.voices.iter().find(|v| v.voice_id == voice_id).cloned()
         } else {
@@ -2247,13 +2305,26 @@ impl VoxCpm15Pipeline {
                     let nested = cold.attach();
                     let result = if is_styled_voice_design {
                         prepare_design_anchor(
-                            b_voice, fallback_control.as_deref().expect("style key requires control"),
-                            container, has_audio_encoder, eng, &ar_pool, &encode_gate,
-                            anchor_perf_hint, &status, &cancel_worker,
-                        ).and_then(|(prompt, audio)| {
-                            shared.publish_anchor(&prompt_key, prompt, audio)
+                            b_voice,
+                            fallback_control
+                                .as_deref()
+                                .expect("style key requires control"),
+                            container,
+                            has_audio_encoder,
+                            eng,
+                            &ar_pool,
+                            &encode_gate,
+                            anchor_perf_hint,
+                            &status,
+                            &cancel_worker,
+                        )
+                        .and_then(|(prompt, audio)| {
+                            shared
+                                .publish_anchor(&prompt_key, prompt, audio)
                                 .map(|(version, prompt, _)| (version, prompt))
-                                .ok_or_else(|| TtsError::InvalidArgument("invalid design key".into()))
+                                .ok_or_else(|| {
+                                    TtsError::InvalidArgument("invalid design key".into())
+                                })
                         })
                     } else {
                         VoxCpm15Pipeline::ensure_builtin_prompt_locked(
@@ -2278,7 +2349,11 @@ impl VoxCpm15Pipeline {
                         s.anchor_ms = anchor_start.elapsed().as_secs_f64() * 1000.;
                         s.anchor_failed = result.is_err();
                         s.setup_ms = Some(setup_ms);
-                        s.kind = AnchorOrigin::ColdGen as u8;
+                        s.kind = if is_styled_voice_design {
+                            AnchorOrigin::Designed
+                        } else {
+                            AnchorOrigin::ColdGen
+                        } as u8;
                     });
                     match result {
                         Ok(locked) => active_prompt = Some(locked),
@@ -2971,7 +3046,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
             let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
             guard.borrow_owner().0.model_fingerprint
         };
-        create_voice_from_style_impl(
+        let mut reused_cache_key: Option<String> = None;
+        let meta = create_voice_from_style_impl(
             dims.is_v2,
             self.has_audio_encoder,
             dims.sample_rate,
@@ -2991,7 +3067,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
             cancel,
             |base_voice, clean_control, cancel| {
                 let key = prompt_cache_key(&base_voice.voice_id, false, Some(clean_control));
-                if let Some((prompt, pcm, stopped)) = cached_design(&self.shared, &key) {
+                if let Some((prompt, pcm, stopped)) = self.shared.cached_design(&key) {
+                    reused_cache_key = Some(key);
                     return Ok((prompt.prompt_patches, pcm, prompt.cached_feat_embeds, stopped));
                 }
                 if cancel.is_cancelled() {
@@ -3057,15 +3134,27 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     PerfHint::from_thermal(lvl)
                 };
                 let (prompt, audio) = prepare_design_anchor(
-                    base_voice, clean_control, container, self.has_audio_encoder, eng,
-                    &ar_pool, &self.encode_gate, perf_hint, &status, cancel,
+                    base_voice,
+                    clean_control,
+                    container,
+                    self.has_audio_encoder,
+                    eng,
+                    &ar_pool,
+                    &self.encode_gate,
+                    perf_hint,
+                    &status,
+                    cancel,
                 )?;
-                let (pcm, stopped) = audio.ok_or_else(|| TtsError::Internal(
-                    "voice design requires verified audio".into(),
-                ))?;
+                let (pcm, stopped) = audio.ok_or_else(|| {
+                    TtsError::Internal("voice design requires verified audio".into())
+                })?;
                 Ok((prompt.prompt_patches, pcm, prompt.cached_feat_embeds, stopped))
             },
-        )
+        )?;
+        if let Some(key) = reused_cache_key {
+            self.shared.clear_design_audio(&key);
+        }
+        Ok(meta)
     }
 
     fn delete_custom_voice(&self, voice_id: &str) -> Result<bool, TtsError> {
@@ -4420,7 +4509,7 @@ mod tests {
         // VoxCPM2 cold start injects `[control_tokens..., target_tokens...]` while keeping
         // `target_text_len` equal to the spoken text length only.
         let (v2_tokens, v2_text_len) =
-            super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some("甜美")).unwrap();
+            super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some("甜美"));
         assert_eq!(v2_text_len, after_text_len);
         assert_eq!(v2_tokens.len(), control_tokens.len() + after_tokens.len());
         assert_eq!(&v2_tokens[..control_tokens.len()], &control_tokens[..]);
@@ -4428,26 +4517,28 @@ mod tests {
 
         // VoxCPM 1.5 MUST ignore style_control and match plain `encode_tts_prompt`.
         let plain = tok.encode_tts_prompt("你好");
-        let v15 = super::super::encode_cold_start_prompt_tokens(&tok, false, "你好", Some("甜美")).unwrap();
+        let v15 = super::super::encode_cold_start_prompt_tokens(&tok, false, "你好", Some("甜美"));
         assert_eq!(v15, plain);
 
         // Empty sentence with non-empty style_control still yields `target_text_len == 0`
         // so `is_empty_prompt_tokens` rejects it cleanly.
         let (empty_tokens, empty_len) =
-            super::super::encode_cold_start_prompt_tokens(&tok, true, "", Some("甜美")).unwrap();
+            super::super::encode_cold_start_prompt_tokens(&tok, true, "", Some("甜美"));
         assert_eq!(empty_len, 0);
         assert!(super::super::is_empty_prompt_tokens(&empty_tokens, empty_len));
 
         // Punctuation-only control sanitizes to empty and falls back to plain prompt.
         let blank_ctrl =
-            super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some(" () ")).unwrap();
+            super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some(" () "));
         assert_eq!(blank_ctrl, plain);
     }
 
     #[test]
-    fn preview_audio_and_prompt_share_first_writer_and_replacement() {
+    fn preview_audio_and_prompt_share_first_writer_bound_pcm_and_clear_on_save() {
         let shared = tiny_shared_cache();
-        let key = prompt_cache_key("voxcpm_default", false, Some("温柔"));
+        let key1 = prompt_cache_key("voxcpm_default", false, Some("温柔"));
+        let key2 = prompt_cache_key("voxcpm_default", false, Some("低沉"));
+        let key3 = prompt_cache_key("voxcpm_default", false, Some("清脆"));
         let prompt = VoxCpmVoicePrompt {
             origin: AnchorOrigin::Designed,
             prompt_text: String::new(),
@@ -4455,15 +4546,132 @@ mod tests {
             cached_feat_embeds: Some(vec![0.25]),
             encoder_normalized: true,
         };
-        shared.publish_anchor(&key, prompt.clone(), Some((vec![7], true))).unwrap();
-        shared.publish_anchor(&key, prompt.clone(), Some((vec![9], false))).unwrap();
-        let (saved, pcm, stopped) = cached_design(&shared, &key).unwrap();
+        shared
+            .publish_anchor(&key1, prompt.clone(), Some((vec![7], true)))
+            .unwrap();
+        shared
+            .publish_anchor(&key1, prompt.clone(), Some((vec![9], false)))
+            .unwrap();
+        let (saved, pcm, stopped) = shared.cached_design(&key1).unwrap();
         assert_eq!(saved.prompt_patches, prompt.prompt_patches);
         assert_eq!(pcm, [7]);
         assert!(stopped);
-        assert!(cached_design(&shared, "voxcpm_default").is_none());
-        shared.set_prompt(&key, prompt);
-        assert!(cached_design(&shared, &key).is_none());
+        assert!(shared.cached_design("voxcpm_default").is_none());
+
+        // Retaining more than MAX_DESIGN_AUDIO_CACHE_ENTRIES (2) drops oldest raw PCM
+        // while keeping its compact latent prompt cached for replay.
+        shared
+            .publish_anchor(&key2, prompt.clone(), Some((vec![11], true)))
+            .unwrap();
+        shared
+            .publish_anchor(&key3, prompt.clone(), Some((vec![13], false)))
+            .unwrap();
+        assert!(shared.cached_design(&key1).is_none());
+        assert!(shared.get_prompt(&key1).is_some());
+        assert!(shared.cached_design(&key2).is_some());
+        assert!(shared.cached_design(&key3).is_some());
+
+        shared.clear_design_audio(&key2);
+        assert!(shared.cached_design(&key2).is_none());
+        assert!(shared.get_prompt(&key2).is_some());
+
+        shared.set_prompt(&key3, prompt);
+        assert!(shared.cached_design(&key3).is_none());
+    }
+
+    #[test]
+    fn cold_anchor_policy_retries_decode_error_and_rejects_unhealthy_design() {
+        let cancel = CancelToken::new();
+        let pd = 8usize;
+        let valid_patches = || vec![vec![0.25f32; pd]; MIN_BUILTIN_ANCHOR_PATCHES];
+        let sr = 48_000.0f32;
+        let healthy_wave: Vec<f32> = (0..4800)
+            .map(|i| {
+                (0.12 * std::f32::consts::SQRT_2)
+                    * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / sr).sin()
+            })
+            .collect();
+        let whisper_wave: Vec<f32> = (0..4800)
+            .map(|i| 0.008 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / sr).sin())
+            .collect();
+
+        // 1. RequireHealthy retries after decode failure instead of faking is_healthy=true.
+        let mut gen_calls = 0usize;
+        let mut decode_calls = 0usize;
+        let chosen = select_cold_anchor_candidate_with(
+            true,
+            pd,
+            42,
+            30,
+            ColdAnchorPolicy::RequireHealthy,
+            &cancel,
+            |_| {
+                gen_calls += 1;
+                Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true))
+            },
+            |_| {
+                decode_calls += 1;
+                if decode_calls == 1 {
+                    Err(TtsError::Internal("synthetic decode error".into()))
+                } else {
+                    Ok(healthy_wave.clone())
+                }
+            },
+        )
+        .expect("second seed should recover after decode failure");
+        assert_eq!(gen_calls, 2);
+        assert_eq!(decode_calls, 2);
+        assert!(chosen.health.is_healthy);
+        assert!(chosen.pcm.is_some());
+
+        // 2. RequireHealthy rejects when all seeds decode to unhealthy audio.
+        let mut unhealthy_attempts = 0usize;
+        let err = select_cold_anchor_candidate_with(
+            true,
+            pd,
+            42,
+            30,
+            ColdAnchorPolicy::RequireHealthy,
+            &cancel,
+            |_| {
+                unhealthy_attempts += 1;
+                Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true))
+            },
+            |_| Ok(whisper_wave.clone()),
+        )
+        .err()
+        .expect("unhealthy voice design must be rejected");
+        assert_eq!(unhealthy_attempts, COLD_ANCHOR_SEED_OFFSETS.len());
+        assert!(matches!(err, TtsError::Internal(_)));
+
+        // 3. RequireHealthy rejects when all seeds fail decode (never leaks unverified anchor).
+        let decode_err = select_cold_anchor_candidate_with(
+            true,
+            pd,
+            42,
+            30,
+            ColdAnchorPolicy::RequireHealthy,
+            &cancel,
+            |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
+            |_| Err(TtsError::Internal("decode failed".into())),
+        )
+        .err()
+        .expect("decode failure across all seeds must fail under RequireHealthy");
+        assert!(matches!(decode_err, TtsError::Internal(_)));
+
+        // 4. FailOpen preserves built-in fallback when decode fails on first attempt.
+        let fail_open = select_cold_anchor_candidate_with(
+            true,
+            pd,
+            42,
+            30,
+            ColdAnchorPolicy::FailOpen,
+            &cancel,
+            |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
+            |_| Err(TtsError::Internal("decode failed".into())),
+        )
+        .expect("FailOpen keeps fallback patches on decode error");
+        assert!(fail_open.pcm.is_none());
     }
 
     #[test]

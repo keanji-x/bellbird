@@ -656,13 +656,14 @@ object VoicePreferences {
     }
 
     /**
-     * Resolve the currently selected default style preset to its control prompt (`null` = neutral
-     * or saved Voice-Designed role whose prompt is already baked into its `.bbvoice` anchor).
+     * Resolve the currently selected default style preset to its control prompt for [voiceId]
+     * (`null` = neutral, saved Voice-Designed role whose prompt is already baked into its `.bbvoice`
+     * anchor, or a client request targeting a different speaker than the active role).
      */
     fun resolveActiveControlPrompt(
         context: Context,
         builtins: List<StylePresetEntry>,
-        voiceId: String? = null,
+        voiceId: String,
     ): String? = synchronized(stylePrefsLock) {
         resolveActiveControlPrompt(prefs(context), builtins, voiceId)
     }
@@ -670,7 +671,7 @@ object VoicePreferences {
     internal fun resolveActiveControlPrompt(
         sharedPrefs: android.content.SharedPreferences,
         builtins: List<StylePresetEntry>,
-        voiceId: String? = null,
+        voiceId: String,
     ): String? {
         val activeId = sharedPrefs.getString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
             ?.takeIf { it.isNotBlank() }
@@ -682,7 +683,8 @@ object VoicePreferences {
         val match = (builtins + customs).firstOrNull { it.id == activeId } ?: return null
         // A client may pin a different voice. A speaker can back multiple roles,
         // so never infer a delivery style from the speaker alone.
-        if (voiceId != null && voiceId != match.sourceId.ifEmpty { DEFAULT_VOICE_ID }) return null
+        val targetVoice = voiceId.trim().ifEmpty { DEFAULT_VOICE_ID }
+        if (targetVoice != match.sourceId.ifEmpty { DEFAULT_VOICE_ID }) return null
         return effectiveDeliveryPrompt(match)
     }
 

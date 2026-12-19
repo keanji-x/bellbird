@@ -89,7 +89,6 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
 /// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, and all other
 /// locales resolve to English by default.
 class AppStrings {
-  static const maxPromptChars = 64;
   const AppStrings._({required this.languageCode});
 
   static const AppStrings en = AppStrings._(languageCode: 'en');
@@ -964,14 +963,14 @@ class AppStrings {
     zh: '请用文字描述说话风格',
   );
   String get roleValidationNameTooLong => _pick(
-    en: 'Name can be at most 24 characters',
-    es: 'El nombre admite hasta 24 caracteres',
-    zh: '名称最多 24 个字',
+    en: 'Name can be at most ${RoleLimits.maxNameChars} characters',
+    es: 'El nombre admite hasta ${RoleLimits.maxNameChars} caracteres',
+    zh: '名称最多 ${RoleLimits.maxNameChars} 个字',
   );
   String get roleValidationPromptTooLong => _pick(
-    en: 'Style prompt can be at most $maxPromptChars characters',
-    es: 'El estilo admite hasta $maxPromptChars caracteres',
-    zh: '说话风格最多 $maxPromptChars 个字',
+    en: 'Style prompt can be at most ${RoleLimits.maxPromptChars} characters',
+    es: 'El estilo admite hasta ${RoleLimits.maxPromptChars} caracteres',
+    zh: '说话风格最多 ${RoleLimits.maxPromptChars} 个字',
   );
   String get roleValidationDuplicateName => _pick(
     en: 'This name is already in use',
@@ -979,9 +978,9 @@ class AppStrings {
     zh: '这个名称已被使用',
   );
   String get roleValidationMaxRoles => _pick(
-    en: 'Limit of 24 roles reached. Delete one first.',
-    es: 'Límite de 24 roles alcanzado. Elimina uno primero.',
-    zh: '已保存 24 个角色，请先删除不再使用的角色',
+    en: 'Limit of ${RoleLimits.maxCustomRoles} roles reached. Delete one first.',
+    es: 'Límite de ${RoleLimits.maxCustomRoles} roles alcanzado. Elimina uno primero.',
+    zh: '已保存 ${RoleLimits.maxCustomRoles} 个角色，请先删除不再使用的角色',
   );
   String get discardChangesTitle => _pick(
     en: 'Discard changes?',
@@ -1211,9 +1210,9 @@ class AppStrings {
     zh: '选一段清晰的独白',
   );
   String get trimSubheading => _pick(
-    en: 'Select one clear speaker. VoxCPM2 uses up to 4.8 s of the clip.',
-    es: 'Elige una sola voz clara. VoxCPM2 usa hasta 4,8 s del clip.',
-    zh: '拖动两端，选取清晰的单人独白。VoxCPM2 最多取其中 4.8 秒作为参考。',
+    en: 'Select one clear speaker. Up to 4.8 s of the clip is used as reference.',
+    es: 'Elige una sola voz clara. Se usan hasta 4,8 s del clip como referencia.',
+    zh: '拖动两端，选取清晰的单人独白。最多取其中 4.8 秒作为参考。',
   );
   String get trimStartLabel => _pick(en: 'Start', es: 'Inicio', zh: '起点');
   String get trimEndLabel => _pick(en: 'End', es: 'Fin', zh: '终点');

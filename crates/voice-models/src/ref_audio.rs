@@ -1,9 +1,9 @@
 //! Reference audio preprocessing for high-quality zero-shot voice cloning (`VoxCPM2`).
 //!
 //! Prepares raw user-imported or microphone-recorded mono PCM16 audio into a clean,
-//! loudness-normalized, silence-trimmed `16 kHz` float slice bounded to `<= 32` patches
-//! (`5.12 s`), preventing silent starts, excessive dead air, or volume extremes from
-//! degrading reference timbre quality.
+//! loudness-normalized, silence-trimmed `16 kHz` float slice bounded to `<= max_patches`
+//! (e.g., `30` patches = `4.80 s` for VoxCPM2), preventing silent starts, excessive dead air, or
+//! volume extremes from degrading reference timbre quality.
 
 use voice_contract::TtsError;
 
@@ -18,6 +18,9 @@ pub const MAX_INPUT_DURATION_SECS: usize = 60;
 
 /// Minimum effective speech duration after VAD trimming (6 patches = 0.96 s @ 16 kHz).
 pub const MIN_REF_PATCHES: usize = 6;
+
+/// Crossfade duration applied across compressed internal pause splices (milliseconds).
+const PAUSE_XFADE_MS: usize = 8;
 
 /// Target RMS level (`-20 dBFS`) and safe peak ceiling (`-0.9 dBFS`) after normalization.
 const TARGET_SPEECH_RMS: f32 = 0.10;
@@ -40,7 +43,7 @@ pub struct RefAudioStats {
 /// 3. Resamples to `target_sample_rate` (e.g. `16_000 Hz`) via windowed-sinc resampling.
 /// 4. Trims leading/trailing silence and compresses long internal pauses (`> 360 ms -> 160 ms`)
 ///    using adaptive 20 ms energy VAD.
-/// 5. Selects the cleanest contiguous `<= max_patches` (`5.12 s`) window if longer.
+/// 5. Selects the cleanest contiguous `<= max_patches` (e.g. `4.80 s` for VoxCPM2) window if longer.
 /// 6. Applies gentle RMS loudness normalization with strict peak clamping (`<= 0.90`).
 pub fn preprocess_reference_pcm16(
     pcm_i16: &[i16],
@@ -163,7 +166,8 @@ pub fn preprocess_reference_pcm16(
                 run_len
             };
             let pause = &resampled[run_start * frame_len..f * frame_len];
-            append_pause(&mut trimmed, pause, take_frames * frame_len, frame_len * 2 / 5);
+            let fade_samples = ((target_sample_rate as usize) * PAUSE_XFADE_MS) / 1_000;
+            append_pause(&mut trimmed, pause, take_frames * frame_len, fade_samples);
         }
     }
 
@@ -257,10 +261,10 @@ pub fn preprocess_reference_pcm16(
     ))
 }
 
-/// Blend only a compressed pause. Borrow 8 ms from its discarded middle so
+/// Blend only a compressed pause. Borrow `fade` samples (8 ms) from its discarded middle so
 /// the retained length and subsequent patch alignment stay unchanged.
 fn append_pause(out: &mut Vec<f32>, pause: &[f32], keep: usize, fade: usize) {
-    if keep == pause.len() {
+    if keep >= pause.len() {
         out.extend_from_slice(pause);
         return;
     }
@@ -318,6 +322,9 @@ mod tests {
         assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.00004));
         out.clear();
         append_pause(&mut out, &pause, pause.len(), 128);
+        assert_eq!(out, pause);
+        out.clear();
+        append_pause(&mut out, &pause, pause.len() + 64, 128);
         assert_eq!(out, pause);
     }
 

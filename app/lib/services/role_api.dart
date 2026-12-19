@@ -8,11 +8,13 @@ class RoleCatalog {
     this.voices,
     this.activeId,
     this.canImport, {
+    bool? canDesignAnchor,
     this.baseSpeakerId = '',
-  });
+  }) : canDesignAnchor = canDesignAnchor ?? canImport;
   final List<VoiceItem> voices;
   final String activeId;
   final bool canImport;
+  final bool canDesignAnchor;
   final String baseSpeakerId;
 
   factory RoleCatalog.fromMap(Map<String, dynamic> data) {
@@ -35,13 +37,18 @@ class RoleCatalog {
         ),
       );
     }).toList();
+    final canImport = data['canImport'] == true;
+    final canDesignAnchor = data.containsKey('canDesignAnchor')
+        ? data['canDesignAnchor'] == true
+        : canImport;
     return RoleCatalog(
       [
         ...all.where((v) => v.style!.custom).toList().reversed,
         ...all.where((v) => !v.style!.custom),
       ],
       data['activePresetId'] as String? ?? '',
-      data['canImport'] == true,
+      canImport,
+      canDesignAnchor: canDesignAnchor,
       baseSpeakerId: data['baseSpeakerId'] as String? ?? '',
     );
   }
@@ -238,19 +245,13 @@ class RoleApi {
     return id;
   }
 
-  Future<String?> design(String prompt, String name) async {
-    try {
-      final id = await _media.invokeMethod<String>('design', {
-        'prompt': prompt,
-        'name': name,
-      });
-      return id != null && id.isNotEmpty ? id : null;
-    } on MissingPluginException {
-      return null;
-    } on PlatformException catch (e) {
-      if (e.code == 'UNSUPPORTED') return null;
-      rethrow;
-    }
+  Future<String> design(String prompt, String name) async {
+    final id = await _media.invokeMethod<String>('design', {
+      'prompt': prompt,
+      'name': name,
+    });
+    if (id == null || id.isEmpty) throw PlatformException(code: 'DESIGN');
+    return id;
   }
 
   Future<void> release(ReferenceClip clip) =>

@@ -560,10 +560,10 @@ void main() {
     },
   );
 
-  testWidgets('Missing design anchor on a capable backend blocks saving', (
+  testWidgets('Failed design anchor on a capable backend blocks saving', (
     tester,
   ) async {
-    final roles = FakeRoles()..designSupported = false;
+    final roles = FakeRoles()..designShouldFail = true;
     await open(tester, roles);
     await tap(tester, 'create_role');
     await tester.enterText(find.byKey(const Key('role_name')), '轻柔叙事');
@@ -577,7 +577,7 @@ void main() {
   });
 
   testWidgets(
-    'Style-only backend returning null from design() saves cleanly with empty source and designed=false',
+    'Style-only backend without anchor design saves cleanly without calling design()',
     (tester) async {
       final roles = FakeRoles()
         ..importing = false
@@ -593,7 +593,7 @@ void main() {
       await tester.pumpAndSettle();
       await tap(tester, 'role_save');
 
-      expect(roles.designedCalls, [('温柔舒缓，娓娓道来', '轻柔叙事')]);
+      expect(roles.designedCalls, isEmpty);
       expect(roles.items.last['displayName'], '轻柔叙事');
       expect(roles.items.last['sourceId'], '');
       expect(roles.items.last['sourceIsDesigned'], isFalse);

@@ -197,10 +197,12 @@ class MainActivity : FlutterActivity() {
                                     applicationContext,
                                     builtins,
                                 )
+                                val canAnchor = supported && EngineBridge.supportsVoiceCloning(applicationContext)
                                 val payload = mapOf(
                                     "supported" to supported,
                                     "activePresetId" to activeId,
-                                    "canImport" to (supported && EngineBridge.supportsVoiceCloning(applicationContext)),
+                                    "canImport" to canAnchor,
+                                    "canDesignAnchor" to canAnchor,
                                     "baseSpeakerId" to EngineBridge.defaultBaseSpeakerId(),
                                     "presets" to all.map { it.toMap() },
                                 )

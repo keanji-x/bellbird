@@ -258,8 +258,10 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (_prompt.text.trim().isNotEmpty && _description.isEmpty) {
       return s.roleValidationInvalidPrompt;
     }
-    if (title.runes.length > 24) return s.roleValidationNameTooLong;
-    if (_prompt.text.runes.length > AppStrings.maxPromptChars) {
+    if (title.runes.length > RoleLimits.maxNameChars) {
+      return s.roleValidationNameTooLong;
+    }
+    if (_prompt.text.runes.length > RoleLimits.maxPromptChars) {
       return s.roleValidationPromptTooLong;
     }
     if (widget.catalog.voices.any(
@@ -270,7 +272,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       return s.roleValidationDuplicateName;
     }
     if (!_editing &&
-        widget.catalog.voices.where((v) => v.style!.custom).length >= 24) {
+        widget.catalog.voices.where((v) => v.style!.custom).length >=
+            RoleLimits.maxCustomRoles) {
       return s.roleValidationMaxRoles;
     }
     return null;
@@ -371,22 +374,17 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       } else if (_hasMatchingDesignedAnchor) {
         saveSource = _source;
         saveDesigned = true;
-      } else {
+      } else if (widget.catalog.canDesignAnchor) {
         final designedSource = await widget.api.design(_description, title);
         if (!mounted) return;
-        if (designedSource != null && designedSource.isNotEmpty) {
-          saveSource = designedSource;
-          saveDesigned = true;
-          _source = designedSource;
-          _designed = true;
-          _designedPrompt = _description;
-        } else {
-          if (widget.catalog.canImport) {
-            throw Exception('Voice design returned no anchor');
-          }
-          saveSource = '';
-          saveDesigned = false;
-        }
+        saveSource = designedSource;
+        saveDesigned = true;
+        _source = designedSource;
+        _designed = true;
+        _designedPrompt = _description;
+      } else {
+        saveSource = '';
+        saveDesigned = false;
       }
       await widget.api.save(
         id: _editing ? widget.initial!.voiceId : null,
@@ -1073,7 +1071,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     Align(
                                       alignment: Alignment.centerRight,
                                       child: Text(
-                                        '$length / ${AppStrings.maxPromptChars}',
+                                        '$length / ${RoleLimits.maxPromptChars}',
                                         style: TextStyle(
                                           fontSize: 12,
                                           color: hint,
@@ -1177,7 +1175,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                           _saving ||
                                               _busyMedia ||
                                               length >
-                                                  AppStrings.maxPromptChars ||
+                                                  RoleLimits.maxPromptChars ||
                                               (_prompt.text.trim().isNotEmpty &&
                                                   _description.isEmpty)
                                           ? null

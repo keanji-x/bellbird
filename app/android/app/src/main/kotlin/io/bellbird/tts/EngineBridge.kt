@@ -1295,7 +1295,7 @@ object EngineBridge {
                 errorMessage = lastInitError ?: "Voice engine is not initialized",
             )
         }
-        if (!nativeSupportsStyleControl()) {
+        if (!nativeSupportsStyleControl() || !nativeSupportsVoiceCloning()) {
             return VoiceOperationResult(
                 status = STATUS_ERR_INVALID_MODEL,
                 errorCode = "UNSUPPORTED",

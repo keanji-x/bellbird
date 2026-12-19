@@ -615,6 +615,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           catalog.voices,
           voice.voiceId,
           catalog.canImport,
+          canDesignAnchor: catalog.canDesignAnchor,
           baseSpeakerId: catalog.baseSpeakerId,
         );
       }

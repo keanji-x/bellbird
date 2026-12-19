@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:bellbird/services/role_api.dart';
 
 class FakeRoles extends RoleApi {
@@ -9,6 +10,7 @@ class FakeRoles extends RoleApi {
   int loadCalls = 0;
   bool importing = true;
   bool designSupported = true;
+  bool designShouldFail = false;
   bool released = false;
   VoiceRegion? enrolled;
   int counter = 0;
@@ -87,6 +89,7 @@ class FakeRoles extends RoleApi {
       'presets': items,
       'activePresetId': active,
       'canImport': importing,
+      'canDesignAnchor': designSupported,
       'baseSpeakerId': baseSpeakerId,
     });
   }
@@ -142,9 +145,10 @@ class FakeRoles extends RoleApi {
   }
 
   @override
-  Future<String?> design(String prompt, String name) async {
+  Future<String> design(String prompt, String name) async {
     designedCalls.add((prompt, name));
-    if (!designSupported) return null;
+    if (!designSupported) throw PlatformException(code: 'UNSUPPORTED');
+    if (designShouldFail) throw PlatformException(code: 'DESIGN');
     return 'custom_designed_${++designCounter}';
   }
 
