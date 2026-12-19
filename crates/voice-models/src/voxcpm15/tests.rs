@@ -825,6 +825,57 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
         "256-slot HTP delivery prefix_len too large: {worst_case_256_prefix}"
     );
 
+    // Combined 256-slot HTP prefill test: even when a 60-char out-of-vocab CJK sentence expands
+    // to 180 byte-fallback tokens alongside a 46-char control prompt, dynamic headroom budgeting
+    // shrinks/drops control tokens so prefill never overflows 256 slots.
+    let gen_cfg = VoxCpmGenerateConfig::default();
+    let long_ctrl = "快".repeat(46);
+    let oov_60 = "测".repeat(60); // 60 * 3 UTF-8 bytes = 180 byte-fallback tokens
+    let (ctrl_oov, tgt_oov, tgt_len_oov) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        &oov_60,
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert!(ctrl_oov.is_empty(), "oversized sentence must drop control prefix");
+    let oov_prefill = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + ctrl_oov.len() + tgt_oov.len();
+    assert!(oov_prefill < 256, "oov prefill overflowed 256: {oov_prefill}");
+    assert!(compute_prefill_effective_max_len(oov_prefill, tgt_len_oov, &gen_cfg, 4096, Some(256)).is_ok());
+
+    // Mid-size byte-fallback sentence (~140 target tokens) shrinks control cleanly while keeping
+    // at least MIN_HTP_CONTROL_DECODE_HEADROOM (64) decode slots.
+    let oov_46 = "测".repeat(46); // 138 byte-fallback tokens + 1 audio_start = 139
+    let (ctrl_mid, tgt_mid, tgt_len_mid) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        &oov_46,
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert!(!ctrl_mid.is_empty());
+    assert_eq!(ctrl_mid.first().copied(), Some(32));
+    assert_eq!(ctrl_mid.last().copied(), Some(31));
+    let mid_prefill = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + ctrl_mid.len() + tgt_mid.len();
+    assert!(
+        mid_prefill + MIN_HTP_CONTROL_DECODE_HEADROOM <= 256,
+        "mid prefill starved decode headroom: {mid_prefill}"
+    );
+    assert!(compute_prefill_effective_max_len(mid_prefill, tgt_len_mid, &gen_cfg, 4096, Some(256)).is_ok());
+
+    // Normal short sentence preserves the full 48-token compact delivery control budget on KV=256.
+    let (ctrl_short, _, _) = resolve_ref_controlled_prompt_tokens(
+        &tok,
+        VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        "你好",
+        Some(&long_ctrl),
+        4096,
+        Some(256),
+    );
+    assert_eq!(ctrl_short.len(), crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
+
     // Prefix hash tracks control_tokens so switching presets always forces KV cache invalidation,
     // while identical (ref_patches, control_tokens) deterministically hits.
     let ref_patches = vec![vec![0.25f32, -0.5, 0.75]];

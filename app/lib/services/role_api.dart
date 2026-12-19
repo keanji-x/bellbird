@@ -8,9 +8,9 @@ class RoleCatalog {
     this.voices,
     this.activeId,
     this.canImport, {
-    bool? canDesignAnchor,
+    required this.canDesignAnchor,
     this.baseSpeakerId = '',
-  }) : canDesignAnchor = canDesignAnchor ?? canImport;
+  });
   final List<VoiceItem> voices;
   final String activeId;
   final bool canImport;

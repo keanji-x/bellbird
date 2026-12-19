@@ -305,7 +305,10 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         text: _sentence,
         speechRate: 1,
         controlPrompt: _hasMatchingDesignedAnchor ? '' : _description,
-        voiceDesign: isUnsavedDesign && _description.isNotEmpty,
+        voiceDesign:
+            widget.catalog.canDesignAnchor &&
+            isUnsavedDesign &&
+            _description.isNotEmpty,
       );
     } on Exception {
       if (mounted && _request == id) {

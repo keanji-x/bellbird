@@ -239,9 +239,11 @@ void main() {
   });
 
   testWidgets(
-    'Style-only model hides media, saves a named role and previews at native pace',
+    'Style-only model hides media, previews without voiceDesign, and saves matching style-only role',
     (tester) async {
-      final roles = FakeRoles()..importing = false;
+      final roles = FakeRoles()
+        ..importing = false
+        ..designSupported = false;
       final bridge = await open(tester, roles, narrow: true);
       await tap(tester, 'create_role');
       expect(find.byKey(const Key('role_import')), findsNothing);
@@ -256,7 +258,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.lastPreviewVoiceId, 'base_speaker');
       expect(bridge.lastPrompt, '语气温柔，速度慢一些');
-      expect(bridge.lastVoiceDesign, isTrue);
+      expect(bridge.lastVoiceDesign, isFalse);
       expect(bridge.lastPreviewRate, 1.0);
       expect(roles.active, 'night0');
       await tester.tapAt(tester.getCenter(wave) + const Offset(90, 0));
@@ -264,6 +266,9 @@ void main() {
       expect(bridge.stopCount, 1);
       await tap(tester, 'role_save');
       expect(find.text('新角色 1'), findsOneWidget);
+      expect(roles.designedCalls, isEmpty);
+      expect(roles.items.last['sourceId'], '');
+      expect(roles.items.last['sourceIsDesigned'], isFalse);
       expect(roles.active, 'role1');
     },
   );

@@ -17,7 +17,7 @@ use crate::voice_store::format_digest_hex;
 
 pub(crate) const VCACHE_MAGIC: &[u8; 8] = b"BBVCACH1";
 pub(crate) const VCACHE_VERSION: u32 = 1;
-pub(crate) const VOXCPM2_ADAPTER_ID: &str = "voxcpm2_vae_f16_p4d64_dsp1";
+pub(crate) const VOXCPM2_ADAPTER_ID: &str = "voxcpm2_vae_f16_p4d64_dsp2";
 
 const VCACHE_HEADER_LEN: usize = 56;
 const MAX_VCACHE_BYTES: usize = 128 * 1024;
@@ -246,12 +246,25 @@ mod tests {
         assert!(load_vcache(&dir, &fp, &[0x34u8; 16], 4, 64).is_none());
         assert!(load_vcache(&dir, &fp, &digest, 4, 128).is_none());
 
-        // Corrupt 1 byte -> clean miss
-        let p = vcache_path(&dir, &fp, &digest);
-        let mut raw = fs::read(&p).unwrap();
+        // Previous DSP adapter revision (`dsp1`) must miss cleanly under `dsp2` so existing
+        // voices rebuild from their canonical WAV with updated reference preprocessing.
+        let legacy_path = dir
+            .join("voice_cache")
+            .join("voxcpm2_vae_f16_p4d64_dsp1")
+            .join(format_digest_hex(&fp))
+            .join(format!("{}.vcache", format_digest_hex(&digest)));
+        let current_path = vcache_path(&dir, &fp, &digest);
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::copy(&current_path, &legacy_path).unwrap();
+        fs::remove_file(&current_path).unwrap();
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64).is_none());
+
+        // Restore current entry and verify 1-byte corruption -> clean miss
+        save_vcache(&dir, &fp, &digest, 4, 64, &patches);
+        let mut raw = fs::read(&current_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;
-        fs::write(&p, &raw).unwrap();
+        fs::write(&current_path, &raw).unwrap();
         assert!(load_vcache(&dir, &fp, &digest, 4, 64).is_none());
 
         let _ = fs::remove_dir_all(&dir);
