@@ -30,7 +30,7 @@ fi
 device shell mkdir -p "$remote/repack"
 device push "$cli" "$remote/voice-cli"
 device shell chmod 755 "$remote/voice-cli"
-for model in qwen3_tts_1.7b_customvoice.qtts voxcpm_1.5.qtts; do
+for model in voxcpm_1.5.qtts; do
   src="target/models/$model"
   hash="$(sha256sum "$src" | cut -d' ' -f1)"
   prior="$(device shell "if test -f '$remote/$model'; then sha256sum '$remote/$model'; fi")"
