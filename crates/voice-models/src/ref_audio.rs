@@ -162,18 +162,8 @@ pub fn preprocess_reference_pcm16(
             } else {
                 run_len
             };
-            // Take half from the left edge and half from the right edge of the pause to preserve transitions.
-            let left_take = take_frames / 2;
-            let right_take = take_frames - left_take;
-            if left_take > 0 {
-                trimmed.extend_from_slice(
-                    &resampled[run_start * frame_len..(run_start + left_take) * frame_len],
-                );
-            }
-            if right_take > 0 {
-                let r_start = f - right_take;
-                trimmed.extend_from_slice(&resampled[r_start * frame_len..f * frame_len]);
-            }
+            let pause = &resampled[run_start * frame_len..f * frame_len];
+            append_pause(&mut trimmed, pause, take_frames * frame_len, frame_len * 2 / 5);
         }
     }
 
@@ -267,6 +257,24 @@ pub fn preprocess_reference_pcm16(
     ))
 }
 
+/// Blend only a compressed pause. Borrow 8 ms from its discarded middle so
+/// the retained length and subsequent patch alignment stay unchanged.
+fn append_pause(out: &mut Vec<f32>, pause: &[f32], keep: usize, fade: usize) {
+    if keep == pause.len() {
+        out.extend_from_slice(pause);
+        return;
+    }
+    let left = keep / 2;
+    let right = pause.len() - (keep - left);
+    let fade = fade.min(right - left).min(keep - left);
+    out.extend_from_slice(&pause[..left]);
+    for i in 0..fade {
+        let t = (i + 1) as f32 / (fade + 1) as f32;
+        out.push(pause[left + i] * (1.0 - t) + pause[right + i] * t);
+    }
+    out.extend_from_slice(&pause[right + fade..]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +306,19 @@ mod tests {
             preprocess_reference_pcm16(&too_short, 4_000, 16_000, 2560, 32),
             Err(TtsError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn pause_splice_smooths_offset_without_changing_length() {
+        let mut pause = vec![0.002; 8000];
+        pause[4000..].fill(-0.002);
+        let mut out = Vec::new();
+        append_pause(&mut out, &pause, 2560, 128);
+        assert_eq!(out.len(), 2560);
+        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.00004));
+        out.clear();
+        append_pause(&mut out, &pause, pause.len(), 128);
+        assert_eq!(out, pause);
     }
 
     #[test]

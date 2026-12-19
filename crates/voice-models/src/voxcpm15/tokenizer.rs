@@ -379,33 +379,24 @@ impl VoxCpmTokenizer {
     }
 
     /// Sanitize and encode a VoxCPM2 `({control})` prefix tag without matching special tokens,
-    /// enforcing [`crate::style::MAX_CONTROL_PROMPT_TOKENS`] so byte-fallback inputs can never
-    /// overflow the 256-slot static HTP LM KV window.
+    /// retaining the entire tag for exact prefill accounting.
     pub fn encode_control_tag(&self, raw_control: &str) -> Vec<u32> {
         let Some(clean) = crate::style::sanitize_control_prompt(raw_control) else {
             return Vec::new();
         };
         let norm = Self::normalize_input_text(&clean);
         let full = self.encode_plain(&format!("({norm})"), true);
-        if full.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
-            return full;
-        }
-        // Shrink by Unicode scalar char until the closed `({prefix})` fits the hard token budget.
-        let chars: Vec<char> = norm.chars().collect();
-        let mut hi = chars.len().saturating_sub(1);
-        while hi > 0 {
-            let prefix: String = chars[..hi].iter().collect();
-            let trimmed = prefix.trim_end();
-            if !trimmed.is_empty() {
-                let candidate = self.encode_plain(&format!("({trimmed})"), true);
-                if candidate.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
-                    return candidate;
-                }
-            }
-            hi -= 1;
-        }
-        Vec::new()
+        full
     }
+
+    pub(super) fn checked_control_tag(&self, raw: &str) -> Result<Vec<u32>, TtsError> {
+        let tokens = self.encode_control_tag(raw);
+        if tokens.len() > crate::style::MAX_CONTROL_PROMPT_TOKENS {
+            return Err(TtsError::InvalidArgument("style prompt exceeds token budget".into()));
+        }
+        Ok(tokens)
+    }
+
 
     /// Normalize input text, tokenize with `mask_multichar_chinese_tokens`, and append
     /// `<|audio_start|>` (`101`). Returns `(prompt_tokens, target_text_token_len)`.

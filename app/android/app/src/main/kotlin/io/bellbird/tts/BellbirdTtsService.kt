@@ -356,6 +356,7 @@ class BellbirdTtsService : TextToSpeechService() {
             VoicePreferences.resolveActiveControlPrompt(
                 applicationContext,
                 EngineBridge.listBuiltinStylePresets(),
+                voiceId,
             )
         } else {
             null

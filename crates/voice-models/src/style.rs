@@ -5,12 +5,12 @@
 //! with zero additional warm prefill latency and zero WSOLA audio stretching.
 
 /// Maximum character count accepted for a sanitized style/pace control instruction.
-pub const MAX_CONTROL_PROMPT_CHARS: usize = 32;
+pub const MAX_CONTROL_PROMPT_CHARS: usize = 64;
 
 /// Hard upper bound on tokenized `({control})` prefix tokens (including enclosing parentheses).
 /// Guarantees even pathological 4-byte UTF-8 byte-fallback prompts can never starve or overflow
 /// the 256-slot static HTP LM KV window.
-pub const MAX_CONTROL_PROMPT_TOKENS: usize = 24;
+pub const MAX_CONTROL_PROMPT_TOKENS: usize = 80;
 
 /// Identifier of the built-in neutral preset (no control tag injected).
 pub const DEFAULT_STYLE_PRESET_ID: &str = "natural";
@@ -180,7 +180,7 @@ mod tests {
             Some("(语速偏快，自然流畅)".to_string())
         );
 
-        let long = "一".repeat(50);
+        let long = "一".repeat(MAX_CONTROL_PROMPT_CHARS + 1);
         let capped = sanitize_control_prompt(&long).unwrap();
         assert_eq!(capped.chars().count(), MAX_CONTROL_PROMPT_CHARS);
     }

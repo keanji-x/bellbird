@@ -259,7 +259,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       return s.roleValidationInvalidPrompt;
     }
     if (title.runes.length > 24) return s.roleValidationNameTooLong;
-    if (_prompt.text.runes.length > 32) return s.roleValidationPromptTooLong;
+    if (_prompt.text.runes.length > AppStrings.maxPromptChars) {
+      return s.roleValidationPromptTooLong;
+    }
     if (widget.catalog.voices.any(
       (v) =>
           (v.title == title || s.voiceTitle(v) == title) &&
@@ -379,6 +381,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
           _designed = true;
           _designedPrompt = _description;
         } else {
+          if (widget.catalog.canImport) {
+            throw Exception('Voice design returned no anchor');
+          }
           saveSource = '';
           saveDesigned = false;
         }
@@ -1068,7 +1073,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     Align(
                                       alignment: Alignment.centerRight,
                                       child: Text(
-                                        '$length / 32',
+                                        '$length / ${AppStrings.maxPromptChars}',
                                         style: TextStyle(
                                           fontSize: 12,
                                           color: hint,
@@ -1171,7 +1176,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       onTap:
                                           _saving ||
                                               _busyMedia ||
-                                              length > 32 ||
+                                              length >
+                                                  AppStrings.maxPromptChars ||
                                               (_prompt.text.trim().isNotEmpty &&
                                                   _description.isEmpty)
                                           ? null

@@ -35,7 +35,7 @@ object VoicePreferences {
     const val PROSODY_INTENSITY_STANDARD = 1
     const val PROSODY_INTENSITY_DRAMATIC = 2
     const val DEFAULT_STYLE_PRESET_ID = "natural"
-    const val MAX_CONTROL_PROMPT_CHARS = 32
+    const val MAX_CONTROL_PROMPT_CHARS = 64
     const val MAX_CUSTOM_PRESETS = 24
     const val MAX_DISPLAY_NAME_CHARS = 24
     const val MAX_DESCRIPTION_CHARS = 48
@@ -662,13 +662,15 @@ object VoicePreferences {
     fun resolveActiveControlPrompt(
         context: Context,
         builtins: List<StylePresetEntry>,
+        voiceId: String? = null,
     ): String? = synchronized(stylePrefsLock) {
-        resolveActiveControlPrompt(prefs(context), builtins)
+        resolveActiveControlPrompt(prefs(context), builtins, voiceId)
     }
 
     internal fun resolveActiveControlPrompt(
         sharedPrefs: android.content.SharedPreferences,
         builtins: List<StylePresetEntry>,
+        voiceId: String? = null,
     ): String? {
         val activeId = sharedPrefs.getString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
             ?.takeIf { it.isNotBlank() }
@@ -678,6 +680,9 @@ object VoicePreferences {
             sharedPrefs.getString(KEY_CUSTOM_STYLE_PRESETS_JSON, null),
         ).filterNot { it.id in builtinIds }
         val match = (builtins + customs).firstOrNull { it.id == activeId } ?: return null
+        // A client may pin a different voice. A speaker can back multiple roles,
+        // so never infer a delivery style from the speaker alone.
+        if (voiceId != null && voiceId != match.sourceId.ifEmpty { DEFAULT_VOICE_ID }) return null
         return effectiveDeliveryPrompt(match)
     }
 

@@ -89,6 +89,7 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
 /// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, and all other
 /// locales resolve to English by default.
 class AppStrings {
+  static const maxPromptChars = 64;
   const AppStrings._({required this.languageCode});
 
   static const AppStrings en = AppStrings._(languageCode: 'en');
@@ -914,16 +915,34 @@ class AppStrings {
       '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
       '沉稳中年男声，低沉磁性，语速舒缓',
       '青年女声，清亮自然，语速偏快利落',
+      '温润青年男声，吐字柔和，停顿自然',
+      '低沉女声，语速缓慢，带一点悬疑感',
+      '年长男声，略带沙哑，像在讲旧故事',
+      '明亮男声，节奏轻快，略带笑意',
+      '中年女声，温暖沉静，像深夜电台主持人',
+      '清冷女声，吐字干净，情绪克制',
     ],
     'es' => const [
       'Mujer joven, alegre y clara',
       'Hombre maduro, grave y sereno',
       'Mujer nítida, ágil y clara',
+      'Hombre joven, suave y pausado',
+      'Mujer grave, lenta y misteriosa',
+      'Narrador mayor, algo ronco',
+      'Hombre alegre, tono juguetón',
+      'Locutora cálida de radio nocturna',
+      'Mujer serena, dicción precisa',
     ],
     _ => const [
       'Young female, bright, playful',
       'Mature male, deep, calm pace',
       'Crisp female, brisk, clear',
+      'Young man, soft with gentle pauses',
+      'Deep female voice, slow and mysterious',
+      'Older storyteller, slightly raspy',
+      'Bright male voice, playful rhythm',
+      'Warm female late-night radio host',
+      'Cool female voice, measured diction',
     ],
   };
   List<String> get roleCloneExamples => switch (languageCode) {
@@ -950,9 +969,9 @@ class AppStrings {
     zh: '名称最多 24 个字',
   );
   String get roleValidationPromptTooLong => _pick(
-    en: 'Style prompt can be at most 32 characters',
-    es: 'El estilo admite hasta 32 caracteres',
-    zh: '说话风格最多 32 个字',
+    en: 'Style prompt can be at most $maxPromptChars characters',
+    es: 'El estilo admite hasta $maxPromptChars caracteres',
+    zh: '说话风格最多 $maxPromptChars 个字',
   );
   String get roleValidationDuplicateName => _pick(
     en: 'This name is already in use',
@@ -1192,9 +1211,9 @@ class AppStrings {
     zh: '选一段清晰的独白',
   );
   String get trimSubheading => _pick(
-    en: 'Drag the handles to select a clean single-speaker clip.',
-    es: 'Arrastra los extremos para seleccionar solo una persona hablando.',
-    zh: '拖动两端，选取只有一个人说话的片段。',
+    en: 'Select one clear speaker. VoxCPM2 uses up to 4.8 s of the clip.',
+    es: 'Elige una sola voz clara. VoxCPM2 usa hasta 4,8 s del clip.',
+    zh: '拖动两端，选取清晰的单人独白。VoxCPM2 最多取其中 4.8 秒作为参考。',
   );
   String get trimStartLabel => _pick(en: 'Start', es: 'Inicio', zh: '起点');
   String get trimEndLabel => _pick(en: 'End', es: 'Fin', zh: '终点');

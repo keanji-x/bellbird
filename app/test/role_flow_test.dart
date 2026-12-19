@@ -350,7 +350,7 @@ void main() {
     await open(tester, FakeRoles());
     await tap(tester, 'create_role');
     final save = find.byKey(const Key('role_save'));
-    for (final prompt in ['()<>', '字' * 33]) {
+    for (final prompt in ['()<>', '字' * 65]) {
       await tester.enterText(find.byKey(const Key('role_prompt')), prompt);
       await tester.pump();
       expect(tester.widget<TextButton>(save).onPressed, isNull);
@@ -559,6 +559,22 @@ void main() {
       expect(updated['sourceIsDesigned'], isFalse);
     },
   );
+
+  testWidgets('Missing design anchor on a capable backend blocks saving', (
+    tester,
+  ) async {
+    final roles = FakeRoles()..designSupported = false;
+    await open(tester, roles);
+    await tap(tester, 'create_role');
+    await tester.enterText(find.byKey(const Key('role_name')), '轻柔叙事');
+    await tester.enterText(find.byKey(const Key('role_prompt')), '柔' * 64);
+    await tester.pumpAndSettle();
+    final count = roles.items.length;
+    await tap(tester, 'role_save');
+    expect(roles.designedCalls, hasLength(1));
+    expect(roles.items, hasLength(count));
+    expect(find.byKey(const Key('role_save')), findsOneWidget);
+  });
 
   testWidgets(
     'Style-only backend returning null from design() saves cleanly with empty source and designed=false',

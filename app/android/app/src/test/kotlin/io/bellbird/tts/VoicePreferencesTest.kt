@@ -236,7 +236,10 @@ class VoicePreferencesTest {
         )
         assertEquals(
             "语速偏快，自然流畅",
-            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins),
+            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins, clonedWithDelivery.sourceId),
+        )
+        assertNull(
+            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins, savedDesigned.sourceId),
         )
 
         // 5. Text-only role without saved sourceId -> still resolves sanitized prompt.

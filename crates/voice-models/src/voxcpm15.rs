@@ -583,6 +583,8 @@ pub(crate) fn is_style_prompt_cache_key(key: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct CachedVoicePrompt {
+    // Keep the waveform and EOS flag with the exact preview version until eviction.
+    design_audio: Option<(Vec<i16>, bool)>,
     health: Option<(f64, u64, bool)>,
     version: u64,
     prompt: VoxCpmVoicePrompt,
@@ -619,6 +621,7 @@ impl VoxCpmSharedCache {
             .map(|entry| (entry.version, entry.prompt.clone()))
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_prompt(
         &self,
         cache_key: &str,
@@ -632,6 +635,15 @@ impl VoxCpmSharedCache {
         &self,
         cache_key: &str,
         candidate: VoxCpmVoicePrompt,
+    ) -> Option<(u64, VoxCpmVoicePrompt, bool)> {
+        self.publish_anchor(cache_key, candidate, None)
+    }
+
+    fn publish_anchor(
+        &self,
+        cache_key: &str,
+        candidate: VoxCpmVoicePrompt,
+        design_audio: Option<(Vec<i16>, bool)>,
     ) -> Option<(u64, VoxCpmVoicePrompt, bool)> {
         // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
         // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
@@ -673,6 +685,7 @@ impl VoxCpmSharedCache {
         prompts.insert(
             cache_key.to_owned(),
             CachedVoicePrompt {
+                design_audio,
                 health: None,
                 version,
                 prompt: candidate.clone(),
@@ -686,6 +699,7 @@ impl VoxCpmSharedCache {
         prompts.insert(
             voice_id.to_owned(),
             CachedVoicePrompt {
+                design_audio: None,
                 health: None,
                 version: self.next_version(),
                 prompt,
@@ -1384,7 +1398,8 @@ impl<'a> VoxCpm15Engine<'a> {
         let control_tokens: Vec<u32> = cfg
             .style_control
             .as_deref()
-            .map(|raw| self.tokenizer.encode_control_tag(raw))
+            .map(|raw| self.tokenizer.checked_control_tag(raw))
+            .transpose()?
             .unwrap_or_default();
         let (target_tokens, target_text_len) = if control_tokens.is_empty() {
             self.tokenizer.encode_tts_prompt(sentence)
@@ -1736,7 +1751,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 self.dims.is_v2,
                 sentence,
                 cfg.style_control.as_deref(),
-            )
+            )?
         };
         let text_prefill_len = prompt_tokens.len();
         let audio_prompt_len = active_prompt.map_or(0, |pr| pr.prompt_patches.len());
@@ -3363,10 +3378,10 @@ pub(crate) fn encode_cold_start_prompt_tokens(
     is_v2: bool,
     sentence: &str,
     style_control: Option<&str>,
-) -> (Vec<u32>, usize) {
+) -> Result<(Vec<u32>, usize), TtsError> {
     if is_v2 {
         if let Some(raw) = style_control {
-            let control_tokens = tokenizer.encode_control_tag(raw);
+            let control_tokens = tokenizer.checked_control_tag(raw)?;
             if !control_tokens.is_empty() {
                 let (target_tokens, target_text_len) =
                     tokenizer.encode_tts_prompt_after_control(sentence);
@@ -3374,11 +3389,11 @@ pub(crate) fn encode_cold_start_prompt_tokens(
                     Vec::with_capacity(control_tokens.len() + target_tokens.len());
                 prompt_tokens.extend_from_slice(&control_tokens);
                 prompt_tokens.extend_from_slice(&target_tokens);
-                return (prompt_tokens, target_text_len);
+                return Ok((prompt_tokens, target_text_len));
             }
         }
     }
-    tokenizer.encode_tts_prompt(sentence)
+    Ok(tokenizer.encode_tts_prompt(sentence))
 }
 
 /// Validate `prefill_len` against both CPU RoPE (`rope_max_seq`) and optional HTP static KV
