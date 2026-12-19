@@ -35,10 +35,10 @@ python3 "$TOOLS/model_recipe.py" --candidate build/recipes/candidates/v3-locenc-
   --hf-dir "$HF_DIR" --cache-dir "$CACHE_DIR" --out-dir target/v3-trial-onnx
 python3 "$TOOLS/compile_htp_offline.py" --arch v79 --full-npu-b4 \
   --in-dir target/v3-trial-onnx --out-dir target/v3-trial-graphs \
-  --model-fp 6e2691e2ae78566b1049c7555a5a1a3a --qnn-sdk-version 2.48.40
+  --model-fp 6e2691e2ae78566b1049c7555a5a1a3a
 ```
 
-两条命令均支持 --dry-run。第一步成功后才会写出 export-receipt.json。第二步按回执核对全部输入并把来源写入 htp_manifest.json。B4 解码图由单步图派生，每个 LM 分片共用一份权重，LocDiT 和 LocEnc 各共享一份。prefill_tokens 表示预填充长度，与浮点精度无关。
+两条命令均支持 --dry-run。第一步成功后才会写出 export-receipt.json。第二步使用当前工具链（QNN 2.53.x，SDK 版本直接从编译产物自动提取，历史 v3 锁保持不变），按回执核对全部输入并把来源写入 htp_manifest.json。B4 解码图由单步图派生，每个 LM 分片共用一份权重，LocDiT 和 LocEnc 各共享一份。prefill_tokens 表示预填充长度，与浮点精度无关。
 
 新编译的产物可能因图名、工具链或编译过程发生变化。保留候选回执和完整产物，完成逐层差异、听感、持续播放欠载与功耗验证后再评审新 ID 和新锁文件。不要重写 v3 锁来消除校验错误。未指定配方的传统 B1 或一体包构建不提供基线一致性保证。更新 Core 无需修改配方。
 

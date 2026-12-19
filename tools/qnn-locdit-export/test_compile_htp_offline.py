@@ -19,19 +19,13 @@ def test_hexagon_target_table_matches_w4a16_boundary() -> None:
         assert cho.HEXAGON_TARGETS[arch].native_w4a16 is True
 
 
-def test_qnn_version_guard_and_mapping_block_known_broken_253() -> None:
+def test_ort_qnn_sdk_version_mapping() -> None:
     assert cho.map_ort_qnn_to_sdk_version("2.4") == "2.48.0"
     assert cho.map_ort_qnn_to_sdk_version("2.4.0") == "2.48.0"
     assert cho.map_ort_qnn_to_sdk_version("2.9") == "2.53.0"
     assert cho.map_ort_qnn_to_sdk_version("2.9.0") == "2.53.0"
-
-    cho.validate_qnn_sdk_version("2.48.0", has_lm_jobs=True)
-    with pytest.raises(RuntimeError, match="known-broken QNN SDK"):
-        cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=True)
-    with pytest.raises(RuntimeError, match="known-broken QNN SDK"):
-        cho.validate_qnn_sdk_version("2.53", has_lm_jobs=True)
-    cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=True, allow_untested_qnn=True)
-    cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=False)
+    assert cho.map_ort_qnn_to_sdk_version("9.9.0") is None
+    assert cho.map_ort_qnn_to_sdk_version(None) is None
 
 
 def test_plan_compile_jobs_enforces_lm_guards_including_standalone_pf16(tmp_path: Path) -> None:
@@ -228,6 +222,19 @@ def _pb_int(field: int, val: int) -> bytes:
     return _pb_varint((field << 3) | 0) + _pb_varint(val)
 
 
+def _pb_metadata(metadata: dict[str, str] | None) -> bytes:
+    if not metadata:
+        return b""
+    out = bytearray()
+    for k, v in metadata.items():
+        out.extend(_pb_bytes(14, _pb_bytes(1, k.encode("utf-8")) + _pb_bytes(2, v.encode("utf-8"))))
+    return bytes(out)
+
+
+def _make_minimal_onnx(metadata: dict[str, str] | None = None, ir_version: int = 10) -> bytes:
+    return _pb_int(1, ir_version) + _pb_bytes(7, b"") + _pb_metadata(metadata)
+
+
 def _make_epctx_onnx(
     embed_mode: int,
     ctx_val: str,
@@ -354,10 +361,10 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     with pytest.raises(ValueError, match="ep_sdk_version"):
         cho.build_accel_bundle_manifest(nosdk_dir, target, nosdk_jobs, fp)
 
-    # Known-broken v2.53.x LM graph (with leading `v`) MUST be rejected!
-    bad253_dir = tmp_path / "mig_253"
-    bad253_dir.mkdir()
-    (bad253_dir / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
+    # QNN 2.53.x LM graph (with leading `v`) MUST be accepted cleanly after 4D residual layout cutover!
+    ok253_dir = tmp_path / "mig_253"
+    ok253_dir.mkdir()
+    (ok253_dir / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
         _make_lm_epctx_onnx(
             "embedded",
             256,
@@ -366,9 +373,10 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
             embed_mode=1,
         )
     )
-    bad253_jobs = cho.plan_migration_jobs(bad253_dir, target, ["voxcpm2.base_lm.p0"])
-    with pytest.raises(ValueError, match="2.53"):
-        cho.build_accel_bundle_manifest(bad253_dir, target, bad253_jobs, fp)
+    ok253_jobs = cho.plan_migration_jobs(ok253_dir, target, ["voxcpm2.base_lm.p0"])
+    bundle_253 = cho.build_accel_bundle_manifest(ok253_dir, target, ok253_jobs, fp)
+    assert bundle_253["runtime_compat"]["qnn_sdk_version"] == "2.53.0"
+    assert bundle_253["subgraphs"]["voxcpm2.base_lm.p0"]["qnn_sdk_version"] == "2.53.0"
 
     # Truncated nested protobuf field exceeding parent bounds MUST raise ValueError (never BufferError!).
     trunc_path = tmp_path / "truncated_nested.ctx.onnx"
@@ -511,6 +519,7 @@ def _make_lm_epctx_onnx(
     elem_type: int = 1,
     dim_param: bytes | None = None,
     batch: int = 1,
+    metadata: dict[str, str] | None = None,
 ) -> bytes:
     attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
     attr_ctx = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, ctx_val.encode("utf-8"))
@@ -539,7 +548,7 @@ def _make_lm_epctx_onnx(
         type_proto = _pb_bytes(1, tensor_type)
         k_in_0 = _pb_bytes(1, b"k_in_0") + _pb_bytes(2, type_proto)
         graph += _pb_bytes(11, k_in_0)
-    return _pb_int(1, ir_version) + _pb_bytes(7, graph)
+    return _pb_int(1, ir_version) + _pb_bytes(7, graph) + _pb_metadata(metadata)
 
 
 def test_bundle_manifest_extracts_lm_max_seq_and_rejects_mismatch(tmp_path: Path) -> None:
@@ -640,9 +649,13 @@ def test_full_npu_b4_shared_groups(tmp_path, monkeypatch):
     jobs = cho.plan_full_npu_b4(tmp_path, out)
     assert [len(j.outputs) for j in jobs] == [3, 3, 3, 2, 2]
     expected = []
+    pf16_meta = {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
     for job in jobs:
         for src in job.inputs:
-            src.touch()
+            if src.name.endswith(".pf16.onnx"):
+                src.write_bytes(_make_minimal_onnx(pf16_meta))
+            else:
+                src.touch()
         for ctx in job.outputs:
             expected.append((job, ctx))
 
@@ -667,8 +680,10 @@ def test_full_npu_b4_shared_groups(tmp_path, monkeypatch):
         shared = f"{job.subgraph}.ctx_qnn.bin"
         (out / shared).write_bytes(b"shared")
         batch = 4 if ctx == job.outputs[-1] else 1
-        ctx.write_bytes(_make_lm_epctx_onnx(shared, 512, batch=batch)
-                        if job.is_lm else _make_epctx_onnx(0, shared))
+        ctx.write_bytes(
+            _make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801", batch=batch)
+            if job.is_lm else _make_epctx_onnx(0, shared, ep_sdk_version="v2.53.0.260801")
+        )
 
     ort = SimpleNamespace(
         __version__="test", SessionOptions=Options, InferenceSession=session,
@@ -677,12 +692,24 @@ def test_full_npu_b4_shared_groups(tmp_path, monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "onnxruntime", ort)
     monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
-    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.4.0", "2.48.0"))
+    stamped: list[tuple[str, str, str]] = []
+
+    def fake_stamp(path: Path, k: str, v: str) -> None:
+        p = Path(path)
+        p.write_bytes(p.read_bytes() + _pb_metadata({k: v}))
+        stamped.append((p.name, k, v))
+
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", fake_stamp)
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
     monkeypatch.setattr(cho, "derive_lm_b4", lambda src, dst: dst.touch())
     monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
     assert cho.main(["--arch", "v79", "--full-npu-b4", "--in-dir", str(tmp_path),
                      "--out-dir", str(out), "--model-fp", "a" * 32]) == 0
     assert not expected
+    assert stamped == [
+        (f"{sg}.pf16.ctx.onnx", cho.layout.PF16_RESIDUAL_LAYOUT_KEY, cho.layout.PF16_RESIDUAL_LAYOUT_VALUE)
+        for sg in cho.DEFAULT_LM_SHARDS
+    ]
     assert len(json.loads((out / "htp_manifest.json").read_text())["artifacts"]) == 18
     bundle = json.loads((out / "accel_bundle_manifest.json").read_text())
     names = list(cho.DEFAULT_LM_SHARDS + cho.DEFAULT_STANDALONE_GRAPHS)
@@ -697,3 +724,111 @@ def test_compiler_reexports_shared_registry():
     assert cho.HEXAGON_TARGETS is qnn_targets.HEXAGON_TARGETS
     assert cho.HexagonTarget is qnn_targets.HexagonTarget
     assert cho._load_hexagon_targets_from_registry() == cho.HEXAGON_TARGETS
+
+
+def test_validate_pf16_inputs_requires_4d_metadata(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    target = cho.HEXAGON_TARGETS["v79"]
+    pf16_meta = {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+
+    (in_dir / "voxcpm2.base_lm.p0.onnx").write_bytes(b"decode")
+    (in_dir / "voxcpm2.base_lm.p0.pf16.onnx").write_bytes(_make_minimal_onnx())
+    (in_dir / "voxcpm2.res_lm.onnx").write_bytes(b"decode-only")
+    (in_dir / "voxcpm2.locdit.b1.onnx").write_bytes(b"acoustic")
+
+    # Decode-only LM and acoustic jobs do not touch PF16 metadata.
+    non_pf16 = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.res_lm", "voxcpm2.locdit.b1"])
+    cho.validate_pf16_inputs(non_pf16)
+
+    # Both weight-shared and standalone `.pf16` LM jobs reject missing or non-4d metadata.
+    for subgraphs in (["voxcpm2.base_lm.p0"], ["voxcpm2.base_lm.p0.pf16"]):
+        jobs = cho.plan_compile_jobs(in_dir, out_dir, target, subgraphs)
+        with pytest.raises(ValueError, match="4D residual layout metadata"):
+            cho.validate_pf16_inputs(jobs)
+
+    (in_dir / "voxcpm2.base_lm.p0.pf16.onnx").write_bytes(
+        _make_minimal_onnx({cho.layout.PF16_RESIDUAL_LAYOUT_KEY: "2d"})
+    )
+    with pytest.raises(ValueError, match="4D residual layout metadata"):
+        cho.validate_pf16_inputs(cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.base_lm.p0"]))
+
+    (in_dir / "voxcpm2.base_lm.p0.pf16.onnx").write_bytes(_make_minimal_onnx(pf16_meta))
+    for subgraphs in (["voxcpm2.base_lm.p0"], ["voxcpm2.base_lm.p0.pf16"]):
+        cho.validate_pf16_inputs(cho.plan_compile_jobs(in_dir, out_dir, target, subgraphs))
+
+
+def test_bundle_manifest_253_pf16_requires_4d_metadata_while_legacy_248_allowed(tmp_path: Path) -> None:
+    target = cho.HEXAGON_TARGETS["v79"]
+    fp = "0123456789abcdef0123456789abcdef"
+    pf16_meta = {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+
+    # 1. QNN 2.53.x `.pf16.ctx.onnx` WITHOUT 4D metadata MUST be rejected (shared & standalone).
+    d253 = tmp_path / "b253"
+    d253.mkdir()
+    (d253 / "voxcpm2.base_lm.p0.ctx_qnn.bin").write_bytes(b"BIN")
+    (d253 / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512, ep_sdk_version="v2.53.0.260801")
+    )
+    (d253 / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512, ep_sdk_version="v2.53.0.260801")
+    )
+    for subgraphs in (["voxcpm2.base_lm.p0"], ["voxcpm2.base_lm.p0.pf16"]):
+        jobs = cho.plan_migration_jobs(d253, target, subgraphs)
+        with pytest.raises(ValueError, match="4D residual layout metadata"):
+            cho.build_accel_bundle_manifest(d253, target, jobs, fp)
+
+    # 2. QNN 2.53.x `.pf16.ctx.onnx` WITH 4D metadata MUST pass.
+    (d253 / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "voxcpm2.base_lm.p0.ctx_qnn.bin", 512, ep_sdk_version="v2.53.0.260801", metadata=pf16_meta
+        )
+    )
+    bundle_253 = cho.build_accel_bundle_manifest(
+        d253, target, cho.plan_migration_jobs(d253, target, ["voxcpm2.base_lm.p0"]), fp
+    )
+    assert bundle_253["runtime_compat"]["qnn_sdk_version"] == "2.53.0"
+
+    # 3. Legacy QNN 2.48.40 `.pf16.ctx.onnx` without metadata remains accepted.
+    d248 = tmp_path / "b248"
+    d248.mkdir()
+    (d248 / "voxcpm2.base_lm.p0.ctx_qnn.bin").write_bytes(b"BIN")
+    (d248 / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512, ep_sdk_version="v2.48.40.260702151143")
+    )
+    (d248 / "voxcpm2.base_lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("voxcpm2.base_lm.p0.ctx_qnn.bin", 512, ep_sdk_version="v2.48.40.260702151143")
+    )
+    bundle_248 = cho.build_accel_bundle_manifest(
+        d248, target, cho.plan_migration_jobs(d248, target, ["voxcpm2.base_lm.p0"]), fp
+    )
+    assert bundle_248["runtime_compat"]["qnn_sdk_version"] == "2.48.40"
+
+
+def test_stamp_onnx_metadata_round_trips(tmp_path: Path) -> None:
+    onnx = pytest.importorskip("onnx")
+    h = onnx.helper
+    ctx_path = tmp_path / "voxcpm2.base_lm.p0.pf16.ctx.onnx"
+    ep = h.make_node(
+        "EPContext",
+        [],
+        [],
+        embed_mode=1,
+        ep_cache_context=b"embedded",
+        ep_sdk_version=b"v2.53.0.260801",
+    )
+    model = h.make_model(h.make_graph([ep], "ctx", [], []), ir_version=10)
+    onnx.save(model, str(ctx_path))
+    assert cho.read_onnx_metadata_props(ctx_path) == {}
+    assert cho.inspect_onnx_ctx_file(ctx_path).residual_layout is None
+
+    k, v = cho.layout.PF16_RESIDUAL_LAYOUT_KEY, cho.layout.PF16_RESIDUAL_LAYOUT_VALUE
+    cho.stamp_onnx_metadata(ctx_path, k, "2d")
+    assert cho.read_onnx_metadata_props(ctx_path) == {k: "2d"}
+    cho.stamp_onnx_metadata(ctx_path, k, v)
+    cho.stamp_onnx_metadata(ctx_path, k, v)  # idempotent
+    assert cho.read_onnx_metadata_props(ctx_path) == {k: v}
+    meta = cho.inspect_onnx_ctx_file(ctx_path)
+    assert meta.residual_layout == v
+    assert meta.ep_sdk_versions == ("2.53.0",)

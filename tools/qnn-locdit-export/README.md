@@ -23,7 +23,7 @@ Do **not** maintain per-phone model folders. Compile once per Hexagon architectu
    python3 tools/qnn-locdit-export/export_real_lm.py --seq-len 1 --out-dir ./out/htp-onnx ...
    python3 tools/qnn-locdit-export/export_real_lm.py --seq-len 16 --out-dir ./out/htp-onnx ...
    ```
-2. **Offline compile with pinned QNN SDK (`onnxruntime-qnn==2.4.0` / QNN `2.48.x`) and model fingerprint binding**:
+2. **Offline compile with pinned QNN SDK (`onnxruntime-qnn==2.9.0` / QNN `2.53.x`) and model fingerprint binding**:
    ```bash
    python3 tools/qnn-locdit-export/compile_htp_offline.py \
      --arch v79 \
@@ -44,14 +44,15 @@ Do **not** maintain per-phone model folders. Compile once per Hexagon architectu
 3. **Stage compiled `.ctx.onnx`, `.ctx_qnn.bin`, and `accel_bundle_manifest.json`** into
    `assets/accel/qnn/` (legacy `assets/htp/` is still accepted by `HtpAssetStaging.kt` when
    `accel_bundle_manifest.json` is present) alongside `libvoice_plugin_qnn.so` (ABI v3) and
-   `QNN 2.48.0` arm64-v8a runtime libraries.
+   `QNN 2.53.0` arm64-v8a runtime libraries.
 
 ## Hard-Won Invariants (Do Not Break)
 
-- **Pin `onnxruntime-qnn==2.4.0` (QNN `2.48.x`) for `m=16` LM graphs**:
-  `onnxruntime-qnn==2.9.0` (QNN `2.53.0`) causes silent numerical drift/NaN on `v79` `m=16`
-  LM graphs. `compile_htp_offline.py` actively blocks `2.53.*` unless `--allow-untested-qnn`
-  is explicitly passed.
+- **Pin `onnxruntime-qnn==2.9.0` (QNN `2.53.x`) with `[S, 1, 1, H]` PF16 residual layout**:
+  `export_real_lm.py` wraps quantized `seq_len > 1` residual `Add + QDQ` ops in 4D `[S, 1, 1, H]`
+  reshapes to prevent non-finite values on Hexagon `v79` HTP under QNN `2.53.x` (while keeping
+  `seq_len = 1` decode graphs and `derive_lm_b4` byte-identical). `model_recipe.py` enforces
+  `"residual_layout": "4d"` in the PF16 verification receipt.
 - **Keep `ir_version = 10` on `.ctx.onnx` shells**:
   Host ORT `1.32+` emits `ir_version = 14` wrappers which Android ORT `1.29.0` rejects.
   `compile_htp_offline.py` downgrades only the tiny wrapper shells automatically.
