@@ -7,6 +7,139 @@ abstract final class RoleLimits {
   static const int maxCustomRoles = 24;
 }
 
+/// Normalizes a role prompt by stripping delimiter/control characters and
+/// collapsing runs of whitespace to single spaces.
+String sanitizeRolePrompt(String raw) => raw
+    .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
+    .trim();
+
+/// Closed domain model representing the acoustic backing of a saved or built-in
+/// role (1:1 conceptual mirror of Kotlin `RoleBacking` in `RoleModels.kt`).
+///
+/// Encodes delivery-prompt suppression as an exhaustive algebraic invariant:
+/// - [DesignedAnchorBacking] has its voice-design description baked into its
+///   acoustic anchor, so [effectiveDeliveryPrompt] is unconditionally `null`.
+/// - [ClonedAnchorBacking] may carry a distinct delivery prompt separate from
+///   its reference speaker.
+/// - [TextOnlyStyleBacking] applies a semantic control prompt on top of the
+///   engine's base speaker.
+/// - [BuiltinDefaultBacking] is neutral synthesis with no control prompt.
+sealed class RoleBacking {
+  const RoleBacking();
+
+  factory RoleBacking.fromRaw({
+    required String source,
+    required bool designed,
+    required String prompt,
+  }) {
+    final cleanSource = source.trim();
+    final cleanPrompt = sanitizeRolePrompt(prompt);
+    if (cleanSource.isEmpty) {
+      return cleanPrompt.isEmpty
+          ? const BuiltinDefaultBacking()
+          : TextOnlyStyleBacking(cleanPrompt);
+    }
+    return designed
+        ? DesignedAnchorBacking(cleanSource, cleanPrompt)
+        : ClonedAnchorBacking(
+            cleanSource,
+            cleanPrompt.isEmpty ? null : cleanPrompt,
+          );
+  }
+
+  /// Effective delivery prompt to send when not overriding baked anchor rules.
+  String? get effectiveDeliveryPrompt => switch (this) {
+    BuiltinDefaultBacking() || DesignedAnchorBacking() => null,
+    TextOnlyStyleBacking(:final prompt) => prompt,
+    ClonedAnchorBacking(:final deliveryPrompt) => deliveryPrompt,
+  };
+
+  /// Anchor voice ID for cloned/designed roles, or `null` otherwise.
+  String? get anchoredVoiceId => switch (this) {
+    BuiltinDefaultBacking() || TextOnlyStyleBacking() => null,
+    ClonedAnchorBacking(:final voiceId) ||
+    DesignedAnchorBacking(:final voiceId) => voiceId,
+  };
+
+  bool get isClonedAnchor => this is ClonedAnchorBacking;
+  bool get isDesignedAnchor => this is DesignedAnchorBacking;
+
+  /// Returns `true` only when this backing is a [DesignedAnchorBacking] whose
+  /// non-empty baked design prompt equals [sanitizedPrompt].
+  bool matchesBakedPrompt(String sanitizedPrompt) => switch (this) {
+    DesignedAnchorBacking(:final bakedPrompt) =>
+      bakedPrompt.isNotEmpty && bakedPrompt == sanitizedPrompt,
+    _ => false,
+  };
+}
+
+final class BuiltinDefaultBacking extends RoleBacking {
+  const BuiltinDefaultBacking();
+
+  @override
+  bool operator ==(Object other) => other is BuiltinDefaultBacking;
+
+  @override
+  int get hashCode => (BuiltinDefaultBacking).hashCode;
+
+  @override
+  String toString() => 'BuiltinDefaultBacking()';
+}
+
+final class TextOnlyStyleBacking extends RoleBacking {
+  const TextOnlyStyleBacking(this.prompt);
+
+  final String prompt;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TextOnlyStyleBacking && other.prompt == prompt;
+
+  @override
+  int get hashCode => Object.hash(TextOnlyStyleBacking, prompt);
+
+  @override
+  String toString() => 'TextOnlyStyleBacking($prompt)';
+}
+
+final class ClonedAnchorBacking extends RoleBacking {
+  const ClonedAnchorBacking(this.voiceId, this.deliveryPrompt);
+
+  final String voiceId;
+  final String? deliveryPrompt;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ClonedAnchorBacking &&
+      other.voiceId == voiceId &&
+      other.deliveryPrompt == deliveryPrompt;
+
+  @override
+  int get hashCode => Object.hash(ClonedAnchorBacking, voiceId, deliveryPrompt);
+
+  @override
+  String toString() => 'ClonedAnchorBacking($voiceId, $deliveryPrompt)';
+}
+
+final class DesignedAnchorBacking extends RoleBacking {
+  const DesignedAnchorBacking(this.voiceId, this.bakedPrompt);
+
+  final String voiceId;
+  final String bakedPrompt;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DesignedAnchorBacking &&
+      other.voiceId == voiceId &&
+      other.bakedPrompt == bakedPrompt;
+
+  @override
+  int get hashCode => Object.hash(DesignedAnchorBacking, voiceId, bakedPrompt);
+
+  @override
+  String toString() => 'DesignedAnchorBacking($voiceId, $bakedPrompt)';
+}
+
 /// A role id identifies a saved preset. A source id identifies the actual speaker.
 class VoiceStyle {
   const VoiceStyle({
@@ -19,6 +152,9 @@ class VoiceStyle {
   final String source;
   final bool custom;
   final bool designed;
+
+  RoleBacking get backing =>
+      RoleBacking.fromRaw(source: source, designed: designed, prompt: prompt);
 }
 
 /// Voice or role metadata sourced from the active TTS engine.
@@ -69,6 +205,9 @@ class VoiceItem {
   final VoiceStyle? style;
 
   bool get isPlaceholder => voiceId.isEmpty;
+
+  /// Algebraic backing for role presets, or `null` for plain engine voices.
+  RoleBacking? get roleBacking => style?.backing;
 
   /// Actual speaker ID sent to native synthesis. Empty string lets the active
   /// native model resolve its own default speaker without hardcoding a model ID

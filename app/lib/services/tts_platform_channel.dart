@@ -10,6 +10,7 @@ import '../models/model_guide_info.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
+import 'bellbird_channels.dart';
 
 /// Fast, model-agnostic local startup snapshot read without blocking on native
 /// engine initialization (`initLock`). Never caches hardware acceleration (`htpActive`).
@@ -96,9 +97,9 @@ abstract class VoicePlatformBridge {
 class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   AndroidVoicePlatformBridge();
 
-  static const MethodChannel _channel = MethodChannel('io.bellbird.tts/tts');
+  static const MethodChannel _channel = MethodChannel(BellbirdChannels.tts);
   static const EventChannel _eventChannel = EventChannel(
-    'io.bellbird.tts/preview_events',
+    BellbirdChannels.previewEvents,
   );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
