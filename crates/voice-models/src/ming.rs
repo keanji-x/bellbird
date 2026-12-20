@@ -40,9 +40,21 @@ impl AcousticStep {
         noise: Latent,
         cancel: &CancelToken,
     ) -> Result<(Latent, Hidden), TtsError> {
+        let z = self.advance_flow(condition, previous, noise, cancel)?;
+        let embedding = self.advance_feedback(&z, cancel)?;
+        Ok((z, embedding))
+    }
+
+    /// Run only the 3-step linear Euler DiT flow without feedback projection.
+    pub fn advance_flow(
+        &self,
+        condition: &Hidden,
+        previous: &Latent,
+        noise: Latent,
+        cancel: &CancelToken,
+    ) -> Result<Latent, TtsError> {
         let mut z = noise;
         let mut velocity = [0.; 64];
-        let mut embedding = [0.; 896];
         let shape = [1, 1, 64, 0];
         for step in 0..3 {
             let t = step as f32 / 3.;
@@ -67,9 +79,19 @@ impl AcousticStep {
                 }
             }
         }
+        Ok(z)
+    }
+
+    /// Project a generated acoustic latent back into the LM hidden space for the next step.
+    pub fn advance_feedback(
+        &self,
+        latent: &Latent,
+        cancel: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        let mut embedding = [0.; 896];
         self.feedback.run_guarded(
             "ming.feedback",
-            &[TensorIn::new(c"latent", &z, 3, shape)],
+            &[TensorIn::new(c"latent", latent, 3, [1, 1, 64, 0])],
             &mut [TensorOut::new(
                 c"embedding",
                 &mut embedding,
@@ -79,7 +101,7 @@ impl AcousticStep {
             &self.params,
             cancel,
         )?;
-        Ok((z, embedding))
+        Ok(embedding)
     }
 }
 

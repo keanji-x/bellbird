@@ -12,15 +12,26 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{atomic::AtomicU8, mpsc, Mutex},
+    time::{Duration, Instant},
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
-use voice_hal::{f32_to_pcm16_le, ClusterRole, ClusterThreadPool, DeviceProfile, SonicTimeScaler};
+use voice_hal::{
+    adpf::AdpfHintSession, f32_to_pcm16_le, ClusterRole, ClusterThreadPool, SonicTimeScaler,
+};
 use voice_nn::{resample::StreamingResampler, CpuBackend, SplitMix64};
 use voice_runtime::{
     profile::Stage,
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
     *,
 };
+
+/// Maximum steady-state Perf-cluster threads for the 24-layer B=1 dense backbone.
+const MING_LM_MAX_THREADS: usize = 6;
+/// Intra-step spin window (~120–200 µs) keeping workers lock-free across layer barriers
+/// while still parking cleanly during the ~20 ms NPU acoustic phase.
+const MING_INTRA_STEP_SPIN_ITERS: usize = 60_000;
+/// ADPF per-step CPU target duration to keep the Perf cluster clocked up between NPU calls.
+const MING_ADPF_STEP_TARGET: Duration = Duration::from_millis(8);
 
 self_cell::self_cell!(
     struct CpuWeights {
@@ -40,7 +51,7 @@ pub struct MingPipeline {
     weights: Arc<CpuWeights>,
     backend: PluginAccelBackend,
     graphs: PathBuf,
-    profile: DeviceProfile,
+    pool: Arc<ClusterThreadPool>,
     thermal: Arc<AtomicU8>,
     hint: PerfHint,
     resident: Mutex<Option<Arc<Resident>>>,
@@ -73,11 +84,17 @@ impl ModelFactory for MingFactory {
         }
         let (backend, graphs) =
             PluginAccelBackend::required(&req.device.npu, &req.config.accel, req.cache_dir, "qnn")?;
+        let pool = ClusterThreadPool::for_role(
+            req.device,
+            ClusterRole::PerfSteady,
+            Some(MING_LM_MAX_THREADS),
+        );
+        pool.set_spin_iters(MING_INTRA_STEP_SPIN_ITERS);
         let model = MingPipeline {
             weights: Arc::new(CpuWeights::try_new(pkg, |p| Backbone::load(p))?),
             backend,
             graphs,
-            profile: req.device.clone(),
+            pool: Arc::new(pool),
             thermal: req.thermal.clone(),
             hint: req.config.accel.initial_perf_hint,
             resident: Mutex::new(None),
@@ -200,7 +217,7 @@ impl VoicePipeline for MingPipeline {
             .clone()
             .ok_or_else(|| TtsError::Internal("parked Ming model".into()))?;
         let weights = self.weights.clone();
-        let profile = self.profile.clone();
+        let pool = self.pool.clone();
         let rate = self.rate;
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
         let tx = StreamSender::new(tx, rate)?;
@@ -211,8 +228,11 @@ impl VoicePipeline for MingPipeline {
             .spawn(move || {
                 let _permit = permit;
                 let run = || -> Result<(), TtsError> {
-                    let pool =
-                        ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
+                    let _ = pool.pin_caller_slot();
+                    let adpf = AdpfHintSession::try_new(
+                        &pool.worker_tids_with_caller(),
+                        MING_ADPF_STEP_TARGET,
+                    );
                     let cpu = CpuBackend::pool_only(&pool);
                     let sonic = SonicTimeScaler::new(rate as usize);
                     let mut resampler = StreamingResampler::new(44100, rate);
@@ -225,6 +245,7 @@ impl VoicePipeline for MingPipeline {
                     let lm = weights.borrow_dependent();
                     let mut state = State::default();
                     let mut rng = SplitMix64::new(1234);
+                    let clamped_rate = req.clamped_rate();
                     for piece in split_with_ranges_budget(req.text.trim(), READING_BUDGET) {
                         if token.is_cancelled() {
                             return Err(TtsError::Cancelled);
@@ -235,12 +256,13 @@ impl VoicePipeline for MingPipeline {
                             &mut state,
                             &piece.spoken,
                             &mut rng,
+                            adpf.as_ref(),
                             &token,
                         )?;
                         wave.reset();
                         let samples = wave.decode(&frames, frames.len(), &pool, &token)?;
                         let pcm = resampler.convert(&samples, true);
-                        let scaled = sonic.process(&pcm, req.clamped_rate());
+                        let scaled = sonic.process(&pcm, clamped_rate);
                         let mut bytes = vec![0; scaled.len() * 2];
                         f32_to_pcm16_le(&scaled, &mut bytes);
                         tx.send(StreamItem::PcmBytes(bytes), &token)?;
@@ -259,6 +281,7 @@ impl VoicePipeline for MingPipeline {
 }
 
 impl Resident {
+    #[allow(clippy::too_many_arguments)]
     fn generate(
         &self,
         lm: &Backbone<'_>,
@@ -266,6 +289,7 @@ impl Resident {
         state: &mut State,
         text: &str,
         rng: &mut SplitMix64,
+        adpf: Option<&AdpfHintSession>,
         token: &CancelToken,
     ) -> Result<Vec<Latent>, TtsError> {
         let prompt = lm.prompt(text)?;
@@ -291,7 +315,7 @@ impl Resident {
                 pair[0] = (r * c) as f32;
                 pair[1] = (r * s) as f32;
             }
-            let (z, next) = self.step.advance(&cond, &prev, noise, token)?;
+            let z = self.step.advance_flow(&cond, &prev, noise, token)?;
             frames.push(z);
             if stop && i > 3 {
                 break;
@@ -299,8 +323,13 @@ impl Resident {
             if i == 639 {
                 return Err(TtsError::Internal("Ming stop not reached".into()));
             }
+            let next = self.step.advance_feedback(&z, token)?;
             prev = z;
+            let step_start = Instant::now();
             hidden = lm.step(cpu, state, next, token)?;
+            if let Some(session) = adpf {
+                session.report_actual(step_start.elapsed());
+            }
         }
         Ok(frames)
     }

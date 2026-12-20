@@ -19,6 +19,17 @@ pub fn gqa_attend_single(
     scores: &mut [f32],
     o_tok: &mut [f32],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    if head_dim == 64 && kv_len > 0 {
+        // SAFETY: NEON is mandatory on AArch64; slice bounds are verified inside helper.
+        unsafe {
+            gqa_attend_single_d64_neon(
+                q_tok, k_seq, v_seq, kv_len, num_heads, group_size, kv_dim, scale, scores, o_tok,
+            );
+        }
+        return;
+    }
+
     for head in 0..num_heads {
         let kv_h = head / group_size;
         let q_h = &q_tok[head * head_dim..(head + 1) * head_dim];
@@ -53,6 +64,110 @@ pub fn gqa_attend_single(
             for d in 0..head_dim {
                 o_h[d] += w * v_h[d];
             }
+        }
+    }
+}
+
+/// AArch64 NEON fast path for `head_dim == 64`: keeps the 64-dim query and output accumulators
+/// resident in 16 NEON registers across the sequence scan and uses 4-wide NEON `exp` for softmax.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gqa_attend_single_d64_neon(
+    q_tok: &[f32],
+    k_seq: &[f32],
+    v_seq: &[f32],
+    kv_len: usize,
+    num_heads: usize,
+    group_size: usize,
+    kv_dim: usize,
+    scale: f32,
+    scores: &mut [f32],
+    o_tok: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    assert!(scores.len() >= kv_len);
+    assert!(q_tok.len() >= num_heads * 64);
+    assert!(o_tok.len() >= num_heads * 64);
+    let max_kv_h = num_heads.saturating_sub(1) / group_size;
+    let needed_kv = (kv_len - 1) * kv_dim + (max_kv_h + 1) * 64;
+    assert!(k_seq.len() >= needed_kv && v_seq.len() >= needed_kv);
+
+    let pk_base = k_seq.as_ptr();
+    let pv_base = v_seq.as_ptr();
+    let ps = scores.as_mut_ptr();
+
+    for head in 0..num_heads {
+        let kv_h = head / group_size;
+        let kv_off = kv_h * 64;
+        let pq = q_tok.as_ptr().add(head * 64);
+        let q: [float32x4_t; 16] = [
+            vld1q_f32(pq),
+            vld1q_f32(pq.add(4)),
+            vld1q_f32(pq.add(8)),
+            vld1q_f32(pq.add(12)),
+            vld1q_f32(pq.add(16)),
+            vld1q_f32(pq.add(20)),
+            vld1q_f32(pq.add(24)),
+            vld1q_f32(pq.add(28)),
+            vld1q_f32(pq.add(32)),
+            vld1q_f32(pq.add(36)),
+            vld1q_f32(pq.add(40)),
+            vld1q_f32(pq.add(44)),
+            vld1q_f32(pq.add(48)),
+            vld1q_f32(pq.add(52)),
+            vld1q_f32(pq.add(56)),
+            vld1q_f32(pq.add(60)),
+        ];
+
+        let mut pk = pk_base.add(kv_off);
+        for t in 0..kv_len {
+            let mut s0 = vmulq_f32(q[0], vld1q_f32(pk));
+            let mut s1 = vmulq_f32(q[1], vld1q_f32(pk.add(4)));
+            let mut s2 = vmulq_f32(q[2], vld1q_f32(pk.add(8)));
+            let mut s3 = vmulq_f32(q[3], vld1q_f32(pk.add(12)));
+            s0 = vfmaq_f32(s0, q[4], vld1q_f32(pk.add(16)));
+            s1 = vfmaq_f32(s1, q[5], vld1q_f32(pk.add(20)));
+            s2 = vfmaq_f32(s2, q[6], vld1q_f32(pk.add(24)));
+            s3 = vfmaq_f32(s3, q[7], vld1q_f32(pk.add(28)));
+            s0 = vfmaq_f32(s0, q[8], vld1q_f32(pk.add(32)));
+            s1 = vfmaq_f32(s1, q[9], vld1q_f32(pk.add(36)));
+            s2 = vfmaq_f32(s2, q[10], vld1q_f32(pk.add(40)));
+            s3 = vfmaq_f32(s3, q[11], vld1q_f32(pk.add(44)));
+            s0 = vfmaq_f32(s0, q[12], vld1q_f32(pk.add(48)));
+            s1 = vfmaq_f32(s1, q[13], vld1q_f32(pk.add(52)));
+            s2 = vfmaq_f32(s2, q[14], vld1q_f32(pk.add(56)));
+            s3 = vfmaq_f32(s3, q[15], vld1q_f32(pk.add(60)));
+            *ps.add(t) = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))) * scale;
+            pk = pk.add(kv_dim);
+        }
+
+        voice_hal::ops::softmax_inplace(&mut scores[..kv_len]);
+
+        let mut o = [vdupq_n_f32(0.0); 16];
+        let mut pv = pv_base.add(kv_off);
+        for ti in 0..kv_len {
+            let w = *ps.add(ti);
+            o[0] = vfmaq_n_f32(o[0], vld1q_f32(pv), w);
+            o[1] = vfmaq_n_f32(o[1], vld1q_f32(pv.add(4)), w);
+            o[2] = vfmaq_n_f32(o[2], vld1q_f32(pv.add(8)), w);
+            o[3] = vfmaq_n_f32(o[3], vld1q_f32(pv.add(12)), w);
+            o[4] = vfmaq_n_f32(o[4], vld1q_f32(pv.add(16)), w);
+            o[5] = vfmaq_n_f32(o[5], vld1q_f32(pv.add(20)), w);
+            o[6] = vfmaq_n_f32(o[6], vld1q_f32(pv.add(24)), w);
+            o[7] = vfmaq_n_f32(o[7], vld1q_f32(pv.add(28)), w);
+            o[8] = vfmaq_n_f32(o[8], vld1q_f32(pv.add(32)), w);
+            o[9] = vfmaq_n_f32(o[9], vld1q_f32(pv.add(36)), w);
+            o[10] = vfmaq_n_f32(o[10], vld1q_f32(pv.add(40)), w);
+            o[11] = vfmaq_n_f32(o[11], vld1q_f32(pv.add(44)), w);
+            o[12] = vfmaq_n_f32(o[12], vld1q_f32(pv.add(48)), w);
+            o[13] = vfmaq_n_f32(o[13], vld1q_f32(pv.add(52)), w);
+            o[14] = vfmaq_n_f32(o[14], vld1q_f32(pv.add(56)), w);
+            o[15] = vfmaq_n_f32(o[15], vld1q_f32(pv.add(60)), w);
+            pv = pv.add(kv_dim);
+        }
+        let po = o_tok.as_mut_ptr().add(head * 64);
+        for (j, reg) in o.iter().enumerate() {
+            vst1q_f32(po.add(j * 4), *reg);
         }
     }
 }

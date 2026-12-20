@@ -4,7 +4,7 @@ use voice_hal::arena::StaticArena;
 use voice_hal::kleidiai::{KleidiCpuBackend, RepackedQ4View};
 use voice_hal::ops::{
     matmul_q8_g32_prequant, matmul_q8_g32_view, quantize_lhs_q8_g32, rmsnorm_batch,
-    rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul, Q8LhsScratch,
+    rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul_parallel, Q8LhsScratch,
 };
 use voice_hal::quant::CanonicalQ8G32View;
 use voice_hal::row_q8::RowQ8;
@@ -160,7 +160,7 @@ impl ComputeBackend for CpuBackend<'_> {
 
     #[inline]
     fn silu_mul(&self, gate: &[f32], up: &[f32], out: &mut [f32]) {
-        silu_mul(gate, up, out);
+        silu_mul_parallel(self.pool, gate, up, out);
     }
 
     #[inline]

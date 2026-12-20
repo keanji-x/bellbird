@@ -34,7 +34,7 @@ PYTHONPATH="tools/qtts-packer:$UPSTREAM" python tools/ming-export/pack.py \
 python tools/ming-export/frame.py "$FLOW" "$OUT/src" >"$OUT/frame.fp"
 python tools/ming-export/wave.py "$WAVE" "$OUT/src"
 python tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
-    --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 1 \
+    --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
     --subgraphs ming.dit ming.feedback ming.wave{0..5}
 cargo build --release --target aarch64-linux-android -p voice-models --example ming_read
@@ -84,7 +84,7 @@ output directory and deploy the complete resulting manifest and its files.
 PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python tools/ming-export/prefill.py \
     "$WEIGHTS" "$OUT/src"
 python tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
-    --in-dir "$OUT/src" --out-dir "$OUT/with-prefill" --opt-mode 1 \
+    --in-dir "$OUT/src" --out-dir "$OUT/with-prefill" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
     --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5}
 ```

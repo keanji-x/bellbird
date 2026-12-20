@@ -34,6 +34,95 @@ impl Wave {
             fft: InverseStft::new(3528, 882),
         })
     }
+
+    /// Run `fc1`, linear upsampling, and all 6 NPU AudioVAE stages to produce the raw STFT
+    /// log-magnitude/phase spectrum `[frames * 4, 3530]`.
+    fn decode_spectrum(
+        &self,
+        input: &[Latent],
+        pool: &ClusterThreadPool,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f32>, TtsError> {
+        if input.is_empty() || input.len() > 640 {
+            return Err(TtsError::InvalidArgument("Ming frame count".into()));
+        }
+        let mut features = vec![[0.; 896]; input.len()];
+        let weight_rows = self.weight.as_chunks::<64>().0;
+        pool.parallel_chunks_mut(&mut features, 4, |chunk_idx, chunk| {
+            let first_t = chunk_idx * 4;
+            for (local_t, row) in chunk.iter_mut().enumerate() {
+                let v = &input[first_t + local_t];
+                for ((y, w), b) in row.iter_mut().zip(weight_rows).zip(&self.bias) {
+                    *y = w.iter().zip(v).fold(*b, |sum, (w, x)| sum + w * x);
+                }
+            }
+        });
+        let mut done: usize = 0;
+        let mut spec = Vec::with_capacity(input.len() * 4 * BINS);
+        let mut x = vec![0.; HOPS * 896];
+        let mut mid = vec![0.; HOPS * 896];
+        let mut y = vec![0.; HOPS * BINS];
+        while done < input.len() {
+            let start = done.saturating_sub(24);
+            let max_frame = (input.len() - 1) as f32;
+            pool.parallel_chunks_mut(&mut x, 896 * 8, |chunk_idx, sub| {
+                let first_j = chunk_idx * 8;
+                for (local_j, row) in sub.as_chunks_mut::<896>().0.iter_mut().enumerate() {
+                    let j = first_j + local_j;
+                    let t = (start as f32 + (j as f32 + 0.5) * 0.25 - 0.5).clamp(0., max_frame);
+                    let left = t as usize;
+                    let right = (left + 1).min(input.len() - 1);
+                    let beta = t - left as f32;
+                    let one_minus_beta = 1. - beta;
+                    let fl = &features[left];
+                    let fr = &features[right];
+                    for i in 0..896 {
+                        row[i] = one_minus_beta * fl[i] + beta * fr[i];
+                    }
+                }
+            });
+            for (i, stage) in self.stages.iter().enumerate() {
+                if i < 5 {
+                    stage.run_guarded(
+                        "ming.wave",
+                        &[TensorIn::new(c"input", &x, 2, [160, 896, 0, 0])],
+                        &mut [TensorOut::new(c"output", &mut mid, 2, [160, 896, 0, 0])],
+                        &self.params,
+                        cancel,
+                    )?;
+                    std::mem::swap(&mut x, &mut mid);
+                } else {
+                    stage.run_guarded(
+                        "ming.wave",
+                        &[TensorIn::new(c"input", &x, 2, [160, 896, 0, 0])],
+                        &mut [TensorOut::new(
+                            c"output",
+                            &mut y,
+                            2,
+                            [160, BINS as u32, 0, 0],
+                        )],
+                        &self.params,
+                        cancel,
+                    )?;
+                }
+            }
+            let end = (start + 40).min(input.len());
+            spec.extend_from_slice(&y[(done - start) * 4 * BINS..(end - start) * 4 * BINS]);
+            done = end;
+        }
+        Ok(spec)
+    }
+
+    /// Reconstruct 44.1 kHz mono PCM from a spectrum produced by [`Self::decode_spectrum`].
+    fn spectrum_to_pcm(
+        &self,
+        spec: &[f32],
+        pool: &ClusterThreadPool,
+    ) -> Result<Vec<f32>, TtsError> {
+        self.fft
+            .decode_parallel(pool, spec, 100.)
+            .ok_or_else(|| TtsError::Internal("invalid Ming spectrum".into()))
+    }
 }
 
 /// One independent acoustic fragment per decode. Keep the 24-frame context
@@ -47,63 +136,10 @@ impl StreamingDecoder<[Latent]> for Fragment {
     fn decode(
         &mut self,
         input: &[Latent],
-        _: &ClusterThreadPool,
+        pool: &ClusterThreadPool,
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError> {
-        let wave = &self.0;
-        if input.is_empty() || input.len() > 640 {
-            return Err(TtsError::InvalidArgument("Ming frame count".into()));
-        }
-        let mut features = vec![[0.; 896]; input.len()];
-        for (v, row) in input.iter().zip(&mut features) {
-            for ((y, w), b) in row
-                .iter_mut()
-                .zip(wave.weight.as_chunks::<64>().0)
-                .zip(&wave.bias)
-            {
-                *y = w.iter().zip(v).fold(*b, |sum, (w, x)| sum + w * x);
-            }
-        }
-        let mut done: usize = 0;
-        let mut spec = Vec::with_capacity(input.len() * 4 * BINS);
-        let mut x = vec![0.; HOPS * 896];
-        let mut y = vec![0.; HOPS * BINS];
-        while done < input.len() {
-            let start = done.saturating_sub(24);
-            for (j, row) in x.as_chunks_mut::<896>().0.iter_mut().enumerate() {
-                let t = (start as f32 + (j as f32 + 0.5) * 0.25 - 0.5)
-                    .clamp(0., (input.len() - 1) as f32);
-                let left = t as usize;
-                let right = (left + 1).min(input.len() - 1);
-                let beta = t - left as f32;
-                for (i, val) in row.iter_mut().enumerate() {
-                    *val = (1. - beta) * features[left][i] + beta * features[right][i];
-                }
-            }
-            for (i, stage) in wave.stages.iter().enumerate() {
-                let width = if i == 5 { BINS } else { 896 };
-                stage.run_guarded(
-                    "ming.wave",
-                    &[TensorIn::new(c"input", &x, 2, [160, 896, 0, 0])],
-                    &mut [TensorOut::new(
-                        c"output",
-                        &mut y[..HOPS * width],
-                        2,
-                        [160, width as u32, 0, 0],
-                    )],
-                    &wave.params,
-                    cancel,
-                )?;
-                if width == 896 {
-                    x.copy_from_slice(&y[..HOPS * 896]);
-                }
-            }
-            let end = (start + 40).min(input.len());
-            spec.extend_from_slice(&y[(done - start) * 4 * BINS..(end - start) * 4 * BINS]);
-            done = end;
-        }
-        wave.fft
-            .decode(&spec, 100.)
-            .ok_or_else(|| TtsError::Internal("invalid Ming spectrum".into()))
+        let spec = self.0.decode_spectrum(input, pool, cancel)?;
+        self.0.spectrum_to_pcm(&spec, pool)
     }
 }
