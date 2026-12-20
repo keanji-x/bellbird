@@ -60,7 +60,6 @@ Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value
 - Channels use `stable` (or `archive` for retired pre-`v0.4.0` records) and optional `preview` (`-rc.N` prereleases only). Each channel contains only `core_qcom` (plus `detect` in `stable`/`archive`); legacy `model_vNN` assets and `frozen` arrays are rejected.
 - `devices` maps [registry IDs](../crates/voice-hal/soc_registry.toml) (grouped via `also` only when the same route applies). Only Qualcomm native-`W4A16`, non-`detect_only` entries may be marked supported; set `unsupported: true` for `v69` and non-Qualcomm routes (such as `mt6991`).
 - Set `device.verified: true` only for confirmed project hardware tests backed by a `verified` registry entry. A community `device.issue` without `verified` renders as a community report.
-- Maintain phone-search aliases in [`build/phones.json`](../build/phones.json) with icons under `site/icons/`.
 - Provide concise bilingual summaries in `notes` for every active tag, plus `preview_warning` for shared `-rc.N` caveats and `scope` for the support-range summary.
 
 ### 4. Review, patch GitHub Release notes, and deploy site
