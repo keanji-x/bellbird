@@ -42,6 +42,7 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "supported": true,
+      "modelPublished": false,
       "unsupported": false,
       "unsupportedReason": "",
       "verifiedDevice": true,
@@ -60,6 +61,7 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "supported": true,
+      "modelPublished": false,
       "unsupported": false,
       "unsupportedReason": "",
       "verifiedDevice": false,
@@ -77,6 +79,7 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "supported": true,
+      "modelPublished": false,
       "unsupported": false,
       "unsupportedReason": "",
       "verifiedDevice": false,
@@ -94,6 +97,7 @@ const RELEASES = {
       ],
       "core": "core_qcom",
       "supported": true,
+      "modelPublished": false,
       "unsupported": false,
       "unsupportedReason": "",
       "verifiedDevice": false,
@@ -111,6 +115,7 @@ const RELEASES = {
       ],
       "core": null,
       "supported": false,
+      "modelPublished": false,
       "unsupported": true,
       "unsupportedReason": "mediatek_npu_closed",
       "verifiedDevice": false,
@@ -129,6 +134,7 @@ const RELEASES = {
       ],
       "core": null,
       "supported": false,
+      "modelPublished": false,
       "unsupported": true,
       "unsupportedReason": "v69_no_w4a16",
       "verifiedDevice": false,
@@ -311,5 +317,6 @@ const RELEASES = {
       ]
     }
   },
+  "coreReady": false,
   "unverified": true
 };

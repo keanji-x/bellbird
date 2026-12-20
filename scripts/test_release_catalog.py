@@ -18,11 +18,50 @@ from release_catalog import (
 
 @pytest.fixture
 def manifest():
-    # Exercise future stable releases independently of the live preview-only setup.
-    data = json.loads(MANIFEST.read_text())
-    if "archive" in data:
-        data["stable"] = data.pop("archive")
-    return data
+    # Self-contained fixture independent of live release-manifest channel layout.
+    return {
+        "downloads": "preview",
+        "stable": {
+            "core_qcom": {
+                "tag": "v0.2.2",
+                "file": "bellbird-v0.2.2-qcom-arm64.apk",
+                "bytes": 44436632,
+                "sha256": "a" * 64,
+            },
+            "detect": {
+                "tag": "detect-v0.2.0",
+                "file": "Bellbird-Detect.apk",
+                "bytes": 2681611,
+                "sha256": "b" * 64,
+            },
+        },
+        "preview": {
+            "core_qcom": {
+                "tag": "v0.3.0-rc.2",
+                "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+                "bytes": 44535660,
+                "sha256": "c" * 64,
+            },
+        },
+        "devices": [
+            {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
+            {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8850"},
+            {"soc": "sm8550"},
+            {"soc": "mt6991", "unsupported": True},
+            {"soc": "sm8475", "also": ["sm8450"], "unsupported": True},
+        ],
+        "notes": {
+            "v0.2.2": "Stable core summary.",
+            "detect-v0.2.0": "Detect summary.",
+            "v0.3.0-rc.2": "Preview core summary.",
+        },
+        "preview_warning": "Preview warning.",
+        "scope": {
+            "zh": "支持高通骁龙原生 W4A16 芯片。",
+            "en": "Supports Qualcomm Snapdragon chips with native W4A16.",
+        },
+    }
 
 
 def test_preview_only(manifest):
@@ -44,8 +83,41 @@ def test_preview_only(manifest):
 @pytest.mark.parametrize("choice", ["stable", "preview"])
 def test_routes(manifest, choice):
     manifest["downloads"] = choice
-    public, channels = catalog(manifest)
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    models_doc = {
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-20",
+        "models": [
+            {
+                "id": "voxcpm2",
+                "name": "VoxCPM2 2.0B",
+                "sizeBytes": 1681376732,
+                "capabilities": ["tts"],
+                "status": "available",
+                "targets": {
+                    "v79": {
+                        "version": "model-v4",
+                        "fileName": "bellbird-voxcpm2-v79.bbpack",
+                        "sizeBytes": 1681376732,
+                        "sha256": "a" * 64,
+                        "minAppVersionCode": 40099,
+                        "cnPath": "releases/model-v4/bellbird-voxcpm2-v79.bbpack",
+                        "intlUrl": "",
+                    }
+                },
+            }
+        ],
+    }
+    public, channels = catalog(manifest, models_doc=models_doc)
     selected = channels[choice]
+    assert public["coreReady"] is True
+    assert public["chips"]["v79"]["modelPublished"] is True
+    assert public["chips"]["v73"]["modelPublished"] is False
     for lang in ("zh", "en"):
         text = table(public, lang)
         assert text.count(GUIDE) == 1
@@ -63,6 +135,23 @@ def test_routes(manifest, choice):
         assert "ModelPack" not in text
         assert "issues/17" not in text
         assert text.count(".apk)") == 1
+
+
+def test_pre_v0_4_0_core_is_not_marked_bbpack_ready(manifest):
+    public, _ = catalog(manifest)
+    assert public["coreReady"] is False
+    assert all(not chip["modelPublished"] for chip in public["chips"].values())
+    for lang in ("zh", "en"):
+        text = table(public, lang)
+        assert "v0.3.0-rc.2" not in text
+        assert "v0.4.0" in text
+
+
+def test_non_w4a16_v69_cannot_be_marked_supported(manifest):
+    v69_row = next(r for r in manifest["devices"] if r["soc"] == "sm8475")
+    v69_row["unsupported"] = False
+    with pytest.raises(ValueError, match="Non-W4A16"):
+        catalog(manifest)
 
 
 def test_duplicate_route(manifest):
@@ -454,6 +543,12 @@ def test_validate_models_catalog_enforces_client_parser_parity(manifest, tmp_pat
     # Duplicate JSON keys (rejected by Kotlin StrictManifestJsonParser) MUST fail.
     write_pair('{"schemaVersion":1,"schemaVersion":1,"updatedAt":"2026-12-20","models":[]}')
     with pytest.raises(ValueError, match="Duplicate JSON key"):
+        validate_models_catalog(manifest, site_models, asset_models)
+
+    # Excessively nested JSON (> 32 levels, matching Kotlin StrictManifestJsonParser) MUST fail.
+    nested = "[" * 33 + "]" * 33
+    write_pair(nested)
+    with pytest.raises(ValueError, match="nesting depth"):
         validate_models_catalog(manifest, site_models, asset_models)
 
     # Oversized JSON (> 256 KiB) MUST fail.

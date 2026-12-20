@@ -12,12 +12,6 @@ const CHIP_ALIASES = new Map([
   ["sd8gen2", "v73"],
   ["8gen2", "v73"],
   ["sm8550", "v73"],
-  ["8sgen3", "v73"],
-  ["8sgen4", "v73"],
-  ["7+gen3", "v73"],
-  ["sm8635", "v73"],
-  ["sm8735", "v73"],
-  ["sm7675", "v73"],
   ["sd8g1", "v69"],
   ["sd8plusgen1", "v69"],
   ["8plusgen1", "v69"],
@@ -32,6 +26,17 @@ const CHIP_ALIASES = new Map([
   ["天玑9400+", "mt6991"],
   ["天玑9400", "mt6991"],
   ["天玑", "mt6991"],
+]);
+const DETECT_ONLY_CHIPS = new Map([
+  ["sm8635", { code: "SM8635", arch: "v73", zh: "骁龙 8s Gen 3", en: "Snapdragon 8s Gen 3" }],
+  ["8sgen3", { code: "SM8635", arch: "v73", zh: "骁龙 8s Gen 3", en: "Snapdragon 8s Gen 3" }],
+  ["sd8sgen3", { code: "SM8635", arch: "v73", zh: "骁龙 8s Gen 3", en: "Snapdragon 8s Gen 3" }],
+  ["sm8735", { code: "SM8735", arch: "v73", zh: "骁龙 8s Gen 4", en: "Snapdragon 8s Gen 4" }],
+  ["8sgen4", { code: "SM8735", arch: "v73", zh: "骁龙 8s Gen 4", en: "Snapdragon 8s Gen 4" }],
+  ["sd8sgen4", { code: "SM8735", arch: "v73", zh: "骁龙 8s Gen 4", en: "Snapdragon 8s Gen 4" }],
+  ["sm7675", { code: "SM7675", arch: "v73", zh: "骁龙 7+ Gen 3", en: "Snapdragon 7+ Gen 3" }],
+  ["7+gen3", { code: "SM7675", arch: "v73", zh: "骁龙 7+ Gen 3", en: "Snapdragon 7+ Gen 3" }],
+  ["sd7+gen3", { code: "SM7675", arch: "v73", zh: "骁龙 7+ Gen 3", en: "Snapdragon 7+ Gen 3" }],
 ]);
 for (const [id, chip] of Object.entries(RELEASES.chips)) {
   CHIP_ALIASES.set(id.toLowerCase(), id);
@@ -64,7 +69,18 @@ function resolveChipAlias(raw) {
   );
 }
 
+function resolveDetectOnlyChip(raw) {
+  const lower = String(raw || "").trim().toLowerCase();
+  if (!lower) return undefined;
+  return (
+    DETECT_ONLY_CHIPS.get(lower) ||
+    DETECT_ONLY_CHIPS.get(lower.replace(/[\s·/-]/g, ""))
+  );
+}
+
 const { assets, chips, phones, mirrors = {} } = RELEASES;
+const coreReady = Boolean(RELEASES.coreReady);
+const releasesUrl = "https://github.com/keanji-x/bellbird/releases";
 const detectUrl =
   assets.detect?.downloadUrl ||
   "https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0";
@@ -220,14 +236,15 @@ const series = Object.entries(phones).flatMap(([brand, group]) =>
     .filter((device) => available(device.arch))
     .map((device) => {
       const { arch, model, variants = [], aliases = [], note } = device;
-      const label =
-        brandName(brand) +
-        " " +
-        (en ? model.replace(" 系列", " series") : model);
+      const enModel = model.replace(" 系列", " series");
+      const label = brandName(brand) + " " + (en ? enModel : model);
+      const modelForms = Array.from(new Set([model, enModel, ...variants]));
       const names = [brand, ...(group.aliases || [])].flatMap((prefix) =>
-        [model, ...variants].map((value) => prefix + " " + value),
+        modelForms.map((value) => prefix + " " + value),
       );
-      const identifiers = [label, ...names, ...aliases].map(norm);
+      const identifiers = Array.from(
+        new Set([label, ...names, ...aliases].map(norm)),
+      );
       return {
         brand,
         arch,
@@ -319,6 +336,32 @@ function showGuidance(reason, arch = null) {
         "guidance-link",
       ),
     );
+  } else if (reason === "detect_only") {
+    const label =
+      arch && typeof arch === "object"
+        ? `${en ? arch.en : arch.zh} · ${arch.code}`
+        : tr("待验证高通芯片", "Qualcomm chipset");
+    titleEl.textContent = tr(
+      "芯片待实机验证（暂未开放下载）",
+      "Chipset awaiting device verification",
+    );
+    bodyEl.textContent = tr(
+      `已识别到 ${label}，但尚未收集实机 soc_id 与 NPU 验收记录，运行时仍按安全策略回退。请运行零权限 Bellbird-Detect.apk 提交设备报告，协助我们尽快开放适配。`,
+      `Recognized ${label}, pending real-device soc_id and NPU verification. Run zero-permission Bellbird-Detect.apk and file a device report to help enable support.`,
+    );
+    scopeEl.textContent = supportedSummary();
+    actionsEl.append(
+      makeActionLink(
+        detectUrl,
+        tr("下载 Bellbird-Detect.apk", "Download Bellbird-Detect.apk"),
+        "btn btn--ghost",
+      ),
+      makeActionLink(
+        ISSUE_URL,
+        tr("提交设备硬件报告 ↗", "File device report ↗"),
+        "guidance-link",
+      ),
+    );
   } else {
     titleEl.textContent = tr(
       "暂未找到匹配的已支持芯片",
@@ -396,13 +439,49 @@ function update(row, syncUrl = true) {
   get("none").hidden = true;
   if (coreFile) {
     hideGuidance();
-    setLink("core", coreFile);
-    get("coreMeta").textContent = `${row.label} · ${coreFile.version}`;
-    get("notes").href = coreFile.releaseUrl;
+    const coreBtn = get("core");
+    const statusNote = get("modelStatusNote");
+    if (coreReady) {
+      coreBtn.classList.remove("btn--disabled");
+      coreBtn.removeAttribute("aria-disabled");
+      setLink("core", coreFile);
+      get("coreMeta").textContent = `${row.label} · ${coreFile.version}`;
+      get("notes").href = coreFile.releaseUrl;
+      if (info.modelPublished) {
+        statusNote.hidden = true;
+        statusNote.textContent = "";
+      } else {
+        statusNote.hidden = false;
+        statusNote.textContent = tr(
+          `该芯片（${id}）已纳入主程序支持范围，对应 .bbpack 模型即将上架，上架后可在应用内直下。`,
+          `This chipset (${id}) is supported by Core; its .bbpack model is being published to mirrors shortly.`,
+        );
+      }
+    } else {
+      coreBtn.classList.add("btn--disabled");
+      coreBtn.setAttribute("aria-disabled", "true");
+      coreBtn.removeAttribute("href");
+      coreBtn.textContent = tr("v0.4.0 即将发布", "v0.4.0 coming soon");
+      get("coreMeta").textContent = tr(
+        `${row.label} · 兼容高通通用主程序（v0.4.0 起支持应用内直下 .bbpack）`,
+        `${row.label} · Compatible with Qualcomm Core (in-app .bbpack starts in v0.4.0)`,
+      );
+      get("notes").href = releasesUrl;
+      statusNote.hidden = false;
+      statusNote.textContent = tr(
+        "新版主程序（v0.4.0）与 .bbpack 模型正在打包上架，发布后可在此一键下载。",
+        "Core v0.4.0 and signed .bbpack models are being packaged for release.",
+      );
+    }
   } else {
-    get("core").removeAttribute("href");
+    const coreBtn = get("core");
+    coreBtn.classList.remove("btn--disabled");
+    coreBtn.removeAttribute("aria-disabled");
+    coreBtn.removeAttribute("href");
     get("coreMeta").textContent = "";
     get("notes").removeAttribute("href");
+    get("modelStatusNote").hidden = true;
+    get("modelStatusNote").textContent = "";
     if (info?.unsupported) {
       showGuidance(info.unsupportedReason || "unsupported", id);
     } else {
@@ -413,8 +492,10 @@ function update(row, syncUrl = true) {
   const url = new URL(location.href);
   url.searchParams.delete("phone");
   url.searchParams.delete("chip");
-  if (coreFile || info?.unsupported)
-    url.searchParams.set(byChip ? "chip" : "phone", byChip ? id : row.name);
+  if (coreFile || info?.unsupported) {
+    if (row?.brand && row?.name) url.searchParams.set("phone", row.name);
+    else if (id) url.searchParams.set("chip", id);
+  }
   if (url.href !== location.href) history.replaceState(null, "", url);
 }
 
@@ -453,6 +534,12 @@ function search(brand) {
   list.replaceChildren();
   closeList();
   if (!options.length && !brand) {
+    const detectChip = resolveDetectOnlyChip(chip.value);
+    if (detectChip) {
+      get("none").hidden = true;
+      showGuidance("detect_only", detectChip);
+      return;
+    }
     const aliasArch = resolveChipAlias(chip.value);
     if (aliasArch && available(aliasArch)) {
       const chipRow = archRows.find((r) => r.arch === aliasArch);
@@ -589,9 +676,14 @@ if (ambiguous) {
   );
 } else if (byChip) {
   const rawChip = (params.get("chip") || "").trim().toLowerCase();
+  const detectChip = resolveDetectOnlyChip(rawChip);
   const arch = resolveChipAlias(rawChip);
   const row = archRows.find((r) => r.arch === arch);
-  if (row) choose(row);
+  if (detectChip) {
+    chip.value = `${en ? detectChip.en : detectChip.zh} · ${detectChip.code}`;
+    update(null, false);
+    showGuidance("detect_only", detectChip);
+  } else if (row) choose(row);
   else if (chips[arch]?.unsupported) {
     chip.value = chipLabel(arch, true);
     update({ arch, label: chipLabel(arch, true) }, false);

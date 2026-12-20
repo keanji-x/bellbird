@@ -1023,7 +1023,7 @@ if (en) {
       "Set Bellbird as your preferred Android TTS engine and choose system TTS in your reader.",
     ].map((text) => Object.assign(document.createElement("li"), { textContent: text })),
   );
-  $("#download small").textContent =
+  $("#sample-origin").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
   $("#download .primary").textContent = "Find your phone ↗";
   $("#download .primary").href = "download.html?lang=en";

@@ -31,6 +31,7 @@ _FORBIDDEN_PERCENT_ESCAPE_RE = re.compile(r"%(00|25|2e|2f|5c)", re.IGNORECASE)
 _MALFORMED_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _CONTROL_OR_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _MAX_CATALOG_JSON_BYTES = 262_144
+_MAX_CATALOG_JSON_DEPTH = 32
 _MAX_URL_LENGTH = 1024
 _MAX_RELATIVE_PATH_LENGTH = 512
 _INT64_MAX = (1 << 63) - 1
@@ -114,6 +115,21 @@ def max_published_core_version_code(data: dict) -> int:
     return highest
 
 
+def _check_json_depth(value: object, depth: int = 0) -> None:
+    if isinstance(value, dict):
+        next_depth = depth + 1
+        if next_depth > _MAX_CATALOG_JSON_DEPTH:
+            raise ValueError(f"JSON nesting depth exceeds {_MAX_CATALOG_JSON_DEPTH}")
+        for child in value.values():
+            _check_json_depth(child, next_depth)
+    elif isinstance(value, list):
+        next_depth = depth + 1
+        if next_depth > _MAX_CATALOG_JSON_DEPTH:
+            raise ValueError(f"JSON nesting depth exceeds {_MAX_CATALOG_JSON_DEPTH}")
+        for child in value:
+            _check_json_depth(child, next_depth)
+
+
 def _loads_strict_json(raw_text: str):
     def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
         obj: dict[str, object] = {}
@@ -126,11 +142,13 @@ def _loads_strict_json(raw_text: str):
     def _reject_constant(val: str) -> None:
         raise ValueError(f"Non-standard JSON constant not allowed: {val!r}")
 
-    return json.loads(
+    parsed = json.loads(
         raw_text,
         object_pairs_hook=_no_duplicate_keys,
         parse_constant=_reject_constant,
     )
+    _check_json_depth(parsed)
+    return parsed
 
 
 def _is_safe_model_filename(name: str) -> bool:
@@ -432,9 +450,32 @@ def phone_choices(brands, routes, chips):
     return result
 
 
-def catalog(data):
+def _published_model_arches(models_doc: dict | None, core_vc: int) -> set[str]:
+    """Return arch keys (e.g. 'v79') that have at least one published downloadable .bbpack target."""
+    if not isinstance(models_doc, dict):
+        return set()
+    published: set[str] = set()
+    for entry in models_doc.get("models", []):
+        if not isinstance(entry, dict) or entry.get("status") != "available":
+            continue
+        targets = entry.get("targets")
+        if not isinstance(targets, dict):
+            continue
+        for arch, target in targets.items():
+            if not isinstance(target, dict):
+                continue
+            has_source = bool(target.get("cnPath")) or bool(target.get("intlUrl"))
+            sha_ok = bool(_SHA256_RE.fullmatch(str(target.get("sha256", ""))))
+            min_vc = target.get("minAppVersionCode", 0)
+            if has_source and sha_ok and isinstance(min_vc, int) and min_vc <= core_vc:
+                published.add(arch)
+    return published
+
+
+def catalog(data, models_doc=None):
     registry = tomllib.loads((ROOT / "crates/voice-hal/soc_registry.toml").read_text())
     socs = {s["id"]: s for s in registry["soc"]}
+    arches = {a["arch"]: a for a in registry["hexagon_arch"]}
     base = "archive" if "archive" in data else "stable"
     if base == "archive" and ("stable" in data or data["downloads"] != "preview"):
         raise ValueError("Archived builds cannot be selected for downloads")
@@ -462,6 +503,12 @@ def catalog(data):
     selected = channels.get(data["downloads"])
     if not selected:
         raise ValueError("Missing download set")
+    selected_core_tag = selected["core_qcom"]["version"]
+    selected_core_vc = derive_version_code_from_tag(selected_core_tag) or 0
+    core_ready = selected_core_vc >= _MIN_ENFORCED_VERSION_CODE
+    if models_doc is None and SITE_MODELS.is_file():
+        models_doc = _loads_strict_json(SITE_MODELS.read_text(encoding="utf-8"))
+    published_arches = _published_model_arches(models_doc, selected_core_vc) if core_ready else set()
     chips = {}
     routes = {}
     for row in data["devices"]:
@@ -478,15 +525,17 @@ def catalog(data):
         unsupported = row.get("unsupported", False)
         if type(unsupported) is not bool:
             raise ValueError(f"Invalid support flag: {key}")
-        supported = (
-            not unsupported
-            and all(s["vendor"] == "qualcomm" and s["status"] != "detect_only" for s in group)
-            and "core_qcom" in selected
-        )
+        native_w4a16 = bool(arch and arches.get(arch, {}).get("native_w4a16", False))
+        if not unsupported and (
+            not native_w4a16
+            or any(s["vendor"] != "qualcomm" or s["status"] == "detect_only" for s in group)
+        ):
+            raise ValueError(f"Non-W4A16 or ineligible chip cannot be marked supported: {key}")
+        supported = not unsupported and "core_qcom" in selected
         if supported:
             unsupported_reason = ""
-        elif arch == 69:
-            unsupported_reason = "v69_no_w4a16"
+        elif arch and not native_w4a16:
+            unsupported_reason = "v69_no_w4a16" if arch == 69 else "no_native_w4a16"
         elif soc["vendor"] == "mediatek":
             unsupported_reason = "mediatek_npu_closed"
         else:
@@ -504,6 +553,7 @@ def catalog(data):
             models=[token for s in group for token in s["model_tokens"]],
             core="core_qcom" if supported else None,
             supported=supported,
+            modelPublished=supported and (key in published_arches),
             unsupported=not supported,
             unsupportedReason=unsupported_reason,
             verifiedDevice=verified,
@@ -522,6 +572,7 @@ def catalog(data):
         chips=chips,
         scope=data["scope"],
         phones=phones,
+        coreReady=core_ready,
         unverified=data["downloads"] == "preview",
     )
     return public, channels
@@ -554,25 +605,32 @@ def table(public, lang):
     zh = lang == "zh"
     core = public["assets"]["core_qcom"]
     mirrors = public["mirrors"]
+    core_ready = bool(public.get("coreReady"))
     guide = f"[{'安装指南' if zh else 'Installation guide'} ↗]({GUIDE}?lang={lang})"
     if zh:
-        first = f"1. **安装 1 个高通多架构主程序 APK。** [下载 {core['size']} APK]({core['downloadUrl']})"
+        first = (
+            f"1. **安装 1 个高通多架构主程序 APK。** [下载 {core['size']} APK]({core['downloadUrl']})"
+            if core_ready
+            else f"1. **安装 1 个高通多架构主程序 APK（`v0.4.0` 即将发布）。** [查看 GitHub Releases ↗]({BASE})"
+        )
         second = (
             f"2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** "
             f"支持 [国内站 ModelScope]({mirrors['cn']})、"
             f"[国际站 Hugging Face]({mirrors['intl']}) 或本地文件夹导入。"
         )
-        header = "| 芯片 | 架构 | 机型记录 | 模型获取 |"
-        delivery = "应用内直下 .bbpack"
+        header = "| 芯片 | 架构 | 机型记录 | 模型状态 |"
     else:
-        first = f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download {core['size']} APK]({core['downloadUrl']})"
+        first = (
+            f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download {core['size']} APK]({core['downloadUrl']})"
+            if core_ready
+            else f"1. **Install 1 Qualcomm multi-arch Core APK (`v0.4.0` coming soon).** [View GitHub Releases ↗]({BASE})"
+        )
         second = (
             f"2. **Open Bellbird and download `.bbpack` in-app.** "
             f"Choose [ModelScope (CN)]({mirrors['cn']}), "
             f"[Hugging Face (Global)]({mirrors['intl']}), or Local Folder."
         )
-        header = "| Chipset | Arch | Device history | Model delivery |"
-        delivery = "In-app .bbpack"
+        header = "| Chipset | Arch | Device history | Model status |"
     lines = [
         public["scope"][lang] + " " + guide, "",
         first,
@@ -583,6 +641,10 @@ def table(public, lang):
     for key, chip in sorted(public["chips"].items(), key=_chip_sort_key, reverse=True):
         if chip["core"]:
             name = chip["nameZh" if zh else "name"]
+            if core_ready and chip.get("modelPublished"):
+                delivery = "应用内直下 .bbpack" if zh else "In-app .bbpack"
+            else:
+                delivery = "即将发布 .bbpack" if zh else ".bbpack coming soon"
             lines.append(f"| {name} | `{key}` | {history(chip, lang)} | {delivery} |")
     legend = "🟢 项目实测　🟡 社区反馈" if zh else "🟢 Project test · 🟡 Community report"
     if public["unverified"]:
@@ -663,8 +725,8 @@ def main():
         active = {"detect": data[base]["detect"]} if base == "archive" else data[base]
         refresh(active, base == "archive", releases, data.get("frozen", []))
         refresh(data.get("preview", {}), True, releases, data.get("frozen", []))
-    public, channels = catalog(data)
-    validate_models_catalog(data)
+    models_doc = validate_models_catalog(data)
+    public, channels = catalog(data, models_doc=models_doc)
     notes = render_notes(data, public, channels)
     outputs = {
         MANIFEST: json.dumps(data, ensure_ascii=False, indent=2) + "\n",
