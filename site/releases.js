@@ -109,7 +109,7 @@ const RELEASES = {
     },
     "mt6991": {
       "name": "Dimensity 9400+",
-      "nameZh": "Dimensity 9400+",
+      "nameZh": "天玑 9400+",
       "models": [
         "MT6991"
       ],

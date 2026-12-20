@@ -605,7 +605,9 @@ details p {
 }
 .row a {
   min-width: 116px;
-  padding: 0 15px;
+  padding: 0 16px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 small {
   display: block;
@@ -657,11 +659,9 @@ small {
   text-underline-offset: 3px;
 }
 #guidance {
-  margin-top: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  margin-top: 2px;
   display: grid;
-  gap: 7px;
+  gap: 8px;
 }
 .guidance-title {
   font-size: 14px;

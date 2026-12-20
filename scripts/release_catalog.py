@@ -548,8 +548,14 @@ def catalog(data, models_doc=None):
             raise ValueError(f"Invalid device record: {key}")
         chips[key] = dict(
             name=" / ".join(s["marketing_name"] for s in group),
-            nameZh=" / ".join("骁龙 8 至尊版" if s["marketing_name"] == "Snapdragon 8 Elite"
-                               else s["marketing_name"].replace("Snapdragon", "骁龙") for s in group),
+            nameZh=" / ".join(
+                "骁龙 8 至尊版"
+                if s["marketing_name"] == "Snapdragon 8 Elite"
+                else s["marketing_name"]
+                .replace("Snapdragon", "骁龙")
+                .replace("Dimensity", "天玑")
+                for s in group
+            ),
             models=[token for s in group for token in s["model_tokens"]],
             core="core_qcom" if supported else None,
             supported=supported,

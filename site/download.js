@@ -425,7 +425,9 @@ function update(row, syncUrl = true) {
     ? tr("适用机型：", "Models · ") +
       row.models.join(en ? ", " : "、") +
       (row.note
-        ? "（" + (en ? row.note.replace("不含", "except") : row.note) + "）"
+        ? en
+          ? " (" + row.note.replace("不含", "except") + ")"
+          : "（" + row.note + "）"
         : "")
     : "";
   get("chipName").textContent = coreFile
