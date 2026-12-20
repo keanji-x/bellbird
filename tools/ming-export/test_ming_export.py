@@ -72,6 +72,16 @@ def test_build_ip_prompt_and_multi_voice_config():
     with pytest.raises(ValueError, match="invalid --voice"):
         pack_mod.parse_voice_spec("bad_spec")
 
+    # Seed bounds must match Rust u64 exactly.
+    assert pack_mod.build_model_config(_FakeTokenizer(), (v1,), seed=0)["seed"] == 0
+    assert (
+        pack_mod.build_model_config(_FakeTokenizer(), (v1,), seed=(1 << 64) - 1)["seed"]
+        == (1 << 64) - 1
+    )
+    for bad_seed in (-1, 1 << 64, True):
+        with pytest.raises(ValueError, match="seed must fit in u64"):
+            pack_mod.build_model_config(_FakeTokenizer(), (v1,), seed=bad_seed)
+
 
 def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     onnx = pytest.importorskip("onnx")

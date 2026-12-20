@@ -141,6 +141,8 @@ def build_model_config(
     seed: int = DEFAULT_SEED,
     language: str = "Chinese",
 ) -> dict:
+    if not isinstance(seed, int) or isinstance(seed, bool) or not (0 <= seed <= (1 << 64) - 1):
+        raise ValueError(f"seed must fit in u64 [0, {(1 << 64) - 1}], got {seed!r}")
     if not voices:
         raise ValueError("at least one voice is required")
     seen: set[str] = set()
@@ -152,7 +154,7 @@ def build_model_config(
         # Preserve legacy single-voice flat format for byte-exact backward compatibility.
         return build_ip_prompt(tokenizer, voices[0].ip_name, language=language)
     return {
-        "seed": int(seed),
+        "seed": seed,
         "prompts": {
             v.voice_id: build_ip_prompt(tokenizer, v.ip_name, language=language)
             for v in voices

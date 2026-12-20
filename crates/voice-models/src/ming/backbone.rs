@@ -41,6 +41,7 @@ fn default_rng_seed() -> u64 {
 }
 
 #[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Prompt {
     prefix: Vec<usize>,
     suffix: Vec<usize>,
@@ -48,14 +49,37 @@ struct Prompt {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(untagged)]
+#[serde(deny_unknown_fields)]
+struct MultiModelConfig {
+    prompts: HashMap<String, Prompt>,
+    #[serde(default = "default_rng_seed")]
+    seed: u64,
+}
+
 enum ModelConfig {
     Multi {
         prompts: HashMap<String, Prompt>,
-        #[serde(default = "default_rng_seed")]
         seed: u64,
     },
     Single(Prompt),
+}
+
+fn parse_model_config(value: &serde_json::Value) -> Result<ModelConfig, TtsError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| TtsError::InvalidModel("Ming model_config must be a JSON object".into()))?;
+    if obj.contains_key("prompts") || obj.contains_key("seed") {
+        let multi: MultiModelConfig = serde_json::from_value(value.clone())
+            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        Ok(ModelConfig::Multi {
+            prompts: multi.prompts,
+            seed: multi.seed,
+        })
+    } else {
+        let single: Prompt = serde_json::from_value(value.clone())
+            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        Ok(ModelConfig::Single(single))
+    }
 }
 
 fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
@@ -154,8 +178,7 @@ impl<'a> Backbone<'a> {
             }
         }
         let default_voice = pkg.metadata.voices[0].voice_id.clone();
-        let config: ModelConfig = serde_json::from_value(pkg.metadata.model_config.clone())
-            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        let config = parse_model_config(&pkg.metadata.model_config)?;
         let (prompts, default_seed) = match config {
             ModelConfig::Single(prompt) => {
                 if pkg.metadata.voices.len() != 1 {
@@ -785,7 +808,7 @@ mod tests {
             "suffix": [4],
             "speaker_pad": 1
         });
-        match serde_json::from_value::<ModelConfig>(single_json).unwrap() {
+        match parse_model_config(&single_json).unwrap() {
             ModelConfig::Single(p) => {
                 assert_eq!(p.prefix, [1, 2, 3]);
                 assert_eq!(p.speaker_pad, 1);
@@ -802,7 +825,7 @@ mod tests {
                 "voice_b": { "prefix": [1, 2, 3], "suffix": [4, 5], "speaker_pad": 2 }
             }
         });
-        match serde_json::from_value::<ModelConfig>(multi_json).unwrap() {
+        match parse_model_config(&multi_json).unwrap() {
             ModelConfig::Multi { prompts, seed } => {
                 assert_eq!(seed, 4242);
                 assert_eq!(prompts.len(), 2);
@@ -811,6 +834,35 @@ mod tests {
                 validate_prompt(&prompts["voice_b"], 10).unwrap();
             }
             ModelConfig::Single(_) => panic!("expected multi-voice prompts"),
+        }
+
+        // Mixed, corrupted, or out-of-range configs must fail closed instead of falling back.
+        for bad in [
+            serde_json::json!({
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 0,
+                "prompts": null,
+                "seed": -1
+            }),
+            serde_json::json!({
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 0,
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0 } }
+            }),
+            serde_json::json!({
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0 } },
+                "seed": -1
+            }),
+            serde_json::json!({
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0, "extra": 1 } }
+            }),
+        ] {
+            assert!(
+                matches!(parse_model_config(&bad), Err(TtsError::InvalidModel(_))),
+                "expected InvalidModel for {bad}"
+            );
         }
     }
 }

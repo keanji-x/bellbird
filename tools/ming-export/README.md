@@ -2,9 +2,10 @@
 
 The hybrid pipeline uses the shared CPU backend for prompt processing and
 autoregressive decoding. It requires a compatible accelerator for three
-linear Euler steps, feedback and six AudioVAE stages. It supports the single
-built-in Mandarin voice `lingxiaorou`. It produces PCM per text fragment.
-It does not advertise custom voices, batch synthesis or style control.
+linear Euler steps, feedback and six AudioVAE stages. It supports one or more
+built-in Mandarin IP voices (default `lingxiaorou`) and streams PCM per 40-frame
+AudioVAE window. It does not advertise custom voices, batch synthesis or style
+control.
 
 ## Build the CPU package and accelerator bundle
 
