@@ -145,6 +145,25 @@ androidComponents {
                 "Variant-resolved packaged accelerator plugin backend IDs",
             ),
         )
+        val defaultBbpackPubKeys = "d80cfa1a9ab709d658684f760ce4f8f6e7af8290a0c9e247fe79762d6385e5ca"
+        val configuredBbpackPubKeys = (project.findProperty("bellbird.bbpackPubKeys") as? String)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: defaultBbpackPubKeys
+        val safeBbpackPubKeys = configuredBbpackPubKeys
+            .split(',')
+            .map { it.trim().lowercase() }
+            .filter { Regex("^[0-9a-f]{64}$").matches(it) }
+            .distinct()
+            .joinToString(",")
+        variant.buildConfigFields?.put(
+            "BBPACK_TRUSTED_PUBLIC_KEYS",
+            com.android.build.api.variant.BuildConfigField(
+                "String",
+                "\"$safeBbpackPubKeys\"",
+                "Comma-separated trusted Ed25519 public key hex strings for .bbpack NPU verification",
+            ),
+        )
 
         // Post-merge verification: register expected backend set & legacy-packaging flag as
         // explicit Gradle task inputs so changing `-Pbellbird.accelBackends` NEVER hits a stale

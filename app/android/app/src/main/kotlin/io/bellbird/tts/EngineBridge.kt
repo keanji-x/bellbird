@@ -11,6 +11,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import kotlin.concurrent.withLock
 
 /**
  * Singleton JNI bridge to the frozen 6-API Rust C-ABI (`libvoice_engine.so` via `libvoice_jni.so`).
@@ -317,6 +318,10 @@ object EngineBridge {
             val packCode: Long? = null,
         ) : ModelSourcePayload()
 
+        data class BbpackPayload(
+            val installed: InstalledBbpack,
+        ) : ModelSourcePayload()
+
         data class DirectoryPayload(
             val filesByName: Map<String, File>,
         ) : ModelSourcePayload()
@@ -473,6 +478,96 @@ object EngineBridge {
         }
     }
 
+    private fun syncAccelFromDirectory(
+        appCtx: Context,
+        bundledBackends: List<String>,
+        packDir: File,
+        accelBackend: String,
+        signedAccelFiles: Map<String, String>,
+        sourceStampSuffix: String,
+        sourceLabel: String,
+    ): File? {
+        val baseInstallStamp = appInstallStamp(appCtx)
+        val fallbackStamp = if (baseInstallStamp.isEmpty()) sourceStampSuffix else "$baseInstallStamp+$sourceStampSuffix"
+        val shouldStage = accelBackend in bundledBackends && signedAccelFiles.isNotEmpty()
+        val verifiedPlan: AccelStampPlan? = if (shouldStage) {
+            BbpackInstaller.resolveSignedBbpackAccelPlan(
+                accelBackend = accelBackend,
+                signedAccelFiles = signedAccelFiles,
+                readManifestBytes = {
+                    val relManifest = "accel/$accelBackend/$ACCEL_BUNDLE_MANIFEST_NAME"
+                    val manifestFile = File(packDir, relManifest)
+                    if (!manifestFile.isFile || BbpackInstaller.hasSymlinkInRelativeChain(packDir, relManifest)) {
+                        null
+                    } else {
+                        try {
+                            manifestFile.inputStream().use { readBoundedBytes(it, MAX_BUNDLE_MANIFEST_BYTES) }
+                        } catch (_: IOException) {
+                            null
+                        }
+                    }
+                },
+                fallbackStamp = fallbackStamp,
+            )
+        } else {
+            null
+        }
+        val manifestMismatch = shouldStage && verifiedPlan == null
+        val backendAssets: Map<String, List<String>> = if (verifiedPlan != null) {
+            // Stage strictly the Ed25519-signed filenames — NEVER re-enumerate on-disk directory.
+            linkedMapOf(accelBackend to signedAccelFiles.keys.sorted())
+        } else {
+            emptyMap()
+        }
+        val stampPlan = verifiedPlan ?: AccelStampPlan(
+            stamp = fallbackStamp,
+            expectedDigestsByBackend = emptyMap(),
+            invalidBackends = if (manifestMismatch) setOf(accelBackend) else emptySet(),
+        )
+
+        val ok = syncAccelAssets(
+            cacheDir = appCtx.cacheDir,
+            currentStamp = stampPlan.stamp,
+            backendAssets = backendAssets,
+            expectedLength = { backend, name ->
+                val rel = "accel/$backend/$name"
+                val f = File(packDir, rel)
+                if (f.isFile && !BbpackInstaller.hasSymlinkInRelativeChain(packDir, rel)) {
+                    f.length()
+                } else {
+                    -1L
+                }
+            },
+            copyAsset = { backend, name, tmp ->
+                val rel = "accel/$backend/$name"
+                val f = File(packDir, rel)
+                if (!f.isFile || BbpackInstaller.hasSymlinkInRelativeChain(packDir, rel)) {
+                    throw IOException("missing or symlinked .bbpack accel file: $backend/$name")
+                }
+                f.inputStream().use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+                }
+            },
+            logInfo = { Log.i(TAG, "[$sourceLabel] $it") },
+            logWarn = { Log.w(TAG, "[$sourceLabel] $it") },
+            expectedDigests = stampPlan.expectedDigestsByBackend,
+            invalidManifestBackends = stampPlan.invalidBackends,
+        )
+        Diagnostics.engine = Diagnostics.engine.copy(accelStage = when {
+            stampPlan.hasInvalidManifest -> Stage.INVALID_MANIFEST
+            !ok -> Stage.FAILED
+            backendAssets.isEmpty() -> Stage.EMPTY
+            stampPlan.expectedDigestsByBackend.keys.containsAll(backendAssets.keys) -> Stage.VERIFIED
+            else -> Stage.STAGED
+        })
+        return try {
+            resolveEffectiveCacheDir(appCtx.cacheDir, ok)
+        } catch (e: IOException) {
+            Log.e(TAG, "Unsafe cache directory state (${e.message}); aborting native init fail-closed")
+            null
+        }
+    }
+
     private fun tryInitFromAssetManager(
         assets: AssetManager,
         assetName: String,
@@ -595,7 +690,29 @@ object EngineBridge {
             )
         }
         val preferredLocal = VoicePreferences.getPreferredLocalModel(appCtx)
-        val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"), preferredLocal)
+        val modelsRoot = File(appCtx.filesDir, "models")
+        val appVersionCode = DeviceModelGuide.appVersionCode(appCtx)
+        val deviceArch = DeviceModelGuide.hardware().hexagonArch
+        val installedBbpacks = BbpackInstaller.listInstalledPacks(
+            modelsDir = modelsRoot,
+            boundaryDir = appCtx.filesDir,
+            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+            currentAppVersionCode = appVersionCode,
+            deviceHexagonArch = deviceArch,
+        )
+        val bbpackSources = installedBbpacks
+            .filter { it.compatible }
+            .map { pack ->
+                ModelSourceBundle<ModelSourcePayload>(
+                    tier = ModelSourceTier.PRIVATE_FILES_DIR,
+                    sourceLabel = "bbpack ${pack.manifest.packId}",
+                    modelNames = listOf(pack.manifest.modelFile),
+                    allowsSourceAccel = pack.allowsSourceAccel,
+                    payload = ModelSourcePayload.BbpackPayload(pack),
+                    sourceKey = pack.sourceKey,
+                )
+            }
+        val privateFiles = listQttsFilesInDir(modelsRoot, preferredLocal)
         val privateSource = ModelSourceBundle<ModelSourcePayload>(
             tier = ModelSourceTier.PRIVATE_FILES_DIR,
             sourceLabel = "local file (filesDir/models)",
@@ -620,6 +737,7 @@ object EngineBridge {
                 trustedPacks = companionSources,
                 privateFilesDir = privateSource,
                 externalFilesDir = externalSource,
+                privateBbpacks = bbpackSources,
             ),
             lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
         )
@@ -645,6 +763,42 @@ object EngineBridge {
         var firstFailure: String? = null
         val outcome = tryInitializeOrderedModelSources(
             sources = orderedSources,
+            wrapSource = { source, block ->
+                // Hold the shared .bbpack read lock across re-verification, prepareSource
+                // (syncAccelFromDirectory), openModel (nativeInitFromPath), and anchor seeding
+                // so concurrent install/delete cannot swap model.qtts or accel/ between discovery
+                // and native open.
+                val bbPayload = source.payload as? ModelSourcePayload.BbpackPayload
+                if (bbPayload != null) {
+                    BbpackInstaller.packStoreLock.readLock().withLock {
+                        val expected = bbPayload.installed
+                        val fresh = BbpackInstaller.verifyInstalledPackDirLocked(
+                            packDir = expected.packDir,
+                            boundaryDir = appCtx.filesDir,
+                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                            currentAppVersionCode = appVersionCode,
+                            deviceHexagonArch = deviceArch,
+                        )
+                        if (fresh == null ||
+                            !fresh.compatible ||
+                            fresh.sourceKey != expected.sourceKey ||
+                            fresh.allowsSourceAccel != expected.allowsSourceAccel ||
+                            fresh.signedAccelFiles != expected.signedAccelFiles ||
+                            fresh.manifest.modelFile != expected.manifest.modelFile
+                        ) {
+                            Log.w(
+                                TAG,
+                                "Skipping stale or modified .bbpack source ${expected.manifest.packId} " +
+                                    "(expected=${expected.sourceKey}, actual=${fresh?.sourceKey})",
+                            )
+                            return@withLock null
+                        }
+                        block()
+                    }
+                } else {
+                    block()
+                }
+            },
             prepareSource = { source ->
                 val packCode = (source.payload as? ModelSourcePayload.AssetPayload)?.packCode
                 Diagnostics.engine = Diagnostics.engine.preparing(source.tier, packCode)
@@ -659,6 +813,28 @@ object EngineBridge {
                             sourceStampSuffix = payload.sourceStampSuffix,
                             sourceLabel = source.sourceLabel,
                         )?.absolutePath
+                    }
+                    is ModelSourcePayload.BbpackPayload -> {
+                        val pack = payload.installed
+                        if (source.allowsSourceAccel && pack.allowsSourceAccel) {
+                            syncAccelFromDirectory(
+                                appCtx = appCtx,
+                                bundledBackends = bundledBackends,
+                                packDir = pack.packDir,
+                                accelBackend = pack.manifest.accelBackend,
+                                signedAccelFiles = pack.signedAccelFiles,
+                                sourceStampSuffix = pack.sourceKey,
+                                sourceLabel = source.sourceLabel,
+                            )?.absolutePath
+                        } else {
+                            syncAccelForSource(
+                                appCtx = appCtx,
+                                bundledBackends = bundledBackends,
+                                sourceAssets = null,
+                                sourceStampSuffix = null,
+                                sourceLabel = source.sourceLabel,
+                            )?.absolutePath
+                        }
                     }
                     is ModelSourcePayload.DirectoryPayload -> {
                         // Filesystem models strictly stage empty accel map (clean stale cache, CPU-only).
@@ -682,6 +858,21 @@ object EngineBridge {
                             sourceLabel = source.sourceLabel,
                             cacheDir = cacheDir,
                         )
+                    }
+                    is ModelSourcePayload.BbpackPayload -> {
+                        val modelFile = payload.installed.modelFileHandle
+                        val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
+                        if (status == STATUS_ERR_INVALID_MODEL) {
+                            Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
+                        }
+                        if (status == STATUS_OK) {
+                            Log.i(TAG, "Bellbird native engine opened from .bbpack: ${modelFile.absolutePath}")
+                            null
+                        } else {
+                            val err = "模型包加载失败（${payload.installed.manifest.packId}，错误码 $status）"
+                            Log.e(TAG, err)
+                            err
+                        }
                     }
                     is ModelSourcePayload.DirectoryPayload -> {
                         val modelFile = payload.filesByName[modelName]
@@ -713,21 +904,30 @@ object EngineBridge {
                 // Sync bundled built-in voice anchors from the winning source (updating changed seeds
                 // and withdrawing stale seeds when switching packs or to a local seedless model),
                 // then reload native voicesDir so L1/L2 state stays consistent.
-                val payload = source.payload
-                if (payload is ModelSourcePayload.AssetPayload) {
-                    seedBundledBuiltinAnchorsFromSource(
-                        assets = payload.assets,
-                        voicesDir = voicesDir,
-                        sourceLabel = source.sourceLabel,
-                    )
-                } else {
-                    seedBundledBuiltinAnchors(
-                        voicesDir = voicesDir,
-                        assetNames = emptyList(),
-                        openAsset = { throw IOException("no bundled assets for local model") },
-                        logInfo = { Log.i(TAG, "[${source.sourceLabel}] $it") },
-                        logWarn = { Log.w(TAG, "[${source.sourceLabel}] $it") },
-                    )
+                when (val payload = source.payload) {
+                    is ModelSourcePayload.AssetPayload -> {
+                        seedBundledBuiltinAnchorsFromSource(
+                            assets = payload.assets,
+                            voicesDir = voicesDir,
+                            sourceLabel = source.sourceLabel,
+                        )
+                    }
+                    is ModelSourcePayload.BbpackPayload -> {
+                        seedBundledBuiltinAnchorsFromDir(
+                            sourceVoicesDir = File(payload.installed.packDir, "voices"),
+                            voicesDir = voicesDir,
+                            sourceLabel = source.sourceLabel,
+                        )
+                    }
+                    is ModelSourcePayload.DirectoryPayload -> {
+                        seedBundledBuiltinAnchors(
+                            voicesDir = voicesDir,
+                            assetNames = emptyList(),
+                            openAsset = { throw IOException("no bundled assets for local model") },
+                            logInfo = { Log.i(TAG, "[${source.sourceLabel}] $it") },
+                            logWarn = { Log.w(TAG, "[${source.sourceLabel}] $it") },
+                        )
+                    }
                 }
                 val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
                 Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
@@ -757,6 +957,42 @@ object EngineBridge {
         lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
         false
+    }
+
+    private fun seedBundledBuiltinAnchorsFromDir(
+        sourceVoicesDir: File,
+        voicesDir: File,
+        sourceLabel: String,
+    ) {
+        val packDir = sourceVoicesDir.parentFile
+        val safeDir = sourceVoicesDir.takeIf { dir ->
+            dir.isDirectory &&
+                if (packDir != null) {
+                    !BbpackInstaller.hasSymlinkInRelativeChain(packDir, dir.name)
+                } else {
+                    !try { Files.isSymbolicLink(dir.toPath()) } catch (_: Exception) { true }
+                }
+        }
+        val names = safeDir?.listFiles()
+            ?.filter { f ->
+                f.isFile && !try { Files.isSymbolicLink(f.toPath()) } catch (_: Exception) { true }
+            }
+            ?.map { it.name }
+            ?.sorted()
+            .orEmpty()
+        seedBundledBuiltinAnchors(
+            voicesDir = voicesDir,
+            assetNames = names,
+            openAsset = { name ->
+                val dir = safeDir ?: throw IOException("missing voices dir")
+                if (BbpackInstaller.hasSymlinkInRelativeChain(dir, name)) {
+                    throw IOException("symlinked voice anchor rejected: $name")
+                }
+                File(dir, name).inputStream()
+            },
+            logInfo = { Log.i(TAG, "[$sourceLabel] $it") },
+            logWarn = { Log.w(TAG, "[$sourceLabel] $it") },
+        )
     }
 
     private fun seedBundledBuiltinAnchorsFromSource(

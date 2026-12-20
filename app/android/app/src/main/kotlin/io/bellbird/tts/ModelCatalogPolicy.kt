@@ -22,8 +22,10 @@ private const val MAX_RELATIVE_PATH_LENGTH = 512
 
 private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 private val SAFE_FILENAME_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+private val SAFE_CATALOG_ID_REGEX = Regex("^[a-z0-9][a-z0-9_-]{0,63}$")
 private val FORBIDDEN_PERCENT_ESCAPE_REGEX = Regex("%(00|25|2e|2f|5c)", RegexOption.IGNORE_CASE)
 private val MALFORMED_PERCENT_ESCAPE_REGEX = Regex("%(?![0-9A-Fa-f]{2})")
+private const val MAX_CATALOG_JSON_BYTES = 262_144
 
 private val GITHUB_DOWNLOAD_REDIRECT_HOSTS = setOf(
     "objects.githubusercontent.com",
@@ -121,6 +123,137 @@ internal fun isSafeModelFilename(name: String?): Boolean {
     if (name == null || name.isEmpty()) return false
     if (".." in name) return false
     return SAFE_FILENAME_REGEX.matches(name)
+}
+
+internal fun isBbpackFilename(name: String?): Boolean =
+    name != null && isSafeModelFilename(name) && name.endsWith(".bbpack", ignoreCase = true)
+
+internal fun isQttsFilename(name: String?): Boolean =
+    name != null && isSafeModelFilename(name) && name.endsWith(".qtts", ignoreCase = true)
+
+internal fun isDownloadableModelFilename(name: String?): Boolean =
+    isQttsFilename(name) || isBbpackFilename(name)
+
+internal data class ModelCatalogTargetPolicy(
+    val version: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val cnPath: String,
+    val intlUrl: String,
+    val minAppVersionCode: Long = 0L,
+)
+
+internal data class ModelCatalogEntryPolicy(
+    val id: String,
+    val name: String,
+    val sizeBytes: Long,
+    val capabilities: List<String>,
+    val status: String,
+    val targets: Map<String, ModelCatalogTargetPolicy>,
+)
+
+internal data class ParsedModelCatalog(
+    val schemaVersion: Int,
+    val updatedAt: String,
+    val models: List<ModelCatalogEntryPolicy>,
+)
+
+private fun parseNonNegativeLongStrict(value: Any?): Long? = when (value) {
+    is Long -> value.takeIf { it >= 0L }
+    is Int -> value.toLong().takeIf { it >= 0L }
+    else -> null
+}
+
+/**
+ * Strictly parses and validates a Bellbird `models.json` catalog payload (bounded to 256 KiB UTF-8).
+ * Rejects duplicate keys, malformed JSON, trailing tokens, unsupported schema versions, invalid URLs,
+ * unsafe filenames, and invalid `minAppVersionCode` values (must be a non-negative integer if present).
+ */
+internal fun parseModelCatalogJson(raw: String): ParsedModelCatalog? {
+    if (raw.isEmpty() || raw.length > MAX_CATALOG_JSON_BYTES) return null
+    if (raw.toByteArray(StandardCharsets.UTF_8).size > MAX_CATALOG_JSON_BYTES) return null
+    val root = try {
+        StrictManifestJsonParser(raw).parseRootObject()
+    } catch (_: Exception) {
+        return null
+    }
+    if (root["schemaVersion"] != 1L) return null
+    val updatedAt = root["updatedAt"] as? String ?: return null
+    if (updatedAt.isEmpty()) return null
+    val rawModels = root["models"] as? List<*> ?: return null
+    if (rawModels.isEmpty()) return null
+
+    val models = ArrayList<ModelCatalogEntryPolicy>(rawModels.size)
+    for (rawModel in rawModels) {
+        val m = rawModel as? Map<*, *> ?: return null
+        val id = m["id"] as? String ?: return null
+        if (!SAFE_CATALOG_ID_REGEX.matches(id)) return null
+        val name = m["name"] as? String ?: return null
+        if (name.trim().isEmpty()) return null
+        val sizeBytes = parseNonNegativeLongStrict(m["sizeBytes"]) ?: return null
+        val rawCaps = m["capabilities"] as? List<*> ?: return null
+        val caps = ArrayList<String>(rawCaps.size)
+        for (c in rawCaps) {
+            val s = c as? String ?: return null
+            if (s.isEmpty()) return null
+            caps.add(s)
+        }
+        val status = m["status"] as? String ?: return null
+        if (status != "available" && status != "coming_soon") return null
+        val rawTargets = m["targets"] as? Map<*, *> ?: return null
+        val targets = LinkedHashMap<String, ModelCatalogTargetPolicy>(rawTargets.size)
+        for ((k, v) in rawTargets) {
+            val key = k as? String ?: return null
+            if (!SAFE_CATALOG_ID_REGEX.matches(key)) return null
+            val t = v as? Map<*, *> ?: return null
+            val version = t["version"] as? String ?: return null
+            if (version.isEmpty()) return null
+            val fileName = t["fileName"] as? String ?: return null
+            if (!isSafeModelFilename(fileName)) return null
+            val tSize = parseNonNegativeLongStrict(t["sizeBytes"]) ?: return null
+            val sha256 = t["sha256"] as? String ?: return null
+            val cnPath = t["cnPath"] as? String ?: return null
+            if (cnPath.isNotEmpty() && !isSafeRelativeRepoPath(cnPath)) return null
+            val intlUrl = t["intlUrl"] as? String ?: return null
+            if (intlUrl.isNotEmpty() && !isAllowedBellbirdWebUrl(intlUrl)) return null
+            val hasSource = cnPath.isNotEmpty() || intlUrl.isNotEmpty()
+            if (hasSource) {
+                if (!isValidSha256Hex(sha256)) return null
+            } else if (sha256.isNotEmpty() && !isValidSha256Hex(sha256)) {
+                return null
+            }
+            val minAppVersionCode = if (t.containsKey("minAppVersionCode")) {
+                parseNonNegativeLongStrict(t["minAppVersionCode"]) ?: return null
+            } else {
+                0L
+            }
+            targets[key] = ModelCatalogTargetPolicy(
+                version = version,
+                fileName = fileName,
+                sizeBytes = tSize,
+                sha256 = sha256,
+                cnPath = cnPath,
+                intlUrl = intlUrl,
+                minAppVersionCode = minAppVersionCode,
+            )
+        }
+        models.add(
+            ModelCatalogEntryPolicy(
+                id = id,
+                name = name,
+                sizeBytes = sizeBytes,
+                capabilities = caps,
+                status = status,
+                targets = targets,
+            ),
+        )
+    }
+    return ParsedModelCatalog(
+        schemaVersion = 1,
+        updatedAt = updatedAt,
+        models = models,
+    )
 }
 
 internal fun isSafeRelativeRepoPath(path: String?): Boolean {

@@ -152,6 +152,7 @@ class ModelTargetArtifact {
     required this.sha256,
     required this.cnPath,
     required this.intlUrl,
+    this.minAppVersionCode = 0,
   });
 
   final String version;
@@ -160,6 +161,15 @@ class ModelTargetArtifact {
   final String sha256;
   final String cnPath;
   final String intlUrl;
+  final int minAppVersionCode;
+
+  /// True when the target artifact can be downloaded directly inside the app
+  /// (`.qtts` or `.bbpack` with a valid SHA-256 digest).
+  bool get isDirectDownload {
+    final lower = fileName.toLowerCase();
+    return (lower.endsWith('.qtts') || lower.endsWith('.bbpack')) &&
+        _sha256HexRegex.hasMatch(sha256);
+  }
 
   static ModelTargetArtifact? tryFromMap(Object? raw) {
     if (raw is! Map) return null;
@@ -169,6 +179,12 @@ class ModelTargetArtifact {
     final sha256 = raw['sha256'];
     final cnPath = raw['cnPath'];
     final intlUrl = raw['intlUrl'];
+    int minAppVersionCode = 0;
+    if (raw.containsKey('minAppVersionCode')) {
+      final rawMinCode = raw['minAppVersionCode'];
+      if (rawMinCode is! int || rawMinCode < 0) return null;
+      minAppVersionCode = rawMinCode;
+    }
 
     if (version is! String || version.isEmpty) return null;
     if (fileName is! String || !_isSafeModelFilename(fileName)) return null;
@@ -192,6 +208,7 @@ class ModelTargetArtifact {
       sha256: sha256,
       cnPath: cnPath,
       intlUrl: intlUrl,
+      minAppVersionCode: minAppVersionCode,
     );
   }
 }

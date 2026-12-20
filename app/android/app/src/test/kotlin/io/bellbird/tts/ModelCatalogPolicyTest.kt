@@ -135,4 +135,57 @@ class ModelCatalogPolicyTest {
         assertNull(resolveModelScopeCnUrl("../escape.apk"))
         assertNull(resolveModelScopeCnUrl("releases/%2e%2e/escape.apk"))
     }
+
+    @Test
+    fun downloadableModelFilenameAcceptsQttsAndBbpackOnly() {
+        assertTrue(isDownloadableModelFilename("voxcpm2.qtts"))
+        assertTrue(isDownloadableModelFilename("voxcpm2-v4-v79.bbpack"))
+        assertFalse(isDownloadableModelFilename("bellbird-model-v1-sd8elite-v79.apk"))
+        assertFalse(isDownloadableModelFilename("../evil.bbpack"))
+        assertFalse(isDownloadableModelFilename(null))
+    }
+
+    @Test
+    fun parseModelCatalogJsonValidatesMinAppVersionCodeStrictly() {
+        val baseJson = """
+            {
+              "schemaVersion": 1,
+              "updatedAt": "2026-12-20",
+              "models": [
+                {
+                  "id": "voxcpm2",
+                  "name": "VoxCPM2 2.0B",
+                  "sizeBytes": 1000,
+                  "capabilities": ["tts"],
+                  "status": "available",
+                  "targets": {
+                    "v79": {
+                      "version": "model-v4",
+                      "fileName": "voxcpm2-v4-v79.bbpack",
+                      "sizeBytes": 1000,
+                      "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
+                      "minAppVersionCode": __MIN_CODE__,
+                      "cnPath": "voxcpm2-v4-v79.bbpack",
+                      "intlUrl": ""
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val valid = parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "400"))
+        assertEquals(400L, valid?.models?.first()?.targets?.get("v79")?.minAppVersionCode)
+
+        val omitted = parseModelCatalogJson(baseJson.replace("\"minAppVersionCode\": __MIN_CODE__,", ""))
+        assertEquals(0L, omitted?.models?.first()?.targets?.get("v79")?.minAppVersionCode)
+
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "-1")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "1.0")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "1.5")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "\"10\"")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "true")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "null")))
+        assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "99999999999999999999999999")))
+    }
 }

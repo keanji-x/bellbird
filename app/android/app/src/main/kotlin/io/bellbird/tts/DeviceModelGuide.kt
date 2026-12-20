@@ -28,6 +28,7 @@ data class DeviceModelGuideInfo(
     val downloadUrl: String,
     val installedPackCount: Int = 0,
     val engineReady: Boolean = false,
+    val appVersionCode: Long = 0L,
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "socModel" to socModel,
@@ -43,6 +44,7 @@ data class DeviceModelGuideInfo(
         "downloadUrl" to downloadUrl,
         "installedPackCount" to installedPackCount,
         "engineReady" to engineReady,
+        "appVersionCode" to appVersionCode,
     )
 }
 
@@ -346,15 +348,34 @@ object DeviceModelGuide {
         )
     }
 
+    @Suppress("DEPRECATION")
+    internal fun appVersionCode(context: Context): Long = try {
+        val appCtx = context.applicationContext
+        val pm = appCtx.packageManager
+        val pkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(
+                appCtx.packageName,
+                android.content.pm.PackageManager.PackageInfoFlags.of(0L),
+            )
+        } else {
+            pm.getPackageInfo(appCtx.packageName, 0)
+        }
+        pkg.longVersionCode
+    } catch (_: Exception) {
+        0L
+    }
+
     fun collect(context: Context): DeviceModelGuideInfo {
+        val appCtx = context.applicationContext
         val installedPacks = try {
-            discoverTrustedModelPacks(context.applicationContext).size
+            discoverTrustedModelPacks(appCtx).size
         } catch (_: Exception) {
             0
         }
         return hardware().copy(
             installedPackCount = installedPacks,
             engineReady = EngineBridge.isInitialized(),
+            appVersionCode = appVersionCode(appCtx),
         )
     }
 }
