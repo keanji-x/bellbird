@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:bellbird/models/diagnostic_snapshot.dart';
+import 'package:bellbird/models/model_benchmark.dart';
 import 'package:bellbird/models/model_guide_info.dart';
 import 'package:bellbird/models/prosody_models.dart';
 import 'package:bellbird/models/reading_setup.dart';
@@ -116,6 +117,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int diagnosticCalls = 0;
   SelfCheckVerdict? verdict;
   String? report = '## Bellbird diagnostics v2\n```text\nstreams=0\n```';
+  Map<String, ModelBenchmarkRecord> modelBenchmarks = {};
+  ModelBenchmarkRunResult? nextBenchmarkResult;
+  Future<ModelBenchmarkRunResult> Function()? onRunModelBenchmark;
+  int runModelBenchmarkCalls = 0;
+  int getModelBenchmarksCalls = 0;
 
   @override
   Future<StartupSnapshot> getStartupSnapshot() async => StartupSnapshot(
@@ -156,6 +162,48 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Future<void> discardSelfCheck(String runId) async {}
+
+  @override
+  Future<ModelBenchmarkRunResult> runModelBenchmark() async {
+    runModelBenchmarkCalls++;
+    final handler = onRunModelBenchmark;
+    final result = handler != null
+        ? await handler()
+        : (nextBenchmarkResult ??
+              ModelBenchmarkRunResult(
+                ok: true,
+                code: 'OK',
+                record: ModelBenchmarkRecord(
+                  modelKey: ModelBenchmarkRecord.recordKey(
+                    engineStatus.modelSourceKey,
+                    engineStatus.modelName.isEmpty
+                        ? 'model.qtts'
+                        : engineStatus.modelName,
+                  ),
+                  modelName: engineStatus.modelName.isEmpty
+                      ? 'model.qtts'
+                      : engineStatus.modelName,
+                  modelSourceKey: engineStatus.modelSourceKey,
+                  rtf: 0.625,
+                  firstPcmMs: 420,
+                  htpActive: engineStatus.htpActive,
+                  chipCode: deviceModelGuideInfo.displaySocCode,
+                  hexagonArch: deviceModelGuideInfo.hexagonArch,
+                  testedAtMs: 1700000000000,
+                ),
+              ));
+    final rec = result.record;
+    if (result.ok && rec != null) {
+      modelBenchmarks = {...modelBenchmarks, rec.modelKey: rec};
+    }
+    return result;
+  }
+
+  @override
+  Future<Map<String, ModelBenchmarkRecord>> getModelBenchmarks() async {
+    getModelBenchmarksCalls++;
+    return Map<String, ModelBenchmarkRecord>.unmodifiable(modelBenchmarks);
+  }
 
   bool openedTtsSettings = false;
   bool openedBatterySettings = false;

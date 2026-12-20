@@ -486,6 +486,171 @@ class AppStrings {
     es: 'Cambia, descarga o importa modelos locales',
     zh: '切换、下载或导入本地模型',
   );
+  String get settingsBenchmarkTitle => _pick(
+    en: 'Benchmark',
+    es: 'Rendimiento',
+    zh: '不服跑个分',
+  );
+  String get settingsBenchmarkSubtitle => _pick(
+    en: 'Measure speed for the active model',
+    es: 'Mide la velocidad del modelo activo',
+    zh: '测测当前模型在本机的生成速度',
+  );
+  String get benchmarkTitle => _pick(
+    en: 'Benchmark',
+    es: 'Rendimiento',
+    zh: '不服跑个分',
+  );
+  String get benchmarkIdleHeading => _pick(
+    en: 'Measure this model on device',
+    es: 'Mide este modelo en tu móvil',
+    zh: '测试该模型在本机的速度',
+  );
+  String get benchmarkRtfDefinition => _pick(
+    en: 'RTF (Real-Time Factor): seconds to generate 1 second of speech. Lower is faster. Uses the 5-second self-check for the current model only.',
+    es: 'RTF (factor en tiempo real): segundos para generar 1 segundo de voz. Cuanto menor, más rápido. Usa la autocomprobación de 5 s solo para este modelo.',
+    zh: 'RTF（实时率）：生成 1 秒语音需要多少秒，越小越快。复用 5 秒标准自检，结果仅代表当前模型。',
+  );
+  String get benchmarkIdleMeta => _pick(
+    en: 'Takes about 5 seconds · Runs locally',
+    es: 'Tarda unos 5 segundos · Solo en local',
+    zh: '预计耗时约 5 秒 · 仅本机运行',
+  );
+  String get benchmarkStartBtn => _pick(
+    en: 'Start Benchmark',
+    es: 'Iniciar prueba',
+    zh: '开始测试',
+  );
+  String get benchmarkRunning => _pick(
+    en: 'Testing…',
+    es: 'Probando…',
+    zh: '正在测试…',
+  );
+  String get benchmarkRerunBtn => _pick(
+    en: 'Run Again',
+    es: 'Probar de nuevo',
+    zh: '再测一次',
+  );
+  String get benchmarkCopyBtn => _pick(
+    en: 'Copy Result',
+    es: 'Copiar resultado',
+    zh: '复制结果',
+  );
+  String get benchmarkCopiedSnack => _pick(
+    en: 'Benchmark summary copied',
+    es: 'Resumen copiado',
+    zh: '已复制跑分结果',
+  );
+  String get benchmarkTierSmooth => _pick(
+    en: 'Smooth',
+    es: 'Fluido',
+    zh: '流畅',
+  );
+  String get benchmarkTierMarginal => _pick(
+    en: 'Marginal',
+    es: 'Justo',
+    zh: '勉强',
+  );
+  String get benchmarkTierSlow => _pick(
+    en: 'Too slow',
+    es: 'Lento',
+    zh: '跟不上',
+  );
+  String get benchmarkTierSmoothDesc => _pick(
+    en: 'Faster than playback',
+    es: 'Más rápido que la lectura',
+    zh: '生成快于播放',
+  );
+  String get benchmarkTierMarginalDesc => _pick(
+    en: 'Close to real time',
+    es: 'Cerca del tiempo real',
+    zh: '接近实时速度',
+  );
+  String get benchmarkTierSlowDesc => _pick(
+    en: 'May stall during playback',
+    es: 'Puede entrecortarse',
+    zh: '可能出现卡顿',
+  );
+  String benchmarkResultExplain(String rtfText) => _pick(
+    en: 'Generates 1 second of speech in $rtfText seconds. Lower is faster.',
+    es: 'Genera 1 segundo de voz en $rtfText segundos. Menor es más rápido.',
+    zh: '生成 1 秒语音仅需 $rtfText 秒，越小越快。',
+  );
+  String get benchmarkTtfaLabel => _pick(
+    en: 'First Audio (TTFA)',
+    es: 'Primer audio (TTFA)',
+    zh: '首包延迟（TTFA）',
+  );
+  String get benchmarkBackendLabel => _pick(
+    en: 'Acceleration Backend',
+    es: 'Motor de aceleración',
+    zh: '加速后端',
+  );
+  String get benchmarkBackendNpu => _pick(
+    en: 'NPU Enabled',
+    es: 'NPU activa',
+    zh: 'NPU 已启用',
+  );
+  String get benchmarkBackendCpu => _pick(
+    en: 'CPU Only',
+    es: 'Solo CPU',
+    zh: '仅 CPU',
+  );
+  String get benchmarkBackendUnknown => _pick(
+    en: 'Unknown',
+    es: 'Desconocido',
+    zh: '未知',
+  );
+  String get benchmarkNoModelLabel => _pick(
+    en: 'Current model',
+    es: 'Modelo actual',
+    zh: '当前模型',
+  );
+  String get benchmarkNotTested => _pick(
+    en: 'Not tested',
+    es: 'Sin probar',
+    zh: '未跑分',
+  );
+  String get benchmarkTriggerAction => _pick(
+    en: 'Benchmark',
+    es: 'Probar',
+    zh: '跑分',
+  );
+  String get benchmarkSwitchToModelBtn => _pick(
+    en: 'Switch to this model to benchmark',
+    es: 'Cambiar a este modelo para probar',
+    zh: '切换此模型以跑分',
+  );
+  String get benchmarkSwitchPickerTitle => _pick(
+    en: 'Select model to benchmark',
+    es: 'Elegir modelo a probar',
+    zh: '选择要测试的模型',
+  );
+  String get benchmarkInactiveHint => _pick(
+    en: 'Currently running a different model. Switch to this model first to run a live benchmark.',
+    es: 'Actualmente se ejecuta otro modelo. Cambia primero a este modelo para probarlo.',
+    zh: '当前正在运行其他模型，需先切换到此模型才能实测。',
+  );
+  String get benchmarkBusyError => _pick(
+    en: 'A self-check or benchmark is already running.',
+    es: 'Ya hay una prueba en curso.',
+    zh: '正在执行自检或跑分，请稍候再试。',
+  );
+  String get benchmarkNotReadyError => _pick(
+    en: 'No ready model to benchmark.',
+    es: 'No hay ningún modelo listo para probar.',
+    zh: '当前没有可测试的就绪模型。',
+  );
+  String get benchmarkCancelledError => _pick(
+    en: 'Benchmark cancelled.',
+    es: 'Prueba cancelada.',
+    zh: '测试已取消。',
+  );
+  String get benchmarkFailedError => _pick(
+    en: 'Benchmark failed. Please try again.',
+    es: 'La prueba falló. Inténtalo de nuevo.',
+    zh: '测试失败，请重试。',
+  );
 
   String get preparingVoice => _pick(
     en: 'Preparing voice',

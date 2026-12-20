@@ -19,6 +19,7 @@ import '../widgets/role_menu.dart';
 import '../widgets/vertical_glass_vernier.dart';
 import '../widgets/voice_header.dart';
 import '../widgets/voice_list_sheet.dart';
+import 'benchmark_page.dart';
 import 'diagnostics_page.dart';
 import 'model_selection_page.dart';
 import 'role_editor.dart';
@@ -386,6 +387,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
               engineStatus: _ctrl.engineStatus,
               onboarding: false,
               onModelReady: _ctrl.recheckModelPack,
+            ),
+          ),
+        ),
+      );
+      return null;
+    }
+    if (action == ReadingSettingsAction.benchmark) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => AppLanguageScope(
+            controller: _effectiveLanguageController,
+            child: BenchmarkPage(
+              bridge: _bridge,
+              palette: _ctrl.currentVoice.palette,
+              engineStatus: _ctrl.engineStatus,
+              guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
             ),
           ),
         ),

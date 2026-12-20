@@ -4,11 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/model_benchmark.dart';
 import '../models/model_catalog.dart';
 import '../models/model_guide_info.dart';
 import '../models/voice_models.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
+import 'benchmark_page.dart';
 
 enum _ModelSource { cn, intl, local }
 
@@ -80,6 +82,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   final Map<_ModelSource, ModelCatalog> _remoteCatalogBySource = {};
   late DeviceModelGuideInfo _guide = widget.guide;
   List<InstalledLocalModel> _installedLocal = const [];
+  Map<String, ModelBenchmarkRecord> _benchmarks = const {};
   String _selectedModelId = 'voxcpm2';
   String? _selectedLocalFileName;
   _ModelSource _source = _ModelSource.cn;
@@ -156,8 +159,59 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     await Future.wait([
       _loadBundledFallback(),
       _refreshInstalledLocal(),
+      if (!widget.onboarding) _refreshBenchmarks(),
       if (!widget.onboarding && _guide.displaySocCode.isEmpty) _refreshGuide(),
     ]);
+  }
+
+  Future<void> _refreshBenchmarks() async {
+    final records = await widget.bridge.getModelBenchmarks();
+    if (!mounted) return;
+    setState(() => _benchmarks = records);
+  }
+
+  ModelBenchmarkRecord? _benchmarkForModel({
+    required String sourceKey,
+    required String modelName,
+  }) {
+    final composite = ModelBenchmarkRecord.recordKey(sourceKey, modelName);
+    return _benchmarks[composite];
+  }
+
+  String _benchmarkStatusLabel(ModelBenchmarkRecord? record, AppStrings s) {
+    if (record == null) return s.benchmarkNotTested;
+    final tierLabel = switch (record.tier) {
+      BenchmarkTier.smooth => s.benchmarkTierSmooth,
+      BenchmarkTier.marginal => s.benchmarkTierMarginal,
+      BenchmarkTier.slow => s.benchmarkTierSlow,
+    };
+    return 'RTF ${record.rtf.toStringAsFixed(3)} · $tierLabel';
+  }
+
+  Future<void> _openBenchmark({
+    required String modelName,
+    required String modelSourceKey,
+    ModelBenchmarkRecord? initialRecord,
+  }) async {
+    final langController = AppLanguageScope.maybeOf(context);
+    final page = BenchmarkPage(
+      bridge: widget.bridge,
+      palette: widget.palette,
+      engineStatus: widget.engineStatus,
+      guide: _guide,
+      initialModelName: modelName,
+      initialModelSourceKey: modelSourceKey,
+      initialRecord: initialRecord,
+    );
+    await Navigator.of(context).push<ModelBenchmarkRecord?>(
+      MaterialPageRoute(
+        builder: (_) => langController == null
+            ? page
+            : AppLanguageScope(controller: langController, child: page),
+      ),
+    );
+    if (!mounted) return;
+    await _refreshBenchmarks();
   }
 
   Future<void> _refreshGuide() async {
@@ -649,15 +703,27 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         (!isPrivateLocalActive ||
             !_installedLocal.any((item) => item.fileName == activeName));
     if (showExternalActiveRow) {
+      final bench = _benchmarkForModel(
+        sourceKey: widget.engineStatus.modelSourceKey,
+        modelName: activeName,
+      );
       rows.add(
         _buildInstalledRow(
           rowKey: const Key('installed_active_pack_row'),
+          benchmarkTriggerKey: const Key('model_bench_trigger'),
           title: activeName,
           subtitle: s.modelActiveTag,
+          benchmarkStatus: _benchmarkStatusLabel(bench, s),
           sizeLabel: '',
           selected: selectedLocal == null,
           pal: pal,
           onTap: null,
+          benchmarkActionLabel: s.benchmarkTriggerAction,
+          onBenchmarkTap: () => _openBenchmark(
+            modelName: activeName,
+            modelSourceKey: widget.engineStatus.modelSourceKey,
+            initialRecord: bench,
+          ),
         ),
       );
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
@@ -667,6 +733,10 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       final isSelected = selectedLocal != null
           ? item.fileName == selectedLocal
           : isActive;
+      final bench = _benchmarkForModel(
+        sourceKey: 'private_files',
+        modelName: item.fileName,
+      );
       final subtitle = isActive
           ? s.modelActiveTag
           : (isSelected && widget.engineStatus.ready
@@ -675,12 +745,22 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       rows.add(
         _buildInstalledRow(
           rowKey: Key('installed_model_row_${item.fileName}'),
+          benchmarkTriggerKey: isActive
+              ? const Key('model_bench_trigger')
+              : Key('model_bench_trigger_${item.fileName}'),
           title: item.fileName,
           subtitle: subtitle,
+          benchmarkStatus: _benchmarkStatusLabel(bench, s),
           sizeLabel: _formatSize(item.sizeBytes),
           selected: isSelected,
           pal: pal,
           onTap: () => _selectInstalledModel(item.fileName),
+          benchmarkActionLabel: s.benchmarkTriggerAction,
+          onBenchmarkTap: () => _openBenchmark(
+            modelName: item.fileName,
+            modelSourceKey: 'private_files',
+            initialRecord: bench,
+          ),
         ),
       );
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
@@ -690,12 +770,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   Widget _buildInstalledRow({
     Key? rowKey,
+    Key? benchmarkTriggerKey,
     required String title,
     required String subtitle,
+    String? benchmarkStatus,
     required String sizeLabel,
     required bool selected,
     required MorandiPalette pal,
     required VoidCallback? onTap,
+    String? benchmarkActionLabel,
+    VoidCallback? onBenchmarkTap,
   }) {
     final content = Padding(
       padding: const EdgeInsets.symmetric(vertical: 15),
@@ -723,12 +807,36 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                   ),
                 ),
                 const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: TextStyle(
-                    color: selected ? pal.accent : pal.inkSecondary,
-                    fontSize: 12.5,
-                  ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        color: selected ? pal.accent : pal.inkSecondary,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    if (benchmarkStatus != null) ...[
+                      Text(
+                        '·',
+                        style: TextStyle(
+                          color: pal.inkSecondary.withValues(alpha: 0.55),
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      Text(
+                        benchmarkStatus,
+                        style: TextStyle(
+                          color: pal.inkSecondary,
+                          fontSize: 12.5,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ],
             ),
@@ -741,6 +849,25 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                 color: pal.inkSecondary,
                 fontSize: 13,
                 fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          if (benchmarkActionLabel != null && onBenchmarkTap != null) ...[
+            const SizedBox(width: 8),
+            InkWell(
+              key: benchmarkTriggerKey,
+              borderRadius: BorderRadius.circular(8),
+              onTap: onBenchmarkTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                child: Text(
+                  '$benchmarkActionLabel ›',
+                  style: TextStyle(
+                    color: pal.accent,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
             ),
           ],

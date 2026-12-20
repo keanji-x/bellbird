@@ -69,7 +69,15 @@ internal data class StreamFacts(
     val health: PcmHealth?,
     val observation: Observation? = null,
     val audioMs: Double = 0.0,
+    val elapsedMs: Double? = null,
 )
+
+internal fun computeRealTimeFactor(elapsedMs: Double?, audioMs: Double): Double? {
+    if (elapsedMs == null || !elapsedMs.isFinite() || elapsedMs <= 0.0) return null
+    if (!audioMs.isFinite() || audioMs <= 0.0) return null
+    val rtf = elapsedMs / audioMs
+    return if (rtf.isFinite() && rtf > 0.0) rtf else null
+}
 
 internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
@@ -109,10 +117,11 @@ internal class StreamMeasurement(
     }
 
     fun finish(cancelled: Boolean, underruns: Int? = null): StreamFacts {
+        val elapsed = (System.nanoTime() - start) / 1_000_000.0
         return StreamFacts(
             route, first, if (cancelled) Outcome.CANCELLED else outcome,
             latency, underruns?.takeIf { route == Route.PREVIEW && it >= 0 }, meter.finish(),
-            observation, samples * 1000.0 / sampleRate,
+            observation, samples * 1000.0 / sampleRate, elapsed,
         ).also { if (route != Route.SELF_CHECK) history.record(it) }
     }
 }
