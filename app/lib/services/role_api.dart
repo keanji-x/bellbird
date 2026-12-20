@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
+import 'bellbird_channels.dart';
 
 class RoleCatalog {
   const RoleCatalog(
@@ -124,10 +125,10 @@ class VoiceRegion {
 }
 
 class RoleApi {
-  static const _tts = MethodChannel('io.bellbird.tts/tts');
-  static const _media = MethodChannel('io.bellbird.tts/role_media');
+  static const _tts = MethodChannel(BellbirdChannels.tts);
+  static const _media = MethodChannel(BellbirdChannels.roleMedia);
   static const _recordingEventsChannel = EventChannel(
-    'io.bellbird.tts/voice_recording_events',
+    BellbirdChannels.voiceRecordingEvents,
   );
   Stream<VoiceRecordingEvent>? _cachedRecordingEvents;
 
