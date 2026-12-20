@@ -6,6 +6,7 @@ pub mod backend;
 pub mod conv;
 pub mod embedding;
 pub mod kv_cache;
+pub mod resample;
 pub mod linear;
 pub mod prng;
 pub mod rope;

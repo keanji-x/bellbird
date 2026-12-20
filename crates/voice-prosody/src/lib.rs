@@ -7,7 +7,7 @@
 //!   `added_tokens` in body text).
 //! - Combines Layer 0 deterministic rules with pluggable `ProsodyBackend` neural models.
 
-pub mod bpe;
+pub use voice_tokenizer as bpe;
 pub mod qwen3_q8;
 pub mod rules;
 pub mod schema;
