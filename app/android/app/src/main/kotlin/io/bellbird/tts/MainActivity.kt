@@ -30,7 +30,7 @@ internal fun ExecutorService.submitOrCancel(
     }
     try {
         execute(block)
-    } catch (_: RejectedExecutionException) {
+    } catch (_: Throwable) {
         onRejected()
     }
 }

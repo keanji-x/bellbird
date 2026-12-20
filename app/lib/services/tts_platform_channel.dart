@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/diagnostic_snapshot.dart';
+import '../models/model_benchmark.dart';
 import '../models/model_guide_info.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
@@ -176,6 +177,8 @@ abstract class VoicePlatformBridge {
   Future<SelfCheckResult?> runSelfCheck();
   Future<bool?> exportSelfCheck(String runId);
   Future<void> discardSelfCheck(String runId);
+  Future<ModelBenchmarkRunResult> runModelBenchmark();
+  Future<Map<String, ModelBenchmarkRecord>> getModelBenchmarks();
   Future<EngineStatus> getEngineStatus();
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
   Future<String?> fetchModelCatalog({required String source});
@@ -299,6 +302,38 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
       await _channel.invokeMethod<void>('discardSelfCheck', runId);
     } on Exception {
       // Activity teardown also drops the in-memory clip.
+    }
+  }
+
+  @override
+  Future<ModelBenchmarkRunResult> runModelBenchmark() async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'runModelBenchmark',
+      );
+      return ModelBenchmarkRunResult.fromMap(raw);
+    } on Exception {
+      return const ModelBenchmarkRunResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<Map<String, ModelBenchmarkRecord>> getModelBenchmarks() async {
+    try {
+      final raw = await _channel.invokeMapMethod<Object?, Object?>(
+        'getModelBenchmarks',
+      );
+      if (raw == null || raw.isEmpty) return const {};
+      final parsed = <String, ModelBenchmarkRecord>{};
+      for (final entry in raw.entries) {
+        final record = ModelBenchmarkRecord.tryFromMap(entry.value);
+        if (record != null) {
+          parsed[record.modelKey] = record;
+        }
+      }
+      return parsed;
+    } on Exception {
+      return const {};
     }
   }
 

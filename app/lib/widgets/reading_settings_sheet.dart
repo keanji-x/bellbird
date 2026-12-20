@@ -11,7 +11,7 @@ const String kBellbirdDisplayVersion = String.fromEnvironment(
   defaultValue: 'v0.2.0',
 );
 
-enum ReadingSettingsAction { models, system, guide, diagnostics }
+enum ReadingSettingsAction { models, benchmark, system, guide, diagnostics }
 
 Future<ReadingSettingsAction?> showReadingSettings({
   required BuildContext context,
@@ -192,6 +192,16 @@ Future<ReadingSettingsAction?> showReadingSettings({
                 accent: accent,
                 onTap: () =>
                     Navigator.pop(sheetCtx, ReadingSettingsAction.models),
+              ),
+              const SizedBox(height: 10),
+              _SettingsRow(
+                key: const Key('settings_benchmark_row'),
+                icon: Icons.speed_rounded,
+                title: s.settingsBenchmarkTitle,
+                subtitle: s.settingsBenchmarkSubtitle,
+                accent: accent,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.benchmark),
               ),
               const SizedBox(height: 10),
               _SettingsRow(

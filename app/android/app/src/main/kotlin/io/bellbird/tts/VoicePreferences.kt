@@ -19,6 +19,7 @@ object VoicePreferences {
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
     private const val KEY_PREFERRED_LOCAL_MODEL = "preferred_local_model"
+    private const val KEY_MODEL_BENCHMARKS_JSON = "model_benchmarks_json"
     private const val KEY_APP_LANGUAGE = "app_language"
     private const val KEY_LAST_UI_PALETTE = "last_ui_palette"
     private const val KEY_LAST_UI_TITLE = "last_ui_title"
@@ -40,8 +41,10 @@ object VoicePreferences {
     const val MAX_CUSTOM_PRESETS = 24
     const val MAX_DISPLAY_NAME_CHARS = 24
     const val MAX_DESCRIPTION_CHARS = 48
+    const val MAX_MODEL_BENCHMARKS = 32
 
     private val stylePrefsLock = Any()
+    private val benchmarkPrefsLock = Any()
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -792,6 +795,226 @@ object VoicePreferences {
             editor.putString(KEY_PREFERRED_LOCAL_MODEL, fileName)
         }
         editor.apply()
+    }
+
+    internal fun benchmarkRecordKey(modelSourceKey: String, modelName: String): String {
+        val source = modelSourceKey.trim()
+        val name = modelName.trim()
+        return if (source.isEmpty()) name else "$source:$name"
+    }
+
+    private fun parseFinitePositiveDouble(raw: Any?): Double? {
+        val value = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.toDoubleOrNull()
+            else -> return null
+        } ?: return null
+        return value.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    private fun parseNonNegativeLong(raw: Any?): Long? {
+        return when (raw) {
+            is Long -> raw.takeIf { it >= 0L }
+            is Int -> raw.toLong().takeIf { it >= 0L }
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d >= 0.0 && d <= Long.MAX_VALUE.toDouble() && d % 1.0 == 0.0) {
+                    d.toLong()
+                } else {
+                    null
+                }
+            }
+            is String -> raw.toLongOrNull()?.takeIf { it >= 0L }
+            else -> null
+        }
+    }
+
+    internal fun encodeBenchmarkRecordsJson(records: Map<String, Map<String, Any?>>): String {
+        val normalized = ArrayList<Map<String, Any?>>()
+        for ((mapKey, raw) in records) {
+            val modelName = (raw["modelName"] as? String)?.trim().orEmpty()
+            val modelSourceKey = (raw["modelSourceKey"] as? String)?.trim().orEmpty()
+            val rtf = parseFinitePositiveDouble(raw["rtf"]) ?: continue
+            val testedAtMs = parseNonNegativeLong(raw["testedAtMs"]) ?: continue
+            if (modelName.isEmpty()) continue
+            val key = (raw["modelKey"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: mapKey.trim().takeIf { it.isNotEmpty() }
+                ?: benchmarkRecordKey(modelSourceKey, modelName)
+            val rawFirstPcm = raw["firstPcmMs"]
+            val firstPcmMs = if (rawFirstPcm == null) null else parseNonNegativeLong(rawFirstPcm) ?: continue
+            val rawHtp = raw["htpActive"]
+            val htpActive = when (rawHtp) {
+                is Boolean -> rawHtp
+                null -> null
+                else -> continue
+            }
+            val chipCode = (raw["chipCode"] as? String)?.trim().orEmpty()
+            val hexagonArch = (raw["hexagonArch"] as? String)?.trim().orEmpty()
+            normalized.add(
+                linkedMapOf(
+                    "modelKey" to key,
+                    "modelName" to modelName,
+                    "modelSourceKey" to modelSourceKey,
+                    "rtf" to rtf,
+                    "firstPcmMs" to firstPcmMs,
+                    "htpActive" to htpActive,
+                    "chipCode" to chipCode,
+                    "hexagonArch" to hexagonArch,
+                    "testedAtMs" to testedAtMs,
+                ),
+            )
+        }
+        val bounded = normalized
+            .sortedByDescending { (it["testedAtMs"] as Long) }
+            .take(MAX_MODEL_BENCHMARKS)
+        val sb = StringBuilder(bounded.size * 160 + 2)
+        sb.append('[')
+        for ((index, item) in bounded.withIndex()) {
+            if (index > 0) sb.append(',')
+            sb.append('{')
+            sb.append("\"modelKey\":")
+            appendJsonString(sb, item["modelKey"] as String)
+            sb.append(",\"modelName\":")
+            appendJsonString(sb, item["modelName"] as String)
+            sb.append(",\"modelSourceKey\":")
+            appendJsonString(sb, item["modelSourceKey"] as String)
+            sb.append(",\"rtf\":")
+            sb.append((item["rtf"] as Double).toString())
+            sb.append(",\"firstPcmMs\":")
+            val firstPcm = item["firstPcmMs"] as Long?
+            sb.append(firstPcm?.toString() ?: "null")
+            sb.append(",\"htpActive\":")
+            val htp = item["htpActive"] as Boolean?
+            sb.append(htp?.toString() ?: "null")
+            sb.append(",\"chipCode\":")
+            appendJsonString(sb, item["chipCode"] as String)
+            sb.append(",\"hexagonArch\":")
+            appendJsonString(sb, item["hexagonArch"] as String)
+            sb.append(",\"testedAtMs\":")
+            sb.append((item["testedAtMs"] as Long).toString())
+            sb.append('}')
+        }
+        sb.append(']')
+        return sb.toString()
+    }
+
+    internal fun decodeBenchmarkRecordsJson(raw: String?): Map<String, Map<String, Any?>> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val items = try {
+            SimpleJsonParser(raw).parseArrayOfObjects()
+        } catch (_: Exception) {
+            return emptyMap()
+        }
+        val decoded = ArrayList<Pair<String, Map<String, Any?>>>()
+        for (obj in items) {
+            val rawName = obj["modelName"]
+            if (rawName !is String) continue
+            val modelName = rawName.trim()
+            if (modelName.isEmpty()) continue
+            val rawSource = obj["modelSourceKey"]
+            val modelSourceKey = when (rawSource) {
+                is String -> rawSource.trim()
+                null -> ""
+                else -> continue
+            }
+            val expectedKey = benchmarkRecordKey(modelSourceKey, modelName)
+            val rawKey = obj["modelKey"]
+            val modelKey = when (rawKey) {
+                is String -> {
+                    val trimmed = rawKey.trim()
+                    if (trimmed.isEmpty()) expectedKey
+                    else if (trimmed == expectedKey) trimmed
+                    else continue
+                }
+                null -> expectedKey
+                else -> continue
+            }
+            val rtf = parseFinitePositiveDouble(obj["rtf"]) ?: continue
+            val rawFirstPcm = obj["firstPcmMs"]
+            val firstPcmMs = if (rawFirstPcm == null) null else parseNonNegativeLong(rawFirstPcm) ?: continue
+            val rawHtp = obj["htpActive"]
+            val htpActive = when (rawHtp) {
+                is Boolean -> rawHtp
+                null -> null
+                else -> continue
+            }
+            val rawChip = obj["chipCode"]
+            val chipCode = when (rawChip) {
+                is String -> rawChip.trim()
+                null -> ""
+                else -> continue
+            }
+            val rawArch = obj["hexagonArch"]
+            val hexagonArch = when (rawArch) {
+                is String -> rawArch.trim()
+                null -> ""
+                else -> continue
+            }
+            val testedAtMs = parseNonNegativeLong(obj["testedAtMs"]) ?: continue
+            decoded.add(
+                modelKey to linkedMapOf(
+                    "modelKey" to modelKey,
+                    "modelName" to modelName,
+                    "modelSourceKey" to modelSourceKey,
+                    "rtf" to rtf,
+                    "firstPcmMs" to firstPcmMs,
+                    "htpActive" to htpActive,
+                    "chipCode" to chipCode,
+                    "hexagonArch" to hexagonArch,
+                    "testedAtMs" to testedAtMs,
+                ),
+            )
+        }
+        val out = LinkedHashMap<String, Map<String, Any?>>()
+        for ((key, value) in decoded.sortedByDescending { (it.second["testedAtMs"] as Long) }) {
+            if (!out.containsKey(key) && out.size < MAX_MODEL_BENCHMARKS) {
+                out[key] = value
+            }
+        }
+        return out
+    }
+
+    fun loadModelBenchmarks(context: Context): Map<String, Map<String, Any?>> =
+        synchronized(benchmarkPrefsLock) {
+            decodeBenchmarkRecordsJson(prefs(context).getString(KEY_MODEL_BENCHMARKS_JSON, null))
+        }
+
+    fun saveModelBenchmark(
+        context: Context,
+        modelSourceKey: String,
+        modelName: String,
+        rtf: Double,
+        firstPcmMs: Long?,
+        htpActive: Boolean?,
+        chipCode: String,
+        hexagonArch: String,
+        testedAtMs: Long,
+    ): Map<String, Any?>? {
+        val cleanName = modelName.trim()
+        val cleanSource = modelSourceKey.trim()
+        if (cleanName.isEmpty() || !rtf.isFinite() || rtf <= 0.0 || testedAtMs < 0L) return null
+        val key = benchmarkRecordKey(cleanSource, cleanName)
+        val record = linkedMapOf<String, Any?>(
+            "modelKey" to key,
+            "modelName" to cleanName,
+            "modelSourceKey" to cleanSource,
+            "rtf" to rtf,
+            "firstPcmMs" to firstPcmMs?.takeIf { it >= 0L },
+            "htpActive" to htpActive,
+            "chipCode" to chipCode.trim(),
+            "hexagonArch" to hexagonArch.trim(),
+            "testedAtMs" to testedAtMs,
+        )
+        synchronized(benchmarkPrefsLock) {
+            val current = decodeBenchmarkRecordsJson(
+                prefs(context).getString(KEY_MODEL_BENCHMARKS_JSON, null),
+            ).toMutableMap()
+            current[key] = record
+            prefs(context).edit()
+                .putString(KEY_MODEL_BENCHMARKS_JSON, encodeBenchmarkRecordsJson(current))
+                .apply()
+        }
+        return record
     }
 
     fun markSetupOpened(context: Context) {

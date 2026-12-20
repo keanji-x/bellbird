@@ -1,0 +1,159 @@
+package io.bellbird.tts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ModelBenchmarkTest {
+    @Test
+    fun computeRealTimeFactorHandlesValidAndInvalidInputs() {
+        assertEquals(0.625, computeRealTimeFactor(3125.0, 5000.0)!!, 1e-9)
+        assertEquals(1.0, computeRealTimeFactor(5000.0, 5000.0)!!, 1e-9)
+        assertEquals(1.25, computeRealTimeFactor(6250.0, 5000.0)!!, 1e-9)
+
+        assertNull(computeRealTimeFactor(null, 5000.0))
+        assertNull(computeRealTimeFactor(0.0, 5000.0))
+        assertNull(computeRealTimeFactor(-10.0, 5000.0))
+        assertNull(computeRealTimeFactor(Double.NaN, 5000.0))
+        assertNull(computeRealTimeFactor(Double.POSITIVE_INFINITY, 5000.0))
+        assertNull(computeRealTimeFactor(1000.0, 0.0))
+        assertNull(computeRealTimeFactor(1000.0, -500.0))
+        assertNull(computeRealTimeFactor(1000.0, Double.NaN))
+        assertNull(computeRealTimeFactor(1000.0, Double.NEGATIVE_INFINITY))
+    }
+
+    @Test
+    fun benchmarkRecordKeyUsesSourcePrefixWithFallback() {
+        assertEquals(
+            "private_files:voxcpm2.qtts",
+            VoicePreferences.benchmarkRecordKey("private_files", "voxcpm2.qtts"),
+        )
+        assertEquals(
+            "voxcpm2.qtts",
+            VoicePreferences.benchmarkRecordKey("", "voxcpm2.qtts"),
+        )
+        assertEquals(
+            "voxcpm2.qtts",
+            VoicePreferences.benchmarkRecordKey("   ", "  voxcpm2.qtts  "),
+        )
+    }
+
+    @Test
+    fun encodeAndDecodeRoundTripsRecordsAndPreservesNullHtpActive() {
+        val input = linkedMapOf<String, Map<String, Any?>>(
+            "private_files:a.qtts" to linkedMapOf(
+                "modelKey" to "private_files:a.qtts",
+                "modelName" to "a.qtts",
+                "modelSourceKey" to "private_files",
+                "rtf" to 0.625,
+                "firstPcmMs" to 420L,
+                "htpActive" to true,
+                "chipCode" to "SM8750",
+                "hexagonArch" to "v79",
+                "testedAtMs" to 1700000000100L,
+            ),
+            "companion_pack:b.qtts" to linkedMapOf(
+                "modelKey" to "companion_pack:b.qtts",
+                "modelName" to "b.qtts",
+                "modelSourceKey" to "companion_pack",
+                "rtf" to 0.912,
+                "firstPcmMs" to null,
+                "htpActive" to null,
+                "chipCode" to "SM8650",
+                "hexagonArch" to "v75",
+                "testedAtMs" to 1700000000200L,
+            ),
+            "cpu_only.qtts" to linkedMapOf(
+                "modelKey" to "cpu_only.qtts",
+                "modelName" to "cpu_only.qtts",
+                "modelSourceKey" to "",
+                "rtf" to 1.48,
+                "firstPcmMs" to 880L,
+                "htpActive" to false,
+                "chipCode" to "SM8450",
+                "hexagonArch" to "v69",
+                "testedAtMs" to 1700000000050L,
+            ),
+        )
+
+        val json = VoicePreferences.encodeBenchmarkRecordsJson(input)
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(json)
+        assertEquals(3, decoded.size)
+
+        val a = decoded["private_files:a.qtts"]!!
+        assertEquals("a.qtts", a["modelName"])
+        assertEquals("private_files", a["modelSourceKey"])
+        assertEquals(0.625, a["rtf"] as Double, 1e-9)
+        assertEquals(420L, a["firstPcmMs"])
+        assertEquals(true, a["htpActive"])
+        assertEquals("SM8750", a["chipCode"])
+        assertEquals("v79", a["hexagonArch"])
+        assertEquals(1700000000100L, a["testedAtMs"])
+
+        val b = decoded["companion_pack:b.qtts"]!!
+        assertTrue(b.containsKey("htpActive"))
+        assertNull(b["htpActive"])
+        assertNull(b["firstPcmMs"])
+
+        val c = decoded["cpu_only.qtts"]!!
+        assertEquals(false, c["htpActive"])
+    }
+
+    @Test
+    fun decodeRejectsMalformedAndNonFiniteEntries() {
+        val raw = """
+            [
+              {"modelName":"","rtf":0.5,"testedAtMs":100},
+              {"modelName":"bad_nan.qtts","rtf":"NaN","testedAtMs":100},
+              {"modelName":"bad_inf.qtts","rtf":"Infinity","testedAtMs":100},
+              {"modelName":"bad_zero.qtts","rtf":0,"testedAtMs":100},
+              {"modelName":"bad_neg.qtts","rtf":-0.2,"testedAtMs":100},
+              {"modelName":"bad_htp.qtts","rtf":0.5,"htpActive":"false","testedAtMs":100},
+              {"modelName":"bad_ttfa.qtts","rtf":0.5,"firstPcmMs":-1,"testedAtMs":100},
+              {"modelKey":"companion_pack:mismatch.qtts","modelName":"mismatch.qtts","modelSourceKey":"private_files","rtf":0.5,"testedAtMs":100},
+              {"modelKey":"other.qtts","modelName":"mismatch2.qtts","modelSourceKey":"","rtf":0.5,"testedAtMs":100},
+              {"modelName":"good.qtts","modelSourceKey":"private_files","rtf":0.75,"firstPcmMs":300,"htpActive":null,"chipCode":"SM8750","hexagonArch":"v79","testedAtMs":200}
+            ]
+        """.trimIndent()
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(raw)
+        assertEquals(1, decoded.size)
+        assertTrue(decoded.containsKey("private_files:good.qtts"))
+        assertFalse(decoded.containsKey("companion_pack:mismatch.qtts"))
+        assertFalse(decoded.containsKey("private_files:mismatch.qtts"))
+        assertFalse(decoded.containsKey("other.qtts"))
+        assertNull(decoded["private_files:good.qtts"]!!["htpActive"])
+
+        assertTrue(VoicePreferences.decodeBenchmarkRecordsJson("{not json").isEmpty())
+        assertTrue(VoicePreferences.decodeBenchmarkRecordsJson(null).isEmpty())
+        assertTrue(VoicePreferences.decodeBenchmarkRecordsJson("").isEmpty())
+    }
+
+    @Test
+    fun encodeAndDecodeEnforces32EntryCapByEvictingOldest() {
+        val many = linkedMapOf<String, Map<String, Any?>>()
+        for (i in 1..40) {
+            val key = "private_files:m$i.qtts"
+            many[key] = linkedMapOf(
+                "modelKey" to key,
+                "modelName" to "m$i.qtts",
+                "modelSourceKey" to "private_files",
+                "rtf" to 0.5 + i * 0.01,
+                "firstPcmMs" to (200L + i),
+                "htpActive" to true,
+                "chipCode" to "SM8750",
+                "hexagonArch" to "v79",
+                "testedAtMs" to (1000L + i),
+            )
+        }
+
+        val json = VoicePreferences.encodeBenchmarkRecordsJson(many)
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(json)
+        assertEquals(VoicePreferences.MAX_MODEL_BENCHMARKS, decoded.size)
+        assertFalse(decoded.containsKey("private_files:m1.qtts"))
+        assertFalse(decoded.containsKey("private_files:m8.qtts"))
+        assertTrue(decoded.containsKey("private_files:m9.qtts"))
+        assertTrue(decoded.containsKey("private_files:m40.qtts"))
+    }
+}

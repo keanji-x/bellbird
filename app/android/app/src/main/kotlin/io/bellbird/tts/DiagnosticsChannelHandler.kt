@@ -10,8 +10,10 @@ import android.net.Uri
 import android.provider.Settings
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal class DiagnosticsChannelHandler(
     private val activity: Activity,
@@ -24,14 +26,62 @@ internal class DiagnosticsChannelHandler(
         private val selfCheckGate = SelfCheckGate()
     }
 
+    private class PendingReply(
+        private val result: MethodChannel.Result,
+        val cancelPayload: Any?,
+    ) {
+        private val replied = AtomicBoolean(false)
+
+        fun complete(payload: Any?): Boolean {
+            if (!replied.compareAndSet(false, true)) return false
+            runCatching { result.success(payload) }
+            return true
+        }
+    }
+
+    private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
+    private val pendingExportRef = AtomicReference<PendingReply?>(null)
     private var selfCheckId = 0L
     private var selfCheckClip: PublicSelfCheck? = null
-    private var pendingExport: MethodChannel.Result? = null
+
+    private fun registerReply(result: MethodChannel.Result, cancelPayload: Any?): PendingReply {
+        val pending = PendingReply(result, cancelPayload)
+        pendingReplies.add(pending)
+        return pending
+    }
+
+    private fun completeReply(
+        pending: PendingReply,
+        payload: Any?,
+        synchronous: Boolean = false,
+    ) {
+        if (synchronous) {
+            pendingReplies.remove(pending)
+            pending.complete(payload)
+            return
+        }
+        activity.runOnUiThread {
+            pendingReplies.remove(pending)
+            pending.complete(payload)
+        }
+    }
 
     override fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
             "runSelfCheck" -> {
                 if (call.arguments != null) result.success(null) else runSelfCheck(result)
+            }
+            "runModelBenchmark" -> runModelBenchmark(result)
+            "getModelBenchmarks" -> {
+                val pending = registerReply(result, cancelPayload = emptyMap<String, Any?>())
+                executor.submitOrCancel(
+                    isDestroyed = activityDestroyed::get,
+                    onRejected = { completeReply(pending, emptyMap<String, Any?>(), synchronous = true) },
+                ) {
+                    val records = runCatching { VoicePreferences.loadModelBenchmarks(appContext) }
+                        .getOrDefault(emptyMap())
+                    completeReply(pending, records)
+                }
             }
             "exportSelfCheck" -> exportSelfCheck(call.arguments, result)
             "discardSelfCheck" -> {
@@ -110,28 +160,36 @@ internal class DiagnosticsChannelHandler(
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode != REQ_SAVE_SELF_CHECK) return false
-        val result = pendingExport ?: return true
-        pendingExport = null
+        val pending = pendingExportRef.getAndSet(null) ?: return true
         val uri = data?.data
         val clip = selfCheckClip
         if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content" || clip == null) {
             selfCheckGate.endExport()
-            result.success(if (resultCode == Activity.RESULT_CANCELED) null else false)
+            completeReply(pending, if (resultCode == Activity.RESULT_CANCELED) null else false, synchronous = true)
             return true
         }
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
                 selfCheckGate.endExport()
-                result.success(false)
+                completeReply(pending, false, synchronous = true)
             },
         ) {
-            val saved = runCatching {
-                checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).use(clip::writeTo)
-            }.isSuccess
-            activity.runOnUiThread {
-                selfCheckGate.endExport()
-                if (!activityDestroyed.get()) result.success(saved)
+            var saved = false
+            try {
+                saved = runCatching {
+                    checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).use(clip::writeTo)
+                }.isSuccess
+            } finally {
+                val finalSaved = saved
+                activity.runOnUiThread {
+                    selfCheckGate.endExport()
+                    completeReply(
+                        pending,
+                        if (activityDestroyed.get()) null else finalSaved,
+                        synchronous = true,
+                    )
+                }
             }
         }
         return true
@@ -139,10 +197,12 @@ internal class DiagnosticsChannelHandler(
 
     override fun onDestroy() {
         selfCheckClip = null
-        pendingExport?.let {
-            pendingExport = null
+        pendingExportRef.getAndSet(null)?.let { pending ->
             selfCheckGate.endExport()
-            it.success(null)
+            completeReply(pending, null, synchronous = true)
+        }
+        for (pending in pendingReplies.toList()) {
+            completeReply(pending, pending.cancelPayload, synchronous = true)
         }
     }
 
@@ -175,11 +235,12 @@ internal class DiagnosticsChannelHandler(
         selfCheckId = id
         selfCheckClip = null
         Diagnostics.selfCheck = null
+        val pending = registerReply(result, cancelPayload = null)
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
                 selfCheckGate.complete(false)
-                result.success(null)
+                completeReply(pending, null, synchronous = true)
             },
         ) {
             val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
@@ -192,9 +253,93 @@ internal class DiagnosticsChannelHandler(
                 selfCheckGate.complete(exportable)
                 if (alive) {
                     selfCheckClip = if (exportable) clip else null
-                    result.success(snapshot?.toMap(if (exportable) id else null))
+                    completeReply(
+                        pending,
+                        snapshot?.toMap(if (exportable) id else null),
+                        synchronous = true,
+                    )
                 } else {
-                    result.success(null)
+                    completeReply(pending, null, synchronous = true)
+                }
+            }
+        }
+    }
+
+    private fun runModelBenchmark(result: MethodChannel.Result) {
+        if (selfCheckGate.begin() == null) {
+            result.success(mapOf("ok" to false, "code" to "BUSY"))
+            return
+        }
+        selfCheckClip = null
+        Diagnostics.selfCheck = null
+        val cancelPayload = mapOf("ok" to false, "code" to "CANCELLED")
+        val pending = registerReply(result, cancelPayload = cancelPayload)
+        executor.submitOrCancel(
+            isDestroyed = activityDestroyed::get,
+            onRejected = {
+                selfCheckGate.complete(false)
+                completeReply(pending, cancelPayload, synchronous = true)
+            },
+        ) {
+            var payload: Map<String, Any?> = mapOf("ok" to false, "code" to "FAILED")
+            try {
+                val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
+                val check = Diagnostics.selfCheck
+                val status = runCatching { EngineBridge.getEngineStatus(appContext) }
+                    .getOrDefault(emptyMap())
+                val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()
+                val rtf = computeRealTimeFactor(check?.elapsedMs, check?.audioMs ?: 0.0)
+                val ready = status["ready"] == true
+                val modelName = (status["modelName"] as? String).orEmpty().trim()
+                val modelSourceKey = (status["modelSourceKey"] as? String).orEmpty().trim()
+                payload = when {
+                    !ready -> mapOf("ok" to false, "code" to "ENGINE_NOT_READY")
+                    clip == null || check?.outcome != Outcome.DONE || rtf == null || modelName.isEmpty() ->
+                        mapOf("ok" to false, "code" to "FAILED")
+                    else -> {
+                        val htpActive = status["htpActive"] as? Boolean
+                        val chipCode = guide?.displaySocCode.orEmpty()
+                        val hexagonArch = guide?.hexagonArch.orEmpty()
+                        val testedAtMs = System.currentTimeMillis()
+                        runCatching {
+                            VoicePreferences.saveModelBenchmark(
+                                context = appContext,
+                                modelSourceKey = modelSourceKey,
+                                modelName = modelName,
+                                rtf = rtf,
+                                firstPcmMs = check.firstPcmMs,
+                                htpActive = htpActive,
+                                chipCode = chipCode,
+                                hexagonArch = hexagonArch,
+                                testedAtMs = testedAtMs,
+                            )
+                        }
+                        mapOf(
+                            "ok" to true,
+                            "code" to "OK",
+                            "modelKey" to VoicePreferences.benchmarkRecordKey(modelSourceKey, modelName),
+                            "modelName" to modelName,
+                            "modelSourceKey" to modelSourceKey,
+                            "rtf" to rtf,
+                            "firstPcmMs" to check.firstPcmMs,
+                            "htpActive" to htpActive,
+                            "chipCode" to chipCode,
+                            "hexagonArch" to hexagonArch,
+                            "testedAtMs" to testedAtMs,
+                        )
+                    }
+                }
+            } finally {
+                // Always release the main-thread-only SelfCheckGate on the UI thread
+                // after the worker finishes, even if the Activity is destroyed.
+                val finalPayload = payload
+                activity.runOnUiThread {
+                    selfCheckGate.complete(false)
+                    completeReply(
+                        pending,
+                        if (activityDestroyed.get()) cancelPayload else finalPayload,
+                        synchronous = true,
+                    )
                 }
             }
         }
@@ -204,7 +349,12 @@ internal class DiagnosticsChannelHandler(
         if (id != selfCheckId.toString() || selfCheckClip == null || !selfCheckGate.beginExport(selfCheckId)) {
             return result.success(false)
         }
-        pendingExport = result
+        val pending = registerReply(result, cancelPayload = null)
+        if (!pendingExportRef.compareAndSet(null, pending)) {
+            selfCheckGate.endExport()
+            completeReply(pending, false, synchronous = true)
+            return
+        }
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(
@@ -216,9 +366,10 @@ internal class DiagnosticsChannelHandler(
                 REQ_SAVE_SELF_CHECK,
             )
         } catch (_: Exception) {
-            pendingExport = null
-            selfCheckGate.endExport()
-            result.success(false)
+            if (pendingExportRef.compareAndSet(pending, null)) {
+                selfCheckGate.endExport()
+                completeReply(pending, false, synchronous = true)
+            }
         }
     }
 
