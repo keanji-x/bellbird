@@ -367,9 +367,9 @@ class AppStrings {
     zh: '魔搭中国版 modelscope.cn',
   );
   String get modelSourceIntlHint => _pick(
-    en: 'GitHub · International',
-    es: 'GitHub · Internacional',
-    zh: 'GitHub · 国际源',
+    en: 'Hugging Face · huggingface.co',
+    es: 'Hugging Face · huggingface.co',
+    zh: 'Hugging Face · huggingface.co',
   );
   String get modelSourceLocalHint => _pick(
     en: 'Pick a folder containing .bbpack or .qtts files, no network needed',

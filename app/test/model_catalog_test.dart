@@ -113,11 +113,13 @@ void main() {
     expect(ModelCatalog.tryParseJson(jsonEncode(withIntlUrl)), isNull);
   });
 
-  test('accepts modelscope.cn and modelscope.ai Bellbird intlUrls', () {
+  test('accepts modelscope.cn and huggingface.co Bellbird intlUrls and rejects modelscope.ai', () {
     for (final url in [
-      'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.apk',
-      'https://www.modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.apk',
-      'https://modelscope.ai/models/KeanjiX/bellbird/resolve/master/foo.apk',
+      'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.bbpack',
+      'https://www.modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.bbpack',
+      'https://huggingface.co/xiejiann/bellbird/resolve/main/foo.bbpack',
+      'https://www.huggingface.co/xiejiann/bellbird/resolve/main/foo.bbpack',
+      'https://huggingface.co/api/resolve-cache/models/xiejiann/bellbird/fe12e3b8/models.json',
       'https://keanji-x.github.io/bellbird/models.json',
     ]) {
       final map = _validCatalogMap();
@@ -125,6 +127,17 @@ void main() {
           ((map['models'] as List).first['targets'] as Map)['v79'] as Map;
       target['intlUrl'] = url;
       expect(ModelCatalog.tryParseJson(jsonEncode(map)), isNotNull, reason: url);
+    }
+    for (final rejected in [
+      'https://modelscope.ai/models/KeanjiX/bellbird/resolve/master/foo.bbpack',
+      'https://huggingface.co/other-user/bellbird/resolve/main/foo.bbpack',
+      'https://huggingface.co/api/resolve-cache/models/other-user/bellbird/abc/models.json',
+    ]) {
+      final map = _validCatalogMap();
+      final target =
+          ((map['models'] as List).first['targets'] as Map)['v79'] as Map;
+      target['intlUrl'] = rejected;
+      expect(ModelCatalog.tryParseJson(jsonEncode(map)), isNull, reason: rejected);
     }
   });
 

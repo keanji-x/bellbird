@@ -238,7 +238,7 @@ class ModelDownloadAndImportTest {
         val fallbackManager = ModelDownloadManager(
             connectionOpener = { url ->
                 fallbackUrls.add(url.toString())
-                if (url.host == "keanji-x.github.io") {
+                if (url.host == "huggingface.co") {
                     FakeHttpURLConnection(url, code = 503)
                 } else {
                     FakeHttpURLConnection(url, code = 200, body = validJson.toByteArray(Charsets.UTF_8))
@@ -246,7 +246,7 @@ class ModelDownloadAndImportTest {
             },
         )
         assertEquals(validJson, fallbackManager.fetchCatalogJson("intl"))
-        assertEquals(listOf(GITHUB_PAGES_MANIFEST_URL, MODELSCOPE_AI_MANIFEST_URL), fallbackUrls)
+        assertEquals(listOf(HUGGINGFACE_MANIFEST_URL, GITHUB_PAGES_MANIFEST_URL), fallbackUrls)
 
         val capManager = ModelDownloadManager(
             connectionOpener = { url ->

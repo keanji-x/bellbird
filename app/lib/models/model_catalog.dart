@@ -140,12 +140,13 @@ bool _isAllowedBellbirdHttpsUrl(String rawUrl) {
     'github.com' =>
       rawPathOnly == '/keanji-x/bellbird' ||
           rawPathOnly.startsWith('/keanji-x/bellbird/'),
-    'modelscope.cn' ||
-    'www.modelscope.cn' ||
-    'modelscope.ai' ||
-    'www.modelscope.ai' =>
+    'modelscope.cn' || 'www.modelscope.cn' =>
       rawPathOnly == '/models/KeanjiX/bellbird' ||
           rawPathOnly.startsWith('/models/KeanjiX/bellbird/'),
+    'huggingface.co' || 'www.huggingface.co' =>
+      rawPathOnly == '/xiejiann/bellbird' ||
+          rawPathOnly.startsWith('/xiejiann/bellbird/') ||
+          rawPathOnly.startsWith('/api/resolve-cache/models/xiejiann/bellbird/'),
     _ => false,
   };
 }

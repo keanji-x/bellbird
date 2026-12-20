@@ -133,7 +133,7 @@ internal class ModelDownloadManager(
     fun fetchCatalogJson(source: String): String? {
         val candidates = when (source.lowercase(Locale.ROOT)) {
             "cn" -> listOf(MODELSCOPE_CN_MANIFEST_URL)
-            "intl" -> listOf(GITHUB_PAGES_MANIFEST_URL, MODELSCOPE_AI_MANIFEST_URL)
+            "intl" -> listOf(HUGGINGFACE_MANIFEST_URL, GITHUB_PAGES_MANIFEST_URL)
             else -> return null
         }
         for (url in candidates) {
