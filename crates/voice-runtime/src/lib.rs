@@ -16,6 +16,8 @@ pub mod diagnostics;
 pub mod observation;
 pub mod package;
 pub mod profile;
+pub mod registry;
+pub mod scheduler;
 pub mod stream;
 pub mod thermal;
 
@@ -30,6 +32,11 @@ pub use buffering::{BackpressurePolicy, BufferState, Buffering, FixedBudget, Wat
 pub use decoder::{DecoderFactory, DecoderSession, StreamingDecoder};
 pub use observation::Observation;
 pub use package::{ModelArch, QttsContainer, QttsMetadata, WeightPackage};
+pub use registry::{
+    EngineRuntime, LoadedModel, LoadedModelInfo, ModelFactory, ModelHandle, ModelLoadRequest,
+    ProtectedHandle,
+};
+pub use scheduler::{MemoryFootprint, NpuLeaseGuard, NpuPolicy, NpuScheduler, ResidencyState};
 pub use stream::{BackgroundPcmStream, BatchChunkMeta, BatchPcmStream, PcmStream, WorkerPcmStream};
 
 pub const INTER_SENTENCE_PAUSE_MS: usize = 180;

@@ -30,6 +30,77 @@ use voice_prosody::{
     inspect_prosody_qtts, validate_prosody_qtts_streaming, ProsodyDirector, QttsProsodyDirector,
     RulesOnlyDirector,
 };
+use voice_runtime::{LoadedModel, MemoryFootprint, NpuPolicy, ProtectedHandle, ResidencyState};
+
+/// Lightweight metadata-only proxy registered with [`crate::EngineRuntime`] so external callers
+/// can observe prosody residency without obtaining a strong `Arc<QttsProsodyDirector>` that could
+/// outlive `ProsodyManager`'s single-residency `retiring_drops` discipline.
+struct ProsodyRegistryProxy {
+    model_id: String,
+    mmap_bytes: u64,
+}
+
+impl LoadedModel for ProsodyRegistryProxy {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn arch(&self) -> &str {
+        "prosody_lm"
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::CoResident
+    }
+
+    fn residency(&self) -> ResidencyState {
+        ResidencyState::Active
+    }
+
+    fn memory_footprint(&self) -> MemoryFootprint {
+        MemoryFootprint {
+            mmap_bytes: self.mmap_bytes,
+            cpu_ram_bytes: 0,
+            npu_bytes: 0,
+        }
+    }
+
+    fn park_npu(&self) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    fn activate_npu(&self) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
+/// RAII guard unregistering a service-owned [`ProsodyRegistryProxy`] handle on `Drop`.
+///
+/// Because [`ProsodyRegistryProxy`] is [`NpuPolicy::CoResident`], `unload_protected` bypasses
+/// `TransitionGuard` and is guaranteed to succeed even during concurrent exclusive NPU transitions.
+struct ProsodyHandleGuard(Option<ProtectedHandle>);
+
+impl ProsodyHandleGuard {
+    fn new(token: ProtectedHandle) -> Self {
+        Self(Some(token))
+    }
+}
+
+impl Drop for ProsodyHandleGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            let _ = crate::runtime().unload_protected(token);
+        }
+    }
+}
 
 /// Status snapshot exported to Settings UI via `bellbird_prosody_status_json`.
 #[derive(Debug, Clone)]
@@ -148,6 +219,7 @@ struct ProsodySlot {
     active_key: Option<ProsodySourceKey>,
     active_path: Option<String>,
     active_summary: Option<ProsodyModelSummary>,
+    active_handle: Option<ProsodyHandleGuard>,
     last_error: Option<String>,
     director: Option<Arc<dyn ProsodyDirector>>,
     epoch_cancel: Arc<AtomicBool>,
@@ -174,6 +246,7 @@ impl Default for ProsodySlot {
             active_key: None,
             active_path: None,
             active_summary: None,
+            active_handle: None,
             last_error: None,
             director: None,
             epoch_cancel: Arc::new(AtomicBool::new(false)),
@@ -206,15 +279,18 @@ impl ProsodySlot {
     }
 }
 
-/// Ensures a taken `Arc<dyn ProsodyDirector>` is dropped strictly OUTSIDE `slot` while keeping
+/// Ensures a taken `Arc<dyn ProsodyDirector>` (and its optional [`ModelHandle`] registered in
+/// [`crate::runtime`]) is unloaded/dropped strictly OUTSIDE `slot` while keeping
 /// `slot.retiring_drops > 0` until the `Drop` finishes, then decrements and wakes all waiters.
 struct RetiringDropGuard {
     slot: Arc<(Mutex<ProsodySlot>, Condvar)>,
+    handle: Option<ProsodyHandleGuard>,
     director: Option<Arc<dyn ProsodyDirector>>,
 }
 
 impl Drop for RetiringDropGuard {
     fn drop(&mut self) {
+        drop(self.handle.take());
         drop(self.director.take());
         let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
         s.retiring_drops = s.retiring_drops.saturating_sub(1);
@@ -277,13 +353,18 @@ impl ProsodyManager {
     }
 
     fn take_retiring_guard(&self, s: &mut ProsodySlot) -> Option<RetiringDropGuard> {
-        s.director.take().map(|dir| {
+        let handle = s.active_handle.take();
+        let director = s.director.take();
+        if director.is_some() || handle.is_some() {
             s.retiring_drops += 1;
-            RetiringDropGuard {
+            Some(RetiringDropGuard {
                 slot: Arc::clone(&self.slot),
-                director: Some(dir),
-            }
-        })
+                handle,
+                director,
+            })
+        } else {
+            None
+        }
     }
 
     /// Update mode and intensity.
@@ -424,6 +505,22 @@ impl ProsodyManager {
     where
         F: FnOnce(&AtomicBool) -> Result<Arc<dyn ProsodyDirector>, TtsError>,
     {
+        self.load_with_key_and_handle(source_key, path_label, |cancel| {
+            Ok((loader(cancel)?, None))
+        })
+    }
+
+    fn load_with_key_and_handle<F>(
+        &self,
+        source_key: Option<ProsodySourceKey>,
+        path_label: Option<String>,
+        loader: F,
+    ) -> Result<ProsodyModelSummary, TtsError>
+    where
+        F: FnOnce(
+            &AtomicBool,
+        ) -> Result<(Arc<dyn ProsodyDirector>, Option<ProsodyHandleGuard>), TtsError>,
+    {
         // Phase 1: Validate mode, fast-path identity check, and cancel any in-flight loader/worker
         // BEFORE waiting on `load_mutex` so a newer switch interrupts an older slow load right away.
         let (my_epoch, load_cancel, old_dir, old_pf) = {
@@ -516,16 +613,19 @@ impl ProsodyManager {
         let loaded = loader(&load_cancel);
 
         match loaded {
-            Ok(new_dir) => {
+            Ok((new_dir, new_handle)) => {
                 let summary = new_dir.summary().clone();
                 let mut discard: Option<Arc<dyn ProsodyDirector>> = None;
+                let mut discard_handle: Option<ProsodyHandleGuard> = None;
                 let commit_ok = {
                     let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
                     if s.epoch != my_epoch || s.mode != ProsodyMode::AutoModel {
                         discard = Some(new_dir);
+                        discard_handle = new_handle;
                         false
                     } else {
                         s.director = Some(new_dir);
+                        s.active_handle = new_handle;
                         s.active_key = source_key;
                         s.active_path = path_label;
                         s.active_summary = Some(summary.clone());
@@ -534,7 +634,8 @@ impl ProsodyManager {
                         true
                     }
                 };
-                // Drop stale director OUTSIDE lock if superseded while loading
+                // Unload proxy handle and drop stale director strictly OUTSIDE lock if superseded
+                drop(discard_handle);
                 drop(discard);
                 if commit_ok {
                     Ok(summary)
@@ -568,9 +669,18 @@ impl ProsodyManager {
         device: DeviceProfile,
     ) -> Result<ProsodyModelSummary, TtsError> {
         let key = ProsodySourceKey::from_source(&source)?;
-        self.load_with_key(Some(key), path_label, move |cancel| {
-            let dir = QttsProsodyDirector::open(&source, &device, cancel)?;
-            Ok(Arc::new(dir) as Arc<dyn ProsodyDirector>)
+        self.load_with_key_and_handle(Some(key), path_label, move |cancel| {
+            let dir = Arc::new(QttsProsodyDirector::open(&source, &device, cancel)?);
+            let summary = dir.summary();
+            let proxy = Arc::new(ProsodyRegistryProxy {
+                model_id: summary.model_id.clone(),
+                mmap_bytes: summary.file_size_bytes,
+            });
+            let handle = crate::runtime().register_protected(proxy)?;
+            Ok((
+                dir as Arc<dyn ProsodyDirector>,
+                Some(ProsodyHandleGuard::new(handle)),
+            ))
         })
     }
 
@@ -1385,5 +1495,187 @@ mod tests {
         t_off.join().unwrap();
         assert!(drop_finished.load(Ordering::SeqCst));
         assert_eq!(mgr.status().state, ProsodyState::Off);
+    }
+
+    #[test]
+    fn prosody_manager_uses_protected_proxy_handles_and_cleans_up_on_drop() {
+        let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mgr = ProsodyManager::new();
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+        let dropped_a = Arc::new(AtomicUsize::new(0));
+        let dropped_b = Arc::new(AtomicUsize::new(0));
+
+        let mut ha_cell = None;
+        mgr.load_with_key_and_handle(
+            Some(ProsodySourceKey::Label("p4_a".into())),
+            Some("p4_a".into()),
+            |_| {
+                let tok = crate::runtime()
+                    .register_protected(Arc::new(ProsodyRegistryProxy {
+                        model_id: "p4_prosody_a".into(),
+                        mmap_bytes: 128,
+                    }))
+                    .unwrap();
+                ha_cell = Some(tok.handle());
+                Ok((
+                    Arc::new(FakeDirector {
+                        summary: ProsodyModelSummary {
+                            model_id: "p4_prosody_a".into(),
+                            display_name: "A".into(),
+                            backbone: "qwen3".into(),
+                            quant: "q8_0_g32".into(),
+                            schema_version: 1,
+                            file_size_bytes: 128,
+                            label_count: 6,
+                        },
+                        delay_ms: 0,
+                        control: None,
+                        dropped: Arc::clone(&dropped_a),
+                        entered: None,
+                        release: None,
+                    }) as Arc<dyn ProsodyDirector>,
+                    Some(ProsodyHandleGuard::new(tok)),
+                ))
+            },
+        )
+        .unwrap();
+        let ha = ha_cell.unwrap();
+        // External callers only see the lightweight proxy (never QttsProsodyDirector) and
+        // cannot unload the protected proxy handle behind ProsodyManager's back.
+        assert!(crate::runtime().get_model(ha).is_ok());
+        assert!(crate::runtime()
+            .get_typed::<QttsProsodyDirector>(ha)
+            .is_err());
+        assert!(matches!(
+            crate::runtime().unload(ha),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // Hot-swap to B must unload A's proxy handle from EngineRuntime.
+        let mut hb_cell = None;
+        mgr.load_with_key_and_handle(
+            Some(ProsodySourceKey::Label("p4_b".into())),
+            Some("p4_b".into()),
+            |_| {
+                let tok = crate::runtime()
+                    .register_protected(Arc::new(ProsodyRegistryProxy {
+                        model_id: "p4_prosody_b".into(),
+                        mmap_bytes: 256,
+                    }))
+                    .unwrap();
+                hb_cell = Some(tok.handle());
+                Ok((
+                    Arc::new(FakeDirector {
+                        summary: ProsodyModelSummary {
+                            model_id: "p4_prosody_b".into(),
+                            display_name: "B".into(),
+                            backbone: "qwen3".into(),
+                            quant: "q8_0_g32".into(),
+                            schema_version: 1,
+                            file_size_bytes: 256,
+                            label_count: 6,
+                        },
+                        delay_ms: 0,
+                        control: None,
+                        dropped: Arc::clone(&dropped_b),
+                        entered: None,
+                        release: None,
+                    }) as Arc<dyn ProsodyDirector>,
+                    Some(ProsodyHandleGuard::new(tok)),
+                ))
+            },
+        )
+        .unwrap();
+        let hb = hb_cell.unwrap();
+        assert!(crate::runtime().get_model(ha).is_err());
+        assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
+        assert!(crate::runtime().get_model(hb).is_ok());
+
+        // Dropping the local ProsodyManager directly must automatically unregister B's proxy handle.
+        drop(mgr);
+        assert!(crate::runtime().get_model(hb).is_err());
+        assert_eq!(dropped_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prosody_proxy_cleanup_succeeds_during_exclusive_npu_transition() {
+        struct BlockingExclusiveModel {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            residency: AtomicU8,
+        }
+        impl LoadedModel for BlockingExclusiveModel {
+            fn model_id(&self) -> &str {
+                "prosody_test_blocking_ex"
+            }
+            fn arch(&self) -> &str {
+                "npu"
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::ExclusiveNpu
+            }
+            fn residency(&self) -> ResidencyState {
+                match self.residency.load(Ordering::Acquire) {
+                    0 => ResidencyState::Active,
+                    1 => ResidencyState::Parked,
+                    _ => ResidencyState::Unloaded,
+                }
+            }
+            fn memory_footprint(&self) -> MemoryFootprint {
+                MemoryFootprint::default()
+            }
+            fn park_npu(&self) -> Result<(), TtsError> {
+                self.entered.wait();
+                self.release.wait();
+                self.residency
+                    .store(ResidencyState::Parked as u8, Ordering::Release);
+                Ok(())
+            }
+            fn activate_npu(&self) -> Result<(), TtsError> {
+                self.residency
+                    .store(ResidencyState::Active as u8, Ordering::Release);
+                Ok(())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let ex_handle = crate::runtime()
+            .register_loaded(Arc::new(BlockingExclusiveModel {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                residency: AtomicU8::new(ResidencyState::Active as u8),
+            }))
+            .unwrap();
+        let proxy_tok = crate::runtime()
+            .register_protected(Arc::new(ProsodyRegistryProxy {
+                model_id: "p4_prosody_concurrent".into(),
+                mmap_bytes: 64,
+            }))
+            .unwrap();
+        let proxy_handle = proxy_tok.handle();
+        let guard = ProsodyHandleGuard::new(proxy_tok);
+
+        let park_thread = std::thread::spawn(move || crate::runtime().park(ex_handle));
+        entered.wait(); // Exclusive NPU TransitionGuard is actively held.
+
+        // Dropping ProsodyHandleGuard MUST succeed immediately without waiting on TransitionGuard.
+        drop(guard);
+        assert!(crate::runtime().get_model(proxy_handle).is_err());
+
+        release.wait();
+        park_thread.join().unwrap().unwrap();
+        crate::runtime().unload(ex_handle).unwrap();
     }
 }

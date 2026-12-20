@@ -1366,3 +1366,56 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
+    use super::VoxCpmModelFactory;
+    use voice_runtime::ModelFactory;
+
+    let factory = VoxCpmModelFactory::contract();
+    assert!(factory.supports_arch("voxcpm15"));
+    assert!(factory.supports_arch("voxcpm2"));
+    assert!(!factory.supports_arch("prosody_lm"));
+    assert!(!factory.supports_arch("mock"));
+
+    let parked_slot = std::sync::RwLock::new(None);
+    let shared = Arc::new(tiny_shared_cache());
+    let profile = DeviceProfile::probe();
+    let npu_reinit_attempts = std::sync::atomic::AtomicUsize::new(0);
+    let err = recover_prepared_resident(
+        &parked_slot,
+        false,
+        Path::new("."),
+        &AccelOffloadConfig::default(),
+        None,
+        &npu_reinit_attempts,
+        &profile,
+        &shared,
+        VocoderPrecision::Fp16,
+    );
+    assert!(matches!(err, Err(TtsError::Internal(_))));
+}
+
+#[test]
+fn park_guard_fails_fast_when_extra_worker_arc_clone_is_live() {
+    use super::take_resident_if_idle;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use voice_runtime::ResidencyState;
+
+    let slot = std::sync::RwLock::new(Some(Arc::new(42u32)));
+    let residency = AtomicU8::new(ResidencyState::Active as u8);
+    let worker_clone = Arc::clone(slot.read().unwrap().as_ref().unwrap());
+
+    // Extra worker clone is alive -> park must fail fast without touching slot or residency.
+    let err = take_resident_if_idle(&slot, &residency).unwrap_err();
+    assert!(matches!(err, TtsError::Internal(_)));
+    assert!(slot.read().unwrap().is_some());
+    assert_eq!(residency.load(Ordering::Acquire), ResidencyState::Active as u8);
+
+    // Once the unwinding worker drops its Arc clone, park succeeds cleanly.
+    drop(worker_clone);
+    let taken = take_resident_if_idle(&slot, &residency).unwrap();
+    assert_eq!(taken.as_deref(), Some(&42u32));
+    assert!(slot.read().unwrap().is_none());
+    assert_eq!(residency.load(Ordering::Acquire), ResidencyState::Parked as u8);
+}

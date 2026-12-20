@@ -9,6 +9,7 @@ mod resident;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -23,7 +24,7 @@ use voice_contract::{
 use voice_hal::dsp::{
     f32_to_pcm16_le_with_gain_limit, scale_pause_ms, SonicStreamScaler, StreamingSilenceTrimmer,
 };
-use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
 
 pub(crate) use anchor::{assess_anchor_waveform_health, VoiceAnchorMode};
 use anchor::{
@@ -50,13 +51,16 @@ use voice_runtime::accel::{
 use voice_runtime::decoder::{DecoderFactory, DecoderSession};
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{self, enter, Phase};
-use voice_runtime::package::QttsContainer;
+use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::profile::{Stage, StageTimer};
 use voice_runtime::stream::{
     StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY,
 };
 use voice_runtime::thermal;
-use voice_runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
+use voice_runtime::{
+    LoadedModel, MemoryFootprint, ModelFactory, ModelLoadConfig, ModelLoadRequest, NpuPolicy,
+    ResidencyState, VocoderPrecision, INTER_SENTENCE_PAUSE_MS,
+};
 use crate::text_frontend::{split_with_ranges_budget, ChunkBudget};
 use crate::voice_store::{
     is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_builtin_anchor_wav, now_epoch_ms,
@@ -79,7 +83,12 @@ pub struct VoxCpmLoadStats {
 pub struct VoxCpm15Pipeline {
     output_hz: u32,
     decoder_factory: Option<DecoderFactory<[f32]>>,
-    prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
+    container: Arc<QttsContainer>,
+    repack: Arc<RepackCache>,
+    repack_bytes: u64,
+    prepared: Arc<std::sync::RwLock<Option<Arc<PreparedVox>>>>,
+    residency: AtomicU8,
+    residency_lock: std::sync::Mutex<()>,
     npu_only: bool,
     cache_dir: PathBuf,
     accel_cfg: AccelOffloadConfig,
@@ -170,6 +179,9 @@ impl VoxCpm15Pipeline {
         let repack = Arc::new(container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?);
         let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
         let repack_cache_hit = repack.was_cache_hit();
+        let repack_bytes = std::fs::metadata(repack.path())
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         // Eagerly parse 73K-vocab tokenizer ONCE and validate all tensors so broken bundles fail fast.
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
@@ -216,7 +228,7 @@ impl VoxCpm15Pipeline {
             dims_preview.is_v2 && AudioVaeEncoder::load(&container, &dims_preview).is_ok();
         let mut voices = container.voices();
         let prepared = PreparedVox::try_new(
-            (container, repack, htp_health),
+            (Arc::clone(&container), Arc::clone(&repack), htp_health),
             |(model, cache, _)| {
                 VoxCpm15Engine::load_with_bundle_and_precision(
                     model,
@@ -252,7 +264,12 @@ impl VoxCpm15Pipeline {
         Ok(Self {
             output_hz: AUDIO_SAMPLE_RATE,
             decoder_factory: None,
-            prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
+            container,
+            repack,
+            repack_bytes,
+            prepared: Arc::new(std::sync::RwLock::new(Some(Arc::new(prepared)))),
+            residency: AtomicU8::new(ResidencyState::Active as u8),
+            residency_lock: std::sync::Mutex::new(()),
             npu_only,
             cache_dir: cache_dir.to_path_buf(),
             accel_cfg,
@@ -677,7 +694,7 @@ impl VoxCpm15Pipeline {
         // synchronously before spawning workers so contending streams fail fast instead of
         // blocking behind a slow consumer.
         let max_concurrent = {
-            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.current_prepared()?;
             let (_, _, health) = guard.borrow_owner();
             if guard.borrow_dependent().execution_profile().offloads_lm()
                 && (!health.is_poisoned() || npu_only)
@@ -1521,10 +1538,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
 
     fn is_htp_active(&self) -> bool {
         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        if guard.borrow_owner().2.is_poisoned() {
+        let Some(resident) = guard.as_ref() else {
+            return false;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
             return false;
         }
-        guard
+        resident
             .borrow_dependent()
             .execution_profile()
             .offloads_loc_dit()
@@ -1535,19 +1555,25 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return false;
         }
         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        if guard.borrow_owner().2.is_poisoned() {
+        let Some(resident) = guard.as_ref() else {
+            return false;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
             return false;
         }
-        let eng = guard.borrow_dependent();
+        let eng = resident.borrow_dependent();
         eng.has_loc_dit_b4() && (!eng.execution_profile().offloads_lm() || eng.has_loc_enc_b4())
     }
 
     fn stream_chunk_budget(&self) -> ChunkBudget {
         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        if guard.borrow_owner().2.is_poisoned() {
+        let Some(resident) = guard.as_ref() else {
+            return ChunkBudget::Standard;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
             return ChunkBudget::Standard;
         }
-        ChunkBudget::for_lm_max_seq(guard.borrow_dependent().external_lm_max_seq())
+        ChunkBudget::for_lm_max_seq(resident.borrow_dependent().external_lm_max_seq())
     }
 
     fn synthesize_stream(
@@ -1638,5 +1664,192 @@ impl VoicePipeline for VoxCpm15Pipeline {
             cancel,
             thermal,
         )
+    }
+}
+
+impl VoxCpm15Pipeline {
+    pub(super) fn parked_error() -> TtsError {
+        TtsError::Internal("VoxCPM model is parked; activate before synthesis".into())
+    }
+
+    fn current_prepared(&self) -> Result<Arc<PreparedVox>, TtsError> {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(Self::parked_error)
+    }
+}
+
+/// Atomically transition a resident slot to [`ResidencyState::Parked`] only when no worker
+/// holds an extra `Arc` clone. Fails fast without modifying `slot` or `residency` if a worker
+/// is still active or unwinding.
+pub(super) fn take_resident_if_idle<T>(
+    prepared: &std::sync::RwLock<Option<Arc<T>>>,
+    residency: &AtomicU8,
+) -> Result<Option<Arc<T>>, TtsError> {
+    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = slot.as_ref() {
+        if Arc::strong_count(active) > 1 {
+            return Err(TtsError::Internal(
+                "VoxCPM worker still active; cannot park NPU".into(),
+            ));
+        }
+    }
+    residency.store(ResidencyState::Parked as u8, Ordering::Release);
+    Ok(slot.take())
+}
+
+impl LoadedModel for VoxCpm15Pipeline {
+    fn model_id(&self) -> &str {
+        self.container.metadata.model_id.as_str()
+    }
+
+    fn arch(&self) -> &str {
+        "voxcpm15"
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        if self.accel_cfg.policy == AccelPolicy::CpuOnly {
+            NpuPolicy::CoResident
+        } else {
+            NpuPolicy::ExclusiveNpu
+        }
+    }
+
+    fn residency(&self) -> ResidencyState {
+        match self.residency.load(Ordering::Acquire) {
+            0 => ResidencyState::Active,
+            1 => ResidencyState::Parked,
+            _ => ResidencyState::Unloaded,
+        }
+    }
+
+    fn memory_footprint(&self) -> MemoryFootprint {
+        MemoryFootprint {
+            mmap_bytes: self.container.file_size_bytes() as u64,
+            cpu_ram_bytes: self.repack_bytes,
+            npu_bytes: 0,
+        }
+    }
+
+    fn park_npu(&self) -> Result<(), TtsError> {
+        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = take_resident_if_idle(&self.prepared, &self.residency)?;
+        // Drop `PreparedVox` strictly outside the `prepared` write lock so all ABI v3
+        // `AccelSubgraphHandle`s close (`voice_accel_close_v3`) and release HTP VTCM/ION/KV
+        // while keeping `WeightPackage` mmap, `RepackCache`, and `VoxCpmSharedCache` warm.
+        drop(old);
+        Ok(())
+    }
+
+    fn activate_npu(&self) -> Result<(), TtsError> {
+        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let slot = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                self.residency
+                    .store(ResidencyState::Active as u8, Ordering::Release);
+                return Ok(());
+            }
+        }
+        let fresh_bundle = if self.load_stats.dims.is_v2 {
+            resolve_voxcpm_accel_bundle(
+                &self.profile,
+                &self.cache_dir,
+                self.container.model_fingerprint,
+                true,
+                self.load_stats.dims.dit_mean_mode,
+                &self.accel_cfg,
+                self.staged_backends.as_deref(),
+            )
+        } else {
+            VoxCpmHtpBundle::cpu_only()
+        };
+        let fresh_health = Arc::clone(&fresh_bundle.health);
+        let fresh = PreparedVox::try_new(
+            (Arc::clone(&self.container), Arc::clone(&self.repack), fresh_health),
+            |(model, cache, _)| {
+                VoxCpm15Engine::load_with_bundle_and_precision(
+                    model,
+                    cache,
+                    self.profile.isa_tier,
+                    &self.shared,
+                    &fresh_bundle,
+                    self.vocoder_precision,
+                )
+            },
+        )?;
+        let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::new(fresh));
+        self.residency
+            .store(ResidencyState::Active as u8, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_healthy(&self) -> bool {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            None => true, // Parked cleanly
+            Some(resident) => !resident.borrow_owner().2.is_poisoned(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+/// [`ModelFactory`] loading `voxcpm15` / `voxcpm2` `.qtts` containers into [`VoxCpm15Pipeline`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VoxCpmModelFactory {
+    pub native_output: bool,
+}
+
+impl VoxCpmModelFactory {
+    pub const fn contract() -> Self {
+        Self {
+            native_output: false,
+        }
+    }
+
+    pub const fn native() -> Self {
+        Self {
+            native_output: true,
+        }
+    }
+}
+
+impl ModelFactory for VoxCpmModelFactory {
+    fn supports_arch(&self, arch: &str) -> bool {
+        matches!(ModelArch::from_arch_str(arch), ModelArch::VoxCpm15)
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::ExclusiveNpu
+    }
+
+    fn load(&self, req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
+        let container = match req.package.as_ref() {
+            Some(pkg) => Arc::clone(pkg),
+            None => Arc::new(QttsContainer::open(req.source)?),
+        };
+        let vox = VoxCpm15Pipeline::from_container_with_config(
+            container,
+            req.cache_dir,
+            req.device.clone(),
+            &req.config,
+        )?
+        .with_thermal_status(Arc::clone(&req.thermal));
+        let vox = if self.native_output {
+            vox.with_native_output()
+        } else {
+            vox
+        };
+        Ok(Arc::new(vox))
     }
 }
