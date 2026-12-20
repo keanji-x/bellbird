@@ -3,7 +3,6 @@ package io.bellbird.tts
 import android.content.Context
 import android.os.Build
 import java.io.File
-import java.net.URI
 import java.util.Locale
 
 const val MODEL_GUIDE_BASE_URL = "https://keanji-x.github.io/bellbird/download.html"
@@ -215,27 +214,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
 private val QCOM_SM_TOKEN_REGEX = Regex("\\b(SM\\d{4}[A-Z]?)\\b")
 private val GENERIC_HARDWARE_PLACEHOLDERS = setOf("", "unknown", "qcom", "default")
 
-internal fun isAllowedExternalUrl(rawUrl: String?): Boolean {
-    val trimmed = rawUrl?.trim() ?: return false
-    if (trimmed.isEmpty() || trimmed.length > 512) return false
-    if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return false
-    val uri = try {
-        URI(trimmed)
-    } catch (_: Exception) {
-        return false
-    }
-    if (!uri.isAbsolute || uri.isOpaque) return false
-    if (!"https".equals(uri.scheme, ignoreCase = true)) return false
-    if (uri.userInfo != null) return false
-    val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-    val path = uri.rawPath.orEmpty()
-    if (path.split('/').any { it == ".." }) return false
-    return when (host) {
-        "keanji-x.github.io" -> path == "/bellbird" || path.startsWith("/bellbird/")
-        "github.com" -> path == "/keanji-x/bellbird" || path.startsWith("/keanji-x/bellbird/")
-        else -> false
-    }
-}
+internal fun isAllowedExternalUrl(rawUrl: String?): Boolean = isAllowedBellbirdWebUrl(rawUrl)
 
 private fun cleanDeviceProp(raw: String?): String {
     val trimmed = raw?.trim().orEmpty()

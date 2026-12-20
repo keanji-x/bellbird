@@ -1,0 +1,259 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:bellbird/models/model_catalog.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Map<String, dynamic> _validCatalogMap() => {
+  'schemaVersion': 1,
+  'updatedAt': '2026-12-20',
+  'models': [
+    {
+      'id': 'voxcpm2',
+      'name': 'VoxCPM2 2.0B',
+      'sizeBytes': 1685774336,
+      'capabilities': ['tts', 'voice_clone'],
+      'status': 'available',
+      'targets': {
+        'v79': {
+          'version': 'model-v1',
+          'fileName': 'bellbird-model-v1-sd8elite-v79.apk',
+          'sizeBytes': 1685774336,
+          'sha256':
+              'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3',
+          'cnPath': 'releases/model-v1/bellbird-model-v1-sd8elite-v79.apk',
+          'intlUrl':
+              'https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk',
+        },
+      },
+    },
+  ],
+};
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('site/models.json and app/assets/models.json are byte-identical', () {
+    final siteBytes = File('../site/models.json').readAsBytesSync();
+    final assetBytes = File('assets/models.json').readAsBytesSync();
+    expect(assetBytes, equals(siteBytes));
+  });
+
+  test('parses real assets/models.json from disk and rootBundle', () async {
+    final rawDisk = File('assets/models.json').readAsStringSync();
+    final rawBundle = await rootBundle.loadString('assets/models.json');
+    expect(rawBundle, equals(rawDisk));
+
+    final catalog = ModelCatalog.tryParseJson(rawBundle);
+    expect(catalog, isNotNull);
+    expect(catalog!.schemaVersion, 1);
+    expect(catalog.updatedAt, '2026-12-20');
+    expect(catalog.models, hasLength(2));
+
+    final vox = catalog.models[0];
+    expect(vox.id, 'voxcpm2');
+    expect(vox.name, 'VoxCPM2 2.0B');
+    expect(vox.sizeBytes, 1681376732);
+    expect(vox.status, ModelCatalogStatus.available);
+    expect(vox.capabilities, [ModelCapability.tts, ModelCapability.voiceClone]);
+    expect(vox.targets.keys, containsAll(['v79', 'v75']));
+    expect(
+      vox.targets['v79']!.fileName,
+      'bellbird-model-v1-sd8elite-v79.apk',
+    );
+    expect(vox.targets['v79']!.sizeBytes, 1681376732);
+    expect(vox.targets['v79']!.cnPath, isEmpty);
+    expect(vox.targets['v75']!.sizeBytes, 1613333980);
+
+    final music = catalog.models[1];
+    expect(music.id, 'music_gen');
+    expect(music.status, ModelCatalogStatus.comingSoon);
+    expect(music.capabilities, [ModelCapability.musicGeneration]);
+    expect(music.targets, isEmpty);
+  });
+
+  test('maps unknown capabilities to ModelCapability.unknown', () {
+    final map = _validCatalogMap();
+    (map['models'] as List).first['capabilities'] = ['tts', 'future_cap'];
+    final parsed = ModelCatalog.tryParseJson(jsonEncode(map));
+    expect(parsed, isNotNull);
+    expect(parsed!.models.first.capabilities, [
+      ModelCapability.tts,
+      ModelCapability.unknown,
+    ]);
+  });
+
+  test('allows empty sha256 only when both cnPath and intlUrl are empty', () {
+    final placeholder = _validCatalogMap();
+    final pTarget =
+        ((placeholder['models'] as List).first['targets'] as Map)['v79'] as Map;
+    pTarget['sha256'] = '';
+    pTarget['cnPath'] = '';
+    pTarget['intlUrl'] = '';
+    expect(ModelCatalog.tryParseJson(jsonEncode(placeholder)), isNotNull);
+
+    final withCnPath = _validCatalogMap();
+    final cnTarget =
+        ((withCnPath['models'] as List).first['targets'] as Map)['v79'] as Map;
+    cnTarget['sha256'] = '';
+    cnTarget['intlUrl'] = '';
+    expect(ModelCatalog.tryParseJson(jsonEncode(withCnPath)), isNull);
+
+    final withIntlUrl = _validCatalogMap();
+    final intlTarget =
+        ((withIntlUrl['models'] as List).first['targets'] as Map)['v79'] as Map;
+    intlTarget['sha256'] = '';
+    intlTarget['cnPath'] = '';
+    expect(ModelCatalog.tryParseJson(jsonEncode(withIntlUrl)), isNull);
+  });
+
+  test('accepts modelscope.cn and modelscope.ai Bellbird intlUrls', () {
+    for (final url in [
+      'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.apk',
+      'https://www.modelscope.cn/models/KeanjiX/bellbird/resolve/master/foo.apk',
+      'https://modelscope.ai/models/KeanjiX/bellbird/resolve/master/foo.apk',
+      'https://keanji-x.github.io/bellbird/models.json',
+    ]) {
+      final map = _validCatalogMap();
+      final target =
+          ((map['models'] as List).first['targets'] as Map)['v79'] as Map;
+      target['intlUrl'] = url;
+      expect(ModelCatalog.tryParseJson(jsonEncode(map)), isNotNull, reason: url);
+    }
+  });
+
+  test('rejects invalid JSON, schemaVersion, empty models, and bad status', () {
+    expect(ModelCatalog.tryParseJson('{not-json'), isNull);
+    expect(ModelCatalog.tryParseJson('[]'), isNull);
+
+    final badSchema = _validCatalogMap()..['schemaVersion'] = 2;
+    expect(ModelCatalog.tryParseJson(jsonEncode(badSchema)), isNull);
+
+    final doubleSchema = _validCatalogMap()..['schemaVersion'] = 1.0;
+    expect(ModelCatalog.tryParseJson(jsonEncode(doubleSchema)), isNull);
+
+    final doubleSize = _validCatalogMap();
+    (doubleSize['models'] as List).first['sizeBytes'] = 1.5;
+    expect(ModelCatalog.tryParseJson(jsonEncode(doubleSize)), isNull);
+
+    final oversized = ' ' * 262145;
+    expect(ModelCatalog.tryParseJson(oversized), isNull);
+    expect(ModelCatalog.tryParseJson(''), isNull);
+
+    final emptyModels = _validCatalogMap()..['models'] = [];
+    expect(ModelCatalog.tryParseJson(jsonEncode(emptyModels)), isNull);
+
+    final badStatus = _validCatalogMap();
+    (badStatus['models'] as List).first['status'] = 'beta';
+    expect(ModelCatalog.tryParseJson(jsonEncode(badStatus)), isNull);
+
+    final negSize = _validCatalogMap();
+    (negSize['models'] as List).first['sizeBytes'] = -1;
+    expect(ModelCatalog.tryParseJson(jsonEncode(negSize)), isNull);
+  });
+
+  test('rejects tampered target fileName, sha256, cnPath, and intlUrl', () {
+    for (final badFile in [
+      '../evil.apk',
+      'dir/evil.apk',
+      'a..b.apk',
+      '.hidden',
+      '',
+    ]) {
+      final map = _validCatalogMap();
+      (((map['models'] as List).first['targets'] as Map)['v79']
+              as Map)['fileName'] =
+          badFile;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'fileName=$badFile',
+      );
+    }
+
+    for (final badSha in [
+      'ABC',
+      'CBA17CEAC5C3A0E6D9D0F3F90F18DF2F1917576AE0933ADF88DF1E002340BBA3',
+      'g' * 64,
+    ]) {
+      final map = _validCatalogMap();
+      (((map['models'] as List).first['targets'] as Map)['v79']
+              as Map)['sha256'] =
+          badSha;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'sha256=$badSha',
+      );
+    }
+
+    for (final badPath in [
+      '/abs/foo.apk',
+      'a/../b.apk',
+      'a/./b.apk',
+      'a/%2e%2e/b.apk',
+      'a\\b.apk',
+      'a//b.apk',
+    ]) {
+      final map = _validCatalogMap();
+      (((map['models'] as List).first['targets'] as Map)['v79']
+              as Map)['cnPath'] =
+          badPath;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'cnPath=$badPath',
+      );
+    }
+
+    for (final badUrl in [
+      'http://github.com/keanji-x/bellbird/releases/download/v1/a.apk',
+      'https://evil.example.com/keanji-x/bellbird/a.apk',
+      'https://github.com/other/bellbird/releases/download/v1/a.apk',
+      'https://github.com:443/keanji-x/bellbird/releases/download/v1/a.apk',
+      'https://github.com:8443/keanji-x/bellbird/releases/download/v1/a.apk',
+      'https://user@github.com/keanji-x/bellbird/releases/download/v1/a.apk',
+      'https://@github.com/keanji-x/bellbird/releases/download/v1/a.apk',
+      'https://github.com/keanji-x/bellbird/../other/a.apk',
+      'https://github.com/keanji-x/bellbird/%2e%2e/other/a.apk',
+      'https://github.com/keanji-x/bellbird/a%2fb.apk',
+      'https://github.com/keanji-x/bellbird/a%5cb.apk',
+      'https://github.com/keanji-x/bellbird/a%00b.apk',
+      'https://github.com/keanji-x/bellbird/a%0Ab.apk',
+      'https://github.com/keanji-x/bellbird/a%7Fb.apk',
+      'https://github.com/keanji-x/bellbird/%252e%252e/a.apk',
+      'https://github.com/keanji-x/bellbird/foo%FF.apk',
+      'https://github.com/keanji-x/bellbird/foo%ZZ.apk',
+      'https://github.com/keanji-x/bellbird/foo%2',
+      'https://github.com/keanji-x/bellbird/a\\b.apk',
+      'https://github.com/keanji-x/bellbird/a.apk\n',
+      'https://github.com/keanji-x/bellbird/a.apk ',
+    ]) {
+      final map = _validCatalogMap();
+      (((map['models'] as List).first['targets'] as Map)['v79']
+              as Map)['intlUrl'] =
+          badUrl;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'intlUrl=$badUrl',
+      );
+    }
+
+    // Raw Unicode path remains accepted (matching Kotlin policy).
+    final unicodeMap = _validCatalogMap();
+    (((unicodeMap['models'] as List).first['targets'] as Map)['v79']
+            as Map)['intlUrl'] =
+        'https://github.com/keanji-x/bellbird/releases/download/v1/模型.apk';
+    expect(ModelCatalog.tryParseJson(jsonEncode(unicodeMap)), isNotNull);
+
+    // UTF-8 byte cap rejects >256 KiB multibyte payloads even when UTF-16 length <= 256 KiB.
+    final oversizedUtf8Map = _validCatalogMap();
+    (oversizedUtf8Map['models'] as List).first['name'] = '中' * 90000;
+    final oversizedUtf8Json = jsonEncode(oversizedUtf8Map);
+    expect(oversizedUtf8Json.length, lessThan(262144));
+    expect(utf8.encode(oversizedUtf8Json).length, greaterThan(262144));
+    expect(ModelCatalog.tryParseJson(oversizedUtf8Json), isNull);
+  });
+}

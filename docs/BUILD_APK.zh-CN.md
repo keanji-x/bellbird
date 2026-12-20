@@ -19,7 +19,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
   [3] HTP 身份清单绑定          自动读取 .qtts 指纹 -> 生成 accel_bundle_manifest.json（可选自动降 IR<=10）
   [4] 原子化临时暂存            暂存 assets/voxcpm2.qtts + assets/accel/qnn/* + jniLibs（finally 必清理）
   [5] Flutter Release 打包      flutter build apk --release --target-platform android-arm64
-  [6] 硬发布门禁                zipalign -P 16 · apksigner（拒 debug 签名）· aapt2（零 INTERNET）· SHA256
+  [6] 硬发布门禁                zipalign -P 16 · apksigner（拒 debug 签名）· aapt2（禁 QUERY_ALL_PACKAGES）· SHA256
   [7] 可选 --push               安全推送 APK（及可选 --with-prosody 韵律模型）到手机 /sdcard/Download/
 ```
 
@@ -87,7 +87,7 @@ python3 scripts/build-apk.py \
 ```
 
 产物输出在 `dist/release/<version>-<profile>/`：
-- `Bellbird-<version>-<stem>-arm64.apk`（16 KB 对齐、正式签名、零 `INTERNET` 权限）
+- `Bellbird-<version>-<stem>-arm64.apk`（16 KB 对齐、正式签名、禁 `QUERY_ALL_PACKAGES`；`INTERNET` 仅用于模型清单与下载，推理 100% 离线）
 - `SHA256SUMS.txt`
 - `build-receipt.json`（含 git commit、`model_fp`、证书 SHA-256、权限列表、打包子图清单与推送路径）
 
@@ -100,7 +100,7 @@ python3 scripts/build-apk.py \
 | 轨道 | 产物命名规范（`--release-naming`） | 典型体积 | 权限与安全门禁 | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Detect（硬件检测）** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` 权限、16 KB 对齐、正式签名 | 安装前识别 SoC / `soc_id` 与 Hexagon 档位（`v69`/`v73`/`v75`/`v79`/`v81`） |
-| **2. Core（按芯片阵营主程序）** | `bellbird-<ver>-qcom-arm64.apk`（预留 `-cpu` / `-mtk`） | `~35–65 MB` | 零 `INTERNET` / 零 `QUERY_ALL_PACKAGES`、零 `.qtts` / 零 `.ctx.onnx`、16 KB 对齐、正式签名 | 高通全系唯一主应用，内置 ABI v3 `libvoice_plugin_qnn.so` 与多代 Hexagon Stub/Skel 运行时 |
+| **2. Core（按芯片阵营主程序）** | `bellbird-<ver>-qcom-arm64.apk`（预留 `-cpu` / `-mtk`） | `~35–65 MB` | 禁 `QUERY_ALL_PACKAGES`（`INTERNET` 仅用于模型清单与下载，推理 100% 离线、零遥测）、零 `.qtts` / 零 `.ctx.onnx`、16 KB 对齐、正式签名 | 高通全系唯一主应用，内置 ABI v3 `libvoice_plugin_qnn.so` 与多代 Hexagon Stub/Skel 运行时 |
 | **3. ModelPack（按芯片零代码模型包）** | `bellbird-model-<ver>-<chip>-<arch>.apk` | 按芯片档位 | `hasCode="false"`、`0` 权限、同证书正式签名、`.qtts` `ZIP_STORED` 零拷贝 mmap、16 KB 对齐 | 纯数据模型包（`.qtts` + `assets/accel/qnn/*` + `accel_bundle_manifest.json`），供 Core 同签名免权发现 |
 
 ### 轨道 1：构建硬件检测工具 `Bellbird-Detect.apk`
@@ -196,7 +196,7 @@ python3 scripts/build-apk.py \
 - **拒绝覆盖已有资产**：若 `app/android/app/src/main/assets/` 下已存在手动放置的 `.qtts` 或 `accel/`，工具直接报错拒绝覆盖。
 - **多设备绝不盲推**：检测到 2 台及以上在线 ADB 设备时拒绝自动猜测，必须通过 `--device <serial>` 或 `build/local.toml` 显式指定目标手机。
 - **防降级保护**：推机前自动查询目标手机当前已安装的 `io.bellbird.tts` `versionCode`，低于现有版本时提前报错拦截（除非显式 `--allow-downgrade`）。
-- **硬发布门禁**：强制验证 `zipalign -c -P 16 4`、拒绝 `CN=Android Debug`（除非 `--allow-debug-sign`）、强制校验无 `android.permission.INTERNET` 与 `android.permission.QUERY_ALL_PACKAGES` 权限；Core APK 强制审计零 `.qtts` / 零 `.ctx.onnx` / 零模型图污染且必需 `.so` 齐全；ModelPack APK 强制校验 `0` 权限且 `.qtts` 为 `ZIP_STORED` 未压缩存储。
+- **硬发布门禁**：强制验证 `zipalign -c -P 16 4`、拒绝 `CN=Android Debug`（除非 `--allow-debug-sign`）、强制校验无 `android.permission.QUERY_ALL_PACKAGES`（主程序允许 `INTERNET` 仅用于模型清单与下载，自定义 TOML 仍可按需加入 `forbid_permissions = ["android.permission.INTERNET"]`）；Core APK 强制审计零 `.qtts` / 零 `.ctx.onnx` / 零模型图污染且必需 `.so` 齐全；ModelPack APK 强制校验 `0` 权限且 `.qtts` 为 `ZIP_STORED` 未压缩存储。
 
 ---
 

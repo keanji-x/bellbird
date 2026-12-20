@@ -12,6 +12,5 @@ require_release_keystore = true
 [audit]
 require_16kb_align = true
 forbid_permissions = [
-    "android.permission.INTERNET",
     "android.permission.QUERY_ALL_PACKAGES",
 ]

@@ -612,12 +612,13 @@ def test_core_apk_zip_contamination_gate_and_query_all_packages_denial(tmp_path:
             required_runtime_libs=["libonnxruntime.so"],
         )
 
-    # 4. Universal INTERNET + QUERY_ALL_PACKAGES denial across all profiles & custom minimal TOMLs
+    # 4. Universal QUERY_ALL_PACKAGES denial across all profiles (INTERNET allowed by default;
+    # custom TOMLs can still opt-in to forbidding INTERNET while keeping QUERY_ALL_PACKAGES forbidden)
     for prof in MOD.list_profiles():
         args = MOD.parse_args(["--profile", prof["id"], "--no-local-config"])
         plan = MOD.resolve_plan(args)
-        assert "android.permission.INTERNET" in plan.forbid_permissions
         assert "android.permission.QUERY_ALL_PACKAGES" in plan.forbid_permissions
+        assert "android.permission.INTERNET" not in plan.forbid_permissions
 
     custom_toml = tmp_path / "custom_minimal.toml"
     custom_toml.write_text(

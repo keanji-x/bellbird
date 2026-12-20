@@ -7,7 +7,7 @@ import io.bellbird.tts.api.IBellbirdSession;
 /**
  * Bellbird Cross-Process Local Voice Engine Contract (v2).
  *
- * Designed for zero-INTERNET-permission local Binder IPC between `io.bellbird.tts`
+ * Designed for offline local Binder IPC (zero network I/O) between `io.bellbird.tts`
  * and local audio/accessibility/media clients:
  * - Clients MUST bind with `Context.BIND_AUTO_CREATE | Context.BIND_IMPORTANT` while
  *   holding a foreground media playback service so OEM power managers do not throttle
