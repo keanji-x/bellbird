@@ -1,152 +1,16 @@
-//! LongRoPE tables, biased linear projections, and unified MiniCPM4 transformer blocks.
+//! Unified MiniCPM-4 transformer blocks composing atomic primitives from `voice-nn`.
 
 use voice_contract::{CancelToken, TtsError};
-use voice_hal::ops::{rmsnorm_batch, silu_mul};
-use voice_hal::{ClusterThreadPool, KleidiCpuBackend, RepackCache, StaticArena};
+use voice_hal::RepackCache;
+use voice_nn::{gqa_attend_single, ComputeBackend, KvCache, LinearWeight, LongRopeTable};
 
-use crate::nn::LinearWeight;
+use crate::nn::linear_weight_from_qtts;
 use crate::qtts_format::QttsContainer;
 
 use super::{VoxCpm15Dims, PREFILL_CHUNK};
 
-// ============================================================================
-// 3. LongRoPE Table (`MiniCPMLongRoPE`)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-pub struct LongRopeTable {
-    pub head_dim: usize,
-    pub max_seq: usize,
-    pub cos: Vec<f32>, // [max_seq, head_dim / 2]
-    pub sin: Vec<f32>, // [max_seq, head_dim / 2]
-}
-
-impl LongRopeTable {
-    pub fn new(
-        head_dim: usize,
-        max_seq: usize,
-        theta: f32,
-        max_position_embeddings: usize,
-        original_max_position_embeddings: usize,
-        short_factor: &[f32],
-    ) -> Self {
-        let half = head_dim / 2;
-        let scale = (max_position_embeddings as f64)
-            / (original_max_position_embeddings.max(2) as f64);
-        let scaling_factor = (1.0
-            + scale.ln() / (original_max_position_embeddings.max(2) as f64).ln())
-        .sqrt() as f32;
-
-        let mut inv_freq = vec![0.0f32; half];
-        for (i, slot) in inv_freq.iter_mut().enumerate() {
-            let ext = short_factor.get(i).copied().unwrap_or(1.0);
-            let base_inv = 1.0f32 / theta.powf((2 * i) as f32 / head_dim as f32);
-            *slot = base_inv / ext;
-        }
-
-        let mut cos = vec![0.0f32; max_seq * half];
-        let mut sin = vec![0.0f32; max_seq * half];
-        for pos in 0..max_seq {
-            let p = pos as f32;
-            let row = pos * half;
-            for i in 0..half {
-                let angle = p * inv_freq[i];
-                cos[row + i] = angle.cos() * scaling_factor;
-                sin[row + i] = angle.sin() * scaling_factor;
-            }
-        }
-        Self {
-            head_dim,
-            max_seq,
-            cos,
-            sin,
-        }
-    }
-
-    /// Fill full-width `[cos_half, cos_half]` and `[sin_half, sin_half]` (`head_dim` elements)
-    /// at sequence position `pos` for external split-half RoPE accelerators (e.g. QNN HTP LM shards).
-    #[inline]
-    pub fn fill_cos_sin_full(&self, pos: usize, cos_out: &mut [f32], sin_out: &mut [f32]) {
-        let half = self.head_dim / 2;
-        debug_assert!(pos < self.max_seq);
-        debug_assert_eq!(cos_out.len(), self.head_dim);
-        debug_assert_eq!(sin_out.len(), self.head_dim);
-        let base = pos * half;
-        cos_out[..half].copy_from_slice(&self.cos[base..base + half]);
-        cos_out[half..self.head_dim].copy_from_slice(&self.cos[base..base + half]);
-        sin_out[..half].copy_from_slice(&self.sin[base..base + half]);
-        sin_out[half..self.head_dim].copy_from_slice(&self.sin[base..base + half]);
-    }
-
-    /// Apply split-half LongRoPE in-place to `num_heads` contiguous heads at `pos`.
-    #[inline]
-    pub fn apply_inplace(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
-        let half = self.head_dim / 2;
-        debug_assert!(pos < self.max_seq);
-        debug_assert_eq!(vec.len(), num_heads * self.head_dim);
-        let c = &self.cos[pos * half..(pos + 1) * half];
-        let s = &self.sin[pos * half..(pos + 1) * half];
-        for h in 0..num_heads {
-            let head = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
-            for i in 0..half {
-                let x0 = head[i];
-                let x1 = head[i + half];
-                head[i] = x0 * c[i] - x1 * s[i];
-                head[i + half] = x1 * c[i] + x0 * s[i];
-            }
-        }
-    }
-}
-
-// ============================================================================
-// 4. Zero-Copy Weight Wrappers & Unified `MiniCpmBlock` (48 layers total!)
-// ============================================================================
-
-pub(super) struct BiasedLinear<'a> {
-    pub(super) weight: LinearWeight<'a>,
-    pub(super) bias: Vec<f32>,
-}
-
-impl<'a> BiasedLinear<'a> {
-    pub(super) fn load(
-        container: &'a QttsContainer,
-        repack: &'a RepackCache,
-        prefix: &str,
-    ) -> Result<Self, TtsError> {
-        let weight = LinearWeight::load(container, repack, &format!("{prefix}.weight"))?;
-        let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
-        if bias.len() != weight.n() {
-            return Err(TtsError::InvalidModel(format!(
-                "{prefix} bias len {} != weight n {}",
-                bias.len(),
-                weight.n()
-            )));
-        }
-        Ok(Self { weight, bias })
-    }
-
-    pub(super) fn forward(
-        &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
-        m: usize,
-        lhs: &[f32],
-        dst: &mut [f32],
-    ) {
-        let n = self.weight.n();
-        self.weight.matmul(backend, pool, arena, m, lhs, dst);
-        for row in 0..m {
-            let r = &mut dst[row * n..(row + 1) * n];
-            for j in 0..n {
-                r[j] += self.bias[j];
-            }
-        }
-    }
-}
-
-/// Unified MiniCPM-4 transformer block powering `base_lm` (24L), `residual_lm` (8L),
-/// `feat_encoder` (8L), and `feat_decoder` / `LocDiT` (8L).
+/// Unified MiniCPM-4 transformer block powering `base_lm` (24L/28L), `residual_lm` (8L),
+/// `feat_encoder` (8L/12L), and `feat_decoder` / `LocDiT` (8L/12L).
 pub(super) struct MiniCpmBlock<'a> {
     pub(super) input_norm: Vec<f32>,
     pub(super) post_attn_norm: Vec<f32>,
@@ -169,13 +33,41 @@ impl<'a> MiniCpmBlock<'a> {
             input_norm: container.tensor_f32_vec(&format!("{prefix}.input_layernorm.weight"))?,
             post_attn_norm: container
                 .tensor_f32_vec(&format!("{prefix}.post_attention_layernorm.weight"))?,
-            q_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.q_proj.weight"))?,
-            k_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.k_proj.weight"))?,
-            v_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.v_proj.weight"))?,
-            o_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.o_proj.weight"))?,
-            gate_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.gate_proj.weight"))?,
-            up_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.up_proj.weight"))?,
-            down_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.down_proj.weight"))?,
+            q_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.self_attn.q_proj.weight"),
+            )?,
+            k_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.self_attn.k_proj.weight"),
+            )?,
+            v_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.self_attn.v_proj.weight"),
+            )?,
+            o_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.self_attn.o_proj.weight"),
+            )?,
+            gate_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.mlp.gate_proj.weight"),
+            )?,
+            up_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.mlp.up_proj.weight"),
+            )?,
+            down_proj: linear_weight_from_qtts(
+                container,
+                repack,
+                &format!("{prefix}.mlp.down_proj.weight"),
+            )?,
         })
     }
 }
@@ -292,11 +184,9 @@ impl<'a> MiniCpmBackbone<'a> {
     /// Shared transformer layer + final RMSNorm pipeline across causal prefill, causal B1/Batch
     /// decode, and bidirectional encoder/DiT passes. `attend` receives `(layer_idx, q, k, v, scores, attn_out)`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_layers<F>(
+    pub(super) fn run_layers<B, F>(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &B,
         hidden: &mut [f32],
         m: usize,
         scratch: &mut MiniCpmScratch,
@@ -304,6 +194,7 @@ impl<'a> MiniCpmBackbone<'a> {
         mut attend: F,
     ) -> Result<(), TtsError>
     where
+        B: ComputeBackend + ?Sized,
         F: FnMut(usize, &mut [f32], &mut [f32], &[f32], &mut [f32], &mut [f32]),
     {
         let h = self.hidden_size;
@@ -317,7 +208,9 @@ impl<'a> MiniCpmBackbone<'a> {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // Match the 0..14 shard exported by export_real_lm.py.
             if layer_idx == 14 && self.observed == Some(Op::P0) {
-                if let Some(first) = probe.take() { first.finish(hidden); }
+                if let Some(first) = probe.take() {
+                    first.finish(hidden);
+                }
                 probe = Some(Probe::start(Op::P1));
             }
             if cancel.is_cancelled() {
@@ -325,45 +218,43 @@ impl<'a> MiniCpmBackbone<'a> {
             }
 
             let norm = &mut scratch.norm[..m * h];
-            rmsnorm_batch(hidden, &layer.input_norm, h, self.rms_eps, norm);
+            backend.rmsnorm_batch(hidden, &layer.input_norm, h, self.rms_eps, norm);
 
             let q = &mut scratch.q[..m * q_dim];
             let k = &mut scratch.k[..m * kv_dim];
             let v = &mut scratch.v[..m * kv_dim];
-            layer.q_proj.matmul(backend, pool, arena, m, norm, q);
-            layer.k_proj.matmul(backend, pool, arena, m, norm, k);
-            layer.v_proj.matmul(backend, pool, arena, m, norm, v);
+            layer.q_proj.matmul(backend, m, norm, q);
+            layer.k_proj.matmul(backend, m, norm, k);
+            layer.v_proj.matmul(backend, m, norm, v);
 
             let attn_out = &mut scratch.attn_out[..m * q_dim];
             attend(layer_idx, q, k, v, &mut scratch.scores, attn_out);
 
             let proj_out = &mut scratch.proj_out[..m * h];
-            layer
-                .o_proj
-                .matmul(backend, pool, arena, m, attn_out, proj_out);
+            layer.o_proj.matmul(backend, m, attn_out, proj_out);
             for (dst, &p) in hidden.iter_mut().zip(proj_out.iter()) {
                 *dst += p * res_scale;
             }
 
-            rmsnorm_batch(hidden, &layer.post_attn_norm, h, self.rms_eps, norm);
+            backend.rmsnorm_batch(hidden, &layer.post_attn_norm, h, self.rms_eps, norm);
             let gate = &mut scratch.gate[..m * inter];
             let up = &mut scratch.up[..m * inter];
-            layer.gate_proj.matmul(backend, pool, arena, m, norm, gate);
-            layer.up_proj.matmul(backend, pool, arena, m, norm, up);
+            layer.gate_proj.matmul(backend, m, norm, gate);
+            layer.up_proj.matmul(backend, m, norm, up);
             let act = &mut scratch.act[..m * inter];
-            silu_mul(gate, up, act);
-            layer
-                .down_proj
-                .matmul(backend, pool, arena, m, act, proj_out);
+            backend.silu_mul(gate, up, act);
+            layer.down_proj.matmul(backend, m, act, proj_out);
             for (dst, &p) in hidden.iter_mut().zip(proj_out.iter()) {
                 *dst += p * res_scale;
             }
         }
 
         let norm = &mut scratch.norm[..m * h];
-        rmsnorm_batch(hidden, &self.final_norm, h, self.rms_eps, norm);
+        backend.rmsnorm_batch(hidden, &self.final_norm, h, self.rms_eps, norm);
         hidden.copy_from_slice(norm);
-        if let Some(last) = probe { last.finish(hidden); }
+        if let Some(last) = probe {
+            last.finish(hidden);
+        }
         Ok(())
     }
 
@@ -372,13 +263,11 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_prefill_causal(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
         seq_len: usize,
-        kv_cache: &mut BackboneKvCache,
+        kv_cache: &mut KvCache,
         scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -402,8 +291,6 @@ impl<'a> MiniCpmBackbone<'a> {
 
             self.run_layers(
                 backend,
-                pool,
-                arena,
                 h_chunk,
                 chunk,
                 scratch,
@@ -443,7 +330,7 @@ impl<'a> MiniCpmBackbone<'a> {
             start += chunk;
         }
 
-        kv_cache.len = seq_len;
+        kv_cache.set_len(seq_len);
         Ok(())
     }
 
@@ -452,23 +339,20 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_step_causal(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         input: &[f32],
         pos: usize,
-        kv_cache: &mut BackboneKvCache,
+        kv_cache: &mut KvCache,
         scratch: &mut MiniCpmScratch,
         out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let prev_len = kv_cache.len;
-        kv_cache.len = pos;
+        let prev_len = kv_cache.len();
+        kv_cache.ensure_capacity(pos);
+        kv_cache.set_len(pos);
         let res = self.decode_step_batch(
             backend,
-            pool,
-            arena,
             rope,
             &[0],
             input,
@@ -478,24 +362,22 @@ impl<'a> MiniCpmBackbone<'a> {
             cancel,
         );
         if res.is_err() {
-            kv_cache.len = prev_len;
+            kv_cache.set_len(prev_len);
         }
         res
     }
 
     /// Batched causal decode step across `batch_size = active_lanes.len()` (`1..=4`) independent
     /// sentences simultaneously, reading all backbone weights ONCE via KleidiAI `i8mm SMMLA`
-    /// while each lane attends against its own independent `BackboneKvCache` at `kv_cache.len`.
+    /// while each lane attends against its own independent `KvCache` at `kv_cache.len()`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_step_batch(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         active_lanes: &[usize],
         inputs: &[f32],
-        kv_caches: &mut [BackboneKvCache],
+        kv_caches: &mut [KvCache],
         scratch: &mut MiniCpmScratch,
         out_hidden: &mut [f32],
         cancel: &CancelToken,
@@ -535,7 +417,7 @@ impl<'a> MiniCpmBackbone<'a> {
                     "duplicate active lane {lane} in decode_step_batch"
                 )));
             }
-            let pos = kv_caches[lane].len;
+            let pos = kv_caches[lane].len();
             if self.use_rope && pos >= rope.max_seq {
                 return Err(TtsError::InvalidArgument(format!(
                     "lane {lane} position {pos} exceeds LongRopeTable max_seq {}",
@@ -556,15 +438,13 @@ impl<'a> MiniCpmBackbone<'a> {
 
         self.run_layers(
             backend,
-            pool,
-            arena,
             out_hidden,
             batch_size,
             scratch,
             cancel,
             |layer_idx, q, k, v, scores, attn_out| {
                 for (a, &lane) in active_lanes.iter().enumerate() {
-                    let pos = kv_caches[lane].len;
+                    let pos = kv_caches[lane].len();
                     let cur_len = pos + 1;
                     let q_row = &mut q[a * q_dim..(a + 1) * q_dim];
                     let k_row = &mut k[a * kv_dim..(a + 1) * kv_dim];
@@ -597,7 +477,7 @@ impl<'a> MiniCpmBackbone<'a> {
         )?;
 
         for &lane in active_lanes {
-            kv_caches[lane].len += 1;
+            kv_caches[lane].advance(1);
         }
         Ok(())
     }
@@ -609,9 +489,7 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_bidirectional(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
         batch: usize,
@@ -635,8 +513,6 @@ impl<'a> MiniCpmBackbone<'a> {
 
         self.run_layers(
             backend,
-            pool,
-            arena,
             hidden,
             m,
             scratch,
@@ -687,101 +563,6 @@ impl<'a> MiniCpmBackbone<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn gqa_attend_single(
-    q_tok: &[f32],
-    k_seq: &[f32],
-    v_seq: &[f32],
-    kv_len: usize,
-    num_heads: usize,
-    group_size: usize,
-    head_dim: usize,
-    kv_dim: usize,
-    scale: f32,
-    scores: &mut [f32],
-    o_tok: &mut [f32],
-) {
-    for head in 0..num_heads {
-        let kv_h = head / group_size;
-        let q_h = &q_tok[head * head_dim..(head + 1) * head_dim];
-        let o_h = &mut o_tok[head * head_dim..(head + 1) * head_dim];
-
-        let mut max_s = f32::NEG_INFINITY;
-        for t in 0..kv_len {
-            let k_h = &k_seq[t * kv_dim + kv_h * head_dim..][..head_dim];
-            let mut dot = 0.0f32;
-            for d in 0..head_dim {
-                dot += q_h[d] * k_h[d];
-            }
-            let sc = dot * scale;
-            scores[t] = sc;
-            if sc > max_s {
-                max_s = sc;
-            }
-        }
-
-        let mut sum_exp = 0.0f32;
-        for s in &mut scores[..kv_len] {
-            let e = (*s - max_s).exp();
-            *s = e;
-            sum_exp += e;
-        }
-        let inv_sum = 1.0f32 / sum_exp;
-
-        o_h.fill(0.0);
-        for t in 0..kv_len {
-            let w = scores[t] * inv_sum;
-            let v_h = &v_seq[t * kv_dim + kv_h * head_dim..][..head_dim];
-            for d in 0..head_dim {
-                o_h[d] += w * v_h[d];
-            }
-        }
-    }
-}
-
-pub(super) struct BackboneKvCache {
-    pub(super) num_layers: usize,
-    pub(super) kv_dim: usize,
-    pub(super) cap: usize,
-    pub(super) len: usize,
-    pub(super) k: Vec<Vec<f32>>,
-    pub(super) v: Vec<Vec<f32>>,
-}
-
-impl BackboneKvCache {
-    pub(super) fn new(num_layers: usize, kv_dim: usize, initial_cap: usize) -> Self {
-        let cap = initial_cap.max(64);
-        let k = (0..num_layers).map(|_| vec![0.0f32; cap * kv_dim]).collect();
-        let v = (0..num_layers).map(|_| vec![0.0f32; cap * kv_dim]).collect();
-        Self {
-            num_layers,
-            kv_dim,
-            cap,
-            len: 0,
-            k,
-            v,
-        }
-    }
-
-    fn ensure_capacity(&mut self, needed: usize) {
-        if needed <= self.cap {
-            return;
-        }
-        let new_cap = (self.cap * 2).max(needed);
-        for l in 0..self.num_layers {
-            self.k[l].resize(new_cap * self.kv_dim, 0.0);
-            self.v[l].resize(new_cap * self.kv_dim, 0.0);
-        }
-        self.cap = new_cap;
-    }
-
-    #[inline]
-    fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
-        (&mut self.k[layer], &mut self.v[layer])
-    }
-}
-
 #[derive(Default)]
 pub(super) struct MiniCpmScratch {
     norm: Vec<f32>,
@@ -827,4 +608,3 @@ impl MiniCpmScratch {
         }
     }
 }
-

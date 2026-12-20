@@ -4,11 +4,15 @@ use std::f32::consts::PI;
 
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterRole, ClusterThreadPool, KleidiCpuBackend, RepackCache, StaticArena};
+use voice_nn::{
+    BiasedLinear, ComputeBackend, CpuBackend, LinearWeight, LongRopeTable, SplitMix64,
+    SPLITMIX64_GAMMA,
+};
 
-use crate::nn::{LinearWeight, SplitMix64, SPLITMIX64_GAMMA};
+use crate::nn::{biased_linear_from_qtts, linear_weight_from_qtts};
 use crate::qtts_format::QttsContainer;
 
-use super::backbone::{BiasedLinear, LongRopeTable, MiniCpmBackbone, MiniCpmScratch};
+use super::backbone::{MiniCpmBackbone, MiniCpmScratch};
 use super::VoxCpm15Dims;
 
 // ============================================================================
@@ -38,30 +42,25 @@ impl<'a> FsqLayer<'a> {
         scale: f32,
     ) -> Result<Self, TtsError> {
         Ok(Self {
-            in_proj: BiasedLinear::load(container, repack, "fsq_layer.in_proj")?,
-            out_proj: BiasedLinear::load(container, repack, "fsq_layer.out_proj")?,
+            in_proj: biased_linear_from_qtts(container, repack, "fsq_layer.in_proj")?,
+            out_proj: biased_linear_from_qtts(container, repack, "fsq_layer.out_proj")?,
             scale,
         })
     }
 
     pub(super) fn forward_one(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         input: &[f32],
         latent_buf: &mut [f32],
         out: &mut [f32],
     ) {
-        self.forward_batch(backend, pool, arena, 1, input, latent_buf, out);
+        self.forward_batch(backend, 1, input, latent_buf, out);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_batch(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         m: usize,
         input: &[f32],
         latent_buf: &mut [f32],
@@ -70,10 +69,10 @@ impl<'a> FsqLayer<'a> {
         let ld = self.in_proj.weight.n();
         let h = self.out_proj.weight.n();
         self.in_proj
-            .forward(backend, pool, arena, m, input, &mut latent_buf[..m * ld]);
+            .forward(backend, m, input, &mut latent_buf[..m * ld]);
         fsq_quantize_inplace(&mut latent_buf[..m * ld], self.scale);
         self.out_proj
-            .forward(backend, pool, arena, m, &latent_buf[..m * ld], &mut out[..m * h]);
+            .forward(backend, m, &latent_buf[..m * ld], &mut out[..m * h]);
     }
 }
 
@@ -85,30 +84,25 @@ pub(super) struct StopPredictor<'a> {
 impl<'a> StopPredictor<'a> {
     pub(super) fn load(container: &'a QttsContainer, repack: &'a RepackCache) -> Result<Self, TtsError> {
         Ok(Self {
-            stop_proj: BiasedLinear::load(container, repack, "stop_proj")?,
-            stop_head: LinearWeight::load(container, repack, "stop_head.weight")?,
+            stop_proj: biased_linear_from_qtts(container, repack, "stop_proj")?,
+            stop_head: linear_weight_from_qtts(container, repack, "stop_head.weight")?,
         })
     }
 
     pub(super) fn should_stop(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         lm_hidden: &[f32],
         tmp: &mut [f32],
     ) -> bool {
         let mut flags = [false; 1];
-        self.should_stop_batch(backend, pool, arena, 1, lm_hidden, tmp, &mut flags);
+        self.should_stop_batch(backend, 1, lm_hidden, tmp, &mut flags);
         flags[0]
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn should_stop_batch(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         m: usize,
         lm_hidden: &[f32],
         tmp: &mut [f32],
@@ -116,8 +110,7 @@ impl<'a> StopPredictor<'a> {
     ) {
         let h = self.stop_proj.weight.n();
         let tmp_slice = &mut tmp[..m * h];
-        self.stop_proj
-            .forward(backend, pool, arena, m, lm_hidden, tmp_slice);
+        self.stop_proj.forward(backend, m, lm_hidden, tmp_slice);
         for v in tmp_slice.iter_mut() {
             let x = *v;
             *v = x / (1.0f32 + (-x).exp());
@@ -125,7 +118,7 @@ impl<'a> StopPredictor<'a> {
         let mut logits = [0.0f32; 8]; // supports m <= 4
         debug_assert!(m <= 4 && out_flags.len() >= m);
         self.stop_head
-            .matmul(backend, pool, arena, m, tmp_slice, &mut logits[..m * 2]);
+            .matmul(backend, m, tmp_slice, &mut logits[..m * 2]);
         for a in 0..m {
             out_flags[a] = logits[a * 2 + 1] > logits[a * 2];
         }
@@ -157,7 +150,7 @@ impl<'a> VoxCpmLocEnc<'a> {
         }
         Ok(Self {
             special_token,
-            in_proj: BiasedLinear::load(container, repack, "feat_encoder.in_proj")?,
+            in_proj: biased_linear_from_qtts(container, repack, "feat_encoder.in_proj")?,
             encoder: MiniCpmBackbone::load(
                 container,
                 repack,
@@ -171,7 +164,7 @@ impl<'a> VoxCpmLocEnc<'a> {
                 true,
                 dims,
             )?,
-            enc_to_lm_proj: BiasedLinear::load(container, repack, "enc_to_lm_proj")?,
+            enc_to_lm_proj: biased_linear_from_qtts(container, repack, "enc_to_lm_proj")?,
             patch_size: dims.patch_size,
             feat_dim: dims.feat_dim,
         })
@@ -183,9 +176,7 @@ impl<'a> VoxCpmLocEnc<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patch(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         patch: &[f32],
         seq_buf: &mut [f32],
@@ -195,8 +186,6 @@ impl<'a> VoxCpmLocEnc<'a> {
     ) -> Result<(), TtsError> {
         self.encode_patches_batch(
             backend,
-            pool,
-            arena,
             rope,
             1,
             patch,
@@ -214,9 +203,7 @@ impl<'a> VoxCpmLocEnc<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patches_batch(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         batch_size: usize,
         patches: &[f32],
@@ -247,8 +234,6 @@ impl<'a> VoxCpmLocEnc<'a> {
             seq_active[base..base + h].copy_from_slice(&self.special_token);
             self.in_proj.forward(
                 backend,
-                pool,
-                arena,
                 p,
                 &patches[b * pd..(b + 1) * pd],
                 &mut seq_active[base + h..base + seq_len * h],
@@ -256,8 +241,6 @@ impl<'a> VoxCpmLocEnc<'a> {
         }
         self.encoder.forward_bidirectional(
             backend,
-            pool,
-            arena,
             rope,
             seq_active,
             batch_size,
@@ -267,7 +250,7 @@ impl<'a> VoxCpmLocEnc<'a> {
         )?;
         if batch_size == 1 {
             self.enc_to_lm_proj
-                .forward(backend, pool, arena, 1, &seq_active[..h], out);
+                .forward(backend, 1, &seq_active[..h], out);
         } else {
             let cls_active = &mut cls_buf[..batch_size * h];
             for b in 0..batch_size {
@@ -275,7 +258,7 @@ impl<'a> VoxCpmLocEnc<'a> {
                 cls_active[b * h..(b + 1) * h].copy_from_slice(&seq_active[base..base + h]);
             }
             self.enc_to_lm_proj
-                .forward(backend, pool, arena, batch_size, cls_active, out);
+                .forward(backend, batch_size, cls_active, out);
         }
         Ok(())
     }
@@ -510,26 +493,24 @@ impl<'a> TimestepMlp<'a> {
         prefix: &str,
     ) -> Result<Self, TtsError> {
         Ok(Self {
-            linear_1: BiasedLinear::load(container, repack, &format!("{prefix}.linear_1"))?,
-            linear_2: BiasedLinear::load(container, repack, &format!("{prefix}.linear_2"))?,
+            linear_1: biased_linear_from_qtts(container, repack, &format!("{prefix}.linear_1"))?,
+            linear_2: biased_linear_from_qtts(container, repack, &format!("{prefix}.linear_2"))?,
         })
     }
 
     pub(super) fn forward_one(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         input: &[f32],
         tmp: &mut [f32],
         out: &mut [f32],
     ) {
-        self.linear_1.forward(backend, pool, arena, 1, input, tmp);
+        self.linear_1.forward(backend, 1, input, tmp);
         for v in tmp.iter_mut() {
             let x = *v;
             *v = x / (1.0f32 + (-x).exp());
         }
-        self.linear_2.forward(backend, pool, arena, 1, tmp, out);
+        self.linear_2.forward(backend, 1, tmp, out);
     }
 }
 
@@ -555,9 +536,9 @@ impl<'a> VoxCpmLocDiT<'a> {
         backend: &KleidiCpuBackend,
     ) -> Result<Self, TtsError> {
         let p = "feat_decoder.estimator";
-        let in_proj = BiasedLinear::load(container, repack, &format!("{p}.in_proj"))?;
-        let cond_proj = BiasedLinear::load(container, repack, &format!("{p}.cond_proj"))?;
-        let out_proj = BiasedLinear::load(container, repack, &format!("{p}.out_proj"))?;
+        let in_proj = biased_linear_from_qtts(container, repack, &format!("{p}.in_proj"))?;
+        let cond_proj = biased_linear_from_qtts(container, repack, &format!("{p}.cond_proj"))?;
+        let out_proj = biased_linear_from_qtts(container, repack, &format!("{p}.out_proj"))?;
         let time_mlp = TimestepMlp::load(container, repack, &format!("{p}.time_mlp"))?;
         let delta_time_mlp = TimestepMlp::load(container, repack, &format!("{p}.delta_time_mlp"))?;
         let decoder = MiniCpmBackbone::load(
@@ -593,7 +574,8 @@ impl<'a> VoxCpmLocDiT<'a> {
         let mut dt0_emb = vec![0.0f32; h];
         let single_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
         let arena = StaticArena::new(1024 * 1024);
-        delta_time_mlp.forward_one(backend, &single_pool, &arena, &sin0, &mut tmp, &mut dt0_emb);
+        let cpu = CpuBackend::new(backend, &single_pool, &arena);
+        delta_time_mlp.forward_one(&cpu, &sin0, &mut tmp, &mut dt0_emb);
 
         Ok(Self {
             in_proj,
@@ -615,9 +597,7 @@ impl<'a> VoxCpmLocDiT<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_patch_with_noise(
         &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        backend: &impl ComputeBackend,
         rope: &LongRopeTable,
         mu: &[f32],
         prefix_cond: &[f32], // [P, D]
@@ -645,7 +625,7 @@ impl<'a> VoxCpmLocDiT<'a> {
 
         // 1. Precompute `cond_emb = cond_proj(prefix_cond)` ONCE for all Euler steps!
         self.cond_proj
-            .forward(backend, pool, arena, p, prefix_cond, &mut dit_bufs.cond_emb);
+            .forward(backend, p, prefix_cond, &mut dit_bufs.cond_emb);
 
         // 2. Delegate Sway / CFG-Zero* / Euler loop to the single-source-of-truth Rust solver.
         let LocDiTBuffers {
@@ -673,12 +653,11 @@ impl<'a> VoxCpmLocDiT<'a> {
             |t, dt, x_curr, vel_out| {
                 // Time embedding `t_e = time_mlp(sin(t)) + delta_time_mlp(sin(dt_in))`
                 sinusoidal_pos_emb(t, h, 1000.0, sin_buf);
-                self.time_mlp
-                    .forward_one(backend, pool, arena, sin_buf, time_tmp, t_emb);
+                self.time_mlp.forward_one(backend, sin_buf, time_tmp, t_emb);
                 if self.dit_mean_mode {
                     sinusoidal_pos_emb(dt, h, 1000.0, sin_buf);
                     self.delta_time_mlp
-                        .forward_one(backend, pool, arena, sin_buf, time_tmp, dt_emb);
+                        .forward_one(backend, sin_buf, time_tmp, dt_emb);
                     for i in 0..h {
                         t_emb[i] += dt_emb[i];
                     }
@@ -689,7 +668,7 @@ impl<'a> VoxCpmLocDiT<'a> {
                 }
 
                 // Project noisy patch ONCE (shared across cond & uncond branches!)
-                self.in_proj.forward(backend, pool, arena, p, x_curr, x_emb);
+                self.in_proj.forward(backend, p, x_curr, x_emb);
 
                 let b0 = 0;
                 let b1 = seq_len * h;
@@ -719,7 +698,7 @@ impl<'a> VoxCpmLocDiT<'a> {
 
                 // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (18 or 22)!
                 self.decoder.forward_bidirectional(
-                    backend, pool, arena, rope, seq, 2, seq_len, scratch, cancel,
+                    backend, rope, seq, 2, seq_len, scratch, cancel,
                 )?;
 
                 let tail_off = x_off;
@@ -728,7 +707,7 @@ impl<'a> VoxCpmLocDiT<'a> {
                     .copy_from_slice(&seq[b1 + tail_off..b1 + seq_len * h]);
 
                 self.out_proj
-                    .forward(backend, pool, arena, 2 * p, tail_hidden, vel_out);
+                    .forward(backend, 2 * p, tail_hidden, vel_out);
                 Ok(())
             },
         )

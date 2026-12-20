@@ -11,3 +11,4 @@ unicode-normalization = "0.1"
 voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
 voice-models = { path = "../voice-models" }
+voice-nn = { path = "../voice-nn" }

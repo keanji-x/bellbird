@@ -7,11 +7,12 @@
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ops::{sgemm_nt_f32_f16, sgemm_nt_f32_f32};
 use voice_hal::ClusterThreadPool;
+use voice_nn::{DepthwiseCausalConv1d, FloatWeightView, Snake1dParams};
 
-use crate::nn::FloatWeightView;
+use crate::nn::{depthwise_conv_from_qtts, float_weight_from_qtts, snake1d_from_qtts};
 use crate::qtts_format::QttsContainer;
 
-use super::audio_vae::{DepthwiseConv1d, PointwiseConv1d, Snake1dParams};
+use super::audio_vae::PointwiseConv1d;
 use super::{VoxCpm15Dims, RESUNIT_DILATIONS};
 
 /// Causal strided Conv1d (`left_pad = kernel - stride`, `T_out = T_in / stride`), matching
@@ -27,7 +28,7 @@ struct StridedCausalConv1d<'a> {
 
 impl<'a> StridedCausalConv1d<'a> {
     fn load(container: &'a QttsContainer, prefix: &str, stride: usize) -> Result<Self, TtsError> {
-        let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if weight.ndim != 3
             || weight.shape[0] == 0
@@ -202,16 +203,16 @@ impl<'a> StridedCausalConv1d<'a> {
 /// Depthwise Causal Residual Unit for `AudioVAE V2` Encoder.
 struct EncoderResUnit<'a> {
     snake1: Snake1dParams,
-    conv1_dw: DepthwiseConv1d,
+    conv1_dw: DepthwiseCausalConv1d,
     snake2: Snake1dParams,
     conv2_pw: PointwiseConv1d<'a>,
 }
 
 impl<'a> EncoderResUnit<'a> {
     fn load(container: &'a QttsContainer, prefix: &str, dilation: usize) -> Result<Self, TtsError> {
-        let snake1 = Snake1dParams::load(container, &format!("{prefix}.block.0.alpha"))?;
-        let conv1_dw = DepthwiseConv1d::load(container, &format!("{prefix}.block.1"), dilation)?;
-        let snake2 = Snake1dParams::load(container, &format!("{prefix}.block.2.alpha"))?;
+        let snake1 = snake1d_from_qtts(container, &format!("{prefix}.block.0.alpha"))?;
+        let conv1_dw = depthwise_conv_from_qtts(container, &format!("{prefix}.block.1"), dilation)?;
+        let snake2 = snake1d_from_qtts(container, &format!("{prefix}.block.2.alpha"))?;
         let conv2_pw = PointwiseConv1d::load(container, &format!("{prefix}.block.3"), false)?;
         Ok(Self {
             snake1,
@@ -336,7 +337,7 @@ impl<'a> AudioVaeEncoder<'a> {
                     )));
                 }
             }
-            let snake_down = Snake1dParams::load(container, &format!("{stage_prefix}.block.3.alpha"))?;
+            let snake_down = snake1d_from_qtts(container, &format!("{stage_prefix}.block.3.alpha"))?;
             if snake_down.alpha.len() != cur_c {
                 return Err(TtsError::InvalidModel(format!(
                     "AudioVAE encoder stage {idx} snake_down channels={} != {cur_c}",

@@ -1,0 +1,186 @@
+//! Attention primitives: single-query GQA attention and NEON/portable 128-dim dot/AXPY kernels.
+
+#[cfg(not(target_arch = "aarch64"))]
+use voice_hal::quant::bf16_to_f32;
+
+/// Single-token grouped-query attention over `[0..kv_len)` key/value rows in `[T, kv_dim]` layout.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn gqa_attend_single(
+    q_tok: &[f32],
+    k_seq: &[f32],
+    v_seq: &[f32],
+    kv_len: usize,
+    num_heads: usize,
+    group_size: usize,
+    head_dim: usize,
+    kv_dim: usize,
+    scale: f32,
+    scores: &mut [f32],
+    o_tok: &mut [f32],
+) {
+    for head in 0..num_heads {
+        let kv_h = head / group_size;
+        let q_h = &q_tok[head * head_dim..(head + 1) * head_dim];
+        let o_h = &mut o_tok[head * head_dim..(head + 1) * head_dim];
+
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..kv_len {
+            let k_h = &k_seq[t * kv_dim + kv_h * head_dim..][..head_dim];
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_h[d] * k_h[d];
+            }
+            let sc = dot * scale;
+            scores[t] = sc;
+            if sc > max_s {
+                max_s = sc;
+            }
+        }
+
+        let mut sum_exp = 0.0f32;
+        for s in &mut scores[..kv_len] {
+            let e = (*s - max_s).exp();
+            *s = e;
+            sum_exp += e;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+
+        o_h.fill(0.0);
+        for t in 0..kv_len {
+            let w = scores[t] * inv_sum;
+            let v_h = &v_seq[t * kv_dim + kv_h * head_dim..][..head_dim];
+            for d in 0..head_dim {
+                o_h[d] += w * v_h[d];
+            }
+        }
+    }
+}
+
+/// 128-dim `f32 · f32` dot product (AArch64 NEON 4-accumulator FMA with portable fallback).
+#[inline(always)]
+pub fn dot_128_f32(a: &[f32; 128], b: &[f32; 128]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut s2 = vdupq_n_f32(0.0);
+        let mut s3 = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let mut i = 0usize;
+        while i < 128 {
+            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+            i += 16;
+        }
+        vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s = 0.0f32;
+        for d in 0..128 {
+            s += a[d] * b[d];
+        }
+        s
+    }
+}
+
+/// 128-dim `f32 · bf16` dot product (AArch64 NEON shift-unpack + FMA with portable fallback).
+#[inline(always)]
+pub fn dot_128_bf16(a: &[f32; 128], b_bf16: &[u16; 128]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut s2 = vdupq_n_f32(0.0);
+        let mut s3 = vdupq_n_f32(0.0);
+        let pa = a.as_ptr();
+        let pb = b_bf16.as_ptr();
+        let mut i = 0usize;
+        while i < 128 {
+            let b0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i)), 16));
+            let b1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 4)), 16));
+            let b2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 8)), 16));
+            let b3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 12)), 16));
+            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), b0);
+            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), b1);
+            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), b2);
+            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), b3);
+            i += 16;
+        }
+        vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s = 0.0f32;
+        for d in 0..128 {
+            s += a[d] * bf16_to_f32(b_bf16[d]);
+        }
+        s
+    }
+}
+
+/// 128-dim `out += w * v` AXPY for `f32` value vectors.
+#[inline(always)]
+pub fn axpy_128_f32(out: &mut [f32; 128], w: f32, v: &[f32; 128]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vw = vdupq_n_f32(w);
+        let po = out.as_mut_ptr();
+        let pv = v.as_ptr();
+        let mut i = 0usize;
+        while i < 128 {
+            let o0 = vfmaq_f32(vld1q_f32(po.add(i)), vw, vld1q_f32(pv.add(i)));
+            let o1 = vfmaq_f32(vld1q_f32(po.add(i + 4)), vw, vld1q_f32(pv.add(i + 4)));
+            let o2 = vfmaq_f32(vld1q_f32(po.add(i + 8)), vw, vld1q_f32(pv.add(i + 8)));
+            let o3 = vfmaq_f32(vld1q_f32(po.add(i + 12)), vw, vld1q_f32(pv.add(i + 12)));
+            vst1q_f32(po.add(i), o0);
+            vst1q_f32(po.add(i + 4), o1);
+            vst1q_f32(po.add(i + 8), o2);
+            vst1q_f32(po.add(i + 12), o3);
+            i += 16;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for d in 0..128 {
+            out[d] += w * v[d];
+        }
+    }
+}
+
+/// 128-dim `out += w * bf16(v)` AXPY for BF16 cached value vectors.
+#[inline(always)]
+pub fn axpy_128_bf16(out: &mut [f32; 128], w: f32, v_bf16: &[u16; 128]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let vw = vdupq_n_f32(w);
+        let po = out.as_mut_ptr();
+        let pv = v_bf16.as_ptr();
+        let mut i = 0usize;
+        while i < 128 {
+            let v0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i)), 16));
+            let v1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 4)), 16));
+            let v2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 8)), 16));
+            let v3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 12)), 16));
+            vst1q_f32(po.add(i), vfmaq_f32(vld1q_f32(po.add(i)), vw, v0));
+            vst1q_f32(po.add(i + 4), vfmaq_f32(vld1q_f32(po.add(i + 4)), vw, v1));
+            vst1q_f32(po.add(i + 8), vfmaq_f32(vld1q_f32(po.add(i + 8)), vw, v2));
+            vst1q_f32(po.add(i + 12), vfmaq_f32(vld1q_f32(po.add(i + 12)), vw, v3));
+            i += 16;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for d in 0..128 {
+            out[d] += w * bf16_to_f32(v_bf16[d]);
+        }
+    }
+}

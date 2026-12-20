@@ -33,7 +33,11 @@ use voice_hal::{
     StaticArena,
 };
 
-use crate::nn::EmbeddingTable;
+use voice_nn::{BiasedLinear, CpuBackend, EmbeddingTable, KvCache};
+#[cfg(test)]
+use voice_nn::{DepthwiseCausalConv1d, LinearWeight};
+
+use crate::nn::{biased_linear_from_qtts, embedding_from_qtts};
 use crate::qtts_format::QttsContainer;
 use crate::runtime::profile::{Stage, StageTimer};
 use crate::runtime::subgraph::{
@@ -55,8 +59,8 @@ mod tests;
 mod tokenizer;
 mod voice_cache;
 
-pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, Snake1dParams, StreamingResampler};
-pub use backbone::LongRopeTable;
+pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, StreamingResampler};
+pub use voice_nn::{LongRopeTable, Snake1dParams};
 pub use local_modules::{
     cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
     sinusoidal_pos_emb, solve_cfm_euler_cfg, MAX_DIFFUSION_STEPS,
@@ -75,12 +79,10 @@ pub use tokenizer::VoxCpmTokenizer;
 use std::f32::consts::PI;
 
 #[cfg(test)]
-use crate::nn::LinearWeight;
-#[cfg(test)]
-use audio_vae::{CausalTransConv1d, DepthwiseConv1d, FinalAudioConv1d, PointwiseConv1d};
+use audio_vae::{CausalTransConv1d, FinalAudioConv1d, PointwiseConv1d};
 #[cfg(test)]
 use backbone::MiniCpmBlock;
-use backbone::{BackboneKvCache, BiasedLinear, MiniCpmBackbone, MiniCpmScratch};
+use backbone::{MiniCpmBackbone, MiniCpmScratch};
 use local_modules::{
     FsqLayer, LocDiTBuffers, RngState, StopPredictor, VoxCpmLocDiT, VoxCpmLocEnc,
 };
@@ -101,7 +103,6 @@ pub const VOXCPM15_DEFAULT_PATCH_SAMPLES: usize =
 
 const DEFAULT_RMS_EPS: f32 = 1e-5;
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
-const SNAKE1D_EPS: f32 = 1e-9;
 const RESUNIT_DILATIONS: [usize; 3] = [1, 3, 9];
 const PREFILL_CHUNK: usize = 32;
 const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
@@ -613,8 +614,8 @@ struct PrefilledSentence {
     target_text_len: usize,
     prefill_len: usize,
     effective_max_len: usize,
-    base_kv: BackboneKvCache,
-    res_kv: BackboneKvCache,
+    base_kv: KvCache,
+    res_kv: KvCache,
     lm_hidden: Vec<f32>,
     res_hidden: Vec<f32>,
     prefix_cond: Vec<f32>,
@@ -719,7 +720,7 @@ impl<'a> VoxCpm15Engine<'a> {
             &dims.short_factor,
         );
 
-        let embed_tokens = EmbeddingTable::load(container, "base_lm.embed_tokens.weight")?;
+        let embed_tokens = embedding_from_qtts(container, "base_lm.embed_tokens.weight")?;
         let is_npu_only_slim = container
             .metadata
             .model_config
@@ -783,10 +784,10 @@ impl<'a> VoxCpm15Engine<'a> {
             Some(VoxCpmLocDiT::load(container, repack, &dims, &backend)?)
         };
         let fsq_layer = FsqLayer::load(container, repack, dims.fsq_scale)?;
-        let lm_to_dit_proj = BiasedLinear::load(container, repack, "lm_to_dit_proj")?;
-        let res_to_dit_proj = BiasedLinear::load(container, repack, "res_to_dit_proj")?;
+        let lm_to_dit_proj = biased_linear_from_qtts(container, repack, "lm_to_dit_proj")?;
+        let res_to_dit_proj = biased_linear_from_qtts(container, repack, "res_to_dit_proj")?;
         let fusion_concat_proj = if dims.is_v2 {
-            Some(BiasedLinear::load(container, repack, "fusion_concat_proj")?)
+            Some(biased_linear_from_qtts(container, repack, "fusion_concat_proj")?)
         } else {
             None
         };
@@ -855,6 +856,11 @@ impl<'a> VoxCpm15Engine<'a> {
 
     pub fn backend_name(&self) -> &'static str {
         self.backend.name()
+    }
+
+    #[inline]
+    fn cpu_backend<'b>(&'b self, pool: &'b ClusterThreadPool, arena: &'b StaticArena) -> CpuBackend<'b> {
+        CpuBackend::new(&self.backend, pool, arena)
     }
 
     pub fn execution_profile(&self) -> ExecutionProfile {
@@ -949,10 +955,9 @@ impl<'a> VoxCpm15Engine<'a> {
             Ok(())
         } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
             let probe = crate::observation::Probe::start(crate::observation::Op::Enc);
+            let cpu = self.cpu_backend(pool, arena);
             cpu_enc.encode_patches_batch(
-                &self.backend,
-                pool,
-                arena,
+                &cpu,
                 &self.rope,
                 batch_size,
                 patches,
@@ -1039,11 +1044,10 @@ impl<'a> VoxCpm15Engine<'a> {
             }
             Ok(())
         } else if let (Some(cpu_dit), Some(bufs)) = (self.feat_decoder.as_ref(), dit_bufs) {
+            let cpu = self.cpu_backend(pool, arena);
             for a in 0..n_act {
                 cpu_dit.sample_patch_with_noise(
-                    &self.backend,
-                    pool,
-                    arena,
+                    &cpu,
                     &self.rope,
                     &input.mu[a * mu_dim..(a + 1) * mu_dim],
                     &input.prefix_cond[a * pd..(a + 1) * pd],
@@ -1137,16 +1141,14 @@ impl<'a> VoxCpm15Engine<'a> {
         )?;
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
         let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
-            (
-                BackboneKvCache::new(0, kv_dim, 1),
-                BackboneKvCache::new(0, kv_dim, 1),
-            )
+            (KvCache::new(0, kv_dim, 1), KvCache::new(0, kv_dim, 1))
         } else {
             (
-                BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq),
-                BackboneKvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq),
+                KvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq),
+                KvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq),
             )
         };
+        let cpu = self.cpu_backend(pool, arena);
 
         let scale_emb = if self.dims.use_mup {
             self.dims.scale_emb
@@ -1166,7 +1168,7 @@ impl<'a> VoxCpm15Engine<'a> {
             let seq_len = target_tokens.len();
             let mut hidden = vec![0.0f32; seq_len * h];
             for (idx, &tok) in target_tokens.iter().enumerate() {
-                self.embed_tokens.lookup_scaled(
+                self.embed_tokens.lookup_clamped_scaled(
                     tok as usize,
                     scale_emb,
                     &mut hidden[idx * h..(idx + 1) * h],
@@ -1203,7 +1205,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     cat_buf[i * 2 * h..i * 2 * h + h]
                         .copy_from_slice(&prefill_out[i * h..(i + 1) * h]);
                 }
-                fusion_proj.forward(&self.backend, pool, arena, seq_len, &cat_buf, &mut res_in);
+                fusion_proj.forward(&cpu, seq_len, &cat_buf, &mut res_in);
             } else {
                 res_in.copy_from_slice(&prefill_out);
             }
@@ -1236,7 +1238,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
         // COLD PATH: Build `[103, ref_patches[..ref_len], 104, target_tokens...]`
         let mut hidden = vec![0.0f32; prefill_len * h];
-        self.embed_tokens.lookup_scaled(
+        self.embed_tokens.lookup_clamped_scaled(
             VOXCPM2_REF_AUDIO_START_TOKEN as usize,
             scale_emb,
             &mut hidden[0..h],
@@ -1270,14 +1272,14 @@ impl<'a> VoxCpm15Engine<'a> {
                 hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(feat_dst);
             }
         }
-        self.embed_tokens.lookup_scaled(
+        self.embed_tokens.lookup_clamped_scaled(
             VOXCPM2_REF_AUDIO_END_TOKEN as usize,
             scale_emb,
             &mut hidden[(1 + ref_len) * h..(2 + ref_len) * h],
         );
         for (idx, &tok) in control_tokens.iter().enumerate() {
             let pos_idx = (2 + ref_len) + idx;
-            self.embed_tokens.lookup_scaled(
+            self.embed_tokens.lookup_clamped_scaled(
                 tok as usize,
                 scale_emb,
                 &mut hidden[pos_idx * h..(pos_idx + 1) * h],
@@ -1285,7 +1287,7 @@ impl<'a> VoxCpm15Engine<'a> {
         }
         for (idx, &tok) in target_tokens.iter().enumerate() {
             let pos_idx = prefix_len + idx;
-            self.embed_tokens.lookup_scaled(
+            self.embed_tokens.lookup_clamped_scaled(
                 tok as usize,
                 scale_emb,
                 &mut hidden[pos_idx * h..(pos_idx + 1) * h],
@@ -1322,9 +1324,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 )
             })?;
             base_lm.forward_prefill_causal(
-                &self.backend,
-                pool,
-                arena,
+                &cpu,
                 &self.rope,
                 &mut hidden,
                 prefill_len,
@@ -1339,14 +1339,7 @@ impl<'a> VoxCpm15Engine<'a> {
         for a in 0..ref_len {
             let pos_idx = 1 + a;
             let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-            self.fsq_layer.forward_one(
-                &self.backend,
-                pool,
-                arena,
-                row,
-                fsq_latent,
-                &mut fsq_out,
-            );
+            self.fsq_layer.forward_one(&cpu, row, fsq_latent, &mut fsq_out);
             row.copy_from_slice(&fsq_out);
         }
         let lm_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
@@ -1361,7 +1354,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
                 }
             }
-            fusion_proj.forward(&self.backend, pool, arena, prefill_len, &cat_buf, &mut hidden);
+            fusion_proj.forward(&cpu, prefill_len, &cat_buf, &mut hidden);
         } else {
             for a in 0..ref_len {
                 let pos_idx = 1 + a;
@@ -1391,9 +1384,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 )
             })?;
             residual_lm.forward_prefill_causal(
-                &self.backend,
-                pool,
-                arena,
+                &cpu,
                 &self.rope,
                 &mut hidden,
                 prefill_len,
@@ -1485,16 +1476,14 @@ impl<'a> VoxCpm15Engine<'a> {
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
 
         let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
-            (
-                BackboneKvCache::new(0, kv_dim, 1),
-                BackboneKvCache::new(0, kv_dim, 1),
-            )
+            (KvCache::new(0, kv_dim, 1), KvCache::new(0, kv_dim, 1))
         } else {
             (
-                BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq),
-                BackboneKvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq),
+                KvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq),
+                KvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq),
             )
         };
+        let cpu = self.cpu_backend(pool, arena);
 
         let scale_emb = if self.dims.use_mup {
             self.dims.scale_emb
@@ -1503,7 +1492,7 @@ impl<'a> VoxCpm15Engine<'a> {
         };
         let mut hidden = vec![0.0f32; prefill_len * h];
         for (idx, &tok) in prompt_tokens.iter().enumerate() {
-            self.embed_tokens.lookup_scaled(
+            self.embed_tokens.lookup_clamped_scaled(
                 tok as usize,
                 scale_emb,
                 &mut hidden[idx * h..(idx + 1) * h],
@@ -1578,9 +1567,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 )
             })?;
             base_lm.forward_prefill_causal(
-                &self.backend,
-                pool,
-                arena,
+                &cpu,
                 &self.rope,
                 &mut hidden,
                 prefill_len,
@@ -1597,14 +1584,7 @@ impl<'a> VoxCpm15Engine<'a> {
             for a in 0..audio_prompt_len {
                 let pos_idx = text_prefill_len + a;
                 let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-                self.fsq_layer.forward_one(
-                    &self.backend,
-                    pool,
-                    arena,
-                    row,
-                    fsq_latent,
-                    &mut fsq_out,
-                );
+                self.fsq_layer.forward_one(&cpu, row, fsq_latent, &mut fsq_out);
                 row.copy_from_slice(&fsq_out);
             }
         }
@@ -1623,7 +1603,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
                 }
             }
-            fusion_proj.forward(&self.backend, pool, arena, prefill_len, &cat_buf, &mut hidden);
+            fusion_proj.forward(&cpu, prefill_len, &cat_buf, &mut hidden);
         } else if audio_prompt_len > 0 {
             for a in 0..audio_prompt_len {
                 let pos_idx = text_prefill_len + a;
@@ -1652,9 +1632,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 )
             })?;
             residual_lm.forward_prefill_causal(
-                &self.backend,
-                pool,
-                arena,
+                &cpu,
                 &self.rope,
                 &mut hidden,
                 prefill_len,
@@ -1708,10 +1686,9 @@ impl<'a> VoxCpm15Engine<'a> {
             self.dims.feat_dim,
             self.dims.is_v2,
         );
+        let cpu = self.cpu_backend(pool, &arena);
         cpu_dit.sample_patch_with_noise(
-            &self.backend,
-            pool,
-            &arena,
+            &cpu,
             &self.rope,
             input.mu,
             input.prefix_cond,
@@ -1925,6 +1902,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut limited = None;
         for step in 0..effective_max_len {
             let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
+            let cpu = self.cpu_backend(pool, &arena);
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -1936,10 +1914,8 @@ impl<'a> VoxCpm15Engine<'a> {
             // 1. VoxCPM2: cat(lm_to_dit_proj(lm_hidden), res_to_dit_proj(res_hidden)) [2 * dit_h]
             //    VoxCPM1.5: lm_to_dit_proj(lm_hidden) + res_to_dit_proj(res_hidden) [dit_h]
             let t_proj = Instant::now();
-            self.lm_to_dit_proj
-                .forward(&self.backend, pool, &arena, 1, &lm_hidden, &mut dit_h1);
-            self.res_to_dit_proj
-                .forward(&self.backend, pool, &arena, 1, &res_hidden, &mut dit_h2);
+            self.lm_to_dit_proj.forward(&cpu, 1, &lm_hidden, &mut dit_h1);
+            self.res_to_dit_proj.forward(&cpu, 1, &res_hidden, &mut dit_h2);
             if self.dims.is_v2 {
                 dit_mu[..dit_h].copy_from_slice(&dit_h1);
                 dit_mu[dit_h..2 * dit_h].copy_from_slice(&dit_h2);
@@ -2006,13 +1982,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
             // 4. Stop check uses CURRENT `lm_hidden` BEFORE advancing LMs!
             let t_stop = Instant::now();
-            let stop_flag = self.stop_predictor.should_stop(
-                &self.backend,
-                pool,
-                &arena,
-                &lm_hidden,
-                &mut stop_tmp,
-            );
+            let stop_flag = self.stop_predictor.should_stop(&cpu, &lm_hidden, &mut stop_tmp);
             let elapsed = t_stop.elapsed().as_secs_f64() * 1000.0;
             lm_ms += elapsed;
             record(|s| s.lm += elapsed);
@@ -2054,9 +2024,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     TtsError::Internal("VoxCPM CPU base_lm missing".into())
                 })?;
                 base_lm.forward_step_causal(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     &self.rope,
                     &curr_embed,
                     pos,
@@ -2066,19 +2034,13 @@ impl<'a> VoxCpm15Engine<'a> {
                     cancel,
                 ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             }
-            self.fsq_layer.forward_one(
-                &self.backend,
-                pool,
-                &arena,
-                &next_lm_raw,
-                &mut fsq_latent,
-                &mut lm_hidden,
-            );
+            self.fsq_layer
+                .forward_one(&cpu, &next_lm_raw, &mut fsq_latent, &mut lm_hidden);
 
             if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
                 res_cat[..h].copy_from_slice(&lm_hidden);
                 res_cat[h..2 * h].copy_from_slice(&curr_embed);
-                fusion_proj.forward(&self.backend, pool, &arena, 1, &res_cat, &mut res_in);
+                fusion_proj.forward(&cpu, 1, &res_cat, &mut res_in);
             } else {
                 for i in 0..h {
                     res_in[i] = lm_hidden[i] + curr_embed[i];
@@ -2092,9 +2054,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     TtsError::Internal("VoxCPM CPU residual_lm missing".into())
                 })?;
                 residual_lm.forward_step_causal(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     &self.rope,
                     &res_in,
                     pos,
@@ -2667,8 +2627,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 "wave start={wave_start} width={w} runway={runway:?}"
             ));
 
-            let mut base_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
-            let mut res_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
+            let mut base_kvs: Vec<KvCache> = Vec::with_capacity(w);
+            let mut res_kvs: Vec<KvCache> = Vec::with_capacity(w);
             let mut lane_lm_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
             let mut lane_res_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
             let mut lane_prefix_cond: Vec<Vec<f32>> = vec![vec![0.0f32; pd]; w];
@@ -2699,12 +2659,8 @@ impl<'a> VoxCpm15Engine<'a> {
                     cancel,
                 )?
                 else {
-                    base_kvs.push(BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, 64));
-                    res_kvs.push(BackboneKvCache::new(
-                        self.dims.residual_lm_layers,
-                        kv_dim,
-                        64,
-                    ));
+                    base_kvs.push(KvCache::new(self.dims.base_lm_layers, kv_dim, 64));
+                    res_kvs.push(KvCache::new(self.dims.residual_lm_layers, kv_dim, 64));
                     lane_finished[b] = true;
                     continue;
                 };
@@ -2719,7 +2675,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 lane_lm_hidden[b] = pre.lm_hidden;
                 lane_res_hidden[b] = pre.res_hidden;
                 lane_prefix_cond[b] = pre.prefix_cond;
-                if pre.base_kv.len < self.rope.max_seq && pre.effective_max_len > 0 {
+                if pre.base_kv.len() < self.rope.max_seq && pre.effective_max_len > 0 {
                     active.push(b);
                 } else {
                     lane_finished[b] = true;
@@ -2778,6 +2734,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     return Err(TtsError::Cancelled);
                 }
                 let pool = crate::runtime::thermal::frame_pool(ar_pool, &mut limited, thermal_status);
+                let cpu = self.cpu_backend(pool, &arena);
                 let active_perf_hint = match thermal_status
                     .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
                 {
@@ -2794,17 +2751,13 @@ impl<'a> VoxCpm15Engine<'a> {
                     prefix_batch[a * pd..(a + 1) * pd].copy_from_slice(&lane_prefix_cond[b]);
                 }
                 self.lm_to_dit_proj.forward(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     n_act,
                     &lm_hiddens_act[..n_act * h],
                     &mut dit_h1_act[..n_act * dit_h],
                 );
                 self.res_to_dit_proj.forward(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     n_act,
                     &res_hiddens_act[..n_act * h],
                     &mut dit_h2_act[..n_act * dit_h],
@@ -2869,9 +2822,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 let t_stop = Instant::now();
                 let mut stop_flags = [false; 4];
                 self.stop_predictor.should_stop_batch(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     n_act,
                     &lm_hiddens_act[..n_act * h],
                     &mut stop_tmp,
@@ -2885,7 +2836,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 for (a, &b) in active.iter().enumerate() {
                     let hit_stop = step > cfg.min_len && stop_flags[a];
                     let hit_cap =
-                        step + 1 >= lane_max_len[b] || base_kvs[b].len + 1 >= self.rope.max_seq;
+                        step + 1 >= lane_max_len[b] || base_kvs[b].len() + 1 >= self.rope.max_seq;
                     if hit_stop || hit_cap {
                         lane_finished[b] = true;
                     } else {
@@ -2967,9 +2918,7 @@ impl<'a> VoxCpm15Engine<'a> {
                         )
                     })?;
                     base_lm.decode_step_batch(
-                        &self.backend,
-                        pool,
-                        &arena,
+                        &cpu,
                         &self.rope,
                         &next_active,
                         &curr_embeds[..n_next * h],
@@ -2980,9 +2929,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     )?;
                 }
                 self.fsq_layer.forward_batch(
-                    &self.backend,
-                    pool,
-                    &arena,
+                    &cpu,
                     n_next,
                     &next_lm_raw[..n_next * h],
                     &mut fsq_latent_batch,
@@ -2995,9 +2942,7 @@ impl<'a> VoxCpm15Engine<'a> {
                         dst[h..2 * h].copy_from_slice(&curr_embeds[j * h..(j + 1) * h]);
                     }
                     fusion_proj.forward(
-                        &self.backend,
-                        pool,
-                        &arena,
+                        &cpu,
                         n_next,
                         &res_cat_batch[..n_next * 2 * h],
                         &mut res_in_batch[..n_next * h],
@@ -3037,9 +2982,7 @@ impl<'a> VoxCpm15Engine<'a> {
                         )
                     })?;
                     residual_lm.decode_step_batch(
-                        &self.backend,
-                        pool,
-                        &arena,
+                        &cpu,
                         &self.rope,
                         &next_active,
                         &res_in_batch[..n_next * h],

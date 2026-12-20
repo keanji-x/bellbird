@@ -4,6 +4,7 @@ members = [
     "crates/voice-contract",
     "crates/voice-align",
     "crates/voice-hal",
+    "crates/voice-nn",
     "crates/voice-models",
     "crates/voice-prosody",
     "crates/voice-service",

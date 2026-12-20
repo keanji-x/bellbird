@@ -152,7 +152,7 @@ fn stateful_depthwise_conv_matches_full_sequence_exact() {
     let channels = 8usize;
     let kernel = 7usize;
     let dilation = 3usize;
-    let dw = DepthwiseConv1d {
+    let dw = DepthwiseCausalConv1d {
         weight_kc: (0..kernel * channels)
             .map(|i| ((i as f32) * 0.17).sin() * 0.3)
             .collect(),
@@ -353,7 +353,7 @@ fn audio_vae_decode_chunk_stateful_rejects_mismatched_inputs_and_state() {
         latent_dim,
         hop_length: 1,
         decoder_rates: Vec::new(),
-        init_dw: DepthwiseConv1d {
+        init_dw: DepthwiseCausalConv1d {
             weight_kc: vec![0.1f32; latent_dim * 3],
             bias: vec![0.0f32; latent_dim],
             channels: latent_dim,
@@ -444,6 +444,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
     let backend = KleidiCpuBackend::new(isa);
     let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
     let arena = StaticArena::new(4 * 1024 * 1024);
+    let cpu = CpuBackend::new(&backend, &pool, &arena);
     let cancel = CancelToken::new();
 
     // Small realistic GQA MiniCPM-4 dimensions (divisible by 32 for Q4/Q8 g32)
@@ -516,11 +517,11 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
 
         // 4 lanes with 4 DIFFERENT prompt lengths!
         let prompt_lens = [3usize, 5, 2, 7];
-        let mut single_kvs: Vec<BackboneKvCache> = (0..4)
-            .map(|_| BackboneKvCache::new(num_layers, kv_dim, 32))
+        let mut single_kvs: Vec<KvCache> = (0..4)
+            .map(|_| KvCache::new(num_layers, kv_dim, 32))
             .collect();
-        let mut batch_kvs: Vec<BackboneKvCache> = (0..4)
-            .map(|_| BackboneKvCache::new(num_layers, kv_dim, 32))
+        let mut batch_kvs: Vec<KvCache> = (0..4)
+            .map(|_| KvCache::new(num_layers, kv_dim, 32))
             .collect();
         let mut scratch = MiniCpmScratch::default();
 
@@ -531,9 +532,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             let mut h_s = prompt_in.clone();
             backbone
                 .forward_prefill_causal(
-                    &backend,
-                    &pool,
-                    &arena,
+                    &cpu,
                     &rope,
                     &mut h_s,
                     plen,
@@ -545,9 +544,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             let mut h_b = prompt_in;
             backbone
                 .forward_prefill_causal(
-                    &backend,
-                    &pool,
-                    &arena,
+                    &cpu,
                     &rope,
                     &mut h_b,
                     plen,
@@ -569,12 +566,10 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
                 for (j, slot) in row.iter_mut().enumerate() {
                     *slot = (((step * 19 + lane * 37 + j * 7) as f32) * 0.11).cos() * 0.8;
                 }
-                let pos = single_kvs[lane].len;
+                let pos = single_kvs[lane].len();
                 backbone
                     .forward_step_causal(
-                        &backend,
-                        &pool,
-                        &arena,
+                        &cpu,
                         &rope,
                         row,
                         pos,
@@ -589,9 +584,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             let mut batch_outs = vec![0.0f32; m * h];
             backbone
                 .decode_step_batch(
-                    &backend,
-                    &pool,
-                    &arena,
+                    &cpu,
                     &rope,
                     active,
                     &batch_in,
@@ -612,7 +605,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
                 "decode_step_batch diverged from single-lane (use_rope={use_rope}, step={step}, active={active:?}): max_diff={max_diff}"
             );
             for &lane in *active {
-                assert_eq!(single_kvs[lane].len, batch_kvs[lane].len);
+                assert_eq!(single_kvs[lane].len(), batch_kvs[lane].len());
             }
         }
     }
@@ -628,6 +621,7 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
     let backend = KleidiCpuBackend::new(isa);
     let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
     let arena = StaticArena::new(4 * 1024 * 1024);
+    let cpu = CpuBackend::new(&backend, &pool, &arena);
     let cancel = CancelToken::new();
 
     let h = 64usize;
@@ -705,9 +699,7 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
     for b in 0..4 {
         loc_enc
             .encode_patch(
-                &backend,
-                &pool,
-                &arena,
+                &cpu,
                 &rope,
                 &patches[b * pd..(b + 1) * pd],
                 &mut seq_single,
@@ -723,9 +715,7 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
     let mut out_batch = vec![0.0f32; 4 * lm_h];
     loc_enc
         .encode_patches_batch(
-            &backend,
-            &pool,
-            &arena,
+            &cpu,
             &rope,
             4,
             &patches,
