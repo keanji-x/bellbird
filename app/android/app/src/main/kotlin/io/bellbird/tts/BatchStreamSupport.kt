@@ -468,7 +468,7 @@ internal fun resolvePreviewStartRequest(
     } else {
         null
     }
-    val matchedBacking = matchedPreset?.backing { sanitizeControl(it) }
+    val matchedBacking = matchedPreset?.backing
 
     if (explicitPrompt == null && cleanPresetId.isNotEmpty()) {
         if (matchedBacking == null) {

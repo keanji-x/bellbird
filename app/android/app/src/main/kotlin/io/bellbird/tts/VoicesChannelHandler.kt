@@ -44,7 +44,7 @@ internal class VoicesChannelHandler(
                     onRejected = { result.success("[]") },
                 ) {
                     val json = EngineBridge.listVoicesJson(appContext)
-                    postIfAlive { result.success(json) }
+                    activity.runOnUiThread { result.success(json) }
                 }
             }
             "getDefaultVoiceId" -> {
@@ -95,9 +95,9 @@ internal class VoicesChannelHandler(
                             "baseSpeakerId" to EngineBridge.defaultBaseSpeakerId(),
                             "presets" to all.map { it.toMap() },
                         )
-                        postIfAlive { result.success(payload) }
+                        activity.runOnUiThread { result.success(payload) }
                     } catch (e: Exception) {
-                        postIfAlive {
+                        activity.runOnUiThread {
                             result.error("INTERNAL", e.message ?: "Failed to list style presets", null)
                         }
                     }
@@ -181,9 +181,9 @@ internal class VoicesChannelHandler(
                             "supported" to supported,
                             "voices" to voices.map { it.toMap() },
                         )
-                        postIfAlive { result.success(payload) }
+                        activity.runOnUiThread { result.success(payload) }
                     } catch (e: Exception) {
-                        postIfAlive {
+                        activity.runOnUiThread {
                             result.error("INTERNAL", e.message ?: "Failed to list custom voices", null)
                         }
                     }
@@ -263,9 +263,9 @@ internal class VoicesChannelHandler(
                 ) {
                     try {
                         voiceRecorder.cancel()
-                        postIfAlive { result.success(true) }
+                        activity.runOnUiThread { result.success(true) }
                     } catch (e: Throwable) {
-                        postIfAlive {
+                        activity.runOnUiThread {
                             result.error("INTERNAL", e.message ?: "Failed to cancel recording", null)
                         }
                     }
@@ -282,7 +282,7 @@ internal class VoicesChannelHandler(
                     ) {
                         try {
                             val status = EngineBridge.deleteCustomVoice(appContext, voiceId)
-                            postIfAlive {
+                            activity.runOnUiThread {
                                 if (status == EngineBridge.STATUS_OK) {
                                     result.success(true)
                                 } else {
@@ -294,7 +294,7 @@ internal class VoicesChannelHandler(
                                 }
                             }
                         } catch (e: Throwable) {
-                            postIfAlive {
+                            activity.runOnUiThread {
                                 result.error("INTERNAL", e.message ?: "Failed to delete custom voice", null)
                             }
                         }
@@ -319,7 +319,7 @@ internal class VoicesChannelHandler(
                             )
                             finishVoiceOperation(op, setAsDefault = false, result = result)
                         } catch (e: Throwable) {
-                            postIfAlive {
+                            activity.runOnUiThread {
                                 result.error("INTERNAL", e.message ?: "Failed to rename custom voice", null)
                             }
                         }
@@ -484,7 +484,7 @@ internal class VoicesChannelHandler(
                 val op = block(token)
                 finishVoiceOperation(op, setAsDefault, result)
             } catch (e: Throwable) {
-                postIfAlive {
+                activity.runOnUiThread {
                     result.error("INTERNAL", e.message ?: "Voice enrollment failed", null)
                 }
             } finally {
@@ -525,21 +525,15 @@ internal class VoicesChannelHandler(
             if (setAsDefault) {
                 VoicePreferences.setDefaultVoiceId(appContext, voice.voiceId)
             }
-            postIfAlive { result.success(voice.toMap()) }
+            activity.runOnUiThread { result.success(voice.toMap()) }
         } else {
-            postIfAlive {
+            activity.runOnUiThread {
                 result.error(
                     op.errorCode ?: EngineBridge.mapStatusToErrorCode(op.status),
                     op.errorMessage ?: EngineBridge.mapStatusToMessage(op.status),
                     null,
                 )
             }
-        }
-    }
-
-    private fun postIfAlive(block: () -> Unit) {
-        activity.runOnUiThread {
-            if (!activityDestroyed.get()) block()
         }
     }
 }

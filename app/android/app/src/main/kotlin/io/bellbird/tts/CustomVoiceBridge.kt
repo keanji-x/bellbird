@@ -83,7 +83,7 @@ internal object CustomVoiceBridge {
             status = outStatus[0],
             rawJson = rawJson,
             isAudioCreate = true,
-            parseErrorLabel = "created custom voice",
+            parseErrorLabel = "created voice",
         )
     }
 
@@ -136,7 +136,7 @@ internal object CustomVoiceBridge {
             status = outStatus[0],
             rawJson = rawJson,
             isAudioCreate = false,
-            parseErrorLabel = "designed custom voice",
+            parseErrorLabel = "designed voice",
         )
     }
 
@@ -250,7 +250,7 @@ internal object CustomVoiceBridge {
             status = outStatus[0],
             rawJson = rawJson,
             isAudioCreate = false,
-            parseErrorLabel = "renamed custom voice",
+            parseErrorLabel = "renamed voice",
         )
     }
 
@@ -292,7 +292,7 @@ internal object CustomVoiceBridge {
             status = outStatus[0],
             rawJson = rawJson,
             isAudioCreate = true,
-            parseErrorLabel = "imported anchor voice",
+            parseErrorLabel = "imported anchor",
         )
     }
 

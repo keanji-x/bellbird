@@ -62,7 +62,7 @@ internal class DiagnosticsChannelHandler(
                     onRejected = { result.success(null) },
                 ) {
                     val snapshot = runCatching { buildDiagnosticSnapshot(appContext) }.getOrNull()
-                    postIfAlive { result.success(snapshot?.toMap()) }
+                    activity.runOnUiThread { result.success(snapshot?.toMap()) }
                 }
             }
             "getEngineStatus" -> {
@@ -71,7 +71,7 @@ internal class DiagnosticsChannelHandler(
                     onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
                 ) {
                     val status = EngineBridge.getEngineStatus(appContext)
-                    postIfAlive { result.success(status) }
+                    activity.runOnUiThread { result.success(status) }
                 }
             }
             "getDeviceModelGuideInfo" -> {
@@ -80,7 +80,7 @@ internal class DiagnosticsChannelHandler(
                     onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
                 ) {
                     val info = DeviceModelGuide.collect(appContext)
-                    postIfAlive { result.success(info.toMap()) }
+                    activity.runOnUiThread { result.success(info.toMap()) }
                 }
             }
             "openExternalUrl" -> {
@@ -123,7 +123,7 @@ internal class DiagnosticsChannelHandler(
             isDestroyed = activityDestroyed::get,
             onRejected = {
                 selfCheckGate.endExport()
-                if (!activityDestroyed.get()) result.success(false)
+                result.success(false)
             },
         ) {
             val saved = runCatching {
@@ -179,7 +179,7 @@ internal class DiagnosticsChannelHandler(
             isDestroyed = activityDestroyed::get,
             onRejected = {
                 selfCheckGate.complete(false)
-                if (!activityDestroyed.get()) result.success(null)
+                result.success(null)
             },
         ) {
             val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
@@ -193,6 +193,8 @@ internal class DiagnosticsChannelHandler(
                 if (alive) {
                     selfCheckClip = if (exportable) clip else null
                     result.success(snapshot?.toMap(if (exportable) id else null))
+                } else {
+                    result.success(null)
                 }
             }
         }
@@ -268,12 +270,6 @@ internal class DiagnosticsChannelHandler(
             false
         } catch (_: Exception) {
             false
-        }
-    }
-
-    private fun postIfAlive(block: () -> Unit) {
-        activity.runOnUiThread {
-            if (!activityDestroyed.get()) block()
         }
     }
 }

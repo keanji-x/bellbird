@@ -22,7 +22,7 @@ internal class ProsodyChannelHandler(
         when (call.method) {
             "getProsodyStatus" -> {
                 ProsodyModelManager.getStatusAsync(appContext) { payload, error ->
-                    postIfAlive {
+                    activity.runOnUiThread {
                         if (error != null) {
                             result.error("INTERNAL", error.message ?: "Failed to read prosody status", null)
                         } else {
@@ -42,7 +42,7 @@ internal class ProsodyChannelHandler(
                     intensity,
                     modelPath,
                 ) { payload, error ->
-                    postIfAlive {
+                    activity.runOnUiThread {
                         if (error != null) {
                             result.error("INTERNAL", error.message ?: "Failed to update prosody config", null)
                         } else {
@@ -72,7 +72,7 @@ internal class ProsodyChannelHandler(
             "deleteProsodyModel" -> {
                 val path = call.argument<String>("modelPath").orEmpty()
                 ProsodyModelManager.deleteModelAsync(appContext, path) { payload, error ->
-                    postIfAlive {
+                    activity.runOnUiThread {
                         if (error != null) {
                             result.error("INTERNAL", error.message ?: "Failed to delete prosody model", null)
                         } else {
@@ -97,7 +97,8 @@ internal class ProsodyChannelHandler(
             return true
         }
         ProsodyModelManager.importFromUriAsync(appContext, uri) { payload, error ->
-            postIfAlive {
+            activity.runOnUiThread {
+                if (activityDestroyed.get()) return@runOnUiThread
                 if (error != null) {
                     pending.error("INTERNAL", error.message ?: "Failed to import prosody model", null)
                 } else {
@@ -111,11 +112,5 @@ internal class ProsodyChannelHandler(
     override fun onDestroy() {
         pendingImportResult?.success(mapOf("ok" to false, "cancelled" to true))
         pendingImportResult = null
-    }
-
-    private fun postIfAlive(block: () -> Unit) {
-        activity.runOnUiThread {
-            if (!activityDestroyed.get()) block()
-        }
     }
 }
