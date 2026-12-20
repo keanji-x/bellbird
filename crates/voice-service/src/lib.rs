@@ -23,7 +23,9 @@ use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::{VoxCpm15Pipeline, VoxCpmModelFactory};
-use voice_models::VoicePipeline;
+use voice_models::{
+    BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline,
+};
 #[cfg(feature = "kleidiai-backend")]
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
@@ -296,8 +298,8 @@ fn init_with_output(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some(ref dir) = voices_dir_opt {
-            pipeline.set_voices_dir(dir)?;
+        if let (Some(ref dir), Some(store)) = (voices_dir_opt, pipeline.voice_store()) {
+            store.set_voices_dir(dir)?;
         }
         Ok::<_, TtsError>((pipeline, apply_guard))
     };
@@ -419,7 +421,7 @@ pub fn list_style_presets() -> &'static [StylePreset] {
 
 /// Whether the currently initialized pipeline natively supports semantic style/pace control prompts.
 pub fn supports_style_control() -> bool {
-    current_engine().is_ok_and(|eng| eng.pipeline.supports_style_control())
+    current_engine().is_ok_and(|eng| eng.pipeline.style_control().is_some())
 }
 
 /// Configure durable storage directory for custom `.bbvoice` characters (order-independent wrt `init_engine`).
@@ -432,21 +434,28 @@ pub fn set_voices_dir(dir: &Path) -> Result<(), TtsError> {
         .unwrap_or_else(|e| e.into_inner());
     *GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
     let eng_opt = current_engine().ok();
-    if let Some(eng) = eng_opt {
-        eng.pipeline.set_voices_dir(dir)?;
+    if let Some(store) = eng_opt.as_ref().and_then(|eng| eng.pipeline.voice_store()) {
+        store.set_voices_dir(dir)?;
     }
     Ok(())
 }
 
 /// Whether the currently initialized pipeline supports zero-shot reference audio voice cloning.
 pub fn supports_voice_cloning() -> bool {
-    current_engine().is_ok_and(|eng| eng.pipeline.supports_voice_cloning())
+    current_engine().is_ok_and(|eng| {
+        eng.pipeline
+            .voice_store()
+            .is_some_and(VoiceAnchorStore::supports_voice_cloning)
+    })
 }
 
 /// List metadata for all enrolled/persisted custom character voices.
 pub fn list_custom_voices() -> Vec<StoredVoiceMeta> {
     match current_engine() {
-        Ok(eng) => eng.pipeline.list_custom_voices(),
+        Ok(eng) => eng
+            .pipeline
+            .voice_store()
+            .map_or_else(Vec::new, VoiceAnchorStore::list_custom_voices),
         Err(_) => Vec::new(),
     }
 }
@@ -460,9 +469,11 @@ pub fn create_voice_from_pcm(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let store = eng.pipeline.voice_store().ok_or_else(|| {
+        TtsError::InvalidModel("voice cloning is not supported by the active model".into())
+    })?;
     let _lease = runtime().acquire_npu_lease(eng.handle)?;
-    eng.pipeline
-        .create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
+    store.create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
 }
 
 /// Synthesize or freeze a text-designed character voice from a semantic style control prompt
@@ -474,15 +485,22 @@ pub fn create_voice_from_style(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let store = eng.pipeline.voice_store().ok_or_else(|| {
+        TtsError::InvalidModel(
+            "voice design anchor creation is not supported by the active model".into(),
+        )
+    })?;
     let _lease = runtime().acquire_npu_lease(eng.handle)?;
-    eng.pipeline
-        .create_voice_from_style(display_name, control_prompt, language_tag, cancel)
+    store.create_voice_from_style(display_name, control_prompt, language_tag, cancel)
 }
 
 /// Delete a persisted custom character voice by ID.
 pub fn delete_custom_voice(voice_id: &str) -> Result<bool, TtsError> {
     let eng = current_engine()?;
-    eng.pipeline.delete_custom_voice(voice_id)
+    match eng.pipeline.voice_store() {
+        Some(store) => store.delete_custom_voice(voice_id),
+        None => Ok(false),
+    }
 }
 
 /// Rename a persisted custom character voice by ID.
@@ -491,7 +509,11 @@ pub fn rename_custom_voice(
     display_name: &str,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
-    eng.pipeline.rename_custom_voice(voice_id, display_name)
+    let store = eng
+        .pipeline
+        .voice_store()
+        .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_owned()))?;
+    store.rename_custom_voice(voice_id, display_name)
 }
 
 /// Import an external standard WAV (`PCM16 RIFF WAVE`, optional `bban` v1 chunk) as a new
@@ -502,25 +524,40 @@ pub fn import_anchor_wav(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let store = eng.pipeline.voice_store().ok_or_else(|| {
+        TtsError::InvalidModel(
+            "external anchor WAV import is not supported by the active model".into(),
+        )
+    })?;
     let _lease = runtime().acquire_npu_lease(eng.handle)?;
-    eng.pipeline
-        .import_anchor_wav(wav_bytes, display_name_override, cancel)
+    store.import_anchor_wav(wav_bytes, display_name_override, cancel)
 }
 
 /// Export a persisted custom voice as a sanitized, shareable standard WAV + `bban` v1 buffer.
 pub fn export_anchor_wav(voice_id: &str, include_transcript: bool) -> Result<Vec<u8>, TtsError> {
     let eng = current_engine()?;
-    eng.pipeline.export_anchor_wav(voice_id, include_transcript)
+    let store = eng.pipeline.voice_store().ok_or_else(|| {
+        TtsError::InvalidModel("anchor WAV export is not supported by the active model".into())
+    })?;
+    store.export_anchor_wav(voice_id, include_transcript)
 }
 
 /// Whether the currently initialized pipeline has an active, non-poisoned HTP accelerator backend.
 pub fn is_htp_active() -> bool {
-    current_engine().is_ok_and(|eng| eng.pipeline.is_htp_active())
+    current_engine().is_ok_and(|eng| {
+        eng.pipeline
+            .diagnostics()
+            .is_some_and(PipelineDiagnostics::is_htp_active)
+    })
 }
 
 /// Whether the currently initialized pipeline has an active `Batch=4` multi-sentence execution path.
 pub fn supports_batch4() -> bool {
-    current_engine().is_ok_and(|eng| eng.pipeline.supports_batch4())
+    current_engine().is_ok_and(|eng| {
+        eng.pipeline
+            .batch_synthesis()
+            .is_some_and(BatchSynthesisPipeline::supports_batch4)
+    })
 }
 
 /// Open a pull-based multi-sentence batched synthesis stream (`batch_size = 4` waves).
@@ -549,6 +586,9 @@ pub fn synthesize_batch_stream(
         )));
     }
     let eng = current_engine()?;
+    let batch = eng.pipeline.batch_synthesis().ok_or_else(|| {
+        TtsError::InvalidArgument("batch4 synthesis not supported by active pipeline".into())
+    })?;
     let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let alignment = ReaderAlignment::new(
@@ -557,7 +597,7 @@ pub fn synthesize_batch_stream(
         voice_models::text_frontend::ChunkBudget::Standard,
         cancel.clone(),
     );
-    let stream = eng.pipeline.synthesize_batch_stream(
+    let stream = batch.synthesize_batch_stream(
         sentences,
         voice_id,
         speech_rate,
@@ -652,9 +692,10 @@ pub fn synthesize_voice_design_preview(
     let eng = current_engine()?;
     let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
-    let stream = eng
-        .pipeline
-        .synthesize_voice_design_preview(req, control_prompt, cancel, thermal)?;
+    let stream = match eng.pipeline.style_control() {
+        Some(sc) => sc.synthesize_voice_design_preview(req, control_prompt, cancel, thermal)?,
+        None => eng.pipeline.synthesize_stream(req, cancel, thermal)?,
+    };
     Ok(StreamHandle {
         inner: stream,
         alignment: ReaderAlignment::default(),

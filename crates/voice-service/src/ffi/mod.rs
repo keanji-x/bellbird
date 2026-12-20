@@ -1,0 +1,233 @@
+//! Clean C-ABI (`extern "C"`) matching `crates/voice-contract/include/voice_engine.h`.
+//! Used by Android Kotlin JNI (`DirectByteBuffer`), Flutter FFI, and future iOS Swift.
+
+mod diagnostics;
+mod prosody;
+mod stream;
+mod voices;
+#[cfg(test)]
+mod tests;
+
+pub use diagnostics::*;
+pub use prosody::*;
+pub use stream::*;
+pub use voices::*;
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::ptr;
+
+use voice_contract::{ModelSource, TtsError, VoiceInfo};
+
+use crate::{cancel, init_engine, list_voices, notify_thermal_status};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceStatus {
+    Ok = 0,
+    ErrNotInit = 1,
+    ErrInvalidArg = 2,
+    ErrInvalidModel = 3,
+    ErrUnknownVoice = 4,
+    ErrCancelled = 5,
+    ErrInternal = 99,
+}
+
+#[repr(C)]
+pub struct VoiceChunkMeta {
+    pub bytes_written: u32,
+    pub is_final: u8,
+}
+
+pub(super) fn map_err(err: TtsError) -> VoiceStatus {
+    match err {
+        TtsError::NotInitialized => VoiceStatus::ErrNotInit,
+        TtsError::AlreadyInitialized => VoiceStatus::ErrInvalidModel,
+        TtsError::InvalidArgument(_) => VoiceStatus::ErrInvalidArg,
+        TtsError::InvalidModel(_) => VoiceStatus::ErrInvalidModel,
+        TtsError::UnknownVoice(_) => VoiceStatus::ErrUnknownVoice,
+        TtsError::Cancelled => VoiceStatus::ErrCancelled,
+        TtsError::Internal(_) => VoiceStatus::ErrInternal,
+    }
+}
+
+pub(super) unsafe fn cstr_to_string(ptr: *const c_char) -> Result<String, VoiceStatus> {
+    if ptr.is_null() {
+        return Err(VoiceStatus::ErrInvalidArg);
+    }
+    CStr::from_ptr(ptr)
+        .to_str()
+        .map(|s| s.to_owned())
+        .map_err(|_| VoiceStatus::ErrInvalidArg)
+}
+
+pub(super) fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_voice_info_json(v: &VoiceInfo) -> String {
+    format!(
+        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\"}}",
+        escape_json(&v.voice_id),
+        escape_json(&v.display_name),
+        escape_json(&v.language_tag),
+        escape_json(&v.preview_text),
+    )
+}
+
+/// Initialize the global TTS engine from a `.qtts` model file path and cache directory.
+///
+/// # Safety
+/// `model_path` and `cache_dir` must be valid, non-null, NUL-terminated UTF-8 C strings
+/// readable for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn voice_init_from_path(
+    model_path: *const c_char,
+    cache_dir: *const c_char,
+) -> VoiceStatus {
+    let path = match cstr_to_string(model_path) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let cache = match cstr_to_string(cache_dir) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match init_engine(ModelSource::FilePath(path), cache) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
+}
+
+/// Initialize the global TTS engine from an open file descriptor, byte slice, and cache directory.
+///
+/// # Safety
+/// `fd` must be a valid open file descriptor with at least `offset + len` readable bytes,
+/// and `cache_dir` must be a valid, non-null, NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn voice_init_from_fd(
+    fd: i32,
+    offset: u64,
+    len: u64,
+    cache_dir: *const c_char,
+) -> VoiceStatus {
+    let cache = match cstr_to_string(cache_dir) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match init_engine(ModelSource::MemoryMappedFd { fd, offset, len }, cache) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private Android entry point. A null path selects the descriptor slice.
+///
+/// # Safety
+/// Cache and non-null path must be readable UTF-8 C strings. When path is null,
+/// the descriptor must cover the requested slice for the duration of init.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_init_native(
+    path: *const c_char,
+    fd: i32,
+    offset: u64,
+    len: u64,
+    cache: *const c_char,
+) -> VoiceStatus {
+    let source = if path.is_null() {
+        ModelSource::MemoryMappedFd { fd, offset, len }
+    } else {
+        match cstr_to_string(path) {
+            Ok(path) => ModelSource::FilePath(path),
+            Err(st) => return st,
+        }
+    };
+    let cache = match cstr_to_string(cache) {
+        Ok(cache) => cache,
+        Err(st) => return st,
+    };
+    match crate::init_with_output(source, cache, crate::OutputMode::Native) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bellbird_output_sample_rate() -> u32 {
+    crate::current_engine().map_or(0, |e| e.pipeline.output_sample_rate())
+}
+
+#[no_mangle]
+pub extern "C" fn voice_list_voices_json() -> *mut c_char {
+    let voices = list_voices();
+    let mut json = String::from("[");
+    for (idx, v) in voices.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        json.push_str(&format_voice_info_json(v));
+    }
+    json.push(']');
+    match CString::new(json) {
+        Ok(c) => c.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Free a C string previously returned by [`voice_list_voices_json`].
+///
+/// # Safety
+/// `ptr` must be either null or a pointer previously returned by `voice_list_voices_json`
+/// that has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn voice_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn voice_cancel_token_new() -> *mut voice_contract::CancelToken {
+    Box::into_raw(Box::new(voice_contract::CancelToken::new()))
+}
+
+/// Signal cancellation on a live [`CancelToken`](voice_contract::CancelToken).
+///
+/// # Safety
+/// `token` must be either null or a valid pointer returned by [`voice_cancel_token_new`]
+/// that has not yet been freed via [`voice_cancel_token_free`].
+#[no_mangle]
+pub unsafe extern "C" fn voice_cancel(token: *const voice_contract::CancelToken) {
+    if let Some(tok) = token.as_ref() {
+        cancel(tok);
+    }
+}
+
+/// Free a [`CancelToken`](voice_contract::CancelToken) previously returned by [`voice_cancel_token_new`].
+///
+/// # Safety
+/// `token` must be either null or a live pointer returned by `voice_cancel_token_new`
+/// that is no longer accessed concurrently and has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn voice_cancel_token_free(token: *mut voice_contract::CancelToken) {
+    if !token.is_null() {
+        drop(Box::from_raw(token));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn voice_notify_thermal_status(level: u8) {
+    notify_thermal_status(level);
+}

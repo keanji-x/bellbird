@@ -24,7 +24,7 @@ use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
     VoxCpmVoicePrompt,
 };
-use voice_models::VoicePipeline;
+use voice_models::{PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
 use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::PcmStream;
