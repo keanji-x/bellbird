@@ -2,12 +2,15 @@
 // Verifies FIPS 180-4 SHA-256 and proves switching W8A16 -> W8A8 -> W8A16 in one shared
 // cache directory yields distinct graph-bound cache entries and selects the exact active graph.
 #include "cache_identity.h"
+#include "graph_plan.h"
 
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 static void write_file(const std::string& path, const std::string& body) {
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
@@ -36,7 +39,11 @@ int main() {
     }
 
     // 2. Shared cache directory regression: W8A16 -> W8A8 -> W8A16
-    const std::string tmp = "/tmp/voice_qnn_cache_id_test_" + std::to_string(::getpid());
+    const char* env_tmp = std::getenv("TMPDIR");
+    const std::string tmp_root =
+        (env_tmp != nullptr && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string("/tmp");
+    const std::string tmp =
+        voice_qnn::join_path_simple(tmp_root, "voice_qnn_cache_id_test_" + std::to_string(::getpid()));
     const std::string rdir = tmp + "/runtime";
     const std::string cdir = tmp + "/cache";
     assert(::mkdir(tmp.c_str(), 0755) == 0);
@@ -504,9 +511,411 @@ int main() {
         }
     }
 
+    // 8. Model-agnostic graph reflection & hot-path matching (`graph_plan.h`)
+    {
+        auto td = [](const std::string& name, std::vector<int64_t> shape,
+                     bool is_tensor = true, bool is_f32 = true) {
+            voice_qnn::TensorDesc d;
+            d.name = name;
+            d.is_tensor = is_tensor;
+            d.is_float32 = is_f32;
+            d.shape = std::move(shape);
+            return d;
+        };
+        auto make_kv_io = [&](uint32_t layers, size_t B, size_t S, size_t H,
+                              size_t KV, size_t max_seq, size_t HD, bool has_rope) {
+            std::vector<voice_qnn::TensorDesc> ins;
+            std::vector<voice_qnn::TensorDesc> outs;
+            const int64_t bi = static_cast<int64_t>(B);
+            const int64_t si = static_cast<int64_t>(S);
+            const int64_t hi = static_cast<int64_t>(H);
+            const int64_t kvi = static_cast<int64_t>(KV);
+            const int64_t msi = static_cast<int64_t>(max_seq);
+            const int64_t hdi = static_cast<int64_t>(HD);
+            ins.push_back(td("x_in", {bi, si, hi}));
+            ins.push_back(td("attn_mask", {bi, 1, si, msi + si}));
+            if (has_rope) {
+                ins.push_back(td("cos_t", {bi, 1, si, hdi}));
+                ins.push_back(td("sin_t", {bi, 1, si, hdi}));
+            }
+            outs.push_back(td("x_out", {bi, si, hi}));
+            for (uint32_t l = 0; l < layers; ++l) {
+                const std::string idx = std::to_string(l);
+                ins.push_back(td("k_in_" + idx, {bi, kvi, msi, hdi}));
+                ins.push_back(td("v_in_" + idx, {bi, kvi, msi, hdi}));
+                outs.push_back(td("k_out_" + idx, {bi, kvi, si, hdi}));
+                outs.push_back(td("v_out_" + idx, {bi, kvi, si, hdi}));
+            }
+            return std::make_pair(std::move(ins), std::move(outs));
+        };
+        auto make_in = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+            VoiceTensorIn t{};
+            t.name = name;
+            t.data = buf;
+            t.rank = static_cast<uint32_t>(dims.size());
+            size_t i = 0;
+            for (uint32_t d : dims) t.dims[i++] = d;
+            return t;
+        };
+        auto make_out = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+            VoiceTensorOut t{};
+            t.name = name;
+            t.data = buf;
+            t.rank = static_cast<uint32_t>(dims.size());
+            size_t i = 0;
+            for (uint32_t d : dims) t.dims[i++] = d;
+            return t;
+        };
+
+        // 8a. checked_shape_numel
+        size_t numel = 0u;
+        assert(voice_qnn::checked_shape_numel({4, 8, 64}, &numel) && numel == 2048u);
+        assert(!voice_qnn::checked_shape_numel({}, &numel));
+        assert(!voice_qnn::checked_shape_numel({4, 0, 64}, &numel));
+        assert(!voice_qnn::checked_shape_numel({4, -1, 64}, &numel));
+        assert(!voice_qnn::checked_shape_numel({10000000000LL, 10000000000LL}, &numel));
+        assert(!voice_qnn::checked_shape_numel({2, 3}, nullptr));
+
+        // 8b. VoxCPM2 LocDiT B1 (mixed dim[0] = {4,2,4,8} -> static_batch=1, all unbatched)
+        {
+            std::vector<voice_qnn::TensorDesc> ins{
+                td("x_in", {4, 64}),
+                td("mu_in", {2, 1024}),
+                td("cond_in", {4, 64}),
+                td("sin_t", {1, 1024}),
+                td("sin_dt", {1, 1024}),
+            };
+            std::vector<voice_qnn::TensorDesc> outs{td("vel_out", {8, 64})};
+            assert(voice_qnn::classify_exec_mode(ins) == voice_qnn::ExecMode::Stateless);
+
+            voice_qnn::StatelessPlan plan;
+            std::string err;
+            assert(voice_qnn::build_stateless_plan(ins, outs, 4u, &plan, &err));
+            assert(plan.static_batch == 1u);
+            for (const auto& s : plan.inputs) assert(!s.batched);
+            for (const auto& s : plan.outputs) assert(!s.batched);
+
+            float dummy = 0.0f;
+            VoiceTensorIn call_in[5] = {
+                make_in("x_in", &dummy, {4, 64}),
+                make_in("mu_in", &dummy, {2, 1024}),
+                make_in("cond_in", &dummy, {4, 64}),
+                make_in("sin_t", &dummy, {1, 1024}),
+                make_in("sin_dt", &dummy, {1, 1024}),
+            };
+            VoiceTensorOut call_out[1] = {make_out("vel_out", &dummy, {8, 64})};
+            uint32_t in_map[5]{}, out_map[1]{};
+            size_t in_copy[5]{}, out_copy[1]{};
+            assert(voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            assert(in_copy[0] == 256u && in_copy[1] == 2048u && in_copy[3] == 1024u && out_copy[0] == 512u);
+            // Wrong batch_size, shape, duplicate, unknown, NULL, count MUST fail
+            assert(!voice_qnn::match_stateless_call(
+                plan, 2u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            assert(!voice_qnn::match_stateless_call(
+                plan, 0u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            call_in[0].dims[1] = 32u;
+            assert(!voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            call_in[0].dims[1] = 64u;
+            call_in[2].name = "x_in";
+            assert(!voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            call_in[2].name = "bogus";
+            assert(!voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            call_in[2].name = "cond_in";
+            call_in[2].data = nullptr;
+            assert(!voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 5u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+            call_in[2].data = &dummy;
+            assert(!voice_qnn::match_stateless_call(
+                plan, 1u, call_in, 4u, call_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+        }
+
+        // 8c. VoxCPM2 LocDiT B4 (shared batch=4, sin_t/sin_dt unbatched; exact, partial, pre-padded, reordered)
+        {
+            std::vector<voice_qnn::TensorDesc> ins{
+                td("x_in", {4, 4, 64}),
+                td("mu_in", {4, 2, 1024}),
+                td("cond_in", {4, 4, 64}),
+                td("sin_t", {1, 1024}),
+                td("sin_dt", {1, 1024}),
+            };
+            std::vector<voice_qnn::TensorDesc> outs{td("vel_out", {4, 8, 64})};
+            voice_qnn::StatelessPlan plan;
+            std::string err;
+            assert(voice_qnn::build_stateless_plan(ins, outs, 4u, &plan, &err));
+            assert(plan.static_batch == 4u);
+            assert(plan.inputs[0].batched && plan.inputs[1].batched && plan.inputs[2].batched);
+            assert(!plan.inputs[3].batched && !plan.inputs[4].batched);
+            assert(plan.outputs[0].batched);
+
+            float dummy = 0.0f;
+            uint32_t in_map[5]{}, out_map[1]{};
+            size_t in_copy[5]{}, out_copy[1]{};
+            // Exact batch=4
+            VoiceTensorIn call_b4[5] = {
+                make_in("x_in", &dummy, {4, 4, 64}),
+                make_in("mu_in", &dummy, {4, 2, 1024}),
+                make_in("cond_in", &dummy, {4, 4, 64}),
+                make_in("sin_t", &dummy, {1, 1024}),
+                make_in("sin_dt", &dummy, {1, 1024}),
+            };
+            VoiceTensorOut out_b4[1] = {make_out("vel_out", &dummy, {4, 8, 64})};
+            assert(voice_qnn::match_stateless_call(
+                plan, 4u, call_b4, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+            assert(in_copy[0] == 1024u && in_copy[1] == 8192u && in_copy[3] == 1024u && out_copy[0] == 2048u);
+
+            // Partial batch=2 with tight dims[0]=2 (reordered inputs!)
+            VoiceTensorIn call_b2[5] = {
+                make_in("sin_dt", &dummy, {1, 1024}),
+                make_in("cond_in", &dummy, {2, 4, 64}),
+                make_in("x_in", &dummy, {2, 4, 64}),
+                make_in("sin_t", &dummy, {1, 1024}),
+                make_in("mu_in", &dummy, {2, 2, 1024}),
+            };
+            VoiceTensorOut out_b2[1] = {make_out("vel_out", &dummy, {2, 8, 64})};
+            assert(voice_qnn::match_stateless_call(
+                plan, 2u, call_b2, 5u, out_b2, 1u, in_map, out_map, in_copy, out_copy, &err));
+            assert(in_map[0] == 2u && in_map[1] == 4u && in_map[2] == 1u && in_map[3] == 3u && in_map[4] == 0u);
+            assert(in_copy[0] == 512u && in_copy[1] == 4096u && in_copy[3] == 1024u && out_copy[0] == 1024u);
+
+            // Partial batch=2 with pre-padded dims[0]=4
+            assert(voice_qnn::match_stateless_call(
+                plan, 2u, call_b4, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+            assert(in_copy[0] == 1024u && out_copy[0] == 2048u);
+
+            // Mismatched lanes between inputs and outputs (2 vs 4) MUST fail
+            assert(!voice_qnn::match_stateless_call(
+                plan, 2u, call_b2, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+            // Mismatched lanes between two inputs (2 vs 4) MUST fail
+            call_b2[1].dims[0] = 4u;
+            assert(!voice_qnn::match_stateless_call(
+                plan, 2u, call_b2, 5u, out_b2, 1u, in_map, out_map, in_copy, out_copy, &err));
+            // batch_size=5 > static_batch=4 MUST fail
+            assert(!voice_qnn::match_stateless_call(
+                plan, 5u, call_b4, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+        }
+
+        // 8d. VoxCPM2 LocEnc B1 & B4
+        {
+            voice_qnn::StatelessPlan p1, p4;
+            std::string err;
+            assert(voice_qnn::build_stateless_plan(
+                {td("patch_feat", {1, 4, 64})}, {td("lm_embed", {1, 2048})}, 4u, &p1, &err));
+            assert(p1.static_batch == 1u && !p1.inputs[0].batched && !p1.outputs[0].batched);
+
+            assert(voice_qnn::build_stateless_plan(
+                {td("patch_feat", {4, 4, 64})}, {td("lm_embed", {4, 2048})}, 4u, &p4, &err));
+            assert(p4.static_batch == 4u && p4.inputs[0].batched && p4.outputs[0].batched);
+        }
+
+        // 8e. Arbitrary non-VoxCPM stateless graphs (Ming DiT ranks 1..4 & AudioVAE),
+        //     temporal reduction / max_batch cap regressions, + negative plan cases
+        {
+            voice_qnn::StatelessPlan p_dit, p_vae, p_large, p_r1, p_red16, p_red4, p_cap;
+            std::string err;
+            assert(voice_qnn::build_stateless_plan(
+                {td("latent", {3, 16, 8, 64}), td("timestep", {3}), td("cond", {3, 16, 128}), td("scale", {1, 64})},
+                {td("denoised", {3, 16, 8, 64}), td("aux", {3, 64})},
+                4u, &p_dit, &err));
+            assert(p_dit.static_batch == 3u);
+            assert(p_dit.inputs[0].batched && !p_dit.inputs[1].batched && p_dit.inputs[2].batched && !p_dit.inputs[3].batched);
+            assert(p_dit.outputs[0].batched && p_dit.outputs[1].batched);
+
+            assert(voice_qnn::build_stateless_plan(
+                {td("mel", {1, 128, 32})}, {td("pcm", {1, 8192})}, 4u, &p_vae, &err));
+            assert(p_vae.static_batch == 1u);
+
+            // Temporal reduction graphs: only inputs have dim[0] > 1 -> static_batch MUST stay 1!
+            assert(voice_qnn::build_stateless_plan(
+                {td("frames", {16, 64})}, {td("pooled", {1, 64})}, 4u, &p_red16, &err));
+            assert(p_red16.static_batch == 1u && !p_red16.inputs[0].batched && !p_red16.outputs[0].batched);
+
+            assert(voice_qnn::build_stateless_plan(
+                {td("frames", {4, 64})}, {td("pooled", {1, 64})}, 4u, &p_red4, &err));
+            assert(p_red4.static_batch == 1u && !p_red4.inputs[0].batched && !p_red4.outputs[0].batched);
+            {
+                float dummy = 0.0f;
+                VoiceTensorIn partial_in[1] = {make_in("frames", &dummy, {1, 64})};
+                VoiceTensorOut pooled_out[1] = {make_out("pooled", &dummy, {1, 64})};
+                uint32_t in_map[1]{}, out_map[1]{};
+                size_t in_copy[1]{}, out_copy[1]{};
+                assert(!voice_qnn::match_stateless_call(
+                    p_red4, 1u, partial_in, 1u, pooled_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+                VoiceTensorIn full_in[1] = {make_in("frames", &dummy, {4, 64})};
+                assert(voice_qnn::match_stateless_call(
+                    p_red4, 1u, full_in, 1u, pooled_out, 1u, in_map, out_map, in_copy, out_copy, &err));
+                assert(in_copy[0] == 256u && out_copy[0] == 64u);
+            }
+
+            // Batch dim > max_batch stays unbatched (static_batch == 1)
+            assert(voice_qnn::build_stateless_plan(
+                {td("patch_feat", {8, 4, 64})}, {td("lm_embed", {8, 2048})}, 4u, &p_cap, &err));
+            assert(p_cap.static_batch == 1u && !p_cap.inputs[0].batched && !p_cap.outputs[0].batched);
+
+            // Batch dim > 64 stays unbatched (static_batch == 1)
+            assert(voice_qnn::build_stateless_plan(
+                {td("frames", {128, 64})}, {td("probs", {128, 10})}, 64u, &p_large, &err));
+            assert(p_large.static_batch == 1u && !p_large.inputs[0].batched);
+
+            // Rank-1-only stays unbatched
+            assert(voice_qnn::build_stateless_plan(
+                {td("vec", {64})}, {td("out", {64})}, 4u, &p_r1, &err));
+            assert(p_r1.static_batch == 1u && !p_r1.inputs[0].batched);
+
+            // Negative build_stateless_plan cases
+            voice_qnn::StatelessPlan bad;
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4})}, {td("y", {1, 4})}, 0u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4})}, {}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("", {1, 4})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4}), td("x", {1, 4})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4})}, {td("y", {1, 4}), td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4}, false, true)}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4}, true, false)}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 2, 3, 4, 5})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, -1})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 0})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {10000000000LL, 10000000000LL})}, {td("y", {1, 4})}, 4u, &bad, &err));
+            assert(!voice_qnn::build_stateless_plan({td("x", {1, 4})}, {td("y", {1, 4})}, 4u, nullptr, &err));
+        }
+
+        // 8f. infer_kv_spec & kv_sibling_compatible: VoxCPM2 BaseLM, ResLM, and Ming 3.0 24L shard
+        {
+            std::string err;
+            // VoxCPM2 BaseLM (L=14, H=2048, KV=2, HD=128, max_seq=256, rope=true)
+            auto [base_in, base_out] = make_kv_io(14u, 1u, 1u, 2048u, 2u, 256u, 128u, true);
+            assert(voice_qnn::classify_exec_mode(base_in) == voice_qnn::ExecMode::KvStateful);
+            voice_qnn::KvSpec base_spec;
+            assert(voice_qnn::infer_kv_spec(base_in, base_out, 1u, 64u, 4096u, &base_spec, &err));
+            assert(base_spec.layers == 14u && base_spec.has_rope && base_spec.hidden_dim == 2048u &&
+                   base_spec.kv_heads == 2u && base_spec.head_dim == 128u &&
+                   base_spec.max_seq == 256u && base_spec.seq_len == 1u && base_spec.batch == 1u);
+
+            auto [base_pf_in, base_pf_out] = make_kv_io(14u, 1u, 16u, 2048u, 2u, 256u, 128u, true);
+            voice_qnn::KvSpec base_pf_spec;
+            assert(voice_qnn::infer_kv_spec(base_pf_in, base_pf_out, 1u, 64u, 4096u, &base_pf_spec, &err));
+            assert(voice_qnn::kv_sibling_compatible(base_spec, base_pf_spec, true, 1u));
+            assert(!voice_qnn::kv_sibling_compatible(base_spec, base_pf_spec, false, 1u));
+
+            auto [base_b4_in, base_b4_out] = make_kv_io(14u, 4u, 1u, 2048u, 2u, 256u, 128u, true);
+            voice_qnn::KvSpec base_b4_spec;
+            assert(voice_qnn::infer_kv_spec(base_b4_in, base_b4_out, 4u, 64u, 4096u, &base_b4_spec, &err));
+            assert(voice_qnn::kv_sibling_compatible(base_spec, base_b4_spec, false, 4u));
+            assert(!voice_qnn::kv_sibling_compatible(base_spec, base_b4_spec, true, 4u));
+            assert(!voice_qnn::kv_sibling_compatible(base_spec, base_b4_spec, false, 1u));
+
+            // VoxCPM2 ResLM (L=8, H=2048, KV=2, HD=128, max_seq=256, rope=false)
+            auto [res_in, res_out] = make_kv_io(8u, 1u, 1u, 2048u, 2u, 256u, 128u, false);
+            voice_qnn::KvSpec res_spec;
+            assert(voice_qnn::infer_kv_spec(res_in, res_out, 1u, 64u, 4096u, &res_spec, &err));
+            assert(res_spec.layers == 8u && !res_spec.has_rope && res_spec.hidden_dim == 2048u);
+            assert(!voice_qnn::kv_sibling_compatible(base_spec, res_spec, false, 1u));
+
+            // Synthetic Ming 3.0 24L shard (L=4, H=896, KV=2, HD=64, max_seq=256, pf_chunk=8)
+            auto [ming_in, ming_out] = make_kv_io(4u, 1u, 1u, 896u, 2u, 256u, 64u, true);
+            voice_qnn::KvSpec ming_spec;
+            assert(voice_qnn::infer_kv_spec(ming_in, ming_out, 1u, 64u, 4096u, &ming_spec, &err));
+            assert(ming_spec.layers == 4u && ming_spec.has_rope && ming_spec.hidden_dim == 896u &&
+                   ming_spec.kv_heads == 2u && ming_spec.head_dim == 64u && ming_spec.max_seq == 256u);
+
+            auto [ming_pf_in, ming_pf_out] = make_kv_io(4u, 1u, 8u, 896u, 2u, 256u, 64u, true);
+            voice_qnn::KvSpec ming_pf_spec;
+            assert(voice_qnn::infer_kv_spec(ming_pf_in, ming_pf_out, 1u, 64u, 4096u, &ming_pf_spec, &err));
+            assert(ming_pf_spec.seq_len == 8u);
+            assert(voice_qnn::kv_sibling_compatible(ming_spec, ming_pf_spec, true, 1u));
+
+            // Sibling mismatch checks
+            auto bad_sib = ming_pf_spec;
+            bad_sib.hidden_dim = 1024u;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+            bad_sib = ming_pf_spec;
+            bad_sib.kv_heads = 4u;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+            bad_sib = ming_pf_spec;
+            bad_sib.head_dim = 128u;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+            bad_sib = ming_pf_spec;
+            bad_sib.max_seq = 512u;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+            bad_sib = ming_pf_spec;
+            bad_sib.layers = 6u;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+            bad_sib = ming_pf_spec;
+            bad_sib.has_rope = false;
+            assert(!voice_qnn::kv_sibling_compatible(ming_spec, bad_sib, true, 1u));
+
+            // Negative infer_kv_spec cases
+            voice_qnn::KvSpec kv_bad;
+            // Only cos_t without sin_t
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, true);
+                ins.erase(ins.begin() + 3);  // remove sin_t
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Gap in k_in indices (k_in_0, k_in_2)
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                ins[4].name = "k_in_2";
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Missing v_out_1 (replaced by duplicate v_out_0)
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                outs[4].name = "v_out_0";
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Wrong attn_mask last dim
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                ins[1].shape[3] = 128;  // should be 129
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Wrong x_out hidden dim
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                outs[0].shape[2] = 256;
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // max_seq out of [min_max_seq, max_max_seq]
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 32u, 64u, false);
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+                auto [ins2, outs2] = make_kv_io(2u, 1u, 1u, 128u, 2u, 8192u, 64u, false);
+                assert(!voice_qnn::infer_kv_spec(ins2, outs2, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Wrong expected_batch
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 4u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Non-float32 k_in_0 / non-tensor x_in
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                ins[2].is_float32 = false;
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+                ins[2].is_float32 = true;
+                ins[0].is_tensor = false;
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+            // Extra unexpected input / duplicate k_in_0
+            {
+                auto [ins, outs] = make_kv_io(2u, 1u, 1u, 128u, 2u, 128u, 64u, false);
+                ins.push_back(td("extra", {1, 1}));
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+                ins.pop_back();
+                ins[4].name = "k_in_0";
+                assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
+            }
+        }
+    }
+
     // Cleanup temp files
-    std::string rm_cmd = "rm -rf " + tmp;
-    (void)std::system(rm_cmd.c_str());
+    std::error_code rm_ec;
+    std::filesystem::remove_all(tmp, rm_ec);
     std::cout << "test_cache_identity: ALL PASSED (W8A16=" << id_w8a16_a << ", W8A8=" << id_w8a8
               << ", ext=" << id_ext << ")\n";
     return 0;
