@@ -58,9 +58,9 @@
     }
   ],
   "notes": {
-    "v0.2.2": "新增 5 秒设备自检、诊断报告和西班牙语界面。安装后打开应用，在模型页选源下载 `.bbpack` 即可使用。\n\nAdds a five-second self-check, diagnostic reports and Spanish UI. Open the app after installation and download a `.bbpack` model in-app.",
+    "v0.2.2": "历史版本（新增 5 秒设备自检、诊断报告和西班牙语界面）。该版本早于 v0.4.0，已停止推荐。\n\nHistorical release (5-second self-check, diagnostics and Spanish UI). Predates v0.4.0 and is retired.",
     "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
-    "v0.3.0-rc.2": "启动时先显示界面，再加载模型。修复重试或返回应用后音色列表为空的问题，按模型原生采样率播放。安装后打开应用，在全屏模型页选源下载 `.bbpack`（国内站 ModelScope / 国际站 Hugging Face / 本地文件夹）。\n\nThe app displays its interface while the model loads. This fixes empty voice lists after retrying or resuming the app and plays audio at the model’s native sample rate. Open the app after installation and download a `.bbpack` model in-app (ModelScope CN / Hugging Face Global / Local Folder)."
+    "v0.3.0-rc.2": "历史测试版（启动先显示界面再加载模型、修复音色列表与原生采样率播放）。该版本早于 v0.4.0（不含应用内 .bbpack 下载），已停止推荐。\n\nHistorical preview release (non-blocking startup UI, voice list and native sample-rate fixes). Predates v0.4.0 in-app .bbpack downloads and is retired."
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
   "scope": {

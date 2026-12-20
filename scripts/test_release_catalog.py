@@ -198,11 +198,22 @@ def test_shared_route(manifest):
 
 
 def test_channel_isolation(manifest):
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    manifest["notes"] = {
+        "v0.4.0": "Stable v0.4.0 summary.",
+        "detect-v0.2.0": "Detect summary.",
+        "v0.4.1-rc.1": "Preview v0.4.1-rc.1 summary.",
+    }
     public, channels = catalog(manifest)
     docs = render_notes(manifest, public, channels)
     chip = public["chips"]["v81"]
     assert chip["core"] == "core_qcom" and chip["supported"] and not chip["unsupported"]
-    assert len(docs) == 3  # v0.2.2, detect-v0.2.0, v0.3.0-rc.2
+    assert len(docs) == 3  # v0.4.0, detect-v0.2.0, v0.4.1-rc.1
     for tag, doc in docs.items():
         text = doc["body"]
         if tag.startswith("detect-"):
@@ -221,6 +232,51 @@ def test_channel_isolation(manifest):
         assert ("待真机验证" in text) == testing
         assert ("TB710FU" in text) != testing
         assert "issues/17" not in text
+
+
+def test_pre_v0_4_0_notes_do_not_recommend_bbpack_and_qtts_not_counted_as_bbpack(manifest):
+    public, channels = catalog(manifest)
+    docs = render_notes(manifest, public, channels)
+    for tag in ("v0.2.2", "v0.3.0-rc.2"):
+        body = docs[tag]["body"]
+        assert "Retired pre-v0.4.0" in docs[tag]["name"]
+        assert "Download Core" not in body
+        assert MIRRORS["cn"] not in body
+
+    # .qtts-only target MUST NOT mark modelPublished=True for .bbpack advertising.
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    qtts_only = {
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-20",
+        "models": [
+            {
+                "id": "voxcpm2",
+                "name": "VoxCPM2 2.0B",
+                "sizeBytes": 1681376732,
+                "capabilities": ["tts"],
+                "status": "available",
+                "targets": {
+                    "v79": {
+                        "version": "model-v4",
+                        "fileName": "bellbird-voxcpm2-v79.qtts",
+                        "sizeBytes": 1681376732,
+                        "sha256": "a" * 64,
+                        "minAppVersionCode": 40099,
+                        "cnPath": "releases/model-v4/bellbird-voxcpm2-v79.qtts",
+                        "intlUrl": "",
+                    }
+                },
+            }
+        ],
+    }
+    public_qtts, _ = catalog(manifest, models_doc=qtts_only)
+    assert public_qtts["coreReady"] is True
+    assert public_qtts["chips"]["v79"]["modelPublished"] is False
 
 
 def test_bad_channel(manifest):

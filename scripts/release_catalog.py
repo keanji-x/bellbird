@@ -464,10 +464,17 @@ def _published_model_arches(models_doc: dict | None, core_vc: int) -> set[str]:
         for arch, target in targets.items():
             if not isinstance(target, dict):
                 continue
+            fname = str(target.get("fileName", "")).lower()
             has_source = bool(target.get("cnPath")) or bool(target.get("intlUrl"))
             sha_ok = bool(_SHA256_RE.fullmatch(str(target.get("sha256", ""))))
             min_vc = target.get("minAppVersionCode", 0)
-            if has_source and sha_ok and isinstance(min_vc, int) and min_vc <= core_vc:
+            if (
+                fname.endswith(".bbpack")
+                and has_source
+                and sha_ok
+                and isinstance(min_vc, int)
+                and min_vc <= core_vc
+            ):
                 published.add(arch)
     return published
 
@@ -680,34 +687,44 @@ def render_notes(data, public, channels):
             if kind == "detect":
                 lines.append(f"[下载检测工具 / Download Detect · {asset['size']}]({asset['downloadUrl']})")
             else:
-                if testing:
-                    title += " · 待真机验证 / Unverified preview"
+                tag_vc = derive_version_code_from_tag(tag) or 0
+                tag_supports_bbpack = tag_vc >= _MIN_ENFORCED_VERSION_CODE
+                if not tag_supports_bbpack:
+                    title += " · 历史归档 / Retired pre-v0.4.0"
                     lines += [
-                        "**测试版 · 待真机验证 / Preview · Not yet device-tested**",
-                        "覆盖安装后可能无法直接降级。 / In-place downgrade may be unavailable.",
-                        data["preview_warning"],
+                        "**历史版本（早于 v0.4.0，不含应用内 `.bbpack` 下载）/ Retired pre-v0.4.0 release**",
+                        "该版本不再推荐新装，请使用 `v0.4.0+` 主程序并在应用内直下 `.bbpack` 模型。 / "
+                        "No longer recommended for new installs; use Core `v0.4.0+` with in-app `.bbpack` downloads.",
                     ]
-                elif name == data["downloads"]:
-                    lines.append(f"[安装指南 / Install guide]({GUIDE})")
-                lines.append(f"**1. [下载主程序 / Download Core {asset['version']} · "
-                             f"{asset['size']}]({asset['downloadUrl']})**")
-                lines.append("\n".join([
-                    "**2. 打开 Bellbird，在全屏模型页选源直下 `.bbpack` / Open Bellbird and download `.bbpack` in-app**",
-                    "",
-                    f"- 国内站 / CN Mirror: [ModelScope]({mirrors['cn']})",
-                    f"- 国际站 / Global Mirror: [Hugging Face]({mirrors['intl']})",
-                    "- 本地导入 / Local: 从设备本地文件夹选择已下载的 `.bbpack` / Import a downloaded `.bbpack` from a local folder",
-                ]))
-                rows = [
-                    "| 芯片 / Chipset | 架构 / Arch | 真机记录 / Device history |",
-                    "|---|---|---|",
-                ]
-                for key, chip in sorted(public["chips"].items(), key=_chip_sort_key, reverse=True):
-                    if not chip["core"]:
-                        continue
-                    record = "待真机验证 / Untested" if testing else history(chip, None)
-                    rows.append(f"| {label(chip)} | `{key}` | {record} |")
-                lines.append("\n".join(rows))
+                else:
+                    if testing:
+                        title += " · 待真机验证 / Unverified preview"
+                        lines += [
+                            "**测试版 · 待真机验证 / Preview · Not yet device-tested**",
+                            "覆盖安装后可能无法直接降级。 / In-place downgrade may be unavailable.",
+                            data["preview_warning"],
+                        ]
+                    elif name == data["downloads"]:
+                        lines.append(f"[安装指南 / Install guide]({GUIDE})")
+                    lines.append(f"**1. [下载主程序 / Download Core {asset['version']} · "
+                                 f"{asset['size']}]({asset['downloadUrl']})**")
+                    lines.append("\n".join([
+                        "**2. 打开 Bellbird，在全屏模型页选源直下 `.bbpack` / Open Bellbird and download `.bbpack` in-app**",
+                        "",
+                        f"- 国内站 / CN Mirror: [ModelScope]({mirrors['cn']})",
+                        f"- 国际站 / Global Mirror: [Hugging Face]({mirrors['intl']})",
+                        "- 本地导入 / Local: 从设备本地文件夹选择已下载的 `.bbpack` / Import a downloaded `.bbpack` from a local folder",
+                    ]))
+                    rows = [
+                        "| 芯片 / Chipset | 架构 / Arch | 真机记录 / Device history |",
+                        "|---|---|---|",
+                    ]
+                    for key, chip in sorted(public["chips"].items(), key=_chip_sort_key, reverse=True):
+                        if not chip["core"]:
+                            continue
+                        record = "待真机验证 / Untested" if testing else history(chip, None)
+                        rows.append(f"| {label(chip)} | `{key}` | {record} |")
+                    lines.append("\n".join(rows))
             lines += [data["notes"][tag], f"[SHA-256 · {product}]({asset['sha256Url']})"]
             notes[tag] = {"name": title, "body": "\n\n".join(lines)}
     if set(data["notes"]) != set(notes) | retired:
