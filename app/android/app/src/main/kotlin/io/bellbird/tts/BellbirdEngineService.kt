@@ -180,7 +180,7 @@ class BellbirdEngineService : Service() {
                     JSONObject()
                         .put("id", p.id)
                         .put("displayName", p.displayName)
-                        .put("controlPrompt", VoicePreferences.effectiveDeliveryPrompt(p) ?: "")
+                        .put("controlPrompt", p.backing.effectiveDeliveryPrompt ?: "")
                         .put("description", p.description)
                         .put("isCustom", p.isCustom)
                 )
