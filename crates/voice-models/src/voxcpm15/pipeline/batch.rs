@@ -25,7 +25,7 @@ use voice_runtime::profile::Stage;
 use voice_runtime::stream::WorkerPermit;
 use voice_runtime::thermal;
 use crate::voice_store::is_valid_custom_voice_id;
-use crate::VoicePipeline;
+use crate::BatchSynthesisPipeline;
 
 impl VoxCpm15Pipeline {
     pub(super) fn synthesize_batch_stream_impl(

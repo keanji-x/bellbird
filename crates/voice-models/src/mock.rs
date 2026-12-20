@@ -15,7 +15,7 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
 };
 
-use crate::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
+use crate::{BatchChunkMeta, BatchPcmStream, BatchSynthesisPipeline, PcmStream, VoicePipeline};
 
 pub struct MockPipeline {
     voices: Vec<VoiceInfo>,
@@ -128,6 +128,16 @@ impl VoicePipeline for MockPipeline {
             emitted_samples: 0,
             cancel,
         }))
+    }
+
+    fn batch_synthesis(&self) -> Option<&dyn BatchSynthesisPipeline> {
+        Some(self)
+    }
+}
+
+impl BatchSynthesisPipeline for MockPipeline {
+    fn supports_batch4(&self) -> bool {
+        false
     }
 
     fn synthesize_batch_stream(

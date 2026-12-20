@@ -67,7 +67,10 @@ use crate::voice_store::{
     sanitize_voice_display_name, save_builtin_anchor_wav_atomic, AnchorOrigin, AnchorTranscript,
     StoredVoiceMeta, VoiceAnchor, ANCHOR_SCHEMA_VERSION, ANCHOR_WAV_EXTENSION,
 };
-use crate::{PcmStream, VoicePipeline};
+use crate::{
+    BatchSynthesisPipeline, PcmStream, PipelineDiagnostics, StyleControlPipeline, VoiceAnchorStore,
+    VoicePipeline,
+};
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
 #[derive(Debug, Clone)]
@@ -1417,24 +1420,6 @@ impl VoicePipeline for VoxCpm15Pipeline {
         self.output_hz
     }
 
-    fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
-        if !self.load_stats.dims.is_v2 {
-            return Err(TtsError::InvalidModel("self-check requires VoxCPM2".into()));
-        }
-        self.synthesize_stream_inner(
-            SynthesisRequest {
-                text: "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。".into(),
-                voice_id: "voxcpm_default".into(),
-                speech_rate: 1.0,
-            },
-            ProsodyControlIntent::ManualOverride(None),
-            None,
-            VoiceAnchorMode::PublicCheck,
-            CancelToken::new(),
-            thermal,
-        )
-    }
-
     fn pipeline_name(&self) -> &'static str {
         if self.load_stats.dims.is_v2 {
             "voxcpm2-48khz-kleidiai"
@@ -1459,10 +1444,71 @@ impl VoicePipeline for VoxCpm15Pipeline {
         out
     }
 
-    fn supports_style_control(&self) -> bool {
-        self.load_stats.dims.is_v2
+    fn stream_chunk_budget(&self) -> ChunkBudget {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let Some(resident) = guard.as_ref() else {
+            return ChunkBudget::Standard;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
+            return ChunkBudget::Standard;
+        }
+        ChunkBudget::for_lm_max_seq(resident.borrow_dependent().external_lm_max_seq())
     }
 
+    fn synthesize_stream(
+        &self,
+        req: SynthesisRequest,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_with_intent(
+            req,
+            ProsodyControlIntent::ManualOverride(None),
+            None,
+            cancel,
+            thermal,
+        )
+    }
+
+    fn synthesize_stream_with_intent(
+        &self,
+        req: SynthesisRequest,
+        intent: ProsodyControlIntent,
+        prosody: Option<Arc<dyn ProsodyResolver>>,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_inner(
+            req,
+            intent,
+            prosody,
+            VoiceAnchorMode::LockedVoice,
+            cancel,
+            thermal,
+        )
+    }
+
+    fn voice_store(&self) -> Option<&dyn VoiceAnchorStore> {
+        Some(self)
+    }
+
+    fn style_control(&self) -> Option<&dyn StyleControlPipeline> {
+        self.load_stats
+            .dims
+            .is_v2
+            .then_some(self as &dyn StyleControlPipeline)
+    }
+
+    fn batch_synthesis(&self) -> Option<&dyn BatchSynthesisPipeline> {
+        Some(self)
+    }
+
+    fn diagnostics(&self) -> Option<&dyn PipelineDiagnostics> {
+        Some(self)
+    }
+}
+
+impl VoiceAnchorStore for VoxCpm15Pipeline {
     fn supports_voice_cloning(&self) -> bool {
         self.has_audio_encoder
     }
@@ -1497,23 +1543,6 @@ impl VoicePipeline for VoxCpm15Pipeline {
         )
     }
 
-    fn import_anchor_wav(
-        &self,
-        wav_bytes: &[u8],
-        display_name_override: Option<&str>,
-        cancel: &CancelToken,
-    ) -> Result<StoredVoiceMeta, TtsError> {
-        self.import_anchor_wav_impl(wav_bytes, display_name_override, cancel)
-    }
-
-    fn export_anchor_wav(
-        &self,
-        voice_id: &str,
-        include_transcript: bool,
-    ) -> Result<Vec<u8>, TtsError> {
-        self.export_anchor_wav_impl(voice_id, include_transcript)
-    }
-
     fn create_voice_from_style(
         &self,
         display_name: &str,
@@ -1536,55 +1565,25 @@ impl VoicePipeline for VoxCpm15Pipeline {
         self.rename_custom_voice_impl(voice_id, display_name)
     }
 
-    fn is_htp_active(&self) -> bool {
-        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        let Some(resident) = guard.as_ref() else {
-            return false;
-        };
-        if resident.borrow_owner().2.is_poisoned() {
-            return false;
-        }
-        resident
-            .borrow_dependent()
-            .execution_profile()
-            .offloads_loc_dit()
-    }
-
-    fn supports_batch4(&self) -> bool {
-        if !self.load_stats.dims.is_v2 {
-            return false;
-        }
-        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        let Some(resident) = guard.as_ref() else {
-            return false;
-        };
-        if resident.borrow_owner().2.is_poisoned() {
-            return false;
-        }
-        let eng = resident.borrow_dependent();
-        eng.has_loc_dit_b4() && (!eng.execution_profile().offloads_lm() || eng.has_loc_enc_b4())
-    }
-
-    fn stream_chunk_budget(&self) -> ChunkBudget {
-        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-        let Some(resident) = guard.as_ref() else {
-            return ChunkBudget::Standard;
-        };
-        if resident.borrow_owner().2.is_poisoned() {
-            return ChunkBudget::Standard;
-        }
-        ChunkBudget::for_lm_max_seq(resident.borrow_dependent().external_lm_max_seq())
-    }
-
-    fn synthesize_stream(
+    fn import_anchor_wav(
         &self,
-        req: SynthesisRequest,
-        cancel: CancelToken,
-        thermal: ThermalLevel,
-    ) -> Result<Box<dyn PcmStream>, TtsError> {
-        self.synthesize_stream_with_control(req, None, cancel, thermal)
+        wav_bytes: &[u8],
+        display_name_override: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<StoredVoiceMeta, TtsError> {
+        self.import_anchor_wav_impl(wav_bytes, display_name_override, cancel)
     }
 
+    fn export_anchor_wav(
+        &self,
+        voice_id: &str,
+        include_transcript: bool,
+    ) -> Result<Vec<u8>, TtsError> {
+        self.export_anchor_wav_impl(voice_id, include_transcript)
+    }
+}
+
+impl StyleControlPipeline for VoxCpm15Pipeline {
     fn synthesize_stream_with_control(
         &self,
         req: SynthesisRequest,
@@ -1596,24 +1595,6 @@ impl VoicePipeline for VoxCpm15Pipeline {
             req,
             ProsodyControlIntent::ManualOverride(control_prompt),
             None,
-            cancel,
-            thermal,
-        )
-    }
-
-    fn synthesize_stream_with_intent(
-        &self,
-        req: SynthesisRequest,
-        intent: ProsodyControlIntent,
-        prosody: Option<Arc<dyn ProsodyResolver>>,
-        cancel: CancelToken,
-        thermal: ThermalLevel,
-    ) -> Result<Box<dyn PcmStream>, TtsError> {
-        self.synthesize_stream_inner(
-            req,
-            intent,
-            prosody,
-            VoiceAnchorMode::LockedVoice,
             cancel,
             thermal,
         )
@@ -1646,6 +1627,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
             thermal,
         )
     }
+}
+
+impl BatchSynthesisPipeline for VoxCpm15Pipeline {
+    fn supports_batch4(&self) -> bool {
+        if !self.load_stats.dims.is_v2 {
+            return false;
+        }
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let Some(resident) = guard.as_ref() else {
+            return false;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
+            return false;
+        }
+        let eng = resident.borrow_dependent();
+        eng.has_loc_dit_b4() && (!eng.execution_profile().offloads_lm() || eng.has_loc_enc_b4())
+    }
 
     fn synthesize_batch_stream(
         &self,
@@ -1662,6 +1660,40 @@ impl VoicePipeline for VoxCpm15Pipeline {
             speech_rate,
             control_prompt,
             cancel,
+            thermal,
+        )
+    }
+}
+
+impl PipelineDiagnostics for VoxCpm15Pipeline {
+    fn is_htp_active(&self) -> bool {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let Some(resident) = guard.as_ref() else {
+            return false;
+        };
+        if resident.borrow_owner().2.is_poisoned() {
+            return false;
+        }
+        resident
+            .borrow_dependent()
+            .execution_profile()
+            .offloads_loc_dit()
+    }
+
+    fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
+        if !self.load_stats.dims.is_v2 {
+            return Err(TtsError::InvalidModel("self-check requires VoxCPM2".into()));
+        }
+        self.synthesize_stream_inner(
+            SynthesisRequest {
+                text: "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。".into(),
+                voice_id: "voxcpm_default".into(),
+                speech_rate: 1.0,
+            },
+            ProsodyControlIntent::ManualOverride(None),
+            None,
+            VoiceAnchorMode::PublicCheck,
+            CancelToken::new(),
             thermal,
         )
     }
