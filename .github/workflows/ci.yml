@@ -60,7 +60,8 @@ jobs:
             scripts/test_verify_npu_summary.py \
             scripts/test_release_catalog.py \
             scripts/test_bbpack.py \
-            scripts/test_build_apk.py
+            scripts/test_build_apk.py \
+            tools/ming-export/test_ming_export.py
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

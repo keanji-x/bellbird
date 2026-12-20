@@ -77,12 +77,12 @@ impl ModelFactory for MingFactory {
             Some(p) => p.clone(),
             None => Arc::new(WeightPackage::open(req.source)?),
         };
-        if pkg.metadata.voices.len() != 1
+        if pkg.metadata.voices.is_empty()
             || pkg.metadata.sample_rate != 44100
-            || pkg.metadata.voices[0].voice_id.is_empty()
+            || pkg.metadata.voices.iter().any(|v| v.voice_id.is_empty())
         {
             return Err(TtsError::InvalidModel(
-                "Ming dense expects one IP voice and 44100 Hz".into(),
+                "Ming dense expects at least one named IP voice and 44100 Hz".into(),
             ));
         }
         let (backend, graphs) =
@@ -221,7 +221,14 @@ impl VoicePipeline for MingPipeline {
         if req.text.trim().is_empty() {
             return Err(TtsError::InvalidArgument("empty input text".into()));
         }
-        if req.voice_id != self.weights.borrow_owner().metadata.voices[0].voice_id {
+        if !self
+            .weights
+            .borrow_owner()
+            .metadata
+            .voices
+            .iter()
+            .any(|v| v.voice_id == req.voice_id)
+        {
             return Err(TtsError::UnknownVoice(req.voice_id));
         }
         let permit = WorkerPermit::acquire_with_cap(&self.thermal, 1)?;
@@ -251,7 +258,7 @@ impl VoicePipeline for MingPipeline {
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
                     let mut state = State::default();
-                    let mut rng = SplitMix64::new(1234);
+                    let mut rng = SplitMix64::new(lm.default_seed());
                     let clamped_rate = req.clamped_rate();
                     let use_scaler = (clamped_rate - 1.0).abs() >= 1e-3;
                     for (piece_idx, piece) in
@@ -321,6 +328,7 @@ impl VoicePipeline for MingPipeline {
                             &cpu,
                             &mut state,
                             &mut wave_frag,
+                            &req.voice_id,
                             &piece.spoken,
                             &mut rng,
                             active_hint,
@@ -349,18 +357,19 @@ impl Resident {
         cpu: &CpuBackend<'_>,
         state: &mut State,
         wave_frag: &mut Fragment,
+        voice_id: &str,
         text: &str,
         rng: &mut SplitMix64,
         hint: PerfHint,
         token: &CancelToken,
         on_pcm: &mut impl FnMut(&[f32], bool) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
-        let prompt = lm.prompt(text)?;
+        let prompt = lm.prompt_for(voice_id, text)?;
         let mut hidden = if let Some(pre) = &self.prefill {
-            pre.run(&prompt, lm, cpu, state, hint, token)?
+            pre.run(voice_id, &prompt, lm, cpu, state, hint, token)?
         } else {
             // CPU-only prefill can retain the fixed prefix of this stream's IP voice.
-            state.cache.truncate(lm.prefix_len());
+            state.cache.truncate(lm.prefix_len_for(voice_id)?);
             [0.; 896]
         };
         // Prompts longer than the fixed window (or CPU-only 8-graph bundles) use batched GEMM

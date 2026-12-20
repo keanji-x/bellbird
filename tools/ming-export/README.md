@@ -2,43 +2,40 @@
 
 The hybrid pipeline uses the shared CPU backend for prompt processing and
 autoregressive decoding. It requires a compatible accelerator for three
-linear Euler steps, feedback and six AudioVAE stages. It supports the single
-built-in Mandarin voice `lingxiaorou`. It produces PCM per text fragment.
-It does not advertise custom voices, batch synthesis or style control.
+linear Euler steps, feedback and six AudioVAE stages. It supports one or more
+built-in Mandarin IP voices (default `lingxiaorou`) and streams PCM per 40-frame
+AudioVAE window. It does not advertise custom voices, batch synthesis or style
+control.
 
 ## Build the CPU package and accelerator bundle
 
-Use a trusted local checkout of inclusionAI/Ming-3.0-tts for the prompt
-builders, and the matching 0.5B directory with model.safetensors and
-tokenizer.json. The packer uses numpy and tokenizers. It exports the full
-BF16 vocabulary and converts the 24-layer LM to canonical Q8_ROW matrices.
-The model and graph payloads are distributed separately from source code.
-
-The graph inputs to this importer are **existing experimental exports**.
-Producing the original ONNX graphs and their calibration data from a fresh
-checkpoint is outside this change. Set FLOW to the directory containing
-guided.fixed.onnx and agg.fixed.onnx. Set WAVE to the directory containing
-block0.fixed.onnx through block5.fixed.onnx, with 160 positions and the
-40-frame W8A16 calibration. Use only matched artifacts from the same model.
-The package fingerprint binds the resulting manifest to the package, but
-cannot establish the provenance of the source graphs.
-
-From the repository root with the offline QNN compiler environment active,
-use a fresh OUT directory and the following commands for SM8750.
+`pack.py` is self-contained and builds the Ming 3.0 TTS 0.5B dense IP prompt
+templates directly from `tokenizer.json` without an external upstream checkout.
+Point it at the matching 0.5B weights directory (`config.json`,
+`model.safetensors`, and `tokenizer.json`). Pass repeatable `--voice
+id:display_name[:ip_name]` flags to pack multiple built-in IP voices and
+optional `--seed <u64>` to set the default RNG seed. It exports the full BF16
+vocabulary and converts the 24-layer LM to canonical `Q8_ROW` matrices.
 
 ```bash
 set -euo pipefail
 mkdir -p "$OUT/src"
-PYTHONPATH="tools/qtts-packer:$UPSTREAM" python tools/ming-export/pack.py \
+PYTHONPATH=tools/qtts-packer python3 tools/ming-export/pack.py \
     "$WEIGHTS" "$OUT/ming.qtts" >"$OUT/package.fp"
-python tools/ming-export/frame.py "$FLOW" "$OUT/src" >"$OUT/frame.fp"
-python tools/ming-export/wave.py "$WAVE" "$OUT/src"
-python tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
+python3 tools/ming-export/frame.py "$FLOW" "$OUT/src" >"$OUT/frame.fp"
+python3 tools/ming-export/wave.py "$WAVE" "$OUT/src"
+python3 tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
     --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
     --subgraphs ming.dit ming.feedback ming.wave{0..5}
 cargo build --release --target aarch64-linux-android -p voice-models --example ming_read
 ```
+
+The graph inputs to `frame.py` and `wave.py` remain pre-exported ONNX graphs
+(`guided.fixed.onnx`, `agg.fixed.onnx`, and `block0..5.fixed.onnx`), while
+`prefill.py` exports all six causal FP16 prefill graphs directly from
+`model.safetensors`. To package a signed `.bbpack` archive for Android, use
+`scripts/build-apk.py --profile ming-npu-v79 --mode bbpack`.
 
 With the standard audited ABI v3 QNN plugin and runtime libraries in PLUGIN_DIR,
 and the verified compiled bundle in GRAPH_DIR, run on the phone with the

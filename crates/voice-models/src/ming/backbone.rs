@@ -2,6 +2,7 @@
 mod team;
 
 use super::Hidden;
+use std::collections::HashMap;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ops, row_q8::RowQ8};
 use voice_nn::{gqa_attend_single, ComputeBackend, CpuBackend, EmbeddingTable, KvCache, RopeTable};
@@ -33,11 +34,69 @@ struct Layer<'a> {
     down: RowQ8<'a>,
 }
 
-#[derive(serde::Deserialize)]
+const DEFAULT_RNG_SEED: u64 = 1234;
+
+fn default_rng_seed() -> u64 {
+    DEFAULT_RNG_SEED
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Prompt {
     prefix: Vec<usize>,
     suffix: Vec<usize>,
     speaker_pad: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiModelConfig {
+    prompts: HashMap<String, Prompt>,
+    #[serde(default = "default_rng_seed")]
+    seed: u64,
+}
+
+enum ModelConfig {
+    Multi {
+        prompts: HashMap<String, Prompt>,
+        seed: u64,
+    },
+    Single(Prompt),
+}
+
+fn parse_model_config(value: &serde_json::Value) -> Result<ModelConfig, TtsError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| TtsError::InvalidModel("Ming model_config must be a JSON object".into()))?;
+    if obj.contains_key("prompts") || obj.contains_key("seed") {
+        let multi: MultiModelConfig = serde_json::from_value(value.clone())
+            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        Ok(ModelConfig::Multi {
+            prompts: multi.prompts,
+            seed: multi.seed,
+        })
+    } else {
+        let single: Prompt = serde_json::from_value(value.clone())
+            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        Ok(ModelConfig::Single(single))
+    }
+}
+
+fn validate_prompt(prompt: &Prompt, vocab_rows: usize) -> Result<(), TtsError> {
+    if prompt.prefix.is_empty()
+        || prompt.speaker_pad >= prompt.prefix.len()
+        || prompt.suffix.is_empty()
+        || prompt
+            .prefix
+            .iter()
+            .chain(&prompt.suffix)
+            .any(|&i| i >= vocab_rows)
+    {
+        return Err(TtsError::InvalidModel(
+            "invalid Ming prompt or embeddings".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub struct Backbone<'a> {
@@ -48,7 +107,9 @@ pub struct Backbone<'a> {
     bias: Vec<f32>,
     tokenizer: ByteLevelBpeTokenizer,
     table: EmbeddingTable<'a>,
-    prompt: Prompt,
+    prompts: HashMap<String, Prompt>,
+    default_voice: String,
+    default_seed: u64,
 }
 
 #[derive(Default)]
@@ -98,21 +159,56 @@ impl<'a> Backbone<'a> {
             return Err(TtsError::InvalidModel("expected ming_dense".into()));
         }
         let table = pkg.load_embedding("embeddings")?;
-        let prompt: Prompt = serde_json::from_value(pkg.metadata.model_config.clone())
-            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
-        if table.dim() != WIDTH
-            || prompt.speaker_pad >= prompt.prefix.len()
-            || prompt.suffix.is_empty()
-            || prompt
-                .prefix
-                .iter()
-                .chain(&prompt.suffix)
-                .any(|&i| i >= table.rows())
-        {
+        if table.dim() != WIDTH {
             return Err(TtsError::InvalidModel(
                 "invalid Ming prompt or embeddings".into(),
             ));
         }
+        if pkg.metadata.voices.is_empty() {
+            return Err(TtsError::InvalidModel(
+                "Ming dense requires at least one built-in voice".into(),
+            ));
+        }
+        let mut seen_voices = std::collections::HashSet::new();
+        for v in &pkg.metadata.voices {
+            if v.voice_id.is_empty() || !seen_voices.insert(v.voice_id.as_str()) {
+                return Err(TtsError::InvalidModel(
+                    "Ming dense voice IDs must be non-empty and unique".into(),
+                ));
+            }
+        }
+        let default_voice = pkg.metadata.voices[0].voice_id.clone();
+        let config = parse_model_config(&pkg.metadata.model_config)?;
+        let (prompts, default_seed) = match config {
+            ModelConfig::Single(prompt) => {
+                if pkg.metadata.voices.len() != 1 {
+                    return Err(TtsError::InvalidModel(
+                        "multi-voice Ming package requires model_config.prompts map".into(),
+                    ));
+                }
+                validate_prompt(&prompt, table.rows())?;
+                let mut map = HashMap::with_capacity(1);
+                map.insert(default_voice.clone(), prompt);
+                (map, DEFAULT_RNG_SEED)
+            }
+            ModelConfig::Multi { prompts, seed } => {
+                if prompts.len() != pkg.metadata.voices.len() {
+                    return Err(TtsError::InvalidModel(
+                        "Ming prompts map must match declared voices".into(),
+                    ));
+                }
+                for v in &pkg.metadata.voices {
+                    let prompt = prompts.get(&v.voice_id).ok_or_else(|| {
+                        TtsError::InvalidModel(format!(
+                            "missing Ming prompt for voice {}",
+                            v.voice_id
+                        ))
+                    })?;
+                    validate_prompt(prompt, table.rows())?;
+                }
+                (prompts, seed)
+            }
+        };
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
             pkg.tokenizer_json_bytes()
                 .ok_or_else(|| TtsError::InvalidModel("missing tokenizer".into()))?,
@@ -138,7 +234,9 @@ impl<'a> Backbone<'a> {
         Ok(Self {
             layers,
             table,
-            prompt,
+            prompts,
+            default_voice,
+            default_seed,
             tokenizer,
             rope: RopeTable::new(64, CONTEXT, 1e6),
             norm: finite_vec(
@@ -179,14 +277,29 @@ impl<'a> Backbone<'a> {
             + self.tokenizer.heap_bytes()
     }
 
-    /// Prefix and speaker slot are immutable for this package's single IP voice.
-    pub(super) fn prefix_len(&self) -> usize {
-        self.prompt.prefix.len()
+    /// Default RNG seed configured for this package (defaults to 1234).
+    pub(super) fn default_seed(&self) -> u64 {
+        self.default_seed
+    }
+
+    /// Prefix and speaker slot are immutable for each built-in IP voice.
+    pub(super) fn prefix_len_for(&self, voice_id: &str) -> Result<usize, TtsError> {
+        self.prompts
+            .get(voice_id)
+            .map(|p| p.prefix.len())
+            .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))
     }
 
     pub fn prompt(&self, text: &str) -> Result<Vec<Hidden>, TtsError> {
+        self.prompt_for(&self.default_voice, text)
+    }
+
+    pub fn prompt_for(&self, voice_id: &str, text: &str) -> Result<Vec<Hidden>, TtsError> {
+        let p = self
+            .prompts
+            .get(voice_id)
+            .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_string()))?;
         let body = self.tokenizer.encode_plain_text(text);
-        let p = &self.prompt;
         if body.is_empty() || body.len() + p.prefix.len() + p.suffix.len() > 384 {
             return Err(TtsError::InvalidArgument("Ming prompt length".into()));
         }
@@ -460,6 +573,15 @@ mod tests {
             "model": { "vocab": vocab, "merges": [] }
         }))
         .unwrap();
+        let mut prompts = HashMap::new();
+        prompts.insert(
+            "lingxiaorou".to_string(),
+            Prompt {
+                prefix: vec![0],
+                suffix: vec![0],
+                speaker_pad: 0,
+            },
+        );
         Backbone {
             layers,
             rope: RopeTable::new(64, CONTEXT, 1e6),
@@ -468,11 +590,9 @@ mod tests {
             bias: vec![0.0; 2],
             tokenizer: ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&tok_json).unwrap(),
             table: EmbeddingTable::from_bf16_bytes("embeddings", 1, WIDTH, embed_bytes).unwrap(),
-            prompt: Prompt {
-                prefix: vec![0],
-                suffix: vec![0],
-                speaker_pad: 0,
-            },
+            prompts,
+            default_voice: "lingxiaorou".to_string(),
+            default_seed: DEFAULT_RNG_SEED,
         }
     }
 
@@ -679,5 +799,70 @@ mod tests {
             backbone.condition(&cpu, [1.0; WIDTH]),
             Err(TtsError::Internal(_))
         ));
+    }
+
+    #[test]
+    fn model_config_parses_single_and_multi_voice_layouts() {
+        let single_json = serde_json::json!({
+            "prefix": [1, 2, 3],
+            "suffix": [4],
+            "speaker_pad": 1
+        });
+        match parse_model_config(&single_json).unwrap() {
+            ModelConfig::Single(p) => {
+                assert_eq!(p.prefix, [1, 2, 3]);
+                assert_eq!(p.speaker_pad, 1);
+                validate_prompt(&p, 10).unwrap();
+                assert!(validate_prompt(&p, 4).is_err());
+            }
+            ModelConfig::Multi { .. } => panic!("expected legacy single prompt"),
+        }
+
+        let multi_json = serde_json::json!({
+            "seed": 4242,
+            "prompts": {
+                "voice_a": { "prefix": [1, 2], "suffix": [3], "speaker_pad": 0 },
+                "voice_b": { "prefix": [1, 2, 3], "suffix": [4, 5], "speaker_pad": 2 }
+            }
+        });
+        match parse_model_config(&multi_json).unwrap() {
+            ModelConfig::Multi { prompts, seed } => {
+                assert_eq!(seed, 4242);
+                assert_eq!(prompts.len(), 2);
+                assert_eq!(prompts["voice_b"].prefix.len(), 3);
+                validate_prompt(&prompts["voice_a"], 10).unwrap();
+                validate_prompt(&prompts["voice_b"], 10).unwrap();
+            }
+            ModelConfig::Single(_) => panic!("expected multi-voice prompts"),
+        }
+
+        // Mixed, corrupted, or out-of-range configs must fail closed instead of falling back.
+        for bad in [
+            serde_json::json!({
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 0,
+                "prompts": null,
+                "seed": -1
+            }),
+            serde_json::json!({
+                "prefix": [1, 2],
+                "suffix": [3],
+                "speaker_pad": 0,
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0 } }
+            }),
+            serde_json::json!({
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0 } },
+                "seed": -1
+            }),
+            serde_json::json!({
+                "prompts": { "a": { "prefix": [1], "suffix": [2], "speaker_pad": 0, "extra": 1 } }
+            }),
+        ] {
+            assert!(
+                matches!(parse_model_config(&bad), Err(TtsError::InvalidModel(_))),
+                "expected InvalidModel for {bad}"
+            );
+        }
     }
 }
