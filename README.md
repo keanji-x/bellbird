@@ -8,9 +8,9 @@ https://github.com/user-attachments/assets/37e2e178-ed76-4656-8d41-ede3e35868dd
 
 **Give every book a voice.**
 
-Bellbird is an open-source text-to-speech engine for Android with 100% offline inference. It uses VoxCPM2 to narrate books on your phone. `INTERNET` is used strictly for fetching the model catalog (`models.json`) and downloading signed `.bbpack` models — zero telemetry, and your text and audio never leave the device. (`Bellbird-Detect.apk` remains 0-permission / no `INTERNET`.)
+Bellbird is an open-source text-to-speech engine for Android with 100% offline inference. It supports **VoxCPM2 2.0B** (48 kHz TTS with voice cloning) and **Ming 3.0 TTS 0.5B** (multi-voice IP TTS) directly on your phone. `INTERNET` is used strictly for fetching the lightweight model catalog (`models.json`) and downloading Ed25519-signed `.bbpack` models — zero telemetry, and your text and audio never leave the device. (`Bellbird-Detect.apk` remains 0-permission / no `INTERNET`.)
 
-- **Expressive narration.** A two-billion-parameter speech model brings pauses and changes of tone to dialogue and prose.
+- **Expressive narration & multi-voice models.** Run VoxCPM2 2.0B for expressive 48 kHz narration or Ming 3.0 TTS 0.5B for multi-voice IP speech.
 - **Listen in your reader.** Select Android system TTS in apps such as Reed, Legado or Moon+ Reader. Keep listening with the screen off.
 - **Create a voice.** Clone your own recording or describe the voice you want in words, such as “a warm voice reading a bedtime story at a gentle pace.”
 
@@ -34,7 +34,7 @@ Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73,
 🟢 Project test · 🟡 Community report · Current build awaiting device tests
 <!-- support:end -->
 
-**Start listening** — Open Bellbird, make it your preferred Android text-to-speech engine and select system TTS in your reader.
+**Start listening** — Install the Qualcomm multi-arch Core APK, open Bellbird to download a signed `.bbpack` model in-app (ModelScope CN, Hugging Face Global, or Local Folder), set Bellbird as your preferred Android text-to-speech engine, and select system TTS in your reader.
 
 ## Audio samples
 
@@ -46,15 +46,15 @@ These recordings were generated offline on a Xiaomi 15. Open a sample to follow 
 
 ## Feedback and device support
 
-For playback or loading problems, include your device model, Android version, Core and model pack versions, reader and playback speed. Remove personal details and private text before submitting.
+For playback or loading problems, include your device model, Android version, Core APK version, `.bbpack` model ID/version, reader and playback speed. Remove personal details and private text before submitting.
 
 [Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md)
 
-Our next priority is continuous playback on Snapdragon 8 Elite Gen 5. Dimensity 9400+ support is under investigation. No model pack is available yet.
+Supported hardware covers Qualcomm Snapdragon flagships with native `W4A16`: **`v81`** (8 Elite Gen 5), **`v79`** (8 Elite), **`v75`** (8 Gen 3), and **`v73`** (8 Gen 2; Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` pending real-device `soc_id` verification). **`v69`** (Snapdragon 8+/8 Gen 1 and earlier, lacking native `W4A16`) and pure-CPU generic builds are not supported. On MediaTek Dimensity (e.g. 9400+), the NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
 
 ## Development and license
 
-The Android service connects readers to the Rust speech engine. Optional plugins provide NPU acceleration. Core and model packs are built independently.
+The Android service connects readers to the Rust speech engine, and optional ABI v3 plugins provide NPU acceleration. GitHub Releases ships **APKs only** (1 Qualcomm multi-arch Core APK + `Bellbird-Detect.apk` + `SHA256SUMS.txt`), GitHub Pages hosts static pages and `models.json`, and Ed25519-signed `.bbpack` models + `models.json` are distributed from [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird) and [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird).
 
 [Build from source](docs/BUILD_APK.md) · [Engine architecture](docs/HETEROGENEOUS_ARCHITECTURE.md) · [Add a chipset](docs/CONTRIBUTING_NPU.md)
 

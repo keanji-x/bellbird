@@ -28,12 +28,13 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 
 | Profile ID | Target Hardware | Offload Mode | Bundled Artifacts |
 | :--- | :--- | :--- | :--- |
-| `voxcpm2-core-qcom` | All Qualcomm Hexagon NPU generations (`v69`/`v73`/`v75`/`v79`/`v81`) + CPU fallback | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with signed per-SoC `.bbpack` archives |
+| `voxcpm2-core-qcom` | Supported Qualcomm native `W4A16` NPU tiers (`v73`/`v75`/`v79`/`v81`) | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with Ed25519-signed `.bbpack` model archives |
 | `voxcpm2-npu-v79` (**default**) | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Full-NPU Slim (`slim_npu=true`, 5 subgraphs) | Slim `voxcpm2.qtts` (`~490 MiB`, keeps voice cloning, strips 1.41 GiB duplicate CPU weights) + compressed `v79` graphs + ABI v3 QNN plugin (`~1.72 GiB`) |
 | `voxcpm2-npu-v75` | Snapdragon 8 Gen 3 (`SM8650` / Hexagon `v75`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v75` graphs + ABI v3 QNN plugin |
 | `voxcpm2-npu-v81` | Snapdragon 8 Elite Gen 5 (`SM8850` / Hexagon `v81`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v81` graphs + ABI v3 QNN plugin |
-| `voxcpm2-npu-v69` | Snapdragon 8+ Gen 1 (`SM8475` / Hexagon `v69`) | Hybrid W8A16 (`LocDiT`+`LocEnc`) | Full `voxcpm2.qtts` (LM runs on CPU) + compressed `v69` graphs + ABI v3 QNN plugin |
-| `shell` | Any arm64-v8a Android (UI/Kotlin dev) | None (~19 MB shell) | Loads `.qtts` externally from app storage |
+| `ming-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Hybrid Q8_ROW CPU backbone + 14-subgraph HTP (`ming.dit`, `ming.feedback`, 6-stage W8A16 AudioVAE, 6-stage NPU prefill) | `ming.qtts` + compressed `v79` Ming graphs (`--mode bbpack` emits slug `ming-sd8elite-v79` unless overridden) |
+| `voxcpm2-npu-v69` (**legacy/experimental**) | Snapdragon 8+ Gen 1 (`SM8475` / Hexagon `v69`) | Hybrid W8A16 (`LocDiT`+`LocEnc`; lacks native `W4A16`) | Full `voxcpm2.qtts` (LM runs on CPU) + compressed `v69` graphs; **excluded from official releases** |
+| `shell` | Any arm64-v8a Android (local UI/Kotlin dev only) | None (~19 MB dev shell) | Loads `.qtts` externally from app storage; **not a generic CPU release track** |
 
 > **System 1 Director (Prosody) & Size Options**:
 > - Default Full-NPU Slim APK is **`~1.72 GiB`** (`< 2 GiB`); pass `--push --with-prosody` to side-push the Q8 director (`616 MiB`) for on-device import.
@@ -91,19 +92,30 @@ Outputs are written to `dist/release/<version>-<profile>/`:
 
 ---
 
-## Three-Track Tiered Release (Qualcomm Core + `.bbpack` + Detect)
+## Three-Track Tiered Release (Core APKs + `.bbpack` + Detect)
 
-To support multiple Qualcomm Hexagon NPU generations without duplicating full app binaries or mixing closed-source vendor SDKs across SoC camps (`-qcom`, with `-cpu` and `-mtk` reserved in parallel), Bellbird provides a **three-track tiered release pipeline**: users install one lightweight vendor Core APK and download/import a signed `.bbpack` model archive matching their SoC tier.
+Official `v0.4.0+` releases split distribution cleanly across three channels (legacy dual-APK ModelPack flows and pure-CPU generic distribution buckets are retired):
+
+- **GitHub Releases (APKs only)**: 1 Qualcomm multi-arch Core APK (`bellbird-<ver>-qcom-arm64.apk`) + `Bellbird-Detect.apk` + `SHA256SUMS.txt`.
+- **GitHub Pages**: Static download/demo pages + lightweight `models.json`.
+- **ModelScope (CN) & Hugging Face (Global)**: Ed25519-signed `.bbpack` model archives and matching `models.json` ([ModelScope](https://modelscope.cn/models/KeanjiX/bellbird) · [Hugging Face](https://huggingface.co/xiejiann/bellbird)).
 
 | Track | Standardized Asset Name (`--release-naming`) | Typical Size | Permissions & Release Gates | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, release-signed | Identifies SoC / `soc_id` and Hexagon ISA (`v69`/`v73`/`v75`/`v79`/`v81`) |
-| **2. Core (Per-Vendor Main App)** | `bellbird-<ver>-qcom-arm64.apk` (`-cpu` / `-mtk` reserved) | `~35–65 MB` | `0` `QUERY_ALL_PACKAGES` (`INTERNET` strictly for model catalog/download; 100% offline inference, zero telemetry), `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
-| **3. `.bbpack` (Signed Model Archive)** | `bellbird-model-<ver>-<chip>-<arch>.bbpack` | Per-SoC tier | Ed25519-signed `pack_manifest.json` + SHA-256 per file, `ZIP_STORED` `.qtts` | Pure-data `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json` downloaded in-app or imported via SAF into `filesDir/models/` |
+| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, signed (configure `tools/detect-app/android/key.properties` for release signing) | Identifies SoC / `soc_id` and Hexagon ISA (`v73`/`v75`/`v79`/`v81`; flags `v69` & non-Qualcomm chips) |
+| **2. Core (Qualcomm Main App)** | `bellbird-<ver>-qcom-arm64.apk` | `~35–65 MB` | `0` `QUERY_ALL_PACKAGES` (`INTERNET` strictly for `models.json` and `.bbpack` downloads; 100% offline inference, zero telemetry), `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
+| **3. `.bbpack` (Signed Model Archive)** | `bellbird-model-<ver>-<release_slug>.bbpack` (from `build-apk.py --release-naming`; `models.json` may reference hosted filenames such as `bellbird-voxcpm2-v79.bbpack`) | Per-model / SoC tier | Ed25519-signed `pack_manifest.json` + SHA-256 per file, `ZIP_STORED` `.qtts` | Pure-data `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json` downloaded in-app (ModelScope / HF) or imported via Local Folder |
+
+> **Hardware Support & Platform Roadmap**:
+> - **Supported (native `W4A16`)**: `v81` (8 Elite Gen 5), `v79` (8 Elite), `v75` (8 Gen 3), `v73` (8 Gen 2; 8s Gen 3/4 and 7+ Gen 3 are `detect_only` pending real-device `soc_id` verification).
+> - **Unsupported**: `v69` (8+/8 Gen 1 and earlier, lacks native `W4A16`) and pure-CPU generic distribution buckets.
+> - **MediaTek Dimensity (e.g., 9400+)**: NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
 
 ### Track 1: Build Hardware Detector (`Bellbird-Detect.apk`)
 
 ```bash
+# Local testing defaults to debug signing; for official releases configure
+# tools/detect-app/android/key.properties and verify non-debug certs with apksigner.
 ./tools/detect-app/build.sh
 ```
 
@@ -114,70 +126,84 @@ Prepare a flat runtime library directory (for example `target/qnn-runtime/qcom/`
 - **Multi-arch optional pairs** (`optional_arch_runtime_libs`): `libQnnHtpV{69,73,75,79,81}{Stub,Skel}.so`
   - Every complete `(Stub, Skel)` pair present in `runtime_libs_dir` is safely staged, audited in the final signed Core APK ZIP, and recorded under `bundled_hexagon_arches` in `build-receipt.json`.
   - Half-pairs (Stub without Skel or vice versa), zero present arch pairs, or symlinks fail closed; stray unlisted `.so` files in `runtime_libs_dir` are never staged.
+  - Official `v0.4.0+` releases target the supported native `W4A16` tiers (`v73`, `v75`, `v79`, `v81`).
+
+**Automatic monotonic `versionCode` derivation (`v0.4.0+`)**:
+
+When `--build-number` is omitted for a release tag (`vM.m.p[-rc.N]`), `scripts/build-apk.py` automatically derives a strictly monotonic Android `versionCode` via `scripts/release_catalog.py:derive_version_code_from_tag()`:
+- `vM.m.p-rc.N` (`1 <= N <= 98`) -> `M * 1_000_000 + m * 10_000 + p * 100 + N` (e.g. `v0.4.0-rc.1` -> `40001`)
+- `vM.m.p` -> `M * 1_000_000 + m * 10_000 + p * 100 + 99` (e.g. `v0.4.0` -> `40099`)
+
+`--doctor` validates that the build's `versionCode` is at least `max(derived_vc, max_published_core_version_code)` from `build/release-manifest.json` (unless `--allow-downgrade` is passed for local testing).
 
 ```bash
-# 1. Preflight doctor (defaults to --mode core and --release-naming)
+# 1. Preflight doctor (defaults to --mode core and --release-naming; omits --build-number to auto-derive 40099)
 python3 scripts/build-apk.py \
   --profile voxcpm2-core-qcom \
+  --version v0.4.0 \
   --runtime-libs-dir /path/to/qnn-qcom-libs \
   --fetch-ort-headers \
   --doctor
 
-# 2. Build & verify Qualcomm Core APK -> bellbird-v0.2.0-qcom-arm64.apk
+# 2. Build & verify Qualcomm Core APK -> bellbird-v0.4.0-qcom-arm64.apk (versionCode=40099)
 python3 scripts/build-apk.py \
   --profile voxcpm2-core-qcom \
-  --version v0.2.0 \
-  --build-number 20 \
+  --version v0.4.0 \
   --runtime-libs-dir /path/to/qnn-qcom-libs \
   --fetch-ort-headers
 ```
 
-> Pure CPU Core (`bellbird-<ver>-cpu-arm64.apk`, e.g. `--profile shell --mode core --release-naming`) and future MediaTek Core (`bellbird-<ver>-mtk-arm64.apk`) remain isolated in parallel. Single-chip profiles (`--profile voxcpm2-npu-v79 --mode core`) remain 100% backward compatible; pass `--release-naming` to emit `bellbird-core-<ver>-<chip>-<arch>-arm64.apk`.
-
 ### Track 3: Build Per-SoC Signed `.bbpack` Model Archives
 
-Built with pure Python via `scripts/bbpack.py` (no Android SDK, NDK, or Flutter needed). NPU `.bbpack` archives are Ed25519-signed using `--bbpack-signing-key <key.pem>` (or `BELLBIRD_BBPACK_SIGNING_KEY` / `[signing].bbpack_signing_key` in `build/local.toml`), replacing legacy Companion ModelPack APKs:
+Built with pure Python via `scripts/bbpack.py` (no Android SDK, NDK, or Flutter needed). NPU `.bbpack` archives are Ed25519-signed using `--bbpack-signing-key <key.pem>` (or `BELLBIRD_BBPACK_SIGNING_KEY` / `[signing].bbpack_signing_key` in `build/local.toml`). Publish signed archives to ModelScope CN / Hugging Face Global and register their exact filenames, sizes, SHA-256 hashes, `cnPath`/`intlUrl`, and `minAppVersionCode` in `models.json`:
 
 ```bash
-# Snapdragon 8 Elite (v79) .bbpack -> bellbird-model-v4-sd8elite-v79.bbpack
+# VoxCPM2 2.0B (Snapdragon 8 Elite / v79)
 python3 scripts/build-apk.py \
   --profile voxcpm2-npu-v79 \
   --mode bbpack \
   --release-naming \
   --version v4 \
-  --build-number 40 \
-  --min-app-version-code 40 \
+  --min-app-version-code 40001 \
   --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 
-# Snapdragon 8 Gen 3 (v75) .bbpack -> bellbird-model-v4-sd8gen3-v75.bbpack
+# Ming 3.0 TTS 0.5B (Snapdragon 8 Elite / v79)
+python3 scripts/build-apk.py \
+  --profile ming-npu-v79 \
+  --mode bbpack \
+  --release-naming \
+  --version v1 \
+  --min-app-version-code 40001 \
+  --bbpack-signing-key /path/to/ed25519_private.pem \
+  --auto-cap-ir
+
+# VoxCPM2 2.0B (Snapdragon 8 Gen 3 / v75)
 python3 scripts/build-apk.py \
   --profile voxcpm2-npu-v75 \
   --mode bbpack \
   --release-naming \
   --version v4 \
-  --build-number 40 \
-  --min-app-version-code 40 \
+  --min-app-version-code 40001 \
   --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 
-# Custom chip slug override (e.g. Snapdragon 8 Gen 2 v73) -> bellbird-model-v4-sd8gen2-v73.bbpack
+# VoxCPM2 2.0B (Snapdragon 8 Elite Gen 5 / v81)
 python3 scripts/build-apk.py \
-  --profile voxcpm2-npu-v75 \
+  --profile voxcpm2-npu-v81 \
   --mode bbpack \
   --release-naming \
-  --release-slug sd8gen2-v73 \
   --version v4 \
-  --build-number 40 \
-  --min-app-version-code 40 \
+  --min-app-version-code 40001 \
   --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 ```
 
+> **Adding a new Hexagon tier (e.g., `v73` / Snapdragon 8 Gen 2)**: Create a dedicated profile (such as `build/profiles/voxcpm2-npu-v73.toml`) with `hexagon_arch = "v73"` under `[accel]` and `v73`-compiled graphs. Never reuse a `v75` profile with `--release-slug`, because `pack_manifest.json` stamps `[accel].hexagon_arch` into `targetArch` and Android rejects mismatched architectures at install time.
+
 > **Release Naming Flags**:
-> - `--release-naming`: enables standardized lowercase hyphenated filenames (default on `voxcpm2-core-qcom`; pass `--no-release-naming` to opt out to legacy PascalCase names).
-> - `--release-slug <slug>`: overrides the vendor slug (`qcom`/`cpu`/`mtk`) or chip slug (built-in chip profiles define `[profile].release_chip_slug`: `sd8elite-v79`, `sd8gen3-v75`, `sd8g1-v69`, `sd8eliteg5-v81`).
-> - Existing single-chip profiles retain legacy naming (`Bellbird-<ver>-<stem>-arm64.apk`, `Bellbird-Core-...`, `Bellbird-ModelPack-...`) when `--release-naming` is omitted.
+> - `--release-naming`: enables standardized lowercase hyphenated filenames (default on `voxcpm2-core-qcom`; produces `bellbird-<ver>-qcom-arm64.apk` for Core and `bellbird-model-<ver>-<release_slug>.bbpack` for `.bbpack`).
+> - `--release-slug <slug>`: overrides the vendor slug (`qcom`) or chip slug (built-in chip profiles define `[profile].release_chip_slug`: `sd8elite-v79`, `ming-sd8elite-v79`, `sd8gen3-v75`, `sd8eliteg5-v81`; legacy `voxcpm2-npu-v69` defines `sd8g1-v69`).
 
 ---
 

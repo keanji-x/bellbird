@@ -1,60 +1,68 @@
-# Bellbird releases
+# Bellbird releases (`v0.4.0+`)
 
-Use the [APK build guide](BUILD_APK.md) and [release catalog](../build/release-manifest.json).
-The legacy `scripts/release.sh` targets older engines. Keep it out of the VoxCPM2 release process.
+Use the [APK build guide](BUILD_APK.md), [release manifest](../build/release-manifest.json), and [`scripts/release_catalog.py`](../scripts/release_catalog.py).
+Legacy dual-APK ModelPack publishing and `scripts/release.sh` are retired.
 
-| Component | Stable tag | When to ship | Latest |
+## Distribution architecture
+
+| Channel | Contents | Notes |
+|---|---|---|
+| **GitHub Releases** | APKs only: `bellbird-<ver>-qcom-arm64.apk`, `Bellbird-Detect.apk`, `SHA256SUMS.txt` (`Bellbird-Detect.apk.sha256` for Detect) | Never attach `.bbpack` archives or legacy ModelPack APKs |
+| **GitHub Pages** (`gh-pages`) | Static download/demo site + lightweight `models.json` | Generated `site/releases.js` and byte-identical `site/models.json` |
+| **ModelScope (CN)** | Ed25519-signed `.bbpack` models + `models.json` | `https://modelscope.cn/models/KeanjiX/bellbird` |
+| **Hugging Face (Global)** | Ed25519-signed `.bbpack` models + `models.json` | `https://huggingface.co/xiejiann/bellbird` |
+
+Users follow one path: **install 1 Qualcomm multi-arch Core APK → open Bellbird → choose a model and download its `.bbpack` in-app (ModelScope CN, Hugging Face Global, or Local Folder) → set Bellbird as Android's preferred TTS engine.**
+
+| Component | Tag format | When to ship | GitHub Latest |
 |---|---|---|---|
-| Core | `vX.Y.Z` | Engine, UI or vendor runtime changes | Yes |
-| Model packs | `model-vN` | New weights, graphs or chipset targets | No |
-| Detector | `detect-vX.Y.Z` | Hardware detection changes | No |
+| Core APK | `vM.m.p` (stable) / `vM.m.p-rc.N` (preview) | Engine, UI, plugin, or vendor runtime changes | Stable only |
+| Detector APK | `detect-vM.m.p` | Hardware detection changes | No |
+| Models (`.bbpack`) | Versioned in `models.json` (VoxCPM2 2.0B, Ming 3.0 TTS 0.5B) | New weights, graphs, or SoC targets | N/A (off GitHub Releases) |
 
-A model release includes only changed APKs. Other targets keep their existing tags.
-Track Android version codes per package, independently of recipe IDs and release tags.
+## Hardware support policy
 
-## Publish
+- **Supported (native `W4A16`)**: `v81` (Snapdragon 8 Elite Gen 5), `v79` (Snapdragon 8 Elite), `v75` (Snapdragon 8 Gen 3), `v73` (Snapdragon 8 Gen 2). Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` until real-device `soc_id` verification passes.
+- **Explicitly unsupported**: `v69` (Snapdragon 8+/8 Gen 1 and earlier, lacks native `W4A16`) and pure-CPU generic distribution buckets.
+- **MediaTek Dimensity (e.g. 9400+)**: NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; planned separately via Vulkan Compute GPU.
 
-1. Build signed APKs from a recorded commit. Check actual package IDs, signing certificates,
-   increasing version codes (including distributed test builds) and supported upgrade paths.
-   Keep the model APK data-only. Test fresh installation, upgrades with existing voices,
-   offline playback and the [non-CPU verification procedure](AI_ONBOARDING.md) on target devices.
-2. Create a draft with the APKs and SHA256SUMS.txt (Bellbird-Detect.apk.sha256 for Detect).
-   Compare the published files against the signed artifacts and checksums before recommending.
-   Keep experimental builds in prereleases. Never replace an existing asset in place.
-3. Set Latest only for a stable Core. Preserve older releases for existing links.
-   If an upgrade is faulty, withdraw the recommendation and ship a fixed build with a higher
-   version code. Android users may be unable to install an older build in place.
+## Automatic monotonic `versionCode`
 
-## One download set
+`scripts/release_catalog.py:derive_version_code_from_tag()` deterministically maps every `v0.4.0+` Core tag to a strictly increasing Android `versionCode`:
 
-Edit [release-manifest.json](../build/release-manifest.json). Each channel pairs its own
-`core_qcom` with one `model_vNN` per supported architecture. Only stable includes Detect.
-Previews require an explicit `-rc.N` tag and GitHub prerelease status. Never select a model
-by the latest tag alone. Keep unchanged model tags when updating Core.
+- `vM.m.p-rc.N` (`1 <= N <= 98`) → `M * 1_000_000 + m * 10_000 + p * 100 + N` (e.g. `v0.4.0-rc.1` → `40001`)
+- `vM.m.p` → `M * 1_000_000 + m * 10_000 + p * 100 + 99` (e.g. `v0.4.0` → `40099`)
 
-Use [registry IDs](../crates/voice-hal/soc_registry.toml) for devices. Group IDs with
-`also` only when the same recommendation applies. Use `device.zh` and `device.en` for the exact tested device. Set `device.verified`
-only for confirmed hardware with a verified registry entry. A community `device.issue`
-alone is a community report, not a project test. Omit `device` to leave the cell blank. A prior test
-does not certify a new pair. Mark retired routes `unsupported: true` to keep old links
-informative without recommending a package. README sizes use decimal MB and GB.
-Set `downloads` to the single set shown by both READMEs and the website. A preview
-selection does not change GitHub Latest or verify a device. The release pages continue
-to use their own matched files. Keep the upgrade warning and pending-test notice.
+Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value is derived automatically. For `v0.4.0+` Core entries in `build/release-manifest.json`, `version_code` is mandatory and must match the derived value. `--doctor` verifies that the build's `versionCode` is at least `max(derived_vc, max_published_core_version_code)` from `build/release-manifest.json` (unless `--allow-downgrade` is passed), while `release_catalog.py` enforces exact `version_code` derivation and `preview > stable` monotonicity.
 
-[Phone search](../build/phones.json) maps exact models and series variants to registry IDs.
-Add aliases, a specification link, and an icon under `site/icons`. Split variants across
-entries when chipsets differ. Regenerate releases.js with the catalog command below.
+## Publishing workflow
 
-Write a short bilingual summary per active tag in `notes`. Include any shared preview
-limitations in `preview_warning`. Keep historical tags outside the active catalog when
-retired. When only part of a model release remains recommended, add its tag to the
-optional top-level `frozen` array and remove its summary from `notes`. The old Release
-keeps its previous description while remaining APKs still receive integrity checks.
-Use a fresh output directory for each review. The generator manages entire titles and bodies of active releases. Review changes
-before publishing them. Save any hand-written information worth retaining in the catalog.
+### 1. Build and verify the Core APK (and Detect when changed)
 
-## Review and publish
+1. Build `voxcpm2-core-qcom` from a recorded commit (see [BUILD_APK.md](BUILD_APK.md#track-2-build-the-qualcomm-multi-arch-core-apk-voxcpm2-core-qcom)).
+2. Verify release gates in `build-receipt.json`: 16 KB alignment (`zipalign -P 16`), release signature (non-debug), zero `QUERY_ALL_PACKAGES`, zero `.qtts` / `.ctx.onnx`, all expected multi-arch Hexagon Stub/Skel pairs present, and exact `versionCode`.
+3. Test fresh install, upgrade preserving existing voices, offline playback, in-app `.bbpack` download/import, and the [non-CPU verification procedure](AI_ONBOARDING.md) on target hardware.
+4. Create a draft GitHub Release containing only `bellbird-<ver>-qcom-arm64.apk` and `SHA256SUMS.txt` (or `Bellbird-Detect.apk` and `Bellbird-Detect.apk.sha256` for Detect). Compare the uploaded files and `SHA256SUMS.txt` contents against your local signed artifacts, then **publish** the release (mark `-rc.N` builds as prereleases; set **Latest** only for stable Core releases) before running `--refresh`, because `--refresh` intentionally rejects draft releases. Never overwrite an existing asset in place.
+
+### 2. Build, sign, and publish `.bbpack` models + `models.json`
+
+1. Package and Ed25519-sign each target archive with `scripts/build-apk.py --profile <profile-id> --mode bbpack --release-naming --bbpack-signing-key <key.pem>` (for example `voxcpm2-npu-v79`, `voxcpm2-npu-v75`, `voxcpm2-npu-v81`, `ming-npu-v79`). Verify signatures, per-file SHA-256, and `ZIP_STORED` `.qtts`.
+2. Upload `.bbpack` files to both [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird) and [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird).
+3. Update **`site/models.json`** and copy it byte-identically to **`app/assets/models.json`** with exact `fileName`, `sizeBytes`, lowercase 64-hex `sha256`, `minAppVersionCode`, `cnPath`, and `intlUrl`. Upload the same `models.json` to both mirrors.
+
+`release_catalog.py` enforces strict `validate_models_catalog()` checks:
+- `site/models.json` and `app/assets/models.json` must be byte-identical.
+- Allowed HTTPS hosts, safe relative paths, JSON depth/size limits, and duplicate-key rejection must match the Android/Flutter client parser.
+- Every published target's `minAppVersionCode` must not exceed the highest published Core `version_code` in `build/release-manifest.json`.
+
+### 3. Update `build/release-manifest.json` and regenerate assets
+
+- Channels use `stable` (or `archive` for retired pre-`v0.4.0` records) and optional `preview` (`-rc.N` prereleases only). Each channel contains only `core_qcom` (plus `detect` in `stable`/`archive`); legacy `model_vNN` assets and `frozen` arrays are rejected.
+- `devices` maps [registry IDs](../crates/voice-hal/soc_registry.toml) (grouped via `also` only when the same route applies). Only Qualcomm native-`W4A16`, non-`detect_only` entries may be marked supported; set `unsupported: true` for `v69` and non-Qualcomm routes (such as `mt6991`).
+- Set `device.verified: true` only for confirmed project hardware tests backed by a `verified` registry entry. A community `device.issue` without `verified` renders as a community report.
+- Provide concise bilingual summaries in `notes` for every active tag, plus `preview_warning` for shared `-rc.N` caveats and `scope` for the support-range summary.
+
+### 4. Review, patch GitHub Release notes, and deploy site
 
 ```sh
 python3 scripts/release_catalog.py --refresh --notes-dir dist/release-notes
@@ -62,13 +70,9 @@ pytest -q scripts/test_release_catalog.py
 python3 scripts/release_catalog.py --refresh --check
 ```
 
-Compare the refreshed metadata with the signed artifacts. Refresh reads GitHub metadata
-and checks that checksum files exist. It cannot verify APK signatures or hardware.
-Offline CI checks the generated README tables and site/releases.js. Inspect both languages
-and check that unavailable devices never receive a mismatched APK.
+`--refresh` reads published (non-draft) GitHub Release metadata, updates APK sizes/digests from the GitHub API, and checks that `SHA256SUMS.txt` (or `Bellbird-Detect.apk.sha256`) exists on the release. It does **not** verify checksum file contents, APK signatures, or real-device NPU behavior — compare those locally against the signed build artifacts before publishing. Offline CI runs `release_catalog.py --check` to verify `README.md`, `README.zh-CN.md`, `site/releases.js`, and both `models.json` copies.
 
-After approval, use the generated JSON for the intended release ID only. The JSON contains
-only the title and body. Do not change assets, tags, prerelease state or Latest in this step.
+Use a clean `--notes-dir` on each review. After approval, patch only the intended release ID's title and body (this step does not alter assets, tags, prerelease flags, or Latest):
 
 ```sh
 gh api --method PATCH "repos/keanji-x/bellbird/releases/$RELEASE_ID" \
@@ -76,6 +80,4 @@ gh api --method PATCH "repos/keanji-x/bellbird/releases/$RELEASE_ID" \
 python3 scripts/release_catalog.py --check-live
 ```
 
-The live check compares all active titles, bodies, asset hashes, sizes and channels with
-the catalog. Merge the reviewed changes and deploy the matching site snapshot to
-`gh-pages`. Confirm the public download page uses the same catalog after deployment.
+Merge the reviewed changes and deploy the matching `site/` snapshot (including `releases.js` and `models.json`) to `gh-pages`. If a published build is faulty, withdraw the recommendation and ship a fixed build with a higher `versionCode` rather than modifying assets in place.
