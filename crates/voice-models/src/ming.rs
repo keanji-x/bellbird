@@ -5,6 +5,10 @@ use voice_hal::plugin_abi::{AccelRunParams, TensorIn, TensorOut};
 use voice_runtime::accel::{AccelBackend, CompiledSubgraph, PerfHint};
 
 pub mod backbone;
+mod pipeline;
+mod prefill;
+mod wave;
+pub use pipeline::{MingFactory, MingPipeline};
 pub type Latent = [f32; 64];
 pub type Hidden = [f32; 896];
 
@@ -52,7 +56,7 @@ impl AcousticStep {
         self.advance_flow_with_params(condition, previous, noise, &self.params, cancel)
     }
 
-    pub fn advance_flow_with_params(
+    pub(super) fn advance_flow_with_params(
         &self,
         condition: &Hidden,
         previous: &Latent,
@@ -98,7 +102,7 @@ impl AcousticStep {
         self.advance_feedback_with_params(latent, &self.params, cancel)
     }
 
-    pub fn advance_feedback_with_params(
+    pub(super) fn advance_feedback_with_params(
         &self,
         latent: &Latent,
         params: &AccelRunParams,
