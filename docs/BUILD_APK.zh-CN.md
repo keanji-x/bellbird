@@ -199,7 +199,7 @@ python3 scripts/build-apk.py \
   --auto-cap-ir
 ```
 
-> **新增芯片档位（如 `v73` / 骁龙 8 Gen 2）**：需新建独立 profile（如 `build/profiles/voxcpm2-npu-v73.toml`），显式设置 `target_arch = "v73"` 并指向 `v73` 编译图；切勿借用 `v75` profile 仅改 `--release-slug`，否则 `pack_manifest.json` 仍会写入 `v75` 导致 `v73` 设备拒绝安装。
+> **新增芯片档位（如 `v73` / 骁龙 8 Gen 2）**：需新建独立 profile（如 `build/profiles/voxcpm2-npu-v73.toml`），在 `[accel]` 下显式设置 `hexagon_arch = "v73"` 并指向 `v73` 编译图；切勿借用 `v75` profile 仅改 `--release-slug`，否则 `pack_manifest.json` 的 `targetArch` 仍会写入 `[accel].hexagon_arch`（`v75`），导致 `v73` 设备拒绝安装。
 
 > **规范命名参数说明**：
 > - `--release-naming`：启用小写连字符资产命名（`voxcpm2-core-qcom` 默认开启，Core 产出 `bellbird-<ver>-qcom-arm64.apk`，`.bbpack` 产出 `bellbird-model-<ver>-<release_slug>.bbpack`）；

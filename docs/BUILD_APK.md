@@ -199,7 +199,7 @@ python3 scripts/build-apk.py \
   --auto-cap-ir
 ```
 
-> **Adding a new Hexagon tier (e.g., `v73` / Snapdragon 8 Gen 2)**: Create a dedicated profile (such as `build/profiles/voxcpm2-npu-v73.toml`) with `target_arch = "v73"` and `v73`-compiled graphs. Never reuse a `v75` profile with `--release-slug`, because `pack_manifest.json` stamps the profile's `[accel].target_arch` and Android rejects mismatched architectures at install time.
+> **Adding a new Hexagon tier (e.g., `v73` / Snapdragon 8 Gen 2)**: Create a dedicated profile (such as `build/profiles/voxcpm2-npu-v73.toml`) with `hexagon_arch = "v73"` under `[accel]` and `v73`-compiled graphs. Never reuse a `v75` profile with `--release-slug`, because `pack_manifest.json` stamps `[accel].hexagon_arch` into `targetArch` and Android rejects mismatched architectures at install time.
 
 > **Release Naming Flags**:
 > - `--release-naming`: enables standardized lowercase hyphenated filenames (default on `voxcpm2-core-qcom`; produces `bellbird-<ver>-qcom-arm64.apk` for Core and `bellbird-model-<ver>-<release_slug>.bbpack` for `.bbpack`).
