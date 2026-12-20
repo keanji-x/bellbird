@@ -5,6 +5,7 @@ import pytest
 from release_catalog import (
     GUIDE,
     MANIFEST,
+    MIRRORS,
     catalog,
     derive_version_code_from_tag,
     max_published_core_version_code,
@@ -17,11 +18,50 @@ from release_catalog import (
 
 @pytest.fixture
 def manifest():
-    # Exercise future stable releases independently of the live preview-only setup.
-    data = json.loads(MANIFEST.read_text())
-    if "archive" in data:
-        data["stable"] = data.pop("archive")
-    return data
+    # Self-contained fixture independent of live release-manifest channel layout.
+    return {
+        "downloads": "preview",
+        "stable": {
+            "core_qcom": {
+                "tag": "v0.2.2",
+                "file": "bellbird-v0.2.2-qcom-arm64.apk",
+                "bytes": 44436632,
+                "sha256": "a" * 64,
+            },
+            "detect": {
+                "tag": "detect-v0.2.0",
+                "file": "Bellbird-Detect.apk",
+                "bytes": 2681611,
+                "sha256": "b" * 64,
+            },
+        },
+        "preview": {
+            "core_qcom": {
+                "tag": "v0.3.0-rc.2",
+                "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+                "bytes": 44535660,
+                "sha256": "c" * 64,
+            },
+        },
+        "devices": [
+            {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
+            {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8850"},
+            {"soc": "sm8550"},
+            {"soc": "mt6991", "unsupported": True},
+            {"soc": "sm8475", "also": ["sm8450"], "unsupported": True},
+        ],
+        "notes": {
+            "v0.2.2": "Stable core summary.",
+            "detect-v0.2.0": "Detect summary.",
+            "v0.3.0-rc.2": "Preview core summary.",
+        },
+        "preview_warning": "Preview warning.",
+        "scope": {
+            "zh": "支持高通骁龙原生 W4A16 芯片。",
+            "en": "Supports Qualcomm Snapdragon chips with native W4A16.",
+        },
+    }
 
 
 def test_preview_only(manifest):
@@ -29,8 +69,9 @@ def test_preview_only(manifest):
     public, channels = catalog(manifest)
     assert "stable" not in channels
     assert public["assets"]["core_qcom"]["version"] == manifest["preview"]["core_qcom"]["tag"]
+    assert public["mirrors"] == MIRRORS
     docs = render_notes(manifest, public, channels)
-    assert "v0.2.2" not in docs and "model-v1" not in docs
+    assert "v0.2.2" not in docs and "model-v1" not in docs and "model-v4-rc.1" not in docs
     assert "Archived" not in docs["detect-v0.2.0"]["name"]
     assert "稳定版" not in docs[manifest["preview"]["core_qcom"]["tag"]]["body"]
     for choice in ("archive", "stable"):
@@ -42,25 +83,75 @@ def test_preview_only(manifest):
 @pytest.mark.parametrize("choice", ["stable", "preview"])
 def test_routes(manifest, choice):
     manifest["downloads"] = choice
-    public, channels = catalog(manifest)
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    models_doc = {
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-20",
+        "models": [
+            {
+                "id": "voxcpm2",
+                "name": "VoxCPM2 2.0B",
+                "sizeBytes": 1681376732,
+                "capabilities": ["tts"],
+                "status": "available",
+                "targets": {
+                    "v79": {
+                        "version": "model-v4",
+                        "fileName": "bellbird-voxcpm2-v79.bbpack",
+                        "sizeBytes": 1681376732,
+                        "sha256": "a" * 64,
+                        "minAppVersionCode": 40099,
+                        "cnPath": "releases/model-v4/bellbird-voxcpm2-v79.bbpack",
+                        "intlUrl": "",
+                    }
+                },
+            }
+        ],
+    }
+    public, channels = catalog(manifest, models_doc=models_doc)
     selected = channels[choice]
+    assert public["coreReady"] is True
+    assert public["chips"]["v79"]["modelPublished"] is True
+    assert public["chips"]["v73"]["modelPublished"] is False
     for lang in ("zh", "en"):
         text = table(public, lang)
         assert text.count(GUIDE) == 1
         assert text.count(selected["core_qcom"]["downloadUrl"]) == 1
+        assert MIRRORS["cn"] in text and MIRRORS["intl"] in text
         for key, chip in public["chips"].items():
             label = chip["nameZh" if lang == "zh" else "name"]
             rows = [line for line in text.splitlines() if line.startswith(f"| {label} |")]
-            model = selected.get("model_" + key)
-            if not model:
-                assert not chip["model"] and not rows
+            if not chip["core"]:
+                assert chip["unsupported"] and not rows
                 continue
             row, = rows
-            assert model["downloadUrl"] in row
-            assert f"{model['bytes'] / 1e9:.2f} GB" in row
-        assert ("rc.1" in text) == (choice == "preview")
+            assert f"`{key}`" in row
+            assert ".bbpack" in row
+        assert "ModelPack" not in text
         assert "issues/17" not in text
-        assert text.count(".apk)") == len(selected) - int("detect" in selected)
+        assert text.count(".apk)") == 1
+
+
+def test_pre_v0_4_0_core_is_not_marked_bbpack_ready(manifest):
+    public, _ = catalog(manifest)
+    assert public["coreReady"] is False
+    assert all(not chip["modelPublished"] for chip in public["chips"].values())
+    for lang in ("zh", "en"):
+        text = table(public, lang)
+        assert "v0.3.0-rc.2" not in text
+        assert "v0.4.0" in text
+
+
+def test_non_w4a16_v69_cannot_be_marked_supported(manifest):
+    v69_row = next(r for r in manifest["devices"] if r["soc"] == "sm8475")
+    v69_row["unsupported"] = False
+    with pytest.raises(ValueError, match="Non-W4A16"):
+        catalog(manifest)
 
 
 def test_duplicate_route(manifest):
@@ -70,18 +161,31 @@ def test_duplicate_route(manifest):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("tag", "model-v4-rc1"), ("bytes", True), ("sha256", "bad"),
-    ("file", "bellbird-model-v1-sd8gen3-v75.apk"),
+    ("tag", "v0.2.2-rc.1"),
+    ("tag", "model-v4-rc.1"),
+    ("bytes", True),
+    ("sha256", "bad"),
+    ("file", "bellbird-v0.2.2-other.apk"),
 ])
 def test_bad_asset(manifest, field, value):
-    manifest["stable"]["model_v79"][field] = value
+    manifest["stable"]["core_qcom"][field] = value
     with pytest.raises(ValueError):
         catalog(manifest)
 
 
-def test_cross_target(manifest):
-    manifest["stable"]["model_v79"] = manifest["stable"]["model_v75"]
-    with pytest.raises(ValueError, match="Mismatched"):
+@pytest.mark.parametrize("channel_name,preview", [("stable", False), ("preview", True)])
+def test_legacy_model_pack_assets_rejected(manifest, channel_name, preview):
+    manifest[channel_name]["model_v79"] = {
+        "tag": "model-v4-rc.1" if preview else "model-v1",
+        "file": (
+            "bellbird-model-v4-rc.1-sd8elite-v79.apk"
+            if preview
+            else "bellbird-model-v1-sd8elite-v79.apk"
+        ),
+        "bytes": 1621551193,
+        "sha256": "a" * 64,
+    }
+    with pytest.raises(ValueError, match="Legacy|unexpected"):
         catalog(manifest)
 
 
@@ -94,23 +198,85 @@ def test_shared_route(manifest):
 
 
 def test_channel_isolation(manifest):
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    manifest["notes"] = {
+        "v0.4.0": "Stable v0.4.0 summary.",
+        "detect-v0.2.0": "Detect summary.",
+        "v0.4.1-rc.1": "Preview v0.4.1-rc.1 summary.",
+    }
     public, channels = catalog(manifest)
     docs = render_notes(manifest, public, channels)
     chip = public["chips"]["v81"]
-    assert chip["core"] == "core_qcom" and chip["model"] == "model_v81"
-    assert len(docs) == 5
+    assert chip["core"] == "core_qcom" and chip["supported"] and not chip["unsupported"]
+    assert len(docs) == 3  # v0.4.0, detect-v0.2.0, v0.4.1-rc.1
     for tag, doc in docs.items():
         text = doc["body"]
         if tag.startswith("detect-"):
             assert "qcom-arm64.apk" not in text
             continue
         testing = "-rc." in tag
-        matching, other = (channels["preview"], channels["stable"]) if testing else (channels["stable"], channels["preview"])
+        matching, other = (
+            (channels["preview"], channels["stable"])
+            if testing
+            else (channels["stable"], channels["preview"])
+        )
         assert matching["core_qcom"]["downloadUrl"] in text
         assert all(a["downloadUrl"] not in text for a in other.values())
+        assert MIRRORS["cn"] in text and MIRRORS["intl"] in text
+        assert "ModelPack" not in text
         assert ("待真机验证" in text) == testing
         assert ("TB710FU" in text) != testing
         assert "issues/17" not in text
+
+
+def test_pre_v0_4_0_notes_do_not_recommend_bbpack_and_qtts_not_counted_as_bbpack(manifest):
+    public, channels = catalog(manifest)
+    docs = render_notes(manifest, public, channels)
+    for tag in ("v0.2.2", "v0.3.0-rc.2"):
+        body = docs[tag]["body"]
+        assert "Retired pre-v0.4.0" in docs[tag]["name"]
+        assert "Download Core" not in body
+        assert MIRRORS["cn"] not in body
+
+    # .qtts-only target MUST NOT mark modelPublished=True for .bbpack advertising.
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    manifest["preview"]["core_qcom"].update(
+        tag="v0.4.1-rc.1", file="bellbird-v0.4.1-rc.1-qcom-arm64.apk", version_code=40101
+    )
+    qtts_only = {
+        "schemaVersion": 1,
+        "updatedAt": "2026-12-20",
+        "models": [
+            {
+                "id": "voxcpm2",
+                "name": "VoxCPM2 2.0B",
+                "sizeBytes": 1681376732,
+                "capabilities": ["tts"],
+                "status": "available",
+                "targets": {
+                    "v79": {
+                        "version": "model-v4",
+                        "fileName": "bellbird-voxcpm2-v79.qtts",
+                        "sizeBytes": 1681376732,
+                        "sha256": "a" * 64,
+                        "minAppVersionCode": 40099,
+                        "cnPath": "releases/model-v4/bellbird-voxcpm2-v79.qtts",
+                        "intlUrl": "",
+                    }
+                },
+            }
+        ],
+    }
+    public_qtts, _ = catalog(manifest, models_doc=qtts_only)
+    assert public_qtts["coreReady"] is True
+    assert public_qtts["chips"]["v79"]["modelPublished"] is False
 
 
 def test_bad_channel(manifest):
@@ -126,9 +292,9 @@ def test_no_preview(manifest):
     manifest["downloads"] = "stable"
     manifest["notes"] = {k: v for k, v in manifest["notes"].items() if "-rc." not in k}
     public, channels = catalog(manifest)
-    assert not public["chips"]["v81"]["model"]
-    assert len(render_notes(manifest, public, channels)) == 3
-    assert "rc.1" not in table(public, "en")
+    assert public["chips"]["v73"]["core"] == "core_qcom"
+    assert len(render_notes(manifest, public, channels)) == 2
+    assert "rc.2" not in table(public, "en")
 
 
 def test_refresh_rejects_wrong_channel(manifest):
@@ -139,53 +305,81 @@ def test_refresh_rejects_wrong_channel(manifest):
 
 
 def test_active_channel_does_not_rewrite_partial_history(manifest):
-    asset = manifest["stable"]["model_v75"]
-    release = dict(tag_name=asset["tag"], draft=False, prerelease=False,
-                   assets=[dict(name=a["file"], state="uploaded")
-                           for k, a in manifest["stable"].items() if k.startswith("model_")])
+    asset = manifest["stable"]["core_qcom"]
+    release = dict(
+        tag_name=asset["tag"],
+        draft=False,
+        prerelease=False,
+        assets=[
+            dict(name=asset["file"], state="uploaded"),
+            dict(name="bellbird-extra.apk", state="uploaded"),
+        ],
+    )
     with pytest.raises(ValueError, match="Partial release"):
-        refresh({"model_v75": asset}, False, {asset["tag"]: release})
+        refresh({"core_qcom": asset}, False, {asset["tag"]: release})
 
 
-def test_phone_mapping(manifest):
+def test_chip_table_without_phones(manifest):
     public, _ = catalog(manifest)
-    assert public["phones"]["小米"]["devices"][1]["arch"] == "v79"
-    assert [d["arch"] for d in public["phones"]["REDMI"]["devices"]] == ["v75", "v79"]
+    assert "phones" not in public
+    assert set(public["chips"]) == {"v81", "v79", "v75", "v73", "v69", "mt6991"}
     assert "previewUrl" not in public["chips"]["v79"]
-    manifest["devices"] = [r for r in manifest["devices"] if r["soc"] != "sm8850"]
-    with pytest.raises(ValueError):
-        catalog(manifest)
+    for lang in ("zh", "en"):
+        text = table(public, lang)
+        assert "| `v81` |" in text
+        assert "| `v79` |" in text
+        assert "| `v75` |" in text
+        assert "| `v73` |" in text
+        assert "`v69`" not in text.split("\n\n", 1)[1]
+        assert "`mt6991`" not in text.split("\n\n", 1)[1]
 
 
-def test_frozen_history_keeps_download_without_regenerating_notes(manifest):
+def test_frozen_history_is_rejected(manifest):
     manifest["frozen"] = ["model-v1"]
-    del manifest["notes"]["model-v1"]
     public, channels = catalog(manifest)
-    docs = render_notes(manifest, public, channels)
-    assert "model-v1" not in docs
-    assert channels["stable"]["model_v79"]["downloadUrl"] in docs["v0.2.2"]["body"]
+    with pytest.raises(ValueError, match="no longer supported"):
+        render_notes(manifest, public, channels)
 
 
 def test_verified_device_is_explicit(manifest):
-    public, channels = catalog(manifest)
+    public, _ = catalog(manifest)
     for lang, phone in [("en", "Xiaomi 15"), ("zh", "小米 15")]:
         rows = [line for line in table(public, lang).splitlines() if line.startswith("|")]
-        assert [r.split("|")[2].strip() for r in rows if "🟢" in r] == ["🟢 " + phone]
-        device = next(r for r in rows if "Gen 3" in r).split("|")[2].strip()
+        assert [r.split("|")[3].strip() for r in rows if "🟢" in r] == ["🟢 " + phone]
+        device = next(r for r in rows if "Gen 3" in r).split("|")[3].strip()
         assert device == ("🟡 Lenovo TB710FU" if lang == "en" else "🟡 联想 TB710FU")
-        assert not next(r for r in rows if "Gen 5" in r).split("|")[2].strip()
+        assert not next(r for r in rows if "Gen 5" in r).split("|")[3].strip()
+        assert not next(r for r in rows if "Gen 2" in r).split("|")[3].strip()
     del manifest["devices"][0]["device"]
     assert not catalog(manifest)[0]["chips"]["v79"]["verifiedDevice"]
 
 
-def test_unsupported_is_not_downloadable(manifest):
+def test_supported_and_unsupported_reasons(manifest):
     public, _ = catalog(manifest)
-    for key in ("v69", "v73", "mt6991"):
+    for key in ("v81", "v79", "v75", "v73"):
         chip = public["chips"][key]
-        assert chip["unsupported"] and not any(chip[k] for k in ("core", "model"))
+        assert chip["supported"] and not chip["unsupported"]
+        assert chip["core"] == "core_qcom"
+        assert chip["unsupportedReason"] == ""
+    assert public["chips"]["v69"]["unsupported"]
+    assert public["chips"]["v69"]["core"] is None
+    assert public["chips"]["v69"]["unsupportedReason"] == "v69_no_w4a16"
+    assert public["chips"]["mt6991"]["unsupported"]
+    assert public["chips"]["mt6991"]["core"] is None
+    assert public["chips"]["mt6991"]["unsupportedReason"] == "mediatek_npu_closed"
+
+    # Marking a verified device entry unsupported fails device record validation.
     manifest["devices"][0]["unsupported"] = True
-    with pytest.raises(ValueError, match="Unsupported"):
+    with pytest.raises(ValueError, match="Invalid device record"):
         catalog(manifest)
+    manifest["devices"][0]["unsupported"] = False
+
+    # Marking a flagship without a device record unsupported omits it from Core-supported chips.
+    sm8850 = next(row for row in manifest["devices"] if row["soc"] == "sm8850")
+    sm8850["unsupported"] = True
+    updated_public, _ = catalog(manifest)
+    assert updated_public["chips"]["v81"]["unsupported"]
+    assert updated_public["chips"]["v81"]["core"] is None
 
 
 def test_derive_version_code_from_tag_monotonic_and_bounded():
@@ -413,13 +607,18 @@ def test_validate_models_catalog_enforces_client_parser_parity(manifest, tmp_pat
     with pytest.raises(ValueError, match="Duplicate JSON key"):
         validate_models_catalog(manifest, site_models, asset_models)
 
+    # Excessively nested JSON (> 32 levels, matching Kotlin StrictManifestJsonParser) MUST fail.
+    nested = "[" * 33 + "]" * 33
+    write_pair(nested)
+    with pytest.raises(ValueError, match="nesting depth"):
+        validate_models_catalog(manifest, site_models, asset_models)
+
     # Oversized JSON (> 256 KiB) MUST fail.
     big_doc = base_doc()
     big_doc["models"][0]["name"] = "A" * 270_000
     write_pair(json.dumps(big_doc))
     with pytest.raises(ValueError, match="out of allowed range"):
         validate_models_catalog(manifest, site_models, asset_models)
-
 
 
 @pytest.mark.parametrize("value", [True, 1, "true"])

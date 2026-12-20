@@ -14,6 +14,11 @@ ASSET_MODELS = ROOT / "app/assets/models.json"
 REPO = "keanji-x/bellbird"
 BASE = f"https://github.com/{REPO}/releases"
 GUIDE = "https://keanji-x.github.io/bellbird/download.html"
+MIRRORS = {
+    "cn": "https://modelscope.cn/models/KeanjiX/bellbird",
+    "intl": "https://huggingface.co/xiejiann/bellbird",
+    "pages": "https://keanji-x.github.io/bellbird/models.json",
+}
 START = "<!-- support:start -->"
 END = "<!-- support:end -->"
 _SEMVER_RELEASE_RE = re.compile(
@@ -26,6 +31,7 @@ _FORBIDDEN_PERCENT_ESCAPE_RE = re.compile(r"%(00|25|2e|2f|5c)", re.IGNORECASE)
 _MALFORMED_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 _CONTROL_OR_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _MAX_CATALOG_JSON_BYTES = 262_144
+_MAX_CATALOG_JSON_DEPTH = 32
 _MAX_URL_LENGTH = 1024
 _MAX_RELATIVE_PATH_LENGTH = 512
 _INT64_MAX = (1 << 63) - 1
@@ -109,6 +115,21 @@ def max_published_core_version_code(data: dict) -> int:
     return highest
 
 
+def _check_json_depth(value: object, depth: int = 0) -> None:
+    if isinstance(value, dict):
+        next_depth = depth + 1
+        if next_depth > _MAX_CATALOG_JSON_DEPTH:
+            raise ValueError(f"JSON nesting depth exceeds {_MAX_CATALOG_JSON_DEPTH}")
+        for child in value.values():
+            _check_json_depth(child, next_depth)
+    elif isinstance(value, list):
+        next_depth = depth + 1
+        if next_depth > _MAX_CATALOG_JSON_DEPTH:
+            raise ValueError(f"JSON nesting depth exceeds {_MAX_CATALOG_JSON_DEPTH}")
+        for child in value:
+            _check_json_depth(child, next_depth)
+
+
 def _loads_strict_json(raw_text: str):
     def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
         obj: dict[str, object] = {}
@@ -121,11 +142,13 @@ def _loads_strict_json(raw_text: str):
     def _reject_constant(val: str) -> None:
         raise ValueError(f"Non-standard JSON constant not allowed: {val!r}")
 
-    return json.loads(
+    parsed = json.loads(
         raw_text,
         object_pairs_hook=_no_duplicate_keys,
         parse_constant=_reject_constant,
     )
+    _check_json_depth(parsed)
+    return parsed
 
 
 def _is_safe_model_filename(name: str) -> bool:
@@ -365,9 +388,10 @@ def package(key, asset, preview):
     kind = key.split("_")[0]
     tags = {
         "core": _CORE_TAG_BASE_RE,
-        "model": r"model-v[1-9]\d*",
         "detect": r"detect-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)",
     }
+    if kind not in tags:
+        raise ValueError(f"Unsupported release asset kind: {key}")
     pattern = tags[kind] + (r"-rc\.[1-9]\d*" if preview else "")
     if not re.fullmatch(pattern, tag) or not re.fullmatch(r"[\w.-]+\.apk", name):
         raise ValueError(f"Invalid release: {key}")
@@ -386,54 +410,55 @@ def package(key, asset, preview):
 def channel(assets, preview):
     if not assets and preview:
         return {}
+    allowed = {"core_qcom"} if preview else {"core_qcom", "detect"}
+    extra = set(assets) - allowed
+    if extra:
+        raise ValueError(
+            "Unsupported legacy or unexpected release asset(s): "
+            + ", ".join(sorted(extra))
+        )
     packages = {k: package(k, v, preview) for k, v in assets.items()}
     core = packages.get("core_qcom")
     if not core or core["fileName"] != f"bellbird-{core['version']}-qcom-arm64.apk":
         raise ValueError("Missing or mismatched Qualcomm Core")
     if not preview and packages.get("detect", {}).get("fileName") != "Bellbird-Detect.apk":
         raise ValueError("Missing detector")
-    allowed = {"core_qcom"} if preview else {"core_qcom", "detect"}
-    for key, item in packages.items():
-        if key in allowed:
-            continue
-        arch = key.removeprefix("model_")
-        prefix = re.escape(f"bellbird-{item['version']}-")
-        if not re.fullmatch(r"model_v[0-9]+", key) or not re.fullmatch(
-            prefix + r"[a-z0-9]+-" + arch + r"\.apk", item["fileName"]
-        ):
-            raise ValueError(f"Mismatched release for {key}")
-    if not packages.keys() - allowed:
-        raise ValueError("Missing model packs")
     return packages
 
 
-def phone_choices(brands, routes, chips):
-    """Resolve phone names through registered SoCs, never infer from model numbers."""
-    result = {}
-    for brand, group in brands.items():
-        icon = group["icon"]
-        if not re.fullmatch(r"[a-z0-9-]+\.(png|ico|svg)", icon) or not (ROOT / "site/icons" / icon).is_file():
-            raise ValueError(f"Invalid icon for {brand}")
-        devices = []
-        seen = set()
-        for row in group["devices"]:
-            arch = routes.get(row["soc"])
-            if not arch or chips[arch]["unsupported"]:
-                raise ValueError(f"Invalid phone route for {brand} {row['model']}")
-            if row["model"] in seen or not row["source"].startswith("https://"):
-                raise ValueError(f"Duplicate phone or missing source for {brand}")
-            seen.add(row["model"])
-            if chips[arch]["model"]:
-                device = {k: v for k, v in row.items() if k not in ("source", "soc")}
-                devices.append(dict(device, arch=arch))
-        if devices:
-            result[brand] = dict(group, devices=devices)
-    return result
+def _published_model_arches(models_doc: dict | None, core_vc: int) -> set[str]:
+    """Return arch keys (e.g. 'v79') that have at least one published downloadable .bbpack target."""
+    if not isinstance(models_doc, dict):
+        return set()
+    published: set[str] = set()
+    for entry in models_doc.get("models", []):
+        if not isinstance(entry, dict) or entry.get("status") != "available":
+            continue
+        targets = entry.get("targets")
+        if not isinstance(targets, dict):
+            continue
+        for arch, target in targets.items():
+            if not isinstance(target, dict):
+                continue
+            fname = str(target.get("fileName", "")).lower()
+            has_source = bool(target.get("cnPath")) or bool(target.get("intlUrl"))
+            sha_ok = bool(_SHA256_RE.fullmatch(str(target.get("sha256", ""))))
+            min_vc = target.get("minAppVersionCode", 0)
+            if (
+                fname.endswith(".bbpack")
+                and has_source
+                and sha_ok
+                and isinstance(min_vc, int)
+                and min_vc <= core_vc
+            ):
+                published.add(arch)
+    return published
 
 
-def catalog(data):
+def catalog(data, models_doc=None):
     registry = tomllib.loads((ROOT / "crates/voice-hal/soc_registry.toml").read_text())
     socs = {s["id"]: s for s in registry["soc"]}
+    arches = {a["arch"]: a for a in registry["hexagon_arch"]}
     base = "archive" if "archive" in data else "stable"
     if base == "archive" and ("stable" in data or data["downloads"] != "preview"):
         raise ValueError("Archived builds cannot be selected for downloads")
@@ -461,8 +486,13 @@ def catalog(data):
     selected = channels.get(data["downloads"])
     if not selected:
         raise ValueError("Missing download set")
+    selected_core_tag = selected["core_qcom"]["version"]
+    selected_core_vc = derive_version_code_from_tag(selected_core_tag) or 0
+    core_ready = selected_core_vc >= _MIN_ENFORCED_VERSION_CODE
+    if models_doc is None and SITE_MODELS.is_file():
+        models_doc = _loads_strict_json(SITE_MODELS.read_text(encoding="utf-8"))
+    published_arches = _published_model_arches(models_doc, selected_core_vc) if core_ready else set()
     chips = {}
-    routes = {}
     for row in data["devices"]:
         soc = socs[row["soc"]]
         group = [soc] + [socs[key] for key in row.get("also", [])]
@@ -472,45 +502,63 @@ def catalog(data):
         key = f"v{arch}" if arch else soc["id"]
         if key in chips:
             raise ValueError(f"Duplicate download route: {key}")
-        for member in group:
-            routes[member["id"]] = key
-        model = "model_" + key
         unsupported = row.get("unsupported", False)
         if type(unsupported) is not bool:
             raise ValueError(f"Invalid support flag: {key}")
-        if (model in stable or model in preview) and (
-            unsupported or any(s["status"] == "detect_only" or s["vendor"] != "qualcomm" for s in group)
+        native_w4a16 = bool(arch and arches.get(arch, {}).get("native_w4a16", False))
+        if not unsupported and (
+            not native_w4a16
+            or any(s["vendor"] != "qualcomm" or s["status"] == "detect_only" for s in group)
         ):
-            raise ValueError(f"Unsupported route: {key}")
+            raise ValueError(f"Non-W4A16 or ineligible chip cannot be marked supported: {key}")
+        supported = not unsupported and "core_qcom" in selected
+        if supported:
+            unsupported_reason = ""
+        elif arch and not native_w4a16:
+            unsupported_reason = "v69_no_w4a16" if arch == 69 else "no_native_w4a16"
+        elif soc["vendor"] == "mediatek":
+            unsupported_reason = "mediatek_npu_closed"
+        else:
+            unsupported_reason = "unsupported"
         device = row.get("device", {})
         verified = device.get("verified", False)
         if type(verified) is not bool or (verified and soc["status"] != "verified"):
             raise ValueError(f"Invalid device verification: {key}")
-        if device and (unsupported or not all(device.get(lang) for lang in ("zh", "en"))):
+        if device and (not supported or not all(device.get(lang) for lang in ("zh", "en"))):
             raise ValueError(f"Invalid device record: {key}")
         chips[key] = dict(
             name=" / ".join(s["marketing_name"] for s in group),
-            nameZh=" / ".join("骁龙 8 至尊版" if s["marketing_name"] == "Snapdragon 8 Elite"
-                               else s["marketing_name"].replace("Snapdragon", "骁龙") for s in group),
+            nameZh=" / ".join(
+                "骁龙 8 至尊版"
+                if s["marketing_name"] == "Snapdragon 8 Elite"
+                else s["marketing_name"]
+                .replace("Snapdragon", "骁龙")
+                .replace("Dimensity", "天玑")
+                for s in group
+            ),
             models=[token for s in group for token in s["model_tokens"]],
-            core="core_qcom" if model in selected else None,
-            model=model if model in selected else None,
-            unsupported=unsupported,
+            core="core_qcom" if supported else None,
+            supported=supported,
+            modelPublished=supported and (key in published_arches),
+            unsupported=not supported,
+            unsupportedReason=unsupported_reason,
             verifiedDevice=verified,
             record={lang: device.get(lang, "") for lang in ("zh", "en")},
             communityReport=bool(device.get("issue")),
         )
-    known = {"detect", "core_qcom"} | {"model_" + k for k in chips}
-    if (stable.keys() | preview.keys()) - known:
-        raise ValueError("Unreferenced model pack")
-    phones = phone_choices(json.loads((ROOT / "build/phones.json").read_text()), routes, chips)
     assets = dict(selected, detect=stable["detect"])
     for key, item in assets.items():
         size = item["bytes"]
         amount = f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
         assets[key] = dict(item, size=amount)
-    public = dict(assets=assets, chips=chips, scope=data["scope"], phones=phones,
-                  unverified=data["downloads"] == "preview")
+    public = dict(
+        assets=assets,
+        mirrors=dict(MIRRORS),
+        chips=chips,
+        scope=data["scope"],
+        coreReady=core_ready,
+        unverified=data["downloads"] == "preview",
+    )
     return public, channels
 
 
@@ -532,24 +580,56 @@ def label(chip):
     return chip["name"] + " (" + " / ".join(chip["models"]) + ")"
 
 
+def _chip_sort_key(item):
+    key = item[0]
+    return (1, int(key[1:])) if re.fullmatch(r"v\d+", key) else (0, 0)
+
+
 def table(public, lang):
     zh = lang == "zh"
     core = public["assets"]["core_qcom"]
+    mirrors = public["mirrors"]
+    core_ready = bool(public.get("coreReady"))
     guide = f"[{'安装指南' if zh else 'Installation guide'} ↗]({GUIDE}?lang={lang})"
-    first = "安装 Android 主程序。" if zh else "Install the Android app."
-    second = "按芯片安装一个模型包。" if zh else "Install one model pack for your chipset."
+    if zh:
+        first = (
+            f"1. **安装 1 个高通多架构主程序 APK。** [下载 {core['size']} APK]({core['downloadUrl']})"
+            if core_ready
+            else f"1. **安装 1 个高通多架构主程序 APK（`v0.4.0` 即将发布）。** [查看 GitHub Releases ↗]({BASE})"
+        )
+        second = (
+            f"2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** "
+            f"支持 [国内站 ModelScope]({mirrors['cn']})、"
+            f"[国际站 Hugging Face]({mirrors['intl']}) 或本地文件夹导入。"
+        )
+        header = "| 芯片 | 架构 | 机型记录 | 模型状态 |"
+    else:
+        first = (
+            f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download {core['size']} APK]({core['downloadUrl']})"
+            if core_ready
+            else f"1. **Install 1 Qualcomm multi-arch Core APK (`v0.4.0` coming soon).** [View GitHub Releases ↗]({BASE})"
+        )
+        second = (
+            f"2. **Open Bellbird and download `.bbpack` in-app.** "
+            f"Choose [ModelScope (CN)]({mirrors['cn']}), "
+            f"[Hugging Face (Global)]({mirrors['intl']}), or Local Folder."
+        )
+        header = "| Chipset | Arch | Device history | Model status |"
     lines = [
         public["scope"][lang] + " " + guide, "",
-        f"1. **{first}** [{'下载' if zh else 'Download'} {core['size']} APK]({core['downloadUrl']})",
-        f"2. **{second}**", "",
-        "| 芯片 | 机型记录 | 模型包 |" if zh else "| Chipset | Device history | Model pack |",
-        "|---|---|---|",
+        first,
+        second, "",
+        header,
+        "|---|---|---|---|",
     ]
-    for key, chip in sorted(public["chips"].items()):
-        if chip["model"]:
-            asset = public["assets"][chip["model"]]
+    for key, chip in sorted(public["chips"].items(), key=_chip_sort_key, reverse=True):
+        if chip["core"]:
             name = chip["nameZh" if zh else "name"]
-            lines.append(f"| {name} | {history(chip, lang)} | [↓ {asset['size']}]({asset['downloadUrl']}) |")
+            if core_ready and chip.get("modelPublished"):
+                delivery = "应用内直下 .bbpack" if zh else "In-app .bbpack"
+            else:
+                delivery = "即将发布 .bbpack" if zh else ".bbpack coming soon"
+            lines.append(f"| {name} | `{key}` | {history(chip, lang)} | {delivery} |")
     legend = "🟢 项目实测　🟡 社区反馈" if zh else "🟢 Project test · 🟡 Community report"
     if public["unverified"]:
         legend += "　·　当前版本待验证" if zh else " · Current build awaiting device tests"
@@ -557,53 +637,65 @@ def table(public, lang):
 
 
 def render_notes(data, public, channels):
-    """Keep each release paired with its own assets even when the download set changes."""
+    """Render Core-only and Detect GitHub Release notes without legacy ModelPack APKs."""
     notes = {}
-    frozen = set(data.get("frozen", []))
-    models = {a["version"] for packages in channels.values() for a in packages.values() if a["kind"] == "model"}
-    if not frozen <= models:
-        raise ValueError("Only referenced historical model tags may be frozen")
+    if data.get("frozen"):
+        raise ValueError("Frozen historical model tags are no longer supported")
+    mirrors = public["mirrors"]
     retired = {a["version"] for a in channels.get("archive", {}).values() if a["kind"] != "detect"}
     for name, packages in channels.items():
         testing = name == "preview"
         if not packages:
             continue
-        core = packages["core_qcom"]
         for tag, asset in {a["version"]: a for a in packages.values()}.items():
-            if tag in frozen or tag in retired:
+            if tag in retired:
                 continue
             kind = asset["kind"]
-            product = {"detect": "Detect", "core": "Core", "model": "ModelPack"}[kind]
-            version = tag.removeprefix("model-").removeprefix("detect-")
+            product = {"detect": "Detect", "core": "Core"}[kind]
+            version = tag.removeprefix("detect-")
             title = f"Bellbird {product} {version}"
             lines = []
             if kind == "detect":
                 lines.append(f"[下载检测工具 / Download Detect · {asset['size']}]({asset['downloadUrl']})")
             else:
-                if testing:
-                    title += " · 待真机验证 / Unverified preview"
+                tag_vc = derive_version_code_from_tag(tag) or 0
+                tag_supports_bbpack = tag_vc >= _MIN_ENFORCED_VERSION_CODE
+                if not tag_supports_bbpack:
+                    title += " · 历史归档 / Retired pre-v0.4.0"
                     lines += [
-                        "**测试版 · 待真机验证 / Preview · Not yet device-tested**",
-                        "请使用下方配套的主程序和模型包。覆盖安装后可能无法直接降级。"
-                        " / Use the matching Core and model pack below. In-place downgrade may be unavailable.",
-                        data["preview_warning"],
+                        "**历史版本（早于 v0.4.0，不含应用内 `.bbpack` 下载）/ Retired pre-v0.4.0 release**",
+                        "该版本不再推荐新装，请使用 `v0.4.0+` 主程序并在应用内直下 `.bbpack` 模型。 / "
+                        "No longer recommended for new installs; use Core `v0.4.0+` with in-app `.bbpack` downloads.",
                     ]
-                elif name == data["downloads"]:
-                    lines.append(f"[安装指南 / Install guide]({GUIDE})")
                 else:
-                    lines.append("请配套使用下方两个安装包。 / Install the two matching APKs below.")
-                lines.append(f"**1. [下载主程序 / Download Core {core['version']} · "
-                             f"{core['size']}]({core['downloadUrl']})**")
-                rows = ["**2. 只选一份模型包 / Choose one matching model pack**", "",
-                        "| 芯片 / Chipset | 真机记录 / Device history | ModelPack |", "|---|---|---|"]
-                for key, chip in public["chips"].items():
-                    model = packages.get("model_" + key)
-                    if not model or (kind == "model" and model["version"] != tag):
-                        continue
-                    record = "待真机验证 / Untested" if testing else history(chip, None)
-                    rows.append(f"| {label(chip)} | {record} | [↓ {model['version']} · "
-                                f"{model['size']}]({model['downloadUrl']}) |")
-                lines.append("\n".join(rows))
+                    if testing:
+                        title += " · 待真机验证 / Unverified preview"
+                        lines += [
+                            "**测试版 · 待真机验证 / Preview · Not yet device-tested**",
+                            "覆盖安装后可能无法直接降级。 / In-place downgrade may be unavailable.",
+                            data["preview_warning"],
+                        ]
+                    elif name == data["downloads"]:
+                        lines.append(f"[安装指南 / Install guide]({GUIDE})")
+                    lines.append(f"**1. [下载主程序 / Download Core {asset['version']} · "
+                                 f"{asset['size']}]({asset['downloadUrl']})**")
+                    lines.append("\n".join([
+                        "**2. 打开 Bellbird，在全屏模型页选源直下 `.bbpack` / Open Bellbird and download `.bbpack` in-app**",
+                        "",
+                        f"- 国内站 / CN Mirror: [ModelScope]({mirrors['cn']})",
+                        f"- 国际站 / Global Mirror: [Hugging Face]({mirrors['intl']})",
+                        "- 本地导入 / Local: 从设备本地文件夹选择已下载的 `.bbpack` / Import a downloaded `.bbpack` from a local folder",
+                    ]))
+                    rows = [
+                        "| 芯片 / Chipset | 架构 / Arch | 真机记录 / Device history |",
+                        "|---|---|---|",
+                    ]
+                    for key, chip in sorted(public["chips"].items(), key=_chip_sort_key, reverse=True):
+                        if not chip["core"]:
+                            continue
+                        record = "待真机验证 / Untested" if testing else history(chip, None)
+                        rows.append(f"| {label(chip)} | `{key}` | {record} |")
+                    lines.append("\n".join(rows))
             lines += [data["notes"][tag], f"[SHA-256 · {product}]({asset['sha256Url']})"]
             notes[tag] = {"name": title, "body": "\n\n".join(lines)}
     if set(data["notes"]) != set(notes) | retired:
@@ -627,8 +719,8 @@ def main():
         active = {"detect": data[base]["detect"]} if base == "archive" else data[base]
         refresh(active, base == "archive", releases, data.get("frozen", []))
         refresh(data.get("preview", {}), True, releases, data.get("frozen", []))
-    public, channels = catalog(data)
-    validate_models_catalog(data)
+    models_doc = validate_models_catalog(data)
+    public, channels = catalog(data, models_doc=models_doc)
     notes = render_notes(data, public, channels)
     outputs = {
         MANIFEST: json.dumps(data, ensure_ascii=False, indent=2) + "\n",

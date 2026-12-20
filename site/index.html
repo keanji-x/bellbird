@@ -146,7 +146,7 @@
       </div>
       <div class="home-guide">
         <a id="guide-bottom" href="download.html?lang=zh"
-          >不知道下哪个包？前往选芯片下载引导 ↗</a
+          >查看支持芯片与安装指南 ↗</a
         >
       </div>
     </section>
@@ -211,20 +211,20 @@
         <button class="close" aria-label="关闭">×</button>
       </form>
       <h2 id="install">设备支持与安装</h2>
-      <p>Android · ARM64 · 聚焦 VoxCPM2 2.0B（48 kHz）端侧 NPU 加速</p>
+      <p>Android · ARM64 · 高通骁龙 NPU（原生 W4A16：v73 / v75 / v79 / v81）</p>
       <p id="release-scope"></p>
       <table id="support">
-        <thead><tr><th>芯片</th><th>真机记录</th><th>模型包</th></tr></thead>
+        <thead><tr><th>芯片</th><th>真机记录</th><th>安装引导</th></tr></thead>
         <tbody></tbody>
       </table>
       <small id="record-key"></small>
       <ol>
-        <li>先装主程序，再装对应模型包。模型包没有桌面图标。</li>
-        <li>打开 Bellbird，在 Android 设置中将它设为首选文字转语音引擎。</li>
-        <li>在阅读器中选择系统朗读。</li>
+        <li>下载并安装 1 个高通通用 Bellbird 主程序 APK。</li>
+        <li>打开 Bellbird，在模型页选源直下 .bbpack（国内站 ModelScope / 国际站 Hugging Face / 本地文件夹）。</li>
+        <li>将 Bellbird 设为 Android 首选文字转语音引擎，在阅读器里选择系统朗读。</li>
       </ol>
       <a class="primary" href="download.html?lang=zh"
-        >按手机型号查找 ↗</a
+        >前往安装指南 ↗</a
       >
       <a
         class="secondary-link"
@@ -233,11 +233,11 @@
         rel="noopener"
         >在 GitHub 查看全部发布 ↗</a
       >
-      <small>网页试听音频均在小米 15（VoxCPM2 2.0B 原生 48 kHz Full-NPU）真机离线直出。</small>
+      <small id="sample-origin">网页试听音频均在小米 15（VoxCPM2 2.0B 原生 48 kHz Full-NPU）真机离线直出。</small>
     </dialog>
     <audio preload="metadata"></audio>
-    <script src="releases.js?v=4"></script>
-    <script src="player.js?v=9"></script>
+    <script src="releases.js?v=6"></script>
+    <script src="player.js?v=11"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>
