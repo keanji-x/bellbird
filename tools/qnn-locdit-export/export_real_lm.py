@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -26,16 +26,18 @@ if _SCRIPT_DIR not in sys.path:
 from export_common import (
     build_longrope_tables,
     default_voxcpm2_hf_dir,
-    make_int4_initializer,
+)
+from htp_ops import (
+    HtpGraphBuilder,
+    compute_act_qparams_from_range,
+    compute_fp16_rmsnorm_prescale,
 )
 from voxcpm_layout import PF16_RESIDUAL_LAYOUT_KEY, PF16_RESIDUAL_LAYOUT_VALUE
 
 
 def compute_act_qparams_u16(rmin: float, rmax: float) -> Tuple[np.float32, np.uint16]:
-    span = max(float(rmax) - float(rmin), 1e-6)
-    scale = np.float32(span / 65535.0)
-    zp_int = max(0, min(65535, int(round(-float(rmin) / float(scale)))))
-    return scale, np.uint16(zp_int)
+    scale, zp = compute_act_qparams_from_range(rmin, rmax, "uint16")
+    return scale, np.uint16(zp)
 
 MAX_SEQ = 256
 MASK_NEG = -100.0
@@ -420,68 +422,34 @@ def export_lm_shard_w4a16(
     N_LAYERS = layer_end - layer_start
     S = int(seq_len)
 
-    nodes: List[onnx.NodeProto] = []
-    inits: List[onnx.TensorProto] = []
-    used_names: Set[str] = set()
-    idx = 0
+    b = HtpGraphBuilder()
+    nodes = b.nodes
+    add_const = b.add_const
 
-    def add_const(name: str, arr: np.ndarray) -> str:
-        assert name not in used_names, f"dup {name}"
-        used_names.add(name)
-        inits.append(numpy_helper.from_array(arr, name=name))
-        return name
-
-    def qdq_u16(x_name: str, trace_key: str, tag: str, fixed_range: Tuple[float, float] | None = None) -> str:
-        nonlocal idx
-        idx += 1
+    def u16_qparams(
+        trace_key: str,
+        fixed_range: Tuple[float, float] | None = None,
+    ) -> Tuple[np.float32, np.uint16]:
         if fixed_range is not None:
             rmin, rmax = fixed_range
         else:
             lo, hi = trace[trace_key]
             rmin = min(lo, 0.0) * 1.08
             rmax = max(hi, 0.0) * 1.08
-        scale, zp = compute_act_qparams_u16(rmin, rmax)
-        sn = add_const(f"{tag}_s_{idx}", np.array(scale, dtype=np.float32))
-        zn = add_const(f"{tag}_z_{idx}", np.array(zp, dtype=np.uint16))
-        q, dq = f"{tag}_q_{idx}", f"{tag}_dq_{idx}"
-        nodes.append(helper.make_node("QuantizeLinear", [x_name, sn, zn], [q], domain="com.microsoft"))
-        nodes.append(helper.make_node("DequantizeLinear", [q, sn, zn], [dq], domain="com.microsoft"))
-        return dq
+        return compute_act_qparams_u16(rmin, rmax)
+
+    def qdq_u16(x_name: str, trace_key: str, tag: str, fixed_range: Tuple[float, float] | None = None) -> str:
+        scale, zp = u16_qparams(trace_key, fixed_range=fixed_range)
+        return b.qdq(x_name, scale, zp, tag, domain="com.microsoft")
 
     def float_linear(x_in: str, w_key: str, tag: str, weight_scale: float = 1.0) -> str:
-        nonlocal idx
-        idx += 1
-        w_np = (sd[w_key].numpy().astype(np.float32) * float(weight_scale)).T.copy()
-        wn = add_const(f"{tag}_wf_{idx}", w_np)
-        mm = f"{tag}_mmf_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_in, wn], [mm]))
-        return mm
+        return b.float_linear(x_in, sd[w_key].numpy(), tag, weight_scale=weight_scale)
 
     def qlinear_pc(x_dq: str, w_key: str, trace_key: str, tag: str, bits: int = 4) -> str:
         """Per-channel symmetric INT4 or INT8 (axis=1) — 99.997% silicon-exact on Hexagon v79!"""
-        nonlocal idx
-        idx += 1
-        w_kn = sd[w_key].numpy().T.astype(np.float32, copy=True)  # [K, N]
-        qmax = 7.0 if bits == 4 else 127.0
-        scales = np.maximum(np.max(np.abs(w_kn), axis=0) / qmax, 1e-7).astype(np.float32)  # [N]
-        w_q = np.clip(np.rint(w_kn / scales[None, :]), -qmax, qmax).astype(np.int8)
-        w_z = np.zeros((w_kn.shape[1],), dtype=np.int8)
-        wn = f"{tag}_w_{idx}"
-        wz = f"{tag}_wz_{idx}"
-        used_names.add(wn)
-        used_names.add(wz)
-        if bits == 4:
-            inits.append(make_int4_initializer(wn, w_q))
-            inits.append(make_int4_initializer(wz, w_z))
-        else:
-            inits.append(numpy_helper.from_array(w_q, name=wn))
-            inits.append(numpy_helper.from_array(w_z, name=wz))
-        ws = add_const(f"{tag}_ws_{idx}", scales)
-        wdq = f"{tag}_wdq_{idx}"
-        nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
-        mm = f"{tag}_mm_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_dq, wdq], [mm]))
-        return qdq_u16(mm, trace_key, f"{tag}_out")
+        return b.qlinear(
+            x_dq, sd[w_key].numpy(), tag, bits=bits, block_size=None, out_qparams=u16_qparams(trace_key)
+        )
 
     axes_neg1 = add_const("axes_neg1", np.array([-1], dtype=np.int64))
     eps_c = add_const("rms_eps", np.array(EPS, dtype=np.float32))
@@ -505,67 +473,41 @@ def export_lm_shard_w4a16(
     shape_1_1_ffn = add_const("shape_1_1_ffn", np.array([1, S, lm_cfg["intermediate_size"]], dtype=np.int64))
 
     def rmsnorm(x_in: str, w_key: str, trace_key: str, tag: str, input_max: float) -> str:
-        nonlocal idx
-        idx += 1
-        g = add_const(f"{tag}_g_{idx}", sd[w_key].numpy().astype(np.float32))
-        # Choose largest power-of-2 scale <= 1.0 so (input_max * sc)^2 <= 180^2 = 32,400 < FP16 max (65,504),
-        # while avoiding unnecessary downscaling that flushes small text token embeddings to FP16 subnormal zero!
-        p = 1.0
-        while input_max / p > 180.0:
-            p *= 2.0
-        sc = 1.0 / p
-        ep = EPS * sc * sc
-        if sc != 1.0:
-            sc_c = add_const(f"{tag}_sc_{idx}", np.array(sc, dtype=np.float32))
-            ep_c = add_const(f"{tag}_ep_{idx}", np.array(ep, dtype=np.float32))
-            xs = f"{tag}_xs_{idx}"
-            nodes.append(helper.make_node("Mul", [x_in, sc_c], [xs]))
-        else:
-            xs = x_in
-            ep_c = eps_c
-        sq, mean, add, rs, norm, out = (
-            f"{tag}_sq_{idx}", f"{tag}_mean_{idx}", f"{tag}_add_{idx}",
-            f"{tag}_rs_{idx}", f"{tag}_norm_{idx}", f"{tag}_rn_{idx}"
+        prescale = compute_fp16_rmsnorm_prescale(input_max, EPS)
+        return b.rmsnorm(
+            x_in,
+            sd[w_key].numpy(),
+            tag,
+            eps_const=eps_c,
+            axes_const=axes_neg1,
+            prescale=prescale,
+            out_qparams=u16_qparams(trace_key),
         )
-        nodes.append(helper.make_node("Mul", [xs, xs], [sq]))
-        nodes.append(helper.make_node("ReduceMean", [sq, axes_neg1], [mean], keepdims=1))
-        nodes.append(helper.make_node("Add", [mean, ep_c], [add]))
-        nodes.append(helper.make_node("Sqrt", [add], [rs]))
-        nodes.append(helper.make_node("Div", [xs, rs], [norm]))
-        nodes.append(helper.make_node("Mul", [norm, g], [out]))
-        return qdq_u16(out, trace_key, f"{tag}_rnq")
 
     def apply_rope(x_4d: str, cos_name: str, sin_name: str, trace_key: str, tag: str) -> str:
-        nonlocal idx
-        idx += 1
-        x1, x2, nx2, rot, mc, ms, out = (
-            f"{tag}_x1_{idx}", f"{tag}_x2_{idx}", f"{tag}_nx2_{idx}",
-            f"{tag}_rot_{idx}", f"{tag}_mc_{idx}", f"{tag}_ms_{idx}", f"{tag}_out_{idx}"
+        return b.apply_rope(
+            x_4d,
+            cos_name,
+            sin_name,
+            tag,
+            sl_0=sl_0,
+            sl_half=sl_64,
+            sl_hd=sl_128,
+            sl_ax3=sl_ax3,
+            neg_one=neg_one,
+            out_qparams=u16_qparams(trace_key),
         )
-        nodes.append(helper.make_node("Slice", [x_4d, sl_0, sl_64, sl_ax3], [x1]))
-        nodes.append(helper.make_node("Slice", [x_4d, sl_64, sl_128, sl_ax3], [x2]))
-        nodes.append(helper.make_node("Mul", [x2, neg_one], [nx2]))
-        nodes.append(helper.make_node("Concat", [nx2, x1], [rot], axis=3))
-        nodes.append(helper.make_node("Mul", [x_4d, cos_name], [mc]))
-        nodes.append(helper.make_node("Mul", [rot, sin_name], [ms]))
-        nodes.append(helper.make_node("Add", [mc, ms], [out]))
-        return qdq_u16(out, trace_key, f"{tag}_q")
 
     def residual_add_qdq(lhs: str, rhs: str, raw_name: str, trace_key: str, q_tag: str) -> str:
-        # QNN 2.53 HTP produces non-finite values on Hexagon v79 for 2D [S, H] quantized prefill
-        # residual Add + QDQ; reshaping to [S, 1, 1, H] across Add + QDQ avoids the bug while
-        # remaining equivalent on CPU ORT, QNN 2.48, and QNN 2.53.
-        if S == 1:
-            nodes.append(helper.make_node("Add", [lhs, rhs], [raw_name]))
-            return qdq_u16(raw_name, trace_key, q_tag)
-        lhs_4d, rhs_4d = f"{raw_name}_lhs_4d", f"{raw_name}_rhs_4d"
-        nodes.append(helper.make_node("Reshape", [lhs, shape_s_1_1_h], [lhs_4d]))
-        nodes.append(helper.make_node("Reshape", [rhs, shape_s_1_1_h], [rhs_4d]))
-        nodes.append(helper.make_node("Add", [lhs_4d, rhs_4d], [raw_name]))
-        dq_4d = qdq_u16(raw_name, trace_key, q_tag)
-        dq_2d = f"{raw_name}_dq_2d"
-        nodes.append(helper.make_node("Reshape", [dq_4d, shape_1_h], [dq_2d]))
-        return dq_2d
+        return b.residual_add_qdq(
+            lhs,
+            rhs,
+            raw_name,
+            q_tag,
+            out_qparams=u16_qparams(trace_key),
+            shape_4d=shape_s_1_1_h,
+            shape_2d=shape_1_h if S > 1 else None,
+        )
 
     # Graph inputs & outputs
     inputs = [
@@ -675,7 +617,7 @@ def export_lm_shard_w4a16(
             d3 = float_linear(f"l{l}_ffm3", f"{p}.mlp.down_proj.weight", f"l{l}_d", weight_scale=ws)
             nodes.append(helper.make_node("Reshape", [f"l{l}_r1", shape_1_1_h], [f"l{l}_r1_3"]))
             if ws != 1.0:
-                ws_c = add_const(f"l{l}_ws_{idx}", np.array(ws, dtype=np.float32))
+                ws_c = add_const(f"l{l}_ws_{b.idx}", np.array(ws, dtype=np.float32))
                 nodes.append(helper.make_node("Mul", [f"l{l}_r1_3", ws_c], [f"l{l}_r1_3s"]))
                 r1_add_in = f"l{l}_r1_3s"
                 last_layer_scale = ws
@@ -701,9 +643,9 @@ def export_lm_shard_w4a16(
 
     nodes.append(helper.make_node("Reshape", [cur, shape_1_1_h], ["x_out"]))
 
-    graph = helper.make_graph(nodes, f"{prefix}_l{layer_start}_{layer_end}_s{S}_w4a16", inputs, outputs, inits)
-    nodes.clear()
-    inits.clear()
+    graph = helper.make_graph(b.nodes, f"{prefix}_l{layer_start}_{layer_end}_s{S}_w4a16", inputs, outputs, b.inits)
+    b.nodes.clear()
+    b.inits.clear()
     model = helper.make_model(
         graph,
         opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],

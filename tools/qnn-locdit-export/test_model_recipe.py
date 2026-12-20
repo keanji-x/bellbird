@@ -90,6 +90,12 @@ def test_compilation_checks_every_input_against_export_receipt(tmp_path):
     expected["prefill"] = prefill_report(expected["onnx"])
     (tmp_path / "export-receipt.json").write_text(json.dumps(expected))
     assert compiler.check_export_receipt(tmp_path, jobs, lock["model_fp"]) == expected
+    missing_htp_ops = json.loads(json.dumps(expected))
+    missing_htp_ops["exporters"].pop("htp_ops.py")
+    (tmp_path / "export-receipt.json").write_text(json.dumps(missing_htp_ops))
+    with pytest.raises(ValueError, match="Incomplete export provenance"):
+        compiler.check_export_receipt(tmp_path, jobs, lock["model_fp"])
+    (tmp_path / "export-receipt.json").write_text(json.dumps(expected))
     with pytest.raises(ValueError, match="fingerprint"):
         compiler.check_export_receipt(tmp_path, jobs, "2" * 32)
     paths[-1].write_bytes(b"other experiment")

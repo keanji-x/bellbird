@@ -519,6 +519,8 @@ def _make_lm_epctx_onnx(
     elem_type: int = 1,
     dim_param: bytes | None = None,
     batch: int = 1,
+    kv_heads: int = 2,
+    head_dim: int = 128,
     metadata: dict[str, str] | None = None,
 ) -> bytes:
     attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
@@ -540,9 +542,9 @@ def _make_lm_epctx_onnx(
             dim2 += _pb_bytes(2, dim_param)
         dims_payload = (
             _pb_bytes(1, _pb_int(1, batch))
-            + _pb_bytes(1, _pb_int(1, 2))
+            + _pb_bytes(1, _pb_int(1, kv_heads & ((1 << 64) - 1)))
             + _pb_bytes(1, dim2)
-            + _pb_bytes(1, _pb_int(1, 128))
+            + _pb_bytes(1, _pb_int(1, head_dim & ((1 << 64) - 1)))
         )
         tensor_type = _pb_int(1, elem_type) + _pb_bytes(2, dims_payload)
         type_proto = _pb_bytes(1, tensor_type)
@@ -832,3 +834,271 @@ def test_stamp_onnx_metadata_round_trips(tmp_path: Path) -> None:
     meta = cho.inspect_onnx_ctx_file(ctx_path)
     assert meta.residual_layout == v
     assert meta.ep_sdk_versions == ("2.53.0",)
+
+
+def test_non_voxcpm_model_subgraphs_weight_sharing_and_kv_manifest(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    fp = "0123456789abcdef0123456789abcdef"
+    pf16_meta = {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+
+    (in_dir / "ming.lm.p0.onnx").write_bytes(b"lm-decode")
+    (in_dir / "ming.lm.p0.pf16.onnx").write_bytes(_make_minimal_onnx())
+    (in_dir / "ming.dit.onnx").write_bytes(b"dit")
+
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v79"], ["ming.lm.p0", "ming.dit"])
+    assert [(j.subgraph, j.kind, j.is_lm) for j in jobs] == [
+        ("ming.lm.p0", "lm_weight_shared", True),
+        ("ming.dit", "standalone", False),
+    ]
+    assert [p.name for p in jobs[0].outputs] == ["ming.lm.p0.ctx.onnx", "ming.lm.p0.pf16.ctx.onnx"]
+
+    # Non-VoxCPM LM subgraphs (both paired and standalone `.pf16`) are rejected on v69.
+    for sg in ("ming.lm.p0", "ming.lm.p0.pf16"):
+        with pytest.raises(ValueError, match="requires native W4A16"):
+            cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v69"], [sg])
+    # Stateless DiT graph stays accepted on v69.
+    dit_v69 = cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v69"], ["ming.dit"])
+    assert [(j.subgraph, j.kind, j.is_lm) for j in dit_v69] == [("ming.dit", "standalone", False)]
+
+    # 4D residual layout metadata is enforced on generic `.pf16.onnx` inputs.
+    with pytest.raises(ValueError, match="4D residual layout metadata"):
+        cho.validate_pf16_inputs(jobs)
+    (in_dir / "ming.lm.p0.pf16.onnx").write_bytes(_make_minimal_onnx(pf16_meta))
+    cho.validate_pf16_inputs(jobs)
+
+    # Migration + manifest accept arbitrary positive static [1, kv_heads, max_seq, head_dim].
+    (out_dir / "ming.lm.p0.ctx_qnn.bin").write_bytes(b"MING_BIN")
+    (out_dir / "ming.lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", kv_heads=8, head_dim=64
+        )
+    )
+    (out_dir / "ming.lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", kv_heads=8, head_dim=64
+        )
+    )
+    (out_dir / "ming.dit.ctx.onnx").write_bytes(
+        _make_epctx_onnx(1, "embedded", ep_sdk_version="v2.53.0.260801")
+    )
+
+    with pytest.raises(ValueError, match="requires native W4A16"):
+        cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v69"], ["ming.lm.p0"])
+
+    mig_jobs = cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v79"], ["ming.lm.p0", "ming.dit"])
+    assert [(j.subgraph, j.kind, j.is_lm) for j in mig_jobs] == [
+        ("ming.lm.p0", "lm_weight_shared", True),
+        ("ming.dit", "standalone", False),
+    ]
+    # QNN 2.53 `.pf16.ctx.onnx` without 4D metadata must fail.
+    with pytest.raises(ValueError, match="4D residual layout metadata"):
+        cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v79"], mig_jobs, fp)
+
+    (out_dir / "ming.lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "ming.lm.p0.ctx_qnn.bin",
+            1024,
+            ep_sdk_version="v2.53.0.260801",
+            kv_heads=8,
+            head_dim=64,
+            metadata=pf16_meta,
+        )
+    )
+    bundle = cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v79"], mig_jobs, fp)
+    assert bundle["compile_options"]["lm_max_seq"] == 1024
+    assert bundle["runtime_compat"]["qnn_sdk_version"] == "2.53.0"
+
+    # Zero or negative kv_heads / head_dim must fail closed.
+    for bad_kv, bad_hd in ((0, 64), (-2, 64), (8, 0), (8, -64)):
+        (out_dir / "ming.lm.p0.ctx.onnx").write_bytes(
+            _make_lm_epctx_onnx(
+                "ming.lm.p0.ctx_qnn.bin",
+                1024,
+                ep_sdk_version="v2.53.0.260801",
+                kv_heads=bad_kv,
+                head_dim=bad_hd,
+            )
+        )
+        with pytest.raises(ValueError, match="missing a valid static FLOAT k_in_0"):
+            cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v79"], mig_jobs, fp)
+
+    # Restore valid primary and verify equal max_seq with differing kv_heads or head_dim fails.
+    (out_dir / "ming.lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", kv_heads=8, head_dim=64
+        )
+    )
+    for bad_kv, bad_hd in ((4, 64), (8, 128)):
+        (out_dir / "ming.lm.p0.pf16.ctx.onnx").write_bytes(
+            _make_lm_epctx_onnx(
+                "ming.lm.p0.ctx_qnn.bin",
+                1024,
+                ep_sdk_version="v2.53.0.260801",
+                kv_heads=bad_kv,
+                head_dim=bad_hd,
+                metadata=pf16_meta,
+            )
+        )
+        with pytest.raises(ValueError, match="siblings disagree on LM static KV shape"):
+            cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v79"], mig_jobs, fp)
+
+    # Overlapping output ownership in either order must be rejected in compile & migration plans.
+    for pair in (["ming.lm.p0", "ming.lm.p0.pf16"], ["ming.lm.p0.pf16", "ming.lm.p0"]):
+        with pytest.raises(ValueError, match="Overlapping job output"):
+            cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v79"], pair)
+        with pytest.raises(ValueError, match="Overlapping job output"):
+            cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v79"], pair)
+
+    # Standalone generic KV graph (not named `.pf16` and no sibling) must still be rejected on v69.
+    (out_dir / "ming.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("embedded", 1024, ep_sdk_version="v2.53.0.260801", embed_mode=1, kv_heads=8, head_dim=64)
+    )
+    v69_jobs = cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v69"], ["ming.p0"])
+    with pytest.raises(ValueError, match="requires native W4A16"):
+        cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v69"], v69_jobs, fp)
+
+    # Generic standalone graph with malformed k_in_0 (zero heads, dynamic max_seq, non-FLOAT, wrong batch)
+    # MUST fail closed on both v79 and v69 instead of being silently treated as stateless.
+    for bad_bytes in (
+        _make_lm_epctx_onnx("embedded", 1024, ep_sdk_version="v2.53.0.260801", embed_mode=1, kv_heads=0, head_dim=64),
+        _make_lm_epctx_onnx("embedded", 1024, ep_sdk_version="v2.53.0.260801", embed_mode=1, dim_param=b"max_seq", kv_heads=8, head_dim=64),
+        _make_lm_epctx_onnx("embedded", 1024, ep_sdk_version="v2.53.0.260801", embed_mode=1, elem_type=10, kv_heads=8, head_dim=64),
+        _make_lm_epctx_onnx("embedded", 1024, ep_sdk_version="v2.53.0.260801", embed_mode=1, batch=4, kv_heads=8, head_dim=64),
+    ):
+        (out_dir / "ming.p0.ctx.onnx").write_bytes(bad_bytes)
+        v79_single = cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v79"], ["ming.p0"])
+        with pytest.raises(ValueError, match="missing a valid static FLOAT k_in_0"):
+            cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v79"], v79_single, fp)
+        v69_single = cho.plan_migration_jobs(out_dir, cho.HEXAGON_TARGETS["v69"], ["ming.p0"])
+        with pytest.raises(ValueError, match="requires native W4A16"):
+            cho.build_accel_bundle_manifest(out_dir, cho.HEXAGON_TARGETS["v69"], v69_single, fp)
+
+    # Cross-job B1/PF16/B4 logical sibling KV geometry check (B4 as separate migration job).
+    b4_dir = tmp_path / "b1_pf16_b4"
+    b4_dir.mkdir()
+    (b4_dir / "ming.lm.p0.ctx_qnn.bin").write_bytes(b"SHARED")
+    (b4_dir / "ming.lm.p0.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", batch=1, kv_heads=8, head_dim=64)
+    )
+    (b4_dir / "ming.lm.p0.pf16.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx(
+            "ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", batch=1, kv_heads=8, head_dim=64, metadata=pf16_meta
+        )
+    )
+    (b4_dir / "ming.lm.p0.b4.ctx.onnx").write_bytes(
+        _make_lm_epctx_onnx("ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", batch=4, kv_heads=8, head_dim=64)
+    )
+    b1_b4_jobs = cho.plan_migration_jobs(b4_dir, cho.HEXAGON_TARGETS["v79"], ["ming.lm.p0", "ming.lm.p0.b4"])
+    ok_bundle = cho.build_accel_bundle_manifest(b4_dir, cho.HEXAGON_TARGETS["v79"], b1_b4_jobs, fp)
+    assert ok_bundle["compile_options"]["lm_max_seq"] == 1024
+
+    for bad_kv, bad_hd in ((4, 64), (8, 128)):
+        (b4_dir / "ming.lm.p0.b4.ctx.onnx").write_bytes(
+            _make_lm_epctx_onnx(
+                "ming.lm.p0.ctx_qnn.bin", 1024, ep_sdk_version="v2.53.0.260801", batch=4, kv_heads=bad_kv, head_dim=bad_hd
+            )
+        )
+        with pytest.raises(ValueError, match="Logical subgraph 'ming.lm.p0' siblings disagree"):
+            cho.build_accel_bundle_manifest(b4_dir, cho.HEXAGON_TARGETS["v79"], b1_b4_jobs, fp)
+
+
+def test_protobuf_malformed_varint_and_k_in_0_shape_guards(tmp_path: Path) -> None:
+    # 1. Overflowing 10th-byte varint (bit 1 set on shift=63 -> exceeds uint64).
+    bad_varint = bytes([0x80] * 9 + [0x02])
+    with pytest.raises(ValueError, match="overflowing protobuf varint"):
+        cho._pb_read_varint(memoryview(bad_varint), 0, len(bad_varint))
+    cont_varint = bytes([0x80] * 9 + [0x80])
+    with pytest.raises(ValueError, match="overflowing protobuf varint"):
+        cho._pb_read_varint(memoryview(cont_varint), 0, len(cont_varint))
+
+    # 2. Repeated TensorShapeProto submessages forming 5D shape MUST NOT be treated as 4D.
+    shape_part1 = _pb_bytes(1, _pb_int(1, 1)) + _pb_bytes(1, _pb_int(1, 8))
+    shape_part2 = (
+        _pb_bytes(1, _pb_int(1, 1024))
+        + _pb_bytes(1, _pb_int(1, 64))
+        + _pb_bytes(1, _pb_int(1, 2))
+    )
+    tt_5d = _pb_int(1, 1) + _pb_bytes(2, shape_part1) + _pb_bytes(2, shape_part2)
+    vi_5d = _pb_bytes(1, b"k_in_0") + _pb_bytes(2, _pb_bytes(1, tt_5d))
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_5d), 0, len(vi_5d), 1) == (True, None)
+
+    # 3. Duplicate dim_value inside one Dimension MUST fail closed.
+    dup_dim = _pb_int(1, 8) + _pb_int(1, 16)
+    dims_dup = (
+        _pb_bytes(1, _pb_int(1, 1))
+        + _pb_bytes(1, dup_dim)
+        + _pb_bytes(1, _pb_int(1, 1024))
+        + _pb_bytes(1, _pb_int(1, 64))
+    )
+    tt_dup = _pb_int(1, 1) + _pb_bytes(2, dims_dup)
+    vi_dup = _pb_bytes(1, b"k_in_0") + _pb_bytes(2, _pb_bytes(1, tt_dup))
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_dup), 0, len(vi_dup), 1) == (True, None)
+
+    # 4. Repeated ValueInfoProto.type: 1+4 dims -> rejected as 5D; 2+2 dims -> valid 4D (and rejected on v69).
+    s_1 = _pb_bytes(1, _pb_int(1, 1))
+    s_4 = (
+        _pb_bytes(1, _pb_int(1, 8))
+        + _pb_bytes(1, _pb_int(1, 1024))
+        + _pb_bytes(1, _pb_int(1, 64))
+        + _pb_bytes(1, _pb_int(1, 2))
+    )
+    vi_type_5d = (
+        _pb_bytes(1, b"k_in_0")
+        + _pb_bytes(2, _pb_bytes(1, _pb_int(1, 1) + _pb_bytes(2, s_1)))
+        + _pb_bytes(2, _pb_bytes(1, _pb_bytes(2, s_4)))
+    )
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_type_5d), 0, len(vi_type_5d), 1) == (True, None)
+
+    s_2a = _pb_bytes(1, _pb_int(1, 1)) + _pb_bytes(1, _pb_int(1, 8))
+    s_2b = _pb_bytes(1, _pb_int(1, 1024)) + _pb_bytes(1, _pb_int(1, 64))
+    vi_type_4d = (
+        _pb_bytes(1, b"k_in_0")
+        + _pb_bytes(2, _pb_bytes(1, _pb_int(1, 1) + _pb_bytes(2, s_2a)))
+        + _pb_bytes(2, _pb_bytes(1, _pb_bytes(2, s_2b)))
+    )
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_type_4d), 0, len(vi_type_4d), 1) == (
+        True,
+        (8, 1024, 64),
+    )
+
+    # Repeated `type` 2+2 in a real `.ctx.onnx` MUST be recognized as KV-stateful and rejected on v69.
+    ep_node = (
+        _pb_bytes(4, b"EPContext")
+        + _pb_bytes(5, _pb_bytes(1, b"embed_mode") + _pb_int(3, 1))
+        + _pb_bytes(5, _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, b"embedded"))
+        + _pb_bytes(5, _pb_bytes(1, b"ep_sdk_version") + _pb_bytes(4, b"v2.53.0.260801"))
+    )
+    ctx_type_4d = tmp_path / "split_type.ctx.onnx"
+    ctx_type_4d.write_bytes(_pb_int(1, 10) + _pb_bytes(7, _pb_bytes(1, ep_node) + _pb_bytes(11, vi_type_4d)))
+    v69_split = cho.plan_migration_jobs(tmp_path, cho.HEXAGON_TARGETS["v69"], ["split_type"])
+    with pytest.raises(ValueError, match="requires native W4A16"):
+        cho.build_accel_bundle_manifest(tmp_path, cho.HEXAGON_TARGETS["v69"], v69_split, "a" * 32)
+
+    # 5. Repeated TypeProto.tensor_type (1+4 -> rejected as 5D) & conflicting elem_type.
+    vi_tt_5d = _pb_bytes(1, b"k_in_0") + _pb_bytes(
+        2,
+        _pb_bytes(1, _pb_int(1, 1) + _pb_bytes(2, s_1))
+        + _pb_bytes(1, _pb_bytes(2, s_4)),
+    )
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_tt_5d), 0, len(vi_tt_5d), 1) == (True, None)
+
+    vi_elem_conflict = (
+        _pb_bytes(1, b"k_in_0")
+        + _pb_bytes(2, _pb_bytes(1, _pb_int(1, 10) + _pb_bytes(2, s_2a)))
+        + _pb_bytes(2, _pb_bytes(1, _pb_int(1, 1) + _pb_bytes(2, s_2b)))
+    )
+    assert cho._pb_scan_value_info_for_k_in_0(memoryview(vi_elem_conflict), 0, len(vi_elem_conflict), 1) == (
+        True,
+        None,
+    )
+
+    # 6. Duplicate `k_in_0` ValueInfoProto in graph.input MUST fail closed (has_k_in_0=True, lm_kv_shape=None).
+    ctx_dup_k = tmp_path / "dup_k.ctx.onnx"
+    ctx_dup_k.write_bytes(
+        _pb_int(1, 10) + _pb_bytes(7, _pb_bytes(1, ep_node) + _pb_bytes(11, vi_type_4d) + _pb_bytes(11, vi_type_4d))
+    )
+    dup_meta = cho.inspect_onnx_ctx_file(ctx_dup_k)
+    assert dup_meta.has_k_in_0 is True and dup_meta.lm_kv_shape is None
