@@ -136,19 +136,24 @@ impl NpuScheduler {
         }
     }
 
-    /// Check whether `handle` may claim exclusive NPU ownership.
+    /// Atomically claim and clear an idle prior exclusive NPU owner so fast-path
+    /// `try_begin_lease_for_owner` cannot race in while the caller is parking `prev`.
     ///
     /// - If another owner holds an active inference lease, fails fast with [`TtsError::Internal`].
-    /// - If another owner exists and is idle (`active_leases == 0`), returns `Ok(Some(prev))` so
-    ///   the caller can park `prev` strictly outside the scheduler lock.
+    /// - If another owner exists and is idle (`active_leases == 0`), clears `owner = None` and
+    ///   returns `Ok(Some(prev))` so the caller can park `prev` strictly outside the lock.
     /// - If there is no other owner, returns `Ok(None)`.
-    pub fn claim_owner_if_idle(&self, handle: ModelHandle) -> Result<Option<ModelHandle>, TtsError> {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn take_idle_prior_owner(
+        &self,
+        handle: ModelHandle,
+    ) -> Result<Option<ModelHandle>, TtsError> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match s.owner {
             Some(other) if other != handle => {
                 if s.active_leases > 0 {
                     Err(Self::busy_error())
                 } else {
+                    s.owner = None;
                     Ok(Some(other))
                 }
             }

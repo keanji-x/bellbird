@@ -206,15 +206,21 @@ impl EngineRuntime {
     }
 
     /// Park any idle prior exclusive NPU owner (caller must hold `transition_lock`).
-    /// Returns `Ok(())` if the NPU is now free or already owned by `target`.
+    ///
+    /// Atomically clears ownership BEFORE calling `park_npu()` so fast-path `acquire_npu_lease`
+    /// cannot race in while the prior owner is tearing down its accelerator state.
     fn park_prior_owner_if_needed(&self, target: ModelHandle) -> Result<(), TtsError> {
-        if let Some(prev) = self.scheduler.claim_owner_if_idle(target)? {
+        if let Some(prev) = self.scheduler.take_idle_prior_owner(target)? {
             if let Ok(prev_model) = self.lookup_slot(prev) {
                 if prev_model.residency() != ResidencyState::Parked {
-                    prev_model.park_npu()?;
+                    if let Err(err) = prev_model.park_npu() {
+                        if prev_model.residency() == ResidencyState::Active {
+                            self.scheduler.commit_owner(prev);
+                        }
+                        return Err(err);
+                    }
                 }
             }
-            self.scheduler.clear_owner_if(prev)?;
         }
         Ok(())
     }
