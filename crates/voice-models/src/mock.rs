@@ -3,16 +3,25 @@
 //! Generates clean, pleasant 24kHz PCM syllable envelopes proportional to text length,
 //! voice identity, and speech_rate, with instantaneous `< 1ms` `CancelToken` responsiveness.
 
+use std::any::Any;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use voice_contract::{
     CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+};
+use voice_runtime::{
+    LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
 };
 
 use crate::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
 
 pub struct MockPipeline {
     voices: Vec<VoiceInfo>,
+    model_id: String,
+    npu_policy: NpuPolicy,
+    residency: AtomicU8,
 }
 
 impl Default for MockPipeline {
@@ -50,7 +59,31 @@ impl MockPipeline {
                     preview_text: "Across the quiet harbor, the first morning light touched the sails.".into(),
                 },
             ],
+            model_id: "mock_voice_v1".into(),
+            npu_policy: NpuPolicy::CoResident,
+            residency: AtomicU8::new(ResidencyState::Active as u8),
         }
+    }
+
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = model_id.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_npu_policy(mut self, policy: NpuPolicy) -> Self {
+        self.npu_policy = policy;
+        self
+    }
+
+    fn ensure_active(&self) -> Result<(), TtsError> {
+        if self.residency() == ResidencyState::Parked {
+            return Err(TtsError::Internal(
+                "mock model is parked; activate before synthesis".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn base_freq_for_voice(voice_id: &str) -> f32 {
@@ -79,6 +112,7 @@ impl VoicePipeline for MockPipeline {
         cancel: CancelToken,
         _thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.ensure_active()?;
         if !self.voices.iter().any(|v| v.voice_id == req.voice_id) {
             return Err(TtsError::UnknownVoice(req.voice_id));
         }
@@ -105,6 +139,7 @@ impl VoicePipeline for MockPipeline {
         cancel: CancelToken,
         _thermal: ThermalLevel,
     ) -> Result<Box<dyn BatchPcmStream>, TtsError> {
+        self.ensure_active()?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -137,6 +172,65 @@ impl VoicePipeline for MockPipeline {
             finished: false,
             cancel,
         }))
+    }
+}
+
+impl LoadedModel for MockPipeline {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn arch(&self) -> &str {
+        "mock"
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        self.npu_policy
+    }
+
+    fn residency(&self) -> ResidencyState {
+        match self.residency.load(Ordering::Acquire) {
+            0 => ResidencyState::Active,
+            1 => ResidencyState::Parked,
+            _ => ResidencyState::Unloaded,
+        }
+    }
+
+    fn memory_footprint(&self) -> MemoryFootprint {
+        MemoryFootprint::default()
+    }
+
+    fn park_npu(&self) -> Result<(), TtsError> {
+        self.residency
+            .store(ResidencyState::Parked as u8, Ordering::Release);
+        Ok(())
+    }
+
+    fn activate_npu(&self) -> Result<(), TtsError> {
+        self.residency
+            .store(ResidencyState::Active as u8, Ordering::Release);
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+/// [`ModelFactory`] creating [`MockPipeline`] instances for the `"mock"` architecture.
+pub struct MockModelFactory;
+
+impl ModelFactory for MockModelFactory {
+    fn supports_arch(&self, arch: &str) -> bool {
+        arch.trim().eq_ignore_ascii_case("mock")
+    }
+
+    fn load(&self, _req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
+        Ok(Arc::new(MockPipeline::new()))
     }
 }
 
@@ -252,5 +346,55 @@ impl PcmStream for MockPcmStream {
             bytes_written: (to_write * AUDIO_BYTES_PER_SAMPLE) as u32,
             is_final,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_pipeline_park_fails_fast_and_activate_recovers() {
+        let pipe = MockPipeline::new().with_npu_policy(NpuPolicy::ExclusiveNpu);
+        assert_eq!(pipe.residency(), ResidencyState::Active);
+        assert_eq!(pipe.npu_policy(), NpuPolicy::ExclusiveNpu);
+
+        pipe.park_npu().unwrap();
+        assert_eq!(pipe.residency(), ResidencyState::Parked);
+
+        let err = pipe.synthesize_stream(
+            SynthesisRequest {
+                text: "测试".into(),
+                voice_id: "zh_narrator_calm".into(),
+                speech_rate: 1.0,
+            },
+            CancelToken::new(),
+            ThermalLevel::None,
+        );
+        assert!(matches!(err, Err(TtsError::Internal(_))));
+
+        let berr = pipe.synthesize_batch_stream(
+            vec!["测试".into()],
+            "zh_narrator_calm".into(),
+            1.0,
+            None,
+            CancelToken::new(),
+            ThermalLevel::None,
+        );
+        assert!(matches!(berr, Err(TtsError::Internal(_))));
+
+        pipe.activate_npu().unwrap();
+        assert_eq!(pipe.residency(), ResidencyState::Active);
+        assert!(pipe
+            .synthesize_stream(
+                SynthesisRequest {
+                    text: "测试".into(),
+                    voice_id: "zh_narrator_calm".into(),
+                    speech_rate: 1.0,
+                },
+                CancelToken::new(),
+                ThermalLevel::None,
+            )
+            .is_ok());
     }
 }

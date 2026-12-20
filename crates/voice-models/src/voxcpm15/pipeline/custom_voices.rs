@@ -545,10 +545,7 @@ impl VoxCpm15Pipeline {
             return Err(TtsError::Cancelled);
         }
 
-        let container = {
-            let cur = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(&cur.borrow_owner().0)
-        };
+        let container = Arc::clone(&self.container);
         let t_enc = Instant::now();
         let _enc_guard = self.encode_gate.lock_cancellable(cancel)?;
         let encoder = AudioVaeEncoder::load(&container, dims)?;
@@ -672,10 +669,7 @@ impl VoxCpm15Pipeline {
             .map_err(|e| TtsError::Internal(format!("create voices dir failed: {e}")))?;
         *self.voices_dir.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
 
-        let model_fp = {
-            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-            guard.borrow_owner().0.model_fingerprint
-        };
+        let model_fp = self.container.model_fingerprint;
         load_builtin_anchors_into_cache(
             dir,
             &self.cache_dir,
@@ -780,10 +774,8 @@ impl VoxCpm15Pipeline {
         cancel: &CancelToken,
     ) -> Result<StoredVoiceMeta, TtsError> {
         let dims = &self.load_stats.dims;
-        let model_fp = {
-            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-            guard.borrow_owner().0.model_fingerprint
-        };
+        let _ = self.current_prepared()?;
+        let model_fp = self.container.model_fingerprint;
         let mut reused_cache_entry: Option<(String, u64)> = None;
         let meta = create_voice_from_style_impl(
             dims.is_v2,
@@ -824,7 +816,7 @@ impl VoxCpm15Pipeline {
                     std::time::Duration::from_millis(STYLE_ANCHOR_PERMIT_POLL_MS),
                     || {
                         let max_concurrent = {
-                            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+                            let guard = self.current_prepared()?;
                             let (_, _, health) = guard.borrow_owner();
                             if guard.borrow_dependent().execution_profile().offloads_lm()
                                 && (!health.is_poisoned() || self.npu_only)

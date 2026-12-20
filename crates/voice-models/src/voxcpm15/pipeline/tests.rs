@@ -1366,3 +1366,32 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
+    use super::VoxCpmModelFactory;
+    use voice_runtime::ModelFactory;
+
+    let factory = VoxCpmModelFactory::contract();
+    assert!(factory.supports_arch("voxcpm15"));
+    assert!(factory.supports_arch("voxcpm2"));
+    assert!(!factory.supports_arch("prosody_lm"));
+    assert!(!factory.supports_arch("mock"));
+
+    let parked_slot = std::sync::RwLock::new(None);
+    let shared = Arc::new(tiny_shared_cache());
+    let profile = DeviceProfile::probe();
+    let npu_reinit_attempts = std::sync::atomic::AtomicUsize::new(0);
+    let err = recover_prepared_resident(
+        &parked_slot,
+        false,
+        Path::new("."),
+        &AccelOffloadConfig::default(),
+        None,
+        &npu_reinit_attempts,
+        &profile,
+        &shared,
+        VocoderPrecision::Fp16,
+    );
+    assert!(matches!(err, Err(TtsError::Internal(_))));
+}

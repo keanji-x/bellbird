@@ -70,7 +70,7 @@ pub use local_modules::{
 };
 pub(crate) use local_modules::solve_cfm_euler_cfg_guarded;
 pub(crate) use pipeline::batch_alignment_segments;
-pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats};
+pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats, VoxCpmModelFactory};
 use shared_cache::hash_ref_audio_prefix;
 #[cfg(test)]
 pub(crate) use shared_cache::{MAX_STYLE_PROMPT_CACHE_ENTRIES, STYLE_PROMPT_KEY_SEP};

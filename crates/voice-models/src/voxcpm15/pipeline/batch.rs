@@ -82,6 +82,7 @@ impl VoxCpm15Pipeline {
             }
             Err(e) => return Err(e),
         };
+        let _ = self.current_prepared()?;
         let prepared = Arc::clone(&self.prepared);
         let cache_dir = self.cache_dir.clone();
         let shared = Arc::clone(&self.shared);
@@ -148,7 +149,17 @@ impl VoxCpm15Pipeline {
                     return;
                 }
 
-                let resident = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
+                let resident = match prepared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    Some(r) => Arc::clone(r),
+                    None => {
+                        let _ = send_batch_cancellable(
+                            &tx,
+                            BatchStreamItem::Error(Self::parked_error()),
+                            &cancel_worker,
+                        );
+                        return;
+                    }
+                };
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
                 let level = || ThermalLevel::from(status.load(Ordering::Acquire));

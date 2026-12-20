@@ -10,9 +10,7 @@ use voice_hal::{ClusterThreadPool, DeviceProfile, RepackCache};
 
 use super::super::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
 use super::super::{VoxCpm15Engine, VoxCpmSharedCache, VoxCpmVoicePrompt};
-use voice_runtime::accel::{
-    recover_resident_if_needed, AccelBackendHealth, AccelOffloadConfig, PerfHint,
-};
+use voice_runtime::accel::{AccelBackendHealth, AccelOffloadConfig, PerfHint};
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{self, enter, Phase};
 use voice_runtime::package::QttsContainer;
@@ -111,9 +109,10 @@ pub(super) const STYLE_ANCHOR_PERMIT_POLL_MS: u64 = 15;
 
 /// Recover a poisoned resident `PreparedVox` using either bounded Full-NPU re-initialization
 /// (for `npu_only` slim bundles) or clean `CpuOnly` fallback (for full hybrid bundles).
+/// Fails fast when the pipeline is currently parked (`None`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recover_prepared_resident(
-    prepared: &std::sync::RwLock<Arc<PreparedVox>>,
+    prepared: &std::sync::RwLock<Option<Arc<PreparedVox>>>,
     npu_only: bool,
     cache_dir: &Path,
     accel_cfg: &AccelOffloadConfig,
@@ -123,75 +122,85 @@ pub(super) fn recover_prepared_resident(
     shared: &Arc<VoxCpmSharedCache>,
     vocoder_precision: VocoderPrecision,
 ) -> Result<(Arc<PreparedVox>, bool), TtsError> {
-    recover_resident_if_needed(
-        prepared,
-        |cur| {
-            let (_, _, health) = cur.borrow_owner();
-            health.is_poisoned()
-                && (npu_only
-                    || cur.borrow_dependent().execution_profile().offloads_loc_dit())
-        },
-        |cur| {
-            let (container, repack, _) = cur.borrow_owner();
-            if npu_only {
-                let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
-                if attempt >= MAX_NPU_ONLY_REINITS {
-                    return Err(TtsError::InvalidModel(format!(
-                        "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
-                    )));
-                }
-                diagnostics::log(|| {
-                    format!(
-                        "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
-                        attempt + 1
-                    )
-                });
-                let fresh_bundle = resolve_voxcpm_accel_bundle(
-                    profile,
-                    cache_dir,
-                    container.model_fingerprint,
-                    true,
-                    cur.borrow_dependent().dims.dit_mean_mode,
-                    accel_cfg,
-                    staged_backends,
-                );
-                let fresh_health = Arc::clone(&fresh_bundle.health);
-                PreparedVox::try_new(
-                    (Arc::clone(container), Arc::clone(repack), fresh_health),
-                    |(model, cache, _)| {
-                        VoxCpm15Engine::load_with_bundle_and_precision(
-                            model,
-                            cache,
-                            profile.isa_tier,
-                            shared,
-                            &fresh_bundle,
-                            vocoder_precision,
-                        )
-                    },
+    let parked_err = || TtsError::Internal("VoxCPM model is parked; activate before synthesis".into());
+    let current = {
+        let guard = prepared.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(Arc::clone).ok_or_else(parked_err)?
+    };
+    let needs_recovery = |cur: &PreparedVox| {
+        let (_, _, health) = cur.borrow_owner();
+        health.is_poisoned()
+            && (npu_only || cur.borrow_dependent().execution_profile().offloads_loc_dit())
+    };
+    if !needs_recovery(&current) {
+        return Ok((current, true));
+    }
+    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    let cur = slot.as_ref().ok_or_else(parked_err)?;
+    if !needs_recovery(cur) {
+        return Ok((Arc::clone(cur), true));
+    }
+    let (container, repack, _) = cur.borrow_owner();
+    let recovered = if npu_only {
+        let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
+        if attempt >= MAX_NPU_ONLY_REINITS {
+            return Err(TtsError::InvalidModel(format!(
+                "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
+            )));
+        }
+        diagnostics::log(|| {
+            format!(
+                "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
+                attempt + 1
+            )
+        });
+        let fresh_bundle = resolve_voxcpm_accel_bundle(
+            profile,
+            cache_dir,
+            container.model_fingerprint,
+            true,
+            cur.borrow_dependent().dims.dit_mean_mode,
+            accel_cfg,
+            staged_backends,
+        );
+        let fresh_health = Arc::clone(&fresh_bundle.health);
+        PreparedVox::try_new(
+            (Arc::clone(container), Arc::clone(repack), fresh_health),
+            |(model, cache, _)| {
+                VoxCpm15Engine::load_with_bundle_and_precision(
+                    model,
+                    cache,
+                    profile.isa_tier,
+                    shared,
+                    &fresh_bundle,
+                    vocoder_precision,
                 )
-            } else {
-                diagnostics::log(|| {
-                    "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                        .into()
-                });
-                let cpu_bundle = VoxCpmHtpBundle::cpu_only();
-                let cpu_health = Arc::clone(&cpu_bundle.health);
-                PreparedVox::try_new(
-                    (Arc::clone(container), Arc::clone(repack), cpu_health),
-                    |(model, cache, _)| {
-                        VoxCpm15Engine::load_with_bundle_and_precision(
-                            model,
-                            cache,
-                            profile.isa_tier,
-                            shared,
-                            &cpu_bundle,
-                            vocoder_precision,
-                        )
-                    },
+            },
+        )?
+    } else {
+        diagnostics::log(|| {
+            "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                .into()
+        });
+        let cpu_bundle = VoxCpmHtpBundle::cpu_only();
+        let cpu_health = Arc::clone(&cpu_bundle.health);
+        PreparedVox::try_new(
+            (Arc::clone(container), Arc::clone(repack), cpu_health),
+            |(model, cache, _)| {
+                VoxCpm15Engine::load_with_bundle_and_precision(
+                    model,
+                    cache,
+                    profile.isa_tier,
+                    shared,
+                    &cpu_bundle,
+                    vocoder_precision,
                 )
-            }
-        },
-    )
+            },
+        )?
+    };
+    let fresh = Arc::new(recovered);
+    *slot = Some(Arc::clone(&fresh));
+    Ok((fresh, false))
 }
 
 /// Acquire a synthesis worker permit with bounded cancellable polling so tapping Save right

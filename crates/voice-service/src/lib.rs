@@ -8,23 +8,30 @@ pub mod prosody;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use voice_contract::{
     CancelToken, ChunkMeta, ModelSource, ProsodyControlIntent, SynthesisRequest, ThermalLevel,
     TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
+#[cfg(feature = "mock-backend")]
+use voice_models::mock::MockModelFactory;
 #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
 use voice_models::mock::MockPipeline;
-#[cfg(feature = "kleidiai-backend")]
-use voice_runtime::package::{ModelArch, QttsContainer};
-#[cfg(feature = "kleidiai-backend")]
-use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
+#[cfg(feature = "kleidiai-backend")]
+use voice_models::voxcpm15::{VoxCpm15Pipeline, VoxCpmModelFactory};
 use voice_models::VoicePipeline;
+use voice_prosody::ProsodyModelFactory;
+#[cfg(feature = "kleidiai-backend")]
+use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
+pub use voice_runtime::{
+    EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuPolicy,
+    ResidencyState,
+};
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
 pub struct StreamHandle {
@@ -49,15 +56,16 @@ enum OutputMode {
     Native,
 }
 
-struct EngineState {
+#[derive(Clone)]
+struct DefaultTtsBinding {
+    handle: ModelHandle,
     output: OutputMode,
-    profile: DeviceProfile,
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
     source: SourceKey,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SourceKey {
     Path(String),
     #[cfg(unix)]
@@ -111,19 +119,68 @@ impl SourceKey {
     }
 }
 
-static GLOBAL_ENGINE: OnceLock<EngineState> = OnceLock::new();
-static GLOBAL_THERMAL: OnceLock<Arc<AtomicU8>> = OnceLock::new();
+static GLOBAL_RUNTIME: OnceLock<EngineRuntime> = OnceLock::new();
+static DEFAULT_TTS_SLOT: RwLock<Option<DefaultTtsBinding>> = RwLock::new(None);
 static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static INIT_MUTEX: Mutex<()> = Mutex::new(());
 
-fn shared_thermal() -> Arc<AtomicU8> {
-    GLOBAL_THERMAL
-        .get_or_init(|| Arc::new(AtomicU8::new(ThermalLevel::None as u8)))
-        .clone()
+/// Return the process-wide multi-model [`EngineRuntime`].
+///
+/// Pre-registers factories enabled by Cargo features (`VoxCpmModelFactory` under
+/// `kleidiai-backend`, `MockModelFactory` under `mock-backend`, and `ProsodyModelFactory`
+/// unconditionally).
+pub fn runtime() -> &'static EngineRuntime {
+    GLOBAL_RUNTIME.get_or_init(|| {
+        let rt = EngineRuntime::new(DeviceProfile::probe());
+        #[cfg(feature = "kleidiai-backend")]
+        rt.register_factory(Arc::new(VoxCpmModelFactory::contract()));
+        #[cfg(feature = "mock-backend")]
+        rt.register_factory(Arc::new(MockModelFactory));
+        rt.register_factory(Arc::new(ProsodyModelFactory));
+        rt
+    })
 }
 
-fn check_source(engine: &EngineState, key: &SourceKey, output: OutputMode) -> Result<(), TtsError> {
-    if engine.source == *key && engine.output == output {
+/// Load a model into the global [`EngineRuntime`] via its `.qtts` package metadata.
+pub fn load_model(
+    source: &ModelSource,
+    cache_dir: &Path,
+    config: ModelLoadConfig,
+) -> Result<ModelHandle, TtsError> {
+    runtime().load_package(source, cache_dir, config)
+}
+
+/// Unload a model from the global [`EngineRuntime`], clearing the default TTS binding if matched.
+pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
+    runtime().unload(handle)?;
+    let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|b| b.handle == handle) {
+        *slot = None;
+    }
+    Ok(())
+}
+
+/// Park a loaded model's accelerator resources in the global [`EngineRuntime`].
+pub fn park_model(handle: ModelHandle) -> Result<(), TtsError> {
+    runtime().park(handle)
+}
+
+/// Activate a loaded model in the global [`EngineRuntime`].
+pub fn activate_model(handle: ModelHandle) -> Result<(), TtsError> {
+    runtime().activate(handle)
+}
+
+/// List snapshot metadata for all models currently loaded in the global [`EngineRuntime`].
+pub fn list_loaded_models() -> Vec<LoadedModelInfo> {
+    runtime().list_models()
+}
+
+fn check_source(
+    binding: &DefaultTtsBinding,
+    key: &SourceKey,
+    output: OutputMode,
+) -> Result<(), TtsError> {
+    if binding.source == *key && binding.output == output {
         Ok(())
     } else {
         Err(TtsError::AlreadyInitialized)
@@ -131,44 +188,81 @@ fn check_source(engine: &EngineState, key: &SourceKey, output: OutputMode) -> Re
 }
 
 /// API #1: Serialize cold initialization via `INIT_MUTEX` so concurrent first-time callers
-/// never duplicate 1.5 GB model loads, while sharing a persistent `GLOBAL_THERMAL` atomic
+/// never duplicate 1.5 GB model loads, while sharing the runtime's persistent thermal atomic
 /// that captures OS thermal notifications even before/during initialization.
 pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
     init_with_output(source, cache_dir, OutputMode::Contract)
 }
 
-fn init_with_output(source: ModelSource, cache_dir: String, output: OutputMode) -> Result<(), TtsError> {
+fn init_with_output(
+    source: ModelSource,
+    cache_dir: String,
+    output: OutputMode,
+) -> Result<(), TtsError> {
     let key = SourceKey::new(&source)?;
-    if let Some(engine) = GLOBAL_ENGINE.get() {
-        return check_source(engine, &key, output);
+    if let Some(binding) = DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return check_source(binding, &key, output);
     }
     let _init_guard = INIT_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(engine) = GLOBAL_ENGINE.get() {
-        return check_source(engine, &key, output);
+    if let Some(binding) = DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return check_source(binding, &key, output);
     }
-    let thermal = shared_thermal();
-    let profile = DeviceProfile::probe();
+
+    let rt = runtime();
+    let thermal = rt.thermal().clone();
+    let applied_voices_dir = GLOBAL_VOICES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
-    let pipeline: Arc<dyn VoicePipeline> = {
-        let _ = (source, cache_dir); // Mock accepts any ModelSource without requiring weights on disk
-        Arc::new(MockPipeline::new())
+    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
+        let cache_path = Path::new(&cache_dir);
+        let handle = rt.load_with_arch("mock", &source, cache_path, ModelLoadConfig::default())?;
+        let mock = match rt.get_typed::<MockPipeline>(handle) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = rt.unload(handle);
+                return Err(e);
+            }
+        };
+        if let Some(ref dir) = applied_voices_dir {
+            if let Err(e) = mock.set_voices_dir(dir) {
+                let _ = rt.unload(handle);
+                return Err(e);
+            }
+        }
+        (handle, mock as Arc<dyn VoicePipeline>)
     };
 
     #[cfg(feature = "kleidiai-backend")]
-    let pipeline: Arc<dyn VoicePipeline> = {
-        let cache_path = std::path::Path::new(&cache_dir);
+    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
+        let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
             ModelArch::VoxCpm15 => {
-                let vox = VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
+                let profile = rt.device_profile().clone();
+                let vox = VoxCpm15Pipeline::from_container(container, cache_path, profile)?
                     .with_thermal_status(thermal.clone());
-                Arc::new(match output {
+                let vox = Arc::new(match output {
                     OutputMode::Native => vox.with_native_output(),
                     OutputMode::Contract => vox,
-                })
+                });
+                if let Some(ref dir) = applied_voices_dir {
+                    vox.set_voices_dir(dir)?;
+                }
+                let handle = rt.register_loaded(Arc::clone(&vox) as Arc<dyn LoadedModel>)?;
+                (handle, vox as Arc<dyn VoicePipeline>)
             }
             ModelArch::ProsodyLm => {
                 return Err(TtsError::InvalidModel(
@@ -184,53 +278,48 @@ fn init_with_output(source: ModelSource, cache_dir: String, output: OutputMode) 
     };
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
-    let pipeline: Arc<dyn VoicePipeline> = {
-        let _ = (source, cache_dir);
-        Err(TtsError::InvalidModel(
+    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
+        let _ = (source, cache_dir, applied_voices_dir);
+        return Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
-        ))?
+        ));
     };
 
-    // Apply any voices_dir configured prior to init_engine so persisted characters load immediately.
-    let applied_voices_dir = GLOBAL_VOICES_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(ref dir) = applied_voices_dir {
-        pipeline.set_voices_dir(dir)?;
-    }
-
-    let engine = EngineState {
-        output,
-        profile,
-        pipeline,
-        thermal,
-        source: key,
-    };
-    if let Err(loser) = GLOBAL_ENGINE.set(engine) {
-        return check_source(current_engine()?, &loser.source, loser.output);
+    {
+        let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(DefaultTtsBinding {
+            handle,
+            output,
+            pipeline: Arc::clone(&pipeline),
+            thermal,
+            source: key,
+        });
     }
     // Close the init_engine vs concurrent set_voices_dir race: if another thread updated
-    // GLOBAL_VOICES_DIR between our snapshot above and GLOBAL_ENGINE.set, apply it now.
+    // GLOBAL_VOICES_DIR between our snapshot above and publishing DEFAULT_TTS_SLOT, apply it now.
     let latest_voices_dir = GLOBAL_VOICES_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     if latest_voices_dir != applied_voices_dir {
         if let Some(dir) = latest_voices_dir {
-            current_engine()?.pipeline.set_voices_dir(&dir)?;
+            pipeline.set_voices_dir(&dir)?;
         }
     }
     Ok(())
 }
 
-fn current_engine() -> Result<&'static EngineState, TtsError> {
-    GLOBAL_ENGINE.get().ok_or(TtsError::NotInitialized)
+fn current_engine() -> Result<DefaultTtsBinding, TtsError> {
+    DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(TtsError::NotInitialized)
 }
 
 /// Inspect discovered hardware profile (used by CLI bench & internal adaptive policy).
 pub fn device_profile() -> Result<DeviceProfile, TtsError> {
-    Ok(current_engine()?.profile.clone())
+    Ok(runtime().device_profile().clone())
 }
 
 /// API #2: List built-in curated voices (Single Source of Truth).
@@ -503,7 +592,7 @@ pub fn cancel(token: &CancelToken) {
 
 /// API #6: Forward OS thermal status (0=None .. 4=Critical) for automatic adaptation.
 pub fn notify_thermal_status(level: u8) {
-    shared_thermal().store(level, Ordering::Release);
+    runtime().set_thermal_level(level);
 }
 
 #[cfg(all(test, any(feature = "mock-backend", feature = "kleidiai-backend")))]
@@ -566,6 +655,38 @@ mod tests {
         assert_eq!(err, TtsError::Cancelled);
 
         notify_thermal_status(2);
+        assert_eq!(runtime().thermal().load(Ordering::Acquire), 2);
+        assert!(
+            list_loaded_models().iter().any(|m| m.arch == "mock"),
+            "initialized mock engine must be visible in EngineRuntime::list_models"
+        );
+    }
+
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[test]
+    fn multi_model_runtime_park_activate_and_unload_independent_handles() {
+        let m1 = Arc::new(
+            MockPipeline::new()
+                .with_model_id("svc_mock_1")
+                .with_npu_policy(NpuPolicy::CoResident),
+        );
+        let h1 = runtime().register_loaded(m1).expect("register m1");
+        assert!(list_loaded_models()
+            .iter()
+            .any(|m| m.handle == h1 && m.model_id == "svc_mock_1"));
+
+        park_model(h1).expect("park m1");
+        assert_eq!(
+            runtime().get_model(h1).unwrap().residency(),
+            ResidencyState::Parked
+        );
+        activate_model(h1).expect("activate m1");
+        assert_eq!(
+            runtime().get_model(h1).unwrap().residency(),
+            ResidencyState::Active
+        );
+        unload_model(h1).expect("unload m1");
+        assert!(runtime().get_model(h1).is_err());
     }
 
     #[cfg(feature = "kleidiai-backend")]
@@ -594,5 +715,6 @@ mod tests {
         cancel(&tok);
         assert!(tok.is_cancelled());
         notify_thermal_status(2);
+        assert_eq!(runtime().thermal().load(Ordering::Acquire), 2);
     }
 }

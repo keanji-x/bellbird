@@ -12,6 +12,7 @@ pub mod qwen3_q8;
 pub mod rules;
 pub mod schema;
 
+use std::any::Any;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -20,7 +21,10 @@ use voice_contract::{
     CancelToken, ModelSource, ProsodyDecision, ProsodyIntensity, ProsodyModelSummary, TtsError,
 };
 use voice_hal::DeviceProfile;
-use voice_runtime::package::QttsContainer;
+use voice_runtime::package::{ModelArch, QttsContainer};
+use voice_runtime::{
+    LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
+};
 
 use crate::bpe::ByteLevelBpeTokenizer;
 use crate::qwen3_q8::{ProsodyBackend, Qwen3Q8Backend};
@@ -193,6 +197,64 @@ impl ProsodyDirector for QttsProsodyDirector {
             role,
             intensity,
         )))
+    }
+}
+
+impl LoadedModel for QttsProsodyDirector {
+    fn model_id(&self) -> &str {
+        &self.summary.model_id
+    }
+
+    fn arch(&self) -> &str {
+        "prosody_lm"
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::CoResident
+    }
+
+    fn residency(&self) -> ResidencyState {
+        ResidencyState::Active
+    }
+
+    fn memory_footprint(&self) -> MemoryFootprint {
+        MemoryFootprint {
+            mmap_bytes: self.summary.file_size_bytes,
+            cpu_ram_bytes: 0,
+            npu_bytes: 0,
+        }
+    }
+
+    fn park_npu(&self) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    fn activate_npu(&self) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+/// [`ModelFactory`] loading `prosody_lm` / `prosody-lm` `.qtts` containers into
+/// [`QttsProsodyDirector`] instances.
+pub struct ProsodyModelFactory;
+
+impl ModelFactory for ProsodyModelFactory {
+    fn supports_arch(&self, arch: &str) -> bool {
+        matches!(ModelArch::from_arch_str(arch), ModelArch::ProsodyLm)
+    }
+
+    fn load(&self, req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
+        let cancel = AtomicBool::new(false);
+        let dir = QttsProsodyDirector::open(req.source, req.device, &cancel)?;
+        Ok(Arc::new(dir))
     }
 }
 
