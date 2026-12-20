@@ -4,8 +4,8 @@ use voice_contract::{CancelToken, TtsError};
 use voice_hal::RepackCache;
 use voice_nn::{gqa_attend_single, ComputeBackend, KvCache, LinearWeight, LongRopeTable};
 
-use crate::nn::linear_weight_from_qtts;
-use crate::qtts_format::QttsContainer;
+use voice_runtime::observation::{Op, Probe};
+use voice_runtime::package::QttsContainer;
 
 use super::{VoxCpm15Dims, PREFILL_CHUNK};
 
@@ -33,38 +33,31 @@ impl<'a> MiniCpmBlock<'a> {
             input_norm: container.tensor_f32_vec(&format!("{prefix}.input_layernorm.weight"))?,
             post_attn_norm: container
                 .tensor_f32_vec(&format!("{prefix}.post_attention_layernorm.weight"))?,
-            q_proj: linear_weight_from_qtts(
-                container,
+            q_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.self_attn.q_proj.weight"),
             )?,
-            k_proj: linear_weight_from_qtts(
-                container,
+            k_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.self_attn.k_proj.weight"),
             )?,
-            v_proj: linear_weight_from_qtts(
-                container,
+            v_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.self_attn.v_proj.weight"),
             )?,
-            o_proj: linear_weight_from_qtts(
-                container,
+            o_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.self_attn.o_proj.weight"),
             )?,
-            gate_proj: linear_weight_from_qtts(
-                container,
+            gate_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.mlp.gate_proj.weight"),
             )?,
-            up_proj: linear_weight_from_qtts(
-                container,
+            up_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.mlp.up_proj.weight"),
             )?,
-            down_proj: linear_weight_from_qtts(
-                container,
+            down_proj: container.load_linear_weight(
                 repack,
                 &format!("{prefix}.mlp.down_proj.weight"),
             )?,
@@ -73,7 +66,7 @@ impl<'a> MiniCpmBlock<'a> {
 }
 
 pub(super) struct MiniCpmBackbone<'a> {
-    pub(super) observed: Option<crate::observation::Op>,
+    pub(super) observed: Option<Op>,
     pub(super) layers: Vec<MiniCpmBlock<'a>>,
     pub(super) final_norm: Vec<f32>,
     pub(super) hidden_size: usize,
@@ -164,8 +157,8 @@ impl<'a> MiniCpmBackbone<'a> {
         };
         Ok(Self {
             observed: match prefix {
-                "base_lm" if dims.is_v2 => Some(crate::observation::Op::P0),
-                "residual_lm" if dims.is_v2 => Some(crate::observation::Op::Res),
+                "base_lm" if dims.is_v2 => Some(Op::P0),
+                "residual_lm" if dims.is_v2 => Some(Op::Res),
                 _ => None,
             },
             layers,
@@ -203,7 +196,6 @@ impl<'a> MiniCpmBackbone<'a> {
         let kv_dim = self.num_kv_heads * self.head_dim;
         let res_scale = self.residual_scale;
 
-        use crate::observation::{Op, Probe};
         let mut probe = self.observed.map(Probe::start);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             // Match the 0..14 shard exported by export_real_lm.py.

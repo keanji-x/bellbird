@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Stage {
+pub enum Stage {
     Frontend,
     AudioVae,
     LocDit,
@@ -26,7 +26,7 @@ impl Stage {
 
 /// Inclusive elapsed time. A send can block on a consumer, and separate
 /// worker threads can overlap. These durations must not be summed as wall time.
-pub(crate) struct StageTimer {
+pub struct StageTimer {
     stage: Stage,
     backend: &'static str,
     enabled: bool,
@@ -36,7 +36,7 @@ pub(crate) struct StageTimer {
 }
 
 impl StageTimer {
-    pub(crate) fn new(stage: Stage, backend: &'static str) -> Self {
+    pub fn new(stage: Stage, backend: &'static str) -> Self {
         Self {
             stage,
             backend,
@@ -47,7 +47,7 @@ impl StageTimer {
         }
     }
 
-    pub(crate) fn measure<T>(&mut self, run: impl FnOnce() -> T) -> T {
+    pub fn measure<T>(&mut self, run: impl FnOnce() -> T) -> T {
         if !self.enabled {
             return run();
         }

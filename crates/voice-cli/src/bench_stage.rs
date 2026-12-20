@@ -6,17 +6,16 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use voice_contract::{CancelToken, ModelSource, AUDIO_SAMPLE_RATE};
 use voice_hal::{dsp::SonicTimeScaler, ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::qtts_format::{ModelArch, QttsContainer};
-use voice_models::runtime::decoder::{AudioVaeStage, StreamingDecoder};
-use voice_models::runtime::subgraph::{
-    resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PatchSolveInput, PerfHint,
-};
-use voice_models::runtime::VocoderPrecision;
 use voice_models::text_frontend::split_sentences;
+use voice_models::voxcpm15::accel::{resolve_voxcpm_htp_bundle, PatchSolveInput};
 use voice_models::voxcpm15::{
-    fill_deterministic_gaussian, AudioVaeDecoder, StreamingResampler, VoxCpm15Dims,
+    fill_deterministic_gaussian, AudioVaeDecoder, AudioVaeStage, StreamingResampler, VoxCpm15Dims,
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
+use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
+use voice_runtime::decoder::StreamingDecoder;
+use voice_runtime::package::{ModelArch, QttsContainer};
+use voice_runtime::VocoderPrecision;
 
 pub const USAGE: &str = "voice-cli bench-stage --stage frontend|vox-ar|locdit|audiovae|resample|sonic (only `locdit` supports accelerator offload; frontend, vox-ar, audiovae, resample, sonic are CPU-only) [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR (locdit only)] [--graph-dir DIR (locdit only)] [--accel-policy auto|cpu|hybrid|hybrid-b4|full (locdit only; CPU-only stages accept only `cpu`)] [--accel-perf burst|sustained|balanced|eco (locdit only)] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

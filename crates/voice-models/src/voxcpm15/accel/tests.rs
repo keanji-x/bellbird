@@ -1,8 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use super::plugin::{LmSessionGate, LmSessionPermit};
 use super::*;
 use voice_hal::{ClusterRole, DeviceProfile, IsaFeatures, NpuCapability};
+use voice_runtime::accel::{
+    parse_android_staged_manifest, read_bundle_manifest_lm_max_seq,
+    read_bundle_manifest_subgraphs, recover_resident_if_needed, select_execution_profile,
+    AccelOffloadConfig, AccelPolicy, AccelTarget, ACCEL_STAGED_MANIFEST_FILENAME,
+};
 
 struct MockSolver {
     emit_nan: bool,
@@ -2622,6 +2628,41 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
     assert!(
         !open_log.exists(),
         "voice_accel_open_v3 must not be called when manifest omits required locdit.b1"
+    );
+
+    // 1b. Present-but-invalid manifest (e.g. path-traversal subgraph ID or malformed JSON)
+    //     MUST fail closed BEFORE calling voice_accel_open_v3 (never treated as absent!).
+    for invalid_manifest in [
+        r#"{"schema_version":1,"subgraphs":["../outside"]}"#,
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","../escape"]}"#,
+        r#"{"schema_version":1,"subgraphs":[]}"#,
+        r#"{not valid json"#,
+    ] {
+        std::fs::write(backend_dir.join("accel_bundle_manifest.json"), invalid_manifest).unwrap();
+        for policy in [
+            AccelPolicy::Auto,
+            AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            },
+            AccelPolicy::FullAccel,
+        ] {
+            let b = resolve_voxcpm_accel_bundle(
+                &profile,
+                &outer_cache,
+                fp,
+                true,
+                false,
+                &make_cfg(policy),
+                None,
+            );
+            assert_eq!(b.profile, ExecutionProfile::CpuOnly);
+            assert!(b.loc_dit_b1.is_none());
+        }
+    }
+    assert!(
+        !open_log.exists(),
+        "voice_accel_open_v3 must not be called when accel_bundle_manifest.json is present but invalid"
     );
 
     // 2. Manifest declaring B1 + B4 subgraphs with plugin `max_batch == 1`:

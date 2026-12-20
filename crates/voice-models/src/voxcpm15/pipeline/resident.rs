@@ -8,13 +8,15 @@ use std::time::Instant;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterThreadPool, DeviceProfile, RepackCache};
 
+use super::super::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
 use super::super::{VoxCpm15Engine, VoxCpmSharedCache, VoxCpmVoicePrompt};
-use crate::observation::{self, enter, Phase};
-use crate::qtts_format::QttsContainer;
-use crate::runtime::subgraph::{
-    resolve_voxcpm_accel_bundle, AccelBackendHealth, AccelOffloadConfig, PerfHint, VoxCpmHtpBundle,
+use voice_runtime::accel::{
+    recover_resident_if_needed, AccelBackendHealth, AccelOffloadConfig, PerfHint,
 };
-use crate::runtime::VocoderPrecision;
+use voice_runtime::diagnostics;
+use voice_runtime::observation::{self, enter, Phase};
+use voice_runtime::package::QttsContainer;
+use voice_runtime::VocoderPrecision;
 
 const BUILTIN_ANCHOR_WAIT_POLL_MS: u64 = 10;
 
@@ -121,7 +123,7 @@ pub(super) fn recover_prepared_resident(
     shared: &Arc<VoxCpmSharedCache>,
     vocoder_precision: VocoderPrecision,
 ) -> Result<(Arc<PreparedVox>, bool), TtsError> {
-    crate::runtime::subgraph::recover_resident_if_needed(
+    recover_resident_if_needed(
         prepared,
         |cur| {
             let (_, _, health) = cur.borrow_owner();
@@ -138,7 +140,7 @@ pub(super) fn recover_prepared_resident(
                         "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
                     )));
                 }
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
                         attempt + 1
@@ -168,7 +170,7 @@ pub(super) fn recover_prepared_resident(
                     },
                 )
             } else {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
                         .into()
                 });

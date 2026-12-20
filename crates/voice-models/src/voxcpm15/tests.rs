@@ -1,6 +1,6 @@
 use super::*;
-use crate::nn::FloatWeightView;
 use voice_hal::quant::QuantDType;
+use voice_nn::FloatWeightView;
 
 #[test]
 fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
@@ -1075,4 +1075,65 @@ fn assess_anchor_waveform_health_detects_whisper_clipping_buzz_nonfinite_and_hea
 
     // Penalty ranking prefers mild whisper over heavy buzz/clipping for fail-open selection.
     assert!(h_whisper.penalty_score() < h_buzz.penalty_score());
+}
+
+#[test]
+fn cancellation_does_not_poison_cpu_probes() {
+    use voice_contract::{CancelToken, TtsError};
+    use voice_runtime::observation::{Observation, Op, Probe};
+    let obs = Observation::default();
+    let _scope = obs.attach();
+    obs.update(|s| s.catalog.cpu(&[Op::Enc, Op::Dit]));
+    Probe::start(Op::Enc).record_error(&TtsError::Cancelled);
+    let result = solve_cfm_euler_cfg(
+        1,
+        1,
+        &[0.],
+        1,
+        2.,
+        false,
+        &mut [0.; 2],
+        &mut [0.],
+        &CancelToken::new(),
+        |_, _, _, _| Err(TtsError::Cancelled),
+    );
+    assert!(matches!(result, Err(TtsError::Cancelled)));
+    obs.update(|s| {
+        for op in [Op::Enc, Op::Dit] {
+            let m = s.metrics[op as usize];
+            assert!(!m.failed);
+            assert_eq!(m.calls, 0);
+        }
+    });
+    Probe::start(Op::Enc).record_error(&TtsError::Internal("fault".into()));
+    obs.update(|s| assert!(s.metrics[Op::Enc as usize].failed));
+}
+
+#[test]
+fn distinguish_velocity_failure_from_euler_overflow() {
+    use voice_runtime::observation::{Observation, Op};
+    for (velocity, graph, latent) in [(f32::NAN, 1, 0), (f32::MAX, 0, 1)] {
+        let obs = Observation::default();
+        let _scope = obs.attach();
+        let result = solve_cfm_euler_cfg(
+            1,
+            1,
+            &[0.],
+            1,
+            2.,
+            false,
+            &mut [0.; 2],
+            &mut [0.],
+            &voice_contract::CancelToken::new(),
+            |_, _, _, out| {
+                out.copy_from_slice(&[velocity, 0.]);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        obs.update(|s| {
+            assert_eq!(s.metrics[Op::Dit as usize].bad, graph);
+            assert_eq!(s.latent_bad, latent);
+        });
+    }
 }

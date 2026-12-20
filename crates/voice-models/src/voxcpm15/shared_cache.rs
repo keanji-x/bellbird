@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use voice_contract::TtsError;
 
 use super::tokenizer::VoxCpmTokenizer;
-use crate::qtts_format::QttsContainer;
+use voice_runtime::package::QttsContainer;
 
 /// Acoustic voice-locking prompt (`prompt_text` + exact aligned latent patches `[P_ref][patch_size * feat_dim]`).
 /// Conditioned via `feat_encoder` (`LocEnc`) — requires ZERO AudioVAE encoder weights and locks

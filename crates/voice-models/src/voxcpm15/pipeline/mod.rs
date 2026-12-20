@@ -36,24 +36,27 @@ pub(crate) use pause_policy::{effective_pause_scale_rate, select_sentence_contro
 use resident::{
     ensure_prompt_embeds_cached, recover_prepared_resident, BuiltinAnchorGate, PreparedVox,
 };
+use super::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
+use super::audio_vae::AudioVaeStage;
 use super::audio_vae_encoder::AudioVaeEncoder;
 use super::voice_cache::save_vcache;
 use super::{
     prompt_cache_key, StreamingResampler, VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig,
     VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
 };
-use crate::observation::{self, enter, Phase};
-use crate::qtts_format::QttsContainer;
-use crate::runtime::decoder::{AudioVaeStage, DecoderFactory, DecoderSession};
-use crate::runtime::profile::{Stage, StageTimer};
-use crate::runtime::stream::{
+use voice_runtime::accel::{
+    parse_android_staged_manifest, AccelOffloadConfig, AccelPolicy, PerfHint,
+};
+use voice_runtime::decoder::{DecoderFactory, DecoderSession};
+use voice_runtime::diagnostics;
+use voice_runtime::observation::{self, enter, Phase};
+use voice_runtime::package::QttsContainer;
+use voice_runtime::profile::{Stage, StageTimer};
+use voice_runtime::stream::{
     StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY,
 };
-use crate::runtime::subgraph::{
-    parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelOffloadConfig, AccelPolicy,
-    PerfHint, VoxCpmHtpBundle,
-};
-use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
+use voice_runtime::thermal;
+use voice_runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
 use crate::text_frontend::{split_with_ranges_budget, ChunkBudget};
 use crate::voice_store::{
     is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_builtin_anchor_wav, now_epoch_ms,
@@ -501,7 +504,7 @@ impl VoxCpm15Pipeline {
             }
         }
         let anchor_ms = t_anchor.elapsed().as_secs_f64() * 1000.0;
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "stage=builtin_anchor_locked voice={} patches={} stopped={stopped} persisted={persisted} ms={anchor_ms:.1}",
                 voice.voice_id,
@@ -738,9 +741,9 @@ impl VoxCpm15Pipeline {
                         // With LocDiT/LocEnc offloaded to HTP NPU, CPU only runs memory-bound LM
                         // layers; cap to the HAL bandwidth sweet spot (<=4 Perf cores) for cool
                         // sustained audiobook playback.
-                        crate::runtime::thermal::select_ar_threads_for_batch(&profile, lvl, 2)
+                        thermal::select_ar_threads_for_batch(&profile, lvl, 2)
                     } else {
-                        crate::runtime::thermal::select_thermal_threads(&profile, lvl).0
+                        thermal::select_thermal_threads(&profile, lvl).0
                     }
                 };
                 let ar_threads = select_ar(level());
@@ -766,7 +769,7 @@ impl VoxCpm15Pipeline {
                     ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores)
                 } else {
                     let (_, voc_threads) =
-                        crate::runtime::thermal::select_thermal_threads(&profile, level());
+                        thermal::select_thermal_threads(&profile, level());
                     ClusterThreadPool::for_role(
                         &profile,
                         ClusterRole::VocoderAsync,
@@ -777,7 +780,7 @@ impl VoxCpm15Pipeline {
                 let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
                 let sentences = StageTimer::new(Stage::Frontend, "cpu")
                     .measure(|| split_with_ranges_budget(&text, chunk_budget));
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "stage=vox sentences={} budget={chunk_budget:?} reused={reused} bind_us={bind_us}",
                         sentences.len()
@@ -1072,7 +1075,7 @@ impl VoxCpm15Pipeline {
                                         }
                                     }
                                     if !htp_offloaded {
-                                        crate::runtime::thermal::refresh_vocoder_pool(
+                                        thermal::refresh_vocoder_pool(
                                             &mut voc_pool,
                                             profile_ref,
                                             level(),

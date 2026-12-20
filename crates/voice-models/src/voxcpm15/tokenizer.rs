@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use serde::Deserialize;
 use voice_contract::TtsError;
 
-use crate::qtts_format::QttsContainer;
+use voice_runtime::package::QttsContainer;
 
 use super::VOXCPM15_AUDIO_START_TOKEN;
 

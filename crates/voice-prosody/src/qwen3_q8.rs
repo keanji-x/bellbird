@@ -17,7 +17,7 @@ use voice_contract::{CancelToken, TtsError};
 use voice_hal::ops::Q8LhsScratch;
 use voice_hal::quant::{bf16_from_f32, CanonicalQ8G32View};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::qtts_format::QttsContainer;
+use voice_runtime::package::QttsContainer;
 use voice_nn::attention::{axpy_128_bf16, axpy_128_f32, dot_128_bf16, dot_128_f32};
 use voice_nn::{ComputeBackend, CpuBackend, EmbeddingTable, HeadMajorBf16Kv, RopeTable};
 

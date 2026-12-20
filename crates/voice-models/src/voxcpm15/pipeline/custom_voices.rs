@@ -24,10 +24,12 @@ use super::super::{
     VOXCPM2_REF_PREFIX_MAX_PATCHES,
 };
 use super::VoxCpm15Pipeline;
-use crate::qtts_format::QttsContainer;
+use voice_runtime::accel::PerfHint;
+use voice_runtime::diagnostics;
+use voice_runtime::package::QttsContainer;
+use voice_runtime::stream::WorkerPermit;
+use voice_runtime::thermal;
 use crate::ref_audio::preprocess_reference_pcm16;
-use crate::runtime::stream::WorkerPermit;
-use crate::runtime::subgraph::PerfHint;
 use crate::voice_store::{
     decode_external_anchor_wav, default_preview_text_for_lang, delete_anchor_wav,
     encode_shareable_anchor_wav, generate_custom_voice_id, is_supported_anchor_sample_rate,
@@ -369,7 +371,7 @@ where
         .insert(voice_id, digest);
     customs.push(meta.clone());
 
-    crate::diagnostics::log(|| {
+    diagnostics::log(|| {
         format!(
             "stage=voice_design_anchor voice={} patches={patch_count}",
             meta.voice_id
@@ -430,7 +432,7 @@ pub(super) fn load_builtin_anchors_into_cache(
             );
         }
         loaded_count += 1;
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "stage=builtin_anchor_loaded voice={} patches={patch_count} reused={already_same}",
                 voice.voice_id
@@ -567,7 +569,7 @@ impl VoxCpm15Pipeline {
             ));
         }
         canonicalize_patches_f16(&mut patches);
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "stage=voice_enroll origin={origin:?} patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} enc_ms={:.1}",
                 patches.len(),
@@ -860,9 +862,9 @@ impl VoxCpm15Pipeline {
                 let ar_threads = if lm_offloaded {
                     1
                 } else if htp_offloaded {
-                    crate::runtime::thermal::select_ar_threads_for_batch(&self.profile, lvl, 2)
+                    thermal::select_ar_threads_for_batch(&self.profile, lvl, 2)
                 } else {
-                    crate::runtime::thermal::select_thermal_threads(&self.profile, lvl).0
+                    thermal::select_thermal_threads(&self.profile, lvl).0
                 };
                 let ar_pool = ClusterThreadPool::for_role(
                     &self.profile,

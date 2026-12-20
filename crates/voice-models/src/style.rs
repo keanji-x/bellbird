@@ -4,8 +4,7 @@
 //! `[103, ref_audio, 104, control_tokens...]` reference-isolated KV prefix cache
 //! with zero additional warm prefill latency and zero WSOLA audio stretching.
 
-/// Maximum character count accepted for a sanitized style/pace control instruction.
-pub const MAX_CONTROL_PROMPT_CHARS: usize = 64;
+pub use voice_runtime::{sanitize_control_prompt, MAX_CONTROL_PROMPT_CHARS};
 
 /// Hard upper bound on tokenized `({control})` prefix tokens (including enclosing parentheses)
 /// for cold-start Voice Design and `KV >= 512` / CPU paths. Fits a full 64-char CJK prompt.
@@ -70,55 +69,6 @@ pub fn builtin_style_presets() -> &'static [StylePreset] {
 /// Look up a built-in style preset by stable `id`.
 pub fn find_builtin_style_preset(id: &str) -> Option<&'static StylePreset> {
     BUILTIN_STYLE_PRESETS.iter().find(|p| p.id == id)
-}
-
-/// Sanitize a caller-provided style/pace control instruction.
-///
-/// - Strips ASCII/CJK parentheses (`(`, `)`, `（`, `）`), special-token delimiters (`<`, `>`, `|`),
-///   and control/newline characters so user input can never break `({control})text` framing or
-///   mimic tokenizer control tags.
-/// - Collapses runs of Unicode whitespace (including NBSP `\u{00A0}`) into a single ASCII space
-///   and trims ends.
-/// - Caps length to [`MAX_CONTROL_PROMPT_CHARS`] Unicode scalar characters.
-/// - Returns `None` when the sanitized result is empty (equivalent to neutral reading).
-pub fn sanitize_control_prompt(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len().min(MAX_CONTROL_PROMPT_CHARS * 3));
-    let mut chars_written = 0usize;
-    let mut pending_space = false;
-
-    for ch in raw.chars() {
-        if matches!(ch, '(' | ')' | '（' | '）' | '<' | '>' | '|') || ch.is_control() {
-            if chars_written > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if chars_written > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            if chars_written + 1 >= MAX_CONTROL_PROMPT_CHARS {
-                break;
-            }
-            out.push(' ');
-            chars_written += 1;
-            pending_space = false;
-        }
-        if chars_written >= MAX_CONTROL_PROMPT_CHARS {
-            break;
-        }
-        out.push(ch);
-        chars_written += 1;
-    }
-
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
 }
 
 /// Format a raw style instruction into VoxCPM2's canonical `({control})` prefix tag.

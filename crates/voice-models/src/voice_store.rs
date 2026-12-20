@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use voice_contract::{TtsError, VoiceInfo};
 
-use crate::qtts_format::{crc32_ieee, Sha256};
+use voice_runtime::package::{crc32_ieee, Sha256};
 
 /// Binary chunk version for the trailing `bban` RIFF chunk header.
 pub const BBAN_VERSION: u16 = 1;

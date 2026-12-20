@@ -3,13 +3,8 @@
 //! - `mock`: Zero-weight mock pipeline for host/integration testing without quantized weights.
 //! - `voxcpm15`: VoxCPM 1.5 / VoxCPM2 end-to-end streaming neural TTS pipeline.
 
-mod diagnostics;
 pub mod mock;
-pub(crate) mod nn;
-pub mod observation;
-pub mod qtts_format;
 pub mod ref_audio;
-pub mod runtime;
 pub mod style;
 pub mod text_frontend;
 pub mod voice_store;
@@ -19,46 +14,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use voice_contract::{
-    CancelToken, ChunkMeta, ProsodyControlIntent, ProsodyResolver, SynthesisRequest, ThermalLevel,
-    TtsError, VoiceInfo,
+    CancelToken, ProsodyControlIntent, ProsodyResolver, SynthesisRequest, ThermalLevel, TtsError,
+    VoiceInfo,
 };
 
-/// Pull-mode PCM stream returned by any Voice pipeline.
-pub trait PcmStream: Send {
-    fn observation(&self) -> Option<&observation::Observation> {
-        None
-    }
-
-    /// Configure a queued stream before its first read. On-demand sources have no queue.
-    fn configure_buffering(&mut self, _: runtime::buffering::Buffering) -> Result<(), TtsError> {
-        Ok(())
-    }
-
-    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError>;
-}
-
-/// Metadata for one pulled PCM chunk from a batched multi-sentence stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatchChunkMeta {
-    /// Number of valid PCM16 bytes written into caller's buffer (even, 2 bytes per sample).
-    pub bytes_written: u32,
-    /// Zero-based index into the caller-supplied sentence list for this chunk.
-    pub sentence_index: u32,
-    /// True if this chunk completes `sentence_index`.
-    pub sentence_done: bool,
-    /// True if this chunk completes the entire batch stream (or stream was cancelled cleanly).
-    pub is_final: bool,
-}
-
-/// Pull-mode multi-sentence PCM stream returned by batched pipelines (e.g. VoxCPM2 Hybrid B=4).
-///
-/// Guarantees a single `read_pcm_into` call never mixes audio from two different sentences.
-pub trait BatchPcmStream: Send {
-    /// Remaining playable wall time. Explicit fixed-width users omit this feedback.
-    fn report_runway(&mut self, _seconds: f64) {}
-
-    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<BatchChunkMeta>, TtsError>;
-}
+pub use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 
 /// Model-agnostic Voice synthesis pipeline trait.
 pub trait VoicePipeline: Send + Sync {

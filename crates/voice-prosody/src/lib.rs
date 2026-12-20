@@ -20,7 +20,7 @@ use voice_contract::{
     CancelToken, ModelSource, ProsodyDecision, ProsodyIntensity, ProsodyModelSummary, TtsError,
 };
 use voice_hal::DeviceProfile;
-use voice_models::qtts_format::QttsContainer;
+use voice_runtime::package::QttsContainer;
 
 use crate::bpe::ByteLevelBpeTokenizer;
 use crate::qwen3_q8::{ProsodyBackend, Qwen3Q8Backend};
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn schema_and_descriptor_reject_invalid_dims_missing_neutral_and_bad_tensors() {
         use voice_hal::quant::QuantDType;
-        use voice_models::qtts_format::{QttsMetadata, QttsTensorEntry, TensorModule};
+        use voice_runtime::package::{QttsMetadata, QttsTensorEntry, TensorModule};
 
         let make_meta = |prosody_json: serde_json::Value| QttsMetadata {
             model_arch: "prosody_lm".into(),

@@ -19,16 +19,16 @@ use voice_contract::{
 };
 use voice_engine::prosody as svc_prosody;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::qtts_format::QttsContainer;
-use voice_models::runtime::subgraph::{
-    resolve_voxcpm_accel_bundle, AccelOffloadConfig, AccelPolicy, PerfHint,
-};
-use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
+use voice_models::voxcpm15::accel::resolve_voxcpm_accel_bundle;
 use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
     VoxCpmVoicePrompt,
 };
 use voice_models::VoicePipeline;
+use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
+use voice_runtime::package::QttsContainer;
+use voice_runtime::stream::PcmStream;
+use voice_runtime::{ModelLoadConfig, VocoderPrecision};
 
 struct TrackSpec {
     id: String,
@@ -100,7 +100,7 @@ fn flag_str(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
-fn collect_stream_pcm_i16(mut stream: Box<dyn voice_models::PcmStream>) -> Vec<i16> {
+fn collect_stream_pcm_i16(mut stream: Box<dyn PcmStream>) -> Vec<i16> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 9600];
     while let Some(meta) = stream.read_pcm_into(&mut buf).expect("read_pcm_into") {

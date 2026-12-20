@@ -890,7 +890,7 @@ pub unsafe extern "C" fn bellbird_stream_enable_audiobook(
     let Some(stream) = handle.as_mut() else {
         return VoiceStatus::ErrInvalidArg;
     };
-    let config = voice_models::runtime::buffering::Buffering::audiobook();
+    let config = voice_runtime::buffering::Buffering::audiobook();
     match stream.inner.configure_buffering(config) {
         Ok(()) => VoiceStatus::Ok,
         Err(e) => map_err(e),
@@ -1305,7 +1305,7 @@ pub unsafe extern "C" fn bellbird_observation(
     let out = std::slice::from_raw_parts_mut(output, capacity);
     match handle.as_ref() {
         Some(h) => h.inner.observation().map_or(0, |o| o.encode(out)),
-        None => voice_models::observation::Observation::engine(out),
+        None => voice_runtime::observation::Observation::engine(out),
     }
 }
 
@@ -1317,7 +1317,7 @@ pub unsafe extern "C" fn bellbird_install_breadcrumb(fd: i32) -> i64 {
     use std::os::fd::BorrowedFd;
     if fd < 0 { return -1; }
     BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok()
-        .and_then(|owned| voice_models::observation::install(&owned.into()))
+        .and_then(|owned| voice_runtime::observation::install(&owned.into()))
         .map_or(-1, |v| v as i64)
 }
 
@@ -1342,10 +1342,10 @@ mod tests {
     #[test]
     fn audiobook_adapter_checks_handle_and_propagates_stream_rejection() {
         struct Started;
-        impl voice_models::PcmStream for Started {
+        impl voice_runtime::stream::PcmStream for Started {
             fn configure_buffering(
                 &mut self,
-                _: voice_models::runtime::buffering::Buffering,
+                _: voice_runtime::buffering::Buffering,
             ) -> Result<(), TtsError> {
                 Err(TtsError::InvalidArgument("already reading".into()))
             }
@@ -1404,7 +1404,7 @@ mod tests {
     #[test]
     fn ffi_propagates_stream_failure_and_clears_metadata() {
         struct Failed;
-        impl voice_models::PcmStream for Failed {
+        impl voice_runtime::stream::PcmStream for Failed {
             fn read_pcm_into(
                 &mut self,
                 _: &mut [u8],

@@ -1,6 +1,6 @@
-//! Concrete `voice_accel_v3` C-ABI plugin adapters and accelerator bundle resolver.
+//! Concrete VoxCPM subgraph adapters (`PluginLocDiTSolver`, `PluginPatchEncoder`,
+//! `PluginLmBackbone`) and bundle resolver built on top of `voice_runtime::accel`.
 
-use crate::observation::{enter, Catalog, Op, Phase, Probe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,14 +10,19 @@ use voice_hal::plugin_abi::{
     AccelInfo, AccelPluginLibrary, AccelRunParams, AccelSubgraphHandle, TensorIn, TensorOut,
 };
 use voice_hal::{ClusterThreadPool, DeviceProfile};
+use voice_runtime::accel::{
+    bundle_has_graph_file, read_bundle_manifest_catalog, select_execution_profile,
+    AccelBackendHealth, AccelOffloadConfig, AccelPolicy, BundleManifestStatus, CompiledSubgraph,
+    ExecutionProfile, PerfHint, PluginAccelBackend, PluginCompiledSubgraph,
+};
+use voice_runtime::diagnostics;
+use voice_runtime::observation::{enter, Catalog, Op, Phase, Probe};
 
 use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
 
 use super::{
-    select_execution_profile, validate_patch_encode_io, validate_patch_solve_io,
-    AccelBackendHealth, AccelOffloadConfig, AccelPolicy, ExecutionProfile, LmBackboneAccel,
-    LmBackboneSession, PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput,
-    PerfHint, VoxCpmHtpBundle,
+    validate_patch_encode_io, validate_patch_solve_io, LmBackboneAccel, LmBackboneSession,
+    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, VoxCpmHtpBundle,
 };
 
 const DIT_TIME_EMB_DIM: usize = 1024;
@@ -78,17 +83,33 @@ impl LocDiTStepScratch {
 /// on the host and invokes the external NPU plugin strictly as a stateless 1-step tensor graph
 /// executor (`x_in`, `mu_in`, `cond_in`, `sin_t`, `sin_dt` -> `vel_out`).
 pub struct PluginLocDiTSolver {
-    handle: AccelSubgraphHandle,
-    info: AccelInfo,
+    subgraph: PluginCompiledSubgraph,
     model_fp: [u8; 16],
     static_batch: usize,
     supported_batches: Vec<usize>,
     dit_mean_mode: bool,
-    health: Arc<AccelBackendHealth>,
     scratch: Mutex<LocDiTStepScratch>,
 }
 
 impl PluginLocDiTSolver {
+    pub fn from_subgraph(
+        subgraph: PluginCompiledSubgraph,
+        model_fp: [u8; 16],
+        max_batch: usize,
+        dit_mean_mode: bool,
+    ) -> Self {
+        let max_b = max_batch.max(1);
+        let supported_batches = (1..=max_b).collect();
+        Self {
+            subgraph,
+            model_fp,
+            static_batch: max_b,
+            supported_batches,
+            dit_mean_mode,
+            scratch: Mutex::new(LocDiTStepScratch::new(max_b)),
+        }
+    }
+
     pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
         let max_b = (handle.info().max_batch as usize).max(1);
         Self::with_max_batch_and_health(handle, model_fp, max_b, Arc::new(AccelBackendHealth::new()))
@@ -123,23 +144,12 @@ impl PluginLocDiTSolver {
         dit_mean_mode: bool,
         health: Arc<AccelBackendHealth>,
     ) -> Self {
-        let info = handle.info().clone();
-        let max_b = max_batch.max(1);
-        let supported_batches = (1..=max_b).collect();
-        Self {
-            handle,
-            info,
-            model_fp,
-            static_batch: max_b,
-            supported_batches,
-            dit_mean_mode,
-            health,
-            scratch: Mutex::new(LocDiTStepScratch::new(max_b)),
-        }
+        let sg = PluginCompiledSubgraph::new("locdit", handle, health);
+        Self::from_subgraph(sg, model_fp, max_batch, dit_mean_mode)
     }
 
     pub fn info(&self) -> &AccelInfo {
-        &self.info
+        self.subgraph.info()
     }
 
     pub fn model_fingerprint(&self) -> [u8; 16] {
@@ -147,13 +157,13 @@ impl PluginLocDiTSolver {
     }
 
     pub fn is_poisoned(&self) -> bool {
-        self.health.is_poisoned()
+        self.subgraph.health().is_poisoned()
     }
 }
 
 impl PatchDiffusionSolver for PluginLocDiTSolver {
     fn backend_name(&self) -> &str {
-        &self.info.backend_name
+        self.subgraph.backend_name()
     }
 
     fn supported_batches(&self) -> &[usize] {
@@ -233,7 +243,7 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
         let name_sin_dt = c"sin_dt";
         let name_vel = c"vel_out";
 
-        let res = solve_cfm_euler_cfg_guarded(
+        solve_cfm_euler_cfg_guarded(
             b,
             pd,
             input.init_noise,
@@ -244,8 +254,12 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             out_patches,
             cancel,
             |step_fn| {
-                self.health
-                    .execute_guarded_result("LocDiT", &self.info.backend_name, cancel, step_fn)
+                self.subgraph.health().execute_guarded_result(
+                    "LocDiT",
+                    self.subgraph.backend_name(),
+                    cancel,
+                    step_fn,
+                )
             },
             |t, dt, x_curr, vel_out| {
                 sinusoidal_pos_emb(t, DIT_TIME_EMB_DIM, 1000.0, sin_t);
@@ -294,12 +308,12 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
                         2,
                         [vel_p_u32, d_u32, 0, 0],
                     )];
-                    self.handle
-                        .run(&params, &inputs, &mut outputs)
+                    self.subgraph
+                        .run_raw(&inputs, &mut outputs, &params)
                         .map_err(|e| {
                             TtsError::Internal(format!(
                                 "LocDiT plugin `{}` error: {e}",
-                                self.info.backend_name
+                                self.subgraph.backend_name()
                             ))
                         })?;
                 } else {
@@ -349,35 +363,44 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
                         3,
                         [static_b_u32, vel_p_u32, d_u32, 0],
                     )];
-                    self.handle
-                        .run(&params, &inputs, &mut outputs)
+                    self.subgraph
+                        .run_raw(&inputs, &mut outputs, &params)
                         .map_err(|e| {
                             TtsError::Internal(format!(
                                 "LocDiT plugin `{}` error: {e}",
-                                self.info.backend_name
+                                self.subgraph.backend_name()
                             ))
                         })?;
                     vel_out.copy_from_slice(&vel_pad[..active_vel]);
                 }
                 Ok(())
             },
-        );
-        res
+        )
     }
 }
 
-/// Accelerator plugin-backed `PatchEncoder` (`voice_accel_v2` C-ABI).
+/// Accelerator plugin-backed `PatchEncoder` (`voice_accel_v3` C-ABI).
 ///
 /// Invokes subgraph `"patch_feat"` (`[B, P, D]`) -> `"lm_embed"` (`[B, H_lm]`).
 pub struct PluginPatchEncoder {
-    handle: AccelSubgraphHandle,
-    info: AccelInfo,
+    subgraph: PluginCompiledSubgraph,
     model_fp: [u8; 16],
     max_batch: usize,
-    health: Arc<AccelBackendHealth>,
 }
 
 impl PluginPatchEncoder {
+    pub fn from_subgraph(
+        subgraph: PluginCompiledSubgraph,
+        model_fp: [u8; 16],
+        max_batch: usize,
+    ) -> Self {
+        Self {
+            subgraph,
+            model_fp,
+            max_batch: max_batch.max(1),
+        }
+    }
+
     pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
         let max_b = (handle.info().max_batch as usize).max(1);
         Self::with_max_batch_and_health(
@@ -407,18 +430,12 @@ impl PluginPatchEncoder {
         max_batch: usize,
         health: Arc<AccelBackendHealth>,
     ) -> Self {
-        let info = handle.info().clone();
-        Self {
-            handle,
-            info,
-            model_fp,
-            max_batch: max_batch.max(1),
-            health,
-        }
+        let sg = PluginCompiledSubgraph::new("locenc", handle, health);
+        Self::from_subgraph(sg, model_fp, max_batch)
     }
 
     pub fn info(&self) -> &AccelInfo {
-        &self.info
+        self.subgraph.info()
     }
 
     pub fn model_fingerprint(&self) -> [u8; 16] {
@@ -428,7 +445,7 @@ impl PluginPatchEncoder {
 
 impl PatchEncoder for PluginPatchEncoder {
     fn backend_name(&self) -> &str {
-        &self.info.backend_name
+        self.subgraph.backend_name()
     }
 
     fn max_batch(&self) -> usize {
@@ -465,8 +482,11 @@ impl PatchEncoder for PluginPatchEncoder {
             3,
             [b_u32, p_u32, d_u32, 0],
         )];
-        self.health
-            .execute_guarded("LocEnc", &self.info.backend_name, cancel, || {
+        self.subgraph.health().execute_guarded(
+            "LocEnc",
+            self.subgraph.backend_name(),
+            cancel,
+            || {
                 out_lm_embed.fill(f32::NAN);
                 let probe = Probe::start(Op::Enc);
                 {
@@ -476,13 +496,13 @@ impl PatchEncoder for PluginPatchEncoder {
                         2,
                         [b_u32, h_u32, 0, 0],
                     )];
-                    self.handle
-                        .run(&params, &inputs, &mut outputs)
-                        .inspect_err(|_| probe.failed())
-                        .map_err(|e| e.to_string())?;
+                    self.subgraph
+                        .run_raw(&inputs, &mut outputs, &params)
+                        .inspect_err(|_| probe.failed())?;
                 }
                 Ok(probe.finish(out_lm_embed))
-            })
+            },
+        )
     }
 }
 
@@ -582,10 +602,9 @@ impl LmPrefixCacheState {
 
 /// Plugin-backed 3-shard W4A16 LM accelerator (`base_lm.p0` + `base_lm.p1` + `res_lm`).
 pub struct PluginLmBackbone {
-    base_p0: AccelSubgraphHandle,
-    base_p1: AccelSubgraphHandle,
-    res_lm: AccelSubgraphHandle,
-    info: AccelInfo,
+    base_p0: PluginCompiledSubgraph,
+    base_p1: PluginCompiledSubgraph,
+    res_lm: PluginCompiledSubgraph,
     max_seq: usize,
     health: Arc<AccelBackendHealth>,
     session_gate: LmSessionGate,
@@ -601,10 +620,10 @@ impl PluginLmBackbone {
             .all(|shard| {
                 let mut ready = [0.0];
                 shard
-                    .run(
-                        &params,
+                    .run_raw(
                         &[TensorIn::new(c"query_b4", &[0.0], 1, [1, 0, 0, 0])],
                         &mut [TensorOut::new(c"b4_ready", &mut ready, 1, [1, 0, 0, 0])],
+                        &params,
                     )
                     .is_ok()
                     && ready[0] == 1.0
@@ -617,6 +636,29 @@ impl PluginLmBackbone {
     pub const PREFILL_CHUNK: usize = 16;
     pub const HIDDEN_DIM: usize = 2048;
     pub const HEAD_DIM: usize = 128;
+
+    pub(super) fn from_subgraphs(
+        base_p0: PluginCompiledSubgraph,
+        base_p1: PluginCompiledSubgraph,
+        res_lm: PluginCompiledSubgraph,
+        max_seq: usize,
+    ) -> Self {
+        let health = Arc::clone(base_p0.health());
+        assert!(
+            Arc::ptr_eq(&health, base_p1.health()) && Arc::ptr_eq(&health, res_lm.health()),
+            "PluginLmBackbone shards must share one AccelBackendHealth instance"
+        );
+        let max_seq = max_seq.clamp(Self::MIN_STATIC_MAX_SEQ, Self::MAX_STATIC_MAX_SEQ);
+        Self {
+            base_p0,
+            base_p1,
+            res_lm,
+            max_seq,
+            health,
+            session_gate: LmSessionGate::default(),
+            cached_prefix: LmPrefixCacheState::default(),
+        }
+    }
 
     pub fn new(
         base_p0: AccelSubgraphHandle,
@@ -634,18 +676,12 @@ impl PluginLmBackbone {
         max_seq: usize,
         health: Arc<AccelBackendHealth>,
     ) -> Self {
-        let info = base_p0.info().clone();
-        let max_seq = max_seq.clamp(Self::MIN_STATIC_MAX_SEQ, Self::MAX_STATIC_MAX_SEQ);
-        Self {
-            base_p0,
-            base_p1,
-            res_lm,
-            info,
+        Self::from_subgraphs(
+            PluginCompiledSubgraph::new("voxcpm2.base_lm.p0", base_p0, Arc::clone(&health)),
+            PluginCompiledSubgraph::new("voxcpm2.base_lm.p1", base_p1, Arc::clone(&health)),
+            PluginCompiledSubgraph::new("voxcpm2.res_lm", res_lm, health),
             max_seq,
-            health,
-            session_gate: LmSessionGate::default(),
-            cached_prefix: LmPrefixCacheState::default(),
-        }
+        )
     }
 }
 
@@ -656,7 +692,7 @@ struct PluginLmSession<'a> {
 
 impl LmBackboneAccel for PluginLmBackbone {
     fn backend_name(&self) -> &str {
-        &self.info.backend_name
+        self.base_p0.backend_name()
     }
 
     fn max_seq(&self) -> usize {
@@ -667,9 +703,11 @@ impl LmBackboneAccel for PluginLmBackbone {
         &'a self,
         cancel: &CancelToken,
     ) -> Result<Box<dyn LmBackboneSession + 'a>, TtsError> {
-        let permit = self
-            .session_gate
-            .try_acquire(&self.info.backend_name, &self.health, cancel)?;
+        let permit = self.session_gate.try_acquire(
+            self.base_p0.backend_name(),
+            &self.health,
+            cancel,
+        )?;
         Ok(Box::new(PluginLmSession {
             parent: self,
             _permit: permit,
@@ -686,7 +724,8 @@ pub(super) fn guarded_batch_step(
     cancel: &CancelToken,
     step: impl FnOnce() -> Result<(), TtsError>,
 ) -> Result<(), TtsError> {
-    health.execute_guarded_result("BatchLM", backend, cancel, step)
+    health
+        .execute_guarded_result("BatchLM", backend, cancel, step)
         .inspect_err(|_| prefix.clear())
 }
 
@@ -701,7 +740,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
         guarded_batch_step(
             &self.parent.health,
             &self.parent.cached_prefix,
-            &self.parent.info.backend_name,
+            self.parent.base_p0.backend_name(),
             cancel,
             || {
                 for shard in [
@@ -715,10 +754,10 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     let id = [lane as f32];
                     let mut saved = [0.0];
                     shard
-                        .run(
-                            &params,
+                        .run_raw(
                             &[TensorIn::new(c"save_lane", &id, 1, [1, 0, 0, 0])],
                             &mut [TensorOut::new(c"saved", &mut saved, 1, [1, 0, 0, 0])],
+                            &params,
                         )
                         .map_err(|e| TtsError::Internal(format!("B4 snapshot: {e}")))?;
                     if saved[0] != len as f32 {
@@ -758,7 +797,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
             slots[b] = positions[b] as f32;
             hidden[b * H..(b + 1) * H].copy_from_slice(&x[j * H..(j + 1) * H]);
         }
-        let shards: &[&AccelSubgraphHandle] = if rope.is_some() {
+        let shards: &[&PluginCompiledSubgraph] = if rope.is_some() {
             &[&self.parent.base_p0, &self.parent.base_p1]
         } else {
             &[&self.parent.res_lm]
@@ -766,7 +805,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
         guarded_batch_step(
             &self.parent.health,
             &self.parent.cached_prefix,
-            &self.parent.info.backend_name,
+            self.parent.base_p0.backend_name(),
             cancel,
             || {
                 for shard in shards {
@@ -783,10 +822,10 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     }
                     next.fill(f32::NAN);
                     shard
-                        .run(
-                            &params,
+                        .run_raw(
                             &inputs,
                             &mut [TensorOut::new(c"x_out", &mut next, 1, [X, 0, 0, 0])],
+                            &params,
                         )
                         .map_err(|e| TtsError::Internal(format!("B4 decode: {e}")))?;
                     if !next.iter().all(|v| v.is_finite()) {
@@ -860,9 +899,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let hd = PluginLmBackbone::HEAD_DIM as u32;
 
-        let res = self.parent
-            .health
-            .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
+        let res = self.parent.health.execute_guarded(
+            "BaseLM",
+            self.parent.base_p0.backend_name(),
+            cancel,
+            || {
                 let mut h_mid = [f32::NAN; PluginLmBackbone::HIDDEN_DIM];
                 x_out.fill(f32::NAN);
                 let probe = Probe::start(Op::P0);
@@ -875,9 +916,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     let mut out0 = [TensorOut::new(c"x_out", &mut h_mid, 3, [1, 1, h_dim, 0])];
                     self.parent
                         .base_p0
-                        .run(&params, &in0, &mut out0)
-                        .inspect_err(|_| probe.failed())
-                        .map_err(|e| e.to_string())?;
+                        .run_raw(&in0, &mut out0, &params)
+                        .inspect_err(|_| probe.failed())?;
                 }
                 if !probe.finish(&h_mid) {
                     return Ok(false);
@@ -892,12 +932,12 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     let mut out1 = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
                     self.parent
                         .base_p1
-                        .run(&params, &in1, &mut out1)
-                        .inspect_err(|_| probe.failed())
-                        .map_err(|e| e.to_string())?;
+                        .run_raw(&in1, &mut out1, &params)
+                        .inspect_err(|_| probe.failed())?;
                 }
                 Ok(probe.finish(x_out))
-            });
+            },
+        );
         if res.is_err() {
             self.clear_cached_prefix();
         }
@@ -933,9 +973,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
 
-        let res = self.parent
-            .health
-            .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
+        let res = self.parent.health.execute_guarded(
+            "ResLM",
+            self.parent.base_p0.backend_name(),
+            cancel,
+            || {
                 x_out.fill(f32::NAN);
                 let probe = Probe::start(Op::Res);
                 {
@@ -943,12 +985,12 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     let mut outs = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
                     self.parent
                         .res_lm
-                        .run(&params, &ins, &mut outs)
-                        .inspect_err(|_| probe.failed())
-                        .map_err(|e| e.to_string())?;
+                        .run_raw(&ins, &mut outs, &params)
+                        .inspect_err(|_| probe.failed())?;
                 }
                 Ok(probe.finish(x_out))
-            });
+            },
+        );
         if res.is_err() {
             self.clear_cached_prefix();
         }
@@ -1021,7 +1063,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
 
             let step_res = self.parent.health.execute_guarded(
                 "BaseLM",
-                &self.parent.info.backend_name,
+                self.parent.base_p0.backend_name(),
                 cancel,
                 || {
                     mid_slice.fill(f32::NAN);
@@ -1037,9 +1079,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
                             [TensorOut::new(c"x_out", mid_slice, 3, [1, c_u32, h_dim, 0])];
                         self.parent
                             .base_p0
-                            .run(&params, &in0, &mut out0)
-                            .inspect_err(|_| probe.failed())
-                            .map_err(|e| e.to_string())?;
+                            .run_raw(&in0, &mut out0, &params)
+                            .inspect_err(|_| probe.failed())?;
                     }
                     if !probe.finish(mid_slice) {
                         return Ok(false);
@@ -1055,9 +1096,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
                             [TensorOut::new(c"x_out", out_slice, 3, [1, c_u32, h_dim, 0])];
                         self.parent
                             .base_p1
-                            .run(&params, &in1, &mut out1)
-                            .inspect_err(|_| probe.failed())
-                            .map_err(|e| e.to_string())?;
+                            .run_raw(&in1, &mut out1, &params)
+                            .inspect_err(|_| probe.failed())?;
                     }
                     Ok(probe.finish(out_slice))
                 },
@@ -1123,7 +1163,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
 
             let step_res = self.parent.health.execute_guarded(
                 "ResLM",
-                &self.parent.info.backend_name,
+                self.parent.base_p0.backend_name(),
                 cancel,
                 || {
                     out_slice.fill(f32::NAN);
@@ -1134,9 +1174,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
                             [TensorOut::new(c"x_out", out_slice, 3, [1, c_u32, h_dim, 0])];
                         self.parent
                             .res_lm
-                            .run(&params, &ins, &mut outs)
-                            .inspect_err(|_| probe.failed())
-                            .map_err(|e| e.to_string())?;
+                            .run_raw(&ins, &mut outs, &params)
+                            .inspect_err(|_| probe.failed())?;
                     }
                     Ok(probe.finish(out_slice))
                 },
@@ -1149,271 +1188,6 @@ impl LmBackboneSession for PluginLmSession<'_> {
         }
         Ok(())
     }
-}
-
-/// Top-level manifest written atomically by Android `AccelAssetStaging.kt` inside `cacheDir`
-/// once all per-backend `assets/accel/<backend>/` assets have been SHA-256 verified and committed.
-pub const ACCEL_STAGED_MANIFEST_FILENAME: &str = ".accel_staged_manifest";
-const ACCEL_BACKEND_MANIFEST_FILENAME: &str = ".accel_backend_manifest";
-const ACCEL_INCOMPLETE_STAMP: &str = "INCOMPLETE";
-
-/// Verify and parse the Android top-level `.accel_staged_manifest` inside `cache_dir`.
-///
-fn is_safe_staged_asset_name(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > 160
-        || name.starts_with('.')
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".onnx")
-        || lower.ends_with(".onnx.data")
-        || lower.ends_with(".bin")
-        || lower.ends_with(".json")
-}
-
-fn is_lower_hex_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_real_non_symlink_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
-}
-
-fn is_real_non_symlink_file(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
-}
-
-fn is_valid_generation_dir_name(name: &str) -> bool {
-    let Some(hex) = name.strip_prefix("gen_") else {
-        return false;
-    };
-    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Fail-closed rules (closes Android `cpu_fallback` plugin-escape and stale/revoked-file shadowing):
-/// - Returns `None` if `cache_dir` ends with `cpu_fallback`, is a symlink, or if
-///   `.accel_staged_manifest` is missing, a symlink, unreadable, empty, or stamped `INCOMPLETE`.
-/// - Every listed `backend_id` must be unique, pass `is_valid_backend_id`, have a committed,
-///   non-symlink `cache_dir/accel/<backend_id>/.accel_backend_manifest` whose line 1 matches the
-///   top-level stamp and whose line 2 names a generation-isolated `gen=<gen_16hex>` directory.
-/// - The generation directory `cache_dir/accel/<backend_id>/<gen_16hex>` must be a real
-///   non-symlink directory containing ONLY the exact non-empty unique `<name>\t<size>\t<sha256>`
-///   entries listed in `.accel_backend_manifest` (zero stray/revoked files!).
-/// - For `qnn`, the staged file set MUST explicitly include `accel_bundle_manifest.json` so a
-///   lone unrelated JSON file can never authorize QNN.
-pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, std::path::PathBuf)>> {
-    use std::collections::HashSet;
-
-    if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
-        return None;
-    }
-    if !is_real_non_symlink_dir(cache_dir) {
-        return None;
-    }
-    let manifest_path = cache_dir.join(ACCEL_STAGED_MANIFEST_FILENAME);
-    if !is_real_non_symlink_file(&manifest_path) {
-        return None;
-    }
-    let accel_root = cache_dir.join("accel");
-    if !is_real_non_symlink_dir(&accel_root) {
-        return None;
-    }
-    let content = std::fs::read_to_string(&manifest_path).ok()?;
-    let mut lines = content.lines().map(str::trim);
-    let stamp = lines.next()?;
-    if stamp.is_empty() || stamp == ACCEL_INCOMPLETE_STAMP {
-        return None;
-    }
-    let mut backends = Vec::new();
-    let mut seen_backends = HashSet::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if !voice_hal::plugin_abi::is_valid_backend_id(line) {
-            return None;
-        }
-        if !seen_backends.insert(line.to_string()) {
-            return None;
-        }
-        let backend_dir = accel_root.join(line);
-        if !is_real_non_symlink_dir(&backend_dir) {
-            return None;
-        }
-        let backend_manifest = backend_dir.join(ACCEL_BACKEND_MANIFEST_FILENAME);
-        if !is_real_non_symlink_file(&backend_manifest) {
-            return None;
-        }
-        let b_content = std::fs::read_to_string(&backend_manifest).ok()?;
-        let mut b_lines = b_content.lines();
-        let b_stamp = b_lines.next().map(str::trim).unwrap_or("");
-        if b_stamp != stamp {
-            return None;
-        }
-        let gen_line = b_lines.next().map(str::trim).unwrap_or("");
-        let gen_name = gen_line.strip_prefix("gen=")?;
-        if !is_valid_generation_dir_name(gen_name) {
-            return None;
-        }
-        let gen_dir = backend_dir.join(gen_name);
-        if !is_real_non_symlink_dir(&gen_dir) {
-            return None;
-        }
-
-        let mut seen_files = HashSet::new();
-        for raw_entry in b_lines {
-            let trimmed = raw_entry.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut cols = trimmed.split('\t');
-            let name = cols.next()?;
-            let size_str = cols.next()?;
-            let sha = cols.next()?;
-            if cols.next().is_some() {
-                return None;
-            }
-            let size: u64 = size_str.parse().ok()?;
-            if !is_safe_staged_asset_name(name)
-                || size == 0
-                || !is_lower_hex_sha256(sha)
-                || !seen_files.insert(name.to_string())
-            {
-                return None;
-            }
-            let asset_path = gen_dir.join(name);
-            let meta = std::fs::symlink_metadata(&asset_path).ok()?;
-            if !meta.file_type().is_file() || meta.len() != size {
-                return None;
-            }
-        }
-        if seen_files.is_empty() {
-            return None;
-        }
-        if line == "qnn" && !seen_files.contains("accel_bundle_manifest.json") {
-            return None;
-        }
-        // Closed-directory guarantee: generation dir must contain ONLY declared entries.
-        let mut dir_count = 0usize;
-        for entry in std::fs::read_dir(&gen_dir).ok()? {
-            let entry = entry.ok()?;
-            let fname = entry.file_name();
-            let fname_str = fname.to_str()?;
-            if !seen_files.contains(fname_str) {
-                return None;
-            }
-            dir_count += 1;
-        }
-        if dir_count != seen_files.len() {
-            return None;
-        }
-        backends.push((line.to_string(), gen_dir));
-    }
-    if backends.is_empty() {
-        None
-    } else {
-        Some(backends)
-    }
-}
-
-/// Maximum size (64 KiB) accepted when reading `accel_bundle_manifest.json` from `backend_cache_dir`.
-const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
-const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
-
-/// Read the declared subgraph IDs from `backend_cache_dir/accel_bundle_manifest.json` (bounded <= 64 KiB).
-///
-struct BundleManifestMeta {
-    subgraphs: Vec<String>,
-    lm_max_seq: Option<usize>,
-}
-
-/// Accepts both the production object form (`"subgraphs": { "<id>": { ... } }`) emitted by
-/// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
-/// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs
-/// (callers gracefully fall back to probing `backend_cache_dir` for graph files).
-pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
-    read_catalog(backend_cache_dir, &mut Catalog::default()).map(|m| m.subgraphs)
-}
-
-/// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
-/// `64..=4096`). Legacy manifests omit this field (`None`), defaulting to `STATIC_MAX_SEQ = 256`.
-pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
-    read_catalog(backend_cache_dir, &mut Catalog::default()).and_then(|m| m.lm_max_seq)
-}
-
-fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<BundleManifestMeta> {
-    use std::io::Read;
-
-    let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
-    if !is_real_non_symlink_file(&path) {
-        return None;
-    }
-    let file = std::fs::File::open(&path).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_BUNDLE_MANIFEST_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
-        return None;
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
-    catalog.manifest(&parsed);
-    let root = parsed.as_object()?;
-    let lm_max_seq = root
-        .get("compile_options")
-        .and_then(|co| co.get("lm_max_seq"))
-        .and_then(|v| v.as_u64())
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&v| {
-            (PluginLmBackbone::MIN_STATIC_MAX_SEQ..=PluginLmBackbone::MAX_STATIC_MAX_SEQ)
-                .contains(&v)
-        });
-    let subgraphs = root.get("subgraphs")?;
-    let declared = match subgraphs {
-        serde_json::Value::Array(items) => {
-            if items.is_empty() {
-                return None;
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let s = item.as_str()?;
-                if s.is_empty() {
-                    return None;
-                }
-                out.push(s.to_string());
-            }
-            out
-        }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                return None;
-            }
-            let mut out = Vec::with_capacity(map.len());
-            for key in map.keys() {
-                if key.is_empty() {
-                    return None;
-                }
-                out.push(key.clone());
-            }
-            out
-        }
-        _ => return None,
-    };
-    Some(BundleManifestMeta {
-        subgraphs: declared,
-        lm_max_seq,
-    })
-}
-
-fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
-    is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.ctx.onnx")))
-        || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.onnx")))
 }
 
 /// Resolve optional accelerator subgraph handles for VoxCPM (`locdit.b1`, plus optional
@@ -1449,7 +1223,7 @@ pub fn resolve_voxcpm_accel_bundle(
     };
 
     if let AccelAuthPolicy::Denied { reason } = profile.npu.auth_policy {
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!("[voice-hetero] HAL denied accelerator offload ({reason}); staying on CpuOnly")
         });
         return VoxCpmHtpBundle::cpu_only();
@@ -1457,7 +1231,7 @@ pub fn resolve_voxcpm_accel_bundle(
 
     let candidates = discover_plugin_candidates(dir, DEFAULT_PLUGIN_BACKENDS);
     if candidates.is_empty() {
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "[voice-hetero] no libvoice_plugin_<backend>.so found in {}; staying on CpuOnly",
                 dir.display()
@@ -1466,13 +1240,13 @@ pub fn resolve_voxcpm_accel_bundle(
         return VoxCpmHtpBundle::cpu_only();
     }
 
-    let init_perf = config.initial_perf_hint.to_abi();
+    let init_perf = config.initial_perf_hint;
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
     let locdit_b1_id = format!("{prefix}.locdit.b1");
 
     struct CommittedPlugin {
-        lib: Arc<AccelPluginLibrary>,
-        loc_dit_b1_handle: AccelSubgraphHandle,
+        backend: PluginAccelBackend,
+        loc_dit_b1_sg: PluginCompiledSubgraph,
         ep: ExecutionProfile,
         backend_cache_dir: std::path::PathBuf,
         manifest_subgraphs: Option<Vec<String>>,
@@ -1501,7 +1275,7 @@ pub fn resolve_voxcpm_accel_bundle(
         ) {
             Ok(tag) => tag,
             Err(reason) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] skipping candidate plugin `{backend_id}` before dlopen ({reason})"
                     )
@@ -1518,7 +1292,7 @@ pub fn resolve_voxcpm_accel_bundle(
         ) {
             Ok(lib) => Arc::new(lib),
             Err(err) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate plugin `{backend_id}` probe failed ({err}); trying next"
                     )
@@ -1533,14 +1307,14 @@ pub fn resolve_voxcpm_accel_bundle(
             true,
             false,
         );
-        if !ep.offloads_loc_dit() {
-            crate::diagnostics::log(|| {
+        let Some(target) = ep.target() else {
+            diagnostics::log(|| {
                 format!(
                     "[voice-hetero] profile selection declined `{backend_id}` ({reason}); trying next"
                 )
             });
             continue;
-        }
+        };
 
         // Android staged discovery passes the per-backend immutable generation directory (`gen_dir`);
         // explicit CLI (`--plugin-dir`) passes the unique bundle directory (`config.graph_dir` or
@@ -1551,7 +1325,7 @@ pub fn resolve_voxcpm_accel_bundle(
             let _ = cache_dir;
             match config.graph_dir.as_deref() {
                 Some(p) if p.as_os_str().is_empty() => {
-                    crate::diagnostics::log(|| {
+                    diagnostics::log(|| {
                         "[voice-hetero] empty explicit graph_dir rejected; staying on CpuOnly"
                             .into()
                     });
@@ -1563,39 +1337,51 @@ pub fn resolve_voxcpm_accel_bundle(
         };
 
         // Single authoritative manifest inspection scoped strictly to `backend_cache_dir`.
-        // If a valid manifest is present and omits required `locdit.b1`, skip this candidate
-        // cleanly BEFORE calling `voice_accel_open_v3`.
-        let manifest_meta = read_catalog(&backend_cache_dir, &mut catalog);
-        let manifest_lm_max_seq = manifest_meta.as_ref().and_then(|m| m.lm_max_seq);
-        let manifest_subgraphs = manifest_meta.map(|m| m.subgraphs);
+        // Fail closed on a present-but-invalid manifest (e.g. traversal subgraph ID, malformed
+        // JSON, symlink, or oversized file), and skip candidates whose valid manifest omits
+        // required `locdit.b1`, cleanly BEFORE calling `voice_accel_open_v3`.
+        let manifest_status = read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog);
         catalog.publish();
-        if let Some(ref declared) = manifest_subgraphs {
-            if !declared.iter().any(|s| s == &locdit_b1_id) {
-                crate::diagnostics::log(|| {
+        let (manifest_subgraphs, manifest_lm_max_seq) = match manifest_status {
+            BundleManifestStatus::Invalid => {
+                diagnostics::log(|| {
                     format!(
-                        "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
+                        "[voice-hetero] candidate `{backend_id}` has invalid accel_bundle_manifest.json in {}; trying next",
                         backend_cache_dir.display()
                     )
                 });
                 continue;
             }
-        }
+            BundleManifestStatus::Absent => (None, None),
+            BundleManifestStatus::Valid(meta) => {
+                if !meta.subgraphs.iter().any(|s| s == &locdit_b1_id) {
+                    diagnostics::log(|| {
+                        format!(
+                            "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
+                            backend_cache_dir.display()
+                        )
+                    });
+                    continue;
+                }
+                (Some(meta.subgraphs), meta.lm_max_seq)
+            }
+        };
 
+        let health = Arc::new(AccelBackendHealth::new());
+        let backend = PluginAccelBackend::new(lib, dir.to_path_buf(), target, health);
         let _phase = enter(Phase::OpenDit);
-        let result = AccelSubgraphHandle::open_with_perf(
-            Arc::clone(&lib),
-            dir,
-            &backend_cache_dir,
-            model_fp,
-            &locdit_b1_id,
-            init_perf,
+        let result =
+            backend.open_plugin_subgraph(&locdit_b1_id, &backend_cache_dir, model_fp, init_perf);
+        catalog.opened(
+            Op::Dit,
+            result.is_ok(),
+            backend.library().info().backend_id == "qnn",
         );
-        catalog.opened(Op::Dit, result.is_ok(), lib.info().backend_id == "qnn");
         match result {
-            Ok(handle) => {
+            Ok(sg) => {
                 committed = Some(CommittedPlugin {
-                    lib,
-                    loc_dit_b1_handle: handle,
+                    backend,
+                    loc_dit_b1_sg: sg,
                     ep,
                     backend_cache_dir,
                     manifest_subgraphs,
@@ -1604,7 +1390,7 @@ pub fn resolve_voxcpm_accel_bundle(
                 break;
             }
             Err(err) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate `{backend_id}` failed to open required `{locdit_b1_id}` ({err}); trying next"
                     )
@@ -1614,32 +1400,32 @@ pub fn resolve_voxcpm_accel_bundle(
     }
 
     let Some(CommittedPlugin {
-        lib,
-        loc_dit_b1_handle,
+        backend,
+        loc_dit_b1_sg,
         ep,
         backend_cache_dir,
         manifest_subgraphs,
         manifest_lm_max_seq,
     }) = committed
     else {
-        return VoxCpmHtpBundle { catalog, ..Default::default() };
+        return VoxCpmHtpBundle {
+            catalog,
+            ..Default::default()
+        };
     };
 
-    let health = Arc::new(AccelBackendHealth::new());
+    let health = Arc::clone(loc_dit_b1_sg.health());
+    let lib = backend.library();
     let catalog = std::cell::RefCell::new(catalog);
     let open = |subgraph_id: &str| {
         let op = Op::find(subgraph_id);
         let _phase = op.map(|op| enter(op.phase()));
-        let result = AccelSubgraphHandle::open_with_perf(
-            Arc::clone(&lib),
-            dir,
-            &backend_cache_dir,
-            model_fp,
-            subgraph_id,
-            init_perf,
-        );
+        let result =
+            backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
         if let Some(op) = op {
-            catalog.borrow_mut().opened(op, result.is_ok(), lib.info().backend_id == "qnn");
+            catalog
+                .borrow_mut()
+                .opened(op, result.is_ok(), lib.info().backend_id == "qnn");
         }
         result
     };
@@ -1648,9 +1434,9 @@ pub fn resolve_voxcpm_accel_bundle(
             return None;
         }
         match open(subgraph_id) {
-            Ok(handle) => Some(handle),
+            Ok(sg) => Some(sg),
             Err(err) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] optional subgraph `{subgraph_id}` unavailable ({err}); {fallback_note}"
                     )
@@ -1660,12 +1446,11 @@ pub fn resolve_voxcpm_accel_bundle(
         }
     };
 
-    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(PluginLocDiTSolver::with_options(
-        loc_dit_b1_handle,
+    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(PluginLocDiTSolver::from_subgraph(
+        loc_dit_b1_sg,
         model_fp,
         1,
         dit_mean_mode,
-        Arc::clone(&health),
     ));
 
     // Reuse the authoritative manifest read for `backend_cache_dir` from candidate selection.
@@ -1704,13 +1489,8 @@ pub fn resolve_voxcpm_accel_bundle(
     let plugin_supports_b4 = lib.info().max_batch >= 4;
 
     let try_open_loc_enc_b1 = |enabled: bool| -> Option<Arc<dyn PatchEncoder>> {
-        open_optional(enabled, &locenc_b1_id, "LocEnc stays on CPU").map(|h| {
-            Arc::new(PluginPatchEncoder::with_max_batch_and_health(
-                h,
-                model_fp,
-                1,
-                Arc::clone(&health),
-            )) as Arc<dyn PatchEncoder>
+        open_optional(enabled, &locenc_b1_id, "LocEnc stays on CPU").map(|sg| {
+            Arc::new(PluginPatchEncoder::from_subgraph(sg, model_fp, 1)) as Arc<dyn PatchEncoder>
         })
     };
     type Batch4Handles = (
@@ -1720,7 +1500,7 @@ pub fn resolve_voxcpm_accel_bundle(
     let try_open_b4 = |want_dit_b4: bool, want_enc_b4: bool, has_enc_b1: bool| -> Batch4Handles {
         if !plugin_supports_b4 {
             if want_dit_b4 || want_enc_b4 {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
                         "[voice-hetero] plugin `{}` reports max_batch={} (< 4); skipping B=4 subgraphs",
                         lib.info().backend_name,
@@ -1730,13 +1510,12 @@ pub fn resolve_voxcpm_accel_bundle(
             }
             return (None, None);
         }
-        let dit_b4 = open_optional(want_dit_b4, &locdit_b4_id, "B=4 will loop B=1").map(|h| {
-            Arc::new(PluginLocDiTSolver::with_options(
-                h,
+        let dit_b4 = open_optional(want_dit_b4, &locdit_b4_id, "B=4 will loop B=1").map(|sg| {
+            Arc::new(PluginLocDiTSolver::from_subgraph(
+                sg,
                 model_fp,
                 4,
                 dit_mean_mode,
-                Arc::clone(&health),
             )) as Arc<dyn PatchDiffusionSolver>
         });
         // Iron law: `locenc.b4` requires BOTH `locdit.b4` AND `locenc.b1`.
@@ -1745,13 +1524,8 @@ pub fn resolve_voxcpm_accel_bundle(
             &locenc_b4_id,
             "B=4 LocEnc will fall back",
         )
-        .map(|h| {
-            Arc::new(PluginPatchEncoder::with_max_batch_and_health(
-                h,
-                model_fp,
-                4,
-                Arc::clone(&health),
-            )) as Arc<dyn PatchEncoder>
+        .map(|sg| {
+            Arc::new(PluginPatchEncoder::from_subgraph(sg, model_fp, 4)) as Arc<dyn PatchEncoder>
         });
         (dit_b4, enc_b4)
     };
@@ -1764,20 +1538,19 @@ pub fn resolve_voxcpm_accel_bundle(
             Ok((p0, p1, res)) => {
                 let target = base_ep.target().expect("committed HybridAccel has target");
                 let lm_max_seq = manifest_lm_max_seq.unwrap_or(PluginLmBackbone::STATIC_MAX_SEQ);
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
-                    "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
-                )
+                        "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
+                    )
                 });
-                let lm =
-                    PluginLmBackbone::with_max_seq(p0, p1, res, lm_max_seq, Arc::clone(&health));
+                let lm = PluginLmBackbone::from_subgraphs(p0, p1, res, lm_max_seq);
                 (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!(
-                    "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {base_ep}"
-                )
+                        "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {base_ep}"
+                    )
                 });
                 (base_ep, None)
             }
@@ -1890,4 +1663,3 @@ pub fn resolve_voxcpm_htp_bundle(
         None,
     )
 }
-

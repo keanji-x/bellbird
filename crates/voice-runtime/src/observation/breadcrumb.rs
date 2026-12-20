@@ -7,7 +7,7 @@ use std::sync::{
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Phase {
+pub enum Phase {
     Idle,
     InitPlugin,
     OpenP0,
@@ -66,8 +66,8 @@ static ACTIVE: std::sync::Mutex<Active> = std::sync::Mutex::new(Active {
     seq: 0,
     slots: [(0, 0); 8],
 });
-pub(crate) struct Guard(Option<usize>);
-pub(crate) fn enter(phase: Phase) -> Guard {
+pub struct Guard(Option<usize>);
+pub fn enter(phase: Phase) -> Guard {
     let Some(page) = PAGE.get() else {
         return Guard(None);
     };

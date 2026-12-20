@@ -9,8 +9,7 @@ use voice_hal::ops::{sgemm_nt_f32_f16, sgemm_nt_f32_f32};
 use voice_hal::ClusterThreadPool;
 use voice_nn::{DepthwiseCausalConv1d, FloatWeightView, Snake1dParams};
 
-use crate::nn::{depthwise_conv_from_qtts, float_weight_from_qtts, snake1d_from_qtts};
-use crate::qtts_format::QttsContainer;
+use voice_runtime::package::QttsContainer;
 
 use super::audio_vae::PointwiseConv1d;
 use super::{VoxCpm15Dims, RESUNIT_DILATIONS};
@@ -28,7 +27,7 @@ struct StridedCausalConv1d<'a> {
 
 impl<'a> StridedCausalConv1d<'a> {
     fn load(container: &'a QttsContainer, prefix: &str, stride: usize) -> Result<Self, TtsError> {
-        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = container.load_float_weight(&format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if weight.ndim != 3
             || weight.shape[0] == 0
@@ -210,9 +209,9 @@ struct EncoderResUnit<'a> {
 
 impl<'a> EncoderResUnit<'a> {
     fn load(container: &'a QttsContainer, prefix: &str, dilation: usize) -> Result<Self, TtsError> {
-        let snake1 = snake1d_from_qtts(container, &format!("{prefix}.block.0.alpha"))?;
-        let conv1_dw = depthwise_conv_from_qtts(container, &format!("{prefix}.block.1"), dilation)?;
-        let snake2 = snake1d_from_qtts(container, &format!("{prefix}.block.2.alpha"))?;
+        let snake1 = container.load_snake1d(&format!("{prefix}.block.0.alpha"))?;
+        let conv1_dw = container.load_depthwise_conv1d(&format!("{prefix}.block.1"), dilation)?;
+        let snake2 = container.load_snake1d(&format!("{prefix}.block.2.alpha"))?;
         let conv2_pw = PointwiseConv1d::load(container, &format!("{prefix}.block.3"), false)?;
         Ok(Self {
             snake1,
@@ -337,7 +336,7 @@ impl<'a> AudioVaeEncoder<'a> {
                     )));
                 }
             }
-            let snake_down = snake1d_from_qtts(container, &format!("{stage_prefix}.block.3.alpha"))?;
+            let snake_down = container.load_snake1d(&format!("{stage_prefix}.block.3.alpha"))?;
             if snake_down.alpha.len() != cur_c {
                 return Err(TtsError::InvalidModel(format!(
                     "AudioVAE encoder stage {idx} snake_down channels={} != {cur_c}",
@@ -483,7 +482,7 @@ impl<'a> AudioVaeEncoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qtts_format::crc32_ieee;
+    use voice_runtime::package::crc32_ieee;
     use std::io::Write;
     use voice_contract::ModelSource;
     use voice_hal::{ClusterRole, DeviceProfile};

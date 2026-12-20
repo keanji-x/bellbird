@@ -37,16 +37,15 @@ use voice_nn::{BiasedLinear, CpuBackend, EmbeddingTable, KvCache};
 #[cfg(test)]
 use voice_nn::{DepthwiseCausalConv1d, LinearWeight};
 
-use crate::nn::{biased_linear_from_qtts, embedding_from_qtts};
-use crate::qtts_format::QttsContainer;
-use crate::runtime::profile::{Stage, StageTimer};
-use crate::runtime::subgraph::{
-    encode_patches_checked, solve_patches_checked, ExecutionProfile, LmBackboneAccel,
-    LmBackboneSession, PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput,
-    PerfHint, VoxCpmHtpBundle,
-};
-use crate::runtime::{VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
+use voice_runtime::accel::{ExecutionProfile, PerfHint};
+use voice_runtime::diagnostics;
+use voice_runtime::observation;
+use voice_runtime::package::QttsContainer;
+use voice_runtime::profile::{Stage, StageTimer};
+use voice_runtime::thermal;
+use voice_runtime::{VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
 
+pub mod accel;
 mod audio_vae;
 pub mod audio_vae_encoder;
 mod backbone;
@@ -59,7 +58,11 @@ mod tests;
 mod tokenizer;
 mod voice_cache;
 
-pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, StreamingResampler};
+use accel::{
+    encode_patches_checked, solve_patches_checked, LmBackboneAccel, LmBackboneSession,
+    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, VoxCpmHtpBundle,
+};
+pub use audio_vae::{AudioVaeDecoder, AudioVaeStage, AudioVaeStreamState, StreamingResampler};
 pub use voice_nn::{LongRopeTable, Snake1dParams};
 pub use local_modules::{
     cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
@@ -638,7 +641,7 @@ pub struct VoxCpm15Engine<'a> {
     feat_encoder: Option<VoxCpmLocEnc<'a>>,
     /// CPU `LocDiT` weights: `None` when `external_loc_dit` is active (single-owner residency!).
     feat_decoder: Option<VoxCpmLocDiT<'a>>,
-    catalog: crate::observation::Catalog,
+    catalog: observation::Catalog,
     /// Optional external static-KV Full-NPU LM accelerator (`base_lm` + `residual_lm`).
     external_lm: Option<Arc<dyn LmBackboneAccel>>,
     /// Optional external B=1 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
@@ -720,7 +723,7 @@ impl<'a> VoxCpm15Engine<'a> {
             &dims.short_factor,
         );
 
-        let embed_tokens = embedding_from_qtts(container, "base_lm.embed_tokens.weight")?;
+        let embed_tokens = container.load_embedding("base_lm.embed_tokens.weight")?;
         let is_npu_only_slim = container
             .metadata
             .model_config
@@ -784,10 +787,10 @@ impl<'a> VoxCpm15Engine<'a> {
             Some(VoxCpmLocDiT::load(container, repack, &dims, &backend)?)
         };
         let fsq_layer = FsqLayer::load(container, repack, dims.fsq_scale)?;
-        let lm_to_dit_proj = biased_linear_from_qtts(container, repack, "lm_to_dit_proj")?;
-        let res_to_dit_proj = biased_linear_from_qtts(container, repack, "res_to_dit_proj")?;
+        let lm_to_dit_proj = container.load_biased_linear(repack, "lm_to_dit_proj")?;
+        let res_to_dit_proj = container.load_biased_linear(repack, "res_to_dit_proj")?;
         let fusion_concat_proj = if dims.is_v2 {
-            Some(biased_linear_from_qtts(container, repack, "fusion_concat_proj")?)
+            Some(container.load_biased_linear(repack, "fusion_concat_proj")?)
         } else {
             None
         };
@@ -832,7 +835,7 @@ impl<'a> VoxCpm15Engine<'a> {
             feat_encoder,
             feat_decoder,
             catalog: {
-                use crate::observation::Op;
+                use observation::Op;
                 let mut catalog = bundle.catalog;
                 if bundle.lm_backbone.is_none() { catalog.cpu(&[Op::P0, Op::P1, Op::Res]); }
                 if bundle.loc_dit_b1.is_none() { catalog.cpu(&[Op::Dit]); }
@@ -954,7 +957,7 @@ impl<'a> VoxCpm15Engine<'a> {
             }
             Ok(())
         } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
-            let probe = crate::observation::Probe::start(crate::observation::Op::Enc);
+            let probe = observation::Probe::start(observation::Op::Enc);
             let cpu = self.cpu_backend(pool, arena);
             cpu_enc.encode_patches_batch(
                 &cpu,
@@ -1157,7 +1160,7 @@ impl<'a> VoxCpm15Engine<'a> {
         };
         let prefix_cond = vec![0.0f32; pd];
         let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
-        let prefix_hit = !crate::observation::checking() && ext_lm
+        let prefix_hit = !observation::checking() && ext_lm
             .as_deref()
             .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
 
@@ -1219,7 +1222,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 cancel,
             )?;
             let res_hidden = res_out[(seq_len - 1) * h..seq_len * h].to_vec();
-            crate::diagnostics::log(|| {
+            diagnostics::log(|| {
                 format!(
                     "stage=vox_prefill mode=ref_iso_kv_hit prefix_len={prefix_len} target_len={seq_len}"
                 )
@@ -1394,7 +1397,7 @@ impl<'a> VoxCpm15Engine<'a> {
             )?;
         }
         let res_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "stage=vox_prefill mode=ref_iso_kv_miss prefix_len={prefix_len} target_len={}",
                 target_tokens.len()
@@ -1833,7 +1836,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut fsq_latent = vec![0.0f32; self.dims.fsq_latent_dim];
 
         // Prefill: [prompt_text + target_text + <|audio_start|>, feat_encoder(prompt_patches)]
-        use crate::observation::{enter, record, Phase};
+        use observation::{enter, record, Phase};
         let phase = enter(Phase::RunPrefill);
         let t_prefill = Instant::now();
         let mut lm_session = self
@@ -1901,7 +1904,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
         let mut limited = None;
         for step in 0..effective_max_len {
-            let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
+            let pool = thermal::frame_pool(pool, &mut limited, thermal_status);
             let cpu = self.cpu_backend(pool, &arena);
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
@@ -2075,7 +2078,7 @@ impl<'a> VoxCpm15Engine<'a> {
             s.limit |= !stopped_by_head;
         });
         let ar_dit_ms = t_ar.elapsed().as_secs_f64() * 1000.0;
-        crate::diagnostics::log(|| {
+        diagnostics::log(|| {
             format!(
                 "stage=vox_ar prefill_ms={prefill_ms:.2} lm_ms={lm_ms:.2} locdit_ms={locdit_ms:.2} locenc_ms={locenc_ms:.2} ar_inclusive_ms={ar_dit_ms:.2}"
             )
@@ -2623,7 +2626,7 @@ impl<'a> VoxCpm15Engine<'a> {
             let w = planner.choose(&sentences[wave_start..], batch_size, runway);
             let wave_end = wave_start + w;
             let wave_clock = Instant::now();
-            crate::diagnostics::log(|| format!(
+            diagnostics::log(|| format!(
                 "wave start={wave_start} width={w} runway={runway:?}"
             ));
 
@@ -2733,7 +2736,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                let pool = crate::runtime::thermal::frame_pool(ar_pool, &mut limited, thermal_status);
+                let pool = thermal::frame_pool(ar_pool, &mut limited, thermal_status);
                 let cpu = self.cpu_backend(pool, &arena);
                 let active_perf_hint = match thermal_status
                     .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
@@ -3017,7 +3020,7 @@ impl<'a> VoxCpm15Engine<'a> {
             }
             let elapsed = wave_clock.elapsed().as_secs_f64();
             planner.observe(&sentences[wave_start..wave_end], elapsed);
-            crate::diagnostics::log(|| format!("wave queued end={wave_end} elapsed={elapsed:.3}"));
+            diagnostics::log(|| format!("wave queued end={wave_end} elapsed={elapsed:.3}"));
             wave_start = wave_end;
         }
 

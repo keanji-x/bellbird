@@ -28,12 +28,14 @@ use voice_hal::plugin_abi::{
     VOICE_ACCEL_ERR_UNSUP, VOICE_ACCEL_OK,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool, NpuCapability};
-use voice_models::runtime::subgraph::{
-    recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
-    LmBackboneAccel, PatchDiffusionSolver, PatchSolveInput, PerfHint, PluginLmBackbone,
-    PluginLocDiTSolver,
+use voice_models::voxcpm15::accel::{
+    LmBackboneAccel, PatchDiffusionSolver, PatchSolveInput, PluginLmBackbone, PluginLocDiTSolver,
 };
 use voice_models::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
+use voice_runtime::accel::{
+    recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
+    PerfHint,
+};
 
 pub const USAGE: &str = "\
 voice-cli verify-plugin <plugin.so> [--runtime-dir <dir>] [--target-tag <backend:tag>] \
