@@ -43,6 +43,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+import release_catalog
+
 QNN_TOOLS_DIR = str(REPO_ROOT / "tools" / "qnn-locdit-export")
 if QNN_TOOLS_DIR not in sys.path:
     sys.path.insert(0, QNN_TOOLS_DIR)
@@ -997,11 +1002,13 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
 
     version_tag = args.version or str(prof.get("default_version", "v1.0.0-beta.7"))
     validate_safe_basename(version_tag, label="version tag")
-    build_number = (
-        args.build_number
-        if args.build_number is not None
-        else int(prof.get("default_build_number", 1))
-    )
+    derived_version_code = release_catalog.derive_version_code_from_tag(version_tag)
+    if args.build_number is not None:
+        build_number = int(args.build_number)
+    elif derived_version_code is not None:
+        build_number = derived_version_code
+    else:
+        build_number = int(prof.get("default_build_number", 1))
     if build_number <= 0:
         raise ValueError(f"--build-number must be >= 1 (got {build_number})")
 
@@ -2109,6 +2116,68 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     )
                 )
 
+    # 6b. Release versionCode canonical & monotonicity check against build/release-manifest.json
+    if not is_bbpack:
+        derived_vc = release_catalog.derive_version_code_from_tag(plan.version_tag)
+        if derived_vc is not None:
+            manifest_err: Optional[str] = None
+            max_published_vc: Optional[int] = None
+            if not release_catalog.MANIFEST.is_file():
+                manifest_err = f"Release manifest not found: {release_catalog.MANIFEST}"
+            else:
+                try:
+                    manifest_data = release_catalog._loads_strict_json(
+                        release_catalog.MANIFEST.read_text(encoding="utf-8")
+                    )
+                    max_published_vc = release_catalog.max_published_core_version_code(manifest_data)
+                except Exception as exc:
+                    manifest_err = f"Failed to parse release manifest {release_catalog.MANIFEST}: {exc}"
+
+            if manifest_err is not None or max_published_vc is None:
+                checks.append(
+                    CheckItem(
+                        "release_version_code",
+                        "fail",
+                        manifest_err or f"Unable to determine published Core versionCode from {release_catalog.MANIFEST}",
+                        {
+                            "version_code": plan.build_number,
+                            "canonical_version_code": derived_vc,
+                            "manifest_path": str(release_catalog.MANIFEST),
+                        },
+                        fix="Restore a valid `build/release-manifest.json` and run `python3 scripts/release_catalog.py --check`.",
+                    )
+                )
+            else:
+                min_required_vc = max(derived_vc, max_published_vc)
+                if plan.build_number < min_required_vc and not plan.allow_downgrade:
+                    checks.append(
+                        CheckItem(
+                            "release_version_code",
+                            "fail",
+                            f"versionCode={plan.build_number} for {plan.version_tag} is lower than required {min_required_vc} "
+                            f"(canonical={derived_vc}, published max={max_published_vc})",
+                            {
+                                "version_code": plan.build_number,
+                                "canonical_version_code": derived_vc,
+                                "max_published_version_code": max_published_vc,
+                            },
+                            fix=f"Omit --build-number to auto-derive {derived_vc} (or pass --build-number >= {min_required_vc} / --allow-downgrade).",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckItem(
+                            "release_version_code",
+                            "ok",
+                            f"Release versionCode={plan.build_number} for {plan.version_tag} (canonical={derived_vc}, published max={max_published_vc})",
+                            {
+                                "version_code": plan.build_number,
+                                "canonical_version_code": derived_vc,
+                                "max_published_version_code": max_published_vc,
+                            },
+                        )
+                    )
+
     ok = all(c.status != "fail" for c in checks)
     return ok, checks, qtts_info
 
@@ -2310,6 +2379,8 @@ def _verify_apk_release_gates(
     require_16kb_align: bool,
     allow_debug_sign: bool,
     forbid_permissions: Sequence[str],
+    expected_version_code: Optional[int] = None,
+    expected_version_name: Optional[str] = None,
 ) -> Tuple[str, List[str]]:
     if require_16kb_align:
         _run([str(zipalign), "-c", "-P", "16", "4", str(apk_path)], env=base_env)
@@ -2352,6 +2423,27 @@ def _verify_apk_release_gates(
     for forbidden in forbid_permissions:
         if forbidden in declared_perms:
             raise RuntimeError(f"Release gate FAILED: forbidden permission '{forbidden}' present in APK!")
+
+    if expected_version_code is not None or expected_version_name is not None:
+        badging = subprocess.run(
+            [str(aapt2), "dump", "badging", str(apk_path)],
+            capture_output=True,
+            text=True,
+            env=base_env,
+            check=True,
+        ).stdout
+        m_vc = re.search(r"versionCode='(\d+)'", badging)
+        m_vn = re.search(r"versionName='([^']*)'", badging)
+        actual_vc = int(m_vc.group(1)) if m_vc else None
+        actual_vn = m_vn.group(1) if m_vn else None
+        if expected_version_code is not None and actual_vc != expected_version_code:
+            raise RuntimeError(
+                f"Release gate FAILED: APK versionCode mismatch (expected={expected_version_code}, actual={actual_vc})"
+            )
+        if expected_version_name is not None and actual_vn != expected_version_name:
+            raise RuntimeError(
+                f"Release gate FAILED: APK versionName mismatch (expected={expected_version_name!r}, actual={actual_vn!r})"
+            )
 
     return actual_cert_sha, declared_perms
 
@@ -2831,6 +2923,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 require_16kb_align=plan.require_16kb_align,
                 allow_debug_sign=plan.allow_debug_sign,
                 forbid_permissions=plan.forbid_permissions,
+                expected_version_code=plan.build_number,
+                expected_version_name=plan.build_name,
             )
             apk_sha256 = _sha256_file(plan.out_apk)
             apk_size = plan.out_apk.stat().st_size

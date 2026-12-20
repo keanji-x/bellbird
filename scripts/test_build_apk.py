@@ -2243,3 +2243,202 @@ def test_ming_npu_v79_profile_plan_and_bbpack_archive(tmp_path: Path):
     assert verified["modelId"] == "ming_dense"
     assert verified["modelFile"] == "ming.qtts"
 
+
+def test_release_version_auto_derives_version_code_and_blocks_downgrade():
+    plan_final = MOD.resolve_plan(
+        MOD.parse_args(["--no-local-config", "--profile", "voxcpm2-core-qcom", "--version", "v0.4.0"])
+    )
+    assert plan_final.build_number == 40099
+
+    plan_rc = MOD.resolve_plan(
+        MOD.parse_args(["--no-local-config", "--profile", "voxcpm2-core-qcom", "--version", "v0.4.0-rc.1"])
+    )
+    assert plan_rc.build_number == 40001
+    assert plan_rc.build_number < plan_final.build_number
+
+    # Non-release dev tag keeps profile default_build_number (20 for voxcpm2-core-qcom).
+    plan_dev = MOD.resolve_plan(
+        MOD.parse_args(["--no-local-config", "--profile", "voxcpm2-core-qcom", "--version", "v1.0.0-beta.7"])
+    )
+    assert plan_dev.build_number == 20
+
+    # Explicit lower --build-number on a release tag MUST fail doctor preflight unless --allow-downgrade.
+    low_plan = MOD.resolve_plan(
+        MOD.parse_args([
+            "--no-local-config",
+            "--profile",
+            "voxcpm2-core-qcom",
+            "--version",
+            "v0.4.0",
+            "--build-number",
+            "1",
+        ])
+    )
+    _, checks_low, _ = MOD.run_doctor(low_plan)
+    vc_check_low = {c.id: c for c in checks_low}["release_version_code"]
+    assert vc_check_low.status == "fail"
+    assert "40099" in vc_check_low.summary
+
+    plan_override = MOD.resolve_plan(
+        MOD.parse_args([
+            "--no-local-config",
+            "--profile",
+            "voxcpm2-core-qcom",
+            "--version",
+            "v0.4.0",
+            "--build-number",
+            "1",
+            "--allow-downgrade",
+        ])
+    )
+    _, checks_override, _ = MOD.run_doctor(plan_override)
+    assert {c.id: c for c in checks_override}["release_version_code"].status == "ok"
+
+
+def test_doctor_fails_closed_when_release_manifest_missing_or_corrupt(tmp_path: Path, monkeypatch):
+    plan = MOD.resolve_plan(
+        MOD.parse_args(["--no-local-config", "--profile", "voxcpm2-core-qcom", "--version", "v0.4.0"])
+    )
+    plan_allow = MOD.resolve_plan(
+        MOD.parse_args([
+            "--no-local-config",
+            "--profile",
+            "voxcpm2-core-qcom",
+            "--version",
+            "v0.4.0",
+            "--allow-downgrade",
+        ])
+    )
+
+    # 1. Missing build/release-manifest.json MUST fail closed (even with --allow-downgrade).
+    missing_manifest = tmp_path / "does-not-exist.json"
+    monkeypatch.setattr(MOD.release_catalog, "MANIFEST", missing_manifest)
+    for p in (plan, plan_allow):
+        ok, checks, _ = MOD.run_doctor(p)
+        assert ok is False
+        chk = {c.id: c for c in checks}["release_version_code"]
+        assert chk.status == "fail"
+        assert "not found" in chk.summary.lower()
+
+    # 2. Corrupt JSON manifest MUST fail closed.
+    corrupt_manifest = tmp_path / "corrupt.json"
+    corrupt_manifest.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(MOD.release_catalog, "MANIFEST", corrupt_manifest)
+    ok, checks, _ = MOD.run_doctor(plan)
+    assert ok is False
+    chk = {c.id: c for c in checks}["release_version_code"]
+    assert chk.status == "fail"
+    assert "Failed to parse release manifest" in chk.summary
+
+    # 3. Empty JSON object (no core_qcom entries) MUST fail closed.
+    empty_manifest = tmp_path / "empty.json"
+    empty_manifest.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(MOD.release_catalog, "MANIFEST", empty_manifest)
+    ok, checks, _ = MOD.run_doctor(plan)
+    assert ok is False
+    assert {c.id: c for c in checks}["release_version_code"].status == "fail"
+
+    # 4. Invalid version_code type in manifest MUST fail closed.
+    bad_vc_manifest = tmp_path / "bad_vc.json"
+    bad_vc_manifest.write_text(
+        json.dumps({"stable": {"core_qcom": {"tag": "v0.4.0", "version_code": "40099"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(MOD.release_catalog, "MANIFEST", bad_vc_manifest)
+    ok, checks, _ = MOD.run_doctor(plan)
+    assert ok is False
+    assert {c.id: c for c in checks}["release_version_code"].status == "fail"
+
+    # 5. Mandatory v0.5.0-rc.1 with null / missing / mismatched version_code MUST fail closed
+    # so v0.4.0 doctor check cannot falsely pass.
+    for case_name, core_entry in (
+        ("null", {"tag": "v0.5.0-rc.1", "version_code": None}),
+        ("missing", {"tag": "v0.5.0-rc.1"}),
+        ("mismatched", {"tag": "v0.5.0-rc.1", "version_code": 1}),
+    ):
+        case_manifest = tmp_path / f"bad_{case_name}.json"
+        case_manifest.write_text(
+            json.dumps({"preview": {"core_qcom": core_entry}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(MOD.release_catalog, "MANIFEST", case_manifest)
+        ok, checks, _ = MOD.run_doctor(plan)
+        assert ok is False, case_name
+        assert {c.id: c for c in checks}["release_version_code"].status == "fail", case_name
+
+
+def test_verify_apk_release_gates_checks_version_code_and_name(tmp_path: Path, monkeypatch):
+    apk = tmp_path / "dummy.apk"
+    apk.write_bytes(b"PK")
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str):
+            self.stdout = stdout
+            self.returncode = 0
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        cmd_list = [str(x) for x in cmd]
+        if "apksigner" in cmd_list[0]:
+            return _FakeCompleted(
+                "Signer #1 certificate DN: CN=Bellbird Release\n"
+                "Signer #1 certificate SHA-256 digest: " + "a" * 64 + "\n"
+            )
+        if "permissions" in cmd_list:
+            return _FakeCompleted("package: io.bellbird.tts\n")
+        if "badging" in cmd_list:
+            return _FakeCompleted(
+                "package: name='io.bellbird.tts' versionCode='40099' versionName='0.4.0' platformBuildVersionName='15'\n"
+            )
+        return _FakeCompleted("")
+
+    monkeypatch.setattr(MOD.subprocess, "run", fake_subprocess_run)
+
+    # Matching versionCode and versionName pass cleanly.
+    MOD._verify_apk_release_gates(
+        apk_path=apk,
+        zipalign=Path("zipalign"),
+        apksigner=Path("apksigner"),
+        aapt2=Path("aapt2"),
+        base_env={},
+        key_props=None,
+        java_home=None,
+        require_16kb_align=False,
+        allow_debug_sign=False,
+        forbid_permissions=("android.permission.QUERY_ALL_PACKAGES",),
+        expected_version_code=40099,
+        expected_version_name="0.4.0",
+    )
+
+    # Mismatched versionCode MUST fail release gate.
+    with pytest.raises(RuntimeError, match="APK versionCode mismatch"):
+        MOD._verify_apk_release_gates(
+            apk_path=apk,
+            zipalign=Path("zipalign"),
+            apksigner=Path("apksigner"),
+            aapt2=Path("aapt2"),
+            base_env={},
+            key_props=None,
+            java_home=None,
+            require_16kb_align=False,
+            allow_debug_sign=False,
+            forbid_permissions=("android.permission.QUERY_ALL_PACKAGES",),
+            expected_version_code=1,
+            expected_version_name="0.4.0",
+        )
+
+    # Mismatched versionName MUST fail release gate.
+    with pytest.raises(RuntimeError, match="APK versionName mismatch"):
+        MOD._verify_apk_release_gates(
+            apk_path=apk,
+            zipalign=Path("zipalign"),
+            apksigner=Path("apksigner"),
+            aapt2=Path("aapt2"),
+            base_env={},
+            key_props=None,
+            java_home=None,
+            require_16kb_align=False,
+            allow_debug_sign=False,
+            forbid_permissions=("android.permission.QUERY_ALL_PACKAGES",),
+            expected_version_code=40099,
+            expected_version_name="0.3.0",
+        )

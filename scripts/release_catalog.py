@@ -4,15 +4,331 @@ import json
 import re
 import subprocess
 import tomllib
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "build/release-manifest.json"
+SITE_MODELS = ROOT / "site/models.json"
+ASSET_MODELS = ROOT / "app/assets/models.json"
 REPO = "keanji-x/bellbird"
 BASE = f"https://github.com/{REPO}/releases"
 GUIDE = "https://keanji-x.github.io/bellbird/download.html"
 START = "<!-- support:start -->"
 END = "<!-- support:end -->"
+_SEMVER_RELEASE_RE = re.compile(
+    r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$"
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_CATALOG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_MODEL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FORBIDDEN_PERCENT_ESCAPE_RE = re.compile(r"%(00|25|2e|2f|5c)", re.IGNORECASE)
+_MALFORMED_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_MAX_CATALOG_JSON_BYTES = 262_144
+_MAX_URL_LENGTH = 1024
+_MAX_RELATIVE_PATH_LENGTH = 512
+_INT64_MAX = (1 << 63) - 1
+_MIN_ENFORCED_VERSION_CODE = 40_000  # v0.4.0-rc.1 and all future releases
+
+
+def derive_version_code_from_tag(tag: str) -> int | None:
+    """Deterministically map a release tag `vM.m.p[-rc.N]` to a monotonic Android versionCode.
+
+    Formula:
+      - `vM.m.p-rc.N` (1 <= N <= 98) -> M * 1_000_000 + m * 10_000 + p * 100 + N
+      - `vM.m.p`                     -> M * 1_000_000 + m * 10_000 + p * 100 + 99
+    Returns `None` for non-release dev/beta/model/detect tags.
+    Raises `ValueError` if numeric components exceed safe slot bounds.
+    """
+    m = _SEMVER_RELEASE_RE.fullmatch(tag.strip())
+    if not m:
+        return None
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    rc = int(m.group(4)) if m.group(4) is not None else None
+    if major > 2000 or minor > 99 or patch > 99:
+        raise ValueError(
+            f"Release tag {tag!r} exceeds versionCode slot bounds (major<=2000, minor<=99, patch<=99)"
+        )
+    if rc is not None and not (1 <= rc <= 98):
+        raise ValueError(f"Release candidate number in {tag!r} must be in 1..98")
+    return major * 1_000_000 + minor * 10_000 + patch * 100 + (rc if rc is not None else 99)
+
+
+_CORE_TAG_BASE_RE = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+
+
+def _validate_core_version_code(key: str, asset: dict, preview: bool) -> int:
+    """Validate `core_qcom` tag & `version_code`, returning the effective published versionCode."""
+    tag = asset.get("tag")
+    pattern = _CORE_TAG_BASE_RE + (r"-rc\.[1-9]\d*" if preview else "")
+    if not isinstance(tag, str) or not re.fullmatch(pattern, tag):
+        raise ValueError(f"Invalid release: {key}")
+    expected_vc = derive_version_code_from_tag(tag)
+    if expected_vc is None:
+        raise ValueError(f"Invalid core release tag for {key}: {tag!r}")
+    if "version_code" in asset:
+        vc = asset["version_code"]
+        if type(vc) is not int or vc <= 0:
+            raise ValueError(f"Invalid version_code for {key}: {vc!r}")
+        if vc != expected_vc:
+            raise ValueError(
+                f"Mismatched version_code for {key} ({tag}): got {vc}, expected {expected_vc}"
+            )
+        return vc
+    if expected_vc >= _MIN_ENFORCED_VERSION_CODE:
+        raise ValueError(
+            f"Missing required version_code={expected_vc} on {key} ({tag}) in release-manifest.json"
+        )
+    return 1
+
+
+def max_published_core_version_code(data: dict) -> int:
+    """Return the highest validated Core APK `version_code` (or 1 for legacy < v0.4.0 entries)."""
+    if not isinstance(data, dict):
+        raise ValueError("release-manifest.json root must be an object")
+    highest = 1
+    found_core = False
+    for ch_name in ("archive", "stable", "preview"):
+        ch = data.get(ch_name)
+        if ch is None:
+            continue
+        if not isinstance(ch, dict):
+            raise ValueError(f"release-manifest.json channel {ch_name!r} must be an object")
+        if ch_name == "preview" and not ch:
+            continue
+        core = ch.get("core_qcom")
+        if not isinstance(core, dict):
+            raise ValueError(f"release-manifest.json {ch_name}.core_qcom must be an object")
+        found_core = True
+        vc = _validate_core_version_code("core_qcom", core, preview=(ch_name == "preview"))
+        if vc > highest:
+            highest = vc
+    if not found_core:
+        raise ValueError("release-manifest.json contains no core_qcom release entries")
+    return highest
+
+
+def _loads_strict_json(raw_text: str):
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(val: str) -> None:
+        raise ValueError(f"Non-standard JSON constant not allowed: {val!r}")
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_constant,
+    )
+
+
+def _is_safe_model_filename(name: str) -> bool:
+    return bool(name) and ".." not in name and bool(_SAFE_MODEL_FILE_RE.fullmatch(name))
+
+
+def _is_safe_relative_repo_path(path: str) -> bool:
+    if not path or len(path) > _MAX_RELATIVE_PATH_LENGTH:
+        return False
+    if path.startswith("/") or path.endswith("/"):
+        return False
+    if "\\" in path or "%" in path:
+        return False
+    return all(_is_safe_model_filename(seg) for seg in path.split("/"))
+
+
+def _decode_strict_percent_utf8(raw_path: str) -> str | None:
+    out = bytearray()
+    i = 0
+    n = len(raw_path)
+    while i < n:
+        ch = raw_path[i]
+        if ch == "%":
+            if i + 2 >= n:
+                return None
+            try:
+                out.append(int(raw_path[i + 1 : i + 3], 16))
+            except ValueError:
+                return None
+            i += 3
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    try:
+        return out.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
+def _is_allowed_bellbird_https_url(raw_url: str) -> bool:
+    if not raw_url or len(raw_url) > _MAX_URL_LENGTH:
+        return False
+    if _CONTROL_OR_WHITESPACE_RE.search(raw_url) or "\\" in raw_url:
+        return False
+    if any(ch in raw_url for ch in '<>"^`{|}[]'):
+        return False
+    if _MALFORMED_PERCENT_ESCAPE_RE.search(raw_url):
+        return False
+    scheme_sep = raw_url.find("://")
+    if scheme_sep <= 0 or raw_url[:scheme_sep].lower() != "https":
+        return False
+    after_scheme = raw_url[scheme_sep + 3 :]
+    m_sep = re.search(r"[/?#]", after_scheme)
+    raw_authority = after_scheme if m_sep is None else after_scheme[: m_sep.start()]
+    if not raw_authority or "@" in raw_authority or ":" in raw_authority:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.netloc or parsed.port is not None:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host or raw_authority.lower() != host:
+        return False
+    rest = "" if m_sep is None else after_scheme[m_sep.start() :]
+    raw_path = re.split(r"[?#]", rest, maxsplit=1)[0]
+    if _MALFORMED_PERCENT_ESCAPE_RE.search(raw_path) or _FORBIDDEN_PERCENT_ESCAPE_RE.search(raw_path):
+        return False
+    decoded_path = _decode_strict_percent_utf8(raw_path)
+    if decoded_path is None:
+        return False
+    if "\\" in decoded_path or any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded_path):
+        return False
+    if ".." in raw_path.split("/") or ".." in decoded_path.split("/"):
+        return False
+    if host == "keanji-x.github.io":
+        return raw_path == "/bellbird" or raw_path.startswith("/bellbird/")
+    if host == "github.com":
+        return raw_path == "/keanji-x/bellbird" or raw_path.startswith("/keanji-x/bellbird/")
+    if host in ("modelscope.cn", "www.modelscope.cn"):
+        return raw_path == "/models/KeanjiX/bellbird" or raw_path.startswith("/models/KeanjiX/bellbird/")
+    if host in ("huggingface.co", "www.huggingface.co"):
+        return (
+            raw_path == "/xiejiann/bellbird"
+            or raw_path.startswith("/xiejiann/bellbird/")
+            or raw_path.startswith("/api/resolve-cache/models/xiejiann/bellbird/")
+        )
+    return False
+
+
+def validate_models_catalog(
+    manifest_data: dict,
+    site_models_path: Path = SITE_MODELS,
+    asset_models_path: Path = ASSET_MODELS,
+) -> dict:
+    """Enforce byte-identical models.json copies, full client parser parity, and `minAppVersionCode`."""
+    if not site_models_path.is_file():
+        raise ValueError(f"Missing model catalog: {site_models_path}")
+    if not asset_models_path.is_file():
+        raise ValueError(f"Missing bundled model catalog: {asset_models_path}")
+    site_bytes = site_models_path.read_bytes()
+    asset_bytes = asset_models_path.read_bytes()
+    if site_bytes != asset_bytes:
+        raise ValueError(
+            "site/models.json and app/assets/models.json have drifted; keep them byte-identical"
+        )
+    if not site_bytes or len(site_bytes) > _MAX_CATALOG_JSON_BYTES:
+        raise ValueError(
+            f"models.json size {len(site_bytes)} bytes out of allowed range 1..{_MAX_CATALOG_JSON_BYTES}"
+        )
+    doc = _loads_strict_json(site_bytes.decode("utf-8"))
+    if not isinstance(doc, dict) or type(doc.get("schemaVersion")) is not int or doc.get("schemaVersion") != 1:
+        raise ValueError("models.json schemaVersion must be integer 1")
+    updated_at = doc.get("updatedAt")
+    if not isinstance(updated_at, str) or not updated_at:
+        raise ValueError("models.json updatedAt must be a non-empty string")
+    models = doc.get("models")
+    if not isinstance(models, list) or not models:
+        raise ValueError("models.json models must be a non-empty list")
+
+    max_core_vc = max_published_core_version_code(manifest_data)
+    seen_model_ids: set[str] = set()
+    for entry in models:
+        if not isinstance(entry, dict):
+            raise ValueError("models.json entry must be an object")
+        mid = entry.get("id")
+        if not isinstance(mid, str) or not _SAFE_CATALOG_ID_RE.fullmatch(mid):
+            raise ValueError(f"models.json entry has invalid id: {mid!r}")
+        if mid in seen_model_ids:
+            raise ValueError(f"Duplicate model id in models.json: {mid!r}")
+        seen_model_ids.add(mid)
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"models.json entry {mid} missing non-empty name")
+        m_size = entry.get("sizeBytes")
+        if type(m_size) is not int or m_size < 0 or m_size > _INT64_MAX:
+            raise ValueError(f"models.json entry {mid} has invalid sizeBytes: {m_size!r}")
+        caps = entry.get("capabilities")
+        if not isinstance(caps, list) or any(not isinstance(c, str) or not c for c in caps):
+            raise ValueError(f"models.json entry {mid} has invalid capabilities: {caps!r}")
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in ("available", "coming_soon"):
+            raise ValueError(f"Invalid model status for {mid}: {status!r}")
+        targets = entry.get("targets")
+        if not isinstance(targets, dict):
+            raise ValueError(f"Invalid targets map for {mid}")
+        for arch, target in targets.items():
+            if not isinstance(arch, str) or not _SAFE_CATALOG_ID_RE.fullmatch(arch):
+                raise ValueError(f"Invalid target arch key for {mid}: {arch!r}")
+            if not isinstance(target, dict):
+                raise ValueError(f"Invalid target object for {mid}/{arch}")
+            version = target.get("version")
+            if not isinstance(version, str) or not version:
+                raise ValueError(f"Missing or empty target version for {mid}/{arch}")
+            fname = target.get("fileName")
+            if (
+                not isinstance(fname, str)
+                or not _is_safe_model_filename(fname)
+                or not fname.lower().endswith((".bbpack", ".qtts"))
+            ):
+                raise ValueError(f"Invalid model target fileName for {mid}/{arch}: {fname!r}")
+            t_size = target.get("sizeBytes")
+            if type(t_size) is not int or t_size < 0 or t_size > _INT64_MAX:
+                raise ValueError(f"Invalid target sizeBytes for {mid}/{arch}: {t_size!r}")
+            sha = target.get("sha256")
+            if not isinstance(sha, str):
+                raise ValueError(f"Invalid target sha256 type for {mid}/{arch}: {sha!r}")
+            cn_path = target.get("cnPath")
+            if not isinstance(cn_path, str):
+                raise ValueError(f"Invalid target cnPath type for {mid}/{arch}: {cn_path!r}")
+            if cn_path and not _is_safe_relative_repo_path(cn_path):
+                raise ValueError(f"Invalid target cnPath for {mid}/{arch}: {cn_path!r}")
+            intl_url = target.get("intlUrl")
+            if not isinstance(intl_url, str):
+                raise ValueError(f"Invalid target intlUrl type for {mid}/{arch}: {intl_url!r}")
+            if intl_url and not _is_allowed_bellbird_https_url(intl_url):
+                raise ValueError(f"Disallowed target intlUrl for {mid}/{arch}: {intl_url!r}")
+            if "minAppVersionCode" in target:
+                min_vc = target["minAppVersionCode"]
+                if type(min_vc) is not int or min_vc < 0 or min_vc > _INT64_MAX:
+                    raise ValueError(
+                        f"Invalid minAppVersionCode for {mid}/{arch}: {min_vc!r} (expected non-negative int)"
+                    )
+            else:
+                min_vc = 0
+            has_download = bool(cn_path) or bool(intl_url)
+            if has_download:
+                if not _SHA256_RE.fullmatch(sha):
+                    raise ValueError(
+                        f"Downloadable target {mid}/{arch} requires valid 64-char lowercase sha256"
+                    )
+                if min_vc > max_core_vc:
+                    raise ValueError(
+                        f"Downloadable target {mid}/{arch} requires minAppVersionCode={min_vc}, "
+                        f"exceeding highest published Core APK version_code={max_core_vc} "
+                        f"in build/release-manifest.json"
+                    )
+            elif sha and not _SHA256_RE.fullmatch(sha):
+                raise ValueError(f"Invalid sha256 for {mid}/{arch}: {sha!r}")
+    return doc
 
 
 def refresh(assets, preview, releases, frozen=()):
@@ -47,13 +363,19 @@ def checksum(asset):
 def package(key, asset, preview):
     tag, name = asset["tag"], asset["file"]
     kind = key.split("_")[0]
-    tags = {"core": r"v\d+\.\d+\.\d+", "model": r"model-v\d+", "detect": r"detect-v\d+\.\d+\.\d+"}
-    pattern = tags[kind] + (r"-rc\.\d+" if preview else "")
+    tags = {
+        "core": _CORE_TAG_BASE_RE,
+        "model": r"model-v[1-9]\d*",
+        "detect": r"detect-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)",
+    }
+    pattern = tags[kind] + (r"-rc\.[1-9]\d*" if preview else "")
     if not re.fullmatch(pattern, tag) or not re.fullmatch(r"[\w.-]+\.apk", name):
         raise ValueError(f"Invalid release: {key}")
     size = asset["bytes"]
     if type(size) is not int or size <= 0 or not re.fullmatch("[a-f0-9]{64}", asset["sha256"]):
         raise ValueError(f"Invalid metadata: {key}")
+    if kind == "core":
+        _validate_core_version_code(key, asset, preview)
     url = f"{BASE}/download/{tag}/"
     return dict(id=key, kind=kind, status="available", version=tag, fileName=name, bytes=size,
                 size=f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.2f} MiB",
@@ -117,6 +439,24 @@ def catalog(data):
         raise ValueError("Archived builds cannot be selected for downloads")
     stable = channel(data[base], False)
     preview = channel(data.get("preview"), True)
+    if stable and preview:
+        base_core = data[base]["core_qcom"]
+        prev_core = data["preview"]["core_qcom"]
+        base_derived = derive_version_code_from_tag(base_core["tag"])
+        prev_derived = derive_version_code_from_tag(prev_core["tag"])
+        if base_derived is None or prev_derived is None:
+            raise ValueError("Core release tags must derive a valid versionCode")
+        if prev_derived <= base_derived:
+            raise ValueError(
+                f"Preview core tag {prev_core['tag']} ({prev_derived}) must exceed "
+                f"{base} core tag {base_core['tag']} ({base_derived})"
+            )
+        base_vc = base_core.get("version_code")
+        prev_vc = prev_core.get("version_code")
+        if type(base_vc) is int and type(prev_vc) is int and prev_vc <= base_vc:
+            raise ValueError(
+                f"Preview core version_code ({prev_vc}) must exceed {base} core version_code ({base_vc})"
+            )
     channels = {base: stable, "preview": preview}
     selected = channels.get(data["downloads"])
     if not selected:
@@ -288,6 +628,7 @@ def main():
         refresh(active, base == "archive", releases, data.get("frozen", []))
         refresh(data.get("preview", {}), True, releases, data.get("frozen", []))
     public, channels = catalog(data)
+    validate_models_catalog(data)
     notes = render_notes(data, public, channels)
     outputs = {
         MANIFEST: json.dumps(data, ensure_ascii=False, indent=2) + "\n",
