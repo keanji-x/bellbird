@@ -15,22 +15,24 @@ use voice_contract::{
     TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
+#[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+use voice_models::factory::TtsRegistration;
 #[cfg(feature = "mock-backend")]
 use voice_models::mock::MockModelFactory;
 #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+#[cfg(test)]
 use voice_models::mock::MockPipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
 #[cfg(feature = "kleidiai-backend")]
-use voice_models::voxcpm15::{VoxCpm15Pipeline, VoxCpmModelFactory};
-use voice_models::{
-    BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline,
-};
+use voice_models::factory::packaged_tts;
+use voice_models::factory::OutputMode;
+use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
 #[cfg(feature = "kleidiai-backend")]
-use voice_runtime::package::{ModelArch, QttsContainer};
+use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 #[cfg(feature = "kleidiai-backend")]
-use voice_runtime::{ModelFactory, ModelLoadRequest};
+use voice_runtime::ModelLoadRequest;
 pub use voice_runtime::{
     EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuLeaseGuard,
     NpuPolicy, ProtectedHandle, ResidencyState,
@@ -58,12 +60,6 @@ pub struct BatchStreamHandle {
     inner: Box<dyn BatchPcmStream>,
     alignment: ReaderAlignment,
     _lease: Option<NpuLeaseGuard>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputMode {
-    Contract,
-    Native,
 }
 
 struct DefaultTtsBinding {
@@ -158,7 +154,9 @@ pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
         #[cfg(feature = "kleidiai-backend")]
-        rt.register_factory(Arc::new(VoxCpmModelFactory::contract()));
+        for entry in packaged_tts(OutputMode::Contract) {
+            rt.register_factory(Arc::clone(entry.factory()));
+        }
         #[cfg(feature = "mock-backend")]
         rt.register_factory(Arc::new(MockModelFactory));
         rt
@@ -313,11 +311,7 @@ fn init_with_output(
             cache_path,
             ModelLoadConfig::default(),
             |model| {
-                let mock = Arc::clone(model)
-                    .into_any_arc()
-                    .downcast::<MockPipeline>()
-                    .map_err(|_| TtsError::InvalidModel("mock factory type mismatch".into()))?;
-                prepare_and_lock_voices_dir(mock as Arc<dyn VoicePipeline>)
+                prepare_and_lock_voices_dir(TtsRegistration::new(MockModelFactory).pipeline(model)?)
             },
         )?
     };
@@ -326,41 +320,23 @@ fn init_with_output(
     let (protected, (pipeline, apply_guard)) = {
         let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
-        match container.arch() {
-            ModelArch::VoxCpm15 => {
-                let factory: Arc<dyn ModelFactory> = Arc::new(match output {
-                    OutputMode::Native => VoxCpmModelFactory::native(),
-                    OutputMode::Contract => VoxCpmModelFactory::contract(),
-                });
-                let req = ModelLoadRequest {
-                    source: &source,
-                    package: Some(container),
-                    cache_dir: cache_path,
-                    device: rt.device_profile(),
-                    thermal: thermal.clone(),
-                    config: ModelLoadConfig::default(),
-                };
-                rt.load_with_factory_protected_then(&factory, &req, |model| {
-                    let vox = Arc::clone(model)
-                        .into_any_arc()
-                        .downcast::<VoxCpm15Pipeline>()
-                        .map_err(|_| {
-                            TtsError::InvalidModel("voxcpm factory type mismatch".into())
-                        })?;
-                    prepare_and_lock_voices_dir(vox as Arc<dyn VoicePipeline>)
-                })?
-            }
-            ModelArch::ProsodyLm => {
-                return Err(TtsError::InvalidModel(
-                    "prosody_lm model cannot be loaded as the primary TTS engine".into(),
-                ));
-            }
-            ModelArch::Unknown(other) => {
-                return Err(TtsError::InvalidModel(format!(
-                    "unsupported .qtts model_arch: {other}"
-                )));
-            }
-        }
+        let arch = container.arch_str();
+        let entry = packaged_tts(output)
+            .find(|e| e.factory().supports_arch(arch))
+            .ok_or_else(|| {
+                TtsError::InvalidModel(format!("unsupported primary TTS model_arch: {arch}"))
+            })?;
+        let req = ModelLoadRequest {
+            source: &source,
+            package: Some(container),
+            cache_dir: cache_path,
+            device: rt.device_profile(),
+            thermal: thermal.clone(),
+            config: ModelLoadConfig::default(),
+        };
+        rt.load_with_factory_protected_then(entry.factory(), &req, |model| {
+            prepare_and_lock_voices_dir(entry.pipeline(model)?)
+        })?
     };
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]

@@ -234,6 +234,10 @@ impl LoadedModel for MockPipeline {
 /// [`ModelFactory`] creating [`MockPipeline`] instances for the `"mock"` architecture.
 pub struct MockModelFactory;
 
+impl crate::factory::TtsFactory for MockModelFactory {
+    type Pipeline = MockPipeline;
+}
+
 impl ModelFactory for MockModelFactory {
     fn supports_arch(&self, arch: &str) -> bool {
         arch.trim().eq_ignore_ascii_case("mock")

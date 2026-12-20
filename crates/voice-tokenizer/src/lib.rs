@@ -1,10 +1,9 @@
 //! Standalone GPT-2 byte-level BPE tokenizer matching HuggingFace Qwen2/Qwen3 `tokenizer.json`.
 //!
-//! Deliberately decoupled from `voice-models::qwen3_tokenizer` (which is TTS-specialized):
 //! - Runs Unicode NFC normalization -> Qwen2 regex-equivalent pre-tokenization -> ByteLevel
 //!   UTF-8 byte mapping -> exact lowest-rank greedy BPE merge.
 //! - NEVER matches `added_tokens` (e.g. `<|im_start|>`, `<think>`) inside body text; chat
-//!   template tokens are supplied exclusively from `ProsodyChatTemplate`.
+//!   template tokens are supplied by the calling model.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

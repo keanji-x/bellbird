@@ -235,11 +235,11 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "unicode-normalization",
  "voice-contract",
  "voice-hal",
  "voice-nn",
  "voice-runtime",
+ "voice-tokenizer",
 ]
 
 [[package]]
@@ -265,6 +265,16 @@ dependencies = [
  "voice-models",
  "voice-prosody",
  "voice-runtime",
+]
+
+[[package]]
+name = "voice-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "voice-contract",
 ]
 
 [[package]]
