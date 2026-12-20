@@ -1,0 +1,171 @@
+//! Optional fixed-size causal prompt prefill. Only real positions enter the CPU cache.
+use super::*;
+use voice_nn::KvCache;
+use voice_runtime::accel::read_bundle_manifest_subgraphs;
+
+// The initial system tokens include a residual above FP16 range. Keep this
+// region in the CPU backbone and pass only its K/V to the accelerator.
+const P: usize = 40;
+const S: usize = 128;
+const GROUPS: usize = 6;
+const WIDTH: usize = 896;
+
+pub(super) struct Prefill {
+    graphs: Vec<Arc<dyn CompiledSubgraph>>,
+    params: AccelRunParams,
+    prefix: std::sync::OnceLock<Vec<f32>>,
+}
+
+fn prefix_rows(cache: &KvCache) -> Vec<f32> {
+    let mut data = Vec::with_capacity(GROUPS * 16 * P * 64);
+    for layer in 0..24 {
+        let (k, v) = cache.layer(layer);
+        for rows in [k, v] {
+            for h in [0, 64] {
+                for t in 0..P {
+                    data.extend_from_slice(&rows[t * 128 + h..t * 128 + h + 64]);
+                }
+            }
+        }
+    }
+    data
+}
+
+fn import_group(
+    cache: &mut KvCache,
+    group: usize,
+    start: usize,
+    width: usize,
+    n: usize,
+    kv: &[f32],
+) {
+    // Graph [layer, K/V, head, time, dim] -> CPU [layer][K/V][time, head, dim].
+    for layer in 0..4 {
+        let (k, v) = cache.layer_mut(group * 4 + layer);
+        for (kind, dst) in [k, v].into_iter().enumerate() {
+            for head in 0..2 {
+                let base = ((layer * 2 + kind) * 2 + head) * width * 64;
+                for t in 0..n {
+                    let idx = (start + t) * 128 + head * 64;
+                    dst[idx..idx + 64].copy_from_slice(&kv[base + t * 64..base + (t + 1) * 64]);
+                }
+            }
+        }
+    }
+}
+
+impl Prefill {
+    pub fn open(
+        backend: &dyn AccelBackend,
+        dir: &Path,
+        fp: [u8; 16],
+        hint: PerfHint,
+    ) -> Result<Option<Self>, TtsError> {
+        let names = read_bundle_manifest_subgraphs(dir)
+            .ok_or_else(|| TtsError::InvalidModel("missing Ming graph catalog".into()))?;
+        if !names.iter().any(|s| s.starts_with("ming.prefill")) {
+            return Ok(None);
+        }
+        let mut graphs = Vec::with_capacity(GROUPS);
+        for i in 0..GROUPS {
+            let name = format!("ming.prefill{i}");
+            if !names.contains(&name) {
+                return Err(TtsError::InvalidModel(format!(
+                    "incomplete prefill bundle: missing {name}"
+                )));
+            }
+            graphs.push(backend.open_subgraph(&name, dir, fp, hint)?);
+        }
+        Ok(Some(Self {
+            graphs,
+            prefix: Default::default(),
+            params: AccelRunParams::new(1, hint.to_abi()),
+        }))
+    }
+
+    pub fn run(
+        &self,
+        prompt: &[Hidden],
+        lm: &super::backbone::Backbone<'_>,
+        cpu: &impl voice_nn::ComputeBackend,
+        state: &mut super::backbone::State,
+        cancel: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        if lm.prefix_len() < P || prompt.len() <= P {
+            return Err(TtsError::InvalidModel("incompatible prefill prefix".into()));
+        }
+        state.cache.reset();
+        if self.prefix.get().is_none() {
+            for &x in &prompt[..P] {
+                lm.step(cpu, state, x, cancel)?;
+            }
+            let _ = self.prefix.set(prefix_rows(&state.cache));
+        }
+        let prefix = self.prefix.get().expect("initialized above");
+        let cache = &mut state.cache;
+        let prompt = &prompt[P..];
+        let n = prompt.len().min(S);
+        let mut x = vec![prompt[n - 1]; S];
+        x[..n].copy_from_slice(&prompt[..n]);
+        let mut y = vec![[0.; WIDTH]; S];
+        let mut kv = vec![0.; 16 * S * 64];
+        let shape = [S as u32, WIDTH as u32, 0, 0];
+        cache.reset();
+        cache.ensure_capacity(P + n);
+        for (group, graph) in self.graphs.iter().enumerate() {
+            let past = &prefix[group * 16 * P * 64..(group + 1) * 16 * P * 64];
+            graph.run_guarded(
+                "ming.prefill",
+                &[
+                    TensorIn::new(c"input", x.as_flattened(), 2, shape),
+                    TensorIn::new(c"past", past, 4, [1, 16, P as u32, 64]),
+                ],
+                &mut [
+                    TensorOut::new(c"hidden", y.as_flattened_mut(), 2, shape),
+                    TensorOut::new(c"kv", &mut kv, 4, [1, 16, S as u32, 64]),
+                ],
+                &self.params,
+                cancel,
+            )?;
+            import_group(cache, group, 0, P, P, past);
+            import_group(cache, group, P, S, n, &kv);
+            std::mem::swap(&mut x, &mut y);
+        }
+        cache.set_len(P + n);
+        Ok(x[n - 1])
+    }
+}
+
+#[test]
+fn transposes_both_heads_without_committing_padding() {
+    let mut cache = KvCache::new(24, 128, P + S);
+    let kv: Vec<_> = (0..16 * S * 64).map(|i| i as f32).collect();
+    import_group(&mut cache, 5, P, S, 119, &kv);
+    assert_eq!(cache.len(), 0);
+    let (k, v) = cache.layer_mut(23);
+    assert_eq!(k[158 * 128 + 63], kv[(12 * S + 118) * 64 + 63]);
+    assert_eq!(v[158 * 128 + 64], kv[(15 * S + 118) * 64]);
+    assert_eq!(v[159 * 128], 0.);
+}
+
+#[test]
+fn prefix_round_trip_preserves_every_layer_and_position() {
+    let mut source = KvCache::new(24, 128, P);
+    for i in 0..24 {
+        let (k, v) = source.layer_mut(i);
+        for j in 0..P * 128 {
+            k[j] = (i * P * 128 + j) as f32;
+            v[j] = -k[j];
+        }
+    }
+    source.set_len(P);
+    let rows = prefix_rows(&source);
+    let mut dst = KvCache::new(24, 128, P);
+    for (group, past) in rows.as_chunks::<{ 16 * P * 64 }>().0.iter().enumerate() {
+        import_group(&mut dst, group, 0, P, P, past);
+    }
+    dst.set_len(P);
+    for i in 0..24 {
+        assert_eq!(source.layer(i), dst.layer(i));
+    }
+}

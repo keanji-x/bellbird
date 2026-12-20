@@ -6,6 +6,7 @@ use voice_runtime::accel::{AccelBackend, CompiledSubgraph, PerfHint};
 
 pub mod backbone;
 mod pipeline;
+mod prefill;
 mod wave;
 pub use pipeline::{MingFactory, MingPipeline};
 pub type Latent = [f32; 64];

@@ -32,6 +32,7 @@ self_cell::self_cell!(
 
 struct Resident {
     step: AcousticStep,
+    prefill: Option<prefill::Prefill>,
     wave: Arc<Wave>,
 }
 
@@ -141,7 +142,17 @@ impl LoadedModel for MingPipeline {
                 self.hint,
             )?;
             let wave = Arc::new(Wave::open(pkg, &self.backend, &self.graphs, self.hint)?);
-            *slot = Some(Arc::new(Resident { step, wave }));
+            let prefill = prefill::Prefill::open(
+                &self.backend,
+                &self.graphs,
+                pkg.model_fingerprint,
+                self.hint,
+            )?;
+            *slot = Some(Arc::new(Resident {
+                step,
+                wave,
+                prefill,
+            }));
         }
         Ok(())
     }
@@ -257,11 +268,16 @@ impl Resident {
         rng: &mut SplitMix64,
         token: &CancelToken,
     ) -> Result<Vec<Latent>, TtsError> {
-        // Cache is private to this stream. Discard all previous body and audio tokens.
-        state.cache.truncate(lm.prefix_len());
-        let skip = state.cache.len();
-        let mut hidden = [0.; 896];
-        for x in lm.prompt(text)?.into_iter().skip(skip) {
+        let prompt = lm.prompt(text)?;
+        let mut hidden = if let Some(pre) = &self.prefill {
+            pre.run(&prompt, lm, cpu, state, token)?
+        } else {
+            // CPU-only prefill can retain the fixed prefix of this stream's IP voice.
+            state.cache.truncate(lm.prefix_len());
+            [0.; 896]
+        };
+        // Prompts longer than the fixed window continue at the first unprocessed token.
+        for x in prompt.into_iter().skip(state.cache.len()) {
             hidden = lm.step(cpu, state, x, token)?;
         }
         let mut frames = Vec::new();

@@ -15,6 +15,16 @@ use voice_hal::thread_pool::ClusterThreadPool;
 /// NPU / DSP execution intentionally lives at the coarser compiled-subgraph boundary rather than
 /// per-operator dispatch so AOT fusion and on-chip VTCM residency are preserved.
 pub trait ComputeBackend {
+    fn gqa_single<const CAP: usize>(
+        &self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        len: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) where
+        Self: Sized;
     fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]);
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]);
     fn matmul_q8_g32(&self, m: usize, lhs: &[f32], rhs: CanonicalQ8G32View<'_>, dst: &mut [f32]);
@@ -84,6 +94,18 @@ impl<'a> CpuBackend<'a> {
 }
 
 impl ComputeBackend for CpuBackend<'_> {
+    fn gqa_single<const CAP: usize>(
+        &self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        len: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
+        crate::attention::gqa_parallel::<CAP>(self.pool, query, keys, values, len, head_dim, out);
+    }
+
     fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]) {
         weights.project(self.pool, x, y, scratch);
     }

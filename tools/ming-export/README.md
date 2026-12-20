@@ -73,3 +73,26 @@ from a CPU/HTP replay fixture. It writes a raw little-endian float array
 with 896 LM values, 24 K/V rows of 256 values each, then the prompt
 embeddings. The diagnostic examples require their own fixtures and never
 participate in production synthesis.
+
+## Optional accelerated prompt processing
+
+The original eight-graph bundle stays supported. To include prompt graphs,
+run the following after exporting the eight sources above. Use a separate
+output directory and deploy the complete resulting manifest and its files.
+
+```bash
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python tools/ming-export/prefill.py \
+    "$WEIGHTS" "$OUT/src"
+python tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
+    --in-dir "$OUT/src" --out-dir "$OUT/with-prefill" --opt-mode 1 \
+    --model-fp "$(cat "$OUT/package.fp")" \
+    --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5}
+```
+
+Only the first 40 fixed prompt positions run once on the CPU and their KV
+is cached for the lifetime of the resident model. This keeps the first
+token's out-of-range residual away from the FP16 graphs. Each graph
+accepts the actual prefix KV and processes up to 128 further positions.
+Only valid KV rows are committed. The CPU processes any remaining tokens.
+Partial bundles fail closed. The six additional contexts cost about 722 MB
+on SM8750. Compare loaded-model latency separately from cold startup.

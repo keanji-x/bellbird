@@ -2,7 +2,7 @@
 use super::Hidden;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::row_q8::RowQ8;
-use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, RopeTable};
+use voice_nn::{ComputeBackend, EmbeddingTable, KvCache, RopeTable};
 use voice_runtime::package::WeightPackage;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 
@@ -149,7 +149,6 @@ impl<'a> Backbone<'a> {
         let mut qkv = [0.; 1152];
         let mut h = [0.; WIDTH];
         let mut attn = [0.; WIDTH];
-        let mut scores = [0.; CONTEXT];
         let mut gu = [0.; 2 * FF];
         let mut act = [0.; FF];
         for (i, b) in self.layers.iter().enumerate() {
@@ -164,17 +163,13 @@ impl<'a> Backbone<'a> {
             self.rope.apply_inplace(&mut qkv[..1024], 16, pos);
             cache.write_token(i, pos, &qkv[896..1024], &qkv[1024..]);
             let (keys, values) = cache.layer_mut(i);
-            gqa_attend_single(
+            let used = (pos + 1) * 128;
+            cpu.gqa_single::<CONTEXT>(
                 &qkv[..896],
-                keys,
-                values,
+                &keys[..used],
+                &values[..used],
                 pos + 1,
-                14,
-                7,
                 64,
-                128,
-                0.125,
-                &mut scores,
                 &mut attn,
             );
             cpu.project_row_q8(&attn, &b.out, &mut h, &mut state.scratch);
