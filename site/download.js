@@ -83,10 +83,9 @@ function resolveDetectOnlyChip(raw) {
 
 const { assets, chips, mirrors = {} } = RELEASES;
 const coreReady = Boolean(RELEASES.coreReady);
+const minCoreVersion = RELEASES.minCoreVersion || "v0.4.0";
 const coreFile = assets.core_qcom;
-const detectUrl =
-  assets.detect?.downloadUrl ||
-  "https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0";
+const detectUrl = assets.detect?.downloadUrl || RELEASES_URL;
 const mirrorCn = mirrors.cn || "https://modelscope.cn/models/KeanjiX/bellbird";
 const mirrorIntl = mirrors.intl || "https://huggingface.co/xiejiann/bellbird";
 
@@ -322,16 +321,16 @@ if (coreReady && coreFile?.downloadUrl) {
   coreBtn.classList.add("btn--disabled");
   coreBtn.setAttribute("aria-disabled", "true");
   coreBtn.removeAttribute("href");
-  coreBtn.textContent = tr("v0.4.0 即将发布", "v0.4.0 coming soon");
+  coreBtn.textContent = tr(`${minCoreVersion} 即将发布`, `${minCoreVersion} coming soon`);
   get("coreMeta").textContent = tr(
-    "Android · ARM64 · 自动识别高通 NPU（v0.4.0 起支持应用内直下 .bbpack）",
-    "Android · ARM64 · Auto-detects Snapdragon NPU (in-app .bbpack starts in v0.4.0)",
+    `Android · ARM64 · 自动识别高通 NPU（${minCoreVersion} 起支持应用内直下 .bbpack）`,
+    `Android · ARM64 · Auto-detects Snapdragon NPU (in-app .bbpack starts in ${minCoreVersion})`,
   );
   get("notes").href = RELEASES_URL;
   statusNote.hidden = false;
   statusNote.textContent = tr(
-    "新版主程序（v0.4.0）与 .bbpack 模型正在打包上架，发布后可在此一键下载。",
-    "Core v0.4.0 and signed .bbpack models are being packaged for release.",
+    `新版主程序（${minCoreVersion}）与 .bbpack 模型正在打包上架，发布后可在此一键下载。`,
+    `Core ${minCoreVersion} and signed .bbpack models are being packaged for release.`,
   );
 }
 

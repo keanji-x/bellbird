@@ -150,5 +150,6 @@ const RELEASES = {
     "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
   },
   "coreReady": false,
+  "minCoreVersion": "v0.4.0",
   "unverified": true
 };

@@ -1,0 +1,89 @@
+name: Sync Release Catalog
+
+on:
+  release:
+    types: [published, released, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag to sync (e.g. v0.4.0, v0.4.0-rc.1, detect-v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-release-catalog-${{ github.event.inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync build/release-manifest.json & generated site/README catalog
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Sync published release into release-manifest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "No release tag provided."
+            exit 0
+          fi
+          python3 scripts/release_catalog.py --sync-release "$RELEASE_TAG" --ignore-unmanaged
+          python3 scripts/release_catalog.py --check
+
+      - name: Open or update catalog sync PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- build/release-manifest.json site/releases.js README.md README.zh-CN.md; then
+            echo "Release catalog is already up to date for ${RELEASE_TAG}."
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^(v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?|detect-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+            echo "::error::Unexpected tag format after sync: ${RELEASE_TAG}"
+            exit 1
+          fi
+          BRANCH="chore/sync-release-${RELEASE_TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add build/release-manifest.json site/releases.js README.md README.zh-CN.md
+          git commit -m "chore(release): sync release catalog for ${RELEASE_TAG}"
+          git push --force origin "HEAD:${BRANCH}"
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$EXISTING_PR" ]]; then
+            echo "Updated existing sync PR #${EXISTING_PR} for ${RELEASE_TAG}."
+          else
+            PR_BODY="$(printf '%s\n' \
+              "Automated release catalog sync for \`${RELEASE_TAG}\`." \
+              "" \
+              "- Updated \`build/release-manifest.json\` from GitHub Release \`${RELEASE_TAG}\`" \
+              "- Regenerated \`site/releases.js\`, \`README.md\`, and \`README.zh-CN.md\`" \
+              "- Verified \`python3 scripts/release_catalog.py --check\`" \
+              "" \
+              "Merging this PR triggers \`deploy-pages.yml\` to publish the updated download guide to GitHub Pages.")"
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(release): sync catalog for ${RELEASE_TAG}" \
+              --body "$PR_BODY"
+          fi

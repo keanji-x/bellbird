@@ -55,14 +55,19 @@ Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value
 - Allowed HTTPS hosts, safe relative paths, JSON depth/size limits, and duplicate-key rejection must match the Android/Flutter client parser.
 - Every published target's `minAppVersionCode` must not exceed the highest published Core `version_code` in `build/release-manifest.json`.
 
-### 3. Update `build/release-manifest.json` and regenerate assets
+### 3. Sync `build/release-manifest.json` and regenerate assets
 
+**Automated CI/CD sync (preferred):**
+- Publishing or editing a `v0.4.0+` Core Release or `detect-vM.m.p` Release triggers [`.github/workflows/sync-release-catalog.yml`](../.github/workflows/sync-release-catalog.yml), which runs `python3 scripts/release_catalog.py --sync-release <TAG> --ignore-unmanaged` + `--check` and opens/updates a PR against `main` updating `build/release-manifest.json`, `site/releases.js`, `README.md`, and `README.zh-CN.md`. (Requires repo setting **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**.)
+- You can also run the exact same sync command locally: `python3 scripts/release_catalog.py --sync-release <TAG>` (followed by editing `notes[<TAG>]` if you want a custom release summary).
+
+Manual schema rules for `build/release-manifest.json`:
 - Channels use `stable` (or `archive` for retired pre-`v0.4.0` records) and optional `preview` (`-rc.N` prereleases only). Each channel contains only `core_qcom` (plus `detect` in `stable`/`archive`); legacy `model_vNN` assets and `frozen` arrays are rejected.
 - `devices` maps [registry IDs](../crates/voice-hal/soc_registry.toml) (grouped via `also` only when the same route applies). Only Qualcomm native-`W4A16`, non-`detect_only` entries may be marked supported; set `unsupported: true` for `v69` and non-Qualcomm routes (such as `mt6991`).
 - Set `device.verified: true` only for confirmed project hardware tests backed by a `verified` registry entry. A community `device.issue` without `verified` renders as a community report.
 - Provide concise bilingual summaries in `notes` for every active tag, plus `preview_warning` for shared `-rc.N` caveats and `scope` for the support-range summary.
 
-### 4. Review, patch GitHub Release notes, and deploy site
+### 4. Review, patch GitHub Release notes, and auto-deploy site
 
 ```sh
 python3 scripts/release_catalog.py --refresh --notes-dir dist/release-notes
@@ -80,4 +85,4 @@ gh api --method PATCH "repos/keanji-x/bellbird/releases/$RELEASE_ID" \
 python3 scripts/release_catalog.py --check-live
 ```
 
-Merge the reviewed changes and deploy the matching `site/` snapshot (including `releases.js` and `models.json`) to `gh-pages`. If a published build is faulty, withdraw the recommendation and ship a fixed build with a higher `versionCode` rather than modifying assets in place.
+Merging any `site/**` change (including catalog sync PRs) to `main` automatically triggers [`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml), which verifies `release_catalog.py --check` and publishes the exact `site/` snapshot (including `releases.js` and `models.json`) to `gh-pages`. If a published build is faulty, withdraw the recommendation and ship a fixed build with a higher `versionCode` rather than modifying assets in place.

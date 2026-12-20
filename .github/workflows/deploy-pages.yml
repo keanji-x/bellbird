@@ -1,0 +1,59 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/deploy-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Verify catalog & publish site/ to gh-pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify release catalog & models.json parity
+        run: python3 scripts/release_catalog.py --check
+
+      - name: Publish site/ snapshot to gh-pages
+        run: |
+          set -euo pipefail
+          WORKTREE="${RUNNER_TEMP}/gh-pages"
+          rm -rf "$WORKTREE"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git fetch origin gh-pages:refs/remotes/origin/gh-pages
+            git worktree add --detach "$WORKTREE" origin/gh-pages
+            find "$WORKTREE" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          else
+            git worktree add --orphan -b gh-pages "$WORKTREE"
+          fi
+          cp -a site/. "$WORKTREE/"
+          touch "$WORKTREE/.nojekyll"
+          cd "$WORKTREE"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "gh-pages is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Deploy site from ${GITHUB_SHA:0:7}"
+          git push origin HEAD:gh-pages

@@ -36,6 +36,8 @@ _MAX_URL_LENGTH = 1024
 _MAX_RELATIVE_PATH_LENGTH = 512
 _INT64_MAX = (1 << 63) - 1
 _MIN_ENFORCED_VERSION_CODE = 40_000  # v0.4.0-rc.1 and all future releases
+_MIN_CORE_VERSION = "v0.4.0"
+_DETECT_TAG_RE = re.compile(r"^detect-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
 
 def derive_version_code_from_tag(tag: str) -> int | None:
@@ -354,6 +356,212 @@ def validate_models_catalog(
     return doc
 
 
+def _fetch_github_release(tag: str) -> dict:
+    return json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{REPO}/releases/tags/{tag}"]
+    ))
+
+
+def _parse_detect_semver(tag: str) -> tuple[int, int, int] | None:
+    m = _DETECT_TAG_RE.fullmatch(tag.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _sync_notes(data: dict, synced_tag: str, kind: str, testing: bool) -> None:
+    """Keep manifest notes strictly aligned with managed + retired tags."""
+    notes = data.setdefault("notes", {})
+    if synced_tag not in notes:
+        if kind == "detect":
+            notes[synced_tag] = (
+                "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\n"
+                "Check your chipset and NPU capabilities without installing Core. "
+                "Detection alone does not verify NPU playback."
+            )
+        elif testing:
+            notes[synced_tag] = (
+                f"Bellbird 高通多架构主程序测试版（{synced_tag}），支持应用内选源直下 .bbpack 模型。\n\n"
+                f"Bellbird Qualcomm multi-arch Core preview ({synced_tag}) with in-app .bbpack downloads."
+            )
+        else:
+            notes[synced_tag] = (
+                f"Bellbird 高通多架构主程序（{synced_tag}），支持应用内选源直下 .bbpack 模型。\n\n"
+                f"Bellbird Qualcomm multi-arch Core ({synced_tag}) with in-app .bbpack downloads."
+            )
+    keep: set[str] = set()
+    for ch_name in ("archive", "stable", "preview"):
+        ch = data.get(ch_name)
+        if isinstance(ch, dict):
+            for asset in ch.values():
+                if isinstance(asset, dict) and isinstance(asset.get("tag"), str):
+                    keep.add(asset["tag"])
+    for stale_tag in list(notes):
+        if stale_tag not in keep:
+            del notes[stale_tag]
+
+
+def sync_release(
+    data: dict,
+    tag: str,
+    *,
+    release: dict | None = None,
+    ignore_unmanaged: bool = False,
+) -> tuple[bool, str]:
+    """Sync a published GitHub Release into `data` (monotonic, Core v0.4.0+ & Detect only).
+
+    Returns `(updated, message)`. When `ignore_unmanaged=True`, draft, legacy/unmanaged,
+    or older non-downgradeable releases return `(False, reason)` instead of raising.
+    """
+    tag = tag.strip()
+    detect_ver = _parse_detect_semver(tag)
+    core_vc = derive_version_code_from_tag(tag) if detect_ver is None else None
+    if detect_ver is None and core_vc is None:
+        msg = f"Ignored unmanaged release tag: {tag!r}"
+        if ignore_unmanaged:
+            return False, msg
+        raise ValueError(msg)
+
+    if core_vc is not None and core_vc < _MIN_ENFORCED_VERSION_CODE:
+        msg = f"Ignored legacy pre-{_MIN_CORE_VERSION} core tag: {tag!r}"
+        if ignore_unmanaged:
+            return False, msg
+        raise ValueError(msg)
+
+    if release is None:
+        release = _fetch_github_release(tag)
+
+    if not isinstance(release, dict):
+        raise ValueError(f"Invalid release payload for {tag!r}")
+    if release.get("tag_name") != tag:
+        raise ValueError(f"Release tag mismatch: expected {tag!r}, got {release.get('tag_name')!r}")
+    if release.get("draft"):
+        msg = f"Ignored draft release: {tag!r}"
+        if ignore_unmanaged:
+            return False, msg
+        raise ValueError(msg)
+
+    assets_list = release.get("assets") or []
+    files = {a["name"]: a for a in assets_list if isinstance(a, dict) and a.get("state") == "uploaded"}
+    uploaded_apks = {name for name in files if name.endswith(".apk")}
+
+    if detect_ver is not None:
+        expected_apk = "Bellbird-Detect.apk"
+        expected_sum = "Bellbird-Detect.apk.sha256"
+        if uploaded_apks != {expected_apk}:
+            raise ValueError(f"Unexpected APK asset set for {tag}: {sorted(uploaded_apks)}")
+        if expected_sum not in files:
+            raise ValueError(f"Missing checksum {expected_sum} for {tag}")
+        apk = files[expected_apk]
+        size = apk.get("size")
+        digest = apk.get("digest")
+        if type(size) is not int or size <= 0:
+            raise ValueError(f"Invalid asset size for {expected_apk} ({tag}): {size!r}")
+        if not isinstance(digest, str) or not digest.startswith("sha256:"):
+            raise ValueError(f"Missing sha256 digest for {expected_apk} ({tag})")
+        sha256 = digest.removeprefix("sha256:")
+        if not _SHA256_RE.fullmatch(sha256):
+            raise ValueError(f"Invalid sha256 digest for {expected_apk} ({tag}): {digest!r}")
+        base_key = "archive" if "archive" in data else "stable"
+        existing = data[base_key].get("detect")
+        if isinstance(existing, dict) and isinstance(existing.get("tag"), str):
+            existing_ver = _parse_detect_semver(existing["tag"])
+            if existing_ver is not None and detect_ver < existing_ver:
+                msg = f"Ignored older detect release {tag} (current: {existing['tag']})"
+                if ignore_unmanaged:
+                    return False, msg
+                raise ValueError(msg)
+        new_entry = {
+            "tag": tag,
+            "file": expected_apk,
+            "bytes": size,
+            "sha256": sha256,
+        }
+        before = json.dumps(data, sort_keys=True)
+        data[base_key]["detect"] = new_entry
+        _sync_notes(data, tag, kind="detect", testing=False)
+        after = json.dumps(data, sort_keys=True)
+        return before != after, f"Synced detect release {tag}"
+
+    # Core release (v0.4.0+)
+    is_rc = "-rc." in tag
+    if bool(release.get("prerelease")) is not is_rc:
+        raise ValueError(f"Wrong release channel for {tag}: prerelease={release.get('prerelease')!r}")
+    expected_apk = f"bellbird-{tag}-qcom-arm64.apk"
+    expected_sum = "SHA256SUMS.txt"
+    if uploaded_apks != {expected_apk}:
+        raise ValueError(f"Unexpected APK asset set for {tag}: {sorted(uploaded_apks)}")
+    if expected_sum not in files:
+        raise ValueError(f"Missing checksum {expected_sum} for {tag}")
+    apk = files[expected_apk]
+    size = apk.get("size")
+    digest = apk.get("digest")
+    if type(size) is not int or size <= 0:
+        raise ValueError(f"Invalid asset size for {expected_apk} ({tag}): {size!r}")
+    if not isinstance(digest, str) or not digest.startswith("sha256:"):
+        raise ValueError(f"Missing sha256 digest for {expected_apk} ({tag})")
+    sha256 = digest.removeprefix("sha256:")
+    if not _SHA256_RE.fullmatch(sha256):
+        raise ValueError(f"Invalid sha256 digest for {expected_apk} ({tag}): {digest!r}")
+
+    new_core = {
+        "tag": tag,
+        "file": expected_apk,
+        "version_code": core_vc,
+        "bytes": size,
+        "sha256": sha256,
+    }
+    before = json.dumps(data, sort_keys=True)
+
+    if not is_rc:
+        if "archive" in data:
+            archived = data.pop("archive")
+            data["stable"] = {"core_qcom": new_core, "detect": archived["detect"]}
+        else:
+            existing_core = data["stable"]["core_qcom"]
+            existing_vc = derive_version_code_from_tag(existing_core["tag"]) or 0
+            if core_vc < existing_vc:
+                msg = f"Ignored older stable core release {tag} (current: {existing_core['tag']})"
+                if ignore_unmanaged:
+                    return False, msg
+                raise ValueError(msg)
+            data["stable"]["core_qcom"] = new_core
+
+        prev_core = (data.get("preview") or {}).get("core_qcom")
+        if prev_core:
+            prev_vc = derive_version_code_from_tag(prev_core["tag"]) or 0
+            if prev_vc <= core_vc:
+                data["preview"] = {}
+                data["downloads"] = "stable"
+            elif data.get("downloads") not in ("stable", "preview"):
+                data["downloads"] = "stable"
+        else:
+            data["downloads"] = "stable"
+    else:
+        base_key = "archive" if "archive" in data else "stable"
+        base_vc = derive_version_code_from_tag(data[base_key]["core_qcom"]["tag"]) or 0
+        if core_vc <= base_vc:
+            msg = f"Ignored preview {tag} not newer than {base_key} ({data[base_key]['core_qcom']['tag']})"
+            if ignore_unmanaged:
+                return False, msg
+            raise ValueError(msg)
+        prev_core = (data.get("preview") or {}).get("core_qcom")
+        if prev_core:
+            prev_vc = derive_version_code_from_tag(prev_core["tag"]) or 0
+            if core_vc < prev_vc:
+                msg = f"Ignored older preview release {tag} (current: {prev_core['tag']})"
+                if ignore_unmanaged:
+                    return False, msg
+                raise ValueError(msg)
+        data["preview"] = {"core_qcom": new_core}
+        if base_key == "archive":
+            data["downloads"] = "preview"
+
+    _sync_notes(data, tag, kind="core", testing=is_rc)
+    after = json.dumps(data, sort_keys=True)
+    return before != after, f"Synced {'preview' if is_rc else 'stable'} core release {tag}"
+
+
 def refresh(assets, preview, releases, frozen=()):
     """Read each selected public release once. Never infer pairings from Latest."""
     managed = {}
@@ -557,6 +765,7 @@ def catalog(data, models_doc=None):
         chips=chips,
         scope=data["scope"],
         coreReady=core_ready,
+        minCoreVersion=_MIN_CORE_VERSION,
         unverified=data["downloads"] == "preview",
     )
     return public, channels
@@ -595,7 +804,7 @@ def table(public, lang):
         first = (
             f"1. **安装 1 个高通多架构主程序 APK。** [下载 {core['size']} APK]({core['downloadUrl']})"
             if core_ready
-            else f"1. **安装 1 个高通多架构主程序 APK（`v0.4.0` 即将发布）。** [查看 GitHub Releases ↗]({BASE})"
+            else f"1. **安装 1 个高通多架构主程序 APK（`{_MIN_CORE_VERSION}` 即将发布）。** [查看 GitHub Releases ↗]({BASE})"
         )
         second = (
             f"2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** "
@@ -607,7 +816,7 @@ def table(public, lang):
         first = (
             f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download {core['size']} APK]({core['downloadUrl']})"
             if core_ready
-            else f"1. **Install 1 Qualcomm multi-arch Core APK (`v0.4.0` coming soon).** [View GitHub Releases ↗]({BASE})"
+            else f"1. **Install 1 Qualcomm multi-arch Core APK (`{_MIN_CORE_VERSION}` coming soon).** [View GitHub Releases ↗]({BASE})"
         )
         second = (
             f"2. **Open Bellbird and download `.bbpack` in-app.** "
@@ -661,11 +870,11 @@ def render_notes(data, public, channels):
                 tag_vc = derive_version_code_from_tag(tag) or 0
                 tag_supports_bbpack = tag_vc >= _MIN_ENFORCED_VERSION_CODE
                 if not tag_supports_bbpack:
-                    title += " · 历史归档 / Retired pre-v0.4.0"
+                    title += f" · 历史归档 / Retired pre-{_MIN_CORE_VERSION}"
                     lines += [
-                        "**历史版本（早于 v0.4.0，不含应用内 `.bbpack` 下载）/ Retired pre-v0.4.0 release**",
-                        "该版本不再推荐新装，请使用 `v0.4.0+` 主程序并在应用内直下 `.bbpack` 模型。 / "
-                        "No longer recommended for new installs; use Core `v0.4.0+` with in-app `.bbpack` downloads.",
+                        f"**历史版本（早于 {_MIN_CORE_VERSION}，不含应用内 `.bbpack` 下载）/ Retired pre-{_MIN_CORE_VERSION} release**",
+                        f"该版本不再推荐新装，请使用 `{_MIN_CORE_VERSION}+` 主程序并在应用内直下 `.bbpack` 模型。 / "
+                        f"No longer recommended for new installs; use Core `{_MIN_CORE_VERSION}+` with in-app `.bbpack` downloads.",
                     ]
                 else:
                     if testing:
@@ -707,13 +916,34 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Fail on stale generated content")
     parser.add_argument("--refresh", action="store_true", help="Read public asset metadata via gh")
+    parser.add_argument(
+        "--sync-release",
+        metavar="TAG",
+        help="Sync a published GitHub Release tag (Core v0.4.0+ or detect-vM.m.p) into build/release-manifest.json",
+    )
+    parser.add_argument(
+        "--ignore-unmanaged",
+        action="store_true",
+        help="With --sync-release, exit cleanly without edits for draft, legacy, or older tags",
+    )
     parser.add_argument("--notes-dir", type=Path, help="Export reviewable Release titles and bodies")
     parser.add_argument("--check-live", action="store_true", help="Compare public assets, titles and bodies")
     args = parser.parse_args()
     if args.check_live:
         args.check = args.refresh = True
+    if args.sync_release and args.check:
+        raise SystemExit("--sync-release cannot be combined with --check")
     data = json.loads(MANIFEST.read_text())
     releases = {}
+    if args.sync_release:
+        updated, message = sync_release(
+            data,
+            args.sync_release,
+            ignore_unmanaged=args.ignore_unmanaged,
+        )
+        print(message)
+        if not updated:
+            return
     if args.refresh:
         base = "archive" if "archive" in data else "stable"
         active = {"detect": data[base]["detect"]} if base == "archive" else data[base]
