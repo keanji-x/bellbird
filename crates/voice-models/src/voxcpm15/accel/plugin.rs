@@ -12,8 +12,8 @@ use voice_hal::plugin_abi::{
 use voice_hal::{ClusterThreadPool, DeviceProfile};
 use voice_runtime::accel::{
     bundle_has_graph_file, read_bundle_manifest_catalog, select_execution_profile,
-    AccelBackendHealth, AccelOffloadConfig, AccelPolicy, CompiledSubgraph, ExecutionProfile,
-    PerfHint, PluginAccelBackend, PluginCompiledSubgraph,
+    AccelBackendHealth, AccelOffloadConfig, AccelPolicy, BundleManifestStatus, CompiledSubgraph,
+    ExecutionProfile, PerfHint, PluginAccelBackend, PluginCompiledSubgraph,
 };
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{enter, Catalog, Op, Phase, Probe};
@@ -1337,23 +1337,35 @@ pub fn resolve_voxcpm_accel_bundle(
         };
 
         // Single authoritative manifest inspection scoped strictly to `backend_cache_dir`.
-        // If a valid manifest is present and omits required `locdit.b1`, skip this candidate
-        // cleanly BEFORE calling `voice_accel_open_v3`.
-        let manifest_meta = read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog);
-        let manifest_lm_max_seq = manifest_meta.as_ref().and_then(|m| m.lm_max_seq);
-        let manifest_subgraphs = manifest_meta.map(|m| m.subgraphs);
+        // Fail closed on a present-but-invalid manifest (e.g. traversal subgraph ID, malformed
+        // JSON, symlink, or oversized file), and skip candidates whose valid manifest omits
+        // required `locdit.b1`, cleanly BEFORE calling `voice_accel_open_v3`.
+        let manifest_status = read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog);
         catalog.publish();
-        if let Some(ref declared) = manifest_subgraphs {
-            if !declared.iter().any(|s| s == &locdit_b1_id) {
+        let (manifest_subgraphs, manifest_lm_max_seq) = match manifest_status {
+            BundleManifestStatus::Invalid => {
                 diagnostics::log(|| {
                     format!(
-                        "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
+                        "[voice-hetero] candidate `{backend_id}` has invalid accel_bundle_manifest.json in {}; trying next",
                         backend_cache_dir.display()
                     )
                 });
                 continue;
             }
-        }
+            BundleManifestStatus::Absent => (None, None),
+            BundleManifestStatus::Valid(meta) => {
+                if !meta.subgraphs.iter().any(|s| s == &locdit_b1_id) {
+                    diagnostics::log(|| {
+                        format!(
+                            "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
+                            backend_cache_dir.display()
+                        )
+                    });
+                    continue;
+                }
+                (Some(meta.subgraphs), meta.lm_max_seq)
+            }
+        };
 
         let health = Arc::new(AccelBackendHealth::new());
         let backend = PluginAccelBackend::new(lib, dir.to_path_buf(), target, health);

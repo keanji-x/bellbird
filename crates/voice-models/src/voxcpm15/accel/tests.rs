@@ -2630,6 +2630,41 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         "voice_accel_open_v3 must not be called when manifest omits required locdit.b1"
     );
 
+    // 1b. Present-but-invalid manifest (e.g. path-traversal subgraph ID or malformed JSON)
+    //     MUST fail closed BEFORE calling voice_accel_open_v3 (never treated as absent!).
+    for invalid_manifest in [
+        r#"{"schema_version":1,"subgraphs":["../outside"]}"#,
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","../escape"]}"#,
+        r#"{"schema_version":1,"subgraphs":[]}"#,
+        r#"{not valid json"#,
+    ] {
+        std::fs::write(backend_dir.join("accel_bundle_manifest.json"), invalid_manifest).unwrap();
+        for policy in [
+            AccelPolicy::Auto,
+            AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            },
+            AccelPolicy::FullAccel,
+        ] {
+            let b = resolve_voxcpm_accel_bundle(
+                &profile,
+                &outer_cache,
+                fp,
+                true,
+                false,
+                &make_cfg(policy),
+                None,
+            );
+            assert_eq!(b.profile, ExecutionProfile::CpuOnly);
+            assert!(b.loc_dit_b1.is_none());
+        }
+    }
+    assert!(
+        !open_log.exists(),
+        "voice_accel_open_v3 must not be called when accel_bundle_manifest.json is present but invalid"
+    );
+
     // 2. Manifest declaring B1 + B4 subgraphs with plugin `max_batch == 1`:
     //    MUST open B1 subgraphs cleanly and skip `locdit.b4` / `locenc.b4` without calling open on them!
     std::fs::write(

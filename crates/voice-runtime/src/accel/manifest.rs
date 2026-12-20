@@ -22,6 +22,27 @@ const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
 pub const MIN_MANIFEST_LM_MAX_SEQ: usize = 64;
 pub const MAX_MANIFEST_LM_MAX_SEQ: usize = 4096;
 
+/// Outcome of inspecting `accel_bundle_manifest.json` inside a backend cache directory.
+///
+/// Callers MUST distinguish [`BundleManifestStatus::Absent`] (legacy directory without a manifest)
+/// from [`BundleManifestStatus::Invalid`] (present but symlinked, oversized, malformed, or
+/// containing unsafe subgraph IDs — fail closed, do NOT open plugin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleManifestStatus {
+    Absent,
+    Valid(BundleManifestMeta),
+    Invalid,
+}
+
+impl BundleManifestStatus {
+    pub fn into_meta(self) -> Option<BundleManifestMeta> {
+        match self {
+            Self::Valid(meta) => Some(meta),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
+}
+
 /// Parsed metadata from a per-backend `accel_bundle_manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleManifestMeta {
@@ -198,55 +219,78 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, Pa
 /// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
 /// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs.
 pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
-    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default()).map(|m| m.subgraphs)
+    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default())
+        .into_meta()
+        .map(|m| m.subgraphs)
 }
 
 /// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
 /// `64..=4096`). Legacy manifests omit this field (`None`).
 pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
     read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default())
+        .into_meta()
         .and_then(|m| m.lm_max_seq)
 }
 
-/// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata.
+/// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata,
+/// explicitly distinguishing an absent manifest from an invalid/unsafe one.
 pub fn read_bundle_manifest_catalog(
     backend_cache_dir: &Path,
     catalog: &mut Catalog,
-) -> Option<BundleManifestMeta> {
+) -> BundleManifestStatus {
     use std::io::Read;
 
     let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
-    if !is_real_non_symlink_file(&path) {
-        return None;
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return BundleManifestStatus::Absent;
+        }
+        Err(_) => return BundleManifestStatus::Invalid,
+        Ok(meta) if !meta.file_type().is_file() => return BundleManifestStatus::Invalid,
+        Ok(_) => {}
     }
-    let file = std::fs::File::open(&path).ok()?;
+    let Ok(file) = std::fs::File::open(&path) else {
+        return BundleManifestStatus::Invalid;
+    };
     let mut buf = Vec::new();
-    file.take(MAX_BUNDLE_MANIFEST_BYTES + 1)
+    if file
+        .take(MAX_BUNDLE_MANIFEST_BYTES + 1)
         .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
-        return None;
+        .is_err()
+    {
+        return BundleManifestStatus::Invalid;
     }
-    let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+        return BundleManifestStatus::Invalid;
+    }
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return BundleManifestStatus::Invalid;
+    };
     catalog.manifest(&parsed);
-    let root = parsed.as_object()?;
+    let Some(root) = parsed.as_object() else {
+        return BundleManifestStatus::Invalid;
+    };
     let lm_max_seq = root
         .get("compile_options")
         .and_then(|co| co.get("lm_max_seq"))
         .and_then(|v| v.as_u64())
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| (MIN_MANIFEST_LM_MAX_SEQ..=MAX_MANIFEST_LM_MAX_SEQ).contains(&v));
-    let subgraphs = root.get("subgraphs")?;
+    let Some(subgraphs) = root.get("subgraphs") else {
+        return BundleManifestStatus::Invalid;
+    };
     let declared = match subgraphs {
         serde_json::Value::Array(items) => {
             if items.is_empty() {
-                return None;
+                return BundleManifestStatus::Invalid;
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let s = item.as_str()?;
+                let Some(s) = item.as_str() else {
+                    return BundleManifestStatus::Invalid;
+                };
                 if !is_safe_subgraph_id(s) {
-                    return None;
+                    return BundleManifestStatus::Invalid;
                 }
                 out.push(s.to_string());
             }
@@ -254,20 +298,20 @@ pub fn read_bundle_manifest_catalog(
         }
         serde_json::Value::Object(map) => {
             if map.is_empty() {
-                return None;
+                return BundleManifestStatus::Invalid;
             }
             let mut out = Vec::with_capacity(map.len());
             for key in map.keys() {
                 if !is_safe_subgraph_id(key) {
-                    return None;
+                    return BundleManifestStatus::Invalid;
                 }
                 out.push(key.clone());
             }
             out
         }
-        _ => return None,
+        _ => return BundleManifestStatus::Invalid,
     };
-    Some(BundleManifestMeta {
+    BundleManifestStatus::Valid(BundleManifestMeta {
         subgraphs: declared,
         lm_max_seq,
     })

@@ -19,7 +19,8 @@ pub mod manifest;
 pub use manifest::{
     bundle_has_graph_file, parse_android_staged_manifest, read_bundle_manifest_catalog,
     read_bundle_manifest_lm_max_seq, read_bundle_manifest_subgraphs, BundleManifestMeta,
-    ACCEL_STAGED_MANIFEST_FILENAME, MAX_MANIFEST_LM_MAX_SEQ, MIN_MANIFEST_LM_MAX_SEQ,
+    BundleManifestStatus, ACCEL_STAGED_MANIFEST_FILENAME, MAX_MANIFEST_LM_MAX_SEQ,
+    MIN_MANIFEST_LM_MAX_SEQ,
 };
 
 /// Compact `Copy` vendor-agnostic accelerator target tag (e.g. `"qnn:v79"`, `"vulkan:adreno"`).
