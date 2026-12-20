@@ -1,0 +1,307 @@
+import 'dart:convert';
+
+enum ModelCapability {
+  tts,
+  voiceClone,
+  musicGeneration,
+  unknown;
+
+  static ModelCapability fromWire(String raw) => switch (raw) {
+    'tts' => ModelCapability.tts,
+    'voice_clone' => ModelCapability.voiceClone,
+    'music_generation' => ModelCapability.musicGeneration,
+    _ => ModelCapability.unknown,
+  };
+}
+
+enum ModelCatalogStatus {
+  available,
+  comingSoon;
+
+  static ModelCatalogStatus? tryFromWire(String raw) => switch (raw) {
+    'available' => ModelCatalogStatus.available,
+    'coming_soon' => ModelCatalogStatus.comingSoon,
+    _ => null,
+  };
+}
+
+final RegExp _safeIdRegex = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
+final RegExp _safeFilenameRegex = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$');
+final RegExp _sha256HexRegex = RegExp(r'^[0-9a-f]{64}$');
+final RegExp _forbiddenPercentEscapeRegex = RegExp(
+  r'%(00|25|2e|2f|5c)',
+  caseSensitive: false,
+);
+final RegExp _malformedPercentEscapeRegex = RegExp(r'%(?![0-9A-Fa-f]{2})');
+final RegExp _controlOrWhitespaceRegex = RegExp(r'[\s\x00-\x1f\x7f]');
+
+const int _maxUrlLength = 1024;
+const int _maxRelativePathLength = 512;
+const int _maxManifestRawBytes = 262144; // 256 KiB UTF-8
+
+String? _decodeStrictPercentUtf8(String rawPath) {
+  final bytes = <int>[];
+  var i = 0;
+  while (i < rawPath.length) {
+    final codeUnit = rawPath.codeUnitAt(i);
+    if (codeUnit == 0x25 /* '%' */) {
+      if (i + 2 >= rawPath.length) return null;
+      final byteVal = int.tryParse(rawPath.substring(i + 1, i + 3), radix: 16);
+      if (byteVal == null) return null;
+      bytes.add(byteVal);
+      i += 3;
+    } else if (codeUnit < 0x80) {
+      bytes.add(codeUnit);
+      i += 1;
+    } else {
+      // Handle BMP and surrogate pairs cleanly as UTF-8.
+      final next =
+          (codeUnit >= 0xD800 &&
+              codeUnit <= 0xDBFF &&
+              i + 1 < rawPath.length &&
+              rawPath.codeUnitAt(i + 1) >= 0xDC00 &&
+              rawPath.codeUnitAt(i + 1) <= 0xDFFF)
+          ? 2
+          : 1;
+      bytes.addAll(utf8.encode(rawPath.substring(i, i + next)));
+      i += next;
+    }
+  }
+  try {
+    return utf8.decode(bytes, allowMalformed: false);
+  } catch (_) {
+    return null;
+  }
+}
+
+bool _isSafeModelFilename(String name) {
+  if (name.isEmpty || name.contains('..')) return false;
+  return _safeFilenameRegex.hasMatch(name);
+}
+
+bool _isSafeRelativeRepoPath(String path) {
+  if (path.isEmpty || path.length > _maxRelativePathLength) return false;
+  if (path.startsWith('/') || path.endsWith('/')) return false;
+  if (path.contains('\\') || path.contains('%')) return false;
+  return path.split('/').every(_isSafeModelFilename);
+}
+
+bool _isAllowedBellbirdHttpsUrl(String rawUrl) {
+  if (rawUrl.isEmpty || rawUrl.length > _maxUrlLength) return false;
+  if (_controlOrWhitespaceRegex.hasMatch(rawUrl)) return false;
+  if (rawUrl.contains('\\')) return false;
+
+  final schemeSep = rawUrl.indexOf('://');
+  if (schemeSep <= 0) return false;
+  final scheme = rawUrl.substring(0, schemeSep).toLowerCase();
+  if (scheme != 'https') return false;
+
+  final afterScheme = rawUrl.substring(schemeSep + 3);
+  final pathStart = afterScheme.indexOf(RegExp(r'[/?#]'));
+  final rawAuthority = pathStart == -1
+      ? afterScheme
+      : afterScheme.substring(0, pathStart);
+  if (rawAuthority.isEmpty ||
+      rawAuthority.contains('@') ||
+      rawAuthority.contains(':')) {
+    return false;
+  }
+
+  final uri = Uri.tryParse(rawUrl);
+  if (uri == null || !uri.hasAuthority || uri.hasPort) return false;
+  if (uri.scheme.toLowerCase() != 'https') return false;
+  if (uri.userInfo.isNotEmpty) return false;
+
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty) return false;
+
+  final rest = pathStart == -1 ? '' : afterScheme.substring(pathStart);
+  final rawPathOnly = rest.split(RegExp(r'[?#]')).first;
+  if (_malformedPercentEscapeRegex.hasMatch(rawPathOnly)) return false;
+  if (_forbiddenPercentEscapeRegex.hasMatch(rawPathOnly)) return false;
+  final decodedPath = _decodeStrictPercentUtf8(rawPathOnly);
+  if (decodedPath == null) return false;
+  if (decodedPath.contains('\\') ||
+      decodedPath.codeUnits.any((c) => c < 0x20 || c == 0x7F)) {
+    return false;
+  }
+  if (rawPathOnly.split('/').any((seg) => seg == '..')) return false;
+  if (decodedPath.split('/').any((seg) => seg == '..')) return false;
+
+  return switch (host) {
+    'keanji-x.github.io' =>
+      rawPathOnly == '/bellbird' || rawPathOnly.startsWith('/bellbird/'),
+    'github.com' =>
+      rawPathOnly == '/keanji-x/bellbird' ||
+          rawPathOnly.startsWith('/keanji-x/bellbird/'),
+    'modelscope.cn' ||
+    'www.modelscope.cn' ||
+    'modelscope.ai' ||
+    'www.modelscope.ai' =>
+      rawPathOnly == '/models/KeanjiX/bellbird' ||
+          rawPathOnly.startsWith('/models/KeanjiX/bellbird/'),
+    _ => false,
+  };
+}
+
+class ModelTargetArtifact {
+  const ModelTargetArtifact({
+    required this.version,
+    required this.fileName,
+    required this.sizeBytes,
+    required this.sha256,
+    required this.cnPath,
+    required this.intlUrl,
+  });
+
+  final String version;
+  final String fileName;
+  final int sizeBytes;
+  final String sha256;
+  final String cnPath;
+  final String intlUrl;
+
+  static ModelTargetArtifact? tryFromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final version = raw['version'];
+    final fileName = raw['fileName'];
+    final sizeBytes = raw['sizeBytes'];
+    final sha256 = raw['sha256'];
+    final cnPath = raw['cnPath'];
+    final intlUrl = raw['intlUrl'];
+
+    if (version is! String || version.isEmpty) return null;
+    if (fileName is! String || !_isSafeModelFilename(fileName)) return null;
+    if (sizeBytes is! int || sizeBytes < 0) return null;
+    if (sha256 is! String) return null;
+    if (cnPath is! String) return null;
+    if (cnPath.isNotEmpty && !_isSafeRelativeRepoPath(cnPath)) return null;
+    if (intlUrl is! String) return null;
+    if (intlUrl.isNotEmpty && !_isAllowedBellbirdHttpsUrl(intlUrl)) return null;
+    final hasDownloadSource = cnPath.isNotEmpty || intlUrl.isNotEmpty;
+    if (hasDownloadSource) {
+      if (!_sha256HexRegex.hasMatch(sha256)) return null;
+    } else if (sha256.isNotEmpty && !_sha256HexRegex.hasMatch(sha256)) {
+      return null;
+    }
+
+    return ModelTargetArtifact(
+      version: version,
+      fileName: fileName,
+      sizeBytes: sizeBytes,
+      sha256: sha256,
+      cnPath: cnPath,
+      intlUrl: intlUrl,
+    );
+  }
+}
+
+class ModelCatalogEntry {
+  const ModelCatalogEntry({
+    required this.id,
+    required this.name,
+    required this.sizeBytes,
+    required this.capabilities,
+    required this.status,
+    required this.targets,
+  });
+
+  final String id;
+  final String name;
+  final int sizeBytes;
+  final List<ModelCapability> capabilities;
+  final ModelCatalogStatus status;
+  final Map<String, ModelTargetArtifact> targets;
+
+  static ModelCatalogEntry? tryFromMap(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['id'];
+    final name = raw['name'];
+    final sizeBytes = raw['sizeBytes'];
+    final rawCaps = raw['capabilities'];
+    final rawStatus = raw['status'];
+    final rawTargets = raw['targets'];
+
+    if (id is! String || !_safeIdRegex.hasMatch(id)) return null;
+    if (name is! String || name.trim().isEmpty) return null;
+    if (sizeBytes is! int || sizeBytes < 0) return null;
+    if (rawCaps is! List) return null;
+    final capabilities = <ModelCapability>[];
+    for (final cap in rawCaps) {
+      if (cap is! String || cap.isEmpty) return null;
+      capabilities.add(ModelCapability.fromWire(cap));
+    }
+    if (rawStatus is! String) return null;
+    final status = ModelCatalogStatus.tryFromWire(rawStatus);
+    if (status == null) return null;
+    if (rawTargets is! Map) return null;
+
+    final targets = <String, ModelTargetArtifact>{};
+    for (final entry in rawTargets.entries) {
+      final key = entry.key;
+      if (key is! String || !_safeIdRegex.hasMatch(key)) return null;
+      final artifact = ModelTargetArtifact.tryFromMap(entry.value);
+      if (artifact == null) return null;
+      targets[key] = artifact;
+    }
+
+    return ModelCatalogEntry(
+      id: id,
+      name: name,
+      sizeBytes: sizeBytes,
+      capabilities: List.unmodifiable(capabilities),
+      status: status,
+      targets: Map.unmodifiable(targets),
+    );
+  }
+}
+
+class ModelCatalog {
+  const ModelCatalog({
+    required this.schemaVersion,
+    required this.updatedAt,
+    required this.models,
+  });
+
+  static const int supportedSchemaVersion = 1;
+
+  final int schemaVersion;
+  final String updatedAt;
+  final List<ModelCatalogEntry> models;
+
+  static ModelCatalog? tryParseJson(String raw) {
+    if (raw.isEmpty ||
+        raw.length > _maxManifestRawBytes ||
+        utf8.encode(raw).length > _maxManifestRawBytes) {
+      return null;
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      return null;
+    }
+    if (decoded is! Map) return null;
+    final schemaVersion = decoded['schemaVersion'];
+    final updatedAt = decoded['updatedAt'];
+    final rawModels = decoded['models'];
+    if (schemaVersion is! int || schemaVersion != supportedSchemaVersion) {
+      return null;
+    }
+    if (updatedAt is! String || updatedAt.isEmpty) return null;
+    if (rawModels is! List || rawModels.isEmpty) return null;
+
+    final models = <ModelCatalogEntry>[];
+    for (final rawModel in rawModels) {
+      final entry = ModelCatalogEntry.tryFromMap(rawModel);
+      if (entry == null) return null;
+      models.add(entry);
+    }
+
+    return ModelCatalog(
+      schemaVersion: schemaVersion,
+      updatedAt: updatedAt,
+      models: List.unmodifiable(models),
+    );
+  }
+}

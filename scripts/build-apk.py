@@ -14,7 +14,8 @@ Drives the full Bellbird NPU / Shell APK pipeline from declarative TOML profiles
   5. Fail-closed asset/jniLib staging with guaranteed `finally:` cleanup
   6. Flutter Release APK build (`--build-name` / `--build-number`)
   7. Hard release gates: `zipalign -c -P 16 4`, `apksigner verify` (rejects debug
-     signing by default), `aapt2` zero-`INTERNET` permission audit, `SHA256SUMS.txt`
+     signing by default), `aapt2` permission audit (`QUERY_ALL_PACKAGES` forbidden;
+     per-profile `forbid_permissions` and 0-permission ModelPack), `SHA256SUMS.txt`
      & `build-receipt.json`
   8. Optional safe `--push` (+ `--with-prosody`) to `/sdcard/Download/` on target phone
 
@@ -74,7 +75,6 @@ BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
 SAFE_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+$")
 SO_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+\.so$")
 DEFAULT_FORBID_PERMISSIONS = (
-    "android.permission.INTERNET",
     "android.permission.QUERY_ALL_PACKAGES",
 )
 
@@ -2877,8 +2877,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             if not plan.keep_gradle_apk:
                 built_apk.unlink(missing_ok=True)
 
-            # Step 6: Hard Release Gates (16 KB alignment, signing, zero-INTERNET/QUERY_ALL_PACKAGES,
-            # Core ZIP contamination audit, SHA-256)
+            # Step 6: Hard Release Gates (16 KB alignment, signing, QUERY_ALL_PACKAGES / per-profile
+            # forbid_permissions, Core ZIP contamination audit, SHA-256)
             print(f"==> [6/6] Running release gates on {plan.out_apk.name}...", flush=True)
             if is_core:
                 audit_core_apk_zip(

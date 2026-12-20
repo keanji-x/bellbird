@@ -1,5 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Standard audio playback CPU wake lock to prevent screen-off Doze throttling (zero network permissions) -->
+    <!-- Model catalog & download only; TTS inference is 100% offline with zero telemetry -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Standard audio playback CPU wake lock to prevent screen-off Doze throttling -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Optional microphone capture requested dynamically only when the user records a custom voice character -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -42,7 +44,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Pure-native Android System TTS Service (zero FlutterEngine overhead in background) -->
+        <!-- Pure-native Android System TTS Service (zero FlutterEngine overhead, zero network I/O) -->
         <service
             android:name=".BellbirdTtsService"
             android:label="Bellbird"
@@ -56,7 +58,7 @@
                 android:resource="@xml/tts_engine" />
         </service>
 
-        <!-- Pure-native Cross-Process AIDL Local Voice Engine API (zero INTERNET permission) -->
+        <!-- Pure-native Cross-Process AIDL Local Voice Engine API (zero network I/O; inference is 100% offline) -->
         <service
             android:name=".BellbirdEngineService"
             android:exported="true">

@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/37e2e178-ed76-4656-8d41-ede3e35868dd
 
 **Give every book a voice.**
 
-Bellbird is an open-source, offline text-to-speech engine for Android. It uses VoxCPM2 to narrate books on your phone.
+Bellbird is an open-source text-to-speech engine for Android with 100% offline inference. It uses VoxCPM2 to narrate books on your phone. `INTERNET` is used strictly for fetching the model catalog (`models.json`) and downloading models — zero telemetry, and your text and audio never leave the device. (`Bellbird-Detect.apk` and pure-data ModelPack APKs remain 0-permission / no `INTERNET`.)
 
 - **Expressive narration.** A two-billion-parameter speech model brings pauses and changes of tone to dialogue and prose.
 - **Listen in your reader.** Select Android system TTS in apps such as Reed, Legado or Moon+ Reader. Keep listening with the screen off.

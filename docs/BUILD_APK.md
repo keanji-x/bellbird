@@ -18,7 +18,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
   [3] HTP Manifest Binding      Auto-extract .qtts model_fp -> emit accel_bundle_manifest.json
   [4] Atomic Staging            Stage assets/voxcpm2.qtts + assets/accel/qnn/* + jniLibs (auto-cleanup)
   [5] Flutter Release Build     flutter build apk --release --target-platform android-arm64
-  [6] Hard Release Gates        zipalign -P 16 · apksigner (no debug) · aapt2 (0 INTERNET) · SHA256
+  [6] Hard Release Gates        zipalign -P 16 · apksigner (no debug) · aapt2 (0 QUERY_ALL_PACKAGES) · SHA256
   [7] Optional --push           Push APK (+ optional --with-prosody) to /sdcard/Download/
 ```
 
@@ -85,7 +85,7 @@ python3 scripts/build-apk.py \
 ```
 
 Outputs are written to `dist/release/<version>-<profile>/`:
-- `Bellbird-<version>-<stem>-arm64.apk` (16 KB aligned, release-signed, 0 `INTERNET` permission)
+- `Bellbird-<version>-<stem>-arm64.apk` (16 KB aligned, release-signed, 0 `QUERY_ALL_PACKAGES`; `INTERNET` used only for model catalog/download, 100% offline inference)
 - `SHA256SUMS.txt`
 - `build-receipt.json` (git commit, `model_fp`, certificate SHA-256, permissions, bundled subgraphs)
 
@@ -98,7 +98,7 @@ To support multiple Qualcomm Hexagon NPU generations without duplicating full ap
 | Track | Standardized Asset Name (`--release-naming`) | Typical Size | Permissions & Release Gates | Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, release-signed | Identifies SoC / `soc_id` and Hexagon ISA (`v69`/`v73`/`v75`/`v79`/`v81`) before downloading a ModelPack |
-| **2. Core (Per-Vendor Main App)** | `bellbird-<ver>-qcom-arm64.apk` (`-cpu` / `-mtk` reserved) | `~35–65 MB` | `0` `INTERNET` / `0` `QUERY_ALL_PACKAGES`, `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
+| **2. Core (Per-Vendor Main App)** | `bellbird-<ver>-qcom-arm64.apk` (`-cpu` / `-mtk` reserved) | `~35–65 MB` | `0` `QUERY_ALL_PACKAGES` (`INTERNET` strictly for model catalog/download; 100% offline inference, zero telemetry), `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
 | **3. ModelPack (Zero-Code Data APK)** | `bellbird-model-<ver>-<chip>-<arch>.apk` | Per-SoC tier | `hasCode="false"`, `0` permissions, same release keystore signature, `ZIP_STORED` `.qtts` for zero-copy mmap, 16 KB aligned | Pure-data `.qtts` + `assets/accel/qnn/*` + `accel_bundle_manifest.json` discovered by Core via same-signature intent query |
 
 ### Track 1: Build Hardware Detector (`Bellbird-Detect.apk`)
@@ -193,7 +193,7 @@ Please build and push a Bellbird NPU APK for my phone using `scripts/build-apk.p
 - **Fail-closed pre-existing assets**: Refuses to overwrite manually placed `.qtts` or `assets/accel/` files.
 - **No blind multi-device ADB pushes**: Refuses to guess when 2+ ADB devices are attached — requires `--device <serial>` or `[device].adb_serial` in `build/local.toml`.
 - **Upgrade downgrade guard**: Checks installed `versionCode` on the target phone and refuses accidental downgrades unless `--allow-downgrade` is passed.
-- **Strict release gates**: Verifies 16 KB alignment (`zipalign -c -P 16 4`), rejects `CN=Android Debug` (unless `--allow-debug-sign`), blocks forbidden permissions (`android.permission.INTERNET`, `android.permission.QUERY_ALL_PACKAGES`), audits Core APKs for zero `.qtts` / `.ctx.onnx` contamination and presence of all staged `.so` libraries, and enforces zero permissions + `ZIP_STORED` `.qtts` on ModelPack APKs.
+- **Strict release gates**: Verifies 16 KB alignment (`zipalign -c -P 16 4`), rejects `CN=Android Debug` (unless `--allow-debug-sign`), universally blocks `android.permission.QUERY_ALL_PACKAGES` (while allowing `INTERNET` for model catalog/download; custom TOMLs can still opt-in to `forbid_permissions = ["android.permission.INTERNET"]`), audits Core APKs for zero `.qtts` / `.ctx.onnx` contamination and presence of all staged `.so` libraries, and enforces zero permissions + `ZIP_STORED` `.qtts` on ModelPack APKs.
 
 ---
 

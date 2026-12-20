@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/77ac439b-33ad-436b-aca7-c312dbc2bb0a
 
 **让每一本书，都娓娓道来。**
 
-Bellbird 是一款开源的 Android 离线朗读引擎。它用 VoxCPM2 在手机上合成语音。
+Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运行，用 VoxCPM2 在手机上合成语音。主程序的 `INTERNET` 权限仅用于拉取模型清单（`models.json`）和下载模型，零遥测，正文与音频永不离开设备。（`Bellbird-Detect.apk` 与纯数据模型包仍保持 0 权限 / 无 `INTERNET`。）
 
 - **自然流畅的旁白与对白。** VoxCPM2 拥有 20 亿参数，能读出叙述中的停顿和对话里的语气变化。
 - **在熟悉的阅读器里听小说。** Bellbird 支持 Android 系统 TTS，可接入 Reed、阅读（Legado）、静读天下等阅读器，熄屏也能接着听。

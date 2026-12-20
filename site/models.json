@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-20",
+  "models": [
+    {
+      "id": "voxcpm2",
+      "name": "VoxCPM2 2.0B",
+      "sizeBytes": 1681376732,
+      "capabilities": ["tts", "voice_clone"],
+      "status": "available",
+      "targets": {
+        "v79": {
+          "version": "model-v1",
+          "fileName": "bellbird-model-v1-sd8elite-v79.apk",
+          "sizeBytes": 1681376732,
+          "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
+          "cnPath": "",
+          "intlUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk"
+        },
+        "v75": {
+          "version": "model-v1",
+          "fileName": "bellbird-model-v1-sd8gen3-v75.apk",
+          "sizeBytes": 1613333980,
+          "sha256": "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb",
+          "cnPath": "",
+          "intlUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk"
+        }
+      }
+    },
+    {
+      "id": "music_gen",
+      "name": "音乐生成",
+      "sizeBytes": 0,
+      "capabilities": ["music_generation"],
+      "status": "coming_soon",
+      "targets": {}
+    }
+  ]
+}

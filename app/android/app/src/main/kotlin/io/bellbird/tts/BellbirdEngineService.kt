@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Pure-native exported AIDL Local Voice Engine Service (`io.bellbird.tts.action.ENGINE_SERVICE`).
  *
  * Key invariants:
- * - Zero `INTERNET` permission, zero `FlutterEngine` startup overhead.
+ * - Zero network I/O (100% offline inference), zero `FlutterEngine` startup overhead.
  * - Single-copy `.qtts` model & Hexagon HTP NPU graph residency inside `io.bellbird.tts`.
  * - Non-blocking Binder API (`getEngineInfoJson` reads cached snapshots; `warmupVoice` dispatches
  *   asynchronously on the serialized engine executor).
