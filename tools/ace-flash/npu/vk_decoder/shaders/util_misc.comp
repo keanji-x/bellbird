@@ -1,0 +1,24 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 64, local_size_y = 4) in;
+layout(set = 0, binding = 0) readonly buffer SrcBuf  { float16_t src[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst0   { float16_t dst0[]; };
+layout(set = 0, binding = 2) writeonly buffer Dst1   { float16_t dst1[]; };
+layout(push_constant) uniform PC { int A; int B; int mode; } pc;
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (pc.mode == 0) {
+        // bn_to_nhwc: A=T, x=c (0..1023), y=h*8+w (0..T*8-1)
+        if (x >= 1024 || y >= pc.A * 8) return;
+        int h = y >> 3;
+        int w = y & 7;
+        dst0[y * 1024 + x] = src[h * 8192 + x * 8 + w];
+    } else {
+        // split_stereo: A=HW, x=c (0..1023), y=hw (0..HW-1)
+        if (x >= 1024 || y >= pc.A) return;
+        dst0[y * 1024 + x] = src[y * 2048 + x];
+        dst1[y * 1024 + x] = src[y * 2048 + 1024 + x];
+    }
+}
