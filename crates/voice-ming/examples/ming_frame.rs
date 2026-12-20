@@ -2,7 +2,7 @@
 use std::{path::Path, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::AccelPluginLibrary;
-use voice_models::ming::AcousticStep;
+use voice_ming::AcousticStep;
 use voice_runtime::accel::{AccelBackendHealth, AccelTarget, PerfHint, PluginAccelBackend};
 
 fn read<const N: usize>(file: &str) -> [f32; N] {

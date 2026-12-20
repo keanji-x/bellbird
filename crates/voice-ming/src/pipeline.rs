@@ -3,7 +3,7 @@ use super::{
     wave::{Fragment, Wave},
     *,
 };
-use crate::{
+use voice_models::{
     factory::{OutputMode, TtsFactory},
     text_frontend::{split_with_ranges_budget, ChunkBudget},
     VoicePipeline,

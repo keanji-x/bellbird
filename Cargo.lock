@@ -275,6 +275,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "voice-ming"
+version = "0.1.0"
+dependencies = [
+ "self_cell",
+ "serde",
+ "serde_json",
+ "voice-contract",
+ "voice-hal",
+ "voice-models",
+ "voice-nn",
+ "voice-runtime",
+ "voice-tokenizer",
+]
+
+[[package]]
 name = "voice-models"
 version = "0.1.0"
 dependencies = [
@@ -291,7 +306,6 @@ dependencies = [
  "voice-hal",
  "voice-nn",
  "voice-runtime",
- "voice-tokenizer",
 ]
 
 [[package]]
@@ -336,6 +350,7 @@ dependencies = [
  "voice-align",
  "voice-contract",
  "voice-hal",
+ "voice-ming",
  "voice-models",
  "voice-prosody",
  "voice-runtime",

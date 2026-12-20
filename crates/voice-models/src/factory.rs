@@ -54,16 +54,14 @@ pub enum OutputMode {
     Native,
 }
 
-/// Single list for both runtime discovery and native/contract initialization.
+/// Core TTS factories shipped in `voice-models`. Additional model crates (such as `voice-ming`)
+/// register alongside these at the service boundary (`voice-service`).
 /// Mock is deliberately excluded from package dispatch, even in all-feature builds.
 pub fn packaged_tts(output: OutputMode) -> impl Iterator<Item = TtsRegistration> {
-    [
-        TtsRegistration::new(crate::ming::MingFactory(output)),
-        TtsRegistration::new(match output {
-            OutputMode::Contract => VoxCpmModelFactory::contract(),
-            OutputMode::Native => VoxCpmModelFactory::native(),
-        }),
-    ]
+    [TtsRegistration::new(match output {
+        OutputMode::Contract => VoxCpmModelFactory::contract(),
+        OutputMode::Native => VoxCpmModelFactory::native(),
+    })]
     .into_iter()
 }
 
@@ -88,7 +86,7 @@ mod tests {
                     .count();
                 assert_eq!(
                     count,
-                    usize::from(matches!(arch, "ming_dense" | "voxcpm2" | "voxcpm15"))
+                    usize::from(matches!(arch, "voxcpm2" | "voxcpm15"))
                 );
             }
         }

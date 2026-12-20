@@ -28,7 +28,7 @@ python3 tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
     --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
     --subgraphs ming.dit ming.feedback ming.wave{0..5}
-cargo build --release --target aarch64-linux-android -p voice-models --example ming_read
+cargo build --release --target aarch64-linux-android -p voice-ming --example ming_read
 ```
 
 The graph inputs to `frame.py` and `wave.py` remain pre-exported ONNX graphs

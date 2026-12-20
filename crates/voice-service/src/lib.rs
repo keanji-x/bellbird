@@ -15,7 +15,7 @@ use voice_contract::{
     TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
-#[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+#[cfg(any(feature = "mock-backend", feature = "kleidiai-backend"))]
 use voice_models::factory::TtsRegistration;
 #[cfg(feature = "mock-backend")]
 use voice_models::mock::MockModelFactory;
@@ -145,16 +145,24 @@ static INIT_MUTEX: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static TEST_GLOBAL_SERVICE_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(feature = "kleidiai-backend")]
+fn service_tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
+    let mut list = vec![TtsRegistration::new(voice_ming::MingFactory(output))];
+    list.extend(packaged_tts(output));
+    list
+}
+
 /// Return the process-wide multi-model [`EngineRuntime`].
 ///
-/// Pre-registers TTS factories enabled by Cargo features (`VoxCpmModelFactory` under
-/// `kleidiai-backend` and `MockModelFactory` under `mock-backend`). Prosody models are managed
-/// exclusively through [`prosody::ProsodyManager`] to preserve strict single-residency.
+/// Pre-registers TTS factories enabled by Cargo features (`VoxCpmModelFactory` and
+/// `voice_ming::MingFactory` under `kleidiai-backend`, and `MockModelFactory` under
+/// `mock-backend`). Prosody models are managed exclusively through [`prosody::ProsodyManager`]
+/// to preserve strict single-residency.
 pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
         #[cfg(feature = "kleidiai-backend")]
-        for entry in packaged_tts(OutputMode::Contract) {
+        for entry in service_tts_registrations(OutputMode::Contract) {
             rt.register_factory(Arc::clone(entry.factory()));
         }
         #[cfg(feature = "mock-backend")]
@@ -321,7 +329,8 @@ fn init_with_output(
         let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         let arch = container.arch_str();
-        let entry = packaged_tts(output)
+        let entry = service_tts_registrations(output)
+            .into_iter()
             .find(|e| e.factory().supports_arch(arch))
             .ok_or_else(|| {
                 TtsError::InvalidModel(format!("unsupported primary TTS model_arch: {arch}"))
@@ -965,6 +974,24 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, TtsError::InvalidModel(_)));
         assert!(err.to_string().contains("no registered model factory"));
+    }
+
+    #[cfg(feature = "kleidiai-backend")]
+    #[test]
+    fn service_tts_registrations_cover_ming_and_voxcpm() {
+        for mode in [OutputMode::Contract, OutputMode::Native] {
+            let regs = service_tts_registrations(mode);
+            for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock", "prosody_lm"] {
+                let count = regs
+                    .iter()
+                    .filter(|e| e.factory().supports_arch(arch))
+                    .count();
+                assert_eq!(
+                    count,
+                    usize::from(matches!(arch, "ming_dense" | "voxcpm2" | "voxcpm15"))
+                );
+            }
+        }
     }
 
     #[cfg(feature = "kleidiai-backend")]

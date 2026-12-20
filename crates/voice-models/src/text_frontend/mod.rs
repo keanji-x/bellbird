@@ -150,7 +150,7 @@ impl ChunkBudget {
 
 /// Deterministic boundary classification emitted after each segmented chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BreakKind {
+pub enum BreakKind {
     /// Forced mid-sentence split at a comma/colon/pause-run or hard char cap.
     Clause,
     /// Standard sentence terminator (`。`, `.`, `；`) or plain line break.
@@ -181,12 +181,12 @@ impl BreakKind {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct Sentence {
+pub struct Sentence {
     /// Half-open UTF-8 byte range in the original request, including consumed whitespace.
-    pub(crate) source: Range<usize>,
-    pub(crate) spoken: String,
+    pub source: Range<usize>,
+    pub spoken: String,
     /// Boundary kind immediately following this chunk.
-    pub(crate) break_after: BreakKind,
+    pub break_after: BreakKind,
 }
 
 pub fn split_sentences(text: &str) -> Vec<String> {
@@ -523,7 +523,7 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
     split_with_ranges_budget(raw_text, ChunkBudget::Standard)
 }
 
-pub(crate) fn split_with_ranges_budget(raw_text: &str, budget: ChunkBudget) -> Vec<Sentence> {
+pub fn split_with_ranges_budget(raw_text: &str, budget: ChunkBudget) -> Vec<Sentence> {
     split_impl(raw_text, budget, None)
 }
 
