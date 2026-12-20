@@ -29,12 +29,12 @@ def export_all_onnx(gguf_path: Path, ref_dir: Path, decoder_npz: Path, calib_pat
     g_tmp = Graph(weights, "lm", 1)
     g_tmp.get("loop/decay").astype("<f4").tofile(ref_dir / "loop_decay")
 
-    # 1. Text encoders: 2 x 12L W4A16 each
+    # 1. Text encoders: 2 x 12L lossless FP16 each (~0.15s total on V79; avoids W4A16 prompt clipping)
     for tower, n in [("lyrics", 27), ("prompt", 122)]:
         for idx, (s, e) in enumerate([(0, 12), (12, 24)]):
             out = onnx_dir / f"{tower}{idx}.onnx"
             if not out.exists():
-                g = Graph(weights, tower, n, quant="w4a16", calib=calib)
+                g = Graph(weights, tower, n, quant=None)
                 x = "x"
                 for i in range(s, e):
                     x = g.layer(x, i)

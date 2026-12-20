@@ -163,9 +163,11 @@ class Graph:
 
     def norm(self, x, weight=None, plus=True, gain=1.0):
         op = self.op
+        # Pre-scale by max(|x|) / 4 so max((x/scale)^2) <= 16 and the internal
+        # FP16 sum over D <= 2048 inside HTP ReduceMean is strictly <= 32768 < 65504.
         scale = op(
             "Max",
-            op("Mul", op("ReduceMax", op("Abs", x), axes=[-1], keepdims=1), 1 / 32.0),
+            op("Mul", op("ReduceMax", op("Abs", x), axes=[-1], keepdims=1), 1 / 4.0),
             1 / 64.0,
         )
         x = op("Div", x, scale)
@@ -374,9 +376,12 @@ class Graph:
                 axis=2,
             )
 
-        qg = split(self.project(x, a + "q_proj"), 8, 512)
-        q = rotary(self.norm(self.cut(qg, 2, 0, 256), a + "q_norm"))
-        gate = self.cut(qg, 2, 256, 512)
+        # Slice q and gate before transposing [n, 8, 512] -> [8, n, 256] so QNN EP
+        # never emits an unsupported 3D UINT16 Transpose+StridedSlice (error 3110).
+        qg = op("Reshape", self.project(x, a + "q_proj"), [n, 8, 512])
+        q_raw = self.transpose(self.cut(qg, 2, 0, 256), 1, 0, 2)
+        gate = self.transpose(self.cut(qg, 2, 256, 512), 1, 0, 2)
+        q = rotary(self.norm(q_raw, a + "q_norm"))
         k = rotary(
             self.norm(split(self.project(x, a + "k_proj"), 2, 256), a + "k_norm")
         )
@@ -399,14 +404,14 @@ class Graph:
             self.get("refiner_" + name).reshape(16, heads, d).transpose(1, 0, 2)
             for name in ("key", "value")
         ]
-        update = self.attend(self.cut(q, 1, offset, self.n), k, v, d)
-        update = op("Reshape", self.transpose(update, 1, 0, 2), [self.frames, 2048])
-        tail = op(
-            "Add",
-            self.cut(x, 0, offset, self.n),
-            op("Mul", update, self.get("refiner_scale")),
-        )
-        return op("Concat", self.cut(x, 0, 0, offset), tail, axis=0)
+        # Apply refiner attention across all n rows and zero-mask the prefix [0..offset)
+        # instead of Slice + Concat(axis=0), avoiding a QNN HTP V79 silent row-permutation
+        # bug on 2D axis-0 Concat at long sequences (e.g. [240, 2048] + [768, 2048]).
+        update = self.attend(q, k, v, d)
+        update = op("Reshape", self.transpose(update, 1, 0, 2), [self.n, 2048])
+        mask = np.zeros((self.n, 1), dtype=np.float32)
+        mask[offset:, 0] = 1.0
+        return op("Add", x, op("Mul", op("Mul", update, self.get("refiner_scale")), mask))
 
     def layer(self, x, i):
         self.prefix = PREFIX[self.tower] + f".layers.{i}."
