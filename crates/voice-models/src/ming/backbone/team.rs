@@ -90,6 +90,40 @@ pub(super) fn step_team(
     pos: usize,
     cancel: &CancelToken,
 ) -> Result<Hidden, TtsError> {
+    step_team_impl(backbone, pool, state, x_in, pos, cancel, None)
+}
+
+#[cfg(test)]
+pub(super) fn step_team_with_hook(
+    backbone: &Backbone<'_>,
+    pool: &ClusterThreadPool,
+    state: &mut State,
+    x_in: Hidden,
+    pos: usize,
+    cancel: &CancelToken,
+    after_layer_start: &(dyn Fn(usize) + Sync),
+) -> Result<Hidden, TtsError> {
+    step_team_impl(
+        backbone,
+        pool,
+        state,
+        x_in,
+        pos,
+        cancel,
+        Some(after_layer_start),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_team_impl(
+    backbone: &Backbone<'_>,
+    pool: &ClusterThreadPool,
+    state: &mut State,
+    x_in: Hidden,
+    pos: usize,
+    cancel: &CancelToken,
+    after_layer_start: Option<&(dyn Fn(usize) + Sync)>,
+) -> Result<Hidden, TtsError> {
     let shared = SharedBufs {
         x: UnsafeCell::new(x_in),
         h: UnsafeCell::new([0.; WIDTH]),
@@ -126,6 +160,11 @@ pub(super) fn step_team(
             }
             if !barrier.wait() || cancelled.load(Ordering::Acquire) {
                 return;
+            }
+            if tid == 0 {
+                if let Some(hook) = after_layer_start {
+                    hook(i);
+                }
             }
 
             // 1. QKV projection (1152 rows)

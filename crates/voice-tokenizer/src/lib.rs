@@ -249,6 +249,20 @@ impl ByteLevelBpeTokenizer {
         Ok(())
     }
 
+    /// Approximate resident heap bytes owned by the vocabulary and merge-rank tables.
+    pub fn heap_bytes(&self) -> u64 {
+        let vocab_str_bytes: usize = self.vocab.keys().map(String::capacity).sum();
+        let vocab_table = self.vocab.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
+        let merge_str_bytes: usize = self
+            .merge_ranks
+            .keys()
+            .map(|(a, b)| a.capacity() + b.capacity())
+            .sum();
+        let merge_table =
+            self.merge_ranks.capacity() * (std::mem::size_of::<((String, String), usize)>() + 1);
+        (vocab_str_bytes + vocab_table + merge_str_bytes + merge_table) as u64
+    }
+
     /// Encode plain body text strictly via NFC + Qwen2 pre-tokenization + ByteLevel BPE.
     /// Special/added tokens (e.g. literal `<|im_start|>`) are ALWAYS treated as ordinary text.
     pub fn encode_plain_text(&self, text: &str) -> Vec<u32> {

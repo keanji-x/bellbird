@@ -27,9 +27,6 @@ pub trait ComputeBackend {
         Self: Sized;
     fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]);
     fn project_row_q8_batch(&self, m: usize, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32]);
-    fn cpu_pool(&self) -> Option<&ClusterThreadPool> {
-        None
-    }
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]);
     fn matmul_q8_g32(&self, m: usize, lhs: &[f32], rhs: CanonicalQ8G32View<'_>, dst: &mut [f32]);
     fn quantize_lhs_q8_g32(
@@ -116,11 +113,6 @@ impl ComputeBackend for CpuBackend<'_> {
 
     fn project_row_q8_batch(&self, m: usize, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32]) {
         weights.project_batch(self.pool, m, x, y);
-    }
-
-    #[inline]
-    fn cpu_pool(&self) -> Option<&ClusterThreadPool> {
-        Some(self.pool)
     }
 
     #[inline]

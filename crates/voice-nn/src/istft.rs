@@ -198,6 +198,205 @@ impl InverseStft {
     }
 }
 
+/// Incremental center-cropped inverse STFT that emits samples as soon as all contributing
+/// overlap-add windows have arrived, producing output bit-identical to [`InverseStft::decode`].
+pub struct StreamingIstft {
+    frames_pushed: usize,
+    emitted_samples: usize,
+    pcm_buf: Vec<f32>,
+    denom_buf: Vec<f32>,
+}
+
+impl Default for StreamingIstft {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingIstft {
+    pub fn new() -> Self {
+        Self {
+            frames_pushed: 0,
+            emitted_samples: 0,
+            pcm_buf: Vec::new(),
+            denom_buf: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.frames_pushed = 0;
+        self.emitted_samples = 0;
+        self.pcm_buf.clear();
+        self.denom_buf.clear();
+    }
+
+    /// Push one or more STFT frames (`rows.len() == num_frames * (istft.n + 2)`) and return
+    /// every finalized PCM sample whose overlap-add window can no longer be touched by future
+    /// frames.
+    pub fn push_rows(
+        &mut self,
+        istft: &InverseStft,
+        pool: Option<&ClusterThreadPool>,
+        rows: &[f32],
+        magnitude_cap: f32,
+    ) -> Option<Vec<f32>> {
+        let n = istft.n;
+        let row_len = n + 2;
+        if rows.is_empty()
+            || !rows.len().is_multiple_of(row_len)
+            || !magnitude_cap.is_finite()
+            || magnitude_cap <= 0.
+            || !rows.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let num_frames = rows.len() / row_len;
+        let pad = (n - istft.hop) / 2;
+        let last_frame = self.frames_pushed + num_frames - 1;
+        let max_written = (last_frame * istft.hop + n).saturating_sub(pad);
+        let needed = max_written.saturating_sub(self.emitted_samples);
+        if self.pcm_buf.len() < needed {
+            self.pcm_buf.resize(needed, 0.0);
+            self.denom_buf.resize(needed, 0.0);
+        }
+
+        let half = n / 2;
+        let scratch_len = istft.half_fft.get_inplace_scratch_len();
+        let mut accumulate = |frame_idx: usize, frame: &[f32]| {
+            let base = frame_idx * istft.hop;
+            let j_start = pad.saturating_sub(base);
+            let abs_start = base.saturating_sub(pad);
+            debug_assert!(abs_start >= self.emitted_samples);
+            let rel_start = abs_start - self.emitted_samples;
+            let count = n - j_start;
+            let dst = &mut self.pcm_buf[rel_start..rel_start + count];
+            let den = &mut self.denom_buf[rel_start..rel_start + count];
+            let src = &frame[j_start..j_start + count];
+            let wsq = &istft.window_sq[j_start..j_start + count];
+            for k in 0..count {
+                dst[k] += src[k];
+                den[k] += wsq[k];
+            }
+        };
+
+        if let Some(pool) = pool.filter(|p| p.num_threads() > 1 && num_frames >= 8) {
+            let mut framed = vec![0.0_f32; num_frames * n];
+            pool.parallel_chunks_mut(&mut framed, n, |first_frame, chunk| {
+                let mut bins = vec![Complex::default(); half + 1];
+                let mut z = vec![Complex::default(); half];
+                let mut scratch = vec![Complex::default(); scratch_len];
+                for (local_i, dst) in chunk.chunks_exact_mut(n).enumerate() {
+                    let frame_i = first_frame + local_i;
+                    let row = &rows[frame_i * row_len..(frame_i + 1) * row_len];
+                    istft.frame_to_windowed_time(
+                        row,
+                        magnitude_cap,
+                        &mut bins,
+                        &mut z,
+                        &mut scratch,
+                        dst,
+                    );
+                }
+            });
+            for (local_i, frame) in framed.chunks_exact(n).enumerate() {
+                accumulate(self.frames_pushed + local_i, frame);
+            }
+        } else {
+            let mut bins = vec![Complex::default(); half + 1];
+            let mut z = vec![Complex::default(); half];
+            let mut scratch = vec![Complex::default(); scratch_len];
+            let mut frame = vec![0.0_f32; n];
+            for (local_i, row) in rows.chunks_exact(row_len).enumerate() {
+                istft.frame_to_windowed_time(
+                    row,
+                    magnitude_cap,
+                    &mut bins,
+                    &mut z,
+                    &mut scratch,
+                    &mut frame,
+                );
+                accumulate(self.frames_pushed + local_i, &frame);
+            }
+        }
+
+        self.frames_pushed += num_frames;
+        let ready = (self.frames_pushed * istft.hop).saturating_sub(pad);
+        let emit_count = ready.saturating_sub(self.emitted_samples);
+        self.drain_samples(istft, emit_count)
+    }
+
+    /// Flush the remaining center-cropped tail samples (`frames_pushed * hop - emitted_samples`)
+    /// and reset internal state for the next stream.
+    pub fn finish(&mut self, istft: &InverseStft) -> Option<Vec<f32>> {
+        if self.frames_pushed == 0 {
+            self.reset();
+            return Some(Vec::new());
+        }
+        let total = self.frames_pushed * istft.hop;
+        let remaining = total.saturating_sub(self.emitted_samples);
+        let out = self.drain_samples(istft, remaining);
+        self.reset();
+        out
+    }
+
+    fn drain_samples(&mut self, istft: &InverseStft, count: usize) -> Option<Vec<f32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let inv_n = 1.0_f32 / (istft.n as f32);
+        let mut out = Vec::with_capacity(count);
+        for (&v, &d) in self.pcm_buf[..count].iter().zip(&self.denom_buf[..count]) {
+            let sample = v * (inv_n / d);
+            if !sample.is_finite() {
+                return None;
+            }
+            out.push(sample);
+        }
+        self.pcm_buf.drain(..count);
+        self.denom_buf.drain(..count);
+        self.emitted_samples += count;
+        Some(out)
+    }
+}
+
+#[test]
+fn streaming_istft_is_bit_exact_with_batch_decode() {
+    use voice_hal::{ClusterRole, ClusterThreadPool};
+    let n = 64;
+    let hop = 16;
+    let istft = InverseStft::new(n, hop);
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+
+    for total_frames in [1usize, 2, 5, 12, 37] {
+        let mut rows = Vec::with_capacity(total_frames * (n + 2));
+        for f in 0..total_frames {
+            for k in 0..=n / 2 {
+                rows.push(((f * 7 + k * 3) as f32 * 0.13).sin() * 1.5);
+            }
+            for k in 0..=n / 2 {
+                rows.push(((f * 5 + k * 11) as f32 * 0.19).cos() * std::f32::consts::PI);
+            }
+        }
+        let expected = istft.decode_parallel(&pool, &rows, 100.).unwrap();
+
+        for chunk_frames in [1usize, 3, 8, 16] {
+            let mut stream = StreamingIstft::new();
+            let mut actual = Vec::with_capacity(expected.len());
+            for chunk in rows.chunks(chunk_frames * (n + 2)) {
+                let part = stream
+                    .push_rows(&istft, Some(&pool), chunk, 100.)
+                    .unwrap();
+                actual.extend_from_slice(&part);
+            }
+            actual.extend_from_slice(&stream.finish(&istft).unwrap());
+            assert_eq!(
+                actual, expected,
+                "streaming mismatch for total_frames={total_frames}, chunk_frames={chunk_frames}"
+            );
+        }
+    }
+}
+
 #[test]
 fn centered_impulse() {
     let fft = InverseStft::new(8, 2);

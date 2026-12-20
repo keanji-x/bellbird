@@ -4,7 +4,7 @@ mod team;
 use super::Hidden;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ops, row_q8::RowQ8};
-use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, RopeTable};
+use voice_nn::{gqa_attend_single, ComputeBackend, CpuBackend, EmbeddingTable, KvCache, RopeTable};
 use voice_runtime::package::WeightPackage;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 
@@ -51,9 +51,34 @@ pub struct Backbone<'a> {
     prompt: Prompt,
 }
 
+#[derive(Default)]
+struct BatchScratch {
+    x: Vec<f32>,
+    h: Vec<f32>,
+    qkv: Vec<f32>,
+    attn: Vec<f32>,
+    gu: Vec<f32>,
+    act: Vec<f32>,
+}
+
+#[derive(Default)]
+pub(super) struct PrefillScratch {
+    pub(super) x: Vec<Hidden>,
+    pub(super) y: Vec<Hidden>,
+    pub(super) kv: Vec<f32>,
+}
+
 pub struct State {
     pub cache: KvCache,
     scratch: Vec<i8>,
+    batch: BatchScratch,
+    prefill: PrefillScratch,
+}
+
+impl State {
+    pub(super) fn cache_and_prefill(&mut self) -> (&mut KvCache, &mut PrefillScratch) {
+        (&mut self.cache, &mut self.prefill)
+    }
 }
 
 impl Default for State {
@@ -61,6 +86,8 @@ impl Default for State {
         Self {
             cache: KvCache::new(LAYERS, 128, 256),
             scratch: vec![0; FF * 2],
+            batch: BatchScratch::default(),
+            prefill: PrefillScratch::default(),
         }
     }
 }
@@ -129,7 +156,8 @@ impl<'a> Backbone<'a> {
         })
     }
 
-    /// Approximate resident CPU heap bytes owned by the backbone (scales, norms, biases, stop head).
+    /// Approximate resident CPU heap bytes owned by the backbone (scales, norms, biases,
+    /// stop head, RoPE tables, and BPE tokenizer tables).
     pub(super) fn heap_bytes(&self) -> u64 {
         let f32_bytes = std::mem::size_of::<f32>() as u64;
         let per_layer_f32: u64 = self
@@ -145,7 +173,10 @@ impl<'a> Backbone<'a> {
                     + l.down.shape().0) as u64
             })
             .sum();
+        let rope_bytes = (CONTEXT * 64) as u64 * f32_bytes; // cos + sin tables ([CONTEXT, head_dim/2] each)
         (per_layer_f32 + (self.norm.len() + self.stop.len() + self.bias.len()) as u64) * f32_bytes
+            + rope_bytes
+            + self.tokenizer.heap_bytes()
     }
 
     /// Prefix and speaker slot are immutable for this package's single IP voice.
@@ -178,7 +209,7 @@ impl<'a> Backbone<'a> {
 
     pub fn step(
         &self,
-        cpu: &impl ComputeBackend,
+        cpu: &CpuBackend<'_>,
         state: &mut State,
         mut x: Hidden,
         cancel: &CancelToken,
@@ -189,7 +220,8 @@ impl<'a> Backbone<'a> {
             return Err(TtsError::InvalidArgument("Ming KV layout or length".into()));
         }
         cache.ensure_capacity(pos + 1);
-        if let Some(pool) = cpu.cpu_pool().filter(|p| p.num_threads() > 1) {
+        let pool = cpu.pool();
+        if pool.num_threads() > 1 {
             return team::step_team(self, pool, state, x, pos, cancel);
         }
         let mut qkv = [0.; 1152];
@@ -236,7 +268,7 @@ impl<'a> Backbone<'a> {
     /// prompt instead of reading 358 MB per token. Returns the final token's hidden state.
     pub fn prefill_batch(
         &self,
-        cpu: &impl ComputeBackend,
+        cpu: &CpuBackend<'_>,
         state: &mut State,
         tokens: &[Hidden],
         cancel: &CancelToken,
@@ -258,22 +290,31 @@ impl<'a> Backbone<'a> {
         }
         cache.ensure_capacity(start_pos + m);
 
-        let mut x = vec![0.0_f32; m * WIDTH];
+        let batch = &mut state.batch;
+        batch.x.resize(m * WIDTH, 0.0);
         for (t, tok) in tokens.iter().enumerate() {
-            x[t * WIDTH..(t + 1) * WIDTH].copy_from_slice(tok);
+            batch.x[t * WIDTH..(t + 1) * WIDTH].copy_from_slice(tok);
         }
-        let mut h = vec![0.0_f32; m * WIDTH];
-        let mut qkv = vec![0.0_f32; m * 1152];
-        let mut attn = vec![0.0_f32; m * WIDTH];
-        let mut gu = vec![0.0_f32; m * 2 * FF];
-        let mut act = vec![0.0_f32; m * FF];
+        batch.h.resize(m * WIDTH, 0.0);
+        batch.qkv.resize(m * 1152, 0.0);
+        batch.attn.resize(m * WIDTH, 0.0);
+        batch.gu.resize(m * 2 * FF, 0.0);
+        batch.act.resize(m * FF, 0.0);
+
+        let x = &mut batch.x[..m * WIDTH];
+        let h = &mut batch.h[..m * WIDTH];
+        let qkv = &mut batch.qkv[..m * 1152];
+        let attn = &mut batch.attn[..m * WIDTH];
+        let gu = &mut batch.gu[..m * 2 * FF];
+        let act = &mut batch.act[..m * FF];
+        let pool = cpu.pool();
 
         for (i, b) in self.layers.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            cpu.rmsnorm_batch(&x, &b.input, WIDTH, 1e-6, &mut h);
-            cpu.project_row_q8_batch(m, &h, &b.qkv, &mut qkv);
+            cpu.rmsnorm_batch(x, &b.input, WIDTH, 1e-6, h);
+            cpu.project_row_q8_batch(m, h, &b.qkv, qkv);
             for t in 0..m {
                 let row = &mut qkv[t * 1152..(t + 1) * 1152];
                 for (v, bias) in row.iter_mut().zip(&b.bias) {
@@ -283,76 +324,45 @@ impl<'a> Backbone<'a> {
                 cache.write_token(i, start_pos + t, &row[896..1024], &row[1024..]);
             }
             let (k_used, v_used) = cache.layer_slices(i, start_pos + m);
-            if let Some(pool) = cpu.cpu_pool() {
-                pool.parallel_chunks_mut(&mut attn, 64, |first_slot, sub| {
-                    let mut scores = [0.0_f32; CONTEXT];
-                    for (local_s, dst) in sub.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-                        let slot = first_slot + local_s;
-                        let t = slot / 14;
-                        let head = slot % 14;
-                        let kv_len = start_pos + t + 1;
-                        let kv_off = (head / 7) * 64;
-                        let q_h = &qkv[t * 1152 + head * 64..][..64];
-                        gqa_attend_single(
-                            q_h,
-                            &k_used[kv_off..],
-                            &v_used[kv_off..],
-                            kv_len,
-                            1,
-                            1,
-                            64,
-                            128,
-                            0.125,
-                            &mut scores,
-                            dst,
-                        );
-                    }
-                });
-            } else {
+            pool.parallel_chunks_mut(attn, 64, |first_slot, sub| {
                 let mut scores = [0.0_f32; CONTEXT];
-                for t in 0..m {
+                for (local_s, dst) in sub.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                    let slot = first_slot + local_s;
+                    let t = slot / 14;
+                    let head = slot % 14;
                     let kv_len = start_pos + t + 1;
+                    let kv_off = (head / 7) * 64;
+                    let q_h = &qkv[t * 1152 + head * 64..][..64];
                     gqa_attend_single(
-                        &qkv[t * 1152..t * 1152 + 896],
-                        k_used,
-                        v_used,
+                        q_h,
+                        &k_used[kv_off..],
+                        &v_used[kv_off..],
                         kv_len,
-                        14,
-                        7,
+                        1,
+                        1,
                         64,
                         128,
                         0.125,
                         &mut scores,
-                        &mut attn[t * WIDTH..(t + 1) * WIDTH],
+                        dst,
                     );
                 }
-            }
-            cpu.project_row_q8_batch(m, &attn, &b.out, &mut h);
-            for (v, a) in x.iter_mut().zip(&h) {
+            });
+            cpu.project_row_q8_batch(m, attn, &b.out, h);
+            for (v, a) in x.iter_mut().zip(h.iter()) {
                 *v += a;
             }
-            cpu.rmsnorm_batch(&x, &b.post, WIDTH, 1e-6, &mut h);
-            cpu.project_row_q8_batch(m, &h, &b.gate_up, &mut gu);
-            if let Some(pool) = cpu.cpu_pool() {
-                pool.parallel_chunks_mut(&mut act, FF, |first_t, sub| {
-                    for (local_t, dst) in sub.as_chunks_mut::<FF>().0.iter_mut().enumerate() {
-                        let t = first_t + local_t;
-                        let base = t * 2 * FF;
-                        ops::silu_mul(&gu[base..base + FF], &gu[base + FF..base + 2 * FF], dst);
-                    }
-                });
-            } else {
-                for t in 0..m {
+            cpu.rmsnorm_batch(x, &b.post, WIDTH, 1e-6, h);
+            cpu.project_row_q8_batch(m, h, &b.gate_up, gu);
+            pool.parallel_chunks_mut(act, FF, |first_t, sub| {
+                for (local_t, dst) in sub.as_chunks_mut::<FF>().0.iter_mut().enumerate() {
+                    let t = first_t + local_t;
                     let base = t * 2 * FF;
-                    ops::silu_mul(
-                        &gu[base..base + FF],
-                        &gu[base + FF..base + 2 * FF],
-                        &mut act[t * FF..(t + 1) * FF],
-                    );
+                    ops::silu_mul(&gu[base..base + FF], &gu[base + FF..base + 2 * FF], dst);
                 }
-            }
-            cpu.project_row_q8_batch(m, &act, &b.down, &mut h);
-            for (v, a) in x.iter_mut().zip(&h) {
+            });
+            cpu.project_row_q8_batch(m, act, &b.down, h);
+            for (v, a) in x.iter_mut().zip(h.iter()) {
                 *v += a;
             }
         }
@@ -370,7 +380,7 @@ impl<'a> Backbone<'a> {
 
     pub fn condition(
         &self,
-        cpu: &impl ComputeBackend,
+        cpu: &CpuBackend<'_>,
         mut x: Hidden,
     ) -> Result<(Hidden, bool), TtsError> {
         cpu.rmsnorm_inplace(&mut x, &self.norm, 1e-6);
@@ -497,7 +507,7 @@ mod tests {
 
         let mut st_ref = State {
             cache: KvCache::new(n_layers, 128, 32),
-            scratch: vec![0; FF * 2],
+            ..State::default()
         };
         let mut last_ref = [0.0_f32; WIDTH];
         for tok in &tokens {
@@ -523,7 +533,7 @@ mod tests {
             let cpu_team = CpuBackend::pool_only(&pool_team);
             let mut st_team = State {
                 cache: KvCache::new(n_layers, 128, 32),
-                scratch: vec![0; FF * 2],
+                ..State::default()
             };
             let mut last_team = [0.0_f32; WIDTH];
             for tok in &tokens {
@@ -562,7 +572,7 @@ mod tests {
             if n_workers == 4 {
                 let mut st_batch = State {
                     cache: KvCache::new(n_layers, 128, 32),
-                    scratch: vec![0; FF * 2],
+                    ..State::default()
                 };
                 let last_batch = backbone
                     .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
@@ -607,24 +617,30 @@ mod tests {
                 ));
                 assert_eq!(st_team.cache.len(), len_before);
 
+                // Deterministic mid-final-layer cancellation (triggered right after worker 0
+                // passes the layer-start barrier of the last layer) must reject KV commit and
+                // leave cache.len() untouched so subsequent retries succeed.
                 let mid_cancel = CancelToken::new();
-                let trigger = mid_cancel.clone();
-                let canceller = std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    trigger.cancel();
-                });
-                let mid_res = backbone.step(&cpu_team, &mut st_team, tokens[0], &mid_cancel);
-                canceller.join().unwrap();
-                match mid_res {
-                    Err(TtsError::Cancelled) => assert_eq!(st_team.cache.len(), len_before),
-                    Ok(_) => assert_eq!(st_team.cache.len(), len_before + 1),
-                    Err(other) => panic!("unexpected error on mid-step cancel: {other:?}"),
-                }
-                let after_len = st_team.cache.len();
+                st_team.cache.ensure_capacity(len_before + 1);
+                let mid_res = team::step_team_with_hook(
+                    &backbone,
+                    &pool_team,
+                    &mut st_team,
+                    tokens[0],
+                    len_before,
+                    &mid_cancel,
+                    &|layer_idx| {
+                        if layer_idx + 1 == n_layers {
+                            mid_cancel.cancel();
+                        }
+                    },
+                );
+                assert!(matches!(mid_res, Err(TtsError::Cancelled)));
+                assert_eq!(st_team.cache.len(), len_before);
                 backbone
                     .step(&cpu_team, &mut st_team, tokens[0], &CancelToken::new())
                     .unwrap();
-                assert_eq!(st_team.cache.len(), after_len + 1);
+                assert_eq!(st_team.cache.len(), len_before + 1);
             }
         }
     }
