@@ -11,6 +11,7 @@ from release_catalog import (
     max_published_core_version_code,
     refresh,
     render_notes,
+    sync_release,
     table,
     validate_models_catalog,
 )
@@ -626,3 +627,169 @@ def test_community_report_cannot_promote_chip(manifest, value):
     manifest["devices"][1]["device"]["verified"] = value
     with pytest.raises(ValueError, match="verification"):
         catalog(manifest)
+
+
+def _fake_github_release(
+    tag: str,
+    apk_name: str,
+    *,
+    prerelease: bool,
+    draft: bool = False,
+    sha: str = "e" * 64,
+    size: int = 51_234_567,
+    extra_assets: list[dict] | None = None,
+) -> dict:
+    checksum_name = f"{apk_name}.sha256" if tag.startswith("detect-") else "SHA256SUMS.txt"
+    assets = [
+        {"name": apk_name, "state": "uploaded", "size": size, "digest": f"sha256:{sha}"},
+        {"name": checksum_name, "state": "uploaded", "size": 128, "digest": f"sha256:{'1' * 64}"},
+    ]
+    if extra_assets:
+        assets.extend(extra_assets)
+    return {
+        "tag_name": tag,
+        "draft": draft,
+        "prerelease": prerelease,
+        "assets": assets,
+    }
+
+
+@pytest.fixture
+def archive_manifest():
+    """Self-contained pre-v0.4.0 archive fixture independent of live build/release-manifest.json."""
+    return {
+        "downloads": "preview",
+        "archive": {
+            "core_qcom": {
+                "tag": "v0.2.2",
+                "file": "bellbird-v0.2.2-qcom-arm64.apk",
+                "bytes": 44436632,
+                "sha256": "a" * 64,
+            },
+            "detect": {
+                "tag": "detect-v0.2.0",
+                "file": "Bellbird-Detect.apk",
+                "bytes": 2681611,
+                "sha256": "b" * 64,
+            },
+        },
+        "preview": {
+            "core_qcom": {
+                "tag": "v0.3.0-rc.2",
+                "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+                "bytes": 44535660,
+                "sha256": "c" * 64,
+            },
+        },
+        "devices": [
+            {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
+            {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8850"},
+            {"soc": "sm8550"},
+            {"soc": "mt6991", "unsupported": True},
+            {"soc": "sm8475", "also": ["sm8450"], "unsupported": True},
+        ],
+        "notes": {
+            "v0.2.2": "Historical v0.2.2",
+            "detect-v0.2.0": "Detect v0.2.0",
+            "v0.3.0-rc.2": "Historical v0.3.0-rc.2",
+        },
+        "preview_warning": "Preview warning.",
+        "scope": {"zh": "高通范围", "en": "Qualcomm scope"},
+    }
+
+
+def test_sync_release_preview_v040_rc1_activates_core_ready(archive_manifest):
+    data = archive_manifest
+    rel = _fake_github_release("v0.4.0-rc.1", "bellbird-v0.4.0-rc.1-qcom-arm64.apk", prerelease=True)
+    updated, msg = sync_release(data, "v0.4.0-rc.1", release=rel)
+    assert updated is True
+    assert "preview" in msg
+    assert data["downloads"] == "preview"
+    assert data["preview"]["core_qcom"]["version_code"] == 40001
+    public, channels = catalog(data)
+    assert public["coreReady"] is True
+    assert public["minCoreVersion"] == "v0.4.0"
+    assert public["assets"]["core_qcom"]["version"] == "v0.4.0-rc.1"
+    notes = render_notes(data, public, channels)
+    assert "v0.4.0-rc.1" in notes
+    assert "v0.3.0-rc.2" not in data["notes"]
+    # Re-syncing the exact same release is idempotent.
+    updated_again, _ = sync_release(data, "v0.4.0-rc.1", release=rel)
+    assert updated_again is False
+
+
+def test_sync_release_stable_v040_migrates_archive_and_clears_older_preview(archive_manifest):
+    data = archive_manifest
+    rel = _fake_github_release("v0.4.0", "bellbird-v0.4.0-qcom-arm64.apk", prerelease=False)
+    updated, _ = sync_release(data, "v0.4.0", release=rel)
+    assert updated is True
+    assert "archive" not in data
+    assert data["downloads"] == "stable"
+    assert data["stable"]["core_qcom"]["version_code"] == 40099
+    assert data["stable"]["detect"]["tag"] == "detect-v0.2.0"
+    assert data["preview"] == {}
+    public, channels = catalog(data)
+    assert public["coreReady"] is True
+    assert public["unverified"] is False
+    notes = render_notes(data, public, channels)
+    assert set(notes) == {"v0.4.0", "detect-v0.2.0"}
+    assert set(data["notes"]) == {"v0.4.0", "detect-v0.2.0"}
+
+    # Refreshing stable channel succeeds even when Detect release is marked prerelease=True on GitHub.
+    detect_pre = _fake_github_release("detect-v0.2.0", "Bellbird-Detect.apk", prerelease=True, size=2_681_611)
+    refresh(data["stable"], False, {"v0.4.0": rel, "detect-v0.2.0": detect_pre})
+
+    # Cutting a newer preview RC after stable keeps downloads on stable.
+    rc_rel = _fake_github_release("v0.4.1-rc.1", "bellbird-v0.4.1-rc.1-qcom-arm64.apk", prerelease=True)
+    updated_rc, _ = sync_release(data, "v0.4.1-rc.1", release=rc_rel)
+    assert updated_rc is True
+    assert data["downloads"] == "stable"
+    assert data["preview"]["core_qcom"]["version_code"] == 40101
+    public2, channels2 = catalog(data)
+    assert set(render_notes(data, public2, channels2)) == {"v0.4.0", "v0.4.1-rc.1", "detect-v0.2.0"}
+
+
+def test_sync_release_detect_and_guardrails(archive_manifest):
+    data = archive_manifest
+    detect_rel = _fake_github_release("detect-v0.3.0", "Bellbird-Detect.apk", prerelease=False, size=2_800_000)
+    updated, _ = sync_release(data, "detect-v0.3.0", release=detect_rel)
+    assert updated is True
+    assert data["archive"]["detect"]["tag"] == "detect-v0.3.0"
+    public, channels = catalog(data)
+    assert "detect-v0.3.0" in render_notes(data, public, channels)
+    assert "detect-v0.2.0" not in data["notes"]
+
+    # Refreshing archive Detect with prerelease=False matches sync_release channel policy.
+    refresh({"detect": data["archive"]["detect"]}, True, {"detect-v0.3.0": detect_rel})
+
+    # Downgrading detect is ignored with ignore_unmanaged and rejected without it.
+    older_detect = _fake_github_release("detect-v0.2.0", "Bellbird-Detect.apk", prerelease=True)
+    assert sync_release(data, "detect-v0.2.0", release=older_detect, ignore_unmanaged=True)[0] is False
+    with pytest.raises(ValueError, match="older detect"):
+        sync_release(data, "detect-v0.2.0", release=older_detect)
+
+    # Legacy pre-v0.4.0, unmanaged model tags, and drafts are ignored cleanly with ignore_unmanaged.
+    assert sync_release(data, "v0.3.0", ignore_unmanaged=True)[0] is False
+    assert sync_release(data, "model-v4-rc.1", ignore_unmanaged=True)[0] is False
+    draft_rel = _fake_github_release("v0.4.0", "bellbird-v0.4.0-qcom-arm64.apk", prerelease=False, draft=True)
+    assert sync_release(data, "v0.4.0", release=draft_rel, ignore_unmanaged=True)[0] is False
+
+    # Wrong channel flag, extra APK, or missing digest fail loudly even with ignore_unmanaged.
+    bad_chan = _fake_github_release("v0.4.0", "bellbird-v0.4.0-qcom-arm64.apk", prerelease=True)
+    with pytest.raises(ValueError, match="Wrong release channel"):
+        sync_release(data, "v0.4.0", release=bad_chan, ignore_unmanaged=True)
+
+    extra_apk = _fake_github_release(
+        "v0.4.0",
+        "bellbird-v0.4.0-qcom-arm64.apk",
+        prerelease=False,
+        extra_assets=[{"name": "bellbird-extra.apk", "state": "uploaded", "size": 100, "digest": f"sha256:{'2' * 64}"}],
+    )
+    with pytest.raises(ValueError, match="Unexpected APK asset set"):
+        sync_release(data, "v0.4.0", release=extra_apk, ignore_unmanaged=True)
+
+    missing_digest = _fake_github_release("v0.4.0", "bellbird-v0.4.0-qcom-arm64.apk", prerelease=False)
+    missing_digest["assets"][0]["digest"] = None
+    with pytest.raises(ValueError, match="Missing sha256 digest"):
+        sync_release(data, "v0.4.0", release=missing_digest, ignore_unmanaged=True)
