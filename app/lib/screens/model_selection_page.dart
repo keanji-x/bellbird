@@ -88,6 +88,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   bool _sourceExplicitlyChosen = false;
   bool _catalogRefreshed = false;
   int _catalogReqGen = 0;
+  int _guideReqGen = 0;
   bool _importing = false;
   bool _downloading = false;
   bool _cancelling = false;
@@ -119,8 +120,21 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   void didUpdateWidget(covariant ModelSelectionPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.guide != oldWidget.guide) {
+      _guideReqGen++;
       _guide = widget.guide;
+      if (_guide.chipSupportState != ChipSupportState.supported &&
+          _downloading) {
+        _abortDownloadForUnsupportedChip();
+      }
     }
+  }
+
+  void _abortDownloadForUnsupportedChip() {
+    _downloadGen++;
+    _downloading = false;
+    _cancelling = false;
+    _downloadProgress = 0.0;
+    unawaited(widget.bridge.cancelModelDownload());
   }
 
   @override
@@ -234,9 +248,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   Future<void> _refreshGuide() async {
+    final gen = ++_guideReqGen;
     final info = await widget.bridge.getDeviceModelGuideInfo();
-    if (!mounted) return;
-    setState(() => _guide = info);
+    if (!mounted || gen != _guideReqGen) return;
+    setState(() {
+      _guide = info;
+      if (_guide.chipSupportState != ChipSupportState.supported &&
+          _downloading) {
+        _abortDownloadForUnsupportedChip();
+      }
+    });
   }
 
   Future<void> _loadBundledFallback() async {
@@ -523,12 +544,20 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         expectedSha256: expectedSha256,
         expectedBytes: expectedBytes,
       );
-      if (!mounted || gen != _downloadGen) return;
+      if (!mounted ||
+          gen != _downloadGen ||
+          _guide.chipSupportState != ChipSupportState.supported) {
+        return;
+      }
       final s = AppStrings.of(context);
       if (res.ok) {
         setState(() => _downloadProgress = 1.0);
         await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
-        if (!mounted || gen != _downloadGen) return;
+        if (!mounted ||
+            gen != _downloadGen ||
+            _guide.chipSupportState != ChipSupportState.supported) {
+          return;
+        }
         if (res.initialized) {
           _showSnack(s.modelDownloadSuccessSnack);
           await widget.onModelReady?.call();

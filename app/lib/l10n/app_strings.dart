@@ -653,14 +653,14 @@ class AppStrings {
     zh: '暂未识别本机芯片',
   );
   String chipDetectOnlyBody(String chip) => _pick(
-    en: 'Detected $chip, but on-device soc_id and NPU verification are not complete yet. Copy the sanitized hardware info below and submit a device report to help enable support.',
-    es: 'Se detectó $chip, pero la verificación de soc_id y NPU aún no está completa. Copia la info de hardware sanitizada y envía un reporte para habilitar el soporte.',
-    zh: '已识别到 $chip，尚未完成实机 soc_id 与 NPU 验证。复制下方脱敏硬件信息提交设备报告，即可协助开放适配。',
+    en: 'Detected $chip, pending real-device soc_id and NPU verification. Copy the brief hardware summary below, or run zero-permission Bellbird-Detect.apk to generate the full device report for GitHub.',
+    es: 'Se detectó $chip, pendiente de verificación en dispositivo real. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.',
+    zh: '已识别到 $chip，尚未完成实机 soc_id 与 NPU 验证。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。',
   );
   String get chipUnknownBody => _pick(
-    en: 'Could not match this chipset to the supported list. Copy the sanitized hardware info below to submit a device report, or use zero-permission Bellbird-Detect.apk for a full probe report.',
-    es: 'No se pudo emparejar este chip con la lista compatible. Copia la info de hardware sanitizada para enviar un reporte, o usa Bellbird-Detect.apk (sin permisos).',
-    zh: '未能将本机芯片匹配到已适配列表。复制下方脱敏硬件信息提交设备报告，或使用零权限 Bellbird-Detect.apk 生成完整探测报告。',
+    en: 'Could not match this chipset to the supported list. Copy the brief hardware summary below, or run zero-permission Bellbird-Detect.apk to generate the full device report for GitHub.',
+    es: 'No se pudo emparejar este chip con la lista compatible. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.',
+    zh: '未能将本机芯片匹配到已适配列表。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。',
   );
   String get chipSanitizedInfoLabel => _pick(
     en: 'Sanitized hardware info (no IMEI / device ID / serial)',

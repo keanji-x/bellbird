@@ -1542,4 +1542,123 @@ void main() {
       expect(localBtn.onPressed, isNotNull);
     },
   );
+
+  test(
+    'sanitizedHardwareSummary redacts identifier-like, MAC, and malformed ROM strings',
+    () {
+      const dirty = DeviceModelGuideInfo(
+        socModel: '861234567890123',
+        hardware: 'aa:bb:cc:dd:ee:ff',
+        board: 'evil\nboard\t<script>',
+        targetTag: 'unknown',
+        supportTier: 'unknown',
+      );
+      final summary = dirty.sanitizedHardwareSummary();
+      expect(summary, contains('soc_model: redacted'));
+      expect(summary, contains('hardware: redacted'));
+      expect(summary, contains('board: redacted'));
+      expect(summary, isNot(contains('861234567890123')));
+      expect(summary, isNot(contains('aa:bb:cc:dd:ee:ff')));
+      expect(summary, isNot(contains('<script>')));
+    },
+  );
+
+  testWidgets(
+    'Transitioning guide to unsupported cancels in-flight download and suppresses onModelReady',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final downloadCompleter = Completer<ModelTransferResult>();
+      var readyCalls = 0;
+      var cancelCalls = 0;
+      final bridge = _CancelCountingBridge(
+        onCancel: () => cancelCalls++,
+        onDownload: () => downloadCompleter.future,
+      )
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}}]}
+''';
+
+      Widget buildApp(DeviceModelGuideInfo guide) => MaterialApp(
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.zh),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: guide,
+                  engineStatus: const EngineStatus(ready: false),
+                  onboarding: true,
+                  onModelReady: () async => readyCalls++,
+                ),
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(
+        buildApp(
+          const DeviceModelGuideInfo(
+            socModel: 'SM8750',
+            hardware: 'qcom',
+            displaySocCode: 'SM8750',
+            vendor: 'qualcomm',
+            targetTag: 'qnn:v79',
+            hexagonArch: 'v79',
+            supportTier: 'verified',
+            chipSupportState: ChipSupportState.supported,
+            appVersionCode: 400,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pump();
+      expect(find.byKey(const Key('model_download_progress')), findsOneWidget);
+
+      // Parent flips guide to unsupported mid-download.
+      await tester.pumpWidget(
+        buildApp(
+          const DeviceModelGuideInfo(
+            socModel: 'MT6991',
+            hardware: 'mt6991',
+            displaySocCode: 'MT6991',
+            vendor: 'mediatek',
+            targetTag: 'vulkan:compute',
+            supportTier: 'detect_only',
+            chipSupportState: ChipSupportState.unsupported,
+            unsupportedReason: 'mediatek_npu_closed',
+            appVersionCode: 400,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(cancelCalls, 1);
+      expect(find.byKey(const Key('chip_guidance_unsupported')), findsOneWidget);
+
+      // Even if the native future resolves ok late, onModelReady MUST NOT fire.
+      downloadCompleter.complete(
+        const ModelTransferResult(ok: true, code: 'OK', initialized: true),
+      );
+      await tester.pumpAndSettle();
+      expect(readyCalls, 0);
+    },
+  );
+}
+
+class _CancelCountingBridge extends FakeVoicePlatformBridge {
+  _CancelCountingBridge({
+    required this.onCancel,
+    required Future<ModelTransferResult> Function() onDownload,
+  }) : super(voices: const [], engineStatus: const EngineStatus(ready: false)) {
+    onDownloadModel = onDownload;
+  }
+
+  final VoidCallback onCancel;
+
+  @override
+  Future<bool> cancelModelDownload() async {
+    onCancel();
+    return true;
+  }
 }

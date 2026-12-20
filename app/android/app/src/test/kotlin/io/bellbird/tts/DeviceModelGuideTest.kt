@@ -29,7 +29,7 @@ private fun findSocRegistryToml(): File {
         if (candidate.isFile) return candidate
         dir = dir?.parentFile
     }
-    error("Could not locate crates/voice-hal/soc_registry.toml from ${File(".").canonicalPath}")
+    error("Could not locate crates/voice-hal/soc_registry.toml from project root")
 }
 
 private fun parseQuotedString(raw: String): String =
@@ -115,7 +115,9 @@ class DeviceModelGuideTest {
             registryById.keys,
             specById.keys,
         )
+        assertEquals("SOC_GUIDE_SPECS must not contain duplicate canonicalCode entries", SOC_GUIDE_SPECS.size, specById.size)
 
+        val seenSocIds = mutableSetOf<Int>()
         for (entry in registrySocs) {
             val spec = specById.getValue(entry.id.lowercase())
             assertEquals("vendor mismatch for ${entry.id}", entry.vendor, spec.vendor)
@@ -129,19 +131,16 @@ class DeviceModelGuideTest {
                 entry.socIds.toSet(),
                 spec.socIds.keys,
             )
+            for (sid in spec.socIds.keys) {
+                assertTrue("Duplicate numeric soc_id $sid in SOC_GUIDE_SPECS", seenSocIds.add(sid))
+            }
             assertEquals("target_tag mismatch for ${entry.id}", entry.targetTag, spec.targetTag)
             val expectedHexArch = if (entry.hexagonArch > 0) "v${entry.hexagonArch}" else ""
             assertEquals("hexagon_arch mismatch for ${entry.id}", expectedHexArch, spec.hexagonArch)
             assertEquals("status/supportTier mismatch for ${entry.id}", entry.status, spec.supportTier)
 
-            // Verify support classification aligns with hexagon_arch.native_w4a16.
+            // Verify support classification and deep-link URL for EVERY token and EVERY soc_id independently.
             val archSpec = if (entry.hexagonArch > 0) arches.getValue(entry.hexagonArch) else null
-            val info = resolveDeviceModelGuideInfo(
-                socModel = entry.modelTokens.first(),
-                hardware = "",
-                board = "",
-                sysfsSocId = entry.socIds.firstOrNull(),
-            )
             val expectedState = when {
                 entry.vendor == "qualcomm" &&
                     archSpec?.nativeW4a16 == true &&
@@ -151,8 +150,86 @@ class DeviceModelGuideTest {
                 entry.vendor != "qualcomm" -> CHIP_SUPPORT_UNSUPPORTED
                 else -> CHIP_SUPPORT_NEEDS_ADAPTATION
             }
-            assertEquals("chipSupportState mismatch for ${entry.id}", expectedState, info.chipSupportState)
+            val expectedChipParam = when {
+                entry.vendor == "mediatek" -> entry.id.lowercase()
+                entry.vendor == "qualcomm" &&
+                    (entry.status in setOf("verified", "compat") || expectedHexArch == "v69") -> expectedHexArch
+                else -> "other"
+            }
+            val expectedUrl = "$MODEL_GUIDE_BASE_URL?chip=$expectedChipParam"
+            assertEquals("downloadUrl mismatch for ${entry.id}", expectedUrl, spec.downloadUrl)
+
+            for (token in entry.modelTokens) {
+                val info = resolveDeviceModelGuideInfo(
+                    socModel = token,
+                    hardware = if (entry.vendor == "qualcomm") "qcom" else "",
+                    board = "",
+                    sysfsSocId = null,
+                )
+                assertEquals("chipSupportState mismatch for ${entry.id} ($token)", expectedState, info.chipSupportState)
+                assertEquals("targetTag mismatch for ${entry.id} ($token)", entry.targetTag, info.targetTag)
+                assertEquals("downloadUrl mismatch for ${entry.id} ($token)", expectedUrl, info.downloadUrl)
+            }
+            for (sid in entry.socIds) {
+                val info = resolveDeviceModelGuideInfo(
+                    socModel = "",
+                    hardware = "qcom",
+                    board = "",
+                    sysfsSocId = sid,
+                )
+                assertEquals("chipSupportState mismatch for ${entry.id} (soc_id=$sid)", expectedState, info.chipSupportState)
+                assertEquals("targetTag mismatch for ${entry.id} (soc_id=$sid)", entry.targetTag, info.targetTag)
+            }
         }
+    }
+
+    @Test
+    fun crossSignalConflictAndNumericOnlyFailClosed() {
+        // Non-Qualcomm token + stray Qualcomm soc_id MUST NOT promote to supported SM8750.
+        val mtkConflict = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "mt6991",
+            board = "mt6991",
+            sysfsSocId = 618,
+        )
+        assertEquals("mediatek", mtkConflict.vendor)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, mtkConflict.chipSupportState)
+        assertEquals(UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED, mtkConflict.unsupportedReason)
+
+        // Qualcomm detect_only token + different Qualcomm soc_id MUST NOT promote to supported SM8550.
+        val qcomConflict = resolveDeviceModelGuideInfo(
+            socModel = "SM8635",
+            hardware = "qcom",
+            board = "pineapple",
+            sysfsSocId = 519,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, qcomConflict.chipSupportState)
+
+        // Numeric soc_id alone with NO Qualcomm vendor evidence MUST NOT promote to supported.
+        val numericOnly = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            sysfsSocId = 618,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, numericOnly.chipSupportState)
+
+        // Unknown Qualcomm SM8950 on a board containing gs101_dev MUST stay Qualcomm needs_adaptation, not Google.
+        val qcomBoardNotGoogle = resolveDeviceModelGuideInfo(
+            socModel = "SM8950",
+            hardware = "qcom",
+            board = "gs101_dev",
+        )
+        assertEquals("qualcomm", qcomBoardNotGoogle.vendor)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, qcomBoardNotGoogle.chipSupportState)
+
+        // Contiguous Kirin / Exynos model strings MUST classify as unsupported non-Qualcomm.
+        val kirin = resolveDeviceModelGuideInfo(socModel = "kirin9010", hardware = "", board = "")
+        assertEquals("hisilicon", kirin.vendor)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, kirin.chipSupportState)
+        val exynos = resolveDeviceModelGuideInfo(socModel = "Exynos2400", hardware = "", board = "")
+        assertEquals("samsung", exynos.vendor)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, exynos.chipSupportState)
     }
 
     @Test

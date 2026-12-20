@@ -275,36 +275,40 @@ private data class NonQualcommVendorRule(
     val pattern: Regex,
 )
 
+private val QCOM_VENDOR_REGEX = Regex(
+    "(?<![A-Z0-9])(QCOM|QUALCOMM|QTI|SM\\d{4}[A-Z]?|QCS\\d{4}|QCM\\d{4}|SDM\\d{3}|APQ\\d{4}|MSM\\d{4})(?![A-Z0-9])",
+)
+
 private val NON_QUALCOMM_VENDOR_RULES: List<NonQualcommVendorRule> = listOf(
     NonQualcommVendorRule(
         vendor = "mediatek",
         unsupportedReason = UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED,
-        pattern = Regex("(?<![A-Z0-9])(MT\\d{4}[A-Z]?|MEDIATEK|DIMENSITY|HELIO)(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])(MT\\d{4}[A-Z]?|MEDIATEK|DIMENSITY\\w*|HELIO\\w*)(?![A-Z0-9])"),
     ),
     NonQualcommVendorRule(
         vendor = "hisilicon",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(KIRIN|HI\\d{4}|HI36A0)(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])(KIRIN\\w*|HI\\d{4}[A-Z]?|HI36A0)(?![A-Z0-9])"),
     ),
     NonQualcommVendorRule(
         vendor = "samsung",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(EXYNOS|S5E\\d{4})(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])(EXYNOS\\w*|S5E\\d{4}[A-Z]?)(?![A-Z0-9])"),
     ),
     NonQualcommVendorRule(
         vendor = "google",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(TENSOR|GS\\d{3})(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])(TENSOR\\w*|GS\\d{3})(?![A-Z0-9])"),
     ),
     NonQualcommVendorRule(
         vendor = "unisoc",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(UNISOC|UMS\\d{4})(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])(UNISOC|UMS\\d{4}[A-Z]?)(?![A-Z0-9])"),
     ),
     NonQualcommVendorRule(
         vendor = "xiaomi",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])XRING(?![A-Z0-9])"),
+        pattern = Regex("(?<![A-Z0-9])XRING\\w*(?![A-Z0-9])"),
     ),
 )
 
@@ -360,6 +364,16 @@ private fun matchLegacyPreV73QcomToken(vararg sources: String): String? {
         }
     }
     return null
+}
+
+private fun hasPositiveQualcommVendorEvidence(vararg sources: String): Boolean {
+    for (source in sources) {
+        if (source.isBlank()) continue
+        if (QCOM_VENDOR_REGEX.containsMatchIn(source.uppercase(Locale.ROOT))) {
+            return true
+        }
+    }
+    return false
 }
 
 private fun matchNonQualcommVendorHeuristic(vararg sources: String): NonQualcommVendorRule? {
@@ -420,16 +434,76 @@ internal fun resolveDeviceModelGuideInfo(
     val cleanBoard = cleanDeviceProp(board)
 
     val tokenMatch = matchSocByTokens(cleanSocModel, cleanHardware, cleanBoard)
-    val sysfsMatch = matchSocBySysfsId(sysfsSocId)
+    val hasQcomVendor = (tokenMatch != null && tokenMatch.first.vendor == "qualcomm") ||
+        hasPositiveQualcommVendorEvidence(cleanSocModel, cleanHardware)
+    val nonQcomRuleFromPrimary = matchNonQualcommVendorHeuristic(cleanSocModel, cleanHardware)
+    val nonQcomRule = nonQcomRuleFromPrimary
+        ?: if (!hasQcomVendor) matchNonQualcommVendorHeuristic(cleanBoard) else null
+    val isKnownNonQcom = (tokenMatch != null && tokenMatch.first.vendor != "qualcomm") ||
+        nonQcomRuleFromPrimary != null
 
-    // Cross-signal safety: if sysfs soc_id identifies a different chip than Build.SOC_MODEL,
-    // prefer the kernel-reported soc_id (preventing spoofed/misreported strings from recommending
-    // an incompatible 1.5 GB flagship pack).
+    // Mirror Rust HAL (`crates/voice-hal/src/soc_registry.rs`): only consult Qualcomm sysfs
+    // `soc_id` when not contradicted by a known non-Qualcomm token or primary vendor signal.
+    val sysfsMatch = if (!isKnownNonQcom) matchSocBySysfsId(sysfsSocId) else null
+
+    // Fail-closed cross-signal safety (parity with Rust HAL `SocIdentityResolution::Conflict`):
+    // - If a registered Qualcomm token and Qualcomm sysfs soc_id DISAGREE, NEVER promote to
+    //   `supported`. Keep a stricter `detect_only` / non-supported downgrade if sysfs reports one
+    //   (e.g. spoofed SM8750 vs SM7635), otherwise fail-closed to `needs_adaptation`.
+    // - If only numeric sysfs soc_id matches without positive Qualcomm vendor evidence, do NOT
+    //   authorize as `supported`; fail-closed to `needs_adaptation`.
+    if (tokenMatch != null && sysfsMatch != null &&
+        tokenMatch.first.canonicalCode != sysfsMatch.first.canonicalCode
+    ) {
+        val (sysSpec, sysDisplayCode) = sysfsMatch
+        val (sysState, sysReason) = classifyRegisteredSpec(sysSpec)
+        if (sysSpec.supportTier == "detect_only" || sysState != CHIP_SUPPORT_SUPPORTED) {
+            return DeviceModelGuideInfo(
+                socModel = cleanSocModel,
+                hardware = cleanHardware,
+                board = cleanBoard,
+                displaySocCode = sysDisplayCode,
+                chipNameZh = sysSpec.chipNameZh,
+                chipNameEn = sysSpec.chipNameEn,
+                vendor = sysSpec.vendor,
+                targetTag = sysSpec.targetTag,
+                hexagonArch = sysSpec.hexagonArch,
+                supportTier = sysSpec.supportTier,
+                chipSupportState = if (sysState == CHIP_SUPPORT_UNSUPPORTED) {
+                    CHIP_SUPPORT_UNSUPPORTED
+                } else {
+                    CHIP_SUPPORT_NEEDS_ADAPTATION
+                },
+                unsupportedReason = if (sysState == CHIP_SUPPORT_UNSUPPORTED) sysReason else "",
+                recommendedPackFilename = "",
+                downloadUrl = MODEL_GUIDE_OTHER_URL,
+                installedPackCount = installedPackCount,
+                engineReady = engineReady,
+            )
+        }
+        return DeviceModelGuideInfo(
+            socModel = cleanSocModel,
+            hardware = cleanHardware,
+            board = cleanBoard,
+            displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
+            chipNameZh = "",
+            chipNameEn = "",
+            vendor = "qualcomm",
+            targetTag = "unknown",
+            hexagonArch = "",
+            supportTier = "unknown",
+            chipSupportState = CHIP_SUPPORT_NEEDS_ADAPTATION,
+            unsupportedReason = "",
+            recommendedPackFilename = "",
+            downloadUrl = MODEL_GUIDE_OTHER_URL,
+            installedPackCount = installedPackCount,
+            engineReady = engineReady,
+        )
+    }
+
     val resolved = when {
-        tokenMatch != null && sysfsMatch != null &&
-            tokenMatch.first.canonicalCode != sysfsMatch.first.canonicalCode -> sysfsMatch
         tokenMatch != null -> tokenMatch
-        sysfsMatch != null -> sysfsMatch
+        sysfsMatch != null && hasQcomVendor -> sysfsMatch
         else -> null
     }
 
@@ -478,9 +552,8 @@ internal fun resolveDeviceModelGuideInfo(
         )
     }
 
-    val vendorRule = matchNonQualcommVendorHeuristic(cleanSocModel, cleanHardware, cleanBoard)
-    if (vendorRule != null) {
-        val chipParam = if (vendorRule.vendor == "mediatek") "mt6991" else "other"
+    if (nonQcomRule != null) {
+        val chipParam = if (nonQcomRule.vendor == "mediatek") "mt6991" else "other"
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
             hardware = cleanHardware,
@@ -488,12 +561,12 @@ internal fun resolveDeviceModelGuideInfo(
             displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
             chipNameZh = "",
             chipNameEn = "",
-            vendor = vendorRule.vendor,
+            vendor = nonQcomRule.vendor,
             targetTag = "unknown",
             hexagonArch = "",
             supportTier = "unsupported",
             chipSupportState = CHIP_SUPPORT_UNSUPPORTED,
-            unsupportedReason = vendorRule.unsupportedReason,
+            unsupportedReason = nonQcomRule.unsupportedReason,
             recommendedPackFilename = "",
             downloadUrl = "$MODEL_GUIDE_BASE_URL?chip=$chipParam",
             installedPackCount = installedPackCount,
@@ -508,7 +581,7 @@ internal fun resolveDeviceModelGuideInfo(
         displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
         chipNameZh = "",
         chipNameEn = "",
-        vendor = "",
+        vendor = if (hasQcomVendor) "qualcomm" else "",
         targetTag = "unknown",
         hexagonArch = "",
         supportTier = "unknown",

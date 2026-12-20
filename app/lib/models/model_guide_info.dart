@@ -138,20 +138,44 @@ class DeviceModelGuideInfo {
     return code.isEmpty ? unknownLabel : '$unknownLabel ($code)';
   }
 
+  static final RegExp _controlAndNewlineRe = RegExp(r'[\x00-\x1F\x7F]+');
+  static final RegExp _safeHardwarePropRe = RegExp(r'^[A-Za-z0-9._:+/ -]{1,48}$');
+  static final RegExp _macAddressLikeRe = RegExp(
+    r'(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}',
+  );
+  static final RegExp _longDigitOrHexIdRe = RegExp(r'\b[0-9A-Fa-f]{12,}\b');
+  static final RegExp _multiSpaceRe = RegExp(r'\s+');
+
+  /// Sanitizes an arbitrary ROM hardware property before display or clipboard
+  /// copy so malformed, multiline, or identifier-like strings (IMEI / MAC /
+  /// serial / Android ID) can never leak verbatim.
+  static String sanitizeHardwareProp(String raw) {
+    final normalized = raw
+        .replaceAll(_controlAndNewlineRe, ' ')
+        .replaceAll(_multiSpaceRe, ' ')
+        .trim();
+    if (normalized.isEmpty) return 'unknown';
+    if (!_safeHardwarePropRe.hasMatch(normalized)) return 'redacted';
+    if (_macAddressLikeRe.hasMatch(normalized) ||
+        _longDigitOrHexIdRe.hasMatch(normalized)) {
+      return 'redacted';
+    }
+    return normalized;
+  }
+
   /// Strictly non-sensitive hardware summary safe to display and copy into a
   /// GitHub device report. Never contains IMEI, Android ID, serialno, or MAC.
   String sanitizedHardwareSummary({bool isZh = false}) {
-    String nonEmpty(String raw) => raw.trim().isEmpty ? 'unknown' : raw.trim();
     final lines = <String>[];
     if (isChipRecognized) {
       final label = localizedChipLabel(isZh: isZh, unknownLabel: 'unknown');
       if (label.isNotEmpty) lines.add('chip: $label');
     }
-    lines.add('soc_model: ${nonEmpty(socModel)}');
-    lines.add('hardware: ${nonEmpty(hardware)}');
-    lines.add('board: ${nonEmpty(board)}');
-    lines.add('target_tag: ${nonEmpty(targetTag)}');
-    lines.add('support_tier: ${nonEmpty(supportTier)}');
+    lines.add('soc_model: ${sanitizeHardwareProp(socModel)}');
+    lines.add('hardware: ${sanitizeHardwareProp(hardware)}');
+    lines.add('board: ${sanitizeHardwareProp(board)}');
+    lines.add('target_tag: ${sanitizeHardwareProp(targetTag)}');
+    lines.add('support_tier: ${sanitizeHardwareProp(supportTier)}');
     return lines.join('\n');
   }
 

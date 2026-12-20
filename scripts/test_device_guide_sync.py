@@ -110,21 +110,27 @@ def test_device_model_guide_matches_soc_registry_strictly() -> None:
         f"extra_in_kt={sorted(set(kt_specs) - set(reg_socs))}"
     )
 
+    seen_soc_ids: set[int] = set()
     for soc_id, reg in reg_socs.items():
         kt = kt_specs[soc_id]
         assert kt["vendor"] == reg["vendor"], f"{soc_id}: vendor drift"
         assert kt["model_tokens"] == set(reg["model_tokens"]), f"{soc_id}: model_tokens drift"
         assert kt["soc_ids"] == set(reg["soc_ids"]), f"{soc_id}: soc_ids drift"
+        overlap = seen_soc_ids & kt["soc_ids"]
+        assert not overlap, f"{soc_id}: duplicate numeric soc_ids across specs: {sorted(overlap)}"
+        seen_soc_ids.update(kt["soc_ids"])
         assert kt["target_tag"] == reg["target_tag"], f"{soc_id}: target_tag drift"
         expected_arch = f"v{reg['hexagon_arch']}" if reg["hexagon_arch"] > 0 else ""
         assert kt["hexagon_arch"] == expected_arch, f"{soc_id}: hexagon_arch drift"
         assert kt["support_tier"] == reg["status"], f"{soc_id}: status/supportTier drift"
-        assert kt["chip_query_param"] in {
-            "v81",
-            "v79",
-            "v75",
-            "v73",
-            "v69",
-            "mt6991",
-            "other",
-        }, f"{soc_id}: unexpected chipQueryParam {kt['chip_query_param']}"
+        if reg["vendor"] == "mediatek":
+            expected_query = soc_id
+        elif reg["vendor"] == "qualcomm" and (
+            reg["status"] in {"verified", "compat"} or expected_arch == "v69"
+        ):
+            expected_query = expected_arch
+        else:
+            expected_query = "other"
+        assert kt["chip_query_param"] == expected_query, (
+            f"{soc_id}: chipQueryParam drift (got {kt['chip_query_param']!r}, expected {expected_query!r})"
+        )
