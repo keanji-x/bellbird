@@ -35,7 +35,7 @@ pub use soc_registry::{
     SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
 };
 pub use thread_pool::{
-    pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
+    pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, TeamBarrier, WorkerCapGuard,
 };
 pub use topology::{
     ClusterKind, CpuCluster, DeviceProfile, HexagonCapabilities, IsaFeatures, IsaTier,

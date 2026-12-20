@@ -11,12 +11,15 @@ use crate::{
 use std::{
     any::Any,
     path::PathBuf,
-    sync::{atomic::AtomicU8, mpsc, Mutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc, Mutex,
+    },
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
 use voice_hal::{
-    adpf::AdpfHintSession, f32_to_pcm16_le, ClusterRole, ClusterThreadPool, SonicTimeScaler,
+    adpf::query_thermal_headroom, f32_to_pcm16_le, ClusterRole, ClusterThreadPool, DeviceProfile,
+    SonicTimeScaler,
 };
 use voice_nn::{resample::StreamingResampler, CpuBackend, SplitMix64};
 use voice_runtime::{
@@ -25,13 +28,14 @@ use voice_runtime::{
     *,
 };
 
-/// Maximum steady-state Perf-cluster threads for the 24-layer B=1 dense backbone.
+/// Default Perf-cluster thread cap for the B=1 dense backbone (matching `ClusterThreadPool`
+/// steady-state defaults while staying within the live OS `cpuset` / `core_ctl` core count).
 const MING_LM_MAX_THREADS: usize = 6;
-/// Intra-step spin window (~120–200 µs) keeping workers lock-free across layer barriers
-/// while still parking cleanly during the ~20 ms NPU acoustic phase.
-const MING_INTRA_STEP_SPIN_ITERS: usize = 60_000;
-/// ADPF per-step CPU target duration to keep the Perf cluster clocked up between NPU calls.
-const MING_ADPF_STEP_TARGET: Duration = Duration::from_millis(8);
+/// Thermal/Eco fallback thread cap to avoid oversubscription or heat buildup.
+const MING_LM_ECO_THREADS: usize = 4;
+/// Standard short spin budget (~25–50 µs, matching `ClusterThreadPool` default) so layer
+/// barriers stay lock-free without burning CPU during the ~18 ms NPU acoustic phase.
+const MING_NORMAL_SPIN_ITERS: usize = 12_000;
 
 self_cell::self_cell!(
     struct CpuWeights {
@@ -51,6 +55,7 @@ pub struct MingPipeline {
     weights: Arc<CpuWeights>,
     backend: PluginAccelBackend,
     graphs: PathBuf,
+    profile: DeviceProfile,
     pool: Arc<ClusterThreadPool>,
     thermal: Arc<AtomicU8>,
     hint: PerfHint,
@@ -89,11 +94,11 @@ impl ModelFactory for MingFactory {
             ClusterRole::PerfSteady,
             Some(MING_LM_MAX_THREADS),
         );
-        pool.set_spin_iters(MING_INTRA_STEP_SPIN_ITERS);
         let model = MingPipeline {
             weights: Arc::new(CpuWeights::try_new(pkg, |p| Backbone::load(p))?),
             backend,
             graphs,
+            profile: req.device.clone(),
             pool: Arc::new(pool),
             thermal: req.thermal.clone(),
             hint: req.config.accel.initial_perf_hint,
@@ -201,7 +206,7 @@ impl VoicePipeline for MingPipeline {
         &self,
         req: SynthesisRequest,
         cancel: CancelToken,
-        _: ThermalLevel,
+        thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -217,7 +222,9 @@ impl VoicePipeline for MingPipeline {
             .clone()
             .ok_or_else(|| TtsError::Internal("parked Ming model".into()))?;
         let weights = self.weights.clone();
+        let profile = self.profile.clone();
         let pool = self.pool.clone();
+        let thermal_state = self.thermal.clone();
         let rate = self.rate;
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
         let tx = StreamSender::new(tx, rate)?;
@@ -228,17 +235,30 @@ impl VoicePipeline for MingPipeline {
             .spawn(move || {
                 let _permit = permit;
                 let run = || -> Result<(), TtsError> {
+                    // Re-probe live OS-allowed & unpaused cores on every stream so screen-off or
+                    // background `cpuset` / `core_ctl` shrinkage never oversubscribes cores.
+                    let mut live_mask = profile.cooperative_mask(true);
+                    live_mask.truncate(MING_LM_MAX_THREADS);
+                    if !live_mask.is_empty() {
+                        pool.update_affinity_mask(&live_mask);
+                    }
                     let _ = pool.pin_caller_slot();
-                    let adpf = AdpfHintSession::try_new(
-                        &pool.worker_tids_with_caller(),
-                        MING_ADPF_STEP_TARGET,
-                    );
+                    let effective_thermal =
+                        thermal.max(ThermalLevel::from(thermal_state.load(Ordering::Acquire)));
+                    let eco = effective_thermal >= ThermalLevel::Moderate
+                        || query_thermal_headroom(10).is_some_and(|h| h.should_prefer_eco());
+                    pool.set_spin_iters(if eco { 0 } else { MING_NORMAL_SPIN_ITERS });
+                    let _cap = if eco {
+                        Some(pool.scoped_worker_cap(MING_LM_ECO_THREADS.min(live_mask.len().max(1))))
+                    } else {
+                        None
+                    };
                     let cpu = CpuBackend::pool_only(&pool);
                     let sonic = SonicTimeScaler::new(rate as usize);
                     let mut resampler = StreamingResampler::new(44100, rate);
                     let mut wave = DecoderSession::new(
                         None,
-                        || Box::new(Fragment(resident.wave.clone())),
+                        || Box::new(Fragment::new(resident.wave.clone())),
                         3528,
                         Stage::AudioVae,
                     )?;
@@ -256,7 +276,6 @@ impl VoicePipeline for MingPipeline {
                             &mut state,
                             &piece.spoken,
                             &mut rng,
-                            adpf.as_ref(),
                             &token,
                         )?;
                         wave.reset();
@@ -281,7 +300,6 @@ impl VoicePipeline for MingPipeline {
 }
 
 impl Resident {
-    #[allow(clippy::too_many_arguments)]
     fn generate(
         &self,
         lm: &Backbone<'_>,
@@ -289,7 +307,6 @@ impl Resident {
         state: &mut State,
         text: &str,
         rng: &mut SplitMix64,
-        adpf: Option<&AdpfHintSession>,
         token: &CancelToken,
     ) -> Result<Vec<Latent>, TtsError> {
         let prompt = lm.prompt(text)?;
@@ -300,9 +317,11 @@ impl Resident {
             state.cache.truncate(lm.prefix_len());
             [0.; 896]
         };
-        // Prompts longer than the fixed window continue at the first unprocessed token.
-        for x in prompt.into_iter().skip(state.cache.len()) {
-            hidden = lm.step(cpu, state, x, token)?;
+        // Prompts longer than the fixed window (or CPU-only 8-graph bundles) use batched GEMM
+        // prefill so weights are read once across the remaining tokens instead of per token.
+        let processed = state.cache.len();
+        if processed < prompt.len() {
+            hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
         }
         let mut frames = Vec::new();
         let mut prev = [0.; 64];
@@ -325,11 +344,7 @@ impl Resident {
             }
             let next = self.step.advance_feedback(&z, token)?;
             prev = z;
-            let step_start = Instant::now();
             hidden = lm.step(cpu, state, next, token)?;
-            if let Some(session) = adpf {
-                session.report_actual(step_start.elapsed());
-            }
         }
         Ok(frames)
     }

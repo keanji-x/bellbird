@@ -453,6 +453,9 @@ struct QnnPluginHandle {
 
     std::unique_ptr<Ort::Session> session;
     Ort::MemoryInfo mem_info{nullptr};
+    uint32_t initial_perf_hint = 0u;
+    uint32_t last_perf_hint = 0u;
+    Ort::RunOptions default_run_opts{nullptr};
     std::array<Ort::RunOptions, 4> run_opts_by_perf{
         Ort::RunOptions{nullptr},
         Ort::RunOptions{nullptr},
@@ -612,6 +615,18 @@ bool ensure_parent_dir(const std::string& file_path) {
     return ::mkdir(dir.c_str(), 0755) == 0;
 }
 
+// Must be called while holding `h->run_mu`.
+// Avoids attaching `qnn.htp_performance_mode` on every Run() when the requested hint matches
+// the session's already-active initial hint (skipping redundant per-call FastRPC power votes
+// while remaining safe whether QNN EP treats RunOptions perf overrides as scoped or sticky).
+const Ort::RunOptions& select_run_opts(QnnPluginHandle* h, uint32_t perf_hint) {
+    if (perf_hint == h->initial_perf_hint && h->last_perf_hint == h->initial_perf_hint) {
+        return h->default_run_opts;
+    }
+    h->last_perf_hint = perf_hint;
+    return h->run_opts_by_perf[perf_hint];
+}
+
 int32_t run_stateless(
     QnnPluginHandle*           h,
     const VoiceAccelRunParams* params,
@@ -678,7 +693,7 @@ int32_t run_stateless(
     }
 
     try {
-        const Ort::RunOptions& run_opts = h->run_opts_by_perf[params->perf_hint];
+        const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
 
         h->session->Run(
             run_opts,
@@ -760,7 +775,8 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
         std::copy_n(in[2].data, 4 * D, b.lm_cos_buf.data());
         std::copy_n(in[3].data, 4 * D, b.lm_sin_buf.data());
     }
-    b.session->Run(h->run_opts_by_perf[params->perf_hint], b.lm_in_names.data(),
+    const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
+    b.session->Run(run_opts, b.lm_in_names.data(),
                    b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
                    b.lm_out_tensors.data(), b.lm_out_names.size());
     if (!all_finite(b.lm_x_out_buf.data(), 4 * H)) return VOICE_ACCEL_ERR_RUNTIME;
@@ -917,7 +933,7 @@ int32_t run_lm_shard(
     h->lm_kv_dirty_len = new_dirty;
 
     try {
-        const Ort::RunOptions& run_opts = h->run_opts_by_perf[params->perf_hint];
+        const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
 
         if (seq_len >= 2u && h->lm_pf16_session != nullptr &&
             static_cast<size_t>(seq_len) <= h->kv_prefill_chunk) {
@@ -1406,6 +1422,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             h->session = std::make_unique<Ort::Session>(get_ort_env(), load_path.c_str(), opts);
         }
         h->mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        h->initial_perf_hint = config->initial_perf_hint;
+        h->last_perf_hint = config->initial_perf_hint;
+        h->default_run_opts = Ort::RunOptions{};
         for (uint32_t perf = 0u; perf < h->run_opts_by_perf.size(); ++perf) {
             Ort::RunOptions opts;
             const char* perf_mode = resolve_perf_mode(perf);

@@ -96,9 +96,7 @@ impl Prefill {
         }
         state.cache.reset();
         if self.prefix.get().is_none() {
-            for &x in &prompt[..P] {
-                lm.step(cpu, state, x, cancel)?;
-            }
+            lm.prefill_batch(cpu, state, &prompt[..P], cancel)?;
             let _ = self.prefix.set(prefix_rows(&state.cache));
         }
         let prefix = self.prefix.get().expect("initialized above");
