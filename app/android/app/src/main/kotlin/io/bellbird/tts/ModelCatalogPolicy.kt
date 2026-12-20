@@ -10,14 +10,15 @@ import java.util.Locale
 
 const val MODELSCOPE_CN_MANIFEST_URL =
     "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/models.json"
-const val MODELSCOPE_AI_MANIFEST_URL =
-    "https://modelscope.ai/models/KeanjiX/bellbird/resolve/master/models.json"
+const val HUGGINGFACE_MANIFEST_URL =
+    "https://huggingface.co/xiejiann/bellbird/resolve/main/models.json"
 const val GITHUB_PAGES_MANIFEST_URL =
     "https://keanji-x.github.io/bellbird/models.json"
 
 private const val MODELSCOPE_CN_RESOLVE_BASE =
     "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/"
 private const val MAX_URL_LENGTH = 1024
+private const val MAX_REDIRECT_URL_LENGTH = 4096
 private const val MAX_RELATIVE_PATH_LENGTH = 512
 
 private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
@@ -27,10 +28,18 @@ private val FORBIDDEN_PERCENT_ESCAPE_REGEX = Regex("%(00|25|2e|2f|5c)", RegexOpt
 private val MALFORMED_PERCENT_ESCAPE_REGEX = Regex("%(?![0-9A-Fa-f]{2})")
 private const val MAX_CATALOG_JSON_BYTES = 262_144
 
-private val GITHUB_DOWNLOAD_REDIRECT_HOSTS = setOf(
+private val DOWNLOAD_REDIRECT_HOSTS = setOf(
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "cas-bridge.xethub.hf.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+    "cdn-lfs.huggingface.co",
 )
+// Regional Hugging Face Xet/LFS CDN hosts observed on live 302 redirects (e.g. `us.aws.cdn.hf.co`).
+private val HF_REGIONAL_CDN_HOST_REGEX =
+    Regex("^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\\.[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\\.cdn\\.hf\\.co$")
 
 /**
  * Pure JVM-testable security policy for Bellbird model catalog URLs, download redirects,
@@ -64,8 +73,8 @@ private fun decodeStrictPercentUtf8(rawPath: String): String? {
     }
 }
 
-private fun parseStrictHttpsUri(rawUrl: String?): URI? {
-    if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length > MAX_URL_LENGTH) return null
+private fun parseStrictHttpsUri(rawUrl: String?, maxLength: Int = MAX_URL_LENGTH): URI? {
+    if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length > maxLength) return null
     if (rawUrl.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
     if ('\\' in rawUrl) return null
     val uri = try {
@@ -99,19 +108,23 @@ internal fun isAllowedBellbirdWebUrl(rawUrl: String?): Boolean {
     return when (host) {
         "keanji-x.github.io" -> path == "/bellbird" || path.startsWith("/bellbird/")
         "github.com" -> path == "/keanji-x/bellbird" || path.startsWith("/keanji-x/bellbird/")
-        "modelscope.cn", "www.modelscope.cn",
-        "modelscope.ai", "www.modelscope.ai",
-        -> path == "/models/KeanjiX/bellbird" || path.startsWith("/models/KeanjiX/bellbird/")
+        "modelscope.cn", "www.modelscope.cn" ->
+            path == "/models/KeanjiX/bellbird" || path.startsWith("/models/KeanjiX/bellbird/")
+        "huggingface.co", "www.huggingface.co" ->
+            path == "/xiejiann/bellbird" ||
+                path.startsWith("/xiejiann/bellbird/") ||
+                path.startsWith("/api/resolve-cache/models/xiejiann/bellbird/")
         else -> false
     }
 }
 
 internal fun isAllowedDownloadRedirectUrl(rawUrl: String?): Boolean {
     if (isAllowedBellbirdWebUrl(rawUrl)) return true
-    val uri = parseStrictHttpsUri(rawUrl) ?: return false
+    val uri = parseStrictHttpsUri(rawUrl, maxLength = MAX_REDIRECT_URL_LENGTH) ?: return false
     val host = uri.host.lowercase(Locale.ROOT)
     val path = uri.rawPath.orEmpty()
-    return host in GITHUB_DOWNLOAD_REDIRECT_HOSTS && path.startsWith("/") && path.length > 1
+    val allowedHost = host in DOWNLOAD_REDIRECT_HOSTS || HF_REGIONAL_CDN_HOST_REGEX.matches(host)
+    return allowedHost && path.startsWith("/") && path.length > 1
 }
 
 internal fun isValidSha256Hex(value: String?): Boolean {

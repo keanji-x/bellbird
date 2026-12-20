@@ -90,7 +90,7 @@ void main() {
       // Switch to International.
       await tester.tap(find.byKey(const Key('model_source_intl')));
       await tester.pumpAndSettle();
-      expect(find.text('GitHub · 国际源'), findsOneWidget);
+      expect(find.text('Hugging Face · huggingface.co'), findsOneWidget);
       expect(find.text('从国际站下载'), findsOneWidget);
 
       // Unpublished .bbpack target shows honest notice and disables CTA (no dead browser link).

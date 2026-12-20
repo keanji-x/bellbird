@@ -11,10 +11,10 @@ class ModelCatalogPolicyTest {
     @Test
     fun manifestConstantsAreAllowlisted() {
         assertTrue(isAllowedBellbirdWebUrl(MODELSCOPE_CN_MANIFEST_URL))
-        assertTrue(isAllowedBellbirdWebUrl(MODELSCOPE_AI_MANIFEST_URL))
+        assertTrue(isAllowedBellbirdWebUrl(HUGGINGFACE_MANIFEST_URL))
         assertTrue(isAllowedBellbirdWebUrl(GITHUB_PAGES_MANIFEST_URL))
         assertTrue(isAllowedDownloadRedirectUrl(MODELSCOPE_CN_MANIFEST_URL))
-        assertTrue(isAllowedDownloadRedirectUrl(MODELSCOPE_AI_MANIFEST_URL))
+        assertTrue(isAllowedDownloadRedirectUrl(HUGGINGFACE_MANIFEST_URL))
         assertTrue(isAllowedDownloadRedirectUrl(GITHUB_PAGES_MANIFEST_URL))
     }
 
@@ -26,9 +26,19 @@ class ModelCatalogPolicyTest {
         assertTrue(isAllowedBellbirdWebUrl("https://github.com/keanji-x/bellbird/releases/download/model-v4/bellbird-voxcpm2-v79.bbpack"))
         assertTrue(isAllowedBellbirdWebUrl("https://modelscope.cn/models/KeanjiX/bellbird"))
         assertTrue(isAllowedBellbirdWebUrl("https://www.modelscope.cn/models/KeanjiX/bellbird/resolve/master/models.json"))
-        assertTrue(isAllowedBellbirdWebUrl("https://modelscope.ai/models/KeanjiX/bellbird"))
-        assertTrue(isAllowedBellbirdWebUrl("https://www.modelscope.ai/models/KeanjiX/bellbird/resolve/master/models.json"))
+        assertTrue(isAllowedBellbirdWebUrl("https://huggingface.co/xiejiann/bellbird"))
+        assertTrue(isAllowedBellbirdWebUrl("https://www.huggingface.co/xiejiann/bellbird/resolve/main/models.json"))
+        assertTrue(
+            isAllowedBellbirdWebUrl(
+                "https://huggingface.co/api/resolve-cache/models/xiejiann/bellbird/fe12e3b8c7e5ac547cc740b0414c67c34f71e40a/models.json?%2Fxiejiann%2Fbellbird%2Fresolve%2Fmain%2Fmodels.json=",
+            ),
+        )
         assertTrue(isAllowedBellbirdWebUrl("HTTPS://MODELSCOPE.CN/models/KeanjiX/bellbird/resolve/master/models.json"))
+        assertTrue(isAllowedBellbirdWebUrl("HTTPS://HUGGINGFACE.CO/xiejiann/bellbird/resolve/main/models.json"))
+        // Unused modelscope.ai and unrelated Hugging Face repos must be rejected.
+        assertFalse(isAllowedBellbirdWebUrl("https://modelscope.ai/models/KeanjiX/bellbird/resolve/master/models.json"))
+        assertFalse(isAllowedBellbirdWebUrl("https://huggingface.co/other-user/bellbird/resolve/main/models.json"))
+        assertFalse(isAllowedBellbirdWebUrl("https://huggingface.co/api/resolve-cache/models/other-user/bellbird/abc/models.json"))
     }
 
     @Test
@@ -67,13 +77,31 @@ class ModelCatalogPolicyTest {
 
     @Test
     fun downloadRedirectAllowlistKeepsCdnHostsSeparateFromExternalWeb() {
-        val objectsUrl = "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/asset.apk"
-        val releaseAssetsUrl = "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/asset.apk"
+        val objectsUrl = "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/asset.bbpack"
+        val releaseAssetsUrl = "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/asset.bbpack"
+        val hfXetCdnUrl = "https://us.aws.cdn.hf.co/xet-bridge-us/621ffdc0/asset.bbpack"
+        val hfCasBridgeUrl = "https://cas-bridge.xethub.hf.co/xet-bridge-us/621ffdc0/asset.bbpack"
+        val hfLfsUrl = "https://cdn-lfs-us-1.hf.co/repos/abc/asset.bbpack"
 
         assertTrue(isAllowedDownloadRedirectUrl(objectsUrl))
         assertTrue(isAllowedDownloadRedirectUrl(releaseAssetsUrl))
+        assertTrue(isAllowedDownloadRedirectUrl(hfXetCdnUrl))
+        assertTrue(isAllowedDownloadRedirectUrl(hfCasBridgeUrl))
+        assertTrue(isAllowedDownloadRedirectUrl(hfLfsUrl))
         assertFalse(isAllowedBellbirdWebUrl(objectsUrl))
         assertFalse(isAllowedBellbirdWebUrl(releaseAssetsUrl))
+        assertFalse(isAllowedBellbirdWebUrl(hfXetCdnUrl))
+        assertFalse(isAllowedBellbirdWebUrl(hfCasBridgeUrl))
+        assertFalse(isAllowedBellbirdWebUrl(hfLfsUrl))
+        assertFalse(isAllowedDownloadRedirectUrl("https://evil.hf.co/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://a.b.c.cdn.hf.co/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://us.aws.cdn.hf.co.evil.com/a/b"))
+        // Realistic pre-signed HF Xet CDN redirect URLs exceed 1024 bytes (~1018-1400 bytes).
+        val longSignedHfUrl = "https://us.aws.cdn.hf.co/xet-bridge-us/repo/file.bbpack?X-Amz-Signature=" + "a".repeat(1200)
+        assertTrue(isAllowedDownloadRedirectUrl(longSignedHfUrl))
+        assertFalse(isAllowedBellbirdWebUrl(longSignedHfUrl))
+        val oversizedHfUrl = "https://us.aws.cdn.hf.co/xet-bridge-us/repo/file.bbpack?sig=" + "a".repeat(4100)
+        assertFalse(isAllowedDownloadRedirectUrl(oversizedHfUrl))
 
         assertFalse(isAllowedDownloadRedirectUrl("http://objects.githubusercontent.com/a/b"))
         assertFalse(isAllowedDownloadRedirectUrl("https://objects.githubusercontent.com/"))
