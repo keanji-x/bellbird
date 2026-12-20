@@ -32,7 +32,12 @@ from .format import (
 )
 from .quant import quantize_q4_0_g32, quantize_q8_0_g32
 from .safetensors_io import iter_checkpoint_tensors, iter_safetensors_file
-from .vocab_prune import PrunedVocab, load_hf_tokenizer_data, prune_vocabulary, slice_text_embedding
+from .vocab_prune import (
+    PrunedVocab,
+    load_hf_tokenizer_data,
+    prune_vocabulary,
+    slice_text_embedding,
+)
 
 DEFAULT_VOICES: list[dict[str, str]] = [
     {
@@ -184,6 +189,10 @@ def select_quant_dtype(
 
 
 def encode_tensor_payload(arr_f32: np.ndarray, dtype: QuantDType, group_size: int) -> bytes:
+    if dtype == QuantDType.BF16:
+        from .quant import f32_to_bf16_u16
+
+        return f32_to_bf16_u16(arr_f32).astype("<u2", copy=False).tobytes()
     if dtype == QuantDType.F32:
         return np.ascontiguousarray(arr_f32, dtype="<f4").tobytes()
     if dtype == QuantDType.F16:
@@ -192,6 +201,12 @@ def encode_tensor_payload(arr_f32: np.ndarray, dtype: QuantDType, group_size: in
         return quantize_q4_0_g32(arr_f32, group_size=group_size)
     if dtype == QuantDType.Q8_0G32:
         return quantize_q8_0_g32(arr_f32, group_size=group_size)
+    if dtype == QuantDType.Q8_ROW:
+        if group_size != 0 or arr_f32.ndim != 2 or not arr_f32.size or not np.isfinite(arr_f32).all():
+            raise ValueError("Q8_ROW requires a finite matrix and group_size=0")
+        scales = np.maximum(np.abs(arr_f32).max(axis=1) / 127, 1e-9).astype("<f4")
+        q = np.rint(arr_f32 / scales[:, None]).clip(-127, 127).astype("i1")
+        return scales.tobytes() + q.tobytes()
     raise ValueError(f"Unsupported target QuantDType: {dtype}")
 
 

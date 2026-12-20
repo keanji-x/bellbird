@@ -7,6 +7,7 @@ use voice_hal::ops::{
     rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul, Q8LhsScratch,
 };
 use voice_hal::quant::CanonicalQ8G32View;
+use voice_hal::row_q8::RowQ8;
 use voice_hal::thread_pool::ClusterThreadPool;
 
 /// Operator-level compute backend for CPU / host execution of atomic neural-network primitives.
@@ -14,6 +15,7 @@ use voice_hal::thread_pool::ClusterThreadPool;
 /// NPU / DSP execution intentionally lives at the coarser compiled-subgraph boundary rather than
 /// per-operator dispatch so AOT fusion and on-chip VTCM residency are preserved.
 pub trait ComputeBackend {
+    fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]);
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]);
     fn matmul_q8_g32(&self, m: usize, lhs: &[f32], rhs: CanonicalQ8G32View<'_>, dst: &mut [f32]);
     fn quantize_lhs_q8_g32(
@@ -82,6 +84,10 @@ impl<'a> CpuBackend<'a> {
 }
 
 impl ComputeBackend for CpuBackend<'_> {
+    fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]) {
+        weights.project(self.pool, x, y, scratch);
+    }
+
     #[inline]
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]) {
         let (kleidi, arena) = match (self.kleidi, self.arena) {

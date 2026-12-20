@@ -1167,10 +1167,11 @@ def execute_jobs(
                 finally:
                     sessions.clear()
         else:
+            # The registered SoC selects the HTP architecture. Some QNN EP
+            # wheels reject the numeric htp_arch option for standalone graphs.
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_arch": target.htp_arch,
                 "htp_graph_finalization_optimization_mode": opt_mode,
                 "enable_htp_fp16_precision": "1",
             }
