@@ -588,6 +588,142 @@ class AppStrings {
     es: 'Aún no se detecta un modelo compatible. Revisa la instalación.',
     zh: '仍未检测到可用模型，请确认已完成安装',
   );
+
+  // --- Chipset Guidance (unsupported / detect_only / unknown) ---
+  String get chipUnknownFallbackName => _pick(
+    en: 'this chipset',
+    es: 'este chip',
+    zh: '当前设备芯片',
+  );
+  String get chipUnsupportedTitle => _pick(
+    en: 'Chipset not yet supported',
+    es: 'Chip aún no compatible',
+    zh: '暂不支持此芯片',
+  );
+  String chipUnsupportedBody(String reason, String chip) => switch (reason) {
+    'v69_no_w4a16' => _pick(
+      en: 'This chipset ($chip) lacks native W4A16 NPU instructions required for on-device speech models. Downloads are disabled to avoid wasting 1.6 GB of data and storage.',
+      es: 'Este chip ($chip) carece de instrucciones NPU W4A16 nativas necesarias para los modelos locales. La descarga está desactivada para evitar gastar 1.6 GB.',
+      zh: '当前芯片（$chip）缺少原生 W4A16 NPU 指令，暂不支持运行端侧语音模型。已禁用下载，避免白耗 1.6 GB 流量与空间。',
+    ),
+    'mediatek_npu_closed' => _pick(
+      en: 'The NPU on this chipset ($chip) is not open to third-party apps yet, so NPU acceleration cannot be enabled. We plan to support Dimensity flagships via a Vulkan GPU backend later.',
+      es: 'La NPU de este chip ($chip) aún no está abierta a apps de terceros, por lo que no se puede activar la aceleración NPU. Planeamos añadir soporte mediante Vulkan GPU más adelante.',
+      zh: '当前芯片（$chip）的 NPU 暂未向第三方应用开放，目前无法启用 NPU 加速。我们计划后续通过 Vulkan GPU 后端支持天玑旗舰芯片。',
+    ),
+    _ => _pick(
+      en: 'Bellbird currently supports only Qualcomm Snapdragon NPUs with native W4A16 acceleration, not $chip. Downloads are disabled to avoid wasting 1.6 GB of data and storage.',
+      es: 'Bellbird actualmente solo admite NPUs Qualcomm Snapdragon con aceleración W4A16 nativa, no $chip. La descarga está desactivada para evitar gastar 1.6 GB.',
+      zh: 'Bellbird 当前仅支持具备原生 W4A16 加速的高通骁龙 NPU，暂不支持 $chip。已禁用下载，避免白耗 1.6 GB 流量与空间。',
+    ),
+  };
+  String get chipDetectedLabel => _pick(
+    en: 'Detected chip',
+    es: 'Chip detectado',
+    zh: '本机芯片',
+  );
+  String get chipSupportedRangeLabel => _pick(
+    en: 'Supported range',
+    es: 'Chips compatibles',
+    zh: '当前支持范围',
+  );
+  String get chipSupportedRangeValue => _pick(
+    en: 'Snapdragon 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
+    es: 'Snapdragon 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
+    zh: '骁龙 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
+  );
+  String get chipViewSupportedDevicesBtn => _pick(
+    en: 'View supported devices & progress',
+    es: 'Ver dispositivos compatibles y progreso',
+    zh: '查看支持机型与适配进度',
+  );
+  String get chipRequestDeviceBtn => _pick(
+    en: 'Request device support',
+    es: 'Solicitar soporte para dispositivo',
+    zh: '反馈机型需求',
+  );
+  String get chipDetectOnlyTitle => _pick(
+    en: 'Chipset awaiting verification',
+    es: 'Chip pendiente de verificación',
+    zh: '芯片待适配验证',
+  );
+  String get chipUnknownTitle => _pick(
+    en: 'Unrecognized chipset',
+    es: 'Chip no reconocido',
+    zh: '暂未识别本机芯片',
+  );
+  String chipDetectOnlyBody(String chip) => _pick(
+    en: 'Detected $chip, but on-device soc_id and NPU verification are not complete yet. Copy the sanitized hardware info below and submit a device report to help enable support.',
+    es: 'Se detectó $chip, pero la verificación de soc_id y NPU aún no está completa. Copia la info de hardware sanitizada y envía un reporte para habilitar el soporte.',
+    zh: '已识别到 $chip，尚未完成实机 soc_id 与 NPU 验证。复制下方脱敏硬件信息提交设备报告，即可协助开放适配。',
+  );
+  String get chipUnknownBody => _pick(
+    en: 'Could not match this chipset to the supported list. Copy the sanitized hardware info below to submit a device report, or use zero-permission Bellbird-Detect.apk for a full probe report.',
+    es: 'No se pudo emparejar este chip con la lista compatible. Copia la info de hardware sanitizada para enviar un reporte, o usa Bellbird-Detect.apk (sin permisos).',
+    zh: '未能将本机芯片匹配到已适配列表。复制下方脱敏硬件信息提交设备报告，或使用零权限 Bellbird-Detect.apk 生成完整探测报告。',
+  );
+  String get chipSanitizedInfoLabel => _pick(
+    en: 'Sanitized hardware info (no IMEI / device ID / serial)',
+    es: 'Info de hardware sanitizada (sin IMEI / ID / serie)',
+    zh: '脱敏硬件信息（无 IMEI / 设备 ID / 序列号）',
+  );
+  String get chipCopyHardwareBtn => _pick(
+    en: 'Copy sanitized hardware info',
+    es: 'Copiar info sanitizada',
+    zh: '复制脱敏硬件信息',
+  );
+  String get chipHardwareCopiedSnack => _pick(
+    en: 'Sanitized hardware info copied',
+    es: 'Info de hardware sanitizada copiada',
+    zh: '已复制脱敏硬件信息',
+  );
+  String get chipSubmitReportBtn => _pick(
+    en: 'Submit device report on GitHub',
+    es: 'Enviar reporte en GitHub',
+    zh: '前往 GitHub 提交设备报告',
+  );
+  String get chipDownloadDetectBtn => _pick(
+    en: 'Download Bellbird-Detect.apk',
+    es: 'Descargar Bellbird-Detect.apk',
+    zh: '下载 Bellbird-Detect.apk',
+  );
+  String get chipLinkCopiedSnack => _pick(
+    en: "Couldn't open browser — link copied",
+    es: 'No se pudo abrir el navegador; enlace copiado',
+    zh: '未能打开系统浏览器，已复制链接',
+  );
+  String chipManageUnsupportedNotice(String reason) => switch (reason) {
+    'v69_no_w4a16' => _pick(
+      en: 'This chipset lacks native W4A16 NPU instructions. Online model downloads are disabled.',
+      es: 'Este chip carece de NPU W4A16 nativa. Las descargas en línea están desactivadas.',
+      zh: '当前芯片缺少原生 W4A16 NPU 指令，已禁用在线下载模型包。',
+    ),
+    'mediatek_npu_closed' => _pick(
+      en: 'MediaTek NPU is not open to third-party apps yet. Online model downloads are disabled.',
+      es: 'La NPU de MediaTek aún no está abierta. Las descargas en línea están desactivadas.',
+      zh: '天玑芯片 NPU 暂未向第三方应用开放，已禁用在线下载模型包。',
+    ),
+    _ => _pick(
+      en: 'This chipset is not yet supported for NPU acceleration. Online downloads are disabled.',
+      es: 'Este chip aún no admite aceleración NPU. Las descargas en línea están desactivadas.',
+      zh: '当前芯片暂不支持 NPU 加速，已禁用在线下载模型包。',
+    ),
+  };
+  String get chipManageNeedsAdaptationNotice => _pick(
+    en: 'This chipset is awaiting verification. Online model downloads are disabled.',
+    es: 'Este chip está pendiente de verificación. Las descargas en línea están desactivadas.',
+    zh: '当前芯片尚未完成适配验证，已禁用在线下载模型包。',
+  );
+  String get chipManageViewDevicesLink => _pick(
+    en: 'Supported devices ›',
+    es: 'Dispositivos compatibles ›',
+    zh: '查看支持机型 ›',
+  );
+  String get chipManageCopyHardwareLink => _pick(
+    en: 'Copy hardware info ›',
+    es: 'Copiar info ›',
+    zh: '复制脱敏硬件信息 ›',
+  );
   String get settingsModelsTitle => _pick(
     en: 'Models',
     es: 'Modelos',

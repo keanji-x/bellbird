@@ -118,8 +118,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   @override
   void didUpdateWidget(covariant ModelSelectionPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.guide != oldWidget.guide &&
-        widget.guide.displaySocCode.isNotEmpty) {
+    if (widget.guide != oldWidget.guide) {
       _guide = widget.guide;
     }
   }
@@ -447,11 +446,39 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
   }
 
+  bool get _isChipSupported =>
+      _guide.chipSupportState == ChipSupportState.supported;
+
+  String _supportedDevicesUrl(AppStrings s) {
+    final lang = s.isZh ? 'zh' : 'en';
+    return 'https://keanji-x.github.io/bellbird/download.html?lang=$lang';
+  }
+
+  Future<void> _openUrlOrCopy(String url) async {
+    final opened = await widget.bridge.openExternalUrl(url);
+    if (!mounted) return;
+    if (!opened) {
+      await Clipboard.setData(ClipboardData(text: url));
+      if (!mounted) return;
+      _showSnack(AppStrings.of(context).chipLinkCopiedSnack);
+    }
+  }
+
+  Future<void> _copySanitizedHardware(AppStrings s) async {
+    final summary = _guide.sanitizedHardwareSummary();
+    await Clipboard.setData(ClipboardData(text: summary));
+    if (!mounted) return;
+    _showSnack(s.chipHardwareCopiedSnack);
+  }
+
   Future<void> _handlePrimaryAction() async {
     if (_downloading || _importing) return;
     HapticFeedback.selectionClick();
     if (_source == _ModelSource.local) {
       await _importFromFolder();
+      return;
+    }
+    if (!_isChipSupported) {
       return;
     }
 
@@ -603,65 +630,71 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final hairline = pal.ink.withValues(alpha: 0.11);
-    final body = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildTopBar(s, pal),
-        Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(22, 8, 22, 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  s.modelSelectTitle,
-                  style: TextStyle(
-                    color: pal.ink,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.6,
-                    height: 1.15,
+    final body = widget.onboarding && !_isChipSupported
+        ? _buildChipGuidanceBody(s, pal, hairline)
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildTopBar(s, pal),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(22, 8, 22, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        s.modelSelectTitle,
+                        style: TextStyle(
+                          color: pal.ink,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.6,
+                          height: 1.15,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        widget.onboarding
+                            ? s.modelSelectSubtitle
+                            : s.modelManageSubtitle,
+                        style: TextStyle(
+                          color: pal.inkSecondary,
+                          fontSize: 14,
+                          height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 22),
+                      if (!widget.onboarding &&
+                          (_installedLocal.isNotEmpty ||
+                              widget.engineStatus.ready)) ...[
+                        _buildSectionLabel(s.modelInstalledSection, pal),
+                        const SizedBox(height: 4),
+                        Divider(height: 1, thickness: 0.8, color: hairline),
+                        ..._buildInstalledRows(s, pal, hairline),
+                        const SizedBox(height: 24),
+                        _buildSectionLabel(s.modelAvailableSection, pal),
+                        const SizedBox(height: 4),
+                      ],
+                      if (!widget.onboarding && !_isChipSupported) ...[
+                        _buildManageChipNotice(s, pal, hairline),
+                        const SizedBox(height: 16),
+                      ],
+                      Divider(height: 1, thickness: 0.8, color: hairline),
+                      for (final entry in _catalog.models) ...[
+                        _buildCatalogRow(entry, s, pal),
+                        Divider(height: 1, thickness: 0.8, color: hairline),
+                      ],
+                      if (widget.onboarding || _manageShowAcquire) ...[
+                        const SizedBox(height: 24),
+                        _buildSourceSection(s, pal, hairline),
+                      ],
+                    ],
                   ),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  widget.onboarding
-                      ? s.modelSelectSubtitle
-                      : s.modelManageSubtitle,
-                  style: TextStyle(
-                    color: pal.inkSecondary,
-                    fontSize: 14,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: 22),
-                if (!widget.onboarding &&
-                    (_installedLocal.isNotEmpty ||
-                        widget.engineStatus.ready)) ...[
-                  _buildSectionLabel(s.modelInstalledSection, pal),
-                  const SizedBox(height: 4),
-                  Divider(height: 1, thickness: 0.8, color: hairline),
-                  ..._buildInstalledRows(s, pal, hairline),
-                  const SizedBox(height: 24),
-                  _buildSectionLabel(s.modelAvailableSection, pal),
-                  const SizedBox(height: 4),
-                ],
-                Divider(height: 1, thickness: 0.8, color: hairline),
-                for (final entry in _catalog.models) ...[
-                  _buildCatalogRow(entry, s, pal),
-                  Divider(height: 1, thickness: 0.8, color: hairline),
-                ],
-                if (widget.onboarding || _manageShowAcquire) ...[
-                  const SizedBox(height: 24),
-                  _buildSourceSection(s, pal, hairline),
-                ],
-              ],
-            ),
-          ),
-        ),
-        _buildFooter(s, pal, hairline),
-      ],
-    );
+              ),
+              _buildFooter(s, pal, hairline),
+            ],
+          );
 
     if (widget.onboarding) {
       return KeyedSubtree(
@@ -690,6 +723,325 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           ),
           child: SafeArea(child: body),
         ),
+      ),
+    );
+  }
+
+  Widget _buildManageChipNotice(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+  ) {
+    final isUnsupported =
+        _guide.chipSupportState == ChipSupportState.unsupported;
+    final message = isUnsupported
+        ? s.chipManageUnsupportedNotice(_guide.unsupportedReason)
+        : s.chipManageNeedsAdaptationNotice;
+    final actionLabel = isUnsupported
+        ? s.chipManageViewDevicesLink
+        : s.chipManageCopyHardwareLink;
+    return KeyedSubtree(
+      key: const Key('chip_manage_notice'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Divider(height: 1, thickness: 0.8, color: hairline),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  message,
+                  style: TextStyle(
+                    color: pal.inkSecondary,
+                    fontSize: 13,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                TextButton(
+                  key: const Key('chip_manage_notice_action'),
+                  onPressed: isUnsupported
+                      ? () => _openUrlOrCopy(_supportedDevicesUrl(s))
+                      : () => _copySanitizedHardware(s),
+                  style: TextButton.styleFrom(
+                    foregroundColor: pal.accent,
+                    padding: EdgeInsets.zero,
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    actionLabel,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, thickness: 0.8, color: hairline),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChipGuidanceBody(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+  ) {
+    final isUnsupported =
+        _guide.chipSupportState == ChipSupportState.unsupported;
+    final chipLabel = _guide.localizedChipLabel(
+      isZh: s.isZh,
+      unknownLabel: s.chipUnknownFallbackName,
+    );
+    final isDetectOnly = !isUnsupported && _guide.supportTier == 'detect_only';
+    final title = isUnsupported
+        ? s.chipUnsupportedTitle
+        : (isDetectOnly ? s.chipDetectOnlyTitle : s.chipUnknownTitle);
+    final subtitle = isUnsupported
+        ? s.chipUnsupportedBody(_guide.unsupportedReason, chipLabel)
+        : (isDetectOnly
+            ? s.chipDetectOnlyBody(chipLabel)
+            : s.chipUnknownBody);
+    final summary = _guide.sanitizedHardwareSummary();
+
+    return KeyedSubtree(
+      key: Key(
+        isUnsupported
+            ? 'chip_guidance_unsupported'
+            : 'chip_guidance_needs_adaptation',
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildTopBar(s, pal),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(22, 16, 22, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      color: pal.ink,
+                      fontSize: 28,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.6,
+                      height: 1.15,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      color: pal.inkSecondary,
+                      fontSize: 14.5,
+                      height: 1.55,
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                  if (isUnsupported) ...[
+                    Divider(height: 1, thickness: 0.8, color: hairline),
+                    _buildGuidanceKeyValueRow(
+                      label: s.chipDetectedLabel,
+                      value: chipLabel,
+                      pal: pal,
+                    ),
+                    Divider(height: 1, thickness: 0.8, color: hairline),
+                    _buildGuidanceKeyValueRow(
+                      label: s.chipSupportedRangeLabel,
+                      value: s.chipSupportedRangeValue,
+                      pal: pal,
+                    ),
+                    Divider(height: 1, thickness: 0.8, color: hairline),
+                  ] else ...[
+                    Text(
+                      s.chipSanitizedInfoLabel,
+                      style: TextStyle(
+                        color: pal.inkSecondary.withValues(alpha: 0.88),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.1,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Divider(height: 1, thickness: 0.8, color: hairline),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      child: SelectableText(
+                        summary,
+                        key: const Key('chip_sanitized_summary'),
+                        style: TextStyle(
+                          color: pal.ink,
+                          fontSize: 13,
+                          height: 1.65,
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: const [
+                            'MiSans',
+                            'Noto Sans Mono CJK SC',
+                            'Noto Sans CJK SC',
+                            'Droid Sans Fallback',
+                            'monospace',
+                          ],
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    Divider(height: 1, thickness: 0.8, color: hairline),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (isUnsupported) ...[
+                  FilledButton(
+                    key: const Key('chip_primary_btn'),
+                    onPressed: () => _openUrlOrCopy(_supportedDevicesUrl(s)),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: pal.accent,
+                      foregroundColor: pal.surfaceBottom,
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      s.chipViewSupportedDevicesBtn,
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton(
+                    key: const Key('chip_secondary_btn'),
+                    onPressed: () => _openUrlOrCopy(
+                      DeviceModelGuideInfo.deviceReportIssueUrl,
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: pal.ink,
+                      side: BorderSide(color: hairline, width: 1.0),
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      s.chipRequestDeviceBtn,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ] else ...[
+                  FilledButton(
+                    key: const Key('chip_copy_hardware_btn'),
+                    onPressed: () => _copySanitizedHardware(s),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: pal.accent,
+                      foregroundColor: pal.surfaceBottom,
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      s.chipCopyHardwareBtn,
+                      style: const TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton(
+                    key: const Key('chip_submit_report_btn'),
+                    onPressed: () => _openUrlOrCopy(
+                      DeviceModelGuideInfo.deviceReportIssueUrl,
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: pal.ink,
+                      side: BorderSide(color: hairline, width: 1.0),
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      s.chipSubmitReportBtn,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  TextButton(
+                    key: const Key('chip_download_detect_btn'),
+                    onPressed: () => _openUrlOrCopy(
+                      DeviceModelGuideInfo.detectApkReleaseUrl,
+                    ),
+                    style: TextButton.styleFrom(
+                      foregroundColor: pal.inkSecondary,
+                      minimumSize: const Size(double.infinity, 38),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(
+                      s.chipDownloadDetectBtn,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGuidanceKeyValueRow({
+    required String label,
+    required String value,
+    required MorandiPalette pal,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              color: pal.inkSecondary.withValues(alpha: 0.85),
+              fontSize: 12.5,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            value,
+            style: TextStyle(
+              color: pal.ink,
+              fontSize: 15,
+              fontWeight: FontWeight.w500,
+              height: 1.4,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1230,20 +1582,30 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     };
 
     final showPrimaryCta = widget.onboarding || _manageShowAcquire;
+    final onlineBlockedByChip =
+        _source != _ModelSource.local && !_isChipSupported;
     final selectedTarget = _targetForDevice(_selectedEntry);
     final versionUnknown =
-        _source != _ModelSource.local && _isAppVersionUnknown(selectedTarget);
+        _source != _ModelSource.local &&
+        !onlineBlockedByChip &&
+        _isAppVersionUnknown(selectedTarget);
     final updateRequired =
         _source != _ModelSource.local &&
+        !onlineBlockedByChip &&
         !versionUnknown &&
         _isTargetAppUpdateRequired(selectedTarget);
     final sourceUnpublished =
         _source != _ModelSource.local &&
+        !onlineBlockedByChip &&
         !versionUnknown &&
         !updateRequired &&
         _resolveTargetDownloadUrl(selectedTarget, _source) == null;
     final disablePrimaryCta =
-        _importing || versionUnknown || updateRequired || sourceUnpublished;
+        _importing ||
+        onlineBlockedByChip ||
+        versionUnknown ||
+        updateRequired ||
+        sourceUnpublished;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),

@@ -11,6 +11,7 @@ import 'package:bellbird/services/tts_platform_channel.dart';
 import 'package:bellbird/theme/morandi_palettes.dart';
 import 'package:bellbird/widgets/player_controls.dart';
 import 'package:bellbird/widgets/voice_header.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1116,6 +1117,429 @@ void main() {
         ),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'Onboarding shows cardless unsupported guidance for v69, MT6991, and Kirin with zero download CTA and clipboard fallback',
+    (tester) async {
+      String? copiedClipboard;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedClipboard = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final cases = [
+        (
+          guide: const DeviceModelGuideInfo(
+            socModel: 'SM8475',
+            hardware: 'qcom',
+            board: 'taro',
+            displaySocCode: 'SM8475',
+            chipNameZh: '骁龙 8+ Gen 1',
+            chipNameEn: 'Snapdragon 8+ Gen 1',
+            vendor: 'qualcomm',
+            targetTag: 'qnn:v69',
+            hexagonArch: 'v69',
+            supportTier: 'verified',
+            chipSupportState: ChipSupportState.unsupported,
+            unsupportedReason: 'v69_no_w4a16',
+          ),
+          expectedSnippet: '缺少原生 W4A16 NPU 指令',
+        ),
+        (
+          guide: const DeviceModelGuideInfo(
+            socModel: 'MT6991',
+            hardware: 'mt6991',
+            board: 'mt6991',
+            displaySocCode: 'MT6991',
+            chipNameZh: '天玑 9400+',
+            chipNameEn: 'Dimensity 9400+',
+            vendor: 'mediatek',
+            targetTag: 'vulkan:compute',
+            hexagonArch: '',
+            supportTier: 'detect_only',
+            chipSupportState: ChipSupportState.unsupported,
+            unsupportedReason: 'mediatek_npu_closed',
+          ),
+          expectedSnippet: 'Vulkan GPU',
+        ),
+        (
+          guide: const DeviceModelGuideInfo(
+            socModel: 'Kirin 9010',
+            hardware: 'kirin9010',
+            board: 'kirin9010',
+            displaySocCode: 'Kirin 9010',
+            vendor: 'hisilicon',
+            targetTag: 'unknown',
+            hexagonArch: '',
+            supportTier: 'unsupported',
+            chipSupportState: ChipSupportState.unsupported,
+            unsupportedReason: 'non_qualcomm_npu',
+          ),
+          expectedSnippet: '仅支持具备原生 W4A16 加速的高通骁龙 NPU',
+        ),
+      ];
+
+      for (final c in cases) {
+        copiedClipboard = null;
+        final bridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+          deviceModelGuideInfo: c.guide,
+        )..openExternalUrlResult = false;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey('unsupported_${c.guide.displaySocCode}'),
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.zh),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: c.guide,
+                  engineStatus: const EngineStatus(ready: false),
+                  onboarding: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('chip_guidance_unsupported')), findsOneWidget);
+        expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+        expect(find.byKey(const Key('model_source_cn')), findsNothing);
+        expect(find.text('暂不支持此芯片'), findsOneWidget);
+        expect(find.textContaining(c.expectedSnippet), findsOneWidget);
+        expect(find.textContaining('8 Elite Gen 5 (v81)'), findsOneWidget);
+
+        // Browser open failure falls back to copying link + snackbar.
+        await tester.tap(find.byKey(const Key('chip_primary_btn')));
+        await tester.pumpAndSettle();
+        expect(
+          bridge.openedExternalUrls.last,
+          'https://keanji-x.github.io/bellbird/download.html?lang=zh',
+        );
+        expect(
+          copiedClipboard,
+          'https://keanji-x.github.io/bellbird/download.html?lang=zh',
+        );
+        expect(find.text('未能打开系统浏览器，已复制链接'), findsOneWidget);
+        ScaffoldMessenger.of(
+          tester.element(find.byKey(const Key('chip_primary_btn'))),
+        ).clearSnackBars();
+        await tester.pumpAndSettle();
+
+        // Secondary CTA opens device report issue template.
+        await tester.tap(find.byKey(const Key('chip_secondary_btn')));
+        await tester.pumpAndSettle();
+        expect(
+          bridge.openedExternalUrls.last,
+          DeviceModelGuideInfo.deviceReportIssueUrl,
+        );
+      }
+    },
+  );
+
+  testWidgets(
+    'Onboarding shows needs_adaptation guidance for detect_only SM8635 and unknown SM8950 with zero PII copy',
+    (tester) async {
+      String? copiedClipboard;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedClipboard = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final cases = [
+        (
+          guide: const DeviceModelGuideInfo(
+            socModel: 'SM8635',
+            hardware: 'qcom',
+            board: 'pineapple',
+            displaySocCode: 'SM8635',
+            chipNameZh: '骁龙 8s Gen 3',
+            chipNameEn: 'Snapdragon 8s Gen 3',
+            vendor: 'qualcomm',
+            targetTag: 'qnn:v73',
+            hexagonArch: 'v73',
+            supportTier: 'detect_only',
+            chipSupportState: ChipSupportState.needsAdaptation,
+          ),
+          expectedTitle: '芯片待适配验证',
+        ),
+        (
+          guide: const DeviceModelGuideInfo(
+            socModel: 'SM8950',
+            hardware: 'qcom',
+            board: 'canoe',
+            displaySocCode: 'SM8950',
+            vendor: '',
+            targetTag: 'unknown',
+            hexagonArch: '',
+            supportTier: 'unknown',
+            chipSupportState: ChipSupportState.needsAdaptation,
+          ),
+          expectedTitle: '暂未识别本机芯片',
+        ),
+      ];
+
+      for (final c in cases) {
+        copiedClipboard = null;
+        final bridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+          deviceModelGuideInfo: c.guide,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey('needs_adaptation_${c.guide.displaySocCode}'),
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.zh),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: c.guide,
+                  engineStatus: const EngineStatus(ready: false),
+                  onboarding: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('chip_guidance_needs_adaptation')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+        expect(find.text(c.expectedTitle), findsOneWidget);
+        expect(find.byKey(const Key('chip_sanitized_summary')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('chip_copy_hardware_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('已复制脱敏硬件信息'), findsOneWidget);
+        expect(copiedClipboard, isNotNull);
+        expect(copiedClipboard, contains('soc_model: ${c.guide.socModel}'));
+        expect(copiedClipboard, contains('hardware: ${c.guide.hardware}'));
+        expect(copiedClipboard, contains('board: ${c.guide.board}'));
+        expect(copiedClipboard, contains('target_tag: ${c.guide.targetTag}'));
+        expect(copiedClipboard, contains('support_tier: ${c.guide.supportTier}'));
+        expect(copiedClipboard!.toLowerCase(), isNot(contains('imei')));
+        expect(copiedClipboard!.toLowerCase(), isNot(contains('serialno')));
+        expect(copiedClipboard!.toLowerCase(), isNot(contains('android_id')));
+        ScaffoldMessenger.of(
+          tester.element(find.byKey(const Key('chip_copy_hardware_btn'))),
+        ).clearSnackBars();
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('chip_submit_report_btn')));
+        await tester.pumpAndSettle();
+        expect(
+          bridge.openedExternalUrls.last,
+          DeviceModelGuideInfo.deviceReportIssueUrl,
+        );
+
+        await tester.tap(find.byKey(const Key('chip_download_detect_btn')));
+        await tester.pumpAndSettle();
+        expect(
+          bridge.openedExternalUrls.last,
+          DeviceModelGuideInfo.detectApkReleaseUrl,
+        );
+      }
+    },
+  );
+
+  testWidgets(
+    'Supported SM8850 (v81) and SM8750 (v79) keep normal onboarding flow and didUpdateWidget transitions from fallback',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+      );
+
+      // Start from fallback (needs_adaptation with empty displaySocCode).
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: DeviceModelGuideInfo.fallback(),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chip_guidance_needs_adaptation')), findsOneWidget);
+
+      // Asynchronously update widget.guide to supported SM8850 (v81).
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  socModel: 'SM8850',
+                  hardware: 'qcom',
+                  displaySocCode: 'SM8850',
+                  chipNameZh: '骁龙 8 至尊版 Gen 5',
+                  chipNameEn: 'Snapdragon 8 Elite Gen 5',
+                  vendor: 'qualcomm',
+                  targetTag: 'qnn:v81',
+                  hexagonArch: 'v81',
+                  supportTier: 'compat',
+                  chipSupportState: ChipSupportState.supported,
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chip_guidance_needs_adaptation')), findsNothing);
+      expect(find.text('SM8850 · v81'), findsOneWidget);
+      expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
+
+      // Update to supported SM8750 (v79).
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  socModel: 'SM8750',
+                  hardware: 'qcom',
+                  displaySocCode: 'SM8750',
+                  chipNameZh: '骁龙 8 至尊版',
+                  chipNameEn: 'Snapdragon 8 Elite',
+                  vendor: 'qualcomm',
+                  targetTag: 'qnn:v79',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  chipSupportState: ChipSupportState.supported,
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('SM8750 · v79'), findsOneWidget);
+      expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Manage mode preserves installed models on unsupported chip and disables online download CTA',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'dev_sideload.qtts',
+          modelSourceKey: 'private_files',
+          htpActive: false,
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(fileName: 'dev_sideload.qtts', sizeBytes: 1200000000),
+        ]
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts"],"status":"available","targets":{"v69":{"version":"v1","fileName":"bellbird-voxcpm2-v69.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-voxcpm2-v69.bbpack","intlUrl":""}}}]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                socModel: 'SM8475',
+                hardware: 'qcom',
+                board: 'taro',
+                displaySocCode: 'SM8475',
+                chipNameZh: '骁龙 8+ Gen 1',
+                vendor: 'qualcomm',
+                targetTag: 'qnn:v69',
+                hexagonArch: 'v69',
+                supportTier: 'verified',
+                chipSupportState: ChipSupportState.unsupported,
+                unsupportedReason: 'v69_no_w4a16',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Installed model list remains visible and accessible.
+      expect(find.text('已安装'), findsOneWidget);
+      expect(find.text('dev_sideload.qtts'), findsOneWidget);
+      expect(find.byKey(const Key('chip_manage_notice')), findsOneWidget);
+      expect(find.text('查看支持机型 ›'), findsOneWidget);
+
+      // Opening acquire UI keeps online download disabled for unsupported chip.
+      await tester.tap(find.byKey(const Key('model_row_voxcpm2')));
+      await tester.pumpAndSettle();
+      final onlineBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(onlineBtn.onPressed, isNull);
+
+      // Local folder import remains enabled for developer sideloading.
+      await tester.ensureVisible(find.byKey(const Key('model_source_local')));
+      await tester.tap(find.byKey(const Key('model_source_local')));
+      await tester.pumpAndSettle();
+      final localBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(localBtn.onPressed, isNotNull);
     },
   );
 }
