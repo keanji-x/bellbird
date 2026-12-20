@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 安装指南</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=11" />
+    <link rel="stylesheet" href="download.css?v=12" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -100,7 +100,7 @@
         <div class="step-head">
           <h2>
             <span class="number">01</span
-            ><span id="step1-title">下载主程序并确认支持芯片</span>
+            ><span id="step1-title">下载主程序</span>
           </h2>
         </div>
 
@@ -125,23 +125,8 @@
         </details>
 
         <div class="chip-block">
-          <table class="chip-table" id="chip-table">
-            <thead>
-              <tr>
-                <th id="th-chip">芯片</th>
-                <th id="th-arch">架构</th>
-                <th id="th-record">实测记录</th>
-                <th id="th-model">模型状态</th>
-              </tr>
-            </thead>
-            <tbody id="chip-rows"></tbody>
-          </table>
           <p class="boundary-note" id="boundary-note">
-            仅支持具备原生 W4A16 的高通骁龙旗舰芯片（骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。天玑等非高通芯片规划后续走 Vulkan GPU。
-          </p>
-          <p class="chip-legend" id="chip-legend">
-            <span class="record-project">项目实测</span>
-            <span class="record-community">社区反馈</span>
+            支持具备原生 W4A16 的高通骁龙旗舰芯片（骁龙 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。天玑等非高通芯片规划后续走 Vulkan GPU。
           </p>
           <p class="inline-help">
             <span id="help-prefix">不确定本机芯片？</span>
@@ -213,7 +198,7 @@
     </main>
 
     <script src="releases.js?v=6"></script>
-    <script src="download.js?v=15"></script>
+    <script src="download.js?v=16"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

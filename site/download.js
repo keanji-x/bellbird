@@ -81,11 +81,6 @@ function resolveDetectOnlyChip(raw) {
   );
 }
 
-function chipSortValue(arch) {
-  const m = /^v(\d+)$/.exec(arch);
-  return m ? Number(m[1]) : 0;
-}
-
 const { assets, chips, mirrors = {} } = RELEASES;
 const coreReady = Boolean(RELEASES.coreReady);
 const coreFile = assets.core_qcom;
@@ -251,7 +246,7 @@ if (en) {
   document.querySelector("h1").textContent = "Install Bellbird";
   document.querySelector("meta[name=description]").content =
     "Download the single Qualcomm multi-arch Bellbird Core APK, check supported chipsets, and download .bbpack models in-app.";
-  get("step1-title").textContent = "Download Core APK & supported chipsets";
+  get("step1-title").textContent = "Download Core APK";
   get("step2-title").textContent = "Open Bellbird & download a model";
   get("step3-title").textContent = "Start listening";
   get("coreLabel").textContent = "Bellbird Qualcomm Core (1 APK)";
@@ -259,23 +254,8 @@ if (en) {
   get("warning").textContent =
     "In-place downgrade may be unavailable. Open Bellbird after installing to download a matching model. ";
   get("notes").textContent = "Release notes ↗";
-  get("th-chip").textContent = "Chipset";
-  get("th-arch").textContent = "Arch";
-  get("th-record").textContent = "Device history";
-  get("th-model").textContent = "Model";
   get("boundary-note").textContent =
-    "Qualcomm Snapdragon with native W4A16 only (8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned via Vulkan GPU.";
-  const legend = get("chip-legend");
-  legend.replaceChildren(
-    Object.assign(document.createElement("span"), {
-      className: "record-project",
-      textContent: "Project test",
-    }),
-    Object.assign(document.createElement("span"), {
-      className: "record-community",
-      textContent: "Community report",
-    }),
-  );
+    "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned via Vulkan GPU.";
   get("help-prefix").textContent = "Unsure about your chipset?";
   get("detect-link").textContent = "Download Bellbird-Detect.apk";
   get("issue-link").textContent = "File device report ↗";
@@ -355,8 +335,7 @@ if (coreReady && coreFile?.downloadUrl) {
   );
 }
 
-// Resolve optional ?chip= deep link from the App or homepage table
-let highlightedArch = null;
+// Resolve optional ?chip= deep link from the App or homepage
 if (params.has("chip")) {
   const rawChip = (params.get("chip") || "").trim().toLowerCase();
   const detectChip = resolveDetectOnlyChip(rawChip);
@@ -365,57 +344,7 @@ if (params.has("chip")) {
     showGuidance("detect_only", detectChip);
   } else if (aliasArch && chips[aliasArch]?.unsupported) {
     showGuidance(chips[aliasArch].unsupportedReason || "unsupported", aliasArch);
-  } else if (aliasArch && chips[aliasArch]?.supported) {
-    highlightedArch = aliasArch;
-  } else {
+  } else if (!(aliasArch && chips[aliasArch]?.supported)) {
     showGuidance("other");
-  }
-}
-
-// Compact 4-row supported Snapdragon W4A16 table
-const tbody = get("chip-rows");
-const supportedEntries = Object.entries(chips)
-  .filter(([, info]) => info && info.supported && !info.unsupported && info.core)
-  .sort((a, b) => chipSortValue(b[0]) - chipSortValue(a[0]));
-
-for (const [arch, info] of supportedEntries) {
-  const row = tbody.insertRow();
-  if (arch === highlightedArch) row.classList.add("is-highlighted");
-
-  const nameCell = row.insertCell();
-  const nameEl = document.createElement("span");
-  nameEl.className = "chip-name";
-  nameEl.textContent = en ? info.name : info.nameZh;
-  nameCell.append(nameEl);
-
-  const archCell = row.insertCell();
-  const codeEl = document.createElement("code");
-  codeEl.textContent = arch;
-  archCell.append(codeEl);
-
-  const recCell = row.insertCell();
-  const recText = info.record?.[en ? "en" : "zh"] || "";
-  if (info.verifiedDevice && recText) {
-    const tag = document.createElement("span");
-    tag.className = "record-project";
-    tag.textContent = recText;
-    recCell.append(tag);
-  } else if (info.communityReport && recText) {
-    const tag = document.createElement("span");
-    tag.className = "record-community";
-    tag.textContent = recText;
-    recCell.append(tag);
-  } else {
-    recCell.textContent = "—";
-    recCell.classList.add("is-muted");
-  }
-
-  const statusCell = row.insertCell();
-  if (coreReady && info.modelPublished) {
-    statusCell.textContent = tr("应用内直下", "In-app");
-    statusCell.classList.add("status-ready");
-  } else {
-    statusCell.textContent = tr("即将发布", "Coming soon");
-    statusCell.classList.add("is-muted");
   }
 }

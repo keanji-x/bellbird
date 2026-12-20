@@ -471,117 +471,18 @@ details a:hover {
   text-underline-offset: 3px;
 }
 
-/* Step 01: Compact 4-row supported chip table */
+/* Step 01: Support boundary note & detect links */
 .chip-block {
-  margin-top: 18px;
-  padding-top: 14px;
+  margin-top: 16px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-soft);
 }
 
-.chip-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13.5px;
-}
-
-.chip-table th {
-  text-align: left;
-  font-weight: 500;
-  font-size: 12px;
-  letter-spacing: 0.03em;
-  color: var(--ink-muted);
-  padding: 0 10px 8px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.chip-table th:last-child,
-.chip-table td:last-child {
-  text-align: right;
-  padding-right: 0;
-}
-
-.chip-table td {
-  padding: 9px 10px 9px 0;
-  border-bottom: 1px solid var(--border-soft);
-  color: var(--ink-soft);
-  vertical-align: middle;
-}
-
-.chip-table tr:last-child td {
-  border-bottom: none;
-}
-
-.chip-table tr.is-highlighted td {
-  background: rgba(231, 194, 154, 0.09);
-  color: var(--ink);
-}
-
-.chip-table tr.is-highlighted td:first-child {
-  padding-left: 8px;
-  border-radius: 6px 0 0 6px;
-}
-
-.chip-table tr.is-highlighted td:last-child {
-  padding-right: 8px;
-  border-radius: 0 6px 6px 0;
-}
-
-.chip-name {
-  color: var(--ink);
-  font-weight: 500;
-}
-
-.chip-table code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
-  color: var(--accent);
-}
-
-.chip-table .is-muted {
-  color: var(--ink-muted);
-}
-
-.chip-table .status-ready {
-  color: var(--accent);
-}
-
 .boundary-note {
-  margin-top: 12px;
-  font-size: 12.5px;
-  line-height: 1.6;
+  margin-top: 0;
+  font-size: 13px;
+  line-height: 1.64;
   color: var(--ink-muted);
-}
-
-.chip-legend {
-  margin-top: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 16px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.record-project,
-.record-community {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.record-project::before,
-.record-community::before {
-  content: "";
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #80ce91;
-  flex-shrink: 0;
-}
-
-.record-community::before {
-  background: #ffcc54;
 }
 
 .inline-help {
