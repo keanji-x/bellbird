@@ -30,6 +30,24 @@
       }
     },
     {
+      "id": "ming_dense",
+      "name": "Ming 3.0 TTS 0.5B",
+      "sizeBytes": 1844597714,
+      "capabilities": ["tts"],
+      "status": "available",
+      "targets": {
+        "v79": {
+          "version": "v1.0.0-beta.7",
+          "fileName": "bellbird-ming-v79.bbpack",
+          "sizeBytes": 1844597714,
+          "sha256": "",
+          "minAppVersionCode": 7,
+          "cnPath": "",
+          "intlUrl": ""
+        }
+      }
+    },
+    {
       "id": "music_gen",
       "name": "音乐生成",
       "sizeBytes": 0,

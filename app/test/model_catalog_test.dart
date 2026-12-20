@@ -50,7 +50,7 @@ void main() {
     expect(catalog, isNotNull);
     expect(catalog!.schemaVersion, 1);
     expect(catalog.updatedAt, '2026-12-20');
-    expect(catalog.models, hasLength(2));
+    expect(catalog.models, hasLength(3));
 
     final vox = catalog.models[0];
     expect(vox.id, 'voxcpm2');
@@ -71,7 +71,21 @@ void main() {
     expect(vox.targets['v75']!.fileName, 'bellbird-voxcpm2-v75.bbpack');
     expect(vox.targets['v75']!.sizeBytes, 1613333980);
 
-    final music = catalog.models[1];
+    final ming = catalog.models[1];
+    expect(ming.id, 'ming_dense');
+    expect(ming.name, 'Ming 3.0 TTS 0.5B');
+    expect(ming.sizeBytes, 1844597714);
+    expect(ming.status, ModelCatalogStatus.available);
+    expect(ming.capabilities, [ModelCapability.tts]);
+    expect(ming.targets.keys, contains('v79'));
+    expect(ming.targets['v79']!.fileName, 'bellbird-ming-v79.bbpack');
+    expect(ming.targets['v79']!.sizeBytes, 1844597714);
+    expect(ming.targets['v79']!.minAppVersionCode, 7);
+    expect(ming.targets['v79']!.cnPath, isEmpty);
+    expect(ming.targets['v79']!.intlUrl, isEmpty);
+    expect(ming.targets['v79']!.sha256, isEmpty);
+
+    final music = catalog.models[2];
     expect(music.id, 'music_gen');
     expect(music.status, ModelCatalogStatus.comingSoon);
     expect(music.capabilities, [ModelCapability.musicGeneration]);

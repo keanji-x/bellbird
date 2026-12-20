@@ -1,0 +1,34 @@
+# Internal shared template for Ming 3.0 TTS 0.5B dense (14-subgraph HTP) QNN profiles.
+# Not directly selectable via `--profile _ming_qnn`.
+extends = "_base"
+
+[model]
+id = "ming_dense"
+qtts = "target/models/ming.qtts"
+asset_name = "ming.qtts"
+require_voice_cloning = false
+slim_npu = false
+quantize_embed_q8 = false
+
+[accel]
+backend = "qnn"
+subgraphs = [
+    "ming.dit",
+    "ming.feedback",
+    "ming.wave0",
+    "ming.wave1",
+    "ming.wave2",
+    "ming.wave3",
+    "ming.wave4",
+    "ming.wave5",
+    "ming.prefill0",
+    "ming.prefill1",
+    "ming.prefill2",
+    "ming.prefill3",
+    "ming.prefill4",
+    "ming.prefill5",
+]
+plugin_mode = "auto"
+ort_aar_version = "1.29.0"
+opt_mode = "3"
+max_ir_version = 10
