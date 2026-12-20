@@ -461,6 +461,12 @@ void main() {
             testedAtMs: 1700000000999,
           ),
         );
+        bridge.engineStatus = const EngineStatus(
+          ready: true,
+          modelName: 'alt.qtts',
+          modelSourceKey: 'private_files',
+          htpActive: true,
+        );
 
         await tester.tap(find.byKey(const Key('benchmark_switch_model_btn')));
         await tester.pumpAndSettle();
@@ -470,6 +476,132 @@ void main() {
         expect(find.text('RTF 0.720'), findsOneWidget);
         expect(find.byKey(const Key('benchmark_inactive_hint')), findsNothing);
         expect(find.byKey(const Key('benchmark_rerun_btn')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'BenchmarkPage binds multiple .bbpack packs separately and switches via packId',
+      (tester) async {
+        const packABench = ModelBenchmarkRecord(
+          modelKey: 'bbpack:vox_v79_a:sig_a:model.qtts',
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79_a:sig_a',
+          rtf: 0.580,
+          firstPcmMs: 290,
+          htpActive: true,
+          chipCode: 'SM8750',
+          hexagonArch: 'v79',
+          testedAtMs: 1700000000010,
+        );
+        const packBBench = ModelBenchmarkRecord(
+          modelKey: 'bbpack:vox_v79_b:sig_b:model.qtts',
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79_b:sig_b',
+          rtf: 0.840,
+          firstPcmMs: 410,
+          htpActive: false,
+          chipCode: 'SM8750',
+          hexagonArch: 'v79',
+          testedAtMs: 1700000000020,
+        );
+        final bridge = FakeVoicePlatformBridge(
+          engineStatus: const EngineStatus(
+            ready: true,
+            modelName: 'model.qtts',
+            modelSourceKey: 'bbpack:vox_v79_a:sig_a',
+            htpActive: true,
+          ),
+        )
+          ..installedLocalModels = const [
+            InstalledLocalModel(
+              fileName: 'vox_v79_a',
+              sizeBytes: 1681376732,
+              sourceKey: 'bbpack:vox_v79_a:sig_a',
+              packId: 'vox_v79_a',
+              modelId: 'voxcpm2',
+              modelFile: 'model.qtts',
+              format: 'bbpack',
+            ),
+            InstalledLocalModel(
+              fileName: 'vox_v79_b',
+              sizeBytes: 1500000000,
+              sourceKey: 'bbpack:vox_v79_b:sig_b',
+              packId: 'vox_v79_b',
+              modelId: 'voxcpm2',
+              modelFile: 'model.qtts',
+              format: 'bbpack',
+            ),
+          ]
+          ..modelBenchmarks = {
+            packABench.modelKey: packABench,
+            packBBench.modelKey: packBBench,
+          };
+
+        await tester.pumpWidget(
+          _wrapZh(
+            BenchmarkPage(
+              bridge: bridge,
+              palette: MorandiPalette.defaultSurface,
+              engineStatus: bridge.engineStatus,
+              guide: bridge.deviceModelGuideInfo,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('vox_v79_a'), findsOneWidget);
+        expect(find.text('RTF 0.580'), findsOneWidget);
+        expect(find.byKey(const Key('benchmark_inactive_hint')), findsNothing);
+
+        // Open picker and choose inactive bbpack vox_v79_b.
+        await tester.tap(find.byKey(const Key('benchmark_model_pill')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('benchmark_picker_option_bbpack:vox_v79_b:sig_b:model.qtts')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('vox_v79_b'), findsOneWidget);
+        expect(find.text('RTF 0.840'), findsOneWidget);
+        expect(find.byKey(const Key('benchmark_inactive_hint')), findsOneWidget);
+        expect(find.byKey(const Key('benchmark_switch_model_btn')), findsOneWidget);
+
+        // Switching calls selectLocalModel with packId ('vox_v79_b'), not modelFile.
+        bridge.nextBenchmarkResult = const ModelBenchmarkRunResult(
+          ok: true,
+          code: 'OK',
+          record: ModelBenchmarkRecord(
+            modelKey: 'bbpack:vox_v79_b:sig_b:model.qtts',
+            modelName: 'model.qtts',
+            modelSourceKey: 'bbpack:vox_v79_b:sig_b',
+            rtf: 0.790,
+            firstPcmMs: 360,
+            htpActive: true,
+            chipCode: 'SM8750',
+            hexagonArch: 'v79',
+            testedAtMs: 1700000000099,
+          ),
+        );
+        await tester.tap(find.byKey(const Key('benchmark_switch_model_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.selectedLocalModels, ['vox_v79_b']);
+        // Engine status still points at vox_v79_a -> MUST fail closed and NOT run benchmark!
+        expect(bridge.runModelBenchmarkCalls, 0);
+        expect(find.text('已设为默认模型，重启应用后生效'), findsOneWidget);
+
+        // Once engine status actually matches vox_v79_b sourceKey + modelName, switch runs benchmark.
+        ScaffoldMessenger.of(tester.element(find.byKey(const Key('benchmark_switch_model_btn'))))
+            .clearSnackBars();
+        await tester.pumpAndSettle();
+        bridge.engineStatus = const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79_b:sig_b',
+          htpActive: true,
+        );
+        await tester.tap(find.byKey(const Key('benchmark_switch_model_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.runModelBenchmarkCalls, 1);
+        expect(find.text('RTF 0.790'), findsOneWidget);
       },
     );
   });

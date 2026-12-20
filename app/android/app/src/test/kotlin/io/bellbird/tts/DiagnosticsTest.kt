@@ -167,7 +167,7 @@ class DiagnosticsTest {
 
     @Test fun invalidPackResultSurvivesSuccessfulLocalFallback() {
         val facts = EngineFacts(pack = PackState.VERIFIED, anchorBefore = false)
-            .preparing(ModelSourceTier.COMPANION_PACK, 12L)
+            .preparing(ModelSourceTier.PRIVATE_FILES_DIR, 12L, isPack = true)
             .progress(InitState.INVALID_MODEL)
             .preparing(ModelSourceTier.PRIVATE_FILES_DIR, null)
             .progress(InitState.READY)
@@ -175,14 +175,14 @@ class DiagnosticsTest {
         assertEquals(InitState.INVALID_MODEL, facts.packInit)
         assertEquals(12L, facts.packCode)
         assertEquals(false, facts.anchorBefore)
-        val retry = facts.preparing(ModelSourceTier.COMPANION_PACK, 13L).progress(InitState.READY)
+        val retry = facts.preparing(ModelSourceTier.PRIVATE_FILES_DIR, 13L, isPack = true).progress(InitState.READY)
         assertEquals(13L, retry.packCode)
         assertEquals(InitState.READY, retry.packInit)
     }
 
     @Test fun renderedReportIsStableAndKeepsMissingSeparateFromZero() {
         val facts = EngineFacts(
-            InitState.READY, PackState.VERIFIED, false, 1, ModelSourceTier.COMPANION_PACK,
+            InitState.READY, PackState.VERIFIED, false, 1, ModelSourceTier.PRIVATE_FILES_DIR,
             true, Stage.VERIFIED, true, anchorBefore = false, packInit = InitState.READY,
         )
         val stream = StreamFacts(

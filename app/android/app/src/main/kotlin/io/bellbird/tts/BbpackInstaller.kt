@@ -74,6 +74,7 @@ internal data class InstalledBbpack(
     fun toLocalModelMap(): Map<String, Any?> = mapOf(
         "fileName" to manifest.packId,
         "sizeBytes" to totalSizeBytes,
+        "sourceKey" to sourceKey,
         "packId" to manifest.packId,
         "modelId" to manifest.modelId,
         "modelFile" to manifest.modelFile,
@@ -554,7 +555,7 @@ internal object BbpackInstaller {
         )
     }
 
-    private fun readQttsHeaderFp(file: File): String? {
+    internal fun readQttsHeaderFp(file: File): String? {
         if (isSymlink(file) || !file.isFile) return null
         return try {
             file.inputStream().use { input ->
@@ -574,6 +575,12 @@ internal object BbpackInstaller {
         } catch (_: IOException) {
             null
         }
+    }
+
+    internal fun computeLocalQttsStamp(file: File): String? {
+        if (!file.isFile) return null
+        val fp = readQttsHeaderFp(file) ?: return null
+        return "$fp:${file.length()}:${file.lastModified()}"
     }
 
     /**

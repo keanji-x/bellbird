@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:bellbird/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
+import 'package:bellbird/models/model_benchmark.dart';
 import 'package:bellbird/models/model_guide_info.dart';
 import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/model_selection_page.dart';
@@ -92,19 +93,16 @@ void main() {
       expect(find.text('GitHub · 国际源'), findsOneWidget);
       expect(find.text('从国际站下载'), findsOneWidget);
 
-      // Tapping primary CTA on .apk target opens browser handoff.
-      await tester.tap(find.byKey(const Key('model_primary_cta')));
-      await tester.pumpAndSettle();
-      expect(bridge.openedExternalUrls.length, 1);
-      expect(
-        bridge.openedExternalUrls.single,
-        contains('github.com/keanji-x/bellbird'),
-      );
+      // Unpublished .bbpack target shows honest notice and disables CTA (no dead browser link).
+      expect(find.byKey(const Key('model_source_unpublished_notice')), findsOneWidget);
+      final ctaButton = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(ctaButton.onPressed, isNull);
+      expect(bridge.openedExternalUrls, isEmpty);
 
       // Switch to Local Folder.
       await tester.tap(find.byKey(const Key('model_source_local')));
       await tester.pumpAndSettle();
-      expect(find.text('选择手机中已有的模型文件夹，无需联网'), findsOneWidget);
+      expect(find.text('选择手机中已有的 .bbpack 或 .qtts 文件夹，无需联网'), findsOneWidget);
       expect(find.text('选择文件夹并导入'), findsOneWidget);
     },
   );
@@ -147,7 +145,7 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('model_primary_cta')));
       await tester.pumpAndSettle();
-      expect(find.text('文件夹中未找到可用的 .qtts 模型'), findsOneWidget);
+      expect(find.text('文件夹中未找到可用的 .bbpack 或 .qtts 模型'), findsOneWidget);
 
       // 3. Success imports & transitions cleanly into ready reader.
       bridge.importModelFolderResult = const ModelImportResult(
@@ -665,6 +663,459 @@ void main() {
       expect(bridge.selectedLocalModels, ['voxcpm2.qtts']);
       expect(find.text('当前使用'), findsOneWidget);
       expect(find.text('重启生效'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'minAppVersionCode > appVersionCode blocks download and shows update notice',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+      )..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"model-v5","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":500,"cnPath":"v5/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}}]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  displaySocCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('model_update_required_notice')), findsOneWidget);
+      expect(find.text('需更新 Bellbird 主程序后使用'), findsOneWidget);
+      final btn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(btn.onPressed, isNull);
+      expect(bridge.downloadModelCalls, 0);
+    },
+  );
+
+  testWidgets(
+    '.bbpack download maps friendly error codes for storage, signature, version, and arch',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+      )..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"model-v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":10,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}}]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  displaySocCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      const cases = [
+        ('INSUFFICIENT_STORAGE', '存储空间不足，请清理空间后重试'),
+        ('UNTRUSTED_SIGNATURE', '模型包签名校验未通过'),
+        ('APP_UPDATE_REQUIRED', '需更新 Bellbird 主程序后使用'),
+        ('ARCH_INCOMPATIBLE', '该模型与本机芯片架构不匹配'),
+      ];
+      for (final (code, expectedMsg) in cases) {
+        bridge.downloadModelResult = ModelTransferResult(ok: false, code: code);
+        await tester.tap(find.byKey(const Key('model_primary_cta')));
+        await tester.pumpAndSettle();
+        expect(find.text(expectedMsg), findsOneWidget);
+        ScaffoldMessenger.of(tester.element(find.byKey(const Key('model_primary_cta'))))
+            .clearSnackBars();
+        await tester.pumpAndSettle();
+      }
+      expect(bridge.lastDownloadFileName, 'bellbird-voxcpm2-v79.bbpack');
+      expect(bridge.lastDownloadExpectedBytes, 1681376732);
+    },
+  );
+
+  testWidgets(
+    'Manage mode lists multiple .bbpack archives, detects active bbpack, switches, and deletes with confirmation',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79_a:sig_aaa',
+          htpActive: true,
+        ),
+      )..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'vox_v79_a',
+            sizeBytes: 1681376732,
+            sourceKey: 'bbpack:vox_v79_a:sig_aaa',
+            packId: 'vox_v79_a',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            version: 'model-v4',
+            targetArch: 'v79',
+            hasAccel: true,
+            minAppVersionCode: 10,
+            compatible: true,
+            format: 'bbpack',
+          ),
+          InstalledLocalModel(
+            fileName: 'vox_v79_b',
+            sizeBytes: 1500000000,
+            sourceKey: 'bbpack:vox_v79_b:sig_bbb',
+            packId: 'vox_v79_b',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            version: 'model-v5',
+            targetArch: 'v79',
+            hasAccel: true,
+            minAppVersionCode: 10,
+            compatible: true,
+            format: 'bbpack',
+          ),
+          InstalledLocalModel(
+            fileName: 'vox_future',
+            sizeBytes: 1700000000,
+            sourceKey: 'bbpack:vox_future:sig_ccc',
+            packId: 'vox_future',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            version: 'model-v9',
+            targetArch: 'v79',
+            hasAccel: true,
+            minAppVersionCode: 999,
+            compatible: false,
+            incompatibleReason: 'APP_UPDATE_REQUIRED',
+            format: 'bbpack',
+          ),
+        ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Active bbpack matches via bbpack:<packId>: prefix; no duplicate external row.
+      expect(find.byKey(const Key('installed_active_pack_row')), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_vox_v79_a')),
+          matching: find.text('当前使用'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_vox_future')),
+          matching: find.text('需更新主程序'),
+        ),
+        findsOneWidget,
+      );
+
+      // Incompatible pack cannot be selected.
+      await tester.tap(
+        find.byKey(const Key('installed_model_row_vox_future')),
+        warnIfMissed: false,
+      );
+      await tester.pumpAndSettle();
+      expect(bridge.selectedLocalModels, isEmpty);
+
+      // Compatible inactive pack can be switched.
+      await tester.tap(find.byKey(const Key('installed_model_row_vox_v79_b')));
+      await tester.pumpAndSettle();
+      expect(bridge.selectedLocalModels, ['vox_v79_b']);
+
+      // Deleting a pack requires confirmation dialog and refreshes installed list.
+      await tester.tap(find.byKey(const Key('delete_model_btn_vox_future')));
+      await tester.pumpAndSettle();
+      expect(find.text('删除模型？'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('confirm_delete_model_btn')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.deletedLocalModels, ['vox_future']);
+      expect(find.byKey(const Key('installed_model_row_vox_future')), findsNothing);
+      expect(find.text('已删除模型'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'appVersionCode == 0 blocks download fail-closed and recheck recovers',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+        deviceModelGuideInfo: const DeviceModelGuideInfo(
+          displaySocCode: 'SM8750',
+          hexagonArch: 'v79',
+          supportTier: 'verified',
+          appVersionCode: 400,
+        ),
+      )..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"model-v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}}]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  displaySocCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  appVersionCode: 0,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('model_version_unknown_notice')), findsOneWidget);
+      final blockedBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(blockedBtn.onPressed, isNull);
+      expect(bridge.downloadModelCalls, 0);
+
+      // Recheck refreshes guide -> appVersionCode: 400 -> unblocks download.
+      await tester.tap(find.byKey(const Key('model_version_recheck_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_version_unknown_notice')), findsNothing);
+      final unblockedBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
+      expect(unblockedBtn.onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'Upgraded .bbpack with same packId but different sourceKey does not inherit old active state or benchmark',
+    (tester) async {
+      const oldBench = ModelBenchmarkRecord(
+        modelKey: 'bbpack:vox_v79:hash_v1:model.qtts',
+        modelName: 'model.qtts',
+        modelSourceKey: 'bbpack:vox_v79:hash_v1',
+        rtf: 0.550,
+        firstPcmMs: 280,
+        htpActive: true,
+        chipCode: 'SM8750',
+        hexagonArch: 'v79',
+        testedAtMs: 1700000000010,
+      );
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79:hash_v1',
+          htpActive: true,
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'vox_v79',
+            sizeBytes: 1681376732,
+            sourceKey: 'bbpack:vox_v79:hash_v2',
+            packId: 'vox_v79',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            version: 'model-v5',
+            targetArch: 'v79',
+            hasAccel: true,
+            minAppVersionCode: 10,
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ]
+        ..modelBenchmarks = {oldBench.modelKey: oldBench};
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Old v1 active engine appears separately; new v2 row must NOT be marked active or show v1 RTF.
+      expect(find.byKey(const Key('installed_active_pack_row')), findsOneWidget);
+      final v2Row = find.byKey(const Key('installed_model_row_vox_v79'));
+      expect(
+        find.descendant(of: v2Row, matching: find.text('当前使用')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: v2Row, matching: find.textContaining('0.550')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: v2Row, matching: find.textContaining('未跑分')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'Deleting local model clears benchmark cache so re-imported same-name file shows 未跑分',
+    (tester) async {
+      const bench = ModelBenchmarkRecord(
+        modelKey: 'private_files:custom.qtts',
+        modelName: 'custom.qtts',
+        modelSourceKey: 'private_files',
+        rtf: 0.610,
+        firstPcmMs: 300,
+        htpActive: false,
+        chipCode: 'SM8750',
+        hexagonArch: 'v79',
+        testedAtMs: 1700000000010,
+      );
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'other.qtts',
+          modelSourceKey: 'private_files',
+          htpActive: false,
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(fileName: 'other.qtts', sizeBytes: 1000000000),
+          InstalledLocalModel(fileName: 'custom.qtts', sizeBytes: 1200000000),
+        ]
+        ..modelBenchmarks = {bench.modelKey: bench};
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_custom.qtts')),
+          matching: find.textContaining('0.610'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('delete_model_btn_custom.qtts')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm_delete_model_btn')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.modelBenchmarks.containsKey('private_files:custom.qtts'), isFalse);
+
+      // Re-import same-named file and open manage page fresh -> must show 未跑分.
+      bridge.installedLocalModels = const [
+        InstalledLocalModel(fileName: 'other.qtts', sizeBytes: 1000000000),
+        InstalledLocalModel(fileName: 'custom.qtts', sizeBytes: 1200000000),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              key: const ValueKey('reopened_manage'),
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_custom.qtts')),
+          matching: find.textContaining('未跑分'),
+        ),
+        findsOneWidget,
+      );
     },
   );
 }

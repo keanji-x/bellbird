@@ -21,7 +21,7 @@ class DeviceModelGuideTest {
         assertEquals("qnn:v79", exact.targetTag)
         assertEquals("v79", exact.hexagonArch)
         assertEquals("verified", exact.supportTier)
-        assertEquals("bellbird-model-v1-sd8elite-v79.apk", exact.recommendedPackFilename)
+        assertEquals("", exact.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v79", exact.downloadUrl)
 
         val suffixed = resolveDeviceModelGuideInfo(
@@ -56,7 +56,7 @@ class DeviceModelGuideTest {
         assertEquals("qnn:v75", tablet.targetTag)
         assertEquals("v75", tablet.hexagonArch)
         assertEquals("compat", tablet.supportTier)
-        assertEquals("bellbird-model-v1-sd8gen3-v75.apk", tablet.recommendedPackFilename)
+        assertEquals("", tablet.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v75", tablet.downloadUrl)
     }
 
@@ -64,23 +64,23 @@ class DeviceModelGuideTest {
     fun resolvesOtherSupportedFlagshipSocs() {
         val v81 = resolveDeviceModelGuideInfo(socModel = "SM8850", hardware = "qcom", board = "")
         assertEquals("qnn:v81", v81.targetTag)
-        assertEquals(DETECT_APK_FILENAME, v81.recommendedPackFilename)
+        assertEquals("", v81.recommendedPackFilename)
         assertEquals(MODEL_GUIDE_OTHER_URL, v81.downloadUrl)
 
         val v73 = resolveDeviceModelGuideInfo(socModel = "SM8550", hardware = "qcom", board = "")
         assertEquals("qnn:v73", v73.targetTag)
-        assertEquals("bellbird-model-v1-sd8gen2-v73.apk", v73.recommendedPackFilename)
+        assertEquals("", v73.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v73", v73.downloadUrl)
 
         val v69Plus = resolveDeviceModelGuideInfo(socModel = "SM8475", hardware = "qcom", board = "")
         assertEquals("qnn:v69", v69Plus.targetTag)
         assertEquals("verified", v69Plus.supportTier)
-        assertEquals("bellbird-model-v1-sd8g1-v69.apk", v69Plus.recommendedPackFilename)
+        assertEquals("", v69Plus.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v69", v69Plus.downloadUrl)
 
         val v69 = resolveDeviceModelGuideInfo(socModel = "SM8450", hardware = "qcom", board = "")
         assertEquals("qnn:v69", v69.targetTag)
-        assertEquals("bellbird-model-v1-sd8g1-v69.apk", v69.recommendedPackFilename)
+        assertEquals("", v69.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v69", v69.downloadUrl)
     }
 
@@ -95,7 +95,7 @@ class DeviceModelGuideTest {
         assertEquals("Snapdragon 8s Gen 3", detectOnly.chipNameEn)
         assertEquals("qnn:v73", detectOnly.targetTag)
         assertEquals("detect_only", detectOnly.supportTier)
-        assertEquals(DETECT_APK_FILENAME, detectOnly.recommendedPackFilename)
+        assertEquals("", detectOnly.recommendedPackFilename)
         assertEquals(MODEL_GUIDE_OTHER_URL, detectOnly.downloadUrl)
 
         val mediatek = resolveDeviceModelGuideInfo(
@@ -108,7 +108,7 @@ class DeviceModelGuideTest {
         assertEquals("MT6991", mediatek.displaySocCode)
         assertEquals("", mediatek.chipNameZh)
         assertEquals("", mediatek.chipNameEn)
-        assertEquals(DETECT_APK_FILENAME, mediatek.recommendedPackFilename)
+        assertEquals("", mediatek.recommendedPackFilename)
         assertEquals(MODEL_GUIDE_OTHER_URL, mediatek.downloadUrl)
     }
 
@@ -122,7 +122,7 @@ class DeviceModelGuideTest {
         )
         assertEquals("SM7635", conflicted.displaySocCode)
         assertEquals("detect_only", conflicted.supportTier)
-        assertEquals(DETECT_APK_FILENAME, conflicted.recommendedPackFilename)
+        assertEquals("", conflicted.recommendedPackFilename)
     }
 
     @Test

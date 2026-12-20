@@ -372,9 +372,9 @@ class AppStrings {
     zh: 'GitHub · 国际源',
   );
   String get modelSourceLocalHint => _pick(
-    en: 'Pick a folder containing .qtts files, no network needed',
-    es: 'Elige una carpeta con archivos .qtts sin conexión',
-    zh: '选择手机中已有的模型文件夹，无需联网',
+    en: 'Pick a folder containing .bbpack or .qtts files, no network needed',
+    es: 'Elige una carpeta con archivos .bbpack o .qtts sin conexión',
+    zh: '选择手机中已有的 .bbpack 或 .qtts 文件夹，无需联网',
   );
   String get modelCtaCn => _pick(
     en: 'Download from CN Mirror',
@@ -427,15 +427,127 @@ class AppStrings {
     zh: '已导入 $count 个模型',
   );
   String get modelImportEmptySnack => _pick(
-    en: 'No valid .qtts model found in that folder',
-    es: 'No se encontró un modelo .qtts válido en esa carpeta',
-    zh: '文件夹中未找到可用的 .qtts 模型',
+    en: 'No valid .bbpack or .qtts model found in that folder',
+    es: 'No se encontró un modelo .bbpack o .qtts válido en esa carpeta',
+    zh: '文件夹中未找到可用的 .bbpack 或 .qtts 模型',
   );
   String get modelImportFailedSnack => _pick(
     en: 'Model import failed. Check the file and retry.',
     es: 'Falló la importación. Verifica el archivo e inténtalo de nuevo.',
     zh: '导入模型失败，请确认文件完整后重试',
   );
+  String get modelUpdateRequiredNotice => _pick(
+    en: 'Update Bellbird app to use this model',
+    es: 'Actualiza Bellbird para usar este modelo',
+    zh: '需更新 Bellbird 主程序后使用',
+  );
+  String get modelVersionUnknownNotice => _pick(
+    en: 'Unable to verify app version. Recheck or update Bellbird.',
+    es: 'No se pudo verificar la versión de la app. Vuelve a comprobar o actualiza Bellbird.',
+    zh: '无法确认当前应用版本，请重新检测或升级 Bellbird 主程序',
+  );
+  String get modelVersionRecheckBtn => _pick(
+    en: 'Recheck app version',
+    es: 'Comprobar versión',
+    zh: '重新检测版本',
+  );
+  String get modelSourceUnpublishedNotice => _pick(
+    en: 'Not published for this source yet. Switch source or import a local .bbpack.',
+    es: 'Aún no publicado para este origen. Cambia de origen o importa un .bbpack local.',
+    zh: '该来源暂未发布，请切换来源或本地导入 .bbpack',
+  );
+  String get modelDeleteTooltip => _pick(
+    en: 'Delete model',
+    es: 'Eliminar modelo',
+    zh: '删除模型',
+  );
+  String get modelDeleteConfirmTitle => _pick(
+    en: 'Delete model?',
+    es: '¿Eliminar modelo?',
+    zh: '删除模型？',
+  );
+  String modelDeleteConfirmBody(String name) => _pick(
+    en: 'Remove "$name" from device storage to free space.',
+    es: 'Elimina "$name" del almacenamiento para liberar espacio.',
+    zh: '将从本机存储删除「$name」以释放空间。',
+  );
+  String get modelDeleteActiveWarning => _pick(
+    en: 'This model is currently active. Removal takes effect after switching models or restarting.',
+    es: 'Este modelo está activo. La eliminación surtirá efecto al cambiar o reiniciar.',
+    zh: '该模型当前正在使用，删除将在切换模型或重启后生效。',
+  );
+  String get modelDeleteConfirmBtn => _pick(
+    en: 'Delete',
+    es: 'Eliminar',
+    zh: '删除',
+  );
+  String get modelDeletedSnack => _pick(
+    en: 'Model deleted',
+    es: 'Modelo eliminado',
+    zh: '已删除模型',
+  );
+  String get modelDeleteFailedSnack => _pick(
+    en: 'Failed to delete model',
+    es: 'No se pudo eliminar el modelo',
+    zh: '删除模型失败',
+  );
+  String modelIncompatibleTag(String? reason) => switch (reason) {
+    'APP_UPDATE_REQUIRED' => _pick(
+      en: 'App update required',
+      es: 'Requiere actualizar',
+      zh: '需更新主程序',
+    ),
+    'ARCH_INCOMPATIBLE' => _pick(
+      en: 'Chip incompatible',
+      es: 'Chip incompatible',
+      zh: '芯片不匹配',
+    ),
+    'UNTRUSTED_SIGNATURE' => _pick(
+      en: 'Untrusted signature',
+      es: 'Firma no confiable',
+      zh: '签名不可信',
+    ),
+    _ => _pick(
+      en: 'Incompatible',
+      es: 'Incompatible',
+      zh: '不兼容',
+    ),
+  };
+  String modelErrorMessage(String? code, {bool isImport = false}) => switch (code) {
+    'APP_UPDATE_REQUIRED' => modelUpdateRequiredNotice,
+    'ARCH_INCOMPATIBLE' => _pick(
+      en: 'This model does not match your device chip architecture.',
+      es: 'Este modelo no coincide con la arquitectura del chip.',
+      zh: '该模型与本机芯片架构不匹配',
+    ),
+    'UNTRUSTED_SIGNATURE' => _pick(
+      en: 'Model package signature verification failed.',
+      es: 'Falló la verificación de firma del paquete.',
+      zh: '模型包签名校验未通过',
+    ),
+    'INSUFFICIENT_STORAGE' => _pick(
+      en: 'Not enough storage space to install this model.',
+      es: 'No hay suficiente espacio para instalar este modelo.',
+      zh: '存储空间不足，请清理空间后重试',
+    ),
+    'FILE_TOO_LARGE' => _pick(
+      en: 'Model file exceeds the allowed size limit.',
+      es: 'El archivo excede el tamaño máximo permitido.',
+      zh: '模型文件超出大小上限',
+    ),
+    'SHA256_MISMATCH' => _pick(
+      en: 'Model integrity check (SHA-256) failed. Please retry.',
+      es: 'Falló la comprobación de integridad (SHA-256). Reintenta.',
+      zh: '文件完整性校验（SHA-256）失败，请重试',
+    ),
+    'CONFLICT_WITH_FILE' => _pick(
+      en: 'A conflicting model file with the same name already exists.',
+      es: 'Ya existe un archivo de modelo con el mismo nombre.',
+      zh: '已存在同名冲突模型文件，请先删除后重试',
+    ),
+    'NO_QTTS_FOUND' => modelImportEmptySnack,
+    _ => isImport ? modelImportFailedSnack : modelDownloadFailedSnack,
+  };
   String get modelDownloadSuccessSnack => _pick(
     en: 'Model downloaded',
     es: 'Modelo descargado',

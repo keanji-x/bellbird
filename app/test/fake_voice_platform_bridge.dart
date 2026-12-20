@@ -64,8 +64,9 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       targetTag: 'qnn:v79',
       hexagonArch: 'v79',
       supportTier: 'verified',
-      recommendedPackFilename: 'bellbird-model-v1-sd8elite-v79.apk',
+      recommendedPackFilename: '',
       downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v79',
+      appVersionCode: 400,
     ),
   });
 
@@ -95,6 +96,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     requiresRestart: false,
   );
   final List<String> selectedLocalModels = <String>[];
+  ModelDeleteResult deleteLocalModelResult = const ModelDeleteResult(
+    ok: true,
+    code: 'OK',
+  );
+  final List<String> deletedLocalModels = <String>[];
   ModelTransferResult downloadModelResult = const ModelTransferResult(
     ok: false,
     code: 'UNSUPPORTED_FORMAT',
@@ -104,6 +110,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String? lastDownloadUrl;
   String? lastDownloadFileName;
   String? lastDownloadSha256;
+  int? lastDownloadExpectedBytes;
   int cancelModelDownloadCalls = 0;
   ModelImportResult importModelFolderResult = const ModelImportResult(
     ok: false,
@@ -260,15 +267,43 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<ModelDeleteResult> deleteLocalModel({required String fileName}) async {
+    deletedLocalModels.add(fileName);
+    if (deleteLocalModelResult.ok) {
+      final removed = installedLocalModels
+          .where((item) => item.fileName == fileName)
+          .toList(growable: false);
+      installedLocalModels = installedLocalModels
+          .where((item) => item.fileName != fileName)
+          .toList(growable: false);
+      if (removed.isNotEmpty) {
+        final next = Map<String, ModelBenchmarkRecord>.of(modelBenchmarks);
+        for (final item in removed) {
+          if (item.isBbpack) {
+            final prefix = 'bbpack:${item.packId!}:';
+            next.removeWhere((_, rec) => rec.modelSourceKey.startsWith(prefix));
+          } else {
+            next.remove(ModelBenchmarkRecord.recordKey('private_files', item.fileName));
+          }
+        }
+        modelBenchmarks = next;
+      }
+    }
+    return deleteLocalModelResult;
+  }
+
+  @override
   Future<ModelTransferResult> downloadModel({
     required String url,
     required String fileName,
     required String expectedSha256,
+    int? expectedBytes,
   }) async {
     downloadModelCalls++;
     lastDownloadUrl = url;
     lastDownloadFileName = fileName;
     lastDownloadSha256 = expectedSha256;
+    lastDownloadExpectedBytes = expectedBytes;
     final handler = onDownloadModel;
     if (handler != null) return handler();
     return downloadModelResult;

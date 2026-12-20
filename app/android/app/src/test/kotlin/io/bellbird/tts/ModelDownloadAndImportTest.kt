@@ -576,17 +576,19 @@ class ModelDownloadAndImportTest {
     }
 
     @Test
-    fun prioritizeExplicitLocalModelPromotesPrivateDirAheadOfCompanionWhenSelected() {
+    fun prioritizeExplicitLocalModelPromotesSelectedBbpackOrQttsWhileKeepingFallbacks() {
         val sources = listOf(
             ModelSourceBundle(ModelSourceTier.LOCAL_APK, "apk", listOf("bundled.qtts"), true, "a", "local_apk"),
-            ModelSourceBundle(ModelSourceTier.COMPANION_PACK, "pack", listOf("pack.qtts"), true, "b", "companion:1"),
+            ModelSourceBundle(ModelSourceTier.PRIVATE_FILES_DIR, "bbpack", listOf("model.qtts"), true, "b", "bbpack:vox_v79:sig1"),
             ModelSourceBundle(ModelSourceTier.PRIVATE_FILES_DIR, "priv", listOf("custom.qtts"), false, "c", "private_files"),
         )
         // Unset or missing preference preserves default tier order.
-        assertEquals(listOf("local_apk", "companion:1", "private_files"), prioritizeExplicitLocalModel(sources, null).map { it.sourceKey })
-        assertEquals(listOf("local_apk", "companion:1", "private_files"), prioritizeExplicitLocalModel(sources, "missing.qtts").map { it.sourceKey })
-        // Explicit existing local model moves private_files first while preserving fallbacks.
-        assertEquals(listOf("private_files", "local_apk", "companion:1"), prioritizeExplicitLocalModel(sources, "custom.qtts").map { it.sourceKey })
+        assertEquals(listOf("local_apk", "bbpack:vox_v79:sig1", "private_files"), prioritizeExplicitLocalModel(sources, null).map { it.sourceKey })
+        assertEquals(listOf("local_apk", "bbpack:vox_v79:sig1", "private_files"), prioritizeExplicitLocalModel(sources, "missing.qtts").map { it.sourceKey })
+        // Explicit existing local bare .qtts moves private_files first while preserving fallbacks.
+        assertEquals(listOf("private_files", "local_apk", "bbpack:vox_v79:sig1"), prioritizeExplicitLocalModel(sources, "custom.qtts").map { it.sourceKey })
+        // Explicit existing .bbpack moves that pack first without shadowing bare .qtts.
+        assertEquals(listOf("bbpack:vox_v79:sig1", "local_apk", "private_files"), prioritizeExplicitLocalModel(sources, "vox_v79").map { it.sourceKey })
     }
 
     @Test

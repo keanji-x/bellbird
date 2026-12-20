@@ -452,3 +452,58 @@ def test_symlink_ancestor_directory_rejected(tmp_path: Path):
     assert rc == 1
 
 
+def test_symlinked_signing_key_error_redacts_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    qtts = tmp_path / "m.qtts"
+    qtts.write_bytes(_make_qtts_bytes())
+    real_key = tmp_path / "real_secret_dir" / "my_private_signing_key.pem"
+    real_key.parent.mkdir()
+    real_key.write_text("not a key", encoding="utf-8")
+    sym_key = tmp_path / "symlinked_secret_key.pem"
+    sym_key.symlink_to(real_key)
+
+    rc = bbpack.main([
+        "pack",
+        "--output", str(tmp_path / "redacted.bbpack"),
+        "--pack-id", "redacted-key",
+        "--model-id", "test",
+        "--pack-version", "1",
+        "--target-arch", "cpu",
+        "--model", str(qtts),
+        "--signing-key", str(sym_key),
+    ])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "symlinked_secret_key.pem" not in captured.err
+    assert "my_private_signing_key.pem" not in captured.err
+    assert "<redacted>" in captured.err
+
+
+def test_stdlib_ed25519_matches_rfc8032_vectors_without_cryptography():
+    # RFC 8032 Section 7.1 TEST 1 (empty message) & TEST 2 (1-byte 0x72)
+    vectors = [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            b"",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        ),
+        (
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            b"\x72",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        ),
+    ]
+    for seed_hex, pub_hex, msg, sig_hex in vectors:
+        seed = bytes.fromhex(seed_hex)
+        assert bbpack._ed25519_public_bytes_from_seed(seed).hex() == pub_hex
+        sig = bbpack._ed25519_sign_seed(seed, msg)
+        assert sig.hex() == sig_hex
+        assert bbpack._ed25519_verify_raw(bytes.fromhex(pub_hex), sig, msg) is True
+        assert bbpack._ed25519_verify_raw(bytes.fromhex(pub_hex), sig, msg + b"\x00") is False
+
+    # Reject identity / low-order public key cleanly.
+    identity_pub = bytes.fromhex("01" + "00" * 31)
+    assert bbpack._ed25519_verify_raw(identity_pub, bytes(64), b"") is False

@@ -28,7 +28,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 
 | Profile ID | Target Hardware | Offload Mode | Bundled Artifacts |
 | :--- | :--- | :--- | :--- |
-| `voxcpm2-core-qcom` | All Qualcomm Hexagon NPU generations (`v69`/`v73`/`v75`/`v79`/`v81`) + CPU fallback | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with per-SoC ModelPack APKs |
+| `voxcpm2-core-qcom` | All Qualcomm Hexagon NPU generations (`v69`/`v73`/`v75`/`v79`/`v81`) + CPU fallback | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with signed per-SoC `.bbpack` archives |
 | `voxcpm2-npu-v79` (**default**) | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Full-NPU Slim (`slim_npu=true`, 5 subgraphs) | Slim `voxcpm2.qtts` (`~490 MiB`, keeps voice cloning, strips 1.41 GiB duplicate CPU weights) + compressed `v79` graphs + ABI v3 QNN plugin (`~1.72 GiB`) |
 | `voxcpm2-npu-v75` | Snapdragon 8 Gen 3 (`SM8650` / Hexagon `v75`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v75` graphs + ABI v3 QNN plugin |
 | `voxcpm2-npu-v81` | Snapdragon 8 Elite Gen 5 (`SM8850` / Hexagon `v81`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v81` graphs + ABI v3 QNN plugin |
@@ -91,15 +91,15 @@ Outputs are written to `dist/release/<version>-<profile>/`:
 
 ---
 
-## Three-Track Tiered Release (Qualcomm Core + ModelPack + Detect)
+## Three-Track Tiered Release (Qualcomm Core + `.bbpack` + Detect)
 
-To support multiple Qualcomm Hexagon NPU generations without duplicating full app binaries or mixing closed-source vendor SDKs across SoC camps (`-qcom`, with `-cpu` and `-mtk` reserved in parallel), Bellbird provides a **three-track tiered release pipeline**: users install one lightweight vendor Core APK and pair it with a zero-code ModelPack APK matching their SoC tier.
+To support multiple Qualcomm Hexagon NPU generations without duplicating full app binaries or mixing closed-source vendor SDKs across SoC camps (`-qcom`, with `-cpu` and `-mtk` reserved in parallel), Bellbird provides a **three-track tiered release pipeline**: users install one lightweight vendor Core APK and download/import a signed `.bbpack` model archive matching their SoC tier.
 
 | Track | Standardized Asset Name (`--release-naming`) | Typical Size | Permissions & Release Gates | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, release-signed | Identifies SoC / `soc_id` and Hexagon ISA (`v69`/`v73`/`v75`/`v79`/`v81`) before downloading a ModelPack |
+| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, release-signed | Identifies SoC / `soc_id` and Hexagon ISA (`v69`/`v73`/`v75`/`v79`/`v81`) |
 | **2. Core (Per-Vendor Main App)** | `bellbird-<ver>-qcom-arm64.apk` (`-cpu` / `-mtk` reserved) | `~35–65 MB` | `0` `QUERY_ALL_PACKAGES` (`INTERNET` strictly for model catalog/download; 100% offline inference, zero telemetry), `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
-| **3. ModelPack (Zero-Code Data APK)** | `bellbird-model-<ver>-<chip>-<arch>.apk` | Per-SoC tier | `hasCode="false"`, `0` permissions, same release keystore signature, `ZIP_STORED` `.qtts` for zero-copy mmap, 16 KB aligned | Pure-data `.qtts` + `assets/accel/qnn/*` + `accel_bundle_manifest.json` discovered by Core via same-signature intent query |
+| **3. `.bbpack` (Signed Model Archive)** | `bellbird-model-<ver>-<chip>-<arch>.bbpack` | Per-SoC tier | Ed25519-signed `pack_manifest.json` + SHA-256 per file, `ZIP_STORED` `.qtts` | Pure-data `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json` downloaded in-app or imported via SAF into `filesDir/models/` |
 
 ### Track 1: Build Hardware Detector (`Bellbird-Detect.apk`)
 
@@ -134,37 +134,43 @@ python3 scripts/build-apk.py \
 
 > Pure CPU Core (`bellbird-<ver>-cpu-arm64.apk`, e.g. `--profile shell --mode core --release-naming`) and future MediaTek Core (`bellbird-<ver>-mtk-arm64.apk`) remain isolated in parallel. Single-chip profiles (`--profile voxcpm2-npu-v79 --mode core`) remain 100% backward compatible; pass `--release-naming` to emit `bellbird-core-<ver>-<chip>-<arch>-arm64.apk`.
 
-### Track 3: Build Per-SoC Zero-Code Companion ModelPack APKs
+### Track 3: Build Per-SoC Signed `.bbpack` Model Archives
 
-Built via `aapt2 + zipalign + apksigner` only (no NDK or Flutter needed) and signed with the exact same `app/android/key.properties` release keystore as the Core APK (each chip profile defines `release_chip_slug`; zero-code data APKs omit `-arm64`):
+Built with pure Python via `scripts/bbpack.py` (no Android SDK, NDK, or Flutter needed). NPU `.bbpack` archives are Ed25519-signed using `--bbpack-signing-key <key.pem>` (or `BELLBIRD_BBPACK_SIGNING_KEY` / `[signing].bbpack_signing_key` in `build/local.toml`), replacing legacy Companion ModelPack APKs:
 
 ```bash
-# Snapdragon 8 Elite (v79) ModelPack -> bellbird-model-v1-sd8elite-v79.apk
+# Snapdragon 8 Elite (v79) .bbpack -> bellbird-model-v4-sd8elite-v79.bbpack
 python3 scripts/build-apk.py \
   --profile voxcpm2-npu-v79 \
-  --mode model-pack \
+  --mode bbpack \
   --release-naming \
-  --version v1 \
-  --build-number 20 \
+  --version v4 \
+  --build-number 40 \
+  --min-app-version-code 40 \
+  --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 
-# Snapdragon 8 Gen 3 (v75) ModelPack -> bellbird-model-v1-sd8gen3-v75.apk
+# Snapdragon 8 Gen 3 (v75) .bbpack -> bellbird-model-v4-sd8gen3-v75.bbpack
 python3 scripts/build-apk.py \
   --profile voxcpm2-npu-v75 \
-  --mode model-pack \
+  --mode bbpack \
   --release-naming \
-  --version v1 \
-  --build-number 20 \
+  --version v4 \
+  --build-number 40 \
+  --min-app-version-code 40 \
+  --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 
-# Custom chip slug override (e.g. Snapdragon 8 Gen 2 v73) -> bellbird-model-v1-sd8gen2-v73.apk
+# Custom chip slug override (e.g. Snapdragon 8 Gen 2 v73) -> bellbird-model-v4-sd8gen2-v73.bbpack
 python3 scripts/build-apk.py \
   --profile voxcpm2-npu-v75 \
-  --mode model-pack \
+  --mode bbpack \
   --release-naming \
   --release-slug sd8gen2-v73 \
-  --version v1 \
-  --build-number 20 \
+  --version v4 \
+  --build-number 40 \
+  --min-app-version-code 40 \
+  --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 ```
 
@@ -193,7 +199,7 @@ Please build and push a Bellbird NPU APK for my phone using `scripts/build-apk.p
 - **Fail-closed pre-existing assets**: Refuses to overwrite manually placed `.qtts` or `assets/accel/` files.
 - **No blind multi-device ADB pushes**: Refuses to guess when 2+ ADB devices are attached — requires `--device <serial>` or `[device].adb_serial` in `build/local.toml`.
 - **Upgrade downgrade guard**: Checks installed `versionCode` on the target phone and refuses accidental downgrades unless `--allow-downgrade` is passed.
-- **Strict release gates**: Verifies 16 KB alignment (`zipalign -c -P 16 4`), rejects `CN=Android Debug` (unless `--allow-debug-sign`), universally blocks `android.permission.QUERY_ALL_PACKAGES` (while allowing `INTERNET` for model catalog/download; custom TOMLs can still opt-in to `forbid_permissions = ["android.permission.INTERNET"]`), audits Core APKs for zero `.qtts` / `.ctx.onnx` contamination and presence of all staged `.so` libraries, and enforces zero permissions + `ZIP_STORED` `.qtts` on ModelPack APKs.
+- **Strict release gates**: Verifies 16 KB alignment (`zipalign -c -P 16 4`), rejects `CN=Android Debug` (unless `--allow-debug-sign`), universally blocks `android.permission.QUERY_ALL_PACKAGES` (while allowing `INTERNET` for model catalog/download; custom TOMLs can still opt-in to `forbid_permissions = ["android.permission.INTERNET"]`), audits Core APKs for zero `.qtts` / `.ctx.onnx` contamination and presence of all staged `.so` libraries, and verifies Ed25519 signatures + per-file SHA-256 + `ZIP_STORED` `.qtts` on `.bbpack` archives.
 
 ---
 

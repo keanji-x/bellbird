@@ -1018,6 +1018,59 @@ object VoicePreferences {
         return record
     }
 
+    internal fun filterBenchmarkRecordsForRemoval(
+        records: Map<String, Map<String, Any?>>,
+        modelSourceKey: String? = null,
+        modelName: String? = null,
+        packId: String? = null,
+    ): Map<String, Map<String, Any?>> {
+        val cleanSource = modelSourceKey?.trim().orEmpty()
+        val cleanName = modelName?.trim().orEmpty()
+        val cleanPackId = packId?.trim().orEmpty()
+        val exactKey = if (cleanSource.isNotEmpty() && cleanName.isNotEmpty()) {
+            benchmarkRecordKey(cleanSource, cleanName)
+        } else {
+            null
+        }
+        val packPrefix = if (cleanPackId.isNotEmpty()) "bbpack:$cleanPackId:" else null
+        if (exactKey == null && packPrefix == null) return records
+
+        val kept = LinkedHashMap<String, Map<String, Any?>>(records.size)
+        for ((key, value) in records) {
+            val recSource = (value["modelSourceKey"] as? String)?.trim().orEmpty()
+            val remove = (exactKey != null && key == exactKey) ||
+                (packPrefix != null && recSource.startsWith(packPrefix))
+            if (!remove) {
+                kept[key] = value
+            }
+        }
+        return kept
+    }
+
+    fun removeModelBenchmarks(
+        context: Context,
+        modelSourceKey: String? = null,
+        modelName: String? = null,
+        packId: String? = null,
+    ) {
+        synchronized(benchmarkPrefsLock) {
+            val current = decodeBenchmarkRecordsJson(
+                prefs(context).getString(KEY_MODEL_BENCHMARKS_JSON, null),
+            )
+            val filtered = filterBenchmarkRecordsForRemoval(
+                records = current,
+                modelSourceKey = modelSourceKey,
+                modelName = modelName,
+                packId = packId,
+            )
+            if (filtered.size != current.size) {
+                prefs(context).edit()
+                    .putString(KEY_MODEL_BENCHMARKS_JSON, encodeBenchmarkRecordsJson(filtered))
+                    .apply()
+            }
+        }
+    }
+
     fun markSetupOpened(context: Context) {
         prefs(context).edit().putBoolean("opened_tts_setup", true).apply()
     }

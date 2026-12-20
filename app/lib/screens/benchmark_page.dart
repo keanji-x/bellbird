@@ -16,13 +16,21 @@ class _BenchmarkModelOption {
     required this.modelName,
     required this.sourceKey,
     required this.isActive,
+    this.displayLabel,
+    this.selectTarget,
   });
 
   final String modelName;
   final String sourceKey;
   final bool isActive;
+  final String? displayLabel;
+  final String? selectTarget;
 
   String get key => ModelBenchmarkRecord.recordKey(sourceKey, modelName);
+  String get label =>
+      (displayLabel != null && displayLabel!.isNotEmpty)
+          ? displayLabel!
+          : modelName;
 }
 
 /// v4 cardless functionalist per-model benchmark page ("不服跑个分").
@@ -96,27 +104,48 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     final seen = <String>{};
     final activeName = _engineStatus.modelName.trim();
     final activeSource = _engineStatus.modelSourceKey.trim();
-    final isPrivateLocalActive =
-        _engineStatus.ready && activeSource == 'private_files';
 
     if (_engineStatus.ready && activeName.isNotEmpty) {
+      final matchingPack = local
+          .where((item) => item.isBbpack && item.matchesActiveEngine(_engineStatus))
+          .firstOrNull;
       final activeOpt = _BenchmarkModelOption(
         modelName: activeName,
         sourceKey: activeSource,
         isActive: true,
+        displayLabel: matchingPack?.packId,
+        selectTarget: matchingPack?.fileName,
       );
       opts.add(activeOpt);
       seen.add(activeOpt.key);
     }
     for (final item in local) {
-      final isActive = isPrivateLocalActive && item.fileName == activeName;
-      final opt = _BenchmarkModelOption(
-        modelName: item.fileName,
-        sourceKey: 'private_files',
-        isActive: isActive,
-      );
-      if (seen.add(opt.key)) {
-        opts.add(opt);
+      if (item.isBbpack) {
+        if (!item.compatible) continue;
+        final exactSource = item.sourceKey?.trim() ?? '';
+        if (exactSource.isEmpty) continue;
+        final isActive = item.matchesActiveEngine(_engineStatus);
+        final opt = _BenchmarkModelOption(
+          modelName: item.effectiveModelName,
+          sourceKey: exactSource,
+          isActive: isActive,
+          displayLabel: item.packId,
+          selectTarget: item.fileName,
+        );
+        if (seen.add(opt.key)) {
+          opts.add(opt);
+        }
+      } else {
+        final isActive = item.matchesActiveEngine(_engineStatus);
+        final opt = _BenchmarkModelOption(
+          modelName: item.fileName,
+          sourceKey: 'private_files',
+          isActive: isActive,
+          selectTarget: item.fileName,
+        );
+        if (seen.add(opt.key)) {
+          opts.add(opt);
+        }
       }
     }
     if (_selectedModelName.isNotEmpty) {
@@ -130,6 +159,9 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
             modelName: _selectedModelName,
             sourceKey: _selectedSourceKey,
             isActive: _isActiveTarget(_selectedSourceKey, _selectedModelName),
+            selectTarget: _selectedSourceKey == 'private_files'
+                ? _selectedModelName
+                : null,
           ),
         );
       }
@@ -143,6 +175,29 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     if (activeName.isEmpty || modelName.isEmpty) return false;
     return _engineStatus.modelSourceKey.trim() == sourceKey.trim() &&
         activeName == modelName.trim();
+  }
+
+  String? _selectedSwitchTarget() {
+    final selectedKey = ModelBenchmarkRecord.recordKey(
+      _selectedSourceKey,
+      _selectedModelName,
+    );
+    for (final opt in _options) {
+      if (opt.key == selectedKey && opt.selectTarget != null) {
+        return opt.selectTarget;
+      }
+    }
+    if (_selectedSourceKey == 'private_files' &&
+        _selectedModelName.isNotEmpty) {
+      return _selectedModelName;
+    }
+    if (_selectedSourceKey.startsWith('bbpack:')) {
+      final parts = _selectedSourceKey.split(':');
+      if (parts.length >= 2 && parts[1].isNotEmpty) {
+        return parts[1];
+      }
+    }
+    return null;
   }
 
   bool get _isSelectedModelActive =>
@@ -162,6 +217,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     if (_record != null) {
       merged[_record!.modelKey] = _record!;
     }
+    _savedBenchmarks = merged;
     final nextOptions = _buildOptions(local);
     final selectedKey = _selectedModelName.isEmpty
         ? ''
@@ -188,6 +244,17 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
   }
 
   String _activeModelName(AppStrings s) {
+    final selectedKey = ModelBenchmarkRecord.recordKey(
+      _selectedSourceKey,
+      _selectedModelName,
+    );
+    for (final opt in _options) {
+      if (opt.key == selectedKey &&
+          opt.displayLabel != null &&
+          opt.displayLabel!.isNotEmpty) {
+        return opt.displayLabel!;
+      }
+    }
     if (_selectedModelName.isNotEmpty) return _selectedModelName;
     final recName = _record?.modelName.trim();
     if (recName != null && recName.isNotEmpty) return recName;
@@ -223,7 +290,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
                   key: Key('benchmark_picker_option_${opt.key}'),
                   contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   title: Text(
-                    opt.modelName,
+                    opt.label,
                     style: const TextStyle(
                       color: sheetInk,
                       fontSize: 15,
@@ -259,48 +326,63 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
   }
 
   Future<void> _switchToSelectedModel() async {
-    if (_switching || _running || _selectedSourceKey != 'private_files') return;
+    final switchTarget = _selectedSwitchTarget();
+    if (_switching || _running || switchTarget == null || switchTarget.isEmpty) {
+      return;
+    }
     final targetName = _selectedModelName;
     if (targetName.isEmpty) return;
     HapticFeedback.selectionClick();
     setState(() => _switching = true);
-    ModelSelectResult result;
+    var shouldStartBenchmark = false;
     try {
-      result = await widget.bridge.selectLocalModel(fileName: targetName);
-    } catch (_) {
-      result = const ModelSelectResult(ok: false, code: 'FAILED');
+      ModelSelectResult result;
+      try {
+        result = await widget.bridge.selectLocalModel(fileName: switchTarget);
+      } catch (_) {
+        result = const ModelSelectResult(ok: false, code: 'FAILED');
+      }
+      if (!mounted) return;
+      final s = AppStrings.of(context);
+      if (result.ok && result.initialized && !result.requiresRestart) {
+        final expectedSource = _selectedSourceKey.trim();
+        EngineStatus? verifiedStatus;
+        try {
+          final refreshed = await widget.bridge.getEngineStatus();
+          if (refreshed.ready &&
+              refreshed.modelSourceKey.trim() == expectedSource &&
+              refreshed.modelName.trim() == targetName) {
+            verifiedStatus = refreshed;
+          }
+        } catch (_) {
+          verifiedStatus = null;
+        }
+        if (!mounted) return;
+        if (verifiedStatus == null) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(SnackBar(content: Text(s.modelSelectedRestartSnack)));
+          return;
+        }
+        setState(() {
+          _engineStatus = verifiedStatus!;
+          _options = _buildOptions(_localModels);
+        });
+        shouldStartBenchmark = true;
+      } else if (result.ok) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(s.modelSelectedRestartSnack)));
+      } else {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(s.modelSelectFailedSnack)));
+      }
     } finally {
       if (mounted) setState(() => _switching = false);
     }
-    if (!mounted) return;
-    final s = AppStrings.of(context);
-    if (result.ok && result.initialized && !result.requiresRestart) {
-      EngineStatus nextStatus = EngineStatus(
-        ready: true,
-        modelName: targetName,
-        modelSourceKey: 'private_files',
-        htpActive: _engineStatus.htpActive,
-      );
-      try {
-        final refreshed = await widget.bridge.getEngineStatus();
-        if (refreshed.ready && refreshed.modelName.trim() == targetName) {
-          nextStatus = refreshed;
-        }
-      } catch (_) {}
-      if (!mounted) return;
-      setState(() {
-        _engineStatus = nextStatus;
-        _options = _buildOptions(_localModels);
-      });
+    if (shouldStartBenchmark && mounted) {
       await _startBenchmark();
-    } else if (result.ok) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(s.modelSelectedRestartSnack)));
-    } else {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(s.modelSelectFailedSnack)));
     }
   }
 
@@ -662,7 +744,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     MorandiPalette pal,
     Color hairline,
   ) {
-    if (!_isSelectedModelActive && _selectedSourceKey == 'private_files') {
+    if (!_isSelectedModelActive && _selectedSwitchTarget() != null) {
       final switchBtn = FilledButton(
         key: const Key('benchmark_switch_model_btn'),
         onPressed: (_switching || _running) ? null : _switchToSelectedModel,

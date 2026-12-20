@@ -48,17 +48,95 @@ class StartupSnapshot {
   }
 }
 
-/// Installed `.qtts` file reported from app-private `filesDir/models/`.
+/// Installed `.bbpack` archive or bare `.qtts` file reported from app-private
+/// `filesDir/models/`.
 class InstalledLocalModel {
-  const InstalledLocalModel({required this.fileName, required this.sizeBytes});
+  const InstalledLocalModel({
+    required this.fileName,
+    required this.sizeBytes,
+    this.sourceKey,
+    this.packId,
+    this.modelId,
+    this.modelFile,
+    this.version,
+    this.targetArch,
+    this.hasAccel = false,
+    this.minAppVersionCode = 0,
+    this.compatible = true,
+    this.incompatibleReason,
+    this.format = 'qtts',
+  });
 
   final String fileName;
   final int sizeBytes;
+  final String? sourceKey;
+  final String? packId;
+  final String? modelId;
+  final String? modelFile;
+  final String? version;
+  final String? targetArch;
+  final bool hasAccel;
+  final int minAppVersionCode;
+  final bool compatible;
+  final String? incompatibleReason;
+  final String format;
 
-  factory InstalledLocalModel.fromMap(Map<dynamic, dynamic> map) =>
-      InstalledLocalModel(
-        fileName: (map['fileName'] as String?) ?? '',
-        sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+  bool get isBbpack =>
+      format == 'bbpack' && packId != null && packId!.isNotEmpty;
+
+  String get effectiveModelName =>
+      (isBbpack && modelFile != null && modelFile!.isNotEmpty)
+          ? modelFile!
+          : fileName;
+
+  bool matchesActiveEngine(EngineStatus status) {
+    if (!status.ready) return false;
+    final activeName = status.modelName.trim();
+    if (activeName.isEmpty) return false;
+    final activeSource = status.modelSourceKey.trim();
+    if (isBbpack) {
+      final exactSource = sourceKey?.trim() ?? '';
+      return exactSource.isNotEmpty &&
+          activeSource == exactSource &&
+          activeName == effectiveModelName;
+    }
+    return activeSource == 'private_files' && activeName == fileName;
+  }
+
+  factory InstalledLocalModel.fromMap(Map<dynamic, dynamic> map) {
+    final rawFormat = (map['format'] as String?)?.trim();
+    final rawSourceKey = (map['sourceKey'] as String?)?.trim();
+    return InstalledLocalModel(
+      fileName: (map['fileName'] as String?) ?? '',
+      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+      sourceKey: (rawSourceKey != null && rawSourceKey.isNotEmpty)
+          ? rawSourceKey
+          : null,
+      packId: (map['packId'] as String?)?.trim(),
+      modelId: (map['modelId'] as String?)?.trim(),
+      modelFile: (map['modelFile'] as String?)?.trim(),
+      version: (map['version'] as String?)?.trim(),
+      targetArch: (map['targetArch'] as String?)?.trim(),
+      hasAccel: map['hasAccel'] == true,
+      minAppVersionCode: (map['minAppVersionCode'] as num?)?.toInt() ?? 0,
+      compatible: map['compatible'] is bool ? map['compatible'] as bool : true,
+      incompatibleReason: (map['incompatibleReason'] as String?)?.trim(),
+      format: (rawFormat != null && rawFormat.isNotEmpty) ? rawFormat : 'qtts',
+    );
+  }
+}
+
+/// Result of deleting an installed local `.bbpack` or `.qtts` model.
+class ModelDeleteResult {
+  const ModelDeleteResult({required this.ok, this.code});
+
+  final bool ok;
+  final String? code;
+
+  factory ModelDeleteResult.fromMap(Map<dynamic, dynamic> map) =>
+      ModelDeleteResult(
+        ok: map['ok'] == true,
+        code: map['code'] as String?,
       );
 }
 
@@ -184,10 +262,12 @@ abstract class VoicePlatformBridge {
   Future<String?> fetchModelCatalog({required String source});
   Future<List<InstalledLocalModel>> listInstalledLocalModels();
   Future<ModelSelectResult> selectLocalModel({required String fileName});
+  Future<ModelDeleteResult> deleteLocalModel({required String fileName});
   Future<ModelTransferResult> downloadModel({
     required String url,
     required String fileName,
     required String expectedSha256,
+    int? expectedBytes,
   });
   Future<void> cancelModelDownload();
   Future<ModelImportResult> importModelFolder();
@@ -415,10 +495,27 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<ModelDeleteResult> deleteLocalModel({required String fileName}) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'deleteLocalModel',
+        {'fileName': fileName},
+      );
+      if (raw == null) {
+        return const ModelDeleteResult(ok: false, code: 'NO_RESULT');
+      }
+      return ModelDeleteResult.fromMap(raw);
+    } on Exception {
+      return const ModelDeleteResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
   Future<ModelTransferResult> downloadModel({
     required String url,
     required String fileName,
     required String expectedSha256,
+    int? expectedBytes,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -427,6 +524,8 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
           'url': url,
           'fileName': fileName,
           'expectedSha256': expectedSha256,
+          if (expectedBytes != null && expectedBytes > 0)
+            'sizeBytes': expectedBytes,
         },
       );
       if (raw == null) {

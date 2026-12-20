@@ -79,6 +79,12 @@ bool _isSafeModelFilename(String name) {
   return _safeFilenameRegex.hasMatch(name);
 }
 
+bool _isDownloadableModelFilename(String name) {
+  if (!_isSafeModelFilename(name)) return false;
+  final lower = name.toLowerCase();
+  return lower.endsWith('.bbpack') || lower.endsWith('.qtts');
+}
+
 bool _isSafeRelativeRepoPath(String path) {
   if (path.isEmpty || path.length > _maxRelativePathLength) return false;
   if (path.startsWith('/') || path.endsWith('/')) return false;
@@ -187,7 +193,7 @@ class ModelTargetArtifact {
     }
 
     if (version is! String || version.isEmpty) return null;
-    if (fileName is! String || !_isSafeModelFilename(fileName)) return null;
+    if (fileName is! String || !_isDownloadableModelFilename(fileName)) return null;
     if (sizeBytes is! int || sizeBytes < 0) return null;
     if (sha256 is! String) return null;
     if (cnPath is! String) return null;
