@@ -283,25 +283,45 @@ fn init_with_output(
     let rt = runtime();
     let thermal = rt.thermal().clone();
 
+    // Prepare the newly constructed pipeline and apply any configured `voices_dir` BEFORE
+    // inserting into the runtime registry, holding `VOICES_DIR_APPLY_MUTEX` straight through
+    // `DEFAULT_TTS_SLOT` publication so:
+    // - A `set_voices_dir` failure never inserts or orphans a protected slot in `runtime()`, and
+    // - No concurrent `set_voices_dir` can race between reconciliation and slot publication.
+    let prepare_and_lock_voices_dir = |pipeline: Arc<dyn VoicePipeline>| {
+        let apply_guard = VOICES_DIR_APPLY_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let voices_dir_opt = GLOBAL_VOICES_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref dir) = voices_dir_opt {
+            pipeline.set_voices_dir(dir)?;
+        }
+        Ok((pipeline, apply_guard))
+    };
+
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
-    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
+    let (protected, (pipeline, apply_guard)) = {
         let cache_path = Path::new(&cache_dir);
-        let protected =
-            rt.load_with_arch_protected("mock", &source, cache_path, ModelLoadConfig::default())?;
-        let mock = match rt.get_typed::<MockPipeline>(protected.handle()) {
-            Ok(m) => m,
-            Err(e) => {
-                let removed = rt.unload_protected_take(protected);
-                drop(_init_guard);
-                drop(removed);
-                return Err(e);
-            }
-        };
-        (protected, mock as Arc<dyn VoicePipeline>)
+        rt.load_with_arch_protected_then(
+            "mock",
+            &source,
+            cache_path,
+            ModelLoadConfig::default(),
+            |model| {
+                let mock = Arc::clone(model)
+                    .into_any_arc()
+                    .downcast::<MockPipeline>()
+                    .map_err(|_| TtsError::InvalidModel("mock factory type mismatch".into()))?;
+                prepare_and_lock_voices_dir(mock as Arc<dyn VoicePipeline>)
+            },
+        )?
     };
 
     #[cfg(feature = "kleidiai-backend")]
-    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
+    let (protected, (pipeline, apply_guard)) = {
         let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
@@ -318,17 +338,15 @@ fn init_with_output(
                     thermal: thermal.clone(),
                     config: ModelLoadConfig::default(),
                 };
-                let protected = rt.load_with_factory_protected(&factory, &req)?;
-                let vox = match rt.get_typed::<VoxCpm15Pipeline>(protected.handle()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let removed = rt.unload_protected_take(protected);
-                        drop(_init_guard);
-                        drop(removed);
-                        return Err(e);
-                    }
-                };
-                (protected, vox as Arc<dyn VoicePipeline>)
+                rt.load_with_factory_protected_then(&factory, &req, |model| {
+                    let vox = Arc::clone(model)
+                        .into_any_arc()
+                        .downcast::<VoxCpm15Pipeline>()
+                        .map_err(|_| {
+                            TtsError::InvalidModel("voxcpm factory type mismatch".into())
+                        })?;
+                    prepare_and_lock_voices_dir(vox as Arc<dyn VoicePipeline>)
+                })?
             }
             ModelArch::ProsodyLm => {
                 return Err(TtsError::InvalidModel(
@@ -344,39 +362,22 @@ fn init_with_output(
     };
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
-    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
-        let _ = (source, cache_dir);
+    let (protected, (pipeline, apply_guard)): (
+        ProtectedHandle,
+        (Arc<dyn VoicePipeline>, std::sync::MutexGuard<'static, ()>),
+    ) = {
+        let _ = (source, cache_dir, prepare_and_lock_voices_dir);
         return Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
         ));
     };
 
-    // Transactional publication under VOICES_DIR_APPLY_MUTEX (lock order: INIT_MUTEX ->
-    // VOICES_DIR_APPLY_MUTEX -> GLOBAL_VOICES_DIR | DEFAULT_TTS_SLOT): apply the latest
-    // voices_dir before publishing DEFAULT_TTS_SLOT, rolling back completely on error.
-    let apply_guard = VOICES_DIR_APPLY_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let voices_dir_opt = GLOBAL_VOICES_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(ref dir) = voices_dir_opt {
-        if let Err(e) = pipeline.set_voices_dir(dir) {
-            drop(apply_guard);
-            let removed = rt.unload_protected_take(protected);
-            drop(_init_guard);
-            drop(removed);
-            drop(pipeline);
-            return Err(e);
-        }
-    }
     {
         let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
         *slot = Some(DefaultTtsBinding {
             protected,
             output,
-            pipeline: Arc::clone(&pipeline),
+            pipeline,
             thermal,
             source: key,
         });

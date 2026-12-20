@@ -15,7 +15,7 @@
 
 use std::any::Any;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use voice_contract::{ModelSource, ThermalLevel, TtsError};
@@ -55,11 +55,27 @@ pub struct ModelHandle {
     generation: u32,
 }
 
-/// Unforgeable move-only capability token granting permission to unload a service-owned model
-/// slot registered via [`EngineRuntime::register_protected`] or `load_*_protected`.
+/// Process-wide monotonic capability counter ensuring every [`ProtectedHandle`] is uniquely
+/// bound to its issuing runtime and registration (never forgeable across runtimes or slots).
+static NEXT_PROTECTED_CAP: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_protected_cap() -> u64 {
+    loop {
+        let cap = NEXT_PROTECTED_CAP.fetch_add(1, Ordering::Relaxed);
+        if cap != 0 {
+            return cap;
+        }
+    }
+}
+
+/// Unforgeable move-only capability token granting permission to unload a specific service-owned
+/// model slot registered via [`EngineRuntime::register_protected`] or `load_*_protected`.
+/// Bound by a globally unique capability ID so a token from one [`EngineRuntime`] cannot unload
+/// a slot in another runtime or another generation.
 #[derive(Debug)]
 pub struct ProtectedHandle {
     handle: ModelHandle,
+    cap: u64,
 }
 
 impl ProtectedHandle {
@@ -143,7 +159,7 @@ pub trait ModelFactory: Send + Sync {
 
 struct Slot {
     generation: u32,
-    protected: bool,
+    protected_cap: Option<u64>,
     model: Option<Arc<dyn LoadedModel>>,
 }
 
@@ -234,7 +250,7 @@ impl EngineRuntime {
     fn insert_slot(
         &self,
         model: Arc<dyn LoadedModel>,
-        protected: bool,
+        protected_cap: Option<u64>,
     ) -> Result<ModelHandle, TtsError> {
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
         for (idx, slot) in slots.iter_mut().enumerate() {
@@ -246,7 +262,7 @@ impl EngineRuntime {
                     slot: idx as u32,
                     generation: slot.generation,
                 };
-                slot.protected = protected;
+                slot.protected_cap = protected_cap;
                 slot.model = Some(model);
                 return Ok(handle);
             }
@@ -255,7 +271,7 @@ impl EngineRuntime {
             .map_err(|_| TtsError::Internal("model registry slot capacity exhausted".into()))?;
         slots.push(Slot {
             generation: 1,
-            protected,
+            protected_cap,
             model: Some(model),
         });
         Ok(ModelHandle {
@@ -284,12 +300,16 @@ impl EngineRuntime {
         Ok(())
     }
 
-    fn load_with_factory(
+    fn load_with_factory_then<R, F>(
         &self,
         factory: &Arc<dyn ModelFactory>,
         req: &ModelLoadRequest<'_>,
-        protected: bool,
-    ) -> Result<ModelHandle, TtsError> {
+        protected_cap: Option<u64>,
+        prepare: F,
+    ) -> Result<(ModelHandle, R), TtsError>
+    where
+        F: FnOnce(&Arc<dyn LoadedModel>) -> Result<R, TtsError>,
+    {
         let needs_pre_admission = factory.npu_policy() == NpuPolicy::ExclusiveNpu
             && req.config.accel.policy != AccelPolicy::CpuOnly;
         if needs_pre_admission {
@@ -297,26 +317,58 @@ impl EngineRuntime {
             // Admit exclusively and park any idle prior owner BEFORE calling `factory.load()`.
             self.park_prior_owner_if_needed(SENTINEL_HANDLE)?;
             let model = factory.load(req)?;
+            let prepared = match prepare(&model) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(model);
+                    return Err(e);
+                }
+            };
             if model.npu_policy() == NpuPolicy::ExclusiveNpu {
                 if self.is_model_registered(&model) {
+                    drop(prepared);
                     drop(model);
                     return Err(TtsError::InvalidArgument(
                         "exclusive model instance is already registered".into(),
                     ));
                 }
                 let is_active = model.residency() == ResidencyState::Active;
-                let handle = self.insert_slot(model, protected)?;
+                let handle = self.insert_slot(model, protected_cap)?;
                 if is_active {
                     self.scheduler.commit_owner(handle);
                 }
-                Ok(handle)
+                Ok((handle, prepared))
             } else {
-                self.insert_slot(model, protected)
+                let handle = self.insert_slot(model, protected_cap)?;
+                Ok((handle, prepared))
             }
         } else {
             let model = factory.load(req)?;
-            self.register_inner(model, protected)
+            let prepared = match prepare(&model) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(model);
+                    return Err(e);
+                }
+            };
+            match self.register_inner(model, protected_cap) {
+                Ok(handle) => Ok((handle, prepared)),
+                Err(e) => {
+                    drop(prepared);
+                    Err(e)
+                }
+            }
         }
+    }
+
+    fn load_with_factory(
+        &self,
+        factory: &Arc<dyn ModelFactory>,
+        req: &ModelLoadRequest<'_>,
+        protected_cap: Option<u64>,
+    ) -> Result<ModelHandle, TtsError> {
+        self.load_with_factory_then(factory, req, protected_cap, |_| Ok(()))
+            .map(|(h, ())| h)
     }
 
     /// Open a `.qtts` [`WeightPackage`], dispatch by `package.arch_str()` to a registered
@@ -338,7 +390,7 @@ impl EngineRuntime {
             thermal: Arc::clone(&self.thermal),
             config,
         };
-        self.load_with_factory(&factory, &req, false)
+        self.load_with_factory(&factory, &req, None)
     }
 
     /// Open a `.qtts` [`WeightPackage`], dispatch by `package.arch_str()` to a registered
@@ -362,8 +414,9 @@ impl EngineRuntime {
             thermal: Arc::clone(&self.thermal),
             config,
         };
-        self.load_with_factory(&factory, &req, true)
-            .map(|handle| ProtectedHandle { handle })
+        let cap = alloc_protected_cap();
+        self.load_with_factory(&factory, &req, Some(cap))
+            .map(|handle| ProtectedHandle { handle, cap })
     }
 
     /// Dispatch directly to a registered factory matching `arch` without opening a `.qtts` file.
@@ -383,7 +436,7 @@ impl EngineRuntime {
             thermal: Arc::clone(&self.thermal),
             config,
         };
-        self.load_with_factory(&factory, &req, false)
+        self.load_with_factory(&factory, &req, None)
     }
 
     /// Dispatch to a registered factory matching `arch` and mark the resulting handle as
@@ -405,8 +458,37 @@ impl EngineRuntime {
             thermal: Arc::clone(&self.thermal),
             config,
         };
-        self.load_with_factory(&factory, &req, true)
-            .map(|handle| ProtectedHandle { handle })
+        let cap = alloc_protected_cap();
+        self.load_with_factory(&factory, &req, Some(cap))
+            .map(|handle| ProtectedHandle { handle, cap })
+    }
+
+    /// Dispatch to a registered factory matching `arch`, run `prepare` on the constructed model
+    /// BEFORE inserting it into the registry (so a `prepare` error never orphans a slot), and
+    /// register it as service-owned.
+    pub fn load_with_arch_protected_then<R, F>(
+        &self,
+        arch: &str,
+        source: &ModelSource,
+        cache_dir: &Path,
+        config: ModelLoadConfig,
+        prepare: F,
+    ) -> Result<(ProtectedHandle, R), TtsError>
+    where
+        F: FnOnce(&Arc<dyn LoadedModel>) -> Result<R, TtsError>,
+    {
+        let factory = self.find_factory(arch)?;
+        let req = ModelLoadRequest {
+            source,
+            package: None,
+            cache_dir,
+            device: &self.device,
+            thermal: Arc::clone(&self.thermal),
+            config,
+        };
+        let cap = alloc_protected_cap();
+        self.load_with_factory_then(&factory, &req, Some(cap), prepare)
+            .map(|(handle, prepared)| (ProtectedHandle { handle, cap }, prepared))
     }
 
     /// Construct and register a service-owned model via an explicit `factory`, enforcing the
@@ -416,17 +498,35 @@ impl EngineRuntime {
         factory: &Arc<dyn ModelFactory>,
         req: &ModelLoadRequest<'_>,
     ) -> Result<ProtectedHandle, TtsError> {
-        self.load_with_factory(factory, req, true)
-            .map(|handle| ProtectedHandle { handle })
+        let cap = alloc_protected_cap();
+        self.load_with_factory(factory, req, Some(cap))
+            .map(|handle| ProtectedHandle { handle, cap })
+    }
+
+    /// Construct a model via an explicit `factory`, run `prepare` BEFORE inserting it into the
+    /// registry (so a `prepare` error never orphans a protected slot), and register it as
+    /// service-owned.
+    pub fn load_with_factory_protected_then<R, F>(
+        &self,
+        factory: &Arc<dyn ModelFactory>,
+        req: &ModelLoadRequest<'_>,
+        prepare: F,
+    ) -> Result<(ProtectedHandle, R), TtsError>
+    where
+        F: FnOnce(&Arc<dyn LoadedModel>) -> Result<R, TtsError>,
+    {
+        let cap = alloc_protected_cap();
+        self.load_with_factory_then(factory, req, Some(cap), prepare)
+            .map(|(handle, prepared)| (ProtectedHandle { handle, cap }, prepared))
     }
 
     fn register_inner(
         &self,
         model: Arc<dyn LoadedModel>,
-        protected: bool,
+        protected_cap: Option<u64>,
     ) -> Result<ModelHandle, TtsError> {
         if model.npu_policy() != NpuPolicy::ExclusiveNpu {
-            return self.insert_slot(model, protected);
+            return self.insert_slot(model, protected_cap);
         }
 
         let result = (|| {
@@ -438,11 +538,11 @@ impl EngineRuntime {
             }
             if model.residency() == ResidencyState::Active {
                 self.park_prior_owner_if_needed(SENTINEL_HANDLE)?;
-                let handle = self.insert_slot(Arc::clone(&model), protected)?;
+                let handle = self.insert_slot(Arc::clone(&model), protected_cap)?;
                 self.scheduler.commit_owner(handle);
                 Ok(handle)
             } else {
-                self.insert_slot(Arc::clone(&model), protected)
+                self.insert_slot(Arc::clone(&model), protected_cap)
             }
         })();
         // Drop `model` outside all locks if registration failed.
@@ -459,7 +559,7 @@ impl EngineRuntime {
     /// exclusive owner has an active inference lease or parks the idle prior owner before
     /// claiming ownership.
     pub fn register_loaded(&self, model: Arc<dyn LoadedModel>) -> Result<ModelHandle, TtsError> {
-        self.register_inner(model, false)
+        self.register_inner(model, None)
     }
 
     /// Register an already-constructed service-owned [`LoadedModel`] instance that cannot be
@@ -468,14 +568,31 @@ impl EngineRuntime {
         &self,
         model: Arc<dyn LoadedModel>,
     ) -> Result<ProtectedHandle, TtsError> {
-        self.register_inner(model, true)
-            .map(|handle| ProtectedHandle { handle })
+        let cap = alloc_protected_cap();
+        self.register_inner(model, Some(cap))
+            .map(|handle| ProtectedHandle { handle, cap })
+    }
+
+    fn verify_protection(
+        slot_cap: Option<u64>,
+        required_cap: Option<u64>,
+    ) -> Result<(), TtsError> {
+        match (slot_cap, required_cap) {
+            (None, None) => Ok(()),
+            (Some(expected), Some(actual)) if expected == actual => Ok(()),
+            (Some(_), None) => Err(TtsError::InvalidArgument(
+                "cannot unload service-owned model directly".into(),
+            )),
+            (_, Some(_)) => Err(TtsError::InvalidArgument(
+                "protected handle does not match this runtime slot".into(),
+            )),
+        }
     }
 
     fn take_slot_if_valid(
         &self,
         handle: ModelHandle,
-        allow_protected: bool,
+        required_cap: Option<u64>,
     ) -> Result<Arc<dyn LoadedModel>, TtsError> {
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
         let slot = slots
@@ -484,12 +601,8 @@ impl EngineRuntime {
         if slot.generation != handle.generation || slot.model.is_none() {
             return Err(Self::invalid_handle_error(handle));
         }
-        if slot.protected && !allow_protected {
-            return Err(TtsError::InvalidArgument(
-                "cannot unload service-owned model directly".into(),
-            ));
-        }
-        slot.protected = false;
+        Self::verify_protection(slot.protected_cap, required_cap)?;
+        slot.protected_cap = None;
         let removed = slot.model.take();
         let next_gen = slot.generation.wrapping_add(1);
         slot.generation = if next_gen == 0 { 1 } else { next_gen };
@@ -499,7 +612,7 @@ impl EngineRuntime {
     fn unload_take_inner(
         &self,
         handle: ModelHandle,
-        allow_protected: bool,
+        required_cap: Option<u64>,
     ) -> Result<Arc<dyn LoadedModel>, TtsError> {
         let policy = {
             let model = {
@@ -510,11 +623,7 @@ impl EngineRuntime {
                 if slot.generation != handle.generation || slot.model.is_none() {
                     return Err(Self::invalid_handle_error(handle));
                 }
-                if slot.protected && !allow_protected {
-                    return Err(TtsError::InvalidArgument(
-                        "cannot unload service-owned model directly".into(),
-                    ));
-                }
+                Self::verify_protection(slot.protected_cap, required_cap)?;
                 Arc::clone(slot.model.as_ref().unwrap())
             };
             model.npu_policy()
@@ -523,7 +632,7 @@ impl EngineRuntime {
         // CoResident models never touch the exclusive NPU slot, so unloading them MUST stay
         // 100% contention-free and never acquire `TransitionGuard`.
         if policy == NpuPolicy::CoResident {
-            return self.take_slot_if_valid(handle, allow_protected);
+            return self.take_slot_if_valid(handle, required_cap);
         }
 
         // ExclusiveNpu models acquire `TransitionGuard`, clear scheduler ownership atomically,
@@ -540,11 +649,7 @@ impl EngineRuntime {
                 if slot.generation != handle.generation || slot.model.is_none() {
                     return Err(Self::invalid_handle_error(handle));
                 }
-                if slot.protected && !allow_protected {
-                    return Err(TtsError::InvalidArgument(
-                        "cannot unload service-owned model directly".into(),
-                    ));
-                }
+                Self::verify_protection(slot.protected_cap, required_cap)?;
                 Arc::clone(slot.model.as_ref().unwrap())
             };
             held_model = Some(model);
@@ -559,7 +664,7 @@ impl EngineRuntime {
                     return Err(err);
                 }
             }
-            self.take_slot_if_valid(handle, allow_protected)
+            self.take_slot_if_valid(handle, required_cap)
         })();
         // Drop our local clone strictly outside `TransitionGuard`, `slots`, and `scheduler` locks
         // so the caller receives the sole registry `Arc` (or drops it outside locks on error).
@@ -574,7 +679,7 @@ impl EngineRuntime {
     ///   active leases exist), parks the model BEFORE slot removal, and leaves the slot registered
     ///   if `park_npu()` fails.
     pub fn unload_take(&self, handle: ModelHandle) -> Result<Arc<dyn LoadedModel>, TtsError> {
-        self.unload_take_inner(handle, false)
+        self.unload_take_inner(handle, None)
     }
 
     /// Unload a model by handle, dropping its `Arc<dyn LoadedModel>` strictly outside all locks.
@@ -589,13 +694,13 @@ impl EngineRuntime {
     /// Unload a service-owned model by consuming its [`ProtectedHandle`] token and returning
     /// its `Arc<dyn LoadedModel>` to drop strictly outside locks.
     ///
-    /// On failure (e.g. active lease or busy transition), returns the unconsumed token alongside
-    /// the error so the caller never loses ownership of the capability.
+    /// On failure (e.g. cross-runtime token mismatch, active lease, or busy transition), returns
+    /// the unconsumed token alongside the error so the caller never loses ownership of the capability.
     pub fn unload_protected_take(
         &self,
         token: ProtectedHandle,
     ) -> Result<Arc<dyn LoadedModel>, (ProtectedHandle, TtsError)> {
-        self.unload_take_inner(token.handle, true)
+        self.unload_take_inner(token.handle, Some(token.cap))
             .map_err(|err| (token, err))
     }
 
@@ -1292,5 +1397,36 @@ mod tests {
         release.wait();
         t.join().unwrap().unwrap();
         assert!(rt.unload(h_ex).is_ok());
+    }
+
+    #[test]
+    fn protected_handle_from_other_runtime_cannot_unload_slot() {
+        let rt_a = EngineRuntime::new(DeviceProfile::probe());
+        let rt_b = EngineRuntime::new(DeviceProfile::probe());
+
+        let tok_a = rt_a
+            .register_protected(Arc::new(FakeModel::new(
+                "svc_a",
+                "voxcpm15",
+                NpuPolicy::ExclusiveNpu,
+            )))
+            .unwrap();
+        let tok_b = rt_b
+            .register_protected(Arc::new(FakeModel::new(
+                "svc_b",
+                "voxcpm15",
+                NpuPolicy::ExclusiveNpu,
+            )))
+            .unwrap();
+        // Both are slot=0, generation=1, yet have distinct globally unique capabilities.
+        assert_eq!(tok_a.handle(), tok_b.handle());
+
+        let (tok_b, err) = rt_a.unload_protected(tok_b).unwrap_err();
+        assert!(matches!(err, TtsError::InvalidArgument(_)));
+        assert!(rt_a.get_model(tok_a.handle()).is_ok());
+
+        // Each runtime accepts only its own token.
+        rt_a.unload_protected(tok_a).unwrap();
+        rt_b.unload_protected(tok_b).unwrap();
     }
 }
