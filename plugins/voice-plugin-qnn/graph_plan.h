@@ -1,0 +1,638 @@
+// Model-agnostic graph I/O reflection, plan building, and hot-path validation
+// helpers for the QNN HTP ABI v3 plugin (C++17, zero ORT dependency).
+//
+// Two execution modes are derived purely from reflected graph I/O:
+//   - ExecMode::KvStateful: inputs contain "k_in_0" (KV-cache autoregressive shard)
+//   - ExecMode::Stateless:  all other static float32 tensor graphs
+#pragma once
+
+#include "cache_identity.h"
+#include "voice_accel_plugin.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace voice_qnn {
+
+struct TensorDesc {
+    std::string          name;
+    bool                 is_tensor = false;
+    bool                 is_float32 = false;
+    std::vector<int64_t> shape;
+};
+
+enum class ExecMode {
+    Stateless,
+    KvStateful,
+};
+
+struct StatelessSlot {
+    std::string          name;
+    std::vector<int64_t> shape;
+    size_t               numel = 0u;
+    bool                 batched = false;
+};
+
+struct StatelessPlan {
+    uint32_t                   static_batch = 1u;
+    std::vector<StatelessSlot> inputs;
+    std::vector<StatelessSlot> outputs;
+};
+
+struct KvSpec {
+    uint32_t layers = 0u;
+    bool     has_rope = false;
+    size_t   hidden_dim = 0u;
+    size_t   kv_heads = 0u;
+    size_t   head_dim = 0u;
+    size_t   max_seq = 0u;
+    size_t   seq_len = 0u;
+    size_t   batch = 0u;
+};
+
+inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_numel) {
+    if (out_numel == nullptr || shape.empty()) {
+        return false;
+    }
+    size_t total = 1u;
+    for (int64_t d : shape) {
+        if (d <= 0) {
+            return false;
+        }
+        const size_t du = static_cast<size_t>(d);
+        if (total > std::numeric_limits<size_t>::max() / du) {
+            return false;
+        }
+        total *= du;
+    }
+    *out_numel = total;
+    return true;
+}
+
+inline ExecMode classify_exec_mode(const std::vector<TensorDesc>& inputs) {
+    for (const auto& t : inputs) {
+        if (t.name == "k_in_0") {
+            return ExecMode::KvStateful;
+        }
+    }
+    return ExecMode::Stateless;
+}
+
+inline bool build_stateless_plan(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    uint32_t                       max_batch,
+    StatelessPlan*                 out_plan,
+    std::string*                   err_out
+) {
+    if (out_plan == nullptr) {
+        if (err_out) *err_out = "build_stateless_plan: NULL out_plan";
+        return false;
+    }
+    if (max_batch == 0u) {
+        if (err_out) *err_out = "build_stateless_plan: max_batch must be >= 1";
+        return false;
+    }
+    if (inputs.empty() || outputs.empty()) {
+        if (err_out) *err_out = "build_stateless_plan: graph must have at least 1 input and 1 output";
+        return false;
+    }
+
+    auto validate_side = [&](const std::vector<TensorDesc>& descs,
+                             const char* side,
+                             std::vector<StatelessSlot>* dst) -> bool {
+        dst->clear();
+        dst->reserve(descs.size());
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const auto& d = descs[i];
+            if (d.name.empty()) {
+                if (err_out) *err_out = std::string("build_stateless_plan: empty ") + side + " tensor name";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (descs[j].name == d.name) {
+                    if (err_out) {
+                        *err_out = std::string("build_stateless_plan: duplicate ") + side +
+                                   " tensor '" + d.name + "'";
+                    }
+                    return false;
+                }
+            }
+            if (!d.is_tensor || !d.is_float32) {
+                if (err_out) {
+                    *err_out = std::string("build_stateless_plan: ") + side + " tensor '" +
+                               d.name + "' must be a float32 tensor";
+                }
+                return false;
+            }
+            if (d.shape.empty() || d.shape.size() > 4u) {
+                if (err_out) {
+                    *err_out = std::string("build_stateless_plan: ") + side + " tensor '" +
+                               d.name + "' rank=" + std::to_string(d.shape.size()) +
+                               " out of range [1, 4]";
+                }
+                return false;
+            }
+            size_t numel = 0u;
+            if (!checked_shape_numel(d.shape, &numel)) {
+                if (err_out) {
+                    *err_out = std::string("build_stateless_plan: ") + side + " tensor '" +
+                               d.name + "' has invalid or overflowing static shape";
+                }
+                return false;
+            }
+            StatelessSlot slot;
+            slot.name = d.name;
+            slot.shape = d.shape;
+            slot.numel = numel;
+            slot.batched = false;
+            dst->push_back(std::move(slot));
+        }
+        return true;
+    };
+
+    StatelessPlan plan;
+    if (!validate_side(inputs, "input", &plan.inputs) ||
+        !validate_side(outputs, "output", &plan.outputs)) {
+        return false;
+    }
+
+    // Derive `static_batch`: require matching batch evidence on BOTH inputs and outputs.
+    // If at least one input and at least one output have rank >= 2 && shape[0] > 1,
+    // and ALL such tensors share the exact same shape[0] in [2, max_batch], mark those
+    // slots batched and expose that shared batch size. Otherwise static_batch = 1.
+    int64_t shared_batch = 0;
+    bool batch_uniform = true;
+    bool has_in_batch = false;
+    bool has_out_batch = false;
+    auto inspect_batch = [&](const std::vector<StatelessSlot>& slots, bool* seen_side) {
+        for (const auto& s : slots) {
+            if (s.shape.size() >= 2u && s.shape[0] > 1) {
+                *seen_side = true;
+                if (shared_batch == 0) {
+                    shared_batch = s.shape[0];
+                } else if (shared_batch != s.shape[0]) {
+                    batch_uniform = false;
+                }
+            }
+        }
+    };
+    inspect_batch(plan.inputs, &has_in_batch);
+    inspect_batch(plan.outputs, &has_out_batch);
+
+    if (has_in_batch && has_out_batch && batch_uniform &&
+        shared_batch >= 2 && shared_batch <= static_cast<int64_t>(max_batch)) {
+        plan.static_batch = static_cast<uint32_t>(shared_batch);
+        for (auto& s : plan.inputs) {
+            s.batched = (s.shape.size() >= 2u && s.shape[0] == shared_batch);
+        }
+        for (auto& s : plan.outputs) {
+            s.batched = (s.shape.size() >= 2u && s.shape[0] == shared_batch);
+        }
+    } else {
+        plan.static_batch = 1u;
+    }
+
+    *out_plan = std::move(plan);
+    return true;
+}
+
+namespace graph_plan_detail {
+
+template <typename Desc>
+inline bool match_stateless_side(
+    const std::vector<StatelessSlot>& slots,
+    uint32_t                          static_batch,
+    uint32_t                          batch_size,
+    const Desc*                       descs,
+    uint32_t                          count,
+    const char*                       side,
+    uint32_t*                         slot_map,
+    size_t*                           copy_elems,
+    uint32_t*                         agreed_lanes,
+    std::string*                      err_out
+) {
+    constexpr uint32_t kUnassigned = std::numeric_limits<uint32_t>::max();
+    const size_t n_slots = slots.size();
+    if (static_cast<size_t>(count) != n_slots) {
+        if (err_out) {
+            *err_out = std::string("stateless ") + side + " count mismatch (got " +
+                       std::to_string(count) + ", expected " + std::to_string(n_slots) + ")";
+        }
+        return false;
+    }
+    for (size_t s = 0; s < n_slots; ++s) {
+        slot_map[s] = kUnassigned;
+    }
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& desc = descs[i];
+        if (desc.name == nullptr || desc.data == nullptr) {
+            if (err_out) {
+                *err_out = std::string("stateless NULL ") + side + " descriptor at index " +
+                           std::to_string(i);
+            }
+            return false;
+        }
+
+        size_t slot_idx = n_slots;
+        if (std::strcmp(desc.name, slots[i].name.c_str()) == 0) {
+            slot_idx = i;
+        } else {
+            for (size_t s = 0; s < n_slots; ++s) {
+                if (std::strcmp(desc.name, slots[s].name.c_str()) == 0) {
+                    slot_idx = s;
+                    break;
+                }
+            }
+        }
+        if (slot_idx == n_slots) {
+            if (err_out) {
+                *err_out = std::string("unknown stateless ") + side + " tensor '" +
+                           desc.name + "'";
+            }
+            return false;
+        }
+        if (slot_map[slot_idx] != kUnassigned) {
+            if (err_out) {
+                *err_out = std::string("duplicate stateless ") + side + " tensor '" +
+                           desc.name + "'";
+            }
+            return false;
+        }
+
+        const auto& slot = slots[slot_idx];
+        if (static_cast<size_t>(desc.rank) != slot.shape.size()) {
+            if (err_out) {
+                *err_out = std::string("stateless ") + side + " tensor '" + slot.name +
+                           "' rank mismatch";
+            }
+            return false;
+        }
+
+        size_t elems = slot.numel;
+        if (!slot.batched) {
+            for (size_t d = 0; d < slot.shape.size(); ++d) {
+                if (static_cast<int64_t>(desc.dims[d]) != slot.shape[d]) {
+                    if (err_out) {
+                        *err_out = std::string("stateless ") + side + " tensor '" + slot.name +
+                                   "' shape mismatch";
+                    }
+                    return false;
+                }
+            }
+        } else {
+            const uint32_t lanes = desc.dims[0];
+            if (lanes != batch_size && lanes != static_batch) {
+                if (err_out) {
+                    *err_out = std::string("stateless ") + side + " tensor '" + slot.name +
+                               "' batch dim mismatch";
+                }
+                return false;
+            }
+            if (*agreed_lanes == 0u) {
+                *agreed_lanes = lanes;
+            } else if (*agreed_lanes != lanes) {
+                if (err_out) {
+                    *err_out = std::string("stateless ") + side + " tensor '" + slot.name +
+                               "' disagrees on batch lane count";
+                }
+                return false;
+            }
+            for (size_t d = 1; d < slot.shape.size(); ++d) {
+                if (static_cast<int64_t>(desc.dims[d]) != slot.shape[d]) {
+                    if (err_out) {
+                        *err_out = std::string("stateless ") + side + " tensor '" + slot.name +
+                                   "' trailing shape mismatch";
+                    }
+                    return false;
+                }
+            }
+            elems = static_cast<size_t>(lanes) * (slot.numel / static_cast<size_t>(static_batch));
+        }
+
+        slot_map[slot_idx] = i;
+        copy_elems[slot_idx] = elems;
+    }
+
+    return true;
+}
+
+}  // namespace graph_plan_detail
+
+// Zero-heap-allocation hot-path descriptor matcher for ExecMode::Stateless.
+// Writes caller index -> slot mappings (`slot_map[slot_idx] = caller_idx`) and
+// active element counts (`copy_elems[slot_idx]`) into pre-sized caller buffers.
+inline bool match_stateless_call(
+    const StatelessPlan&  plan,
+    uint32_t              batch_size,
+    const VoiceTensorIn*  in_descs,
+    uint32_t              n_in,
+    const VoiceTensorOut* out_descs,
+    uint32_t              n_out,
+    uint32_t*             in_slot_map,
+    uint32_t*             out_slot_map,
+    size_t*               in_copy_elems,
+    size_t*               out_copy_elems,
+    std::string*          err_out
+) {
+    if (in_descs == nullptr || out_descs == nullptr ||
+        in_slot_map == nullptr || out_slot_map == nullptr ||
+        in_copy_elems == nullptr || out_copy_elems == nullptr) {
+        if (err_out) *err_out = "match_stateless_call: NULL argument";
+        return false;
+    }
+    if (batch_size == 0u || batch_size > plan.static_batch) {
+        if (err_out) {
+            *err_out = "batch_size=" + std::to_string(batch_size) +
+                       " unsupported (allowed 1.." + std::to_string(plan.static_batch) + ")";
+        }
+        return false;
+    }
+    uint32_t agreed_lanes = 0u;
+    if (!graph_plan_detail::match_stateless_side(
+            plan.inputs, plan.static_batch, batch_size, in_descs, n_in, "input",
+            in_slot_map, in_copy_elems, &agreed_lanes, err_out)) {
+        return false;
+    }
+    return graph_plan_detail::match_stateless_side(
+        plan.outputs, plan.static_batch, batch_size, out_descs, n_out, "output",
+        out_slot_map, out_copy_elems, &agreed_lanes, err_out);
+}
+
+inline bool infer_kv_spec(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    size_t                         expected_batch,
+    size_t                         min_max_seq,
+    size_t                         max_max_seq,
+    KvSpec*                        out_spec,
+    std::string*                   err_out
+) {
+    if (out_spec == nullptr || expected_batch == 0u ||
+        min_max_seq == 0u || max_max_seq < min_max_seq) {
+        if (err_out) *err_out = "infer_kv_spec: invalid arguments";
+        return false;
+    }
+
+    constexpr uint32_t kMaxLayers = 1024u;
+    const TensorDesc* x_in_desc = nullptr;
+    const TensorDesc* k_in_0_desc = nullptr;
+    bool has_cos = false;
+    bool has_sin = false;
+    std::vector<bool> seen_k_idx;
+
+    for (const auto& t : inputs) {
+        if (t.name == "x_in") {
+            if (x_in_desc != nullptr) {
+                if (err_out) *err_out = "infer_kv_spec: duplicate input 'x_in'";
+                return false;
+            }
+            x_in_desc = &t;
+        } else if (t.name == "cos_t") {
+            if (has_cos) {
+                if (err_out) *err_out = "infer_kv_spec: duplicate input 'cos_t'";
+                return false;
+            }
+            has_cos = true;
+        } else if (t.name == "sin_t") {
+            if (has_sin) {
+                if (err_out) *err_out = "infer_kv_spec: duplicate input 'sin_t'";
+                return false;
+            }
+            has_sin = true;
+        } else if (t.name.compare(0, 5, "k_in_") == 0) {
+            uint32_t li = 0u;
+            if (!parse_layer_index(t.name, "k_in_", kMaxLayers, &li)) {
+                if (err_out) *err_out = "infer_kv_spec: invalid KV layer name '" + t.name + "'";
+                return false;
+            }
+            if (li >= seen_k_idx.size()) {
+                seen_k_idx.resize(static_cast<size_t>(li) + 1u, false);
+            }
+            if (seen_k_idx[li]) {
+                if (err_out) *err_out = "infer_kv_spec: duplicate input '" + t.name + "'";
+                return false;
+            }
+            seen_k_idx[li] = true;
+            if (li == 0u) {
+                k_in_0_desc = &t;
+            }
+        }
+    }
+
+    if (seen_k_idx.empty()) {
+        if (err_out) *err_out = "infer_kv_spec: missing k_in_0 input";
+        return false;
+    }
+    for (size_t i = 0; i < seen_k_idx.size(); ++i) {
+        if (!seen_k_idx[i]) {
+            if (err_out) {
+                *err_out = "infer_kv_spec: non-contiguous k_in_* indices (missing k_in_" +
+                           std::to_string(i) + ")";
+            }
+            return false;
+        }
+    }
+    if (has_cos != has_sin) {
+        if (err_out) *err_out = "infer_kv_spec: cos_t and sin_t must both be present or both absent";
+        return false;
+    }
+    if (x_in_desc == nullptr || k_in_0_desc == nullptr) {
+        if (err_out) *err_out = "infer_kv_spec: missing required x_in or k_in_0 input";
+        return false;
+    }
+
+    const uint32_t layers = static_cast<uint32_t>(seen_k_idx.size());
+    const bool has_rope = has_cos;
+    const size_t expected_in_count = (has_rope ? 4u : 2u) + 2u * static_cast<size_t>(layers);
+    const size_t expected_out_count = 1u + 2u * static_cast<size_t>(layers);
+    if (inputs.size() != expected_in_count || outputs.size() != expected_out_count) {
+        if (err_out) {
+            *err_out = "infer_kv_spec: unexpected I/O count (got " +
+                       std::to_string(inputs.size()) + "/" + std::to_string(outputs.size()) +
+                       ", expected " + std::to_string(expected_in_count) + "/" +
+                       std::to_string(expected_out_count) + ")";
+        }
+        return false;
+    }
+
+    if (!x_in_desc->is_tensor || !x_in_desc->is_float32 || x_in_desc->shape.size() != 3u ||
+        x_in_desc->shape[0] != static_cast<int64_t>(expected_batch) ||
+        x_in_desc->shape[1] <= 0 || x_in_desc->shape[2] <= 0) {
+        if (err_out) *err_out = "infer_kv_spec: invalid x_in shape or type";
+        return false;
+    }
+    if (!k_in_0_desc->is_tensor || !k_in_0_desc->is_float32 || k_in_0_desc->shape.size() != 4u ||
+        k_in_0_desc->shape[0] != static_cast<int64_t>(expected_batch) ||
+        k_in_0_desc->shape[1] <= 0 ||
+        k_in_0_desc->shape[2] < static_cast<int64_t>(min_max_seq) ||
+        k_in_0_desc->shape[2] > static_cast<int64_t>(max_max_seq) ||
+        k_in_0_desc->shape[3] <= 0) {
+        if (err_out) *err_out = "infer_kv_spec: invalid k_in_0 shape or type";
+        return false;
+    }
+
+    KvSpec spec;
+    spec.layers = layers;
+    spec.has_rope = has_rope;
+    spec.batch = expected_batch;
+    spec.seq_len = static_cast<size_t>(x_in_desc->shape[1]);
+    spec.hidden_dim = static_cast<size_t>(x_in_desc->shape[2]);
+    spec.kv_heads = static_cast<size_t>(k_in_0_desc->shape[1]);
+    spec.max_seq = static_cast<size_t>(k_in_0_desc->shape[2]);
+    spec.head_dim = static_cast<size_t>(k_in_0_desc->shape[3]);
+
+    if (spec.max_seq > static_cast<size_t>(std::numeric_limits<int64_t>::max()) - spec.seq_len) {
+        if (err_out) *err_out = "infer_kv_spec: attn_mask sequence dimension overflow";
+        return false;
+    }
+
+    const std::vector<int64_t> shape_x{
+        static_cast<int64_t>(spec.batch),
+        static_cast<int64_t>(spec.seq_len),
+        static_cast<int64_t>(spec.hidden_dim)};
+    const std::vector<int64_t> shape_mask{
+        static_cast<int64_t>(spec.batch),
+        1,
+        static_cast<int64_t>(spec.seq_len),
+        static_cast<int64_t>(spec.max_seq + spec.seq_len)};
+    const std::vector<int64_t> shape_rope{
+        static_cast<int64_t>(spec.batch),
+        1,
+        static_cast<int64_t>(spec.seq_len),
+        static_cast<int64_t>(spec.head_dim)};
+    const std::vector<int64_t> shape_kv_in{
+        static_cast<int64_t>(spec.batch),
+        static_cast<int64_t>(spec.kv_heads),
+        static_cast<int64_t>(spec.max_seq),
+        static_cast<int64_t>(spec.head_dim)};
+    const std::vector<int64_t> shape_kv_out{
+        static_cast<int64_t>(spec.batch),
+        static_cast<int64_t>(spec.kv_heads),
+        static_cast<int64_t>(spec.seq_len),
+        static_cast<int64_t>(spec.head_dim)};
+
+    size_t numel_x = 0u, numel_mask = 0u, numel_rope = 0u, numel_kv_in = 0u, numel_kv_out = 0u;
+    if (!checked_shape_numel(shape_x, &numel_x) ||
+        !checked_shape_numel(shape_mask, &numel_mask) ||
+        (has_rope && !checked_shape_numel(shape_rope, &numel_rope)) ||
+        !checked_shape_numel(shape_kv_in, &numel_kv_in) ||
+        !checked_shape_numel(shape_kv_out, &numel_kv_out)) {
+        if (err_out) *err_out = "infer_kv_spec: tensor element count overflow";
+        return false;
+    }
+
+    bool seen_x_in = false;
+    bool seen_mask = false;
+    bool seen_cos = false;
+    bool seen_sin = false;
+    std::vector<bool> seen_k_in(layers, false);
+    std::vector<bool> seen_v_in(layers, false);
+
+    for (const auto& t : inputs) {
+        const std::vector<int64_t>* exp_shape = nullptr;
+        size_t exp_numel = 0u;
+        bool dup = false;
+        uint32_t li = 0u;
+
+        if (t.name == "x_in") {
+            dup = seen_x_in;
+            seen_x_in = true;
+            exp_shape = &shape_x;
+            exp_numel = numel_x;
+        } else if (t.name == "attn_mask") {
+            dup = seen_mask;
+            seen_mask = true;
+            exp_shape = &shape_mask;
+            exp_numel = numel_mask;
+        } else if (has_rope && t.name == "cos_t") {
+            dup = seen_cos;
+            seen_cos = true;
+            exp_shape = &shape_rope;
+            exp_numel = numel_rope;
+        } else if (has_rope && t.name == "sin_t") {
+            dup = seen_sin;
+            seen_sin = true;
+            exp_shape = &shape_rope;
+            exp_numel = numel_rope;
+        } else if (parse_layer_index(t.name, "k_in_", layers, &li)) {
+            dup = seen_k_in[li];
+            seen_k_in[li] = true;
+            exp_shape = &shape_kv_in;
+            exp_numel = numel_kv_in;
+        } else if (parse_layer_index(t.name, "v_in_", layers, &li)) {
+            dup = seen_v_in[li];
+            seen_v_in[li] = true;
+            exp_shape = &shape_kv_in;
+            exp_numel = numel_kv_in;
+        }
+
+        if (dup || exp_shape == nullptr ||
+            !validate_tensor_spec(t.is_tensor, t.is_float32, t.shape, *exp_shape, exp_numel)) {
+            if (err_out) *err_out = "infer_kv_spec: unexpected input '" + t.name + "'";
+            return false;
+        }
+    }
+
+    bool seen_x_out = false;
+    std::vector<bool> seen_k_out(layers, false);
+    std::vector<bool> seen_v_out(layers, false);
+
+    for (const auto& t : outputs) {
+        const std::vector<int64_t>* exp_shape = nullptr;
+        size_t exp_numel = 0u;
+        bool dup = false;
+        uint32_t li = 0u;
+
+        if (t.name == "x_out") {
+            dup = seen_x_out;
+            seen_x_out = true;
+            exp_shape = &shape_x;
+            exp_numel = numel_x;
+        } else if (parse_layer_index(t.name, "k_out_", layers, &li)) {
+            dup = seen_k_out[li];
+            seen_k_out[li] = true;
+            exp_shape = &shape_kv_out;
+            exp_numel = numel_kv_out;
+        } else if (parse_layer_index(t.name, "v_out_", layers, &li)) {
+            dup = seen_v_out[li];
+            seen_v_out[li] = true;
+            exp_shape = &shape_kv_out;
+            exp_numel = numel_kv_out;
+        }
+
+        if (dup || exp_shape == nullptr ||
+            !validate_tensor_spec(t.is_tensor, t.is_float32, t.shape, *exp_shape, exp_numel)) {
+            if (err_out) *err_out = "infer_kv_spec: unexpected output '" + t.name + "'";
+            return false;
+        }
+    }
+
+    *out_spec = spec;
+    return true;
+}
+
+inline bool kv_sibling_compatible(
+    const KvSpec& primary,
+    const KvSpec& sibling,
+    bool          require_seq_gt_1,
+    size_t        expected_batch
+) {
+    if (sibling.layers != primary.layers ||
+        sibling.has_rope != primary.has_rope ||
+        sibling.hidden_dim != primary.hidden_dim ||
+        sibling.kv_heads != primary.kv_heads ||
+        sibling.head_dim != primary.head_dim ||
+        sibling.max_seq != primary.max_seq ||
+        sibling.batch != expected_batch) {
+        return false;
+    }
+    return require_seq_gt_1 ? (sibling.seq_len >= 2u) : (sibling.seq_len == 1u);
+}
+
+}  // namespace voice_qnn
