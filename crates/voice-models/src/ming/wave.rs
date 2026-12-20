@@ -1,5 +1,5 @@
 use super::*;
-use voice_hal::{ops::sgemm_nt_f32_f32, ClusterThreadPool};
+use voice_hal::ClusterThreadPool;
 use voice_nn::istft::{InverseStft, StreamingIstft};
 use voice_runtime::{StreamingDecoder, WeightPackage};
 
@@ -7,6 +7,24 @@ const HOPS: usize = 160;
 const BINS: usize = 3530;
 const WINDOW_FRAMES: usize = 40;
 const CONTEXT_FRAMES: usize = 24;
+
+/// Batch-size-invariant 4-lane unrolled f32 dot product over 64-element latent vectors so
+/// streaming `fc1` projection produces bit-exact features regardless of chunk size or ISA.
+#[inline]
+fn dot64_fixed(w: &[f32; 64], v: &[f32; 64]) -> f32 {
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    for chunk in 0..16 {
+        let i = chunk * 4;
+        s0 += w[i] * v[i];
+        s1 += w[i + 1] * v[i + 1];
+        s2 += w[i + 2] * v[i + 2];
+        s3 += w[i + 3] * v[i + 3];
+    }
+    (s0 + s1) + (s2 + s3)
+}
 
 pub(super) struct Wave {
     stages: Vec<Arc<dyn CompiledSubgraph>>,
@@ -89,22 +107,19 @@ impl Fragment {
         if prev == total {
             return;
         }
-        let add = total - prev;
         self.features.resize(total, [0.; 896]);
-        sgemm_nt_f32_f32(
-            pool,
-            add,
-            896,
-            64,
-            self.latents[prev..].as_flattened(),
-            64,
-            &self.wave.weight,
-            64,
-            Some(&self.wave.bias),
-            self.features[prev..].as_flattened_mut(),
-            896,
-            0.0,
-        );
+        let weight_rows = self.wave.weight.as_chunks::<64>().0;
+        let bias = &self.wave.bias;
+        let latents = &self.latents[prev..total];
+        pool.parallel_chunks_mut(&mut self.features[prev..total], 4, |chunk_idx, chunk| {
+            let first_t = chunk_idx * 4;
+            for (local_t, row) in chunk.iter_mut().enumerate() {
+                let v = &latents[first_t + local_t];
+                for ((y, w), &b) in row.iter_mut().zip(weight_rows).zip(bias) {
+                    *y = b + dot64_fixed(w, v);
+                }
+            }
+        });
     }
 
     fn run_next_window(
@@ -320,7 +335,7 @@ mod tests {
         let mut frag_stream = Fragment::new(make_wave(calls_stream.clone()), PerfHint::Balanced);
         let mut frag_batch = Fragment::new(make_wave(calls_batch.clone()), PerfHint::Balanced);
 
-        for n_frames in [1usize, 20, 40, 41, 56, 75] {
+        for n_frames in [1usize, 20, 40, 41, 45, 48, 56, 60, 75] {
             calls_stream.store(0, Ordering::Relaxed);
             calls_batch.store(0, Ordering::Relaxed);
             let latents: Vec<Latent> = (0..n_frames)
@@ -347,7 +362,14 @@ mod tests {
             }
             streamed.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
 
-            assert_eq!(streamed, expected, "mismatch at n_frames={n_frames}");
+            assert_eq!(streamed.len(), expected.len());
+            for (i, (a, e)) in streamed.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "bit mismatch at sample {i}, n_frames={n_frames}"
+                );
+            }
             assert_eq!(
                 calls_stream.load(Ordering::Relaxed),
                 calls_batch.load(Ordering::Relaxed),
@@ -360,6 +382,36 @@ mod tests {
                     "expected first streaming PCM right on 41st frame (index 40)"
                 );
             }
+        }
+
+        // Mid-stream cancel leaves Fragment cleanly reusable after reset().
+        let latents_48: Vec<Latent> = (0..48)
+            .map(|t| {
+                let mut z = [0.0_f32; 64];
+                z[0] = (t as f32 + 1.0) * 0.05;
+                z
+            })
+            .collect();
+        let expected_48 = frag_batch.decode(&latents_48, &pool, &cancel).unwrap();
+        let cancel_mid = CancelToken::new();
+        frag_stream.reset();
+        for &z in &latents_48[..40] {
+            assert!(frag_stream.push_frame(z, &pool, &cancel_mid).unwrap().is_empty());
+        }
+        cancel_mid.cancel();
+        assert!(matches!(
+            frag_stream.push_frame(latents_48[40], &pool, &cancel_mid),
+            Err(TtsError::Cancelled)
+        ));
+        frag_stream.reset();
+        let mut recovered = Vec::new();
+        for &z in &latents_48 {
+            recovered.extend_from_slice(&frag_stream.push_frame(z, &pool, &cancel).unwrap());
+        }
+        recovered.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
+        assert_eq!(recovered.len(), expected_48.len());
+        for (a, e) in recovered.iter().zip(&expected_48) {
+            assert_eq!(a.to_bits(), e.to_bits());
         }
     }
 }

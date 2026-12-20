@@ -200,7 +200,13 @@ impl InverseStft {
 
 /// Incremental center-cropped inverse STFT that emits samples as soon as all contributing
 /// overlap-add windows have arrived, producing output bit-identical to [`InverseStft::decode`].
+///
+/// The first successful [`Self::push_rows`] call binds the stream to that [`InverseStft`]'s
+/// `(n, hop)` geometry until [`Self::reset`] or [`Self::finish`] is called; mismatched configs
+/// fail closed with `None` without panicking. Any numerical overflow resets internal state
+/// before returning `None`.
 pub struct StreamingIstft {
+    bound: Option<(usize, usize)>,
     frames_pushed: usize,
     emitted_samples: usize,
     pcm_buf: Vec<f32>,
@@ -216,6 +222,7 @@ impl Default for StreamingIstft {
 impl StreamingIstft {
     pub fn new() -> Self {
         Self {
+            bound: None,
             frames_pushed: 0,
             emitted_samples: 0,
             pcm_buf: Vec::new(),
@@ -224,6 +231,7 @@ impl StreamingIstft {
     }
 
     pub fn reset(&mut self) {
+        self.bound = None;
         self.frames_pushed = 0;
         self.emitted_samples = 0;
         self.pcm_buf.clear();
@@ -240,6 +248,12 @@ impl StreamingIstft {
         rows: &[f32],
         magnitude_cap: f32,
     ) -> Option<Vec<f32>> {
+        let geom = (istft.n, istft.hop);
+        if let Some(bound) = self.bound {
+            if bound != geom {
+                return None;
+            }
+        }
         let n = istft.n;
         let row_len = n + 2;
         if rows.is_empty()
@@ -250,6 +264,7 @@ impl StreamingIstft {
         {
             return None;
         }
+        self.bound = Some(geom);
         let num_frames = rows.len() / row_len;
         let pad = (n - istft.hop) / 2;
         let last_frame = self.frames_pushed + num_frames - 1;
@@ -322,7 +337,13 @@ impl StreamingIstft {
         self.frames_pushed += num_frames;
         let ready = (self.frames_pushed * istft.hop).saturating_sub(pad);
         let emit_count = ready.saturating_sub(self.emitted_samples);
-        self.drain_samples(istft, emit_count)
+        match self.drain_samples(istft, emit_count) {
+            Some(out) => Some(out),
+            None => {
+                self.reset();
+                None
+            }
+        }
     }
 
     /// Flush the remaining center-cropped tail samples (`frames_pushed * hop - emitted_samples`)
@@ -331,6 +352,9 @@ impl StreamingIstft {
         if self.frames_pushed == 0 {
             self.reset();
             return Some(Vec::new());
+        }
+        if self.bound != Some((istft.n, istft.hop)) {
+            return None;
         }
         let total = self.frames_pushed * istft.hop;
         let remaining = total.saturating_sub(self.emitted_samples);
@@ -389,12 +413,43 @@ fn streaming_istft_is_bit_exact_with_batch_decode() {
                 actual.extend_from_slice(&part);
             }
             actual.extend_from_slice(&stream.finish(&istft).unwrap());
-            assert_eq!(
-                actual, expected,
-                "streaming mismatch for total_frames={total_frames}, chunk_frames={chunk_frames}"
-            );
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "bit mismatch at sample {i} for total_frames={total_frames}, chunk_frames={chunk_frames}"
+                );
+            }
+            // Repeated finish after reset returns empty cleanly.
+            assert!(stream.finish(&istft).unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn streaming_istft_rejects_mismatched_config_and_recovers_after_error() {
+    let small = InverseStft::new(8, 2);
+    let large = InverseStft::new(64, 16);
+    let mut stream = StreamingIstft::new();
+
+    // Bind to `small`, then reject `large` on both push_rows and finish without panicking.
+    assert!(stream.push_rows(&small, None, &[0.0; 10], 100.0).is_some());
+    assert!(stream.push_rows(&large, None, &[0.0; 66], 100.0).is_none());
+    assert!(stream.finish(&large).is_none());
+    // Still bound to `small`; finishing with `small` succeeds and unbinds for reuse.
+    assert_eq!(stream.finish(&small).unwrap().len(), 2);
+    assert!(stream.push_rows(&large, None, &[0.0; 66], 100.0).is_some());
+    assert_eq!(stream.finish(&large).unwrap().len(), 16);
+
+    // Numerical overflow inside push_rows resets stream cleanly so subsequent pushes work.
+    let overflow_rows = vec![100.0_f32; 4 * 10];
+    assert!(stream
+        .push_rows(&small, None, &overflow_rows, f32::MAX)
+        .is_none());
+    let valid = stream.push_rows(&small, None, &[0.0; 10], 100.0).unwrap();
+    let tail = stream.finish(&small).unwrap();
+    assert_eq!(valid.len() + tail.len(), 2);
 }
 
 #[test]

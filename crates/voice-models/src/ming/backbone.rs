@@ -606,6 +606,29 @@ mod tests {
                     );
                 }
 
+                // Verify BatchScratch reuse across long -> short -> long matches fresh State.
+                st_batch.cache.reset();
+                let short_reused = backbone
+                    .prefill_batch(&cpu_team, &mut st_batch, &tokens[..3], &cancel)
+                    .unwrap();
+                let mut st_short_fresh = State {
+                    cache: KvCache::new(n_layers, 128, 32),
+                    ..State::default()
+                };
+                let short_fresh = backbone
+                    .prefill_batch(&cpu_team, &mut st_short_fresh, &tokens[..3], &cancel)
+                    .unwrap();
+                for (a, b) in short_reused.iter().zip(&short_fresh) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                st_batch.cache.reset();
+                let long_reused = backbone
+                    .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
+                    .unwrap();
+                for (a, b) in long_reused.iter().zip(&last_batch) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+
                 // Multi-worker cancellation (both pre-cancelled and concurrent mid-step)
                 // leaves cache.len() untouched and allows subsequent retries to succeed.
                 let cancel_now = CancelToken::new();
