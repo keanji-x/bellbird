@@ -17,6 +17,7 @@ pub mod plugin_abi;
 #[cfg(feature = "device-probe")]
 pub mod probe_report;
 pub mod quant;
+pub mod row_q8;
 pub mod repack;
 pub mod soc_registry;
 pub mod thread_pool;

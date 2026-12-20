@@ -5,6 +5,7 @@ pub mod attention;
 pub mod backend;
 pub mod conv;
 pub mod embedding;
+pub mod istft;
 pub mod kv_cache;
 pub mod resample;
 pub mod linear;
@@ -539,5 +540,3 @@ mod tests {
         }
     }
 }
-pub mod resample;
-pub mod istft;

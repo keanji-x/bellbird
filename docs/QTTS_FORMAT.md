@@ -130,14 +130,16 @@ UTF-8 JSON 对象，作为客户端与内核的唯一元数据真相源：
 每条 Tensor 索引记录格式：
 * `name_len: u32`, `name: [u8; name_len]`
 * `module: u16`：`0 = TextEmbedding`, `1 = Talker`, `2 = CodePredictor`, `3 = Code2Wav`, `4 = Other`
-* `dtype: u16`：`0 = F32`, `1 = F16`, `2 = BF16`, `3 = Q8_0G32`, `4 = Q4_0G32`
-* `group_size: u16`：`0`（浮点）或 `32`（块量化）
+* `dtype: u16`：`0 = F32`, `1 = F16`, `2 = BF16`, `3 = Q8_0G32`, `4 = Q4_0G32`, `5 = Q8_ROW`
+* `group_size: u16`：`0`（浮点或逐行量化）或 `32`（块量化）
 * `ndim: u16`（`1..=4`）
 * `shape: [u64; 4]`（2D 权重固定为 `[N, K]` 行主序）
 * `data_offset: u64`（文件绝对偏移，64 字节对齐）
 * `data_len: u64`
 
 ### 规范化量化 Payload 布局（与 Arm KleidiAI 零拷贝对接）
+**`Q8_ROW`** 用于 `[N, K]` 线性权重，`group_size = 0`，且 `1 <= K <= 131071`（保证 int32 累加不溢出）。先存 N 个小端 FP32 正有限缩放值，紧接 N × K 个按行排列的有符号字节。解码时每行共用该行的缩放值。禁止写入平台专用交错布局。旧读取器会拒绝未知 dtype。
+
 1. **`Q4_0G32`（`[N, K]`, `group_size = 32`）**：
    * 前段：`scales_bf16`，共 `N * (K / 32) * 2` 字节（`scale = max_signed / -8.0` 转为 BF16）。
    * 中间填充 `0` 至 **64 字节对齐**。

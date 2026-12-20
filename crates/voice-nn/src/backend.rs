@@ -7,6 +7,7 @@ use voice_hal::ops::{
     rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul_parallel, Q8LhsScratch,
 };
 use voice_hal::quant::CanonicalQ8G32View;
+use voice_hal::row_q8::RowQ8;
 use voice_hal::thread_pool::ClusterThreadPool;
 
 /// Operator-level compute backend for CPU / host execution of atomic neural-network primitives.
@@ -24,6 +25,8 @@ pub trait ComputeBackend {
         out: &mut [f32],
     ) where
         Self: Sized;
+    fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]);
+    fn project_row_q8_batch(&self, m: usize, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32]);
     fn cpu_pool(&self) -> Option<&ClusterThreadPool> {
         None
     }
@@ -105,6 +108,14 @@ impl ComputeBackend for CpuBackend<'_> {
         out: &mut [f32],
     ) {
         crate::attention::gqa_parallel::<CAP>(self.pool, query, keys, values, len, head_dim, out);
+    }
+
+    fn project_row_q8(&self, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32], scratch: &mut [i8]) {
+        weights.project(self.pool, x, y, scratch);
+    }
+
+    fn project_row_q8_batch(&self, m: usize, x: &[f32], weights: &RowQ8<'_>, y: &mut [f32]) {
+        weights.project_batch(self.pool, m, x, y);
     }
 
     #[inline]
