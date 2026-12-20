@@ -34,6 +34,7 @@ pub use observation::Observation;
 pub use package::{ModelArch, QttsContainer, QttsMetadata, WeightPackage};
 pub use registry::{
     EngineRuntime, LoadedModel, LoadedModelInfo, ModelFactory, ModelHandle, ModelLoadRequest,
+    ProtectedHandle,
 };
 pub use scheduler::{MemoryFootprint, NpuLeaseGuard, NpuPolicy, NpuScheduler, ResidencyState};
 pub use stream::{BackgroundPcmStream, BatchChunkMeta, BatchPcmStream, PcmStream, WorkerPcmStream};

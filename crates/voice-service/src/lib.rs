@@ -24,7 +24,6 @@ use voice_models::voice_store::StoredVoiceMeta;
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::{VoxCpm15Pipeline, VoxCpmModelFactory};
 use voice_models::VoicePipeline;
-use voice_prosody::ProsodyModelFactory;
 #[cfg(feature = "kleidiai-backend")]
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
@@ -32,7 +31,7 @@ use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 use voice_runtime::{ModelFactory, ModelLoadRequest};
 pub use voice_runtime::{
     EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuLeaseGuard,
-    NpuPolicy, ResidencyState,
+    NpuPolicy, ProtectedHandle, ResidencyState,
 };
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
@@ -65,13 +64,19 @@ enum OutputMode {
     Native,
 }
 
-#[derive(Clone)]
 struct DefaultTtsBinding {
-    handle: ModelHandle,
+    protected: ProtectedHandle,
     output: OutputMode,
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
     source: SourceKey,
+}
+
+#[derive(Clone)]
+struct DefaultTtsView {
+    handle: ModelHandle,
+    pipeline: Arc<dyn VoicePipeline>,
+    thermal: Arc<AtomicU8>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -130,17 +135,23 @@ impl SourceKey {
 
 static GLOBAL_RUNTIME: OnceLock<EngineRuntime> = OnceLock::new();
 static DEFAULT_TTS_SLOT: RwLock<Option<DefaultTtsBinding>> = RwLock::new(None);
-/// `(voices_dir, monotonic_generation)` so late init reconciliation never overwrites newer updates.
-static GLOBAL_VOICES_DIR: Mutex<(Option<PathBuf>, u64)> = Mutex::new((None, 0));
-/// Serializes applying the latest `GLOBAL_VOICES_DIR` generation to `DEFAULT_TTS_SLOT`.
+/// Persisted `voices_dir` configured before or after `init_engine`.
+static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Serializes applying `GLOBAL_VOICES_DIR` with `DEFAULT_TTS_SLOT` publication.
+/// Lock order: `INIT_MUTEX` -> `VOICES_DIR_APPLY_MUTEX` -> (`GLOBAL_VOICES_DIR` | `DEFAULT_TTS_SLOT`).
 static VOICES_DIR_APPLY_MUTEX: Mutex<()> = Mutex::new(());
 static INIT_MUTEX: Mutex<()> = Mutex::new(());
 
+/// Serializes tests in `voice-service` that mutate process-global runtime/service state so
+/// `cargo test -p voice-service` is 100% deterministic under default parallel execution.
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_SERVICE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Return the process-wide multi-model [`EngineRuntime`].
 ///
-/// Pre-registers factories enabled by Cargo features (`VoxCpmModelFactory` under
-/// `kleidiai-backend`, `MockModelFactory` under `mock-backend`, and `ProsodyModelFactory`
-/// unconditionally).
+/// Pre-registers TTS factories enabled by Cargo features (`VoxCpmModelFactory` under
+/// `kleidiai-backend` and `MockModelFactory` under `mock-backend`). Prosody models are managed
+/// exclusively through [`prosody::ProsodyManager`] to preserve strict single-residency.
 pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
@@ -148,7 +159,6 @@ pub fn runtime() -> &'static EngineRuntime {
         rt.register_factory(Arc::new(VoxCpmModelFactory::contract()));
         #[cfg(feature = "mock-backend")]
         rt.register_factory(Arc::new(MockModelFactory));
-        rt.register_factory(Arc::new(ProsodyModelFactory));
         rt
     })
 }
@@ -164,29 +174,51 @@ pub fn load_model(
 
 /// Unload a model from the global [`EngineRuntime`], clearing the default TTS binding if matched.
 ///
-/// Serialized with [`init_engine`] via `INIT_MUTEX`. Service-owned handles that are NOT the
-/// default TTS binding (such as the active prosody proxy handle) remain protected and are rejected
-/// by [`EngineRuntime::unload`]. The dropped binding's pipeline is released strictly outside locks.
+/// Serialized with [`init_engine`] via `INIT_MUTEX` only for the default TTS binding.
+/// Non-default handles drop `INIT_MUTEX` BEFORE calling [`EngineRuntime::unload_take`], so
+/// arbitrary model destructors never execute under `INIT_MUTEX`. Service-owned handles that are
+/// NOT the default TTS binding (such as the active prosody proxy handle) remain protected and
+/// are rejected without their [`ProtectedHandle`] token.
 pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
-    let old_binding = {
+    let taken_default = {
         let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let is_default = DEFAULT_TTS_SLOT
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|b| b.handle == handle);
-        if is_default {
-            runtime().unload_protected(handle)?;
-            DEFAULT_TTS_SLOT
+            .is_some_and(|b| b.protected.handle() == handle);
+        if !is_default {
+            None
+        } else {
+            let binding = DEFAULT_TTS_SLOT
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .take()
-        } else {
-            runtime().unload(handle)?;
-            None
+                .take();
+            match binding {
+                Some(b) => match runtime().unload_protected_take(b.protected) {
+                    Ok(removed) => Some((b.pipeline, b.thermal, b.source, removed)),
+                    Err((tok, err)) => {
+                        let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(DefaultTtsBinding {
+                            protected: tok,
+                            output: b.output,
+                            pipeline: b.pipeline,
+                            thermal: b.thermal,
+                            source: b.source,
+                        });
+                        return Err(err);
+                    }
+                },
+                None => None,
+            }
         }
     };
-    drop(old_binding);
+    if let Some(removed_default) = taken_default {
+        drop(removed_default);
+        return Ok(());
+    }
+    let removed = runtime().unload_take(handle)?;
+    drop(removed);
     Ok(())
 }
 
@@ -250,34 +282,26 @@ fn init_with_output(
 
     let rt = runtime();
     let thermal = rt.thermal().clone();
-    let (applied_voices_dir, mut applied_voices_gen) = GLOBAL_VOICES_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
-    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
+    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
         let cache_path = Path::new(&cache_dir);
-        let handle =
+        let protected =
             rt.load_with_arch_protected("mock", &source, cache_path, ModelLoadConfig::default())?;
-        let mock = match rt.get_typed::<MockPipeline>(handle) {
+        let mock = match rt.get_typed::<MockPipeline>(protected.handle()) {
             Ok(m) => m,
             Err(e) => {
-                let _ = rt.unload_protected(handle);
+                let removed = rt.unload_protected_take(protected);
+                drop(_init_guard);
+                drop(removed);
                 return Err(e);
             }
         };
-        if let Some(ref dir) = applied_voices_dir {
-            if let Err(e) = mock.set_voices_dir(dir) {
-                let _ = rt.unload_protected(handle);
-                return Err(e);
-            }
-        }
-        (handle, mock as Arc<dyn VoicePipeline>)
+        (protected, mock as Arc<dyn VoicePipeline>)
     };
 
     #[cfg(feature = "kleidiai-backend")]
-    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
+    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
         let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
@@ -294,21 +318,17 @@ fn init_with_output(
                     thermal: thermal.clone(),
                     config: ModelLoadConfig::default(),
                 };
-                let handle = rt.load_with_factory_protected(&factory, &req)?;
-                let vox = match rt.get_typed::<VoxCpm15Pipeline>(handle) {
+                let protected = rt.load_with_factory_protected(&factory, &req)?;
+                let vox = match rt.get_typed::<VoxCpm15Pipeline>(protected.handle()) {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = rt.unload_protected(handle);
+                        let removed = rt.unload_protected_take(protected);
+                        drop(_init_guard);
+                        drop(removed);
                         return Err(e);
                     }
                 };
-                if let Some(ref dir) = applied_voices_dir {
-                    if let Err(e) = vox.set_voices_dir(dir) {
-                        let _ = rt.unload_protected(handle);
-                        return Err(e);
-                    }
-                }
-                (handle, vox as Arc<dyn VoicePipeline>)
+                (protected, vox as Arc<dyn VoicePipeline>)
             }
             ModelArch::ProsodyLm => {
                 return Err(TtsError::InvalidModel(
@@ -324,50 +344,57 @@ fn init_with_output(
     };
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
-    let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
-        let _ = (source, cache_dir, applied_voices_dir, &mut applied_voices_gen);
+    let (protected, pipeline): (ProtectedHandle, Arc<dyn VoicePipeline>) = {
+        let _ = (source, cache_dir);
         return Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
         ));
     };
 
+    // Transactional publication under VOICES_DIR_APPLY_MUTEX (lock order: INIT_MUTEX ->
+    // VOICES_DIR_APPLY_MUTEX -> GLOBAL_VOICES_DIR | DEFAULT_TTS_SLOT): apply the latest
+    // voices_dir before publishing DEFAULT_TTS_SLOT, rolling back completely on error.
+    let apply_guard = VOICES_DIR_APPLY_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let voices_dir_opt = GLOBAL_VOICES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(ref dir) = voices_dir_opt {
+        if let Err(e) = pipeline.set_voices_dir(dir) {
+            drop(apply_guard);
+            let removed = rt.unload_protected_take(protected);
+            drop(_init_guard);
+            drop(removed);
+            drop(pipeline);
+            return Err(e);
+        }
+    }
     {
         let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
         *slot = Some(DefaultTtsBinding {
-            handle,
+            protected,
             output,
             pipeline: Arc::clone(&pipeline),
             thermal,
             source: key,
         });
     }
-    // Close the init_engine vs concurrent set_voices_dir race: reconcile under
-    // VOICES_DIR_APPLY_MUTEX using monotonic generations so a stale snapshot can never overwrite
-    // a newer set_voices_dir call.
-    let _apply_guard = VOICES_DIR_APPLY_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    loop {
-        let (latest_voices_dir, latest_gen) = GLOBAL_VOICES_DIR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if latest_gen == applied_voices_gen {
-            break;
-        }
-        applied_voices_gen = latest_gen;
-        if let Some(dir) = latest_voices_dir {
-            pipeline.set_voices_dir(&dir)?;
-        }
-    }
+    drop(apply_guard);
     Ok(())
 }
 
-fn current_engine() -> Result<DefaultTtsBinding, TtsError> {
+fn current_engine() -> Result<DefaultTtsView, TtsError> {
     DEFAULT_TTS_SLOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .as_ref()
+        .map(|b| DefaultTtsView {
+            handle: b.protected.handle(),
+            pipeline: Arc::clone(&b.pipeline),
+            thermal: Arc::clone(&b.thermal),
+        })
         .ok_or(TtsError::NotInitialized)
 }
 
@@ -399,24 +426,13 @@ pub fn set_voices_dir(dir: &Path) -> Result<(), TtsError> {
     if dir.as_os_str().is_empty() {
         return Err(TtsError::InvalidArgument("voices_dir must not be empty".into()));
     }
-    {
-        let mut guard = GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = Some(dir.to_path_buf());
-        guard.1 = guard.1.wrapping_add(1);
-    }
     let _apply_guard = VOICES_DIR_APPLY_MUTEX
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (latest_dir, eng_opt) = {
-        let guard = GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner());
-        let eng = DEFAULT_TTS_SLOT
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        (guard.0.clone(), eng)
-    };
-    if let (Some(dir), Some(eng)) = (latest_dir, eng_opt) {
-        eng.pipeline.set_voices_dir(&dir)?;
+    *GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+    let eng_opt = current_engine().ok();
+    if let Some(eng) = eng_opt {
+        eng.pipeline.set_voices_dir(dir)?;
     }
     Ok(())
 }
@@ -678,12 +694,11 @@ mod tests {
     use super::*;
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
-    static TEST_DEFAULT_MUTEX: Mutex<()> = Mutex::new(());
-
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn end_to_end_6_api_mock_flow() {
-        let _serial = TEST_DEFAULT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         init_engine(
             ModelSource::FilePath("mock.qtts".into()),
             "/tmp/voice_cache".into(),
@@ -747,7 +762,9 @@ mod tests {
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn default_tts_handle_is_protected_and_stream_holds_tracked_npu_lease() {
-        let _serial = TEST_DEFAULT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = {
             let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
             DEFAULT_TTS_SLOT
@@ -761,13 +778,14 @@ mod tests {
                 .with_model_id("svc_exclusive_mock")
                 .with_npu_policy(NpuPolicy::ExclusiveNpu),
         );
-        let handle = runtime()
+        let protected = runtime()
             .register_protected(Arc::clone(&exclusive_mock) as Arc<dyn LoadedModel>)
             .expect("register protected exclusive mock");
+        let handle = protected.handle();
         {
             let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
             *slot = Some(DefaultTtsBinding {
-                handle,
+                protected,
                 output: OutputMode::Contract,
                 pipeline: Arc::clone(&exclusive_mock) as Arc<dyn VoicePipeline>,
                 thermal: runtime().thermal().clone(),
@@ -813,6 +831,9 @@ mod tests {
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn multi_model_runtime_park_activate_and_unload_independent_handles() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let m1 = Arc::new(
             MockPipeline::new()
                 .with_model_id("svc_mock_1")
@@ -837,9 +858,103 @@ mod tests {
         assert!(runtime().get_model(h1).is_err());
     }
 
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[test]
+    fn unload_non_default_model_whose_drop_calls_init_engine_does_not_deadlock() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReinitOnDrop(Arc<AtomicBool>);
+        impl Drop for ReinitOnDrop {
+            fn drop(&mut self) {
+                init_engine(
+                    ModelSource::FilePath("mock.qtts".into()),
+                    "/tmp/voice_cache".into(),
+                )
+                .expect("init_engine inside non-default model Drop must not deadlock");
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        impl LoadedModel for ReinitOnDrop {
+            fn model_id(&self) -> &str {
+                "reinit_on_drop"
+            }
+            fn arch(&self) -> &str {
+                "test_drop"
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::CoResident
+            }
+            fn residency(&self) -> ResidencyState {
+                ResidencyState::Active
+            }
+            fn memory_footprint(&self) -> voice_runtime::MemoryFootprint {
+                voice_runtime::MemoryFootprint::default()
+            }
+            fn park_npu(&self) -> Result<(), TtsError> {
+                Ok(())
+            }
+            fn activate_npu(&self) -> Result<(), TtsError> {
+                Ok(())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = {
+            let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            DEFAULT_TTS_SLOT
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let h = runtime()
+            .register_loaded(Arc::new(ReinitOnDrop(Arc::clone(&ran))))
+            .unwrap();
+        unload_model(h).unwrap();
+        assert!(ran.load(Ordering::Acquire));
+        assert!(current_engine().is_ok());
+
+        // Clean up the temporary default binding created by ReinitOnDrop and restore `prev`.
+        let created_handle = current_engine().unwrap().handle;
+        unload_model(created_handle).unwrap();
+        if let Some(binding) = prev {
+            let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(binding);
+        }
+    }
+
+    #[test]
+    fn voice_service_runtime_rejects_generic_prosody_factory_loading() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let err = runtime()
+            .load_with_arch(
+                "prosody_lm",
+                &ModelSource::FilePath("dummy.qtts".into()),
+                Path::new("."),
+                ModelLoadConfig::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, TtsError::InvalidModel(_)));
+        assert!(err.to_string().contains("no registered model factory"));
+    }
+
     #[cfg(feature = "kleidiai-backend")]
     #[test]
     fn kleidiai_backend_6_api_contract_and_error_handling() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Uninitialized engine rejects synthesis cleanly
         let err = synthesize_stream(
             SynthesisRequest {

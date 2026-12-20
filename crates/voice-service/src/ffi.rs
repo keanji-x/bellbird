@@ -1445,6 +1445,9 @@ mod tests {
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn ffi_init_identity_unknown_voice_and_cancel() {
+        let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let cache = c".".as_ptr();
             for _ in 0..2 {
