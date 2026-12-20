@@ -296,16 +296,16 @@ impl Observation {
         .encode(out)
     }
     pub fn attach(&self) -> Scope {
-        Scope(CURRENT.replace(Some(self.clone())))
+        Scope(CURRENT.replace(Some(self.clone())), std::marker::PhantomData)
     }
 }
 thread_local! {
     static CURRENT:RefCell<Option<Observation>>=const{RefCell::new(None)};
     static CHECK:Cell<bool>=const{Cell::new(false)};
 }
-pub struct CheckScope(bool);
+pub struct CheckScope(bool, std::marker::PhantomData<std::rc::Rc<()>>);
 pub fn public_check() -> CheckScope {
-    CheckScope(CHECK.replace(true))
+    CheckScope(CHECK.replace(true), std::marker::PhantomData)
 }
 impl Drop for CheckScope {
     fn drop(&mut self) {
@@ -315,7 +315,7 @@ impl Drop for CheckScope {
 pub fn checking() -> bool {
     CHECK.get()
 }
-pub struct Scope(Option<Observation>);
+pub struct Scope(Option<Observation>, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.set(self.0.take());

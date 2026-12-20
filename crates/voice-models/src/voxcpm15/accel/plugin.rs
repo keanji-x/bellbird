@@ -637,13 +637,17 @@ impl PluginLmBackbone {
     pub const HIDDEN_DIM: usize = 2048;
     pub const HEAD_DIM: usize = 128;
 
-    pub fn from_subgraphs(
+    pub(super) fn from_subgraphs(
         base_p0: PluginCompiledSubgraph,
         base_p1: PluginCompiledSubgraph,
         res_lm: PluginCompiledSubgraph,
         max_seq: usize,
-        health: Arc<AccelBackendHealth>,
     ) -> Self {
+        let health = Arc::clone(base_p0.health());
+        assert!(
+            Arc::ptr_eq(&health, base_p1.health()) && Arc::ptr_eq(&health, res_lm.health()),
+            "PluginLmBackbone shards must share one AccelBackendHealth instance"
+        );
         let max_seq = max_seq.clamp(Self::MIN_STATIC_MAX_SEQ, Self::MAX_STATIC_MAX_SEQ);
         Self {
             base_p0,
@@ -675,9 +679,8 @@ impl PluginLmBackbone {
         Self::from_subgraphs(
             PluginCompiledSubgraph::new("voxcpm2.base_lm.p0", base_p0, Arc::clone(&health)),
             PluginCompiledSubgraph::new("voxcpm2.base_lm.p1", base_p1, Arc::clone(&health)),
-            PluginCompiledSubgraph::new("voxcpm2.res_lm", res_lm, Arc::clone(&health)),
+            PluginCompiledSubgraph::new("voxcpm2.res_lm", res_lm, health),
             max_seq,
-            health,
         )
     }
 }
@@ -1528,13 +1531,7 @@ pub fn resolve_voxcpm_accel_bundle(
                         "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
                     )
                 });
-                let lm = PluginLmBackbone::from_subgraphs(
-                    p0,
-                    p1,
-                    res,
-                    lm_max_seq,
-                    Arc::clone(&health),
-                );
+                let lm = PluginLmBackbone::from_subgraphs(p0, p1, res, lm_max_seq);
                 (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {

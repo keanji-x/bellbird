@@ -245,7 +245,7 @@ pub fn read_bundle_manifest_catalog(
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 let s = item.as_str()?;
-                if s.is_empty() {
+                if !is_safe_subgraph_id(s) {
                     return None;
                 }
                 out.push(s.to_string());
@@ -258,7 +258,7 @@ pub fn read_bundle_manifest_catalog(
             }
             let mut out = Vec::with_capacity(map.len());
             for key in map.keys() {
-                if key.is_empty() {
+                if !is_safe_subgraph_id(key) {
                     return None;
                 }
                 out.push(key.clone());
@@ -273,9 +273,22 @@ pub fn read_bundle_manifest_catalog(
     })
 }
 
+fn is_safe_subgraph_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Check whether `backend_cache_dir` contains a real (non-symlink) `.ctx.onnx` or `.onnx` graph
-/// file for `subgraph_id`.
+/// file for `subgraph_id`. Rejects path separators, parent components, or unsafe IDs.
 pub fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
+    if !is_safe_subgraph_id(subgraph_id) {
+        return false;
+    }
     is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.ctx.onnx")))
         || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.onnx")))
 }
@@ -373,5 +386,32 @@ mod tests {
         assert!(read_bundle_manifest_subgraphs(&dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_has_graph_file_rejects_traversal_and_unsafe_ids() {
+        let root = temp_dir("traversal");
+        let sub = root.join("bundle");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("outside.onnx"), b"outside").unwrap();
+        std::fs::write(sub.join("safe.sg_1.ctx.onnx"), b"ok").unwrap();
+
+        assert!(bundle_has_graph_file(&sub, "safe.sg_1"));
+        assert!(!bundle_has_graph_file(&sub, "../outside"));
+        assert!(!bundle_has_graph_file(&sub, "a/b"));
+        assert!(!bundle_has_graph_file(&sub, "a\\b"));
+        assert!(!bundle_has_graph_file(&sub, ".hidden"));
+        assert!(!bundle_has_graph_file(&sub, ""));
+        assert!(!bundle_has_graph_file(&sub, "/etc/passwd"));
+
+        // Manifest declaring traversal subgraph ID must be rejected as a whole.
+        std::fs::write(
+            sub.join("accel_bundle_manifest.json"),
+            r#"{"subgraphs":["../outside"]}"#,
+        )
+        .unwrap();
+        assert!(read_bundle_manifest_subgraphs(&sub).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
