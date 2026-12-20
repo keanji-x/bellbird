@@ -22,12 +22,25 @@ struct TensorDesc {
     std::string          name;
     bool                 is_tensor = false;
     bool                 is_float32 = false;
+    bool                 is_float16 = false;
     std::vector<int64_t> shape;
 };
 
 enum class ExecMode {
     Stateless,
     KvStateful,
+    RecurrentStateful,
+};
+
+struct RecurrentSpec {
+    size_t seq_len = 0u;
+    size_t hidden_dim = 0u;
+    size_t ctrl_dim = 0u;
+    size_t gdn_rows = 0u;
+    size_t gdn_cols = 0u;
+    size_t kv_heads = 0u;
+    size_t max_seq = 0u;
+    size_t head_dim = 0u;
 };
 
 struct StatelessSlot {
@@ -74,12 +87,97 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
 }
 
 inline ExecMode classify_exec_mode(const std::vector<TensorDesc>& inputs) {
+    bool has_gdn = false, has_k = false, has_v = false;
     for (const auto& t : inputs) {
         if (t.name == "k_in_0") {
             return ExecMode::KvStateful;
         }
+        if (t.name == "gdn_in") has_gdn = true;
+        if (t.name == "k_in") has_k = true;
+        if (t.name == "v_in") has_v = true;
+    }
+    if (has_gdn && has_k && has_v) {
+        return ExecMode::RecurrentStateful;
     }
     return ExecMode::Stateless;
+}
+
+inline bool infer_recurrent_spec(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    RecurrentSpec*                 out_spec,
+    std::string*                   err_out
+) {
+    if (!out_spec) return false;
+    auto find = [](const std::vector<TensorDesc>& v, const char* name) -> const TensorDesc* {
+        for (const auto& t : v) {
+            if (t.name == name) return &t;
+        }
+        return nullptr;
+    };
+    if (inputs.size() != 5u || outputs.size() != 4u) {
+        if (err_out) *err_out = "recurrent graph must have 5 inputs and 4 outputs";
+        return false;
+    }
+    const auto* h_in = find(inputs, "hidden_in");
+    const auto* c_in = find(inputs, "ctrl_in");
+    const auto* g_in = find(inputs, "gdn_in");
+    const auto* k_in = find(inputs, "k_in");
+    const auto* v_in = find(inputs, "v_in");
+    const auto* h_out = find(outputs, "hidden_out");
+    const auto* g_out = find(outputs, "gdn_out");
+    const auto* k_new = find(outputs, "k_new");
+    const auto* v_new = find(outputs, "v_new");
+    if (!h_in || !c_in || !g_in || !k_in || !v_in || !h_out || !g_out || !k_new || !v_new) {
+        if (err_out) *err_out = "recurrent graph missing required tensor names";
+        return false;
+    }
+    if (!h_in->is_float32 || !c_in->is_float32 || !h_out->is_float32 ||
+        !g_in->is_float16 || !k_in->is_float16 || !v_in->is_float16 ||
+        !g_out->is_float16 || !k_new->is_float16 || !v_new->is_float16) {
+        if (err_out) *err_out = "recurrent graph element type mismatch (expected FP32 hidden/ctrl, FP16 state)";
+        return false;
+    }
+    if (h_in->shape.size() != 2u || c_in->shape.size() != 2u || g_in->shape.size() != 2u ||
+        k_in->shape.size() != 3u || v_in->shape.size() != 3u ||
+        h_out->shape != h_in->shape || g_out->shape != g_in->shape ||
+        v_in->shape != k_in->shape || k_new->shape.size() != 3u || v_new->shape != k_new->shape) {
+        if (err_out) *err_out = "recurrent graph tensor rank/shape mismatch";
+        return false;
+    }
+    const int64_t n = h_in->shape[0];
+    const int64_t H = h_in->shape[1];
+    const int64_t C = c_in->shape[1];
+    const int64_t gr = g_in->shape[0];
+    const int64_t gc = g_in->shape[1];
+    const int64_t kv_h = k_in->shape[0];
+    const int64_t cap = k_in->shape[1];
+    const int64_t hd = k_in->shape[2];
+    if (n <= 0 || H <= 0 || C <= 0 || gr <= 0 || gc <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 ||
+        c_in->shape[0] != n || k_new->shape[0] != kv_h || k_new->shape[1] != n || k_new->shape[2] != hd) {
+        if (err_out) *err_out = "recurrent graph dimension mismatch";
+        return false;
+    }
+    out_spec->seq_len = static_cast<size_t>(n);
+    out_spec->hidden_dim = static_cast<size_t>(H);
+    out_spec->ctrl_dim = static_cast<size_t>(C);
+    out_spec->gdn_rows = static_cast<size_t>(gr);
+    out_spec->gdn_cols = static_cast<size_t>(gc);
+    out_spec->kv_heads = static_cast<size_t>(kv_h);
+    out_spec->max_seq = static_cast<size_t>(cap);
+    out_spec->head_dim = static_cast<size_t>(hd);
+    return true;
+}
+
+inline bool recurrent_sibling_compatible(const RecurrentSpec& primary, const RecurrentSpec& pf) {
+    return pf.seq_len > 1u &&
+           pf.hidden_dim == primary.hidden_dim &&
+           pf.ctrl_dim == primary.ctrl_dim &&
+           pf.gdn_rows == primary.gdn_rows &&
+           pf.gdn_cols == primary.gdn_cols &&
+           pf.kv_heads == primary.kv_heads &&
+           pf.max_seq == primary.max_seq &&
+           pf.head_dim == primary.head_dim;
 }
 
 inline bool build_stateless_plan(

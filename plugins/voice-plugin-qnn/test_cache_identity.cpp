@@ -911,6 +911,48 @@ int main() {
                 assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
             }
         }
+
+        // RecurrentStateful reflection & sibling compatibility
+        {
+            auto td16 = [](const char* name, std::vector<int64_t> shape) {
+                voice_qnn::TensorDesc d;
+                d.name = name;
+                d.is_tensor = true;
+                d.is_float32 = false;
+                d.is_float16 = true;
+                d.shape = std::move(shape);
+                return d;
+            };
+            auto make_rec = [&](int64_t n, int64_t cap) {
+                std::vector<voice_qnn::TensorDesc> ins = {
+                    td("hidden_in", {n, 2048}),
+                    td("ctrl_in", {n, 512}),
+                    td16("gdn_in", {6576, 128}),
+                    td16("k_in", {2, cap, 256}),
+                    td16("v_in", {2, cap, 256}),
+                };
+                std::vector<voice_qnn::TensorDesc> outs = {
+                    td("hidden_out", {n, 2048}),
+                    td16("gdn_out", {6576, 128}),
+                    td16("k_new", {2, n, 256}),
+                    td16("v_new", {2, n, 256}),
+                };
+                return std::make_pair(std::move(ins), std::move(outs));
+            };
+            auto [in1, out1] = make_rec(1, 328);
+            auto [in16, out16] = make_rec(16, 328);
+            assert(voice_qnn::classify_exec_mode(in1) == voice_qnn::ExecMode::RecurrentStateful);
+            voice_qnn::RecurrentSpec s1{}, s16{};
+            std::string rerr;
+            assert(voice_qnn::infer_recurrent_spec(in1, out1, &s1, &rerr));
+            assert(voice_qnn::infer_recurrent_spec(in16, out16, &s16, &rerr));
+            assert(s1.seq_len == 1u && s1.max_seq == 328u && s1.gdn_rows == 6576u);
+            assert(voice_qnn::recurrent_sibling_compatible(s1, s16));
+            // Wrong dtype on gdn_in must fail
+            in1[2].is_float16 = false;
+            in1[2].is_float32 = true;
+            assert(!voice_qnn::infer_recurrent_spec(in1, out1, &s1, &rerr));
+        }
     }
 
     // Cleanup temp files

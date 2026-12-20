@@ -57,9 +57,10 @@ impl Shape {
     }
 }
 struct Graph {
-    input: Shape,
-    output: Shape,
+    input: Option<Shape>,
+    output: Option<Shape>,
     pf: Option<(Shape, Shape)>,
+    recurrent: bool,
     handle: Arc<dyn CompiledSubgraph>,
 }
 type Graphs = BTreeMap<String, Graph>;
@@ -119,8 +120,12 @@ impl Flash {
             .as_ref()
             .and_then(|m| m.get(id))
             .ok_or_else(|| invalid("graph not active"))?;
-        let (i, o) = if x.len() == g.input.len {
-            (&g.input, &g.output)
+        let (gi, go) = match (&g.input, &g.output) {
+            (Some(i), Some(o)) => (i, o),
+            _ => return Err(invalid("graph requires run_recurrent")),
+        };
+        let (i, o) = if x.len() == gi.len {
+            (gi, go)
         } else if let Some((pi, po)) = &g.pf {
             if x.len() == pi.len {
                 (pi, po)
@@ -149,6 +154,57 @@ impl Flash {
             &[TensorIn::new(&i.name, x, i.rank, i.dims)],
             &mut [TensorOut::new(&o.name, &mut y[offset..], o.rank, o.dims)],
             &AccelRunParams::new(1, perf.to_abi()),
+            cancel,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_recurrent(
+        &self,
+        id: &str,
+        hidden_in: &[f32],
+        ctrl_in: &[f32],
+        n: usize,
+        slot: u32,
+        pos: u32,
+        hidden_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock"))?;
+        let g = guard
+            .as_ref()
+            .and_then(|m| m.get(id))
+            .ok_or_else(|| invalid("graph not active"))?;
+        if !g.recurrent {
+            return Err(invalid("graph is not recurrent stateful"));
+        }
+        let h_dim = hidden_in.len() / n.max(1);
+        let c_dim = ctrl_in.len() / n.max(1);
+        if n == 0 || hidden_in.len() != n * h_dim || ctrl_in.len() != n * c_dim || hidden_out.len() != n * h_dim {
+            return Err(invalid("recurrent tensor length mismatch"));
+        }
+        let perf = match std::env::var("ACE_PERF_HINT").as_deref() {
+            Ok("burst") => PerfHint::Burst,
+            Ok("balanced") => PerfHint::Balanced,
+            _ => PerfHint::Sustained,
+        };
+        let n_u = n as u32;
+        let h_u = h_dim as u32;
+        let c_u = c_dim as u32;
+        let mut params = AccelRunParams::new(1, perf.to_abi());
+        params.seq_pos = (slot << 24) | (pos & 0x00FF_FFFF);
+        let h_in_name = CString::new("hidden_in").unwrap();
+        let c_in_name = CString::new("ctrl_in").unwrap();
+        let h_out_name = CString::new("hidden_out").unwrap();
+        g.handle.run_guarded(
+            id,
+            &[
+                TensorIn::new(&h_in_name, hidden_in, 2, [n_u, h_u, 0, 0]),
+                TensorIn::new(&c_in_name, ctrl_in, 2, [n_u, c_u, 0, 0]),
+            ],
+            &mut [TensorOut::new(&h_out_name, hidden_out, 2, [n_u, h_u, 0, 0])],
+            &params,
             cancel,
         )?;
         Ok(())
@@ -195,12 +251,20 @@ impl LoadedModel for Flash {
                 *v = u8::from_str_radix(&s.source_sha256[i * 2..i * 2 + 2], 16)
                     .map_err(|_| invalid("digest"))?;
             }
-            let input = Shape::parse(&s.inputs)?;
-            let output = Shape::parse(&s.outputs)?;
-            let pf = match (&s.pf_inputs, &s.pf_outputs) {
-                (Some(pi), Some(po)) => Some((Shape::parse(pi)?, Shape::parse(po)?)),
-                (None, None) => None,
-                _ => return Err(invalid("incomplete pf spec")),
+            let recurrent = s.inputs.contains_key("gdn_in")
+                && s.inputs.contains_key("k_in")
+                && s.inputs.contains_key("v_in");
+            let (input, output, pf) = if recurrent {
+                (None, None, None)
+            } else {
+                let input = Some(Shape::parse(&s.inputs)?);
+                let output = Some(Shape::parse(&s.outputs)?);
+                let pf = match (&s.pf_inputs, &s.pf_outputs) {
+                    (Some(pi), Some(po)) => Some((Shape::parse(pi)?, Shape::parse(po)?)),
+                    (None, None) => None,
+                    _ => return Err(invalid("incomplete pf spec")),
+                };
+                (input, output, pf)
             };
             let perf_open = match std::env::var("ACE_PERF_HINT").as_deref() {
                 Ok("burst") => PerfHint::Burst,
@@ -216,6 +280,7 @@ impl LoadedModel for Flash {
                     input,
                     output,
                     pf,
+                    recurrent,
                     handle,
                 },
             );

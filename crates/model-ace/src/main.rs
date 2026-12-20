@@ -106,30 +106,97 @@ impl Trial {
                 packed[start + i * 512 + j] = f32::from_le_bytes(*b);
             }
         }
-        let graphs: Vec<&str> = if Path::new("dit0/audit.json").is_file() {
-            vec!["front", "dit0", "dit1", "dit2", "tail"]
+        let split_front =
+            Path::new("front_cond/audit.json").is_file() && Path::new("front_step/audit.json").is_file();
+        let dit_blocks: Vec<&str> = if Path::new("dit0/audit.json").is_file() {
+            vec!["dit0", "dit1", "dit2", "tail"]
         } else {
-            vec![
-                "front", "flow0", "flow1", "flow2", "flow3", "flow4", "flow5", "tail",
-            ]
+            vec!["flow0", "flow1", "flow2", "flow3", "flow4", "flow5", "tail"]
         };
+        let mut graphs: Vec<&str> = Vec::new();
+        if split_front {
+            graphs.push("front_cond");
+            graphs.push("front_step");
+        } else {
+            graphs.push("front");
+        }
+        graphs.extend_from_slice(&dit_blocks);
         let steps: usize = std::env::var("ACE_DIT_STEPS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(15);
+        let cache_mode: u8 = std::env::var("ACE_DIT_CACHE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let state = packed[..SIZE].to_vec();
         let t_open = wall_ms();
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
-            let mut predict = |state: &[f32], t: f32| -> Result<Vec<f32>> {
-                packed[..SIZE].copy_from_slice(state);
-                for i in 0..128 {
-                    let theta = t * (-10000_f32.ln() * i as f32 / 128.).exp();
-                    packed[SIZE + i] = theta.cos();
-                    packed[SIZE + 128 + i] = theta.sin();
-                }
-                let mut x = model.run(graphs[0], &packed, &self.cancel)?;
-                for id in &graphs[1..] {
+            let base = if split_front {
+                packed[..SIZE + 256].fill(0.0);
+                Some(model.run("front_cond", &packed, &self.cancel)?)
+            } else {
+                None
+            };
+            let mut step_in = vec![0.0f32; SIZE + 256];
+            let mut dit_in = vec![0.0f32; 279 * 2048];
+            let mut cached_mid_delta: Option<Vec<f32>> = None;
+            let mut nfe_count = 0usize;
+            let mut cached_nfe = 0usize;
+            let mut predict = |state: &[f32], t: f32, allow_cache: bool| -> Result<Vec<f32>> {
+                nfe_count += 1;
+                let h0 = if let Some(ref base_buf) = base {
+                    step_in[..SIZE].copy_from_slice(state);
+                    for i in 0..128 {
+                        let theta = t * (-10000_f32.ln() * i as f32 / 128.).exp();
+                        step_in[SIZE + i] = theta.cos();
+                        step_in[SIZE + 128 + i] = theta.sin();
+                    }
+                    let delta = model.run("front_step", &step_in, &self.cancel)?;
+                    dit_in.copy_from_slice(base_buf);
+                    dit_in[150 * 2048..151 * 2048].copy_from_slice(&delta[..2048]);
+                    let audio_dst = &mut dit_in[151 * 2048..279 * 2048];
+                    let audio_dx = &delta[2048..129 * 2048];
+                    for (d, s) in audio_dst.iter_mut().zip(audio_dx.iter()) {
+                        *d += *s;
+                    }
+                    model.run(dit_blocks[0], &dit_in, &self.cancel)?
+                } else {
+                    packed[..SIZE].copy_from_slice(state);
+                    for i in 0..128 {
+                        let theta = t * (-10000_f32.ln() * i as f32 / 128.).exp();
+                        packed[SIZE + i] = theta.cos();
+                        packed[SIZE + 128 + i] = theta.sin();
+                    }
+                    let first = model.run("front", &packed, &self.cancel)?;
+                    model.run(dit_blocks[0], &first, &self.cancel)?
+                };
+                let mut x = if cache_mode > 0 && dit_blocks.len() == 4 && dit_blocks[1] == "dit1" {
+                    if allow_cache {
+                        if let Some(ref delta) = cached_mid_delta {
+                            cached_nfe += 1;
+                            let mut h1 = h0;
+                            for (a, b) in h1.iter_mut().zip(delta.iter()) {
+                                *a += *b;
+                            }
+                            h1
+                        } else {
+                            let h1 = model.run("dit1", &h0, &self.cancel)?;
+                            let delta: Vec<f32> = h1.iter().zip(&h0).map(|(a, b)| a - b).collect();
+                            cached_mid_delta = Some(delta);
+                            h1
+                        }
+                    } else {
+                        let h1 = model.run("dit1", &h0, &self.cancel)?;
+                        let delta: Vec<f32> = h1.iter().zip(&h0).map(|(a, b)| a - b).collect();
+                        cached_mid_delta = Some(delta);
+                        h1
+                    }
+                } else {
+                    model.run(dit_blocks[1], &h0, &self.cancel)?
+                };
+                for id in &dit_blocks[2..] {
                     x = model.run(id, &x, &self.cancel)?;
                 }
                 if x.len() != SIZE {
@@ -138,14 +205,13 @@ impl Trial {
                 Ok(x)
             };
 
-            let result = ab3_steps(state, steps, &mut predict)?;
+            let result = ab3_steps_cached(state, steps, cache_mode, &mut predict)?;
             let t_done = wall_ms();
             let infer_ms = t_done - t_loaded;
             println!(
-                "flow steps={steps} nfe={} load_ms={:.1} infer_ms={infer_ms:.1} ms_per_nfe={:.1} flow_rtf={:.3}",
-                steps + 1,
+                "flow steps={steps} cache={cache_mode} nfe={nfe_count} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} ms_per_nfe={:.1} flow_rtf={:.3}",
                 t_loaded - t_open,
-                infer_ms / ((steps + 1) as f64),
+                infer_ms / (nfe_count as f64),
                 (infer_ms / 1000.0) / 5.12,
             );
             save("latent.out", &result)
@@ -193,20 +259,23 @@ impl Trial {
         }
     }
 }
-fn ab3_steps(
+fn ab3_steps_cached(
     mut x: Vec<f32>,
     steps: usize,
-    predict: &mut impl FnMut(&[f32], f32) -> Result<Vec<f32>>,
+    cache_mode: u8,
+    predict: &mut impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     let mut last = Vec::new();
     let mut older = Vec::new();
     let dt = 1.0 / (steps as f32);
     for step in 0..steps {
         let t = 1. - (step as f32) * dt;
-        let v = predict(&x, t)?;
+        let allow_cache = (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps)
+            || (cache_mode >= 2 && step >= 2 && step + 1 < steps);
+        let v = predict(&x, t, allow_cache)?;
         if step == 0 {
             let mid: Vec<_> = x.iter().zip(&v).map(|(x, v)| x - v * (dt * 0.5)).collect();
-            let slope = predict(&mid, t - dt * 0.5)?;
+            let slope = predict(&mid, t - dt * 0.5, false)?;
             for (x, s) in x.iter_mut().zip(slope) {
                 *x -= s * dt;
             }
@@ -230,7 +299,7 @@ fn ab3(
     x: Vec<f32>,
     predict: &mut impl FnMut(&[f32], f32) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
-    ab3_steps(x, 15, predict)
+    ab3_steps_cached(x, 15, 0, &mut |s, t, _| predict(s, t))
 }
 fn main() -> Result<()> {
     let device = DeviceProfile::probe();

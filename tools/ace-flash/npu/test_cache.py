@@ -97,3 +97,21 @@ def test_long_context(start, n):
         assert (mask[: size - n - start] == -10000).all()
     with pytest.raises(ValueError):
         controls(6144, 1, size)
+
+
+@pytest.mark.parametrize(("start", "n"), [(0, 16), (16, 16), (200, 1), (327, 1)])
+def test_controls_direct(start, n):
+    from cache_graph import controls_direct
+
+    c = controls_direct(start, n, CAPACITY)
+    assert c.shape == (n, 512)
+    for i in range(n):
+        past = c[i, 64 : 64 + CAPACITY]
+        cur = c[i, 64 + CAPACITY : 64 + CAPACITY + n]
+        assert (past[:start] == 0).all()
+        assert (past[start:] == -10000).all()
+        assert (cur[: i + 1] == 0).all()
+        assert (cur[i + 1 :] == -10000).all()
+        t = (start + i) * 1e7 ** (-np.arange(32) / 32)
+        np.testing.assert_allclose(c[i, :32], np.cos(t), atol=1e-6)
+        np.testing.assert_allclose(c[i, 32:64], np.sin(t), atol=1e-6)

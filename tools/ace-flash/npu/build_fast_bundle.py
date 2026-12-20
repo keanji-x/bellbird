@@ -44,14 +44,14 @@ def export_all_onnx(gguf_path: Path, ref_dir: Path, decoder_npz: Path, calib_pat
                 g.save("x", x, [n, 1024], [n, 1024], out)
                 print(f"[export] {out.name} ({out.stat().st_size/1e6:.1f} MB)", flush=True)
 
-    # 2. Music LM: 6 x 4L W4A16 (zero VTCM spill on V79; n=1 + n=16 weight-shared pairs),
-    #    write (n=1 + n=16), head W4A16. Loop ortho-inject runs in FP32 on CPU.
+    # 2. Music LM: 6 x 4L W4A16 plugin-resident stateful (FP16 GDN/KV + Delta-Only KV;
+    #    zero VTCM spill on V79; n=1 + n=16 weight-shared pairs), write (n=1 + n=16), head W8A16.
     for idx in range(6):
         name = f"music{idx}"
         for n, suf in [(1, ""), (16, ".pf16")]:
             out = onnx_dir / f"{name}{suf}.onnx"
             if not out.exists():
-                build_lm_shard(weights, name, out, n=n, capacity=328, layers=4, quant="w4a16", calib=calib)
+                build_lm_shard(weights, name, out, n=n, capacity=328, layers=4, quant="w4a16", calib=calib, stateful=True)
                 print(f"[export] {out.name} ({out.stat().st_size/1e6:.1f} MB)", flush=True)
     for n, suf in [(1, ""), (16, ".pf16")]:
         out = onnx_dir / f"write{suf}.onnx"
@@ -60,7 +60,7 @@ def export_all_onnx(gguf_path: Path, ref_dir: Path, decoder_npz: Path, calib_pat
             print(f"[export] {out.name} ({out.stat().st_size/1e6:.1f} MB)", flush=True)
     head_out = onnx_dir / "head.onnx"
     if not head_out.exists():
-        export_lm_aux(weights, "head", head_out, rows=1, quant="w4a16", calib=calib)
+        export_lm_aux(weights, "head", head_out, rows=1, quant="w8a16", calib=calib)
         print(f"[export] {head_out.name} ({head_out.stat().st_size/1e6:.1f} MB)", flush=True)
 
     # 3. DiT: front + 3 x 8L Chunked GDN + tail
@@ -116,7 +116,7 @@ def main():
     p.add_argument("out_root", type=Path)
     p.add_argument("--decoder-npz", type=Path, default=Path("target/ace-flash/npu/weights.npz"))
     p.add_argument("--dit-quant", choices=["w4a16", "w8a16", "w8a8"], default="w4a16")
-    p.add_argument("--dec-quant", choices=["w8a8", "w8a16", "mixed_w8"], default="mixed_w8")
+    p.add_argument("--dec-quant", choices=["w8a8", "w8a16", "mixed_w8", "mixed_b7u16"], default="mixed_b7u16")
     p.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--only", nargs="*", default=None)

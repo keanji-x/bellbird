@@ -27,6 +27,28 @@ pub fn read_ids(path: &str) -> Result<Vec<usize>> {
     Ok(ids)
 }
 
+fn control_rows_direct(start: usize, n: usize) -> Vec<f32> {
+    let mut buf = vec![0.; n * CTRL];
+    for i in 0..n {
+        let pos = start + i;
+        let row = &mut buf[i * CTRL..(i + 1) * CTRL];
+        for j in 0..32 {
+            let theta = pos as f64 * 1e7_f64.powf(-(j as f64) / 32.);
+            row[j] = theta.cos() as f32;
+            row[j + 32] = theta.sin() as f32;
+        }
+        // Past KV slots [0..CAP): valid iff j < start.
+        if start < CAP {
+            row[64 + start..64 + CAP].fill(-10000.);
+        }
+        // Current chunk slots [CAP..CAP+n): valid iff j <= i.
+        if i + 1 < n {
+            row[64 + CAP + i + 1..64 + CAP + n].fill(-10000.);
+        }
+    }
+    buf
+}
+
 fn control_rows(start: usize, n: usize) -> Vec<f32> {
     let mut buf = vec![0.; n * CTRL];
     for i in 0..n {
@@ -244,9 +266,146 @@ fn generate_4l_fast(trial: &Trial, replay: bool) -> Result<()> {
     })
 }
 
+fn generate_4l_stateful(trial: &Trial, replay: bool) -> Result<()> {
+    let prefix = load("lm.prefix", PREFIX * WIDTH)?;
+    let initial = load("loop_initial", CAP * WIDTH)?;
+    let decay = load("loop_decay", WIDTH)?;
+    let mut table = std::fs::File::open("music_emb")?;
+    let fixed = if replay {
+        Some(read_ids("reference.ids")?)
+    } else {
+        None
+    };
+    let loop_depth: usize = std::env::var("ACE_LOOP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    // (shard_idx, plugin_slot_id)
+    let visits: Vec<(usize, u32)> = match loop_depth {
+        1 => vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)],
+        2 => vec![
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (2, 1),
+            (3, 1),
+            (4, 0),
+            (5, 0),
+        ],
+        _ => return Err("unsupported ACE_LOOP_DEPTH (expected 1 or 2)".into()),
+    };
+    let pf_chunk: usize = std::env::var("ACE_PF_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let ids = [
+        "music0", "music1", "music2", "music3", "music4", "music5", "write", "head",
+    ];
+    let mut seed = 43;
+    let mut history = Vec::new();
+    let mut output = std::fs::File::create(if replay { "replay.ids" } else { "sample.ids" })?;
+
+    let t_open = wall_ms();
+    trial.group(&ids, |model| {
+        let t_loaded = wall_ms();
+        let mut x = vec![0.; pf_chunk.max(1) * WIDTH];
+        let mut next_x = vec![0.; pf_chunk.max(1) * WIDTH];
+        let mut write = Vec::new();
+
+        let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<()> {
+            let ctrl = control_rows_direct(pos, n);
+            next_x.resize(n * WIDTH, 0.);
+            for (step_idx, &(shard_idx, slot_id)) in visits.iter().enumerate() {
+                if shard_idx == 2 {
+                    if step_idx == 2 {
+                        write = model.run("write", hidden, &trial.cancel)?;
+                        hidden.copy_from_slice(&initial[pos * WIDTH..(pos + n) * WIDTH]);
+                    }
+                    ortho_inject_cpu(hidden, &write, &decay, n);
+                }
+                model.run_recurrent(
+                    ids[shard_idx],
+                    hidden,
+                    &ctrl,
+                    n,
+                    slot_id,
+                    pos as u32,
+                    &mut next_x[..n * WIDTH],
+                    &trial.cancel,
+                )?;
+                std::mem::swap(hidden, &mut next_x);
+            }
+            Ok(())
+        };
+
+        let mut pos = 0usize;
+        let mut last_hidden = vec![0.; WIDTH];
+        while pos < PREFIX {
+            let n = if pf_chunk > 1 && pos + pf_chunk <= PREFIX {
+                pf_chunk
+            } else {
+                1
+            };
+            x.resize(n * WIDTH, 0.);
+            x.copy_from_slice(&prefix[pos * WIDTH..(pos + n) * WIDTH]);
+            advance(&mut x, pos, n)?;
+            if pos + n == PREFIX {
+                last_hidden.copy_from_slice(&x[(n - 1) * WIDTH..n * WIDTH]);
+            }
+            pos += n;
+        }
+        let t_prefill = wall_ms();
+
+        let mut step_x = last_hidden;
+        for step in 0..TOKENS {
+            let logits = model.run("head", &step_x, &trial.cancel)?;
+            if logits.len() != VOCAB {
+                return Err("bad logit length".into());
+            }
+            let id = if let Some(ref fixed) = fixed {
+                save(&format!("scores{step}.f32"), &logits)?;
+                fixed[step]
+            } else {
+                choose(logits, &history, &mut seed)
+            };
+            history.push(id);
+            writeln!(output, "{id}")?;
+            if step + 1 == TOKENS {
+                break;
+            }
+            table.seek(SeekFrom::Start((id * WIDTH * 4) as u64))?;
+            let mut buf = [0; WIDTH * 4];
+            table.read_exact(&mut buf)?;
+            for (a, b) in step_x.iter_mut().zip(buf.as_chunks::<4>().0.iter()) {
+                *a = f32::from_le_bytes(*b);
+            }
+            advance(&mut step_x, PREFIX + step, 1)?;
+        }
+        let t_done = wall_ms();
+        let decode_ms = t_done - t_prefill;
+        println!(
+            "music_stateful depth={loop_depth} pf={pf_chunk} load_ms={:.1} prefill_ms={:.1} decode_ms={:.1} ms_per_tok={:.2} decode_rtf={:.3}",
+            t_loaded - t_open,
+            t_prefill - t_loaded,
+            decode_ms,
+            decode_ms / (TOKENS as f64),
+            (decode_ms / 1000.0) / 5.12,
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn generate(trial: &Trial, replay: bool) -> Result<()> {
-    if Path::new("music0/music0.pf16.ctx.onnx").is_file() && Path::new("loop_decay").is_file() {
-        return generate_4l_fast(trial, replay);
+    if Path::new("music0/audit.json").is_file() && Path::new("loop_decay").is_file() {
+        if let Ok(text) = std::fs::read_to_string("music0/audit.json") {
+            if text.contains("\"gdn_in\"") {
+                return generate_4l_stateful(trial, replay);
+            }
+        }
+        if Path::new("music0/music0.pf16.ctx.onnx").is_file() {
+            return generate_4l_fast(trial, replay);
+        }
     }
     let prefix = load("lm.prefix", PREFIX * WIDTH)?;
     let initial = load("loop_initial", CAP * WIDTH)?;

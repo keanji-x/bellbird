@@ -65,6 +65,14 @@ class DecoderGraph:
             return "uint16"
         if self.quant == "w8a8":
             return "uint8"
+        if self.quant == "mixed_b7u16":
+            # Keep bottleneck, block.0..2, and block.7 at uint16 (+7.2 dB SNR vs mixed_w8!),
+            # output FP16, and run heavy block.3..6 in native INT8 HMX.
+            if prefix == "output":
+                return None
+            if prefix.startswith(("block.3.", "block.4.", "block.5.", "block.6.")):
+                return "uint8"
+            return "uint16"
         if self.quant == "mixed_w8":
             # Keep bottleneck, block.0..2, and output high-precision (uint16 / fp16),
             # run compute-heavy block.3..7 (87% of MACs!) in native W8A8 INT8 HMX!
@@ -96,7 +104,7 @@ class DecoderGraph:
             w = self.weight(prefix + ".weight")
             y = self.op("Gemm", x, w, self.weight(prefix + ".bias"), transB=1)
         else:
-            dtype_act = "uint16" if self.quant in ("w8a16", "mixed_w8") else "uint8"
+            dtype_act = "uint16" if self.quant in ("w8a16", "mixed_w8", "mixed_b7u16") else "uint8"
             in_lo, in_hi = self.calib.get(prefix + ".in", (-16.0, 16.0))
             out_lo, out_hi = self.calib.get(prefix + ".out", (-32.0, 32.0))
             x_dq = self.qdq(x, in_lo, in_hi, dtype_act=dtype_act, tag=f"lin_in_{len(self.nodes)}")
@@ -268,7 +276,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--frames", type=int, choices=[32, 64, 128], default=128)
     parser.add_argument("--part", choices=["full", "pre", "side"], default="full")
-    parser.add_argument("--quant", choices=["w8a8", "w8a16", "mixed_w8"], default=None)
+    parser.add_argument("--quant", choices=["w8a8", "w8a16", "mixed_w8", "mixed_b7u16"], default=None)
     parser.add_argument("--calib", type=Path, default=None)
     args = parser.parse_args()
     calib = json.loads(args.calib.read_text()) if args.calib else None
