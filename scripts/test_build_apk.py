@@ -1008,7 +1008,9 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     ids = [p["id"] for p in profs]
     assert "_base" not in ids
     assert "_voxcpm2_qnn_full" not in ids
+    assert "_ming_qnn" not in ids
     assert set(ids) == {
+        "ming-npu-v79",
         "shell",
         "voxcpm2-core-qcom",
         "voxcpm2-npu-v69",
@@ -2137,3 +2139,107 @@ def test_archive_and_fresh_build_are_independent_of_recipe_name(tmp_path):
     assert original.out_dir != fresh.out_dir
     with pytest.raises(ValueError, match="htp_manifest"):
         MOD.model_recipe.pack_metadata(fresh.recipe, tmp_path, fresh.quantization_plan)
+
+
+def test_ming_npu_v79_profile_plan_and_bbpack_archive(tmp_path: Path):
+    import bbpack as bbpack_mod
+
+    profs = {p["id"] for p in MOD.list_profiles()}
+    assert "ming-npu-v79" in profs
+    assert "_ming_qnn" not in profs
+
+    priv_key = tmp_path / "ming_ed25519.pem"
+    pub_key = tmp_path / "ming_ed25519.pub"
+    subprocess.run(
+        [
+            sys.executable,
+            str(MOD.REPO_ROOT / "scripts" / "bbpack.py"),
+            "keygen",
+            "--private-key",
+            str(priv_key),
+            "--public-key-out",
+            str(pub_key),
+        ],
+        check=True,
+    )
+    pub_hex = pub_key.read_text(encoding="utf-8").strip()
+
+    fp = "1a2af02c09f2b35b24005d87a872ce36"
+    qtts_path = tmp_path / "ming.qtts"
+    _make_fake_qtts(qtts_path, fp, encoder_stripped=True, arch="ming_dense")
+
+    args = MOD.parse_args(
+        [
+            "--profile",
+            "ming-npu-v79",
+            "--mode",
+            "bbpack",
+            "--no-local-config",
+            "--model",
+            str(qtts_path),
+            "--bbpack-signing-key",
+            str(priv_key),
+            "--out-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    plan = MOD.resolve_plan(args)
+    assert plan.profile_id == "ming-npu-v79"
+    assert plan.model_id == "ming_dense"
+    assert plan.model_asset_name == "ming.qtts"
+    assert plan.require_voice_cloning is False
+    assert plan.slim_npu is False
+    assert plan.hexagon_arch == "v79"
+    assert len(plan.subgraphs) == 14
+    assert {"ming.dit", "ming.feedback", "ming.wave0", "ming.wave5", "ming.prefill0", "ming.prefill5"} <= set(plan.subgraphs)
+
+    accel_dir = tmp_path / "accel_bundle"
+    accel_dir.mkdir()
+    subgraphs_meta = {}
+    for sg in plan.subgraphs:
+        fname = f"{sg}.ctx.onnx"
+        payload = f"MINI_CTX_{sg}".encode("utf-8")
+        (accel_dir / fname).write_bytes(payload)
+        subgraphs_meta[sg] = {
+            "onnx_ir_version": 10,
+            "qnn_sdk_version": "2.48.40",
+            "files": {fname: hashlib.sha256(payload).hexdigest()},
+        }
+    (accel_dir / "accel_bundle_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_abi": 3,
+                "backend_id": "qnn",
+                "target_tag": "qnn:v79",
+                "model_fp": fp,
+                "subgraphs": subgraphs_meta,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_bbpack = tmp_path / "out" / "bellbird-ming-v79.bbpack"
+    res = MOD.build_bbpack_archive(
+        pack_id=plan.package_name,
+        model_id=plan.model_id,
+        pack_version=plan.version_tag,
+        target_arch=plan.hexagon_arch,
+        min_app_version_code=plan.min_app_version_code,
+        out_bbpack=out_bbpack,
+        model_qtts=qtts_path,
+        model_asset_name=plan.model_asset_name,
+        accel_backend=plan.accel_backend,
+        accel_bundle_dir=accel_dir,
+        qnn_sdk_version="2.48.40",
+        signing_key=priv_key,
+    )
+    assert res["signed"] is True
+    assert res["model_id"] == "ming_dense"
+    assert res["file_count"] == 16
+    verified = bbpack_mod.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
+    assert verified["ok"] is True
+    assert verified["signatureVerified"] is True
+    assert verified["modelId"] == "ming_dense"
+    assert verified["modelFile"] == "ming.qtts"
+
