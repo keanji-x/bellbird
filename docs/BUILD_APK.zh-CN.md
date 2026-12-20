@@ -103,9 +103,9 @@ python3 scripts/build-apk.py \
 
 | 轨道 | 产物命名规范（`--release-naming`） | 典型体积 | 权限与安全门禁 | 作用 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Detect（硬件检测）** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` 权限、16 KB 对齐、正式签名 | 安装前识别 SoC / `soc_id` 与 Hexagon 档位（`v73`/`v75`/`v79`/`v81`；标记 `v69` 与非高通芯片） |
+| **1. Detect（硬件检测）** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` 权限、16 KB 对齐、已签名（正式发布需配置 `tools/detect-app/android/key.properties` 正式签名） | 安装前识别 SoC / `soc_id` 与 Hexagon 档位（`v73`/`v75`/`v79`/`v81`；标记 `v69` 与非高通芯片） |
 | **2. Core（高通主程序）** | `bellbird-<ver>-qcom-arm64.apk` | `~35–65 MB` | 禁 `QUERY_ALL_PACKAGES`（`INTERNET` 仅用于拉取 `models.json` 与下载 `.bbpack`，推理 100% 离线、零遥测）、零 `.qtts` / 零 `.ctx.onnx`、16 KB 对齐、正式签名 | 高通全系唯一主应用，内置 ABI v3 `libvoice_plugin_qnn.so` 与多代 Hexagon Stub/Skel 运行时 |
-| **3. `.bbpack`（签名模型归档）** | `bellbird-<model>-<arch>.bbpack` / `bellbird-model-<ver>-<chip>-<arch>.bbpack` | 按模型 / 芯片档位 | Ed25519 签名 `pack_manifest.json` + 逐文件 SHA-256、`.qtts` `ZIP_STORED` | 纯数据 `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json`，应用内直下（ModelScope / HF）或本地文件夹导入 |
+| **3. `.bbpack`（签名模型归档）** | `bellbird-model-<ver>-<release_slug>.bbpack`（由 `build-apk.py --release-naming` 产出；`models.json` 可登记镜像仓内实际文件名如 `bellbird-voxcpm2-v79.bbpack`） | 按模型 / 芯片档位 | Ed25519 签名 `pack_manifest.json` + 逐文件 SHA-256、`.qtts` `ZIP_STORED` | 纯数据 `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json`，应用内直下（ModelScope / HF）或本地文件夹导入 |
 
 > **硬件支持范围与平台规划**：
 > - **正式支持（原生 `W4A16`）**：`v81`（骁龙 8 Elite Gen 5）、`v79`（骁龙 8 至尊版）、`v75`（骁龙 8 Gen 3）、`v73`（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 为 `detect_only`，待实机验证 `soc_id`）。
@@ -115,6 +115,7 @@ python3 scripts/build-apk.py \
 ### 轨道 1：构建硬件检测工具 `Bellbird-Detect.apk`
 
 ```bash
+# 本地构建默认使用 debug 签名；正式发版前请配置 tools/detect-app/android/key.properties 并用 apksigner 复核正式证书
 ./tools/detect-app/build.sh
 ```
 
@@ -187,17 +188,18 @@ python3 scripts/build-apk.py \
   --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 
-# 自定义芯片 slug 覆盖（例如骁龙 8 Gen 2 / v73）
+# VoxCPM2 2.0B（骁龙 8 Elite Gen 5 / v81）
 python3 scripts/build-apk.py \
-  --profile voxcpm2-npu-v75 \
+  --profile voxcpm2-npu-v81 \
   --mode bbpack \
   --release-naming \
-  --release-slug sd8gen2-v73 \
   --version v4 \
   --min-app-version-code 40001 \
   --bbpack-signing-key /path/to/ed25519_private.pem \
   --auto-cap-ir
 ```
+
+> **新增芯片档位（如 `v73` / 骁龙 8 Gen 2）**：需新建独立 profile（如 `build/profiles/voxcpm2-npu-v73.toml`），显式设置 `target_arch = "v73"` 并指向 `v73` 编译图；切勿借用 `v75` profile 仅改 `--release-slug`，否则 `pack_manifest.json` 仍会写入 `v75` 导致 `v73` 设备拒绝安装。
 
 > **规范命名参数说明**：
 > - `--release-naming`：启用小写连字符资产命名（`voxcpm2-core-qcom` 默认开启，Core 产出 `bellbird-<ver>-qcom-arm64.apk`，`.bbpack` 产出 `bellbird-model-<ver>-<release_slug>.bbpack`）；

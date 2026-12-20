@@ -33,7 +33,7 @@ Users follow one path: **install 1 Qualcomm multi-arch Core APK → open Bellbir
 - `vM.m.p-rc.N` (`1 <= N <= 98`) → `M * 1_000_000 + m * 10_000 + p * 100 + N` (e.g. `v0.4.0-rc.1` → `40001`)
 - `vM.m.p` → `M * 1_000_000 + m * 10_000 + p * 100 + 99` (e.g. `v0.4.0` → `40099`)
 
-Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value is derived automatically. For `v0.4.0+` Core entries in `build/release-manifest.json`, `version_code` is mandatory and must match the derived value. `--doctor` and `release_catalog.py` reject non-monotonic tags or version codes.
+Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value is derived automatically. For `v0.4.0+` Core entries in `build/release-manifest.json`, `version_code` is mandatory and must match the derived value. `--doctor` verifies that the build's `versionCode` is at least `max(derived_vc, max_published_core_version_code)` from `build/release-manifest.json` (unless `--allow-downgrade` is passed), while `release_catalog.py` enforces exact `version_code` derivation and `preview > stable` monotonicity.
 
 ## Publishing workflow
 
@@ -42,11 +42,11 @@ Omit `--build-number` when calling `scripts/build-apk.py` so the canonical value
 1. Build `voxcpm2-core-qcom` from a recorded commit (see [BUILD_APK.md](BUILD_APK.md#track-2-build-the-qualcomm-multi-arch-core-apk-voxcpm2-core-qcom)).
 2. Verify release gates in `build-receipt.json`: 16 KB alignment (`zipalign -P 16`), release signature (non-debug), zero `QUERY_ALL_PACKAGES`, zero `.qtts` / `.ctx.onnx`, all expected multi-arch Hexagon Stub/Skel pairs present, and exact `versionCode`.
 3. Test fresh install, upgrade preserving existing voices, offline playback, in-app `.bbpack` download/import, and the [non-CPU verification procedure](AI_ONBOARDING.md) on target hardware.
-4. Create a draft GitHub Release containing only `bellbird-<ver>-qcom-arm64.apk` and `SHA256SUMS.txt` (or `Bellbird-Detect.apk` and `Bellbird-Detect.apk.sha256` for Detect). Keep `-rc.N` builds as prereleases and set **Latest** only for stable Core releases. Never overwrite an existing asset in place.
+4. Create a draft GitHub Release containing only `bellbird-<ver>-qcom-arm64.apk` and `SHA256SUMS.txt` (or `Bellbird-Detect.apk` and `Bellbird-Detect.apk.sha256` for Detect). Compare the uploaded files and `SHA256SUMS.txt` contents against your local signed artifacts, then **publish** the release (mark `-rc.N` builds as prereleases; set **Latest** only for stable Core releases) before running `--refresh`, because `--refresh` intentionally rejects draft releases. Never overwrite an existing asset in place.
 
 ### 2. Build, sign, and publish `.bbpack` models + `models.json`
 
-1. Package and Ed25519-sign each target archive with `scripts/build-apk.py --mode bbpack --release-naming --bbpack-signing-key <key.pem>` (VoxCPM2 2.0B, Ming 3.0 TTS 0.5B). Verify signatures, per-file SHA-256, and `ZIP_STORED` `.qtts`.
+1. Package and Ed25519-sign each target archive with `scripts/build-apk.py --profile <profile-id> --mode bbpack --release-naming --bbpack-signing-key <key.pem>` (for example `voxcpm2-npu-v79`, `voxcpm2-npu-v75`, `voxcpm2-npu-v81`, `ming-npu-v79`). Verify signatures, per-file SHA-256, and `ZIP_STORED` `.qtts`.
 2. Upload `.bbpack` files to both [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird) and [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird).
 3. Update **`site/models.json`** and copy it byte-identically to **`app/assets/models.json`** with exact `fileName`, `sizeBytes`, lowercase 64-hex `sha256`, `minAppVersionCode`, `cnPath`, and `intlUrl`. Upload the same `models.json` to both mirrors.
 
@@ -71,7 +71,7 @@ pytest -q scripts/test_release_catalog.py
 python3 scripts/release_catalog.py --refresh --check
 ```
 
-`--refresh` verifies public GitHub Release metadata, asset sizes, SHA-256 digests, and checksum files (it cannot verify APK signatures or real-device NPU behavior). Offline CI runs `release_catalog.py --check` to verify `README.md`, `README.zh-CN.md`, `site/releases.js`, and both `models.json` copies.
+`--refresh` reads published (non-draft) GitHub Release metadata, updates APK sizes/digests from the GitHub API, and checks that `SHA256SUMS.txt` (or `Bellbird-Detect.apk.sha256`) exists on the release. It does **not** verify checksum file contents, APK signatures, or real-device NPU behavior — compare those locally against the signed build artifacts before publishing. Offline CI runs `release_catalog.py --check` to verify `README.md`, `README.zh-CN.md`, `site/releases.js`, and both `models.json` copies.
 
 Use a clean `--notes-dir` on each review. After approval, patch only the intended release ID's title and body (this step does not alter assets, tags, prerelease flags, or Latest):
 
