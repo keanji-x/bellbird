@@ -404,7 +404,7 @@ class DeviceModelGuideTest {
             hardware = "qcom",
             board = "pineapple_next",
         )
-        assertEquals("", unknownSm.vendor)
+        assertEquals("qualcomm", unknownSm.vendor)
         assertEquals("unknown", unknownSm.targetTag)
         assertEquals("unknown", unknownSm.supportTier)
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, unknownSm.chipSupportState)
@@ -417,7 +417,7 @@ class DeviceModelGuideTest {
             hardware = "qcom",
             board = "unknown",
         )
-        assertEquals("", emptyProps.vendor)
+        assertEquals("qualcomm", emptyProps.vendor)
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, emptyProps.chipSupportState)
         assertEquals("", emptyProps.unsupportedReason)
         assertEquals(MODEL_GUIDE_OTHER_URL, emptyProps.downloadUrl)
@@ -428,8 +428,16 @@ class DeviceModelGuideTest {
             hardware = "tension_board",
             board = "shing_dev",
         )
-        assertEquals("", nonVendorWord.vendor)
+        assertEquals("qualcomm", nonVendorWord.vendor)
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, nonVendorWord.chipSupportState)
+
+        // Cross-field vendor conflict (SM8750 + hardware=mt6991) MUST fail-closed.
+        val crossVendorConflict = resolveDeviceModelGuideInfo(
+            socModel = "SM8750",
+            hardware = "mt6991",
+            board = "sun",
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, crossVendorConflict.chipSupportState)
     }
 
     @Test

@@ -143,7 +143,9 @@ class DeviceModelGuideInfo {
   static final RegExp _macAddressLikeRe = RegExp(
     r'(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}',
   );
-  static final RegExp _longDigitOrHexIdRe = RegExp(r'\b[0-9A-Fa-f]{12,}\b');
+  static final RegExp _longDigitOrHexIdRe = RegExp(
+    r'[0-9]{10,}|[0-9A-Fa-f]{12,}',
+  );
   static final RegExp _multiSpaceRe = RegExp(r'\s+');
 
   /// Sanitizes an arbitrary ROM hardware property before display or clipboard

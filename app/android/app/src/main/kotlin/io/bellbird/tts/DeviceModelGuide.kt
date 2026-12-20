@@ -442,6 +442,29 @@ internal fun resolveDeviceModelGuideInfo(
     val isKnownNonQcom = (tokenMatch != null && tokenMatch.first.vendor != "qualcomm") ||
         nonQcomRuleFromPrimary != null
 
+    // Cross-field vendor conflict (e.g. SM8750 + hardware=mt6991): fail-closed to needs_adaptation,
+    // never authorize download when primary vendor signals contradict each other.
+    if (tokenMatch != null && tokenMatch.first.vendor == "qualcomm" && nonQcomRuleFromPrimary != null) {
+        return DeviceModelGuideInfo(
+            socModel = cleanSocModel,
+            hardware = cleanHardware,
+            board = cleanBoard,
+            displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
+            chipNameZh = "",
+            chipNameEn = "",
+            vendor = "",
+            targetTag = "unknown",
+            hexagonArch = "",
+            supportTier = "unknown",
+            chipSupportState = CHIP_SUPPORT_NEEDS_ADAPTATION,
+            unsupportedReason = "",
+            recommendedPackFilename = "",
+            downloadUrl = MODEL_GUIDE_OTHER_URL,
+            installedPackCount = installedPackCount,
+            engineReady = engineReady,
+        )
+    }
+
     // Mirror Rust HAL (`crates/voice-hal/src/soc_registry.rs`): only consult Qualcomm sysfs
     // `soc_id` when not contradicted by a known non-Qualcomm token or primary vendor signal.
     val sysfsMatch = if (!isKnownNonQcom) matchSocBySysfsId(sysfsSocId) else null

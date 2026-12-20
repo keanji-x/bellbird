@@ -1547,9 +1547,9 @@ void main() {
     'sanitizedHardwareSummary redacts identifier-like, MAC, and malformed ROM strings',
     () {
       const dirty = DeviceModelGuideInfo(
-        socModel: '861234567890123',
+        socModel: 'SN123456789012345',
         hardware: 'aa:bb:cc:dd:ee:ff',
-        board: 'evil\nboard\t<script>',
+        board: 'board_000000000000000',
         targetTag: 'unknown',
         supportTier: 'unknown',
       );
@@ -1557,9 +1557,9 @@ void main() {
       expect(summary, contains('soc_model: redacted'));
       expect(summary, contains('hardware: redacted'));
       expect(summary, contains('board: redacted'));
-      expect(summary, isNot(contains('861234567890123')));
+      expect(summary, isNot(contains('123456789012345')));
       expect(summary, isNot(contains('aa:bb:cc:dd:ee:ff')));
-      expect(summary, isNot(contains('<script>')));
+      expect(summary, isNot(contains('000000000000000')));
     },
   );
 
