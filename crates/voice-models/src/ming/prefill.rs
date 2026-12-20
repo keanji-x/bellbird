@@ -1,5 +1,6 @@
 //! Optional fixed-size causal prompt prefill. Only real positions enter the CPU cache.
 use super::*;
+use std::{collections::HashMap, sync::Mutex};
 use voice_nn::KvCache;
 use voice_runtime::accel::read_bundle_manifest_subgraphs;
 
@@ -12,7 +13,7 @@ const WIDTH: usize = 896;
 
 pub(super) struct Prefill {
     graphs: Vec<Arc<dyn CompiledSubgraph>>,
-    prefix: std::sync::OnceLock<Vec<f32>>,
+    prefixes: Mutex<HashMap<String, Arc<Vec<f32>>>>,
 }
 
 fn prefix_rows(cache: &KvCache) -> Vec<f32> {
@@ -77,18 +78,23 @@ impl Prefill {
         }
         Ok(Some(Self {
             graphs,
-            prefix: Default::default(),
+            prefixes: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn cached_prefix_bytes(&self) -> u64 {
-        self.prefix
-            .get()
-            .map_or(0, |v| (v.len() * std::mem::size_of::<f32>()) as u64)
+        self.prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|v| (v.len() * std::mem::size_of::<f32>()) as u64)
+            .sum()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
+        voice_id: &str,
         prompt: &[Hidden],
         lm: &super::backbone::Backbone<'_>,
         cpu: &voice_nn::CpuBackend<'_>,
@@ -96,19 +102,33 @@ impl Prefill {
         hint: PerfHint,
         cancel: &CancelToken,
     ) -> Result<Hidden, TtsError> {
-        if lm.prefix_len() < P || prompt.len() <= P {
+        if lm.prefix_len_for(voice_id)? < P || prompt.len() <= P {
             return Err(TtsError::InvalidModel("incompatible prefill prefix".into()));
         }
-        state.cache.reset();
-        if self.prefix.get().is_none() {
-            lm.prefill_batch(cpu, state, &prompt[..P], cancel)?;
-            let rows = prefix_rows(&state.cache);
-            if !rows.iter().all(|v| v.is_finite()) {
-                return Err(TtsError::Internal("non-finite Ming prefix KV".into()));
+        let cached = self
+            .prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(voice_id)
+            .cloned();
+        let prefix = match cached {
+            Some(p) => p,
+            None => {
+                state.cache.reset();
+                lm.prefill_batch(cpu, state, &prompt[..P], cancel)?;
+                let rows = prefix_rows(&state.cache);
+                if !rows.iter().all(|v| v.is_finite()) {
+                    return Err(TtsError::Internal("non-finite Ming prefix KV".into()));
+                }
+                let arc = Arc::new(rows);
+                self.prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(voice_id.to_string())
+                    .or_insert_with(|| Arc::clone(&arc))
+                    .clone()
             }
-            let _ = self.prefix.set(rows);
-        }
-        let prefix = self.prefix.get().expect("initialized above");
+        };
         let prompt = &prompt[P..];
         let n = prompt.len().min(S);
         let pad_tok = prompt[n - 1];

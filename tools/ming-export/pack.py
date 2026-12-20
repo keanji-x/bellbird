@@ -1,7 +1,10 @@
-"""Package the Ming dense checkpoint with its upstream IP prompt contract."""
+"""Self-contained QTTS packer for Ming 3.0 TTS 0.5B dense (single or multi built-in IP voices)."""
+
+from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -14,45 +17,158 @@ from qtts_packer.format import (
 from qtts_packer.packer import encode_tensor_payload
 from qtts_packer.safetensors_io import iter_safetensors_file
 from qtts_packer.vocab_prune import PrunedVocab
-from tokenizers import Tokenizer
+
+DEFAULT_SEED = 1234
+SPECIAL_TOKENS = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|vision_start|>",
+    "<|vision_pad|>",
+    "<|vision_end|>",
+    "<audio>",
+)
 
 
-def prompt(root):
-    import prompt_contract
-    import tts_tasks
+@dataclass(frozen=True)
+class VoiceSpec:
+    voice_id: str
+    display_name: str
+    ip_name: str
+    language_tag: str = "zh-CN"
+    preview_text: str = "你好，欢迎来到青石镇。"
 
-    tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
 
-    class Adapter:
-        def encode(self, value, add_special_tokens=False):
-            return tokenizer.encode(value, add_special_tokens=add_special_tokens).ids
+DEFAULT_VOICES = (VoiceSpec("lingxiaorou", "灵小柔", "灵小柔"),)
 
-        def convert_tokens_to_ids(self, value):
-            return tokenizer.token_to_id(value)
 
-    tok = Adapter()
-    prompt_contract.validate_tokenizer(tok, "dense")
-    marker = "独立测试文本"
-    ids, slots, _ = prompt_contract.build_input_ids(
-        tok,
-        "dense",
-        tts_tasks.build_tts_prompt("zh"),
-        marker,
-        num_speakers=1,
-        instruction=tts_tasks.build_task_instruction("IP", ip="灵小柔"),
+def parse_voice_spec(raw: str) -> VoiceSpec:
+    """Parse `voice_id:display_name[:ip_name]` into a validated VoiceSpec."""
+    parts = [p.strip() for p in raw.split(":")]
+    if len(parts) not in (2, 3) or any(not p for p in parts):
+        raise ValueError(
+            f"invalid --voice {raw!r}; expected 'voice_id:display_name' or 'voice_id:display_name:ip_name'"
+        )
+    voice_id, display_name = parts[0], parts[1]
+    ip_name = parts[2] if len(parts) == 3 else display_name
+    return VoiceSpec(voice_id=voice_id, display_name=display_name, ip_name=ip_name)
+
+
+def build_ip_prompt(tokenizer, ip_name: str, *, language: str = "Chinese") -> dict:
+    """Build the upstream Ming 3.0 TTS 0.5B dense IP prompt token IDs without external repos.
+
+    Expects a tokenizer exposing `encode(text, add_special_tokens=False)` (returning an object
+    with `.ids` or a `list[int]`) and `token_to_id(token) -> int | None`.
+    """
+    if not ip_name or not ip_name.strip():
+        raise ValueError("ip_name must be non-empty")
+    specials = {}
+    for tok in SPECIAL_TOKENS:
+        tid = tokenizer.token_to_id(tok)
+        if tid is None:
+            raise ValueError(f"Ming tokenizer missing required special token: {tok}")
+        specials[tok] = int(tid)
+
+    def enc(text: str) -> list[int]:
+        out = tokenizer.encode(text, add_special_tokens=False)
+        ids = out.ids if hasattr(out, "ids") else out
+        return [int(i) for i in ids]
+
+    prefix = [
+        specials["<|im_start|>"],
+        *enc("system\nYou are a helpful assistant."),
+        specials["<|im_end|>"],
+        *enc("\n"),
+        specials["<|im_start|>"],
+        *enc(
+            "user\nPlease generate speech based on the following description.\n"
+            f"Target language: {language}.\n"
+            "  speaker_1:"
+        ),
+        specials["<|vision_start|>"],
+        specials["<|vision_pad|>"],
+        specials["<|vision_end|>"],
+        *enc("\n Text input:\n"),
+    ]
+    pad_slots = [i for i, tid in enumerate(prefix) if tid == specials["<|vision_pad|>"]]
+    if len(pad_slots) != 1:
+        raise ValueError("expected exactly one <|vision_pad|> slot in Ming prompt prefix")
+
+    instruction = json.dumps(
+        {
+            "audio_sequence": [
+                {
+                    "序号": 1,
+                    "说话人": "speaker_1",
+                    "方言": None,
+                    "风格": None,
+                    "语速": None,
+                    "基频": None,
+                    "音量": None,
+                    "情感": None,
+                    "BGM": {
+                        "Genre": None,
+                        "Mood": None,
+                        "Instrument": None,
+                        "Theme": None,
+                        "ENV": None,
+                        "SNR": None,
+                    },
+                    "IP": ip_name,
+                }
+            ]
+        },
+        ensure_ascii=False,
     )
-    body = tok.encode(marker)
-    matches = [i for i in range(len(ids)) if ids[i : i + len(body)] == body]
-    if len(matches) != 1 or len(slots) != 1 or slots[0] >= matches[0]:
-        raise ValueError("unexpected dense IP prompt layout")
+    suffix = [
+        specials["<|im_end|>"],
+        *enc("\n"),
+        specials["<|im_start|>"],
+        *enc(f"assistant\n{instruction}"),
+        specials["<|im_end|>"],
+        specials["<audio>"],
+    ]
     return {
-        "prefix": ids[: matches[0]],
-        "suffix": ids[matches[0] + len(body) :],
-        "speaker_pad": slots[0],
+        "prefix": prefix,
+        "suffix": suffix,
+        "speaker_pad": pad_slots[0],
     }
 
 
-def pack(root, output):
+def build_model_config(
+    tokenizer,
+    voices: tuple[VoiceSpec, ...],
+    *,
+    seed: int = DEFAULT_SEED,
+    language: str = "Chinese",
+) -> dict:
+    if not voices:
+        raise ValueError("at least one voice is required")
+    seen: set[str] = set()
+    for v in voices:
+        if v.voice_id in seen:
+            raise ValueError(f"duplicate voice_id: {v.voice_id!r}")
+        seen.add(v.voice_id)
+    if len(voices) == 1 and seed == DEFAULT_SEED:
+        # Preserve legacy single-voice flat format for byte-exact backward compatibility.
+        return build_ip_prompt(tokenizer, voices[0].ip_name, language=language)
+    return {
+        "seed": int(seed),
+        "prompts": {
+            v.voice_id: build_ip_prompt(tokenizer, v.ip_name, language=language)
+            for v in voices
+        },
+    }
+
+
+def pack(
+    root: Path,
+    output: Path,
+    *,
+    voices: tuple[VoiceSpec, ...] = DEFAULT_VOICES,
+    seed: int = DEFAULT_SEED,
+) -> bytes:
+    from tokenizers import Tokenizer
+
     cfg = json.loads((root / "config.json").read_text())["llm_config"]
     expected = {
         "hidden_size": 896,
@@ -65,20 +181,22 @@ def pack(root, output):
     }
     if any(cfg[k] != v for k, v in expected.items()):
         raise ValueError("only the 0.5B dense architecture is supported")
+    tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
     metadata = {
         "model_arch": "ming_dense",
         "model_id": "ming-3.0-tts-0.5b",
         "preset": "ming_dense",
         "sample_rate": 44100,
         "frame_rate_hz": 12.5,
-        "model_config": prompt(root),
+        "model_config": build_model_config(tokenizer, voices, seed=seed),
         "voices": [
             {
-                "voice_id": "lingxiaorou",
-                "display_name": "灵小柔",
-                "language_tag": "zh-CN",
-                "preview_text": "你好，欢迎来到青石镇。",
+                "voice_id": v.voice_id,
+                "display_name": v.display_name,
+                "language_tag": v.language_tag,
+                "preview_text": v.preview_text,
             }
+            for v in voices
         ],
     }
     vocab = PrunedVocab(
@@ -137,5 +255,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--voice",
+        action="append",
+        default=[],
+        help="Built-in IP voice spec 'voice_id:display_name[:ip_name]' (repeatable; defaults to lingxiaorou:灵小柔)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Default RNG seed recorded in model_config (default: 1234)",
+    )
     args = parser.parse_args()
-    print(pack(args.root, args.output).hex())
+    voice_specs = (
+        tuple(parse_voice_spec(v) for v in args.voice) if args.voice else DEFAULT_VOICES
+    )
+    print(pack(args.root, args.output, voices=voice_specs, seed=args.seed).hex())
