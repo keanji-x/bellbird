@@ -58,6 +58,7 @@ pub enum OutputMode {
 /// Mock is deliberately excluded from package dispatch, even in all-feature builds.
 pub fn packaged_tts(output: OutputMode) -> impl Iterator<Item = TtsRegistration> {
     [
+        TtsRegistration::new(crate::ming::MingFactory(output)),
         TtsRegistration::new(match output {
             OutputMode::Contract => VoxCpmModelFactory::contract(),
             OutputMode::Native => VoxCpmModelFactory::native(),
@@ -75,6 +76,7 @@ mod tests {
     fn output_modes_share_the_same_package_dispatch() {
         for mode in [OutputMode::Native, OutputMode::Contract] {
             for arch in [
+                "ming_dense",
                 "voxcpm2",
                 "voxcpm15",
                 "mock",
@@ -86,7 +88,7 @@ mod tests {
                     .count();
                 assert_eq!(
                     count,
-                    usize::from(matches!(arch, "voxcpm2" | "voxcpm15"))
+                    usize::from(matches!(arch, "ming_dense" | "voxcpm2" | "voxcpm15"))
                 );
             }
         }

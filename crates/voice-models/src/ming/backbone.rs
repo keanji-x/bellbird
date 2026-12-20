@@ -130,7 +130,7 @@ impl<'a> Backbone<'a> {
     }
 
     /// Approximate resident CPU heap bytes owned by the backbone (scales, norms, biases, stop head).
-    pub fn heap_bytes(&self) -> u64 {
+    pub(super) fn heap_bytes(&self) -> u64 {
         let f32_bytes = std::mem::size_of::<f32>() as u64;
         let per_layer_f32: u64 = self
             .layers
@@ -149,7 +149,7 @@ impl<'a> Backbone<'a> {
     }
 
     /// Prefix and speaker slot are immutable for this package's single IP voice.
-    pub fn prefix_len(&self) -> usize {
+    pub(super) fn prefix_len(&self) -> usize {
         self.prompt.prefix.len()
     }
 
