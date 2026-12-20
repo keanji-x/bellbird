@@ -1,0 +1,310 @@
+package io.bellbird.tts
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Validates and atomically imports local `.qtts` models into app-private `filesDir/models/`
+ * using zero-permission SAF `ACTION_OPEN_DOCUMENT_TREE`.
+ */
+internal object LocalModelImporter {
+    private const val MAGIC_LEN = 8
+    private const val BUFFER_BYTES = 64 * 1024
+    private const val IMPORT_TMP_SUFFIX = ".import.tmp"
+    private val QTTS_MAGIC_BYTES = "QTTS0001".toByteArray(Charsets.US_ASCII)
+    private val importInProgress = AtomicBoolean(false)
+
+    fun hasQttsMagic(header: ByteArray, length: Int = header.size): Boolean {
+        if (length < MAGIC_LEN || header.size < MAGIC_LEN) return false
+        for (i in 0 until MAGIC_LEN) {
+            if (header[i] != QTTS_MAGIC_BYTES[i]) return false
+        }
+        return true
+    }
+
+    /**
+     * Checks that [dir] (and every ancestor strictly below [boundaryDir], if supplied) is not a
+     * symbolic link. Returns `true` when any checked path component is a symlink.
+     */
+    fun hasSymlinkInChain(dir: File, boundaryDir: File? = null): Boolean {
+        var current: File? = dir.absoluteFile
+        val stopAt = boundaryDir?.absoluteFile
+        while (current != null) {
+            if (try { Files.isSymbolicLink(current.toPath()) } catch (_: Exception) { true }) {
+                return true
+            }
+            if (stopAt != null && current == stopAt) {
+                return false
+            }
+            current = current.parentFile
+            if (stopAt == null) break
+        }
+        return false
+    }
+
+    fun isSafeTargetFile(modelsDir: File, fileName: String, boundaryDir: File? = null): Boolean {
+        if (hasSymlinkInChain(modelsDir, boundaryDir)) return false
+        val candidate = File(modelsDir, fileName)
+        if (try { Files.isSymbolicLink(candidate.toPath()) } catch (_: Exception) { true }) {
+            return false
+        }
+        return try {
+            candidate.canonicalFile.parentFile == modelsDir.canonicalFile
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    fun isValidInstalledModelFile(
+        modelsDir: File,
+        fileName: String,
+        boundaryDir: File? = null,
+    ): String? {
+        if (!isSafeModelFilename(fileName) || !fileName.endsWith(".qtts", ignoreCase = true)) {
+            return "INVALID_FILENAME"
+        }
+        if (hasSymlinkInChain(modelsDir, boundaryDir)) return "SYMLINK_REJECTED"
+        if (!modelsDir.isDirectory) return "NOT_FOUND"
+        val target = File(modelsDir, fileName)
+        if (try { Files.isSymbolicLink(target.toPath()) } catch (_: Exception) { true }) {
+            return "SYMLINK_REJECTED"
+        }
+        if (!isSafeTargetFile(modelsDir, fileName, boundaryDir)) return "SYMLINK_REJECTED"
+        return if (target.isFile) null else "NOT_FOUND"
+    }
+
+    /**
+     * Strictly atomic replacement within the same directory. Never falls back to a non-atomic
+     * copy or move when `ATOMIC_MOVE` is unsupported.
+     */
+    fun atomicReplace(source: File, target: File): Boolean = try {
+        Files.move(
+            source.toPath(),
+            target.toPath(),
+            StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+        true
+    } catch (_: AtomicMoveNotSupportedException) {
+        false
+    } catch (_: IOException) {
+        false
+    }
+
+    fun safeDeleteIfNotSymlink(file: File, modelsDir: File? = null, boundaryDir: File? = null) {
+        try {
+            if (modelsDir != null && hasSymlinkInChain(modelsDir, boundaryDir)) return
+            if (!Files.isSymbolicLink(file.toPath()) && file.exists()) {
+                file.delete()
+            }
+        } catch (_: Exception) {
+            // Best-effort cleanup.
+        }
+    }
+
+    fun importStream(
+        input: InputStream,
+        rawFileName: String,
+        modelsDir: File,
+        boundaryDir: File? = null,
+        onTempFileCreated: ((File) -> Unit)? = null,
+    ): Map<String, Any?> {
+        if (!isSafeModelFilename(rawFileName) || !rawFileName.endsWith(".qtts", ignoreCase = true)) {
+            return mapOf("ok" to false, "errorCode" to "INVALID_FILENAME")
+        }
+        if (!importInProgress.compareAndSet(false, true)) {
+            return mapOf("ok" to false, "errorCode" to "BUSY")
+        }
+
+        var tmp: File? = null
+        var committed = false
+        return try {
+            if (hasSymlinkInChain(modelsDir, boundaryDir)) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            if (!modelsDir.exists() && !modelsDir.mkdirs()) {
+                return mapOf("ok" to false, "errorCode" to "IO_ERROR")
+            }
+            if (!modelsDir.isDirectory || hasSymlinkInChain(modelsDir, boundaryDir)) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            if (!isSafeTargetFile(modelsDir, rawFileName, boundaryDir)) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+
+            val target = File(modelsDir, rawFileName)
+            val header = ByteArray(MAGIC_LEN)
+            var headerRead = 0
+            while (headerRead < MAGIC_LEN) {
+                val n = input.read(header, headerRead, MAGIC_LEN - headerRead)
+                if (n <= 0) break
+                headerRead += n
+            }
+            if (!hasQttsMagic(header, headerRead)) {
+                return mapOf("ok" to false, "errorCode" to "BAD_MAGIC")
+            }
+
+            val createdTmp = File.createTempFile("${rawFileName}.", IMPORT_TMP_SUFFIX, modelsDir)
+            tmp = createdTmp
+            onTempFileCreated?.invoke(createdTmp)
+            if (Files.isSymbolicLink(createdTmp.toPath()) ||
+                createdTmp.canonicalFile.parentFile != modelsDir.canonicalFile
+            ) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+
+            FileOutputStream(createdTmp).use { out ->
+                out.write(header, 0, headerRead)
+                val buf = ByteArray(BUFFER_BYTES)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                }
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+
+            if (hasSymlinkInChain(modelsDir, boundaryDir) || Files.isSymbolicLink(target.toPath())) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            if (!atomicReplace(createdTmp, target)) {
+                return mapOf("ok" to false, "errorCode" to "ATOMIC_MOVE_FAILED")
+            }
+            committed = true
+            mapOf(
+                "ok" to true,
+                "fileName" to rawFileName,
+                "sizeBytes" to target.length(),
+                "errorCode" to null,
+            )
+        } catch (_: IOException) {
+            mapOf("ok" to false, "errorCode" to "IO_ERROR")
+        } catch (_: SecurityException) {
+            mapOf("ok" to false, "errorCode" to "IO_ERROR")
+        } finally {
+            val activeTmp = tmp
+            if (!committed && activeTmp != null) {
+                safeDeleteIfNotSymlink(activeTmp, modelsDir, boundaryDir)
+            }
+            importInProgress.set(false)
+        }
+    }
+
+    fun listInstalledModels(modelsDir: File, boundaryDir: File? = null): List<Map<String, Any>> {
+        if (hasSymlinkInChain(modelsDir, boundaryDir) || !modelsDir.isDirectory) {
+            return emptyList()
+        }
+        val entries = modelsDir.listFiles() ?: return emptyList()
+        return entries
+            .filter { file ->
+                file.isFile &&
+                    !Files.isSymbolicLink(file.toPath()) &&
+                    file.name.endsWith(".qtts", ignoreCase = true) &&
+                    isSafeModelFilename(file.name)
+            }
+            .sortedBy { it.name }
+            .map { file ->
+                mapOf(
+                    "fileName" to file.name,
+                    "sizeBytes" to file.length(),
+                )
+            }
+    }
+
+    fun importFromTreeUri(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        modelsDir: File,
+        boundaryDir: File? = null,
+    ): Map<String, Any?> {
+        val importedFiles = mutableListOf<String>()
+        var lastError: String? = null
+        val childrenUri = try {
+            DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri),
+            )
+        } catch (_: Exception) {
+            return mapOf(
+                "ok" to false,
+                "importedFiles" to emptyList<String>(),
+                "errorCode" to "INVALID_URI",
+            )
+        }
+
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+
+        try {
+            val cursor = resolver.query(childrenUri, projection, null, null, null)
+                ?: return mapOf(
+                    "ok" to false,
+                    "importedFiles" to emptyList<String>(),
+                    "errorCode" to "READ_ERROR",
+                )
+            cursor.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (c.moveToNext()) {
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                    val displayName = if (nameIdx >= 0) c.getString(nameIdx) else null
+                    if (displayName == null || !displayName.endsWith(".qtts", ignoreCase = true)) {
+                        continue
+                    }
+                    val docId = if (idIdx >= 0) c.getString(idIdx) else null
+                    if (docId.isNullOrEmpty()) continue
+
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val stream = resolver.openInputStream(docUri)
+                    if (stream == null) {
+                        lastError = "READ_ERROR"
+                        continue
+                    }
+                    val res = stream.use { input ->
+                        importStream(input, displayName, modelsDir, boundaryDir = boundaryDir)
+                    }
+                    if (res["ok"] == true) {
+                        importedFiles.add(displayName)
+                    } else {
+                        lastError = res["errorCode"] as? String ?: "IO_ERROR"
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return mapOf(
+                "ok" to false,
+                "importedFiles" to importedFiles,
+                "errorCode" to "READ_ERROR",
+            )
+        }
+
+        return if (importedFiles.isNotEmpty()) {
+            mapOf(
+                "ok" to true,
+                "importedFiles" to importedFiles,
+                "errorCode" to null,
+            )
+        } else {
+            mapOf(
+                "ok" to false,
+                "importedFiles" to emptyList<String>(),
+                "errorCode" to (lastError ?: "NO_QTTS_FOUND"),
+            )
+        }
+    }
+}

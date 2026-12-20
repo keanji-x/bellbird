@@ -221,6 +221,29 @@ internal fun <P> prioritizeLastWinner(
 }
 
 /**
+ * When the user explicitly selected an installed local `.qtts` model in app-private storage,
+ * try that `PRIVATE_FILES_DIR` source first while keeping all remaining verified sources as
+ * ordered fallbacks.
+ */
+internal fun <P> prioritizeExplicitLocalModel(
+    sources: List<ModelSourceBundle<P>>,
+    preferredLocalModel: String?,
+): List<ModelSourceBundle<P>> {
+    val wanted = preferredLocalModel?.trim().orEmpty()
+    if (wanted.isEmpty() || sources.size <= 1) return sources
+    val idx = sources.indexOfFirst {
+        it.tier == ModelSourceTier.PRIVATE_FILES_DIR && it.modelNames.contains(wanted)
+    }
+    if (idx <= 0) return sources
+    val reordered = ArrayList<ModelSourceBundle<P>>(sources.size)
+    reordered.add(sources[idx])
+    for (i in sources.indices) {
+        if (i != idx) reordered.add(sources[i])
+    }
+    return reordered
+}
+
+/**
  * Production per-source model initialization coordinator called directly by
  * `EngineBridge.ensureInitialized`.
  *

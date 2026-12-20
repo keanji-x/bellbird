@@ -604,7 +604,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
     await _saveRepaintBoundary(tester, boundary, 'en/05_model_pack_guide.png');
 
     tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
@@ -637,7 +637,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
     await _saveRepaintBoundary(tester, boundary, '05_model_pack_guide_zh.png');
 
     // Narrow 320dp @ 1.35x text scale Voice Settings audit (EN & ZH).
@@ -828,7 +828,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
     await _saveRepaintBoundary(tester, boundary, 'es/05_model_pack_guide.png');
 
     // Narrow 320dp @ 1.35x text scale Spanish audit (Settings + Diagnostics + Model Pack).
@@ -936,7 +936,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await _saveRepaintBoundary(
       tester,

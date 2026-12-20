@@ -354,12 +354,9 @@ void main() {
       await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('missing_model_notice_bar')), findsOneWidget);
-      expect(find.textContaining('未找到内置模型文件（.qtts）'), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('play_pause_btn')));
-      await tester.pumpAndSettle();
-      expect(fake.lastPreviewText, isNull);
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      expect(find.text('选择模型'), findsOneWidget);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsNothing);
 
       fake.voices = FakeVoicePlatformBridge.sampleSpeakers();
@@ -367,7 +364,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('missing_model_notice_bar')), findsNothing);
+      expect(find.byKey(const Key('model_selection_page')), findsNothing);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsOneWidget);
       await tester.tap(find.byKey(const Key('play_pause_btn')));
       await tester.pump();

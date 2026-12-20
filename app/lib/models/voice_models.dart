@@ -535,6 +535,7 @@ class EngineStatus {
   const EngineStatus({
     required this.ready,
     this.modelName = '',
+    this.modelSourceKey = '',
     this.error,
     this.htpActive,
     this.supportsStyleControl = false,
@@ -543,6 +544,7 @@ class EngineStatus {
 
   final bool ready;
   final String modelName;
+  final String modelSourceKey;
   final String? error;
 
   // Unknown must never be presented as CPU.
@@ -555,6 +557,7 @@ class EngineStatus {
     return EngineStatus(
       ready: ready,
       modelName: modelName,
+      modelSourceKey: modelSourceKey,
       error: error,
       htpActive: active,
       supportsStyleControl: supportsStyleControl,
@@ -567,6 +570,7 @@ class EngineStatus {
       ready: map['ready'] == true,
       htpActive: map['htpActive'] as bool?,
       modelName: (map['modelName'] as String?) ?? '',
+      modelSourceKey: (map['modelSourceKey'] as String?) ?? '',
       error: map['error'] as String?,
       supportsStyleControl: map['supportsStyleControl'] == true,
       supportsVoiceCloning: map['supportsVoiceCloning'] == true,

@@ -5,4 +5,6 @@ abstract final class BellbirdChannels {
   static const String roleMedia = 'io.bellbird.tts/role_media';
   static const String voiceRecordingEvents =
       'io.bellbird.tts/voice_recording_events';
+  static const String modelDownloadEvents =
+      'io.bellbird.tts/model_download_events';
 }

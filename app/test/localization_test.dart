@@ -542,7 +542,7 @@ void main() {
       await tester.tap(find.text('Discard'));
       await tester.pumpAndSettle();
 
-      // 7. Missing model notice in English (even if native returns Chinese fallback text).
+      // 7. Missing model onboarding in English on narrow 320dp viewport.
       bridge.engineStatus = const EngineStatus(
         ready: false,
         error: '未找到模型文件（.qtts），请安装配套模型包或导入本地模型',
@@ -550,10 +550,8 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining('No built-in model (.qtts) found'),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      expect(find.text('Select Model'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -921,7 +919,7 @@ void main() {
       await tester.tap(find.text('Descartar'));
       await tester.pumpAndSettle();
 
-      // 7. Missing model notice in Spanish (even if native returns Chinese fallback text).
+      // 7. Missing model onboarding in Spanish on narrow 320dp viewport.
       bridge.engineStatus = const EngineStatus(
         ready: false,
         error: '未找到模型文件（.qtts），请安装配套模型包或导入本地模型',
@@ -929,10 +927,8 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining('No se encontró el modelo (.qtts)'),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      expect(find.text('Elegir modelo'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

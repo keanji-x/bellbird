@@ -47,6 +47,123 @@ class StartupSnapshot {
   }
 }
 
+/// Installed `.qtts` file reported from app-private `filesDir/models/`.
+class InstalledLocalModel {
+  const InstalledLocalModel({required this.fileName, required this.sizeBytes});
+
+  final String fileName;
+  final int sizeBytes;
+
+  factory InstalledLocalModel.fromMap(Map<dynamic, dynamic> map) =>
+      InstalledLocalModel(
+        fileName: (map['fileName'] as String?) ?? '',
+        sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// Result of an in-app `.qtts` download request.
+class ModelTransferResult {
+  const ModelTransferResult({
+    required this.ok,
+    this.code,
+    this.fileName,
+    this.initialized = false,
+  });
+
+  final bool ok;
+  final String? code;
+  final String? fileName;
+  final bool initialized;
+
+  factory ModelTransferResult.fromMap(Map<dynamic, dynamic> map) =>
+      ModelTransferResult(
+        ok: map['ok'] == true,
+        code: map['code'] as String?,
+        fileName: map['fileName'] as String?,
+        initialized: map['initialized'] == true,
+      );
+}
+
+/// Result of a SAF `ACTION_OPEN_DOCUMENT_TREE` local folder import.
+class ModelImportResult {
+  const ModelImportResult({
+    required this.ok,
+    this.code,
+    this.importedFiles = const [],
+    this.initialized = false,
+  });
+
+  final bool ok;
+  final String? code;
+  final List<String> importedFiles;
+  final bool initialized;
+
+  factory ModelImportResult.fromMap(Map<dynamic, dynamic> map) {
+    final rawFiles = map['importedFiles'];
+    final files = rawFiles is List
+        ? rawFiles.whereType<String>().toList(growable: false)
+        : const <String>[];
+    return ModelImportResult(
+      ok: map['ok'] == true,
+      code: map['code'] as String?,
+      importedFiles: files,
+      initialized: map['initialized'] == true,
+    );
+  }
+}
+
+/// Result of persisting/selecting an installed local `.qtts` model.
+class ModelSelectResult {
+  const ModelSelectResult({
+    required this.ok,
+    this.code,
+    this.selectedFileName,
+    this.initialized = false,
+    this.requiresRestart = false,
+  });
+
+  final bool ok;
+  final String? code;
+  final String? selectedFileName;
+  final bool initialized;
+  final bool requiresRestart;
+
+  factory ModelSelectResult.fromMap(Map<dynamic, dynamic> map) =>
+      ModelSelectResult(
+        ok: map['ok'] == true,
+        code: map['code'] as String?,
+        selectedFileName: map['selectedFileName'] as String?,
+        initialized: map['initialized'] == true,
+        requiresRestart: map['requiresRestart'] == true,
+      );
+}
+
+/// Throttled download progress emitted on [BellbirdChannels.modelDownloadEvents].
+class ModelDownloadProgress {
+  const ModelDownloadProgress({
+    required this.state,
+    required this.fileName,
+    required this.downloadedBytes,
+    required this.totalBytes,
+    required this.progress,
+  });
+
+  final String state;
+  final String fileName;
+  final int downloadedBytes;
+  final int totalBytes;
+  final double progress;
+
+  factory ModelDownloadProgress.fromMap(Map<dynamic, dynamic> map) =>
+      ModelDownloadProgress(
+        state: (map['state'] as String?) ?? 'downloading',
+        fileName: (map['fileName'] as String?) ?? '',
+        downloadedBytes: (map['downloadedBytes'] as num?)?.toInt() ?? 0,
+        totalBytes: (map['totalBytes'] as num?)?.toInt() ?? -1,
+        progress: ((map['progress'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
+      );
+}
+
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
@@ -61,6 +178,17 @@ abstract class VoicePlatformBridge {
   Future<void> discardSelfCheck(String runId);
   Future<EngineStatus> getEngineStatus();
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
+  Future<String?> fetchModelCatalog({required String source});
+  Future<List<InstalledLocalModel>> listInstalledLocalModels();
+  Future<ModelSelectResult> selectLocalModel({required String fileName});
+  Future<ModelTransferResult> downloadModel({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+  });
+  Future<void> cancelModelDownload();
+  Future<ModelImportResult> importModelFolder();
+  Stream<ModelDownloadProgress> get modelDownloadEvents;
   Future<bool> openExternalUrl(String url);
   Future<List<VoiceItem>> listVoices();
   Future<ReadingSetup> readingSetup();
@@ -101,8 +229,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   static const EventChannel _eventChannel = EventChannel(
     BellbirdChannels.previewEvents,
   );
+  static const EventChannel _modelDownloadEventChannel = EventChannel(
+    BellbirdChannels.modelDownloadEvents,
+  );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
+  Stream<ModelDownloadProgress>? _cachedDownloadStream;
   AppLanguage _cachedLanguage = AppLanguage.system;
 
   AppStrings get _strings => AppStrings.fromPreference(
@@ -201,6 +333,107 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     } on Exception {
       return DeviceModelGuideInfo.fallback();
     }
+  }
+
+  @override
+  Future<String?> fetchModelCatalog({required String source}) async {
+    try {
+      return await _channel.invokeMethod<String>('fetchModelCatalog', {
+        'source': source,
+      });
+    } on Exception {
+      return null;
+    }
+  }
+
+  @override
+  Future<List<InstalledLocalModel>> listInstalledLocalModels() async {
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'listInstalledLocalModels',
+      );
+      if (raw == null) return const [];
+      return raw
+          .whereType<Map<dynamic, dynamic>>()
+          .map(InstalledLocalModel.fromMap)
+          .where((item) => item.fileName.isNotEmpty)
+          .toList(growable: false);
+    } on Exception {
+      return const [];
+    }
+  }
+
+  @override
+  Future<ModelSelectResult> selectLocalModel({required String fileName}) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'selectLocalModel',
+        {'fileName': fileName},
+      );
+      if (raw == null) {
+        return const ModelSelectResult(ok: false, code: 'NO_RESULT');
+      }
+      return ModelSelectResult.fromMap(raw);
+    } on Exception {
+      return const ModelSelectResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<ModelTransferResult> downloadModel({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'downloadModel',
+        {
+          'url': url,
+          'fileName': fileName,
+          'expectedSha256': expectedSha256,
+        },
+      );
+      if (raw == null) {
+        return const ModelTransferResult(ok: false, code: 'NO_RESULT');
+      }
+      return ModelTransferResult.fromMap(raw);
+    } on Exception {
+      return const ModelTransferResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<void> cancelModelDownload() async {
+    try {
+      await _channel.invokeMethod<void>('cancelModelDownload');
+    } on Exception {
+      // Best-effort cancellation.
+    }
+  }
+
+  @override
+  Future<ModelImportResult> importModelFolder() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'importModelFolder',
+      );
+      if (raw == null) {
+        return const ModelImportResult(ok: false, code: 'NO_RESULT');
+      }
+      return ModelImportResult.fromMap(raw);
+    } on Exception {
+      return const ModelImportResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Stream<ModelDownloadProgress> get modelDownloadEvents {
+    _cachedDownloadStream ??= _modelDownloadEventChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => ModelDownloadProgress.fromMap(event as Map));
+    return _cachedDownloadStream!;
   }
 
   @override

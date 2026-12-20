@@ -18,6 +18,7 @@ object VoicePreferences {
     private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
+    private const val KEY_PREFERRED_LOCAL_MODEL = "preferred_local_model"
     private const val KEY_APP_LANGUAGE = "app_language"
     private const val KEY_LAST_UI_PALETTE = "last_ui_palette"
     private const val KEY_LAST_UI_TITLE = "last_ui_title"
@@ -776,6 +777,21 @@ object VoicePreferences {
         synchronized(prosodyPrefsLock) {
             prefs(context).edit().putString(KEY_BUNDLED_PROSODY_SEEDED_STAMP, stamp).apply()
         }
+    }
+
+    fun getPreferredLocalModel(context: Context): String? =
+        prefs(context).getString(KEY_PREFERRED_LOCAL_MODEL, null)
+            ?.trim()
+            ?.takeIf { isSafeModelFilename(it) && it.endsWith(".qtts", ignoreCase = true) }
+
+    fun setPreferredLocalModel(context: Context, fileName: String?) {
+        val editor = prefs(context).edit()
+        if (fileName == null || !isSafeModelFilename(fileName) || !fileName.endsWith(".qtts", ignoreCase = true)) {
+            editor.remove(KEY_PREFERRED_LOCAL_MODEL)
+        } else {
+            editor.putString(KEY_PREFERRED_LOCAL_MODEL, fileName)
+        }
+        editor.apply()
     }
 
     fun markSetupOpened(context: Context) {
