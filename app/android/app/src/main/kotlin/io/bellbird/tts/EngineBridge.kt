@@ -49,6 +49,9 @@ object EngineBridge {
     private var activeModelName: String = ""
 
     @Volatile
+    private var activeModelSourceKey: String = ""
+
+    @Volatile
     private var lastInitError: String? = null
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
@@ -503,7 +506,13 @@ object EngineBridge {
         }
     }
 
-    private fun listQttsFilesInDir(dir: File?): List<File> {
+    internal fun orderPreferredModelFiles(files: List<File>, preferredFileName: String?): List<File> {
+        if (preferredFileName.isNullOrBlank()) return files
+        val preferred = files.firstOrNull { it.name == preferredFileName } ?: return files
+        return listOf(preferred) + files.filter { it.name != preferredFileName }
+    }
+
+    private fun listQttsFilesInDir(dir: File?, preferredFileName: String? = null): List<File> {
         if (dir == null || !dir.exists() || !dir.isDirectory) return emptyList()
         if (try { Files.isSymbolicLink(dir.toPath()) } catch (_: Exception) { true }) {
             return emptyList()
@@ -516,7 +525,8 @@ object EngineBridge {
             }
             .orEmpty()
         val byName = files.associateBy { it.name }
-        return sortModelCandidates(files.map { it.name }).mapNotNull { byName[it] }
+        val sorted = sortModelCandidates(files.map { it.name }).mapNotNull { byName[it] }
+        return orderPreferredModelFiles(sorted, preferredFileName)
     }
 
     private fun listQttsAssets(assets: AssetManager, sourceLabel: String): List<String> =
@@ -584,7 +594,8 @@ object EngineBridge {
                 sourceKey = "companion:$packSnapshotKey",
             )
         }
-        val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"))
+        val preferredLocal = VoicePreferences.getPreferredLocalModel(appCtx)
+        val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"), preferredLocal)
         val privateSource = ModelSourceBundle<ModelSourcePayload>(
             tier = ModelSourceTier.PRIVATE_FILES_DIR,
             sourceLabel = "local file (filesDir/models)",
@@ -603,7 +614,7 @@ object EngineBridge {
             sourceKey = "external_files",
         )
 
-        val orderedSources = prioritizeLastWinner(
+        val baseOrderedSources = prioritizeLastWinner(
             sources = buildOrderedModelSources(
                 localApk = localApkSource,
                 trustedPacks = companionSources,
@@ -612,6 +623,7 @@ object EngineBridge {
             ),
             lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
         )
+        val orderedSources = prioritizeExplicitLocalModel(baseOrderedSources, preferredLocal)
 
         if (orderedSources.isEmpty()) {
             // Still clean up any stale accel caches when no model source exists.
@@ -624,6 +636,7 @@ object EngineBridge {
             )
             Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
             activeModelName = ""
+            activeModelSourceKey = ""
             lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return@ensureInitialized false
@@ -723,6 +736,7 @@ object EngineBridge {
                 }
                 // Finalize engine metadata before EngineInitGate refreshes cachedVoices and releases initialized=true.
                 activeModelName = modelName
+                activeModelSourceKey = source.sourceKey
                 lastInitError = null
                 registerThermalObserver(appCtx)
                 if (source.sourceKey.isNotEmpty()) {
@@ -739,6 +753,7 @@ object EngineBridge {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
         }
         activeModelName = ""
+        activeModelSourceKey = ""
         lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
         false
@@ -781,6 +796,7 @@ object EngineBridge {
         return hashMapOf(
             "ready" to ready,
             "modelName" to activeModelName,
+            "modelSourceKey" to activeModelSourceKey,
             "error" to lastInitError,
             "htpActive" to (ready && nativeIsHtpActive()),
             "supportsBatch4" to (ready && nativeSupportsBatch4()),
@@ -822,6 +838,7 @@ object EngineBridge {
         return hashMapOf(
             "ready" to ready,
             "modelName" to activeModelName,
+            "modelSourceKey" to activeModelSourceKey,
             "error" to lastInitError,
             "supportsStyleControl" to (ready && nativeSupportsStyleControl()),
             "supportsVoiceCloning" to (ready && nativeSupportsVoiceCloning()),

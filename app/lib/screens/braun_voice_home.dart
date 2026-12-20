@@ -12,7 +12,6 @@ import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
-import '../widgets/model_pack_setup_card.dart';
 import '../widgets/player_controls.dart';
 import '../widgets/reading_settings_sheet.dart';
 import '../widgets/reading_window.dart';
@@ -21,6 +20,7 @@ import '../widgets/vertical_glass_vernier.dart';
 import '../widgets/voice_header.dart';
 import '../widgets/voice_list_sheet.dart';
 import 'diagnostics_page.dart';
+import 'model_selection_page.dart';
 import 'role_editor.dart';
 
 /// Single-page voice selection and audition controls.
@@ -159,23 +159,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         SnackBar(content: Text(AppStrings.of(context).switchVoiceFailedSnack)),
       );
     }
-  }
-
-  Future<void> _openModelGuideUrl() async {
-    final url = _ctrl.modelDownloadUrl;
-    final opened = await _bridge.openExternalUrl(url);
-    if (!opened && mounted) {
-      await Clipboard.setData(ClipboardData(text: url));
-      if (!mounted) return;
-      _showSnack(AppStrings.of(context).modelGuideBrowserFallbackSnack);
-    }
-  }
-
-  Future<void> _copyModelGuideUrl() async {
-    HapticFeedback.selectionClick();
-    await Clipboard.setData(ClipboardData(text: _ctrl.modelDownloadUrl));
-    if (!mounted) return;
-    _showSnack(AppStrings.of(context).modelGuideLinkCopiedSnack);
   }
 
   Future<void> _recheckModelPack() async {
@@ -391,6 +374,24 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onSelectLanguage: _ctrl.selectAppLanguage,
     );
     if (!mounted || action == null) return null;
+    if (action == ReadingSettingsAction.models) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => AppLanguageScope(
+            controller: _effectiveLanguageController,
+            child: ModelSelectionPage(
+              bridge: _bridge,
+              palette: _ctrl.currentVoice.palette,
+              guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
+              engineStatus: _ctrl.engineStatus,
+              onboarding: false,
+              onModelReady: _ctrl.recheckModelPack,
+            ),
+          ),
+        ),
+      );
+      return null;
+    }
     if (action == ReadingSettingsAction.diagnostics) {
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
@@ -469,35 +470,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  /// Independent missing-model branch (`!loading && !engineStatus.ready`).
-  /// Kept decoupled from `_buildReader` so a future fullscreen model-selection
-  /// onboarding view can replace this branch without touching reader logic.
+  /// Full-screen missing-model onboarding branch (`!loading && !engineStatus.ready`).
+  /// Keeps zero `VoiceHeader` and zero dead `PlayerControls` on screen.
   Widget Function(bool compact, double maxHeight) _buildMissingModelBranch(
     MorandiPalette pal,
   ) {
-    return (compact, maxHeight) {
-      final request = _ctrl.requestId;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildHeader(pal, compact),
-          Expanded(
-            child: ModelPackSetupCard(
-              palette: pal,
-              compact: compact,
-              engineStatus: _ctrl.engineStatus,
-              guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
-              rechecking: _ctrl.recheckingModel,
-              onOpenDownload: _openModelGuideUrl,
-              onCopyLink: _copyModelGuideUrl,
-              onRecheck: _recheckModelPack,
-            ),
-          ),
-          _buildControls(pal, compact, request, hideMissingModelNotice: true),
-          SizedBox(height: compact ? 12 : maxHeight * 0.076),
-        ],
-      );
-    };
+    return (compact, maxHeight) => ModelSelectionPage(
+      bridge: _bridge,
+      palette: pal,
+      guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
+      engineStatus: _ctrl.engineStatus,
+      onboarding: true,
+      rechecking: _ctrl.recheckingModel,
+      onRecheck: _recheckModelPack,
+      onModelReady: _ctrl.recheckModelPack,
+      onOpenSettings: _openSettings,
+    );
   }
 
   Widget Function(bool compact, double maxHeight) _buildReadyBranch(

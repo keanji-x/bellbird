@@ -275,81 +275,196 @@ class AppStrings {
     );
   }
 
-  // --- Model Pack Setup Card ---
-  String get modelGuideTitle => _pick(
-    en: 'Model Pack Required',
-    es: 'Se requiere paquete de modelo',
-    zh: '需要安装模型包',
+  // --- Model Selection Page (v4 cardless functionalist UI) ---
+  String get modelSelectTitle => _pick(
+    en: 'Select Model',
+    es: 'Elegir modelo',
+    zh: '选择模型',
   );
-  String get modelGuideIncompatibleHint => _pick(
-    en: 'Installed pack does not match this chip — install the pack below',
-    es: 'El paquete instalado no coincide con este chip; instala el siguiente',
-    zh: '检测到未匹配的模型包，请安装与本机芯片一致的版本',
+  String get modelSelectSubtitle => _pick(
+    en: 'No model installed yet. Pick one to get started.',
+    es: 'Aún no hay modelo instalado. Elige uno para empezar.',
+    zh: '本机尚未安装模型，选好后即可开始使用。',
   );
-  String get modelGuideChipLabel => _pick(
-    en: 'Detected SoC',
-    es: 'SoC detectado',
-    zh: '本机芯片',
+  String get modelManageSubtitle => _pick(
+    en: 'Switch or get on-device models.',
+    es: 'Cambia u obtén modelos locales.',
+    zh: '切换或获取本地模型。',
   );
-  String get modelGuideUnknownChip => _pick(
-    en: 'Unrecognized SoC',
-    es: 'SoC no reconocido',
-    zh: '未识别芯片',
+  String get modelInstalledSection => _pick(
+    en: 'Installed',
+    es: 'Instalados',
+    zh: '已安装',
   );
-  String get modelGuideRecommendedPackLabel => _pick(
-    en: 'Recommended Pack',
-    es: 'Paquete recomendado',
-    zh: '推荐模型包',
+  String get modelAvailableSection => _pick(
+    en: 'Models',
+    es: 'Modelos',
+    zh: '模型',
   );
-  String get modelGuideRecommendedDetectLabel => _pick(
-    en: 'Recommended Tool',
-    es: 'Herramienta recomendada',
-    zh: '建议先检测',
+  String get modelCapTts => _pick(
+    en: 'Text to speech',
+    es: 'Texto a voz',
+    zh: '文字转语音',
   );
-  String get modelGuideStep1Supported => _pick(
-    en: 'Open the download guide and install the matching pack above',
-    es: 'Abre la guía de descarga e instala el paquete indicado arriba',
-    zh: '前往下载引导页，下载并安装对应模型包',
+  String get modelCapVoiceClone => _pick(
+    en: 'Voice cloning',
+    es: 'Clonación de voz',
+    zh: '音色克隆',
   );
-  String get modelGuideStep2Supported => _pick(
-    en: 'No launcher icon after install — return here and tap Recheck',
-    es: 'No crea icono tras instalar; vuelve aquí y toca Comprobar',
-    zh: '装完无桌面图标，回到这里点击「重新检测」即可自动识别',
+  String get modelCapMusicGen => _pick(
+    en: 'Music generation',
+    es: 'Generación musical',
+    zh: '音乐生成',
   );
-  String get modelGuideStep1Detect => _pick(
-    en: 'No verified NPU pack for this chip yet — install Bellbird-Detect.apk',
-    es: 'Aún no hay paquete NPU verificado para este chip; instala Bellbird-Detect.apk',
-    zh: '暂未匹配到 NPU 模型包，请先安装 Bellbird-Detect.apk 检测硬件',
+  String get modelComingSoon => _pick(
+    en: 'Coming soon',
+    es: 'Próximamente',
+    zh: '即将支持',
   );
-  String get modelGuideStep2Detect => _pick(
-    en: 'After installing a model pack (no launcher icon), tap Recheck here',
-    es: 'Tras instalar un paquete de modelo (sin icono), toca Comprobar aquí',
-    zh: '安装完可用模型包（无桌面图标）后，回到这里点击「重新检测」',
+  String get modelInstalledTag => _pick(
+    en: 'Installed',
+    es: 'Instalado',
+    zh: '已安装',
   );
-  String get modelGuideOpenDownloadBtn => _pick(
-    en: 'Open Download Guide',
-    es: 'Abrir guía de descarga',
-    zh: '打开下载引导页',
+  String get modelActiveTag => _pick(
+    en: 'Active',
+    es: 'Activo',
+    zh: '当前使用',
   );
-  String get modelGuideCopyLinkBtn => _pick(
-    en: 'Copy Link',
-    es: 'Copiar enlace',
-    zh: '复制链接',
+  String get modelPendingRestartTag => _pick(
+    en: 'Applies on restart',
+    es: 'Aplica al reiniciar',
+    zh: '重启生效',
   );
-  String get modelGuideRecheckBtn => _pick(
-    en: 'Installed · Recheck',
-    es: 'Ya instalado · Comprobar',
-    zh: '我已安装，重新检测',
+  String get modelGetAction => _pick(
+    en: 'Get',
+    es: 'Obtener',
+    zh: '获取',
   );
-  String get modelGuideRecheckingBtn => _pick(
+  String get modelSourceTitle => _pick(
+    en: 'Source',
+    es: 'Origen',
+    zh: '获取方式',
+  );
+  String get modelSourceCn => _pick(
+    en: 'CN Mirror',
+    es: 'Espejo CN',
+    zh: '国内站',
+  );
+  String get modelSourceIntl => _pick(
+    en: 'Global',
+    es: 'Global',
+    zh: '国际站',
+  );
+  String get modelSourceLocal => _pick(
+    en: 'Local Folder',
+    es: 'Carpeta local',
+    zh: '本地文件夹',
+  );
+  String get modelSourceCnHint => _pick(
+    en: 'ModelScope China · modelscope.cn',
+    es: 'ModelScope China · modelscope.cn',
+    zh: '魔搭中国版 modelscope.cn',
+  );
+  String get modelSourceIntlHint => _pick(
+    en: 'GitHub · International',
+    es: 'GitHub · Internacional',
+    zh: 'GitHub · 国际源',
+  );
+  String get modelSourceLocalHint => _pick(
+    en: 'Pick a folder containing .qtts files, no network needed',
+    es: 'Elige una carpeta con archivos .qtts sin conexión',
+    zh: '选择手机中已有的模型文件夹，无需联网',
+  );
+  String get modelCtaCn => _pick(
+    en: 'Download from CN Mirror',
+    es: 'Descargar desde CN',
+    zh: '从国内站下载',
+  );
+  String get modelCtaIntl => _pick(
+    en: 'Download from Global',
+    es: 'Descargar desde Global',
+    zh: '从国际站下载',
+  );
+  String get modelCtaLocal => _pick(
+    en: 'Choose Folder & Import',
+    es: 'Elegir carpeta e importar',
+    zh: '选择文件夹并导入',
+  );
+  String get modelImportFolderBtn => _pick(
+    en: 'Import Model from Folder',
+    es: 'Importar modelo desde carpeta',
+    zh: '从本地文件夹导入模型',
+  );
+  String get modelRecheckLink => _pick(
+    en: 'Already installed? Recheck',
+    es: '¿Ya instalado? Comprobar',
+    zh: '已安装模型包？重新检测',
+  );
+  String get modelRecheckingLabel => _pick(
     en: 'Checking…',
     es: 'Comprobando…',
     zh: '正在检测…',
   );
-  String get modelGuideLinkCopiedSnack => _pick(
-    en: 'Download guide link copied',
-    es: 'Enlace de descarga copiado',
-    zh: '已复制下载引导页链接',
+  String get modelDownloadingLabel => _pick(
+    en: 'Downloading…',
+    es: 'Descargando…',
+    zh: '正在下载…',
+  );
+  String get modelCancelDownloadBtn => _pick(
+    en: 'Cancel',
+    es: 'Cancelar',
+    zh: '取消下载',
+  );
+  String get modelImportingLabel => _pick(
+    en: 'Importing…',
+    es: 'Importando…',
+    zh: '正在导入…',
+  );
+  String modelImportSuccessSnack(int count) => _pick(
+    en: 'Imported $count model(s)',
+    es: 'Se importaron $count modelo(s)',
+    zh: '已导入 $count 个模型',
+  );
+  String get modelImportEmptySnack => _pick(
+    en: 'No valid .qtts model found in that folder',
+    es: 'No se encontró un modelo .qtts válido en esa carpeta',
+    zh: '文件夹中未找到可用的 .qtts 模型',
+  );
+  String get modelImportFailedSnack => _pick(
+    en: 'Model import failed. Check the file and retry.',
+    es: 'Falló la importación. Verifica el archivo e inténtalo de nuevo.',
+    zh: '导入模型失败，请确认文件完整后重试',
+  );
+  String get modelDownloadSuccessSnack => _pick(
+    en: 'Model downloaded',
+    es: 'Modelo descargado',
+    zh: '模型下载完成',
+  );
+  String get modelDownloadFailedSnack => _pick(
+    en: 'Download failed. Retry or switch source.',
+    es: 'Error de descarga. Reintenta o cambia de origen.',
+    zh: '下载失败，请稍后重试或切换来源',
+  );
+  String get modelSavedNeedsRestartSnack => _pick(
+    en: 'Model file saved; restart or check chip compatibility',
+    es: 'Archivo guardado; reinicia o revisa compatibilidad',
+    zh: '模型文件已保存，请重启或检查芯片匹配',
+  );
+  String get modelSelectedRestartSnack => _pick(
+    en: 'Selected as default model; restart app to switch',
+    es: 'Modelo predeterminado elegido; reinicia para cambiar',
+    zh: '已设为默认模型，重启应用后生效',
+  );
+  String get modelSelectedActiveSnack => _pick(
+    en: 'Model switched',
+    es: 'Modelo cambiado',
+    zh: '已切换模型',
+  );
+  String get modelSelectFailedSnack => _pick(
+    en: 'Could not select model. Check that the file exists.',
+    es: 'No se pudo elegir el modelo. Verifica el archivo.',
+    zh: '无法切换该模型，请确认文件存在',
   );
   String get modelGuideBrowserFallbackSnack => _pick(
     en: "Couldn't open browser — download link copied",
@@ -357,9 +472,19 @@ class AppStrings {
     zh: '未能打开系统浏览器，已复制下载链接',
   );
   String get modelGuideStillMissingSnack => _pick(
-    en: 'No compatible model pack found yet. Check your installation.',
-    es: 'Aún no se detecta un paquete compatible. Revisa la instalación.',
-    zh: '仍未检测到可用模型包，请确认已完成安装',
+    en: 'No compatible model found yet. Check your installation.',
+    es: 'Aún no se detecta un modelo compatible. Revisa la instalación.',
+    zh: '仍未检测到可用模型，请确认已完成安装',
+  );
+  String get settingsModelsTitle => _pick(
+    en: 'Models',
+    es: 'Modelos',
+    zh: '选择模型',
+  );
+  String get settingsModelsSubtitle => _pick(
+    en: 'Switch, download, or import local models',
+    es: 'Cambia, descarga o importa modelos locales',
+    zh: '切换、下载或导入本地模型',
   );
 
   String get preparingVoice => _pick(

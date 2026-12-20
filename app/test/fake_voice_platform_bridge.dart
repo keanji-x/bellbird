@@ -83,6 +83,34 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   DeviceModelGuideInfo deviceModelGuideInfo;
   bool openExternalUrlResult = true;
   final List<String> openedExternalUrls = <String>[];
+  String? remoteCatalogJson;
+  Future<String?> Function(String source)? onFetchModelCatalog;
+  final List<String> fetchedCatalogSources = <String>[];
+  List<InstalledLocalModel> installedLocalModels = const [];
+  ModelSelectResult selectLocalModelResult = const ModelSelectResult(
+    ok: true,
+    code: 'OK',
+    initialized: true,
+    requiresRestart: false,
+  );
+  final List<String> selectedLocalModels = <String>[];
+  ModelTransferResult downloadModelResult = const ModelTransferResult(
+    ok: false,
+    code: 'UNSUPPORTED_FORMAT',
+  );
+  Future<ModelTransferResult> Function()? onDownloadModel;
+  int downloadModelCalls = 0;
+  String? lastDownloadUrl;
+  String? lastDownloadFileName;
+  String? lastDownloadSha256;
+  int cancelModelDownloadCalls = 0;
+  ModelImportResult importModelFolderResult = const ModelImportResult(
+    ok: false,
+    code: 'CANCELLED',
+  );
+  int importModelFolderCalls = 0;
+  final StreamController<ModelDownloadProgress> downloadProgressController =
+      StreamController<ModelDownloadProgress>.broadcast();
   int engineStatusCalls = 0;
   int listVoicesCalls = 0;
   int diagnosticCalls = 0;
@@ -158,6 +186,60 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async =>
       deviceModelGuideInfo;
+
+  @override
+  Future<String?> fetchModelCatalog({required String source}) async {
+    fetchedCatalogSources.add(source);
+    final handler = onFetchModelCatalog;
+    if (handler != null) return handler(source);
+    return remoteCatalogJson;
+  }
+
+  @override
+  Future<List<InstalledLocalModel>> listInstalledLocalModels() async =>
+      installedLocalModels;
+
+  @override
+  Future<ModelSelectResult> selectLocalModel({required String fileName}) async {
+    selectedLocalModels.add(fileName);
+    return ModelSelectResult(
+      ok: selectLocalModelResult.ok,
+      code: selectLocalModelResult.code,
+      selectedFileName: selectLocalModelResult.selectedFileName ?? fileName,
+      initialized: selectLocalModelResult.initialized,
+      requiresRestart: selectLocalModelResult.requiresRestart,
+    );
+  }
+
+  @override
+  Future<ModelTransferResult> downloadModel({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+  }) async {
+    downloadModelCalls++;
+    lastDownloadUrl = url;
+    lastDownloadFileName = fileName;
+    lastDownloadSha256 = expectedSha256;
+    final handler = onDownloadModel;
+    if (handler != null) return handler();
+    return downloadModelResult;
+  }
+
+  @override
+  Future<void> cancelModelDownload() async {
+    cancelModelDownloadCalls++;
+  }
+
+  @override
+  Future<ModelImportResult> importModelFolder() async {
+    importModelFolderCalls++;
+    return importModelFolderResult;
+  }
+
+  @override
+  Stream<ModelDownloadProgress> get modelDownloadEvents =>
+      downloadProgressController.stream;
 
   @override
   Future<bool> openExternalUrl(String url) async {
