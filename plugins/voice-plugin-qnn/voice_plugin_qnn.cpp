@@ -423,6 +423,7 @@ bool bind_kv_session_io(
 
 struct BatchDecode {
     std::unique_ptr<Ort::Session> session;
+    uint32_t last_perf_hint = 0u;
     std::array<size_t, 4> positions{};
     std::vector<float> lm_x_in_buf;
     std::vector<float> lm_x_out_buf;
@@ -454,7 +455,8 @@ struct QnnPluginHandle {
     std::unique_ptr<Ort::Session> session;
     Ort::MemoryInfo mem_info{nullptr};
     uint32_t initial_perf_hint = 0u;
-    uint32_t last_perf_hint = 0u;
+    uint32_t session_last_perf_hint = 0u;
+    uint32_t pf16_last_perf_hint = 0u;
     Ort::RunOptions default_run_opts{nullptr};
     std::array<Ort::RunOptions, 4> run_opts_by_perf{
         Ort::RunOptions{nullptr},
@@ -617,13 +619,16 @@ bool ensure_parent_dir(const std::string& file_path) {
 
 // Must be called while holding `h->run_mu`.
 // Avoids attaching `qnn.htp_performance_mode` on every Run() when the requested hint matches
-// the session's already-active initial hint (skipping redundant per-call FastRPC power votes
-// while remaining safe whether QNN EP treats RunOptions perf overrides as scoped or sticky).
-const Ort::RunOptions& select_run_opts(QnnPluginHandle* h, uint32_t perf_hint) {
-    if (perf_hint == h->initial_perf_hint && h->last_perf_hint == h->initial_perf_hint) {
+// this specific Ort::Session's already-active initial hint. Callers MUST update
+// `*session_last_perf` only AFTER `session->Run(...)` returns without throwing.
+const Ort::RunOptions& select_run_opts(
+    const QnnPluginHandle* h,
+    uint32_t               session_last_perf,
+    uint32_t               perf_hint
+) {
+    if (perf_hint == h->initial_perf_hint && session_last_perf == h->initial_perf_hint) {
         return h->default_run_opts;
     }
-    h->last_perf_hint = perf_hint;
     return h->run_opts_by_perf[perf_hint];
 }
 
@@ -693,7 +698,8 @@ int32_t run_stateless(
     }
 
     try {
-        const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
+        const Ort::RunOptions& run_opts =
+            select_run_opts(h, h->session_last_perf_hint, params->perf_hint);
 
         h->session->Run(
             run_opts,
@@ -703,6 +709,7 @@ int32_t run_stateless(
             h->stateless_out_names.data(),
             h->stateless_out_tensors.data(),
             h->stateless_out_tensors.size());
+        h->session_last_perf_hint = params->perf_hint;
 
         const size_t n_slots_out = h->stateless_plan.outputs.size();
         for (size_t s = 0; s < n_slots_out; ++s) {
@@ -775,10 +782,12 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
         std::copy_n(in[2].data, 4 * D, b.lm_cos_buf.data());
         std::copy_n(in[3].data, 4 * D, b.lm_sin_buf.data());
     }
-    const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
+    const Ort::RunOptions& run_opts =
+        select_run_opts(h, b.last_perf_hint, params->perf_hint);
     b.session->Run(run_opts, b.lm_in_names.data(),
                    b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
                    b.lm_out_tensors.data(), b.lm_out_names.size());
+    b.last_perf_hint = params->perf_hint;
     if (!all_finite(b.lm_x_out_buf.data(), 4 * H)) return VOICE_ACCEL_ERR_RUNTIME;
     for (size_t i = 0; i < 4; ++i) {
         if (in[1].data[i] == -1) continue;
@@ -933,10 +942,10 @@ int32_t run_lm_shard(
     h->lm_kv_dirty_len = new_dirty;
 
     try {
-        const Ort::RunOptions& run_opts = select_run_opts(h, params->perf_hint);
-
         if (seq_len >= 2u && h->lm_pf16_session != nullptr &&
             static_cast<size_t>(seq_len) <= h->kv_prefill_chunk) {
+            const Ort::RunOptions& run_opts =
+                select_run_opts(h, h->pf16_last_perf_hint, params->perf_hint);
             // Fast weight-shared chunked causal prefill path.
             const size_t S = h->kv_prefill_chunk;
             const size_t total_kv = max_seq + S;
@@ -976,6 +985,7 @@ int32_t run_lm_shard(
                 h->lm_pf16_out_names.data(),
                 h->lm_pf16_out_tensors.data(),
                 h->lm_pf16_out_names.size());
+            h->pf16_last_perf_hint = params->perf_hint;
 
             // Scatter ONLY valid [0..seq_len) tokens per head from [1, KV, S, HD] into [1, KV, max_seq, HD].
             const size_t copy_bytes = static_cast<size_t>(seq_len) * HD * sizeof(float);
@@ -1021,6 +1031,8 @@ int32_t run_lm_shard(
                         HD * sizeof(float));
                 }
 
+                const Ort::RunOptions& run_opts =
+                    select_run_opts(h, h->session_last_perf_hint, params->perf_hint);
                 h->session->Run(
                     run_opts,
                     h->lm_in_names.data(),
@@ -1029,6 +1041,7 @@ int32_t run_lm_shard(
                     h->lm_out_names.data(),
                     h->lm_out_tensors.data(),
                     h->lm_out_names.size());
+                h->session_last_perf_hint = params->perf_hint;
 
                 // Scatter [1, KV, 1, HD] outputs into persistent [1, KV, max_seq, HD] KV buffers.
                 for (uint32_t li = 0; li < L; ++li) {
@@ -1423,7 +1436,11 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         }
         h->mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         h->initial_perf_hint = config->initial_perf_hint;
-        h->last_perf_hint = config->initial_perf_hint;
+        h->session_last_perf_hint = config->initial_perf_hint;
+        h->pf16_last_perf_hint = config->initial_perf_hint;
+        if (h->b4) {
+            h->b4->last_perf_hint = config->initial_perf_hint;
+        }
         h->default_run_opts = Ort::RunOptions{};
         for (uint32_t perf = 0u; perf < h->run_opts_by_perf.size(); ++perf) {
             Ort::RunOptions opts;

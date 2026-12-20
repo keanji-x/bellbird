@@ -40,8 +40,8 @@ impl AcousticStep {
         noise: Latent,
         cancel: &CancelToken,
     ) -> Result<(Latent, Hidden), TtsError> {
-        let z = self.advance_flow(condition, previous, noise, cancel)?;
-        let embedding = self.advance_feedback(&z, cancel)?;
+        let z = self.advance_flow_with_params(condition, previous, noise, &self.params, cancel)?;
+        let embedding = self.advance_feedback_with_params(&z, &self.params, cancel)?;
         Ok((z, embedding))
     }
 
@@ -51,6 +51,17 @@ impl AcousticStep {
         condition: &Hidden,
         previous: &Latent,
         noise: Latent,
+        cancel: &CancelToken,
+    ) -> Result<Latent, TtsError> {
+        self.advance_flow_with_params(condition, previous, noise, &self.params, cancel)
+    }
+
+    pub(super) fn advance_flow_with_params(
+        &self,
+        condition: &Hidden,
+        previous: &Latent,
+        noise: Latent,
+        params: &AccelRunParams,
         cancel: &CancelToken,
     ) -> Result<Latent, TtsError> {
         let mut z = noise;
@@ -69,7 +80,7 @@ impl AcousticStep {
                     TensorIn::new(c"guidance", &[1.], 1, [1, 0, 0, 0]),
                 ],
                 &mut [TensorOut::new(c"velocity", &mut velocity, 3, shape)],
-                &self.params,
+                params,
                 cancel,
             )?;
             for (value, d) in z.iter_mut().zip(velocity) {
@@ -88,6 +99,15 @@ impl AcousticStep {
         latent: &Latent,
         cancel: &CancelToken,
     ) -> Result<Hidden, TtsError> {
+        self.advance_feedback_with_params(latent, &self.params, cancel)
+    }
+
+    pub(super) fn advance_feedback_with_params(
+        &self,
+        latent: &Latent,
+        params: &AccelRunParams,
+        cancel: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
         let mut embedding = [0.; 896];
         self.feedback.run_guarded(
             "ming.feedback",
@@ -98,7 +118,7 @@ impl AcousticStep {
                 3,
                 [1, 1, 896, 0],
             )],
-            &self.params,
+            params,
             cancel,
         )?;
         Ok(embedding)

@@ -8,7 +8,6 @@ const BINS: usize = 3530;
 
 pub(super) struct Wave {
     stages: Vec<Arc<dyn CompiledSubgraph>>,
-    params: AccelRunParams,
     weight: Vec<f32>,
     bias: Vec<f32>,
     fft: InverseStft,
@@ -26,13 +25,23 @@ impl Wave {
                 backend.open_subgraph(&format!("ming.wave{i}"), dir, pkg.model_fingerprint, hint)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let weight = pkg.tensor_f32_vec_checked("audio.decoder.fc1.weight", 896 * 64)?;
+        let bias = pkg.tensor_f32_vec_checked("audio.decoder.fc1.bias", 896)?;
+        if !weight.iter().all(|v| v.is_finite()) || !bias.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::InvalidModel(
+                "non-finite Ming wave fc1 weights".into(),
+            ));
+        }
         Ok(Self {
             stages,
-            params: AccelRunParams::new(1, hint.to_abi()),
-            weight: pkg.tensor_f32_vec_checked("audio.decoder.fc1.weight", 896 * 64)?,
-            bias: pkg.tensor_f32_vec_checked("audio.decoder.fc1.bias", 896)?,
+            weight,
+            bias,
             fft: InverseStft::new(3528, 882),
         })
+    }
+
+    pub fn heap_bytes(&self) -> u64 {
+        ((self.weight.len() + self.bias.len()) * std::mem::size_of::<f32>()) as u64
     }
 }
 
@@ -40,6 +49,7 @@ impl Wave {
 /// between overlapping windows inside the fragment and reuse scratch buffers across chunks.
 pub(super) struct Fragment {
     wave: Arc<Wave>,
+    params: AccelRunParams,
     features: Vec<[f32; 896]>,
     x: Vec<f32>,
     mid: Vec<f32>,
@@ -48,15 +58,20 @@ pub(super) struct Fragment {
 }
 
 impl Fragment {
-    pub fn new(wave: Arc<Wave>) -> Self {
+    pub fn new(wave: Arc<Wave>, hint: PerfHint) -> Self {
         Self {
             wave,
+            params: AccelRunParams::new(1, hint.to_abi()),
             features: Vec::new(),
             x: vec![0.; HOPS * 896],
             mid: vec![0.; HOPS * 896],
             y: vec![0.; HOPS * BINS],
             spec: Vec::new(),
         }
+    }
+
+    pub fn set_perf_hint(&mut self, hint: PerfHint) {
+        self.params = AccelRunParams::new(1, hint.to_abi());
     }
 }
 
@@ -120,7 +135,7 @@ impl StreamingDecoder<[Latent]> for Fragment {
                             2,
                             [160, 896, 0, 0],
                         )],
-                        &wave.params,
+                        &self.params,
                         cancel,
                     )?;
                     std::mem::swap(&mut self.x, &mut self.mid);
@@ -134,7 +149,7 @@ impl StreamingDecoder<[Latent]> for Fragment {
                             2,
                             [160, BINS as u32, 0, 0],
                         )],
-                        &wave.params,
+                        &self.params,
                         cancel,
                     )?;
                 }

@@ -110,7 +110,19 @@ impl KvCache {
     /// Borrow populated `(K, V)` slices of length `self.len() * self.kv_dim()` for `layer`.
     #[inline]
     pub fn layer(&self, layer: usize) -> (&[f32], &[f32]) {
-        let used = self.len * self.kv_dim;
+        self.layer_slices(layer, self.len)
+    }
+
+    /// Borrow read-only `(K, V)` slices covering `positions` slots (`positions * kv_dim` elements)
+    /// for `layer`. Allows multi-threaded shared reads of freshly written slots before `advance`.
+    #[inline]
+    pub fn layer_slices(&self, layer: usize, positions: usize) -> (&[f32], &[f32]) {
+        assert!(
+            positions <= self.cap,
+            "KvCache::layer_slices({positions}) exceeds capacity {}",
+            self.cap
+        );
+        let used = positions * self.kv_dim;
         (&self.k[layer][..used], &self.v[layer][..used])
     }
 

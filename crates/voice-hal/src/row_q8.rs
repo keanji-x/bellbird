@@ -10,10 +10,11 @@ pub struct RowQ8<'a> {
 
 impl<'a> RowQ8<'a> {
     pub fn from_payload(n: usize, k: usize, bytes: &'a [u8]) -> Option<Self> {
-        // Each accumulator adds at most 128*127 per element.
+        // Each accumulator adds at most 128*128 per element (even if a caller passes -128
+        // directly to `project_rows_prequant`).
         if n == 0
             || k == 0
-            || k > i32::MAX as usize / (128 * 127)
+            || k > i32::MAX as usize / (128 * 128)
             || bytes.len() != n.checked_mul(k + 4)?
         {
             return None;
@@ -56,7 +57,9 @@ impl<'a> RowQ8<'a> {
     ) {
         assert_eq!(hi.len(), self.k);
         assert_eq!(lo.len(), self.k);
-        assert!(row_start + out.len() <= self.scales.len());
+        assert!(row_start
+            .checked_add(out.len())
+            .is_some_and(|end| end <= self.scales.len()));
         #[cfg(target_arch = "aarch64")]
         let fast = std::arch::is_aarch64_feature_detected!("dotprod") && self.k.is_multiple_of(16);
         #[cfg(target_arch = "aarch64")]
@@ -672,28 +675,36 @@ mod tests {
     #[test]
     fn project_batch_matches_single_vector_across_sizes() {
         let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let (n, k) = (37, 32);
-        let mut data = Vec::with_capacity(n * (k + 4));
-        for row in 0..n {
-            let scale = 0.01 * (row as f32 + 1.0);
-            data.extend(scale.to_le_bytes());
-        }
-        for row in 0..n {
-            for col in 0..k {
-                let v = (((row * 17 + col * 31) % 251) as i32 - 125) as i8;
-                data.push(v as u8);
+        // Cover i8mm-eligible non-16-byte K (8, 24, 40) as well as full 16-byte K (32).
+        for (n, k) in [(13, 8), (21, 24), (37, 32), (19, 40)] {
+            let mut data = Vec::with_capacity(n * (k + 4));
+            for row in 0..n {
+                let scale = 0.01 * (row as f32 + 1.0);
+                data.extend(scale.to_le_bytes());
             }
-        }
-        let mat = RowQ8::from_payload(n, k, &data).unwrap();
-        for m in [1, 2, 3, 4, 5, 11] {
-            let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.17).sin() * 3.0).collect();
-            let mut batch_out = vec![0.0_f32; m * n];
-            mat.project_batch(&pool, m, &x, &mut batch_out);
-            let mut scratch = vec![0i8; 2 * k];
-            for t in 0..m {
-                let mut single_out = vec![0.0_f32; n];
-                mat.project(&pool, &x[t * k..(t + 1) * k], &mut single_out, &mut scratch);
-                assert_eq!(&batch_out[t * n..(t + 1) * n], &single_out[..]);
+            for row in 0..n {
+                for col in 0..k {
+                    let v = (((row * 17 + col * 31) % 251) as i32 - 125) as i8;
+                    data.push(v as u8);
+                }
+            }
+            let mat = RowQ8::from_payload(n, k, &data).unwrap();
+            for m in [1, 2, 3, 4, 5, 11] {
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| ((i as f32) * 0.17).sin() * 3.0)
+                    .collect();
+                let mut batch_out = vec![0.0_f32; m * n];
+                mat.project_batch(&pool, m, &x, &mut batch_out);
+                let mut scratch = vec![0i8; 2 * k];
+                for t in 0..m {
+                    let mut single_out = vec![0.0_f32; n];
+                    mat.project(&pool, &x[t * k..(t + 1) * k], &mut single_out, &mut scratch);
+                    assert_eq!(
+                        &batch_out[t * n..(t + 1) * n],
+                        &single_out[..],
+                        "mismatch for n={n} k={k} m={m} t={t}"
+                    );
+                }
             }
         }
     }

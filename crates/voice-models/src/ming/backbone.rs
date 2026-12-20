@@ -1,7 +1,7 @@
 //! Dense Qwen2 token recurrence. New KV rows become visible only after every layer succeeds.
+mod team;
+
 use super::Hidden;
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ops, row_q8::RowQ8};
 use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, RopeTable};
@@ -12,6 +12,16 @@ const WIDTH: usize = 896;
 const FF: usize = 4864;
 const CONTEXT: usize = 1024;
 const LAYERS: usize = 24;
+
+fn finite_vec(name: &str, v: Vec<f32>) -> Result<Vec<f32>, TtsError> {
+    if v.iter().all(|x| x.is_finite()) {
+        Ok(v)
+    } else {
+        Err(TtsError::InvalidModel(format!(
+            "non-finite Ming tensor: {name}"
+        )))
+    }
+}
 
 struct Layer<'a> {
     input: Vec<f32>,
@@ -84,7 +94,10 @@ impl<'a> Backbone<'a> {
         let mut layers = Vec::new();
         for i in 0..LAYERS {
             let row = |key, n, k| pkg.tensor_row_q8(&format!("layers.{i}.{key}"), n, k);
-            let vec = |key, n| pkg.tensor_f32_vec_checked(&format!("layers.{i}.{key}"), n);
+            let vec = |key, n| {
+                let name = format!("layers.{i}.{key}");
+                finite_vec(&name, pkg.tensor_f32_vec_checked(&name, n)?)
+            };
             layers.push(Layer {
                 input: vec("input_layernorm.weight", WIDTH)?,
                 post: vec("post_attention_layernorm.weight", WIDTH)?,
@@ -101,10 +114,38 @@ impl<'a> Backbone<'a> {
             prompt,
             tokenizer,
             rope: RopeTable::new(64, CONTEXT, 1e6),
-            norm: pkg.tensor_f32_vec_checked("model.model.norm.weight", WIDTH)?,
-            stop: pkg.tensor_f32_vec_checked("stop_head.weight", 2 * WIDTH)?,
-            bias: pkg.tensor_f32_vec_checked("stop_head.bias", 2)?,
+            norm: finite_vec(
+                "model.model.norm.weight",
+                pkg.tensor_f32_vec_checked("model.model.norm.weight", WIDTH)?,
+            )?,
+            stop: finite_vec(
+                "stop_head.weight",
+                pkg.tensor_f32_vec_checked("stop_head.weight", 2 * WIDTH)?,
+            )?,
+            bias: finite_vec(
+                "stop_head.bias",
+                pkg.tensor_f32_vec_checked("stop_head.bias", 2)?,
+            )?,
         })
+    }
+
+    /// Approximate resident CPU heap bytes owned by the backbone (scales, norms, biases, stop head).
+    pub(super) fn heap_bytes(&self) -> u64 {
+        let f32_bytes = std::mem::size_of::<f32>() as u64;
+        let per_layer_f32: u64 = self
+            .layers
+            .iter()
+            .map(|l| {
+                (l.input.len()
+                    + l.post.len()
+                    + l.bias.len()
+                    + l.qkv.shape().0
+                    + l.out.shape().0
+                    + l.gate_up.shape().0
+                    + l.down.shape().0) as u64
+            })
+            .sum();
+        (per_layer_f32 + (self.norm.len() + self.stop.len() + self.bias.len()) as u64) * f32_bytes
     }
 
     /// Prefix and speaker slot are immutable for this package's single IP voice.
@@ -149,7 +190,7 @@ impl<'a> Backbone<'a> {
         }
         cache.ensure_capacity(pos + 1);
         if let Some(pool) = cpu.cpu_pool().filter(|p| p.num_threads() > 1) {
-            return self.step_team(pool, state, x, pos, cancel);
+            return team::step_team(self, pool, state, x, pos, cancel);
         }
         let mut qkv = [0.; 1152];
         let mut h = [0.; WIDTH];
@@ -167,16 +208,8 @@ impl<'a> Backbone<'a> {
             }
             self.rope.apply_inplace(&mut qkv[..1024], 16, pos);
             cache.write_token(i, pos, &qkv[896..1024], &qkv[1024..]);
-            let (keys, values) = cache.layer_mut(i);
-            let used = (pos + 1) * 128;
-            cpu.gqa_single::<CONTEXT>(
-                &qkv[..896],
-                &keys[..used],
-                &values[..used],
-                pos + 1,
-                64,
-                &mut attn,
-            );
+            let (k_used, v_used) = cache.layer_slices(i, pos + 1);
+            cpu.gqa_single::<CONTEXT>(&qkv[..896], k_used, v_used, pos + 1, 64, &mut attn);
             cpu.project_row_q8(&attn, &b.out, &mut h, &mut state.scratch);
             for (v, a) in x.iter_mut().zip(h) {
                 *v += a;
@@ -193,256 +226,6 @@ impl<'a> Backbone<'a> {
             return Err(TtsError::Internal("invalid Ming hidden state".into()));
         }
         cache.advance(1);
-        Ok(x)
-    }
-
-    /// Execute all 24 layers inside a single persistent worker team (`1` pool wakeup per step
-    /// instead of `144`), eliminating inter-operator dispatch overhead and inter-step spin waste.
-    fn step_team(
-        &self,
-        pool: &voice_hal::ClusterThreadPool,
-        state: &mut State,
-        x_in: Hidden,
-        pos: usize,
-        cancel: &CancelToken,
-    ) -> Result<Hidden, TtsError> {
-        struct SharedBufs<'a> {
-            x: UnsafeCell<Hidden>,
-            h: UnsafeCell<Hidden>,
-            qkv: UnsafeCell<[f32; 1152]>,
-            attn: UnsafeCell<Hidden>,
-            gu: UnsafeCell<[f32; 2 * FF]>,
-            act: UnsafeCell<[f32; FF]>,
-            hi: UnsafeCell<[i8; FF]>,
-            lo: UnsafeCell<[i8; FF]>,
-            unit: UnsafeCell<f32>,
-            cache: UnsafeCell<&'a mut KvCache>,
-        }
-        // SAFETY: Every phase strictly separates worker 0 serial writes from disjoint worker
-        // slice writes using `TeamBarrier::wait()` release/acquire edges.
-        unsafe impl Sync for SharedBufs<'_> {}
-
-        #[inline]
-        fn split_range(tid: usize, n_workers: usize, total: usize, grain: usize) -> (usize, usize) {
-            let tiles = total.div_ceil(grain);
-            let base = tiles / n_workers;
-            let rem = tiles % n_workers;
-            let start_tile = tid * base + tid.min(rem);
-            let my_tiles = base + usize::from(tid < rem);
-            let start = (start_tile * grain).min(total);
-            let end = ((start_tile + my_tiles) * grain).min(total);
-            (start, end)
-        }
-
-        let shared = SharedBufs {
-            x: UnsafeCell::new(x_in),
-            h: UnsafeCell::new([0.; WIDTH]),
-            qkv: UnsafeCell::new([0.; 1152]),
-            attn: UnsafeCell::new([0.; WIDTH]),
-            gu: UnsafeCell::new([0.; 2 * FF]),
-            act: UnsafeCell::new([0.; FF]),
-            hi: UnsafeCell::new([0; FF]),
-            lo: UnsafeCell::new([0; FF]),
-            unit: UnsafeCell::new(1.0),
-            cache: UnsafeCell::new(&mut state.cache),
-        };
-        let cancelled = AtomicBool::new(false);
-        let used = (pos + 1) * 128;
-
-        let shared_ref = &shared;
-        pool.run_team(|tid, n_workers, barrier| {
-            let shared = shared_ref;
-            let mut scores = [0.0_f32; CONTEXT];
-            for (i, b) in self.layers.iter().enumerate() {
-                if tid == 0 {
-                    if cancel.is_cancelled() {
-                        cancelled.store(true, Ordering::Release);
-                    } else {
-                        unsafe {
-                            ops::rmsnorm(&*shared.x.get(), &b.input, 1e-6, &mut *shared.h.get());
-                            let hi = &mut (&mut *shared.hi.get())[..WIDTH];
-                            let lo = &mut (&mut *shared.lo.get())[..WIDTH];
-                            *shared.unit.get() =
-                                RowQ8::quantize_activation(&*shared.h.get(), hi, lo);
-                        }
-                    }
-                }
-                if !barrier.wait() || cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-
-                // 1. QKV projection (1152 rows)
-                let (s, e) = split_range(tid, n_workers, 1152, 16);
-                if s < e {
-                    unsafe {
-                        let hi = &(&*shared.hi.get())[..WIDTH];
-                        let lo = &(&*shared.lo.get())[..WIDTH];
-                        let dst = &mut (&mut *shared.qkv.get())[s..e];
-                        b.qkv.project_rows_prequant(hi, lo, *shared.unit.get(), s, dst);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                if tid == 0 {
-                    unsafe {
-                        let qkv = &mut *shared.qkv.get();
-                        for (v, bias) in qkv.iter_mut().zip(&b.bias) {
-                            *v += bias;
-                        }
-                        self.rope.apply_inplace(&mut qkv[..1024], 16, pos);
-                        (*shared.cache.get()).write_token(i, pos, &qkv[896..1024], &qkv[1024..]);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                // 2. Parallel GQA over 14 query heads (head_dim = 64, group_size = 7)
-                let (hs, he) = split_range(tid, n_workers, 14, 1);
-                if hs < he {
-                    unsafe {
-                        let qkv = &*shared.qkv.get();
-                        let (keys, values) = (*shared.cache.get()).layer_mut(i);
-                        let k_used = &keys[..used];
-                        let v_used = &values[..used];
-                        let attn = &mut *shared.attn.get();
-                        for head in hs..he {
-                            let kv_off = (head / 7) * 64;
-                            gqa_attend_single(
-                                &qkv[head * 64..(head + 1) * 64],
-                                &k_used[kv_off..],
-                                &v_used[kv_off..],
-                                pos + 1,
-                                1,
-                                1,
-                                64,
-                                128,
-                                0.125,
-                                &mut scores,
-                                &mut attn[head * 64..(head + 1) * 64],
-                            );
-                        }
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                if tid == 0 {
-                    unsafe {
-                        let hi = &mut (&mut *shared.hi.get())[..WIDTH];
-                        let lo = &mut (&mut *shared.lo.get())[..WIDTH];
-                        *shared.unit.get() =
-                            RowQ8::quantize_activation(&*shared.attn.get(), hi, lo);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                // 3. Attention output projection (896 rows)
-                let (s, e) = split_range(tid, n_workers, WIDTH, 16);
-                if s < e {
-                    unsafe {
-                        let hi = &(&*shared.hi.get())[..WIDTH];
-                        let lo = &(&*shared.lo.get())[..WIDTH];
-                        let dst = &mut (&mut *shared.h.get())[s..e];
-                        b.out.project_rows_prequant(hi, lo, *shared.unit.get(), s, dst);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                if tid == 0 {
-                    unsafe {
-                        let x = &mut *shared.x.get();
-                        let h = &*shared.h.get();
-                        for (v, a) in x.iter_mut().zip(h) {
-                            *v += a;
-                        }
-                        ops::rmsnorm(x, &b.post, 1e-6, &mut *shared.h.get());
-                        let hi = &mut (&mut *shared.hi.get())[..WIDTH];
-                        let lo = &mut (&mut *shared.lo.get())[..WIDTH];
-                        *shared.unit.get() = RowQ8::quantize_activation(&*shared.h.get(), hi, lo);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                // 4. Gate + Up projection (9728 rows)
-                let (s, e) = split_range(tid, n_workers, 2 * FF, 16);
-                if s < e {
-                    unsafe {
-                        let hi = &(&*shared.hi.get())[..WIDTH];
-                        let lo = &(&*shared.lo.get())[..WIDTH];
-                        let dst = &mut (&mut *shared.gu.get())[s..e];
-                        b.gate_up
-                            .project_rows_prequant(hi, lo, *shared.unit.get(), s, dst);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                // 5. Parallel SwiGLU (4864 elements)
-                let (s, e) = split_range(tid, n_workers, FF, 64);
-                if s < e {
-                    unsafe {
-                        let gu = &*shared.gu.get();
-                        let dst = &mut (&mut *shared.act.get())[s..e];
-                        ops::silu_mul(&gu[s..e], &gu[FF + s..FF + e], dst);
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                if tid == 0 {
-                    unsafe {
-                        *shared.unit.get() = RowQ8::quantize_activation(
-                            &*shared.act.get(),
-                            &mut *shared.hi.get(),
-                            &mut *shared.lo.get(),
-                        );
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-
-                // 6. Down projection (896 rows) + fused residual add
-                let (s, e) = split_range(tid, n_workers, WIDTH, 16);
-                if s < e {
-                    unsafe {
-                        let hi = &*shared.hi.get();
-                        let lo = &*shared.lo.get();
-                        let dst = &mut (&mut *shared.h.get())[s..e];
-                        b.down
-                            .project_rows_prequant(hi, lo, *shared.unit.get(), s, dst);
-                        let x_slice = &mut (&mut *shared.x.get())[s..e];
-                        for (v, a) in x_slice.iter_mut().zip(dst.iter()) {
-                            *v += a;
-                        }
-                    }
-                }
-                if !barrier.wait() {
-                    return;
-                }
-            }
-        });
-
-        if cancelled.load(Ordering::Acquire) {
-            return Err(TtsError::Cancelled);
-        }
-        let x = shared.x.into_inner();
-        if !x.iter().all(|v| v.is_finite()) {
-            return Err(TtsError::Internal("invalid Ming hidden state".into()));
-        }
-        state.cache.advance(1);
         Ok(x)
     }
 
@@ -496,10 +279,7 @@ impl<'a> Backbone<'a> {
                 self.rope.apply_inplace(&mut row[..1024], 16, start_pos + t);
                 cache.write_token(i, start_pos + t, &row[896..1024], &row[1024..]);
             }
-            let (keys, values) = cache.layer_mut(i);
-            let total_kv = (start_pos + m) * 128;
-            let k_used = &keys[..total_kv];
-            let v_used = &values[..total_kv];
+            let (k_used, v_used) = cache.layer_slices(i, start_pos + m);
             if let Some(pool) = cpu.cpu_pool() {
                 pool.parallel_chunks_mut(&mut attn, 64, |first_slot, sub| {
                     let mut scores = [0.0_f32; CONTEXT];
@@ -582,7 +362,11 @@ impl<'a> Backbone<'a> {
         Ok(last)
     }
 
-    pub fn condition(&self, cpu: &impl ComputeBackend, mut x: Hidden) -> (Hidden, bool) {
+    pub fn condition(
+        &self,
+        cpu: &impl ComputeBackend,
+        mut x: Hidden,
+    ) -> Result<(Hidden, bool), TtsError> {
         cpu.rmsnorm_inplace(&mut x, &self.norm, 1e-6);
         let logit = |i: usize| {
             self.stop[i * WIDTH..(i + 1) * WIDTH]
@@ -590,14 +374,19 @@ impl<'a> Backbone<'a> {
                 .zip(&x)
                 .fold(self.bias[i], |sum, (w, v)| sum + w * v)
         };
-        let stop = logit(1) > logit(0);
-        (x, stop)
+        let l0 = logit(0);
+        let l1 = logit(1);
+        if !l0.is_finite() || !l1.is_finite() || !x.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::Internal("non-finite Ming stop logits".into()));
+        }
+        Ok((x, l1 > l0))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use voice_hal::{ClusterRole, ClusterThreadPool};
     use voice_nn::CpuBackend;
 
@@ -618,18 +407,11 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn step_team_and_prefill_batch_match_sequential_reference() {
-        let n_layers = 2usize;
-        let mut payloads: Vec<Vec<u8>> = Vec::new();
-        for l in 0..n_layers {
-            let base = (l as u64 + 1) * 100;
-            payloads.push(make_row_q8_payload(1152, WIDTH, base + 1));
-            payloads.push(make_row_q8_payload(WIDTH, WIDTH, base + 2));
-            payloads.push(make_row_q8_payload(FF * 2, WIDTH, base + 3));
-            payloads.push(make_row_q8_payload(WIDTH, FF, base + 4));
-        }
-
+    fn make_synthetic_backbone<'a>(
+        n_layers: usize,
+        payloads: &'a [Vec<u8>],
+        embed_bytes: &'a [u8],
+    ) -> Backbone<'a> {
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             let idx = l * 4;
@@ -643,8 +425,6 @@ mod tests {
                 down: RowQ8::from_payload(WIDTH, FF, &payloads[idx + 3]).unwrap(),
             });
         }
-
-        let embed_bytes = vec![0u8; WIDTH * 2];
         let mut vocab = serde_json::Map::new();
         let mut n = 0u32;
         for b in 0u32..=255 {
@@ -664,27 +444,38 @@ mod tests {
             "model": { "vocab": vocab, "merges": [] }
         }))
         .unwrap();
-        let backbone = Backbone {
+        Backbone {
             layers,
             rope: RopeTable::new(64, CONTEXT, 1e6),
             norm: vec![1.0; WIDTH],
             stop: vec![0.0; 2 * WIDTH],
             bias: vec![0.0; 2],
             tokenizer: ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&tok_json).unwrap(),
-            table: EmbeddingTable::from_bf16_bytes("embeddings", 1, WIDTH, &embed_bytes).unwrap(),
+            table: EmbeddingTable::from_bf16_bytes("embeddings", 1, WIDTH, embed_bytes).unwrap(),
             prompt: Prompt {
                 prefix: vec![0],
                 suffix: vec![0],
                 speaker_pad: 0,
             },
-        };
+        }
+    }
 
-        let pool_serial =
-            ClusterThreadPool::with_cluster_mask(ClusterRole::PerfSteady, 1, vec![], 0);
-        let pool_team =
-            ClusterThreadPool::with_cluster_mask(ClusterRole::PerfSteady, 4, vec![], 0);
+    #[test]
+    fn step_team_and_prefill_batch_match_sequential_reference() {
+        let n_layers = 2usize;
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        for l in 0..n_layers {
+            let base = (l as u64 + 1) * 100;
+            payloads.push(make_row_q8_payload(1152, WIDTH, base + 1));
+            payloads.push(make_row_q8_payload(WIDTH, WIDTH, base + 2));
+            payloads.push(make_row_q8_payload(FF * 2, WIDTH, base + 3));
+            payloads.push(make_row_q8_payload(WIDTH, FF, base + 4));
+        }
+        let embed_bytes = vec![0u8; WIDTH * 2];
+        let backbone = make_synthetic_backbone(n_layers, &payloads, &embed_bytes);
+
+        let pool_serial = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
         let cpu_serial = CpuBackend::pool_only(&pool_serial);
-        let cpu_team = CpuBackend::pool_only(&pool_team);
         let cancel = CancelToken::new();
 
         // Build 7 deterministic token vectors (exercises 4 + 2 + 1 batch tiles).
@@ -702,80 +493,126 @@ mod tests {
             cache: KvCache::new(n_layers, 128, 32),
             scratch: vec![0; FF * 2],
         };
-        let mut st_team = State {
-            cache: KvCache::new(n_layers, 128, 32),
-            scratch: vec![0; FF * 2],
-        };
-        let mut st_batch = State {
-            cache: KvCache::new(n_layers, 128, 32),
-            scratch: vec![0; FF * 2],
-        };
-
         let mut last_ref = [0.0_f32; WIDTH];
-        let mut last_team = [0.0_f32; WIDTH];
         for tok in &tokens {
             last_ref = backbone.step(&cpu_serial, &mut st_ref, *tok, &cancel).unwrap();
-            last_team = backbone.step(&cpu_team, &mut st_team, *tok, &cancel).unwrap();
         }
-        let last_batch = backbone
-            .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
-            .unwrap();
 
-        let max_team_diff = last_ref
-            .iter()
-            .zip(&last_team)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        let max_batch_diff = last_ref
-            .iter()
-            .zip(&last_batch)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_team_diff < 1e-5,
-            "step_team diverged from fallback: max_diff={max_team_diff}"
-        );
-        assert!(
-            max_batch_diff < 1e-5,
-            "prefill_batch diverged from sequential step: max_diff={max_batch_diff}"
-        );
+        // Exercise true multi-worker concurrency across 2, 3, and 4 workers (explicit non-empty
+        // core masks so `active_threads == n_workers`, never collapsing to 1).
+        for n_workers in [2usize, 3, 4] {
+            let cores: Vec<usize> = (0..n_workers).collect();
+            let pool_team = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, cores);
+            let observed_workers = AtomicUsize::new(0);
+            pool_team.run_team(|_, nw, barrier| {
+                observed_workers.store(nw, Ordering::Relaxed);
+                let _ = barrier.wait();
+            });
+            assert_eq!(
+                observed_workers.load(Ordering::Relaxed),
+                n_workers,
+                "run_team did not engage all {n_workers} workers"
+            );
 
-        assert_eq!(st_ref.cache.len(), 7);
-        assert_eq!(st_team.cache.len(), 7);
-        assert_eq!(st_batch.cache.len(), 7);
-        for l in 0..n_layers {
-            let (kr, vr) = st_ref.cache.layer_mut(l);
-            let (kt, vt) = st_team.cache.layer_mut(l);
-            let (kb, vb) = st_batch.cache.layer_mut(l);
-            let used = 7 * 128;
-            let k_team = kr[..used]
+            let cpu_team = CpuBackend::pool_only(&pool_team);
+            let mut st_team = State {
+                cache: KvCache::new(n_layers, 128, 32),
+                scratch: vec![0; FF * 2],
+            };
+            let mut last_team = [0.0_f32; WIDTH];
+            for tok in &tokens {
+                last_team = backbone.step(&cpu_team, &mut st_team, *tok, &cancel).unwrap();
+            }
+            let max_team_diff = last_ref
                 .iter()
-                .zip(&kt[..used])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            let v_team = vr[..used]
-                .iter()
-                .zip(&vt[..used])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            let k_batch = kr[..used]
-                .iter()
-                .zip(&kb[..used])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            let v_batch = vr[..used]
-                .iter()
-                .zip(&vb[..used])
+                .zip(&last_team)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
-                k_team < 1e-5 && v_team < 1e-5,
-                "KV team diff layer {l}: {k_team}/{v_team}"
+                max_team_diff < 1e-5,
+                "step_team ({n_workers}w) diverged from serial: max_diff={max_team_diff}"
             );
-            assert!(
-                k_batch < 1e-5 && v_batch < 1e-5,
-                "KV batch diff layer {l}: {k_batch}/{v_batch}"
-            );
+            assert_eq!(st_team.cache.len(), 7);
+            for l in 0..n_layers {
+                let (kr, vr) = st_ref.cache.layer(l);
+                let (kt, vt) = st_team.cache.layer(l);
+                let k_diff = kr
+                    .iter()
+                    .zip(kt)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let v_diff = vr
+                    .iter()
+                    .zip(vt)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    k_diff < 1e-5 && v_diff < 1e-5,
+                    "KV team ({n_workers}w) diff layer {l}: {k_diff}/{v_diff}"
+                );
+            }
+
+            // Also verify prefill_batch under 4 real workers.
+            if n_workers == 4 {
+                let mut st_batch = State {
+                    cache: KvCache::new(n_layers, 128, 32),
+                    scratch: vec![0; FF * 2],
+                };
+                let last_batch = backbone
+                    .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
+                    .unwrap();
+                let max_batch_diff = last_ref
+                    .iter()
+                    .zip(&last_batch)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_batch_diff < 1e-5,
+                    "prefill_batch diverged from serial: max_diff={max_batch_diff}"
+                );
+                assert_eq!(st_batch.cache.len(), 7);
+                for l in 0..n_layers {
+                    let (kr, vr) = st_ref.cache.layer(l);
+                    let (kb, vb) = st_batch.cache.layer(l);
+                    let k_diff = kr
+                        .iter()
+                        .zip(kb)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let v_diff = vr
+                        .iter()
+                        .zip(vb)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        k_diff < 1e-5 && v_diff < 1e-5,
+                        "KV batch diff layer {l}: {k_diff}/{v_diff}"
+                    );
+                }
+
+                // Multi-worker cancellation exits cleanly without deadlocking any sibling.
+                let cancel_now = CancelToken::new();
+                cancel_now.cancel();
+                let len_before = st_team.cache.len();
+                assert!(matches!(
+                    backbone.step(&cpu_team, &mut st_team, tokens[0], &cancel_now),
+                    Err(TtsError::Cancelled)
+                ));
+                assert_eq!(st_team.cache.len(), len_before);
+            }
         }
+    }
+
+    #[test]
+    fn condition_rejects_non_finite_stop_logits() {
+        let embed_bytes = vec![0u8; WIDTH * 2];
+        let mut backbone = make_synthetic_backbone(0, &[], &embed_bytes);
+        backbone.bias = vec![0.0, f32::NAN];
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let cpu = CpuBackend::pool_only(&pool);
+        assert!(matches!(
+            backbone.condition(&cpu, [1.0; WIDTH]),
+            Err(TtsError::Internal(_))
+        ));
     }
 }

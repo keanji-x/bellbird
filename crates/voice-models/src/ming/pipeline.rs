@@ -23,16 +23,14 @@ use voice_hal::{
 };
 use voice_nn::{resample::StreamingResampler, CpuBackend, SplitMix64};
 use voice_runtime::{
-    profile::Stage,
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
+    thermal::thermal_max_threads,
     *,
 };
 
 /// Default Perf-cluster thread cap for the B=1 dense backbone (matching `ClusterThreadPool`
 /// steady-state defaults while staying within the live OS `cpuset` / `core_ctl` core count).
 const MING_LM_MAX_THREADS: usize = 6;
-/// Thermal/Eco fallback thread cap to avoid oversubscription or heat buildup.
-const MING_LM_ECO_THREADS: usize = 4;
 /// Standard short spin budget (~25–50 µs, matching `ClusterThreadPool` default) so layer
 /// barriers stay lock-free without burning CPU during the ~18 ms NPU acoustic phase.
 const MING_NORMAL_SPIN_ITERS: usize = 12_000;
@@ -137,8 +135,17 @@ impl LoadedModel for MingPipeline {
         }
     }
     fn memory_footprint(&self) -> MemoryFootprint {
+        let resident_heap = self
+            .resident
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |r| {
+                r.wave.heap_bytes() + r.prefill.as_ref().map_or(0, |p| p.cached_prefix_bytes())
+            });
         MemoryFootprint {
             mmap_bytes: self.weights.borrow_owner().file_size_bytes() as u64,
+            cpu_ram_bytes: self.weights.borrow_dependent().heap_bytes() + resident_heap,
             ..Default::default()
         }
     }
@@ -211,6 +218,9 @@ impl VoicePipeline for MingPipeline {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
+        if req.text.trim().is_empty() {
+            return Err(TtsError::InvalidArgument("empty input text".into()));
+        }
         if req.voice_id != self.weights.borrow_owner().metadata.voices[0].voice_id {
             return Err(TtsError::UnknownVoice(req.voice_id));
         }
@@ -225,6 +235,7 @@ impl VoicePipeline for MingPipeline {
         let profile = self.profile.clone();
         let pool = self.pool.clone();
         let thermal_state = self.thermal.clone();
+        let base_hint = self.hint;
         let rate = self.rate;
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
         let tx = StreamSender::new(tx, rate)?;
@@ -235,33 +246,10 @@ impl VoicePipeline for MingPipeline {
             .spawn(move || {
                 let _permit = permit;
                 let run = || -> Result<(), TtsError> {
-                    // Re-probe live OS-allowed & unpaused cores on every stream so screen-off or
-                    // background `cpuset` / `core_ctl` shrinkage never oversubscribes cores.
-                    let mut live_mask = profile.cooperative_mask(true);
-                    live_mask.truncate(MING_LM_MAX_THREADS);
-                    if !live_mask.is_empty() {
-                        pool.update_affinity_mask(&live_mask);
-                    }
-                    let _ = pool.pin_caller_slot();
-                    let effective_thermal =
-                        thermal.max(ThermalLevel::from(thermal_state.load(Ordering::Acquire)));
-                    let eco = effective_thermal >= ThermalLevel::Moderate
-                        || query_thermal_headroom(10).is_some_and(|h| h.should_prefer_eco());
-                    pool.set_spin_iters(if eco { 0 } else { MING_NORMAL_SPIN_ITERS });
-                    let _cap = if eco {
-                        Some(pool.scoped_worker_cap(MING_LM_ECO_THREADS.min(live_mask.len().max(1))))
-                    } else {
-                        None
-                    };
                     let cpu = CpuBackend::pool_only(&pool);
                     let sonic = SonicTimeScaler::new(rate as usize);
                     let mut resampler = StreamingResampler::new(44100, rate);
-                    let mut wave = DecoderSession::new(
-                        None,
-                        || Box::new(Fragment::new(resident.wave.clone())),
-                        3528,
-                        Stage::AudioVae,
-                    )?;
+                    let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
                     let mut state = State::default();
                     let mut rng = SplitMix64::new(1234);
@@ -270,16 +258,43 @@ impl VoicePipeline for MingPipeline {
                         if token.is_cancelled() {
                             return Err(TtsError::Cancelled);
                         }
+                        // Re-probe live OS-allowed cores and thermal/ADPF headroom on every chunk
+                        // boundary so mid-stream heat buildup or screen-off cpuset shrinkage is
+                        // honored using the shared `thermal_max_threads` policy.
+                        let mut live_mask = profile.cooperative_mask(true);
+                        live_mask.truncate(MING_LM_MAX_THREADS);
+                        if !live_mask.is_empty() {
+                            pool.update_affinity_mask(&live_mask);
+                        }
+                        let _ = pool.pin_caller_slot();
+                        let effective_thermal =
+                            thermal.max(ThermalLevel::from(thermal_state.load(Ordering::Acquire)));
+                        let headroom = query_thermal_headroom(10);
+                        let hot = headroom.is_some_and(|h| h.is_hot());
+                        let eco = effective_thermal >= ThermalLevel::Moderate
+                            || headroom.is_some_and(|h| h.should_prefer_eco());
+                        pool.set_spin_iters(if eco { 0 } else { MING_NORMAL_SPIN_ITERS });
+                        let thread_cap = thermal_max_threads(effective_thermal, hot)
+                            .min(MING_LM_MAX_THREADS)
+                            .min(live_mask.len().max(1));
+                        let _cap = if thread_cap < MING_LM_MAX_THREADS {
+                            Some(pool.scoped_worker_cap(thread_cap))
+                        } else {
+                            None
+                        };
+                        let active_hint = if eco { PerfHint::Eco } else { base_hint };
                         let frames = resident.generate(
                             lm,
                             &cpu,
                             &mut state,
                             &piece.spoken,
                             &mut rng,
+                            active_hint,
                             &token,
                         )?;
-                        wave.reset();
-                        let samples = wave.decode(&frames, frames.len(), &pool, &token)?;
+                        wave_frag.reset();
+                        wave_frag.set_perf_hint(active_hint);
+                        let samples = wave_frag.decode(&frames, &pool, &token)?;
                         let pcm = resampler.convert(&samples, true);
                         let scaled = sonic.process(&pcm, clamped_rate);
                         let mut bytes = vec![0; scaled.len() * 2];
@@ -300,6 +315,7 @@ impl VoicePipeline for MingPipeline {
 }
 
 impl Resident {
+    #[allow(clippy::too_many_arguments)]
     fn generate(
         &self,
         lm: &Backbone<'_>,
@@ -307,11 +323,12 @@ impl Resident {
         state: &mut State,
         text: &str,
         rng: &mut SplitMix64,
+        hint: PerfHint,
         token: &CancelToken,
     ) -> Result<Vec<Latent>, TtsError> {
         let prompt = lm.prompt(text)?;
         let mut hidden = if let Some(pre) = &self.prefill {
-            pre.run(&prompt, lm, cpu, state, token)?
+            pre.run(&prompt, lm, cpu, state, hint, token)?
         } else {
             // CPU-only prefill can retain the fixed prefix of this stream's IP voice.
             state.cache.truncate(lm.prefix_len());
@@ -323,10 +340,11 @@ impl Resident {
         if processed < prompt.len() {
             hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
         }
+        let params = AccelRunParams::new(1, hint.to_abi());
         let mut frames = Vec::new();
         let mut prev = [0.; 64];
         for i in 0..640 {
-            let (cond, stop) = lm.condition(cpu, hidden);
+            let (cond, stop) = lm.condition(cpu, hidden)?;
             let mut noise = [0.; 64];
             for pair in noise.as_chunks_mut::<2>().0 {
                 let r = (-2. * rng.next_uniform_open().ln()).sqrt();
@@ -334,7 +352,9 @@ impl Resident {
                 pair[0] = (r * c) as f32;
                 pair[1] = (r * s) as f32;
             }
-            let z = self.step.advance_flow(&cond, &prev, noise, token)?;
+            let z = self
+                .step
+                .advance_flow_with_params(&cond, &prev, noise, &params, token)?;
             frames.push(z);
             if stop && i > 3 {
                 break;
@@ -342,7 +362,9 @@ impl Resident {
             if i == 639 {
                 return Err(TtsError::Internal("Ming stop not reached".into()));
             }
-            let next = self.step.advance_feedback(&z, token)?;
+            let next = self
+                .step
+                .advance_feedback_with_params(&z, &params, token)?;
             prev = z;
             hidden = lm.step(cpu, state, next, token)?;
         }

@@ -41,14 +41,16 @@ fn check_stride(len: usize, rows: usize, cols: usize, stride: usize) {
     );
 }
 
-/// Fast, accurate 4-lane AArch64 NEON `exp(x)` using Cody-Waite range reduction and a degree-5
-/// minimax polynomial (< 2 ULP relative error across `[-87, 88]`).
+/// Fast, accurate 4-lane AArch64 NEON `exp(x)` using Cody-Waite range reduction and a degree-6
+/// Taylor polynomial (< 3 ULP relative error across `[-87.3, 88.3]`). Lanes below `-87.33655`
+/// (including `-inf` attention masks) flush to exact `0.0`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn neon_exp_f32x4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
     use std::arch::aarch64::*;
     let lo = vdupq_n_f32(-87.336_55_f32);
     let hi = vdupq_n_f32(88.376_26_f32);
+    let underflow = vcltq_f32(x, lo);
     let xc = vminq_f32(vmaxq_f32(x, lo), hi);
     let log2e = vdupq_n_f32(std::f32::consts::LOG2_E);
     let n_f = vrndnq_f32(vmulq_f32(xc, log2e));
@@ -64,7 +66,8 @@ unsafe fn neon_exp_f32x4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch
     let poly = vfmaq_f32(vdupq_n_f32(1.0_f32), p, r);
     let n_i = vcvtnq_s32_f32(n_f);
     let pow2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_i, vdupq_n_s32(127))));
-    vmulq_f32(poly, pow2)
+    let res = vmulq_f32(poly, pow2);
+    vbslq_f32(underflow, vdupq_n_f32(0.0), res)
 }
 
 /// Numerically stable in-place softmax over `scores`, using 4-wide NEON `exp` on AArch64.

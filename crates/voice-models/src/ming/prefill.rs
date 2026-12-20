@@ -12,7 +12,6 @@ const WIDTH: usize = 896;
 
 pub(super) struct Prefill {
     graphs: Vec<Arc<dyn CompiledSubgraph>>,
-    params: AccelRunParams,
     prefix: std::sync::OnceLock<Vec<f32>>,
 }
 
@@ -79,8 +78,13 @@ impl Prefill {
         Ok(Some(Self {
             graphs,
             prefix: Default::default(),
-            params: AccelRunParams::new(1, hint.to_abi()),
         }))
+    }
+
+    pub fn cached_prefix_bytes(&self) -> u64 {
+        self.prefix
+            .get()
+            .map_or(0, |v| (v.len() * std::mem::size_of::<f32>()) as u64)
     }
 
     pub fn run(
@@ -89,6 +93,7 @@ impl Prefill {
         lm: &super::backbone::Backbone<'_>,
         cpu: &impl voice_nn::ComputeBackend,
         state: &mut super::backbone::State,
+        hint: PerfHint,
         cancel: &CancelToken,
     ) -> Result<Hidden, TtsError> {
         if lm.prefix_len() < P || prompt.len() <= P {
@@ -97,7 +102,11 @@ impl Prefill {
         state.cache.reset();
         if self.prefix.get().is_none() {
             lm.prefill_batch(cpu, state, &prompt[..P], cancel)?;
-            let _ = self.prefix.set(prefix_rows(&state.cache));
+            let rows = prefix_rows(&state.cache);
+            if !rows.iter().all(|v| v.is_finite()) {
+                return Err(TtsError::Internal("non-finite Ming prefix KV".into()));
+            }
+            let _ = self.prefix.set(rows);
         }
         let prefix = self.prefix.get().expect("initialized above");
         let cache = &mut state.cache;
@@ -108,6 +117,7 @@ impl Prefill {
         let mut y = vec![[0.; WIDTH]; S];
         let mut kv = vec![0.; 16 * S * 64];
         let shape = [S as u32, WIDTH as u32, 0, 0];
+        let params = AccelRunParams::new(1, hint.to_abi());
         cache.reset();
         cache.ensure_capacity(P + n);
         for (group, graph) in self.graphs.iter().enumerate() {
@@ -122,7 +132,7 @@ impl Prefill {
                     TensorOut::new(c"hidden", y.as_flattened_mut(), 2, shape),
                     TensorOut::new(c"kv", &mut kv, 4, [1, 16, S as u32, 64]),
                 ],
-                &self.params,
+                &params,
                 cancel,
             )?;
             import_group(cache, group, 0, P, P, past);

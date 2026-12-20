@@ -264,7 +264,7 @@ impl Drop for WorkerDoneGuard<'_> {
 /// without re-entering the pool dispatcher between operators. Automatically wakes all waiting
 /// siblings if any worker panics so unwinding never deadlocks.
 pub struct TeamBarrier {
-    parties: AtomicUsize,
+    parties: usize,
     arrived: CachePadded<AtomicUsize>,
     generation: CachePadded<AtomicUsize>,
     poisoned: CachePadded<AtomicBool>,
@@ -273,15 +273,11 @@ pub struct TeamBarrier {
 impl TeamBarrier {
     fn new(parties: usize) -> Self {
         Self {
-            parties: AtomicUsize::new(parties.max(1)),
+            parties: parties.max(1),
             arrived: CachePadded(AtomicUsize::new(0)),
             generation: CachePadded(AtomicUsize::new(0)),
             poisoned: CachePadded(AtomicBool::new(false)),
         }
-    }
-
-    fn set_parties(&self, parties: usize) {
-        self.parties.store(parties.max(1), Ordering::Release);
     }
 
     fn poison(&self) {
@@ -291,12 +287,11 @@ impl TeamBarrier {
     /// Wait for all team members to reach this barrier. Returns `false` if a sibling panicked.
     #[inline]
     pub fn wait(&self) -> bool {
-        let parties = self.parties.load(Ordering::Acquire);
-        if parties <= 1 {
+        if self.parties <= 1 {
             return !self.poisoned.0.load(Ordering::Acquire);
         }
         let gen = self.generation.0.load(Ordering::Acquire);
-        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == parties {
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.parties {
             self.arrived.0.store(0, Ordering::Relaxed);
             self.generation
                 .0
@@ -433,6 +428,11 @@ impl ClusterThreadPool {
         affinity_mask: Vec<usize>,
         spin_iters: usize,
     ) -> Self {
+        assert!(
+            core_ids.len() <= u16::MAX as usize,
+            "ClusterThreadPool worker count {} exceeds 16-bit dispatch_state capacity",
+            core_ids.len()
+        );
         let num_bg = core_ids.len().saturating_sub(1);
 
         let mask_len = affinity_mask.len().max(1);
@@ -666,21 +666,43 @@ impl ClusterThreadPool {
         };
         self.check_health(); // another caller may have failed while we waited
         let active_threads = worker_cap.min(total_tiles);
-        let active_bg = active_threads - 1;
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
             let func = &*(ctx as *const F);
             func(start, end);
         }
 
-        let ctx_ptr = (&f as *const F) as *const ();
+        self.dispatch_epoch(
+            trampoline::<F>,
+            (&f as *const F) as *const (),
+            total_items,
+            grain,
+            active_threads,
+            || {
+                if let Some((start, end)) = compute_slice(0, active_threads, total_items, grain) {
+                    in_callback(&self.shared, || f(start, end));
+                }
+            },
+        );
+    }
 
-        // Safety: `_dispatch_guard` serializes callers, and the previous epoch waited until
-        // all active background workers of that epoch finished reading `job`. Inactive workers
-        // (`worker_id >= active_threads`) never dereference `job`.
+    /// Shared lock-free epoch dispatch used by both [`parallel_for`] and [`run_team`].
+    /// Caller MUST hold `dispatch_busy` and ensure `active_threads >= 2`.
+    fn dispatch_epoch(
+        &self,
+        func: JobFn,
+        ctx_ptr: *const (),
+        total_items: usize,
+        grain: usize,
+        active_threads: usize,
+        run_caller: impl FnOnce(),
+    ) {
+        let active_bg = active_threads - 1;
+        // Safety: caller holds `_dispatch_guard`, and the previous epoch joined all active
+        // background workers before returning. Inactive workers (`>= active_threads`) never read `job`.
         unsafe {
             let job = &mut *self.shared.job.get();
-            job.func = Some(trampoline::<F>);
+            job.func = Some(func);
             job.ctx = ctx_ptr;
             job.total_items = total_items;
             job.grain = grain;
@@ -688,7 +710,8 @@ impl ClusterThreadPool {
         }
 
         self.shared.done_count.0.store(0, Ordering::Relaxed);
-        let prev_epoch = unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
+        let prev_epoch =
+            unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
         let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
         let next_epoch = if next_epoch == 0 { 1 } else { next_epoch };
         // SeqCst pairs with worker's `parked_mask.fetch_or(..., SeqCst)` + `dispatch_state.load(SeqCst)`
@@ -722,11 +745,7 @@ impl ClusterThreadPool {
             expected_done: active_bg,
         };
 
-        // Caller thread executes slice 0 immediately (zero handoff latency!).
-        if let Some((start, end)) = compute_slice(0, active_threads, total_items, grain) {
-            in_callback(&self.shared, || f(start, end));
-        }
-        // No worker may still borrow f when the original panic is resumed.
+        run_caller();
         drop(_wait_guard);
         if self.shared.failed.load(Ordering::Acquire) {
             let payload = self.shared.panic_payloads.lock().unwrap().remove(0);
@@ -737,6 +756,13 @@ impl ClusterThreadPool {
     /// Execute `f(worker_id, num_workers, barrier)` once on each active worker inside a single
     /// persistent parallel region, avoiding per-operator pool dispatch overhead across multi-layer
     /// inference loops.
+    ///
+    /// # Barrier Contract
+    /// All active workers MUST arrive at the exact same sequence of `barrier.wait()` calls.
+    /// To exit early (e.g., on cancellation), have worker 0 publish a shared stop flag before a
+    /// barrier and have every worker check that flag immediately after `barrier.wait()` returns.
+    /// Returning from a subset of workers before a barrier will deadlock the remaining siblings
+    /// (only panics automatically poison the barrier).
     ///
     /// Respects live `mask_core_count`, `max_active_workers`, and nested recursion safety.
     pub fn run_team<F>(&self, f: F)
@@ -768,7 +794,6 @@ impl ClusterThreadPool {
         }
 
         let barrier = TeamBarrier::new(active_threads);
-        barrier.set_parties(active_threads);
 
         struct TeamCtx<'a, F> {
             func: &'a F,
@@ -799,56 +824,18 @@ impl ClusterThreadPool {
             barrier: &barrier,
             active_threads,
         };
-        let active_bg = active_threads - 1;
-        unsafe {
-            let job = &mut *self.shared.job.get();
-            job.func = Some(team_trampoline::<F>);
-            job.ctx = (&ctx as *const TeamCtx<'_, F>) as *const ();
-            job.total_items = active_threads;
-            job.grain = 1;
-            job.active_workers = active_threads;
-        }
-
-        self.shared.done_count.0.store(0, Ordering::Relaxed);
-        let prev_epoch = unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
-        let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
-        let next_epoch = if next_epoch == 0 { 1 } else { next_epoch };
-        self.shared
-            .dispatch_state
-            .0
-            .store(pack_dispatch_state(next_epoch, active_threads), Ordering::SeqCst);
-
-        let need_wake = if active_threads <= 64 {
-            let active_mask = if active_threads == 64 {
-                !1u64
-            } else {
-                ((1u64 << active_threads) - 1) & !1u64
-            };
-            (self.shared.parked_mask.0.load(Ordering::SeqCst) & active_mask) != 0
-        } else {
-            self.shared.parked_workers.0.load(Ordering::SeqCst) > 0
-        };
-        if need_wake {
-            self.shared.cold_wakeups.0.fetch_add(1, Ordering::Relaxed);
-            let _guard = self.shared.park_lock.lock().expect("pool park lock");
-            self.shared.wake_cv.notify_all();
-        }
-
-        let _wait_guard = EpochWaitGuard {
-            shared: &self.shared,
-            expected_done: active_bg,
-        };
-
-        {
-            let mut guard = PoisonOnPanic(&barrier, false);
-            in_callback(&self.shared, || f(0, active_threads, &barrier));
-            guard.1 = true;
-        }
-        drop(_wait_guard);
-        if self.shared.failed.load(Ordering::Acquire) {
-            let payload = self.shared.panic_payloads.lock().unwrap().remove(0);
-            resume_unwind(payload);
-        }
+        self.dispatch_epoch(
+            team_trampoline::<F>,
+            (&ctx as *const TeamCtx<'_, F>) as *const (),
+            active_threads,
+            1,
+            active_threads,
+            || {
+                let mut guard = PoisonOnPanic(&barrier, false);
+                in_callback(&self.shared, || f(0, active_threads, &barrier));
+                guard.1 = true;
+            },
+        );
     }
 
     /// Execute `f(chunk_start, subslice)` in parallel over disjoint mutable chunks of `slice`.

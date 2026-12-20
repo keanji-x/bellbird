@@ -28,7 +28,16 @@ impl InverseStft {
         let window: Vec<f32> = (0..n)
             .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
             .collect();
-        let window_sq = window.iter().map(|&w| w * w).collect();
+        let window_sq: Vec<f32> = window.iter().map(|&w| w * w).collect();
+        // Verify NOLA (nonzero overlap-add) across one hop period so center-cropped
+        // normalization never divides by zero (e.g. rejects degenerate `n=8, hop=7`).
+        for r in 0..hop {
+            let sum: f32 = (r..n).step_by(hop).map(|i| window_sq[i]).sum();
+            assert!(
+                sum > 1e-8,
+                "InverseStft(n={n}, hop={hop}) violates NOLA at phase {r}"
+            );
+        }
         Self {
             n,
             half_fft: FftPlanner::new().plan_fft_inverse(half),

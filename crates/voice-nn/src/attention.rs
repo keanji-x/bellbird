@@ -85,16 +85,26 @@ unsafe fn gqa_attend_single_d64_neon(
     o_tok: &mut [f32],
 ) {
     use std::arch::aarch64::*;
+    assert!(group_size > 0, "gqa group_size must be positive");
     assert!(scores.len() >= kv_len);
-    assert!(q_tok.len() >= num_heads * 64);
-    assert!(o_tok.len() >= num_heads * 64);
-    let max_kv_h = num_heads.saturating_sub(1) / group_size;
-    let needed_kv = (kv_len - 1) * kv_dim + (max_kv_h + 1) * 64;
+    let q_elems = num_heads.checked_mul(64).expect("gqa num_heads overflow");
+    assert!(q_tok.len() >= q_elems && o_tok.len() >= q_elems);
+    if num_heads == 0 {
+        return;
+    }
+    let max_kv_h = (num_heads - 1) / group_size;
+    let head_end = max_kv_h
+        .checked_add(1)
+        .and_then(|h| h.checked_mul(64))
+        .expect("gqa kv head overflow");
+    let needed_kv = (kv_len - 1)
+        .checked_mul(kv_dim)
+        .and_then(|row_off| row_off.checked_add(head_end))
+        .expect("gqa kv buffer size overflow");
     assert!(k_seq.len() >= needed_kv && v_seq.len() >= needed_kv);
 
     let pk_base = k_seq.as_ptr();
     let pv_base = v_seq.as_ptr();
-    let ps = scores.as_mut_ptr();
 
     for head in 0..num_heads {
         let kv_h = head / group_size;
@@ -119,8 +129,9 @@ unsafe fn gqa_attend_single_d64_neon(
             vld1q_f32(pq.add(60)),
         ];
 
-        let mut pk = pk_base.add(kv_off);
-        for t in 0..kv_len {
+        for (t, score_slot) in scores[..kv_len].iter_mut().enumerate() {
+            // Compute exact in-bounds row pointer per step so no past-the-end pointer is formed.
+            let pk = pk_base.add(t * kv_dim + kv_off);
             let mut s0 = vmulq_f32(q[0], vld1q_f32(pk));
             let mut s1 = vmulq_f32(q[1], vld1q_f32(pk.add(4)));
             let mut s2 = vmulq_f32(q[2], vld1q_f32(pk.add(8)));
@@ -137,16 +148,14 @@ unsafe fn gqa_attend_single_d64_neon(
             s1 = vfmaq_f32(s1, q[13], vld1q_f32(pk.add(52)));
             s2 = vfmaq_f32(s2, q[14], vld1q_f32(pk.add(56)));
             s3 = vfmaq_f32(s3, q[15], vld1q_f32(pk.add(60)));
-            *ps.add(t) = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))) * scale;
-            pk = pk.add(kv_dim);
+            *score_slot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))) * scale;
         }
 
         voice_hal::ops::softmax_inplace(&mut scores[..kv_len]);
 
         let mut o = [vdupq_n_f32(0.0); 16];
-        let mut pv = pv_base.add(kv_off);
-        for ti in 0..kv_len {
-            let w = *ps.add(ti);
+        for (ti, &w) in scores[..kv_len].iter().enumerate() {
+            let pv = pv_base.add(ti * kv_dim + kv_off);
             o[0] = vfmaq_n_f32(o[0], vld1q_f32(pv), w);
             o[1] = vfmaq_n_f32(o[1], vld1q_f32(pv.add(4)), w);
             o[2] = vfmaq_n_f32(o[2], vld1q_f32(pv.add(8)), w);
@@ -163,7 +172,6 @@ unsafe fn gqa_attend_single_d64_neon(
             o[13] = vfmaq_n_f32(o[13], vld1q_f32(pv.add(52)), w);
             o[14] = vfmaq_n_f32(o[14], vld1q_f32(pv.add(56)), w);
             o[15] = vfmaq_n_f32(o[15], vld1q_f32(pv.add(60)), w);
-            pv = pv.add(kv_dim);
         }
         let po = o_tok.as_mut_ptr().add(head * 64);
         for (j, reg) in o.iter().enumerate() {
