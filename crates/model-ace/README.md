@@ -1,0 +1,44 @@
+# ACE Music Flash 端侧接入实验
+
+本 crate 对接 Bellbird 的 `EngineRuntime`、`LoadedModel`、独占 NPU 租约、`PluginAccelBackend` 和 `CompiledSubgraph::run_guarded`。独立的 Android 命令行程序使用现有 ABI v3 插件，未链接 ORT 或 QNN。测试范围为 SM8750、V79、固定歌词与曲式前缀、单个 128 帧窗口。未接入系统 TTS 服务或 Flutter 界面。
+
+## 执行边界
+
+- 每组在注册时处于 Parked，持有租约期间打开图。成功或返回错误后均卸载。每个图从自己的目录读取静态描述和编译清单。仅在受控的本地试验目录使用，audit.json 和权重需来自可信导出，未实现正式的签名分发。
+- 每份上下文从 audit.json 获取单个 FP32 输入和输出的名称、维度。由通用插件反射核对，张量不匹配、缺图或产生非有限值即失败。MemoryFootprint 的默认值表示本原型尚未统计内存，不能作为零内存使用的证据。
+- 音乐语言模型使用 6 个单步分片、循环写入、注入和输出头。8 个逻辑槽各持有单独的 KV、卷积历史与循环状态。分片使用无状态的图接口，历史显式输入并写回，Rust 交换工作区。插件内仍有复制。前缀逐行处理，与旧版的 8 行预填充有差异。
+- 其余模型分别为提示词和歌词编码器、DiT 和立体声解码器。CPU 处理嵌入查表、随机采样、AB3 步进和文件操作。手机上另用原实验的 pcm 工具做逆变换及 WAV 写入。
+- `probe` 和 `replay` 检查固定输入，`song` 使用独立采样器，依次运行 `text`、`music`、`flow`、`decode`。不能用两次自主采样的波形差异衡量推理误差。模型加载与跨进程时间使用外部时间戳，Rust 的 Instant 只报告活动时间。
+
+## 复现
+
+使用 Linux x86_64、Rust 的 aarch64-linux-android 目标、NDK r29、Python 3.11 和 uv。准备 [ACE Music Flash Q4_0](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF)，遵守原权重许可。示例提供原创歌词“末班车开过长街 / 车窗里亮起了月亮”和曲式计划的预分词输入，不含音频、生成的音乐 token 或模型权重。参考 [audio.cpp 模型实现](https://github.com/0xShug0/audio.cpp/tree/87edf55514c36b79e1fcf6e6c378134c718413d9/src/models/ace_music)。从 GGUF 还原浮点 ONNX 图，HTP 使用 FP16。
+
+从仓库根目录执行。prepare 只准备输入和编译图，预留数十 GiB 空间。请使用新的输出目录。本实验使用独立的 QNN EP 2.4.0 环境，与主线 VoxCPM2 的工具链分开。
+
+```bash
+set -eu
+D=tools/ace-flash/npu
+source "$D/window_env.sh"
+N=target/ace-flash/npu
+uv venv --python 3.11 "$N/venv"
+uv pip install --python "$N/venv/bin/python" -r "$D/requirements.txt"
+mkdir -p "$N/android"
+curl -fSL https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android-qnn/1.29.0/onnxruntime-android-qnn-1.29.0.aar -o "$N/android/ort.aar"
+echo "cc4cfd72a47703aee65d8e6ce7448fa7488e3fff6556f9d6d354ec1687347cfd  $N/android/ort.aar" | sha256sum -c -
+unzip -oq "$N/android/ort.aar" 'headers/*' 'jni/arm64-v8a/*' -d "$N/android"
+bash "$D/bellbird.sh" prepare "$ACE_GGUF"
+bash "$D/bellbird.sh" build
+bash "$D/bellbird.sh" run
+```
+
+运行前将 QNN_ANDROID_RUNTIME 指向 QNN 2.48.x 的 Android 运行库目录，需有 libQnnHtp.so、libQnnSystem.so、libQnnHtpV79Stub.so 和 libQnnHtpV79Skel.so。ADB_SERVER_SOCKET 应指向仅连接目标设备的 ADB 服务。run 使用独立的手机临时目录，退出后清理，结果保存在 target/bird-flash 下。
+
+默认初始噪声由 NumPy 固定种子生成。要复现逐样本对照，prepare 前设置 ACE_NOISE 指向相同的 128 × 128 小端 FP32 初始噪声，run 前设置 ACE_BASELINE 指向含 sample.ids 和 clip.wav 的旧输出目录。测试不构成 Level 1 认证。
+
+## 本地检查
+
+```bash
+cargo test -p model-ace
+"$N/venv/bin/python" -m pytest -q "$D/test_cache.py" "$D/test_decoder.py" "$D/test_tower.py"
+```
