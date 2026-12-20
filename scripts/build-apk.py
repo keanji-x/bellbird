@@ -15,7 +15,7 @@ Drives the full Bellbird NPU / Shell APK pipeline from declarative TOML profiles
   6. Flutter Release APK build (`--build-name` / `--build-number`)
   7. Hard release gates: `zipalign -c -P 16 4`, `apksigner verify` (rejects debug
      signing by default), `aapt2` permission audit (`QUERY_ALL_PACKAGES` forbidden;
-     per-profile `forbid_permissions` and 0-permission ModelPack), `SHA256SUMS.txt`
+     per-profile `forbid_permissions`), `SHA256SUMS.txt`
      & `build-receipt.json`
   8. Optional safe `--push` (+ `--with-prosody`) to `/sdcard/Download/` on target phone
 
@@ -41,7 +41,6 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from xml.sax.saxutils import escape as xml_escape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 QNN_TOOLS_DIR = str(REPO_ROOT / "tools" / "qnn-locdit-export")
@@ -55,11 +54,8 @@ PROFILES_DIR = REPO_ROOT / "build" / "profiles"
 SOC_REGISTRY_PATH = qnn_targets.SOC_REGISTRY_PATH
 DEFAULT_LOCAL_CONFIG = REPO_ROOT / "build" / "local.toml"
 DEFAULT_PROFILE_ID = "voxcpm2-npu-v79"
-BUILD_MODES = ("all-in-one", "core", "model-pack")
+BUILD_MODES = ("all-in-one", "core", "bbpack")
 HOST_PACKAGE_NAME = "io.bellbird.tts"
-MODEL_PACK_PACKAGE_PREFIX = "io.bellbird.pack."
-MODEL_PACK_ACTION = "io.bellbird.tts.action.MODEL_PACK"
-MODEL_PACK_MAX_PACKAGE_LEN = 128
 MAX_PROFILE_EXTENDS_DEPTH = 4
 PROFILE_STEM_REGEX = re.compile(r"^[A-Za-z0-9_-]+$")
 HEXAGON_ARCH_REGEX = re.compile(r"^[vV]?([0-9]+)$")
@@ -192,6 +188,9 @@ class ResolvedPlan:
     keep_gradle_apk: bool
     recipe: Optional[str] = None
     quantization_plan: Optional[Dict[str, Any]] = None
+    bbpack_signing_key: Optional[Path] = None
+    min_app_version_code: int = 0
+    model_id: str = ""
 
 
 def _resolve_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
@@ -220,6 +219,7 @@ def _assert_no_symlink_in_path(
     *,
     stop_at: Optional[Path] = None,
     label: str = "path",
+    redact_path: bool = False,
 ) -> None:
     """Reject a symlink at `path` itself OR at ANY ancestor component (both inside `stop_at` and for external paths)."""
     if path is None:
@@ -250,14 +250,26 @@ def _assert_no_symlink_in_path(
             st = os.lstat(cur)
         except FileNotFoundError:
             break
+        except OSError:
+            if redact_path:
+                raise ValueError(f"Invalid or inaccessible {label} component (<redacted>)") from None
+            raise
         if stat.S_ISLNK(st.st_mode):
+            if redact_path:
+                raise ValueError(f"Refusing symlink {label} component (<redacted>)") from None
             raise ValueError(f"Refusing symlink {label} component: {cur}")
 
     try:
         st = os.lstat(path_norm)
     except FileNotFoundError:
         return
+    except OSError:
+        if redact_path:
+            raise ValueError(f"Invalid or inaccessible {label} (<redacted>)") from None
+        raise
     if stat.S_ISLNK(st.st_mode):
+        if redact_path:
+            raise ValueError(f"Refusing symlink {label} (<redacted>)") from None
         raise ValueError(f"Refusing symlink {label}: {path_norm}")
 
 
@@ -733,20 +745,19 @@ def _collect_builtin_voice_anchors(voices_dir: Path) -> List[Path]:
     return out
 
 
-def sanitize_model_pack_package_name(profile_id: str) -> str:
-    """Convert a profile ID into a valid Android package name `io.bellbird.pack.<slug>`."""
-    raw = re.sub(r"[^a-z0-9_]+", "_", profile_id.strip().lower())
-    slug = re.sub(r"_+", "_", raw).strip("_")
-    if not slug:
-        slug = "default"
-    if not ("a" <= slug[0] <= "z"):
-        slug = f"p_{slug}"
-    max_slug_len = MODEL_PACK_MAX_PACKAGE_LEN - len(MODEL_PACK_PACKAGE_PREFIX)
-    slug = slug[:max_slug_len].rstrip("_") or "default"
-    pkg = f"{MODEL_PACK_PACKAGE_PREFIX}{slug}"
-    if not re.fullmatch(r"io\.bellbird\.pack\.[a-z][a-z0-9_]*", pkg) or len(pkg) > MODEL_PACK_MAX_PACKAGE_LEN:
-        raise ValueError(f"Unable to derive valid Companion ModelPack package name from {profile_id!r}: {pkg!r}")
-    return pkg
+def sanitize_bbpack_id(raw: str) -> str:
+    """Convert a profile ID or slug into a safe `.bbpack` packId matching `^[a-z0-9][a-z0-9_-]{0,63}$`."""
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
+    if not cleaned:
+        cleaned = "default"
+    if not cleaned[0].isalnum():
+        cleaned = f"p-{cleaned}"
+    cleaned = cleaned[:64].rstrip("-_") or "default"
+    if cleaned.endswith(".qtts") or cleaned.endswith(".bbpack"):
+        cleaned = cleaned.rsplit(".", 1)[0]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", cleaned):
+        raise ValueError(f"Unable to derive valid .bbpack packId from {raw!r}: {cleaned!r}")
+    return cleaned
 
 
 def sanitize_release_slug(raw: str) -> str:
@@ -1076,16 +1087,16 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
             artifact_name = f"Bellbird-Core-{profile_id}-{version_tag}.apk"
         package_name = HOST_PACKAGE_NAME
         default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}-core"
-    elif mode == "model-pack":
+    elif mode == "bbpack":
         pack_suffix = f"{version_suffix}-pack" if version_suffix else "pack"
         build_name = f"{ver_clean}-{pack_suffix}"
         if release_naming:
             ver_rel = sanitize_release_version(version_tag)
-            artifact_name = f"bellbird-model-{ver_rel}-{release_slug}.apk"
+            artifact_name = f"bellbird-model-{ver_rel}-{release_slug}.bbpack"
         else:
-            artifact_name = f"Bellbird-ModelPack-{profile_id}-{version_tag}.apk"
-        package_name = sanitize_model_pack_package_name(profile_id)
-        default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}-model-pack"
+            artifact_name = f"Bellbird-ModelPack-{profile_id}-{version_tag}.bbpack"
+        package_name = sanitize_bbpack_id(profile_id)
+        default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}-bbpack"
     else:
         build_name = f"{ver_clean}-{version_suffix}" if version_suffix else ver_clean
         if release_naming:
@@ -1154,25 +1165,25 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     full_b4 = getattr(args, "full_npu_b4", False) or any(
         sg in layout.LM_B4 for sg in subgraphs
     )
-    if mode == "model-pack" and full_b4 and recipe is None:
+    if mode == "bbpack" and full_b4 and recipe is None:
         recipe = "voxcpm2-v3"
     rebuild = getattr(args, "rebuild_recipe", False)
     if rebuild and not recipe:
-        raise ValueError("--rebuild-recipe requires a ModelPack recipe")
+        raise ValueError("--rebuild-recipe requires a bbpack recipe")
     quantization_plan = None
     if recipe or full_b4:
         if not slim_npu or accel_backend != "qnn" or not qnn_arch_info or not qnn_arch_info["native_w4a16"]:
             raise ValueError("Full-NPU B4 requires a slim QNN profile with native W4A16")
         subgraphs.extend(sg for sg in layout.B4 if sg not in subgraphs)
     if recipe:
-        if mode != "model-pack" or not quantize_embed_q8 or len(graph_dirs) != 1:
-            raise ValueError("Recipe requires --mode model-pack, slim Q8 and exactly one --graph-dir")
+        if mode != "bbpack" or not quantize_embed_q8 or len(graph_dirs) != 1:
+            raise ValueError("Recipe requires --mode bbpack, slim Q8 and exactly one --graph-dir")
         quantization_plan = model_recipe.build_plan(recipe, profile_id, normalized_hexagon_arch, rebuild=rebuild)
         if not quantization_plan["archive"]:
-            # Preserve the Android package ID for upgrades; isolate test artifacts and receipts.
             validate_safe_basename(profile_id, label="profile id")
             key = f"{recipe}-{quantization_plan['policy_sha256'][:12]}-{build_number}"
-            artifact_name = f"{Path(artifact_name).stem}-candidate-{key}.apk"
+            ext = ".bbpack" if mode == "bbpack" else ".apk"
+            artifact_name = f"{Path(artifact_name).stem}-candidate-{key}{ext}"
             default_out_dir = REPO_ROOT / "dist" / "candidates"
 
     validate_safe_basename(artifact_name, label="artifact name")
@@ -1271,6 +1282,31 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         if perm and perm not in forbid_permissions:
             forbid_permissions.append(perm)
 
+    local_signing = local_cfg.get("signing", {})
+    bbpack_key_raw = (
+        getattr(args, "bbpack_signing_key", None)
+        or os.environ.get("BELLBIRD_BBPACK_SIGNING_KEY")
+        or local_signing.get("bbpack_signing_key")
+        or signing.get("bbpack_signing_key")
+    )
+    bbpack_signing_key = _resolve_lexical_path(bbpack_key_raw)
+    _assert_no_symlink_in_path(
+        bbpack_signing_key,
+        stop_at=REPO_ROOT,
+        label="bbpack_signing_key",
+        redact_path=True,
+    )
+
+    cli_min_app_vc = getattr(args, "min_app_version_code", None)
+    if cli_min_app_vc is not None:
+        if cli_min_app_vc < 0:
+            raise ValueError(f"--min-app-version-code must be >= 0 (got {cli_min_app_vc})")
+        min_app_version_code = int(cli_min_app_vc)
+    else:
+        min_app_version_code = int(build_number)
+
+    model_id = str(model.get("id", "")).strip() or "voxcpm2"
+
     return ResolvedPlan(
         profile_path=profile_path,
         local_config_path=local_path,
@@ -1333,6 +1369,9 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         keep_gradle_apk=bool(args.keep_gradle_apk),
         recipe=recipe,
         quantization_plan=quantization_plan,
+        bbpack_signing_key=bbpack_signing_key,
+        min_app_version_code=min_app_version_code,
+        model_id=model_id,
     )
 
 
@@ -1529,50 +1568,39 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
     checks: List[CheckItem] = []
     qtts_info: Optional[QttsInfo] = None
     is_core = plan.mode == "core"
-    is_model_pack = plan.mode == "model-pack"
+    is_bbpack = plan.mode == "bbpack"
 
-    # 1. Android SDK & build-tools (plus android.jar for model-pack aapt2 link)
-    bt = _find_build_tools(plan.android_sdk)
-    android_jar = _find_android_jar(plan.android_sdk) if is_model_pack else None
-    sdk_tools_ok = bool(
-        bt and (bt / "zipalign").is_file() and (bt / "apksigner").is_file() and (bt / "aapt2").is_file()
-    )
-    if sdk_tools_ok and (not is_model_pack or android_jar is not None):
-        detail: Dict[str, Any] = {"sdk": str(plan.android_sdk), "build_tools": str(bt)}
-        if android_jar is not None:
-            detail["android_jar"] = str(android_jar)
-        checks.append(
-            CheckItem(
-                "android_sdk",
-                "ok",
-                f"Android SDK ready ({bt.name})",
-                detail,
-            )
-        )
-    elif sdk_tools_ok and is_model_pack and android_jar is None:
-        checks.append(
-            CheckItem(
-                "android_sdk",
-                "fail",
-                "Android SDK platforms/android-*/android.jar not found (required for model-pack aapt2 link)",
-                {"sdk": str(plan.android_sdk), "build_tools": str(bt)},
-                fix="Install an Android SDK platform (e.g. platforms;android-35) under ANDROID_HOME.",
-            )
-        )
+    # 1. Android SDK & build-tools
+    if is_bbpack:
+        checks.append(CheckItem("android_sdk", "ok", "bbpack mode (Android SDK not required)"))
     else:
-        checks.append(
-            CheckItem(
-                "android_sdk",
-                "fail",
-                "Android SDK build-tools (zipalign/apksigner/aapt2) not found",
-                {"sdk": str(plan.android_sdk) if plan.android_sdk else None},
-                fix="Set ANDROID_HOME / ANDROID_SDK_ROOT or `[toolchains].android_sdk` in `build/local.toml`.",
-            )
+        bt = _find_build_tools(plan.android_sdk)
+        sdk_tools_ok = bool(
+            bt and (bt / "zipalign").is_file() and (bt / "apksigner").is_file() and (bt / "aapt2").is_file()
         )
+        if sdk_tools_ok:
+            checks.append(
+                CheckItem(
+                    "android_sdk",
+                    "ok",
+                    f"Android SDK ready ({bt.name})",
+                    {"sdk": str(plan.android_sdk), "build_tools": str(bt)},
+                )
+            )
+        else:
+            checks.append(
+                CheckItem(
+                    "android_sdk",
+                    "fail",
+                    "Android SDK build-tools (zipalign/apksigner/aapt2) not found",
+                    {"sdk": str(plan.android_sdk) if plan.android_sdk else None},
+                    fix="Set ANDROID_HOME / ANDROID_SDK_ROOT or `[toolchains].android_sdk` in `build/local.toml`.",
+                )
+            )
 
     # 2. Android NDK
-    if is_model_pack:
-        checks.append(CheckItem("android_ndk", "ok", "ModelPack mode (zero-code data APK; NDK not required)"))
+    if is_bbpack:
+        checks.append(CheckItem("android_ndk", "ok", "bbpack mode (NDK not required)"))
     else:
         clang = (
             plan.android_ndk
@@ -1601,35 +1629,66 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             )
 
     # 3. Flutter & JDK
-    if is_model_pack:
-        checks.append(CheckItem("flutter", "ok", "ModelPack mode (zero-code data APK; Flutter not required)"))
-    elif plan.flutter_cmd and plan.flutter_cmd.is_file():
-        checks.append(CheckItem("flutter", "ok", f"Flutter found ({plan.flutter_cmd})"))
+    if is_bbpack:
+        checks.append(CheckItem("flutter", "ok", "bbpack mode (Flutter not required)"))
+        checks.append(CheckItem("jdk", "ok", "bbpack mode (JDK not required)"))
     else:
-        checks.append(
-            CheckItem(
-                "flutter",
-                "fail",
-                "Flutter executable not found",
-                fix="Add flutter to PATH or set `[toolchains].flutter_bin` in `build/local.toml`.",
+        if plan.flutter_cmd and plan.flutter_cmd.is_file():
+            checks.append(CheckItem("flutter", "ok", f"Flutter found ({plan.flutter_cmd})"))
+        else:
+            checks.append(
+                CheckItem(
+                    "flutter",
+                    "fail",
+                    "Flutter executable not found",
+                    fix="Add flutter to PATH or set `[toolchains].flutter_bin` in `build/local.toml`.",
+                )
             )
-        )
 
-    if plan.java_home and (plan.java_home / "bin" / "java").is_file():
-        checks.append(CheckItem("jdk", "ok", f"JDK found ({plan.java_home})"))
-    else:
-        checks.append(
-            CheckItem(
-                "jdk",
-                "fail",
-                "JDK 17 not found",
-                fix="Set JAVA_HOME or `[toolchains].java_home` in `build/local.toml`.",
+        if plan.java_home and (plan.java_home / "bin" / "java").is_file():
+            checks.append(CheckItem("jdk", "ok", f"JDK found ({plan.java_home})"))
+        else:
+            checks.append(
+                CheckItem(
+                    "jdk",
+                    "fail",
+                    "JDK 17 not found",
+                    fix="Set JAVA_HOME or `[toolchains].java_home` in `build/local.toml`.",
+                )
             )
-        )
 
-    # 4. Release signing
+    # 4. Signing (Ed25519 key for bbpack, Android release keystore for APK)
     key_props = REPO_ROOT / "app" / "android" / "key.properties"
-    if key_props.is_file():
+    if is_bbpack:
+        if plan.bbpack_signing_key and plan.bbpack_signing_key.is_file():
+            checks.append(
+                CheckItem(
+                    "signing",
+                    "ok",
+                    "Ed25519 bbpack signing key configured",
+                    {"bbpack_signing_key_configured": True},
+                )
+            )
+        elif plan.accel_backend != "none":
+            checks.append(
+                CheckItem(
+                    "signing",
+                    "fail",
+                    "Ed25519 signing key required for .bbpack with accelerator artifacts",
+                    {"bbpack_signing_key_configured": False},
+                    fix="Pass `--bbpack-signing-key <key.pem>`, set `BELLBIRD_BBPACK_SIGNING_KEY`, or configure `[signing].bbpack_signing_key` in `build/local.toml`.",
+                )
+            )
+        else:
+            checks.append(
+                CheckItem(
+                    "signing",
+                    "ok",
+                    "bbpack CPU-only mode (Ed25519 signing key optional)",
+                    {"bbpack_signing_key_configured": False},
+                )
+            )
+    elif key_props.is_file():
         cert_sha = _expected_keystore_sha256(key_props, plan.java_home)
         if cert_sha:
             checks.append(
@@ -1665,8 +1724,8 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
         )
 
     # 5. Clean staging slots in app/android/app/src/main/assets
-    if is_model_pack:
-        checks.append(CheckItem("staging_clean", "ok", "ModelPack mode (isolated temp staging; app/ untouched)"))
+    if is_bbpack:
+        checks.append(CheckItem("staging_clean", "ok", "bbpack mode (isolated temp staging; app/ untouched)"))
     else:
         assets_dir = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "assets"
         dirty_assets: List[str] = []
@@ -1693,7 +1752,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             CheckItem(
                 "model_qtts",
                 "ok",
-                "Core APK mode (no bundled .qtts; uses Companion ModelPack or local storage)",
+                "Core APK mode (no bundled .qtts; uses .bbpack or local storage)",
             )
         )
     elif plan.model_qtts:
@@ -1747,12 +1806,12 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     fix="Pass `--model /path/to/voxcpm2_with_enc.qtts` or set `[paths.by_profile.<id>].qtts` in `build/local.toml`.",
                 )
             )
-    elif is_model_pack:
+    elif is_bbpack:
         checks.append(
             CheckItem(
                 "model_qtts",
                 "fail",
-                f"ModelPack mode requires a .qtts model, but profile '{plan.profile_id}' has none configured",
+                f"bbpack mode requires a .qtts model, but profile '{plan.profile_id}' has none configured",
                 fix="Pass `--model /path/to/model.qtts` or choose a model profile (e.g. `voxcpm2-npu-v79`).",
             )
         )
@@ -1761,13 +1820,13 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
 
     # 7. Accelerator plugin, runtime libs, and HTP graphs
     if plan.accel_backend != "none":
-        # 7a. Runtime libs (Core + All-in-One only; ModelPack is pure data)
-        if is_model_pack:
+        # 7a. Runtime libs (Core + All-in-One only; bbpack is pure data)
+        if is_bbpack:
             checks.append(
                 CheckItem(
                     "accel_runtime_libs",
                     "ok",
-                    "ModelPack mode (runtime .so bundled in Core APK)",
+                    "bbpack mode (runtime .so bundled in Core APK)",
                 )
             )
         elif plan.runtime_libs_dir and (plan.runtime_libs_dir.exists() or plan.runtime_libs_dir.is_symlink()):
@@ -1868,12 +1927,12 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             )
 
         # 7b. Plugin build capability / prebuilt (Core + All-in-One only)
-        if is_model_pack:
+        if is_bbpack:
             checks.append(
                 CheckItem(
                     "accel_plugin",
                     "ok",
-                    "ModelPack mode (plugin .so bundled in Core APK)",
+                    "bbpack mode (plugin .so bundled in Core APK)",
                 )
             )
         elif plan.plugin_mode == "prebuilt":
@@ -1919,13 +1978,13 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     )
                 )
 
-        # 7c. HTP graphs + IR version inspection (ModelPack + All-in-One only; Core skips graphs)
+        # 7c. HTP graphs + IR version inspection (bbpack + All-in-One only; Core skips graphs)
         if is_core:
             checks.append(
                 CheckItem(
                     "accel_graphs",
                     "ok",
-                    "Core APK mode (NPU graphs provided by Companion ModelPack)",
+                    "Core APK mode (NPU graphs provided by .bbpack archive)",
                 )
             )
         else:
@@ -2251,7 +2310,6 @@ def _verify_apk_release_gates(
     require_16kb_align: bool,
     allow_debug_sign: bool,
     forbid_permissions: Sequence[str],
-    require_zero_permissions: bool = False,
 ) -> Tuple[str, List[str]]:
     if require_16kb_align:
         _run([str(zipalign), "-c", "-P", "16", "4", str(apk_path)], env=base_env)
@@ -2291,10 +2349,6 @@ def _verify_apk_release_gates(
         check=True,
     ).stdout
     declared_perms = re.findall(r"uses-permission(?:-[a-z0-9-]+)?:\s+name='([^']+)'", perm_dump)
-    if require_zero_permissions and declared_perms:
-        raise RuntimeError(
-            f"Release gate FAILED: Companion ModelPack APK must declare 0 permissions, found: {declared_perms}"
-        )
     for forbidden in forbid_permissions:
         if forbidden in declared_perms:
             raise RuntimeError(f"Release gate FAILED: forbidden permission '{forbidden}' present in APK!")
@@ -2302,278 +2356,151 @@ def _verify_apk_release_gates(
     return actual_cert_sha, declared_perms
 
 
-def build_model_pack_apk(
+def build_bbpack_archive(
     *,
-    package_name: str,
-    version_code: int,
-    version_name: str,
-    app_label: str,
-    out_apk: Path,
-    android_sdk: Path,
-    java_home: Optional[Path],
-    key_properties_path: Optional[Path],
-    allow_debug_sign: bool,
+    pack_id: str,
+    model_id: str,
+    pack_version: str,
+    target_arch: str,
+    min_app_version_code: int,
+    out_bbpack: Path,
     model_qtts: Path,
     model_asset_name: str,
     accel_backend: str = "none",
     accel_bundle_dir: Optional[Path] = None,
+    qnn_sdk_version: str = "",
     voices_dir: Optional[Path] = None,
     prosody_qtts: Optional[Path] = None,
-    require_16kb_align: bool = True,
-    forbid_permissions: Sequence[str] = DEFAULT_FORBID_PERMISSIONS,
+    signing_key: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Build a pure-data, zero-code, same-signature Companion ModelPack APK via aapt2 + zipalign + apksigner."""
-    if not re.fullmatch(r"io\.bellbird\.pack\.[a-z][a-z0-9_]*", package_name) or len(package_name) > MODEL_PACK_MAX_PACKAGE_LEN:
-        raise ValueError(f"Invalid Companion ModelPack package_name: {package_name!r}")
-    if version_code <= 0:
-        raise ValueError(f"version_code must be >= 1 (got {version_code})")
+    """Build and optionally Ed25519-sign a `.bbpack` archive via `scripts/bbpack.py`."""
     accel_backend = validate_accel_backend_id(accel_backend)
     _assert_direct_regular_file(model_qtts)
+    if accel_backend != "none" and (signing_key is None or not signing_key.is_file()):
+        raise ValueError(
+            "Ed25519 signing key is required to build a .bbpack with accelerator artifacts"
+        )
     if not model_asset_name or "/" in model_asset_name or "\\" in model_asset_name or not model_asset_name.endswith(".qtts"):
-        raise ValueError(f"Invalid model_asset_name for Companion ModelPack: {model_asset_name!r}")
+        raise ValueError(f"Invalid model_asset_name for .bbpack: {model_asset_name!r}")
 
-    bt = _find_build_tools(android_sdk)
-    if bt is None:
-        raise FileNotFoundError(f"Android SDK build-tools not found under {android_sdk}")
-    android_jar = _find_android_jar(android_sdk)
-    if android_jar is None:
-        raise FileNotFoundError(f"Android SDK platforms/android-*/android.jar not found under {android_sdk}")
-    aapt2 = bt / "aapt2"
-    zipalign = bt / "zipalign"
-    apksigner = bt / "apksigner"
-
-    base_env = os.environ.copy()
-    base_env["ANDROID_HOME"] = str(android_sdk)
-    base_env["ANDROID_SDK_ROOT"] = str(android_sdk)
-    if java_home:
-        base_env["JAVA_HOME"] = str(java_home)
-        base_env["PATH"] = f"{java_home / 'bin'}:{base_env.get('PATH', '')}"
-
-    pack_work_dir = Path(tempfile.mkdtemp(prefix="bellbird-modelpack-"))
+    stage_root = Path(tempfile.mkdtemp(prefix="bellbird-bbpack-stage-"))
     try:
-        pack_assets = pack_work_dir / "assets"
-        pack_assets.mkdir(parents=True, exist_ok=True)
-
-        # 1. Stage .qtts at assets/<model_asset_name>
-        _link_or_copy(model_qtts, pack_assets / model_asset_name)
-
-        # 2. Stage optional NPU accel bundle under assets/accel/<backend>/ (direct regular files only)
+        cmd: List[str] = [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "bbpack.py"),
+            "pack",
+            "--output",
+            str(out_bbpack),
+            "--pack-id",
+            pack_id,
+            "--model-id",
+            model_id,
+            "--pack-version",
+            pack_version,
+            "--target-arch",
+            target_arch,
+            "--accel-backend",
+            accel_backend,
+            "--qnn-sdk-version",
+            qnn_sdk_version,
+            "--min-app-version-code",
+            str(min_app_version_code),
+            "--model",
+            str(model_qtts),
+            "--model-file",
+            model_asset_name,
+        ]
         if accel_backend != "none" and accel_bundle_dir is not None:
-            bundle_files = _iter_direct_regular_files(accel_bundle_dir)
-            accel_dst = pack_assets / "accel" / accel_backend
-            accel_dst.mkdir(parents=True, exist_ok=True)
-            for item in bundle_files:
-                _link_or_copy(item, accel_dst / item.name)
+            cmd.extend(["--accel-dir", str(accel_bundle_dir)])
 
-        # 3. Stage optional built-in studio voice anchors under assets/voices/ (explicit allowlist only)
         if voices_dir is not None and (voices_dir.exists() or voices_dir.is_symlink()):
             anchors = _collect_builtin_voice_anchors(voices_dir)
             if anchors:
-                voices_dst = pack_assets / "voices"
-                voices_dst.mkdir(parents=True, exist_ok=True)
+                voices_stage = stage_root / "voices"
+                voices_stage.mkdir(parents=True, exist_ok=True)
                 for p in anchors:
-                    _link_or_copy(p, voices_dst / p.name)
+                    _link_or_copy(p, voices_stage / p.name)
+                cmd.extend(["--voices-dir", str(voices_stage)])
 
-        # 4. Stage optional bundled prosody director under assets/prosody/*.qtts.bin
         if prosody_qtts is not None and (prosody_qtts.exists() or prosody_qtts.is_symlink()):
             _assert_direct_regular_file(prosody_qtts)
-            prosody_dst = pack_assets / "prosody"
-            prosody_dst.mkdir(parents=True, exist_ok=True)
+            prosody_stage = stage_root / "prosody"
+            prosody_stage.mkdir(parents=True, exist_ok=True)
             bundled_name = (
                 prosody_qtts.name if prosody_qtts.name.endswith(".qtts.bin") else f"{prosody_qtts.stem}.qtts.bin"
             )
-            _link_or_copy(prosody_qtts, prosody_dst / bundled_name)
+            _link_or_copy(prosody_qtts, prosody_stage / bundled_name)
+            cmd.extend(["--prosody-dir", str(prosody_stage)])
 
-        # 5. Write zero-code, zero-permission manifest with disabled marker service
-        manifest_path = pack_work_dir / "AndroidManifest.xml"
-        manifest_xml = (
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
-            f'    package="{xml_escape(package_name)}"\n'
-            f'    android:versionCode="{version_code}"\n'
-            f'    android:versionName="{xml_escape(version_name)}">\n'
-            '    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />\n'
-            '    <application\n'
-            f'        android:label="{xml_escape(app_label)}"\n'
-            '        android:hasCode="false">\n'
-            '        <service\n'
-            '            android:name="io.bellbird.pack.ModelPackMarker"\n'
-            '            android:exported="true"\n'
-            '            android:enabled="false">\n'
-            '            <intent-filter>\n'
-            f'                <action android:name="{MODEL_PACK_ACTION}" />\n'
-            '            </intent-filter>\n'
-            '        </service>\n'
-            '    </application>\n'
-            '</manifest>\n'
-        )
-        manifest_path.write_text(manifest_xml, encoding="utf-8")
-
-        unaligned_apk = pack_work_dir / "modelpack-unaligned.apk"
-        aligned_apk = pack_work_dir / "modelpack-aligned.apk"
-        _run(
-            [
-                str(aapt2),
-                "link",
-                "-I",
-                str(android_jar),
-                "--manifest",
-                str(manifest_path),
-                "-A",
-                str(pack_assets),
-                "-0",
-                ".qtts",
-                "--min-sdk-version",
-                "28",
-                "--target-sdk-version",
-                "35",
-                "--version-code",
-                str(version_code),
-                "--version-name",
-                version_name,
-                "-o",
-                str(unaligned_apk),
-            ],
-            cwd=pack_work_dir,
-            env=base_env,
-            label=f"Linking pure-data Companion ModelPack APK ({package_name})",
-        )
-
-        # Align for 16 KB page alignment & 4-byte uncompressed AssetManager.openFd() mmap
-        _run(
-            [str(zipalign), "-f", "-P", "16", "4", str(unaligned_apk), str(aligned_apk)],
-            cwd=pack_work_dir,
-            env=base_env,
-            label="Aligning Companion ModelPack APK (zipalign -P 16 4)",
-        )
-
-        # Sign with exact same release keystore (via env vars so passwords never leak into argv)
-        out_apk.parent.mkdir(parents=True, exist_ok=True)
-        sign_env = base_env.copy()
-        if key_properties_path is not None and key_properties_path.is_file():
-            props = _read_key_properties(key_properties_path)
-            sf_raw = props.get("storeFile", "")
-            store_pass = props.get("storePassword", "")
-            key_alias = props.get("keyAlias", "")
-            key_pass = props.get("keyPassword", store_pass)
-            if not sf_raw or not store_pass or not key_alias:
-                raise RuntimeError(f"Incomplete signing properties in {key_properties_path}")
-            sf = Path(sf_raw)
-            if not sf.is_absolute():
-                sf = key_properties_path.parent / sf
-            if not sf.is_file():
-                raise FileNotFoundError(f"Keystore file not found: {sf}")
-            sign_env["APKSIGNER_KS_PASS"] = store_pass
-            sign_env["APKSIGNER_KEY_PASS"] = key_pass
-            ks_path = sf
-        elif allow_debug_sign:
-            debug_ks = Path.home() / ".android" / "debug.keystore"
-            if not debug_ks.is_file():
-                raise FileNotFoundError(
-                    f"No key.properties and debug keystore not found at {debug_ks}"
-                )
-            sign_env["APKSIGNER_KS_PASS"] = "android"
-            sign_env["APKSIGNER_KEY_PASS"] = "android"
-            key_alias = "androiddebugkey"
-            ks_path = debug_ks
+        pack_env = os.environ.copy()
+        if signing_key is not None and signing_key.is_file():
+            # Pass signing key via environment so the private key path never enters argv/logs.
+            pack_env["BELLBIRD_BBPACK_SIGNING_KEY"] = str(signing_key)
         else:
-            raise RuntimeError(
-                "Release signing config missing (app/android/key.properties); pass --allow-debug-sign only for local tests."
-            )
+            pack_env.pop("BELLBIRD_BBPACK_SIGNING_KEY", None)
 
-        _run(
-            [
-                str(apksigner),
-                "sign",
-                "--ks",
-                str(ks_path),
-                "--ks-pass",
-                "env:APKSIGNER_KS_PASS",
-                "--ks-key-alias",
-                key_alias,
-                "--key-pass",
-                "env:APKSIGNER_KEY_PASS",
-                "--v1-signing-enabled",
-                "true",
-                "--v2-signing-enabled",
-                "true",
-                "--out",
-                str(out_apk),
-                str(aligned_apk),
-            ],
-            cwd=pack_work_dir,
-            env=sign_env,
-            label=f"Signing Companion ModelPack APK ({out_apk.name})",
+        out_bbpack.parent.mkdir(parents=True, exist_ok=True)
+        _run(cmd, env=pack_env, label=f"Packing .bbpack archive ({out_bbpack.name})")
+
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import bbpack as bbpack_mod  # type: ignore
+
+        pub_hex: Optional[str] = None
+        if signing_key is not None and signing_key.is_file():
+            pub_hex = bbpack_mod.public_key_hex_from_private_key(signing_key)
+
+        verify_info = bbpack_mod.verify_bbpack(
+            out_bbpack,
+            public_key_hex=pub_hex,
+            require_signature=(accel_backend != "none"),
         )
-
-        # Verify uncompressed ZIP_STORED .qtts entry for zero-copy AssetManager.openFd() mmap
-        qtts_zip_member = f"assets/{model_asset_name}"
-        with zipfile.ZipFile(out_apk, "r") as zf:
-            try:
-                zi = zf.getinfo(qtts_zip_member)
-            except KeyError as exc:
-                raise RuntimeError(f"Signed ModelPack APK missing expected asset {qtts_zip_member}") from exc
-            if zi.compress_type != zipfile.ZIP_STORED:
-                raise RuntimeError(
-                    f"ModelPack asset {qtts_zip_member} must be ZIP_STORED (uncompressed), got compress_type={zi.compress_type}"
-                )
-
-        actual_cert_sha, declared_perms = _verify_apk_release_gates(
-            apk_path=out_apk,
-            zipalign=zipalign,
-            apksigner=apksigner,
-            aapt2=aapt2,
-            base_env=base_env,
-            key_props=key_properties_path,
-            java_home=java_home,
-            require_16kb_align=require_16kb_align,
-            allow_debug_sign=allow_debug_sign,
-            forbid_permissions=forbid_permissions,
-            require_zero_permissions=True,
-        )
-
         return {
-            "signer_cert_sha256": actual_cert_sha,
-            "permissions": declared_perms,
-            "apk_sha256": _sha256_file(out_apk),
-            "apk_size_bytes": out_apk.stat().st_size,
+            "pack_id": verify_info["packId"],
+            "model_id": verify_info["modelId"],
+            "model_file": verify_info["modelFile"],
+            "min_app_version_code": verify_info["minAppVersionCode"],
+            "signed": verify_info["signed"],
+            "file_count": verify_info["fileCount"],
+            "apk_sha256": _sha256_file(out_bbpack),
+            "apk_size_bytes": out_bbpack.stat().st_size,
         }
     finally:
-        shutil.rmtree(pack_work_dir, ignore_errors=True)
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str, Any]:
-    assert plan.android_sdk is not None
-    assert plan.java_home is not None
-
     is_core = plan.mode == "core"
-    is_model_pack = plan.mode == "model-pack"
-    if not is_model_pack:
-        assert plan.android_ndk is not None
-        assert plan.flutter_cmd is not None
-
-    bt = _find_build_tools(plan.android_sdk)
-    assert bt is not None
-    zipalign = bt / "zipalign"
-    apksigner = bt / "apksigner"
-    aapt2 = bt / "aapt2"
+    is_bbpack = plan.mode == "bbpack"
 
     base_env = os.environ.copy()
-    base_env["ANDROID_HOME"] = str(plan.android_sdk)
-    base_env["ANDROID_SDK_ROOT"] = str(plan.android_sdk)
-    if plan.android_ndk:
+    bt: Optional[Path] = None
+    zipalign: Optional[Path] = None
+    apksigner: Optional[Path] = None
+    aapt2: Optional[Path] = None
+    if not is_bbpack:
+        assert plan.android_sdk is not None
+        assert plan.java_home is not None
+        assert plan.android_ndk is not None
+        assert plan.flutter_cmd is not None
+        bt = _find_build_tools(plan.android_sdk)
+        assert bt is not None
+        zipalign = bt / "zipalign"
+        apksigner = bt / "apksigner"
+        aapt2 = bt / "aapt2"
+        base_env["ANDROID_HOME"] = str(plan.android_sdk)
+        base_env["ANDROID_SDK_ROOT"] = str(plan.android_sdk)
         base_env["ANDROID_NDK_HOME"] = str(plan.android_ndk)
-    base_env["ANDROID_API"] = str(plan.android_api)
-    base_env["JAVA_HOME"] = str(plan.java_home)
-    path_parts = [str(plan.java_home / "bin")]
-    if plan.flutter_cmd:
-        path_parts.insert(0, str(plan.flutter_cmd.parent))
-    base_env["PATH"] = f"{':'.join(path_parts)}:{base_env.get('PATH', '')}"
-    base_env["RUSTC_WRAPPER"] = ""
-    base_env["CARGO_TARGET_DIR"] = str(plan.cargo_target_dir)
-    base_env["CARGO_BUILD_JOBS"] = str(plan.cargo_build_jobs)
-    base_env["RAYON_NUM_THREADS"] = str(plan.cargo_build_jobs)
-    base_env["VOICE_BACKEND"] = plan.voice_backend
+        base_env["ANDROID_API"] = str(plan.android_api)
+        base_env["JAVA_HOME"] = str(plan.java_home)
+        path_parts = [str(plan.flutter_cmd.parent), str(plan.java_home / "bin")]
+        base_env["PATH"] = f"{':'.join(path_parts)}:{base_env.get('PATH', '')}"
+        base_env["RUSTC_WRAPPER"] = ""
+        base_env["CARGO_TARGET_DIR"] = str(plan.cargo_target_dir)
+        base_env["CARGO_BUILD_JOBS"] = str(plan.cargo_build_jobs)
+        base_env["RAYON_NUM_THREADS"] = str(plan.cargo_build_jobs)
+        base_env["VOICE_BACKEND"] = plan.voice_backend
 
     assets_dir = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "assets"
     jnilibs_dir = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "jniLibs" / "arm64-v8a"
@@ -2584,9 +2511,9 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
     work_dir = Path(tempfile.mkdtemp(prefix=f"bellbird-build-{plan.profile_id}-"))
 
     try:
-        # Step 1: Build core native engine + JNI bridge (All-in-One & Core only; ModelPack is zero-code)
-        if is_model_pack:
-            print("==> [1/6] Skipping native Rust/JNI build (--mode model-pack)", flush=True)
+        # Step 1: Build core native engine + JNI bridge (All-in-One & Core only; bbpack is pure data)
+        if is_bbpack:
+            print("==> [1/6] Skipping native Rust/JNI build (--mode bbpack)", flush=True)
         elif not plan.skip_native:
             _run(
                 [str(REPO_ROOT / "app" / "scripts" / "build_native.sh")],
@@ -2598,7 +2525,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
         # Step 2: Prepare ABI v3 accelerator plugin & verify compliance (All-in-One & Core only)
         plugin_so: Optional[Path] = None
-        if plan.accel_backend != "none" and not is_model_pack:
+        if plan.accel_backend != "none" and not is_bbpack:
             if plan.plugin_mode == "prebuilt":
                 assert plan.prebuilt_plugin_so is not None
                 plugin_so = plan.prebuilt_plugin_so
@@ -2630,7 +2557,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 label=f"[2/6] Auditing {plugin_so.name} with voice-cli verify-plugin",
             )
 
-        # Step 2.5: Optional Full-NPU slim .qtts pruning (All-in-One & ModelPack only; Core has no .qtts)
+        # Step 2.5: Optional Full-NPU slim .qtts pruning (All-in-One & bbpack only; Core has no .qtts)
         effective_model_qtts = None if is_core else plan.model_qtts
         if is_core:
             qtts_info = None
@@ -2668,7 +2595,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             qtts_info = inspect_qtts_header(effective_model_qtts)
 
         recipe_receipt = None
-        # Step 3: Prepare accel bundle & emit accel_bundle_manifest.json (All-in-One & ModelPack only)
+        # Step 3: Prepare accel bundle & emit accel_bundle_manifest.json (All-in-One & bbpack only)
         bundle_stage_dir = work_dir / "accel-bundle"
         if plan.accel_backend != "none" and not is_core:
             assert qtts_info is not None
@@ -2750,34 +2677,40 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         bundled_hexagon_arches: List[str] = []
         key_props = REPO_ROOT / "app" / "android" / "key.properties"
 
-        if is_model_pack:
+        if is_bbpack:
             assert effective_model_qtts is not None
             if plan.bundle_prosody and plan.prosody_qtts is not None:
                 prosody_bundled_fp = inspect_qtts_header(plan.prosody_qtts).model_fp
+            qnn_sdk_version = ""
+            manifest_path = bundle_stage_dir / "accel_bundle_manifest.json"
+            if plan.accel_backend != "none" and manifest_path.is_file():
+                try:
+                    m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    qnn_sdk_version = str(m_data.get("runtime_compat", {}).get("qnn_sdk_version", "")).strip()
+                except (OSError, ValueError, TypeError):
+                    qnn_sdk_version = ""
             plan.out_dir.mkdir(parents=True, exist_ok=True)
-            pack_res = build_model_pack_apk(
-                package_name=plan.package_name,
-                version_code=plan.build_number,
-                version_name=plan.build_name,
-                app_label=f"Bellbird Model Pack ({plan.profile_id})",
-                out_apk=plan.out_apk,
-                android_sdk=plan.android_sdk,
-                java_home=plan.java_home,
-                key_properties_path=key_props if key_props.is_file() else None,
-                allow_debug_sign=plan.allow_debug_sign,
+            pack_res = build_bbpack_archive(
+                pack_id=plan.package_name,
+                model_id=plan.model_id or (qtts_info.model_id if qtts_info else "voxcpm2") or "voxcpm2",
+                pack_version=plan.version_tag,
+                target_arch=plan.hexagon_arch or "cpu",
+                min_app_version_code=plan.min_app_version_code,
+                out_bbpack=plan.out_apk,
                 model_qtts=effective_model_qtts,
                 model_asset_name=plan.model_asset_name,
                 accel_backend=plan.accel_backend,
                 accel_bundle_dir=bundle_stage_dir if plan.accel_backend != "none" else None,
+                qnn_sdk_version=qnn_sdk_version,
                 voices_dir=plan.voices_dir,
                 prosody_qtts=plan.prosody_qtts if plan.bundle_prosody else None,
-                require_16kb_align=plan.require_16kb_align,
-                forbid_permissions=plan.forbid_permissions,
+                signing_key=plan.bbpack_signing_key,
             )
-            actual_cert_sha = pack_res["signer_cert_sha256"]
-            declared_perms = pack_res["permissions"]
+            actual_cert_sha = ""
+            declared_perms = []
             apk_sha256 = pack_res["apk_sha256"]
             apk_size = pack_res["apk_size_bytes"]
+            bbpack_signed = bool(pack_res["signed"])
         else:
             # Step 4: Atomically stage assets + jniLibs into app/
             print("==> [4/6] Staging APK assets and native accelerator libraries...", flush=True)
@@ -2886,6 +2819,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     accel_backend=plan.accel_backend,
                     required_runtime_libs=effective_runtime_libs,
                 )
+            assert zipalign is not None and apksigner is not None and aapt2 is not None
             actual_cert_sha, declared_perms = _verify_apk_release_gates(
                 apk_path=plan.out_apk,
                 zipalign=zipalign,
@@ -2900,6 +2834,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             )
             apk_sha256 = _sha256_file(plan.out_apk)
             apk_size = plan.out_apk.stat().st_size
+            bbpack_signed = False
 
         (plan.out_dir / "SHA256SUMS.txt").write_text(
             f"{apk_sha256}  {plan.out_apk.name}\n", encoding="utf-8"
@@ -2951,6 +2886,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "apk_path": str(plan.out_apk),
             "apk_size_bytes": apk_size,
             "apk_sha256": apk_sha256,
+            **({"bbpack_path": str(plan.out_apk), "pack_id": plan.package_name, "min_app_version_code": plan.min_app_version_code, "signed": bbpack_signed, "bbpack_signing_key_configured": bool(plan.bbpack_signing_key)} if is_bbpack else {}),
             "signer_cert_sha256": actual_cert_sha,
             "permissions": declared_perms,
             "accel_backend": plan.accel_backend,
@@ -3010,9 +2946,11 @@ def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
         "is_universal_core": plan.is_universal_core,
         "graph_dirs": [] if plan.mode == "core" else [str(d) for d in plan.graph_dirs],
         "subgraphs": [] if plan.mode == "core" else plan.subgraphs,
-        "runtime_libs_dir": None if plan.mode == "model-pack" else (str(plan.runtime_libs_dir) if plan.runtime_libs_dir else None),
-        "required_runtime_libs": [] if plan.mode == "model-pack" else plan.required_runtime_libs,
-        "optional_arch_runtime_libs": [] if plan.mode == "model-pack" else plan.optional_arch_runtime_libs,
+        "runtime_libs_dir": None if plan.mode == "bbpack" else (str(plan.runtime_libs_dir) if plan.runtime_libs_dir else None),
+        "required_runtime_libs": [] if plan.mode == "bbpack" else plan.required_runtime_libs,
+        "optional_arch_runtime_libs": [] if plan.mode == "bbpack" else plan.optional_arch_runtime_libs,
+        "bbpack_signing_key_configured": bool(plan.bbpack_signing_key),
+        "min_app_version_code": plan.min_app_version_code,
         "plugin_mode": plan.plugin_mode,
         "max_ir_version": plan.max_ir_version,
         "auto_cap_ir": plan.auto_cap_ir,
@@ -3040,14 +2978,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--mode",
         choices=list(BUILD_MODES),
         default=None,
-        help="Packaging mode: all-in-one (default for chip profiles), core (default for voxcpm2-core-qcom), or model-pack (zero-code companion data APK).",
+        help="Packaging mode: all-in-one (default for chip profiles), core (default for voxcpm2-core-qcom), or bbpack (signed .bbpack model archive).",
     )
     p.add_argument(
         "--release-naming",
         dest="release_naming",
         action="store_true",
         default=None,
-        help="Use standardized lowercase hyphenated release artifact naming (bellbird-<ver>-qcom-arm64.apk / bellbird-model-<ver>-<chip>-<arch>.apk).",
+        help="Use standardized lowercase hyphenated release artifact naming (bellbird-<ver>-qcom-arm64.apk / bellbird-model-<ver>-<chip>-<arch>.bbpack).",
     )
     p.add_argument(
         "--no-release-naming",
@@ -3070,7 +3008,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--model", default=None, help="Override path to packed .qtts model.")
     p.add_argument("--voices-dir", default=None, help="Optional directory containing built-in *.wav voice anchors to bundle.")
     p.add_argument("--rebuild-recipe", action="store_true", help="Require fresh compiler evidence even for an archived target")
-    p.add_argument("--recipe", help="Use reviewed ModelPack recipe in build/recipes (implies B4)")
+    p.add_argument("--recipe", help="Use reviewed bbpack recipe in build/recipes (implies B4)")
+    p.add_argument("--bbpack-signing-key", default=None, help="Path to Ed25519 PKCS8 PEM private key for signing .bbpack archives (or BELLBIRD_BBPACK_SIGNING_KEY / [signing].bbpack_signing_key).")
+    p.add_argument("--min-app-version-code", type=int, default=None, help="Minimum Android versionCode recorded in .bbpack pack_manifest.json (defaults to --build-number).")
     p.add_argument("--full-npu-b4", action="store_true", help="Include shared v79 B4 decode and acoustic graphs")
     p.add_argument("--graph-dir", action="append", default=None, help="Override HTP graph directory (repeatable).")
     p.add_argument("--runtime-libs-dir", default=None, help="Override directory containing QNN/ORT arm64-v8a .so files.")

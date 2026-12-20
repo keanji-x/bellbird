@@ -17,14 +17,15 @@ Map<String, dynamic> _validCatalogMap() => {
       'status': 'available',
       'targets': {
         'v79': {
-          'version': 'model-v1',
-          'fileName': 'bellbird-model-v1-sd8elite-v79.apk',
+          'version': 'model-v4',
+          'fileName': 'bellbird-voxcpm2-v79.bbpack',
           'sizeBytes': 1685774336,
           'sha256':
               'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3',
-          'cnPath': 'releases/model-v1/bellbird-model-v1-sd8elite-v79.apk',
+          'minAppVersionCode': 1,
+          'cnPath': 'releases/model-v4/bellbird-voxcpm2-v79.bbpack',
           'intlUrl':
-              'https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk',
+              'https://github.com/keanji-x/bellbird/releases/download/model-v4/bellbird-voxcpm2-v79.bbpack',
         },
       },
     },
@@ -60,10 +61,14 @@ void main() {
     expect(vox.targets.keys, containsAll(['v79', 'v75']));
     expect(
       vox.targets['v79']!.fileName,
-      'bellbird-model-v1-sd8elite-v79.apk',
+      'bellbird-voxcpm2-v79.bbpack',
     );
     expect(vox.targets['v79']!.sizeBytes, 1681376732);
+    expect(vox.targets['v79']!.minAppVersionCode, 1);
     expect(vox.targets['v79']!.cnPath, isEmpty);
+    expect(vox.targets['v79']!.intlUrl, isEmpty);
+    expect(vox.targets['v79']!.sha256, isEmpty);
+    expect(vox.targets['v75']!.fileName, 'bellbird-voxcpm2-v75.bbpack');
     expect(vox.targets['v75']!.sizeBytes, 1613333980);
 
     final music = catalog.models[1];
@@ -153,12 +158,13 @@ void main() {
     expect(ModelCatalog.tryParseJson(jsonEncode(negSize)), isNull);
   });
 
-  test('rejects tampered target fileName, sha256, cnPath, and intlUrl', () {
+  test('rejects tampered target fileName, .apk targets, sha256, cnPath, and intlUrl', () {
     for (final badFile in [
-      '../evil.apk',
-      'dir/evil.apk',
-      'a..b.apk',
+      '../evil.bbpack',
+      'dir/evil.bbpack',
+      'a..b.bbpack',
       '.hidden',
+      'legacy-pack.apk',
       '',
     ]) {
       final map = _validCatalogMap();
@@ -264,11 +270,11 @@ void main() {
             as Map<String, dynamic>;
     expect(
       ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.minAppVersionCode,
-      0,
+      1,
     );
     expect(
       ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.isDirectDownload,
-      isFalse,
+      isTrue,
     );
 
     target['fileName'] = 'voxcpm2-v4-v79.bbpack';
@@ -283,6 +289,10 @@ void main() {
       ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.isDirectDownload,
       isTrue,
     );
+
+    target['fileName'] = 'bellbird-model-v1-sd8elite-v79.apk';
+    expect(ModelCatalog.tryParseJson(jsonEncode(map)), isNull);
+    target['fileName'] = 'voxcpm2-v4-v79.bbpack';
 
     for (final badMinCode in [-1, 1.5, '10', true, null]) {
       target['minAppVersionCode'] = badMinCode;

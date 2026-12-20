@@ -253,13 +253,13 @@ def test_mode_cli_parsing_defaults_and_plan_resolution():
     assert plan_core_dict["subgraphs"] == []
     assert plan_core_dict["runtime_libs_dir"] is not None
 
-    # --mode model-pack
+    # --mode bbpack
     args_pack = MOD.parse_args(
         [
             "--profile",
             "voxcpm2-npu-v79",
             "--mode",
-            "model-pack",
+            "bbpack",
             "--no-local-config",
             "--version",
             "v1.0.0-beta.8",
@@ -268,69 +268,46 @@ def test_mode_cli_parsing_defaults_and_plan_resolution():
         ]
     )
     plan_pack = MOD.resolve_plan(args_pack)
-    assert plan_pack.mode == "model-pack"
-    assert plan_pack.package_name == "io.bellbird.pack.voxcpm2_npu_v79"
-    assert plan_pack.artifact_name == "Bellbird-ModelPack-voxcpm2-npu-v79-v1.0.0-beta.8.apk"
+    assert plan_pack.mode == "bbpack"
+    assert plan_pack.package_name == "voxcpm2-npu-v79"
+    assert plan_pack.artifact_name == "Bellbird-ModelPack-voxcpm2-npu-v79-v1.0.0-beta.8.bbpack"
+    assert plan_pack.min_app_version_code == 12
     plan_pack_dict = MOD.plan_to_dict(plan_pack)
-    assert plan_pack_dict["mode"] == "model-pack"
-    assert plan_pack_dict["package_name"] == "io.bellbird.pack.voxcpm2_npu_v79"
+    assert plan_pack_dict["mode"] == "bbpack"
+    assert plan_pack_dict["package_name"] == "voxcpm2-npu-v79"
     assert plan_pack_dict["runtime_libs_dir"] is None
 
 
-def test_sanitize_model_pack_package_name():
-    assert MOD.sanitize_model_pack_package_name("voxcpm2-npu-v79") == "io.bellbird.pack.voxcpm2_npu_v79"
-    assert MOD.sanitize_model_pack_package_name("VoxCPM2.Hybrid/v69") == "io.bellbird.pack.voxcpm2_hybrid_v69"
-    assert MOD.sanitize_model_pack_package_name("79-test") == "io.bellbird.pack.p_79_test"
-    assert MOD.sanitize_model_pack_package_name("___---___") == "io.bellbird.pack.default"
-    long_pkg = MOD.sanitize_model_pack_package_name("x" * 200)
-    assert len(long_pkg) <= 128
-    assert long_pkg.startswith("io.bellbird.pack.")
+def test_sanitize_bbpack_id():
+    assert MOD.sanitize_bbpack_id("voxcpm2-npu-v79") == "voxcpm2-npu-v79"
+    assert MOD.sanitize_bbpack_id("VoxCPM2.Hybrid/v69") == "voxcpm2-hybrid-v69"
+    assert MOD.sanitize_bbpack_id("79-test") == "79-test"
+    assert MOD.sanitize_bbpack_id("___---___") == "default"
+    long_id = MOD.sanitize_bbpack_id("x" * 200)
+    assert len(long_id) <= 64
 
 
-def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
-    sdk = Path(os.environ.get("ANDROID_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/android-sdk")
-    java_home = Path(os.environ.get("JAVA_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/jdk-17")
-    bt = MOD._find_build_tools(sdk)
-    android_jar = MOD._find_android_jar(sdk)
-    keytool = java_home / "bin" / "keytool"
-    if not (bt and android_jar and keytool.is_file()):
-        pytest.skip("Host Android SDK build-tools / android.jar / JDK keytool unavailable")
+def test_build_real_signed_bbpack_end_to_end(tmp_path: Path):
+    import bbpack as bbpack_mod
 
-    # 1. Create a temporary release keystore & key.properties in tmp_path
-    ks_path = tmp_path / "test-release.jks"
+    # 1. Generate a temporary Ed25519 signing keypair in tmp_path
+    priv_key = tmp_path / "bbpack_test.pem"
+    pub_key_path = tmp_path / "bbpack_test.pub"
     subprocess.run(
         [
-            str(keytool),
-            "-genkeypair",
-            "-v",
-            "-keystore",
-            str(ks_path),
-            "-storetype",
-            "PKCS12",
-            "-keyalg",
-            "RSA",
-            "-keysize",
-            "2048",
-            "-validity",
-            "365",
-            "-alias",
-            "bellbird_test",
-            "-storepass",
-            "testpass123",
-            "-keypass",
-            "testpass123",
-            "-dname",
-            "CN=Bellbird Test Pack, O=Bellbird, C=US",
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "bbpack.py"),
+            "keygen",
+            "--private-key",
+            str(priv_key),
+            "--public-key-out",
+            str(pub_key_path),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    key_props = tmp_path / "key.properties"
-    key_props.write_text(
-        f"storeFile={ks_path}\nstorePassword=testpass123\nkeyAlias=bellbird_test\nkeyPassword=testpass123\n",
-        encoding="utf-8",
-    )
+    pub_hex = pub_key_path.read_text(encoding="utf-8").strip()
 
     # 2. Prepare miniature .qtts + accel bundle + manifest + .wav voice anchor
     fp = "0123456789abcdef0123456789abcdef"
@@ -340,8 +317,7 @@ def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
     accel_dir = tmp_path / "accel_bundle"
     accel_dir.mkdir()
     ctx_bytes = b"MINIATURE_QNN_CTX_ONNX_PAYLOAD"
-    ctx_file = accel_dir / "voxcpm2.locdit.b1.ctx.onnx"
-    ctx_file.write_bytes(ctx_bytes)
+    (accel_dir / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(ctx_bytes)
     ctx_sha = hashlib.sha256(ctx_bytes).hexdigest()
     manifest = {
         "schema_version": 1,
@@ -365,85 +341,176 @@ def test_build_real_miniature_model_pack_apk_end_to_end(tmp_path: Path):
     (voices_dir / "custom_private_00.wav").write_bytes(b"PRIVATE_USER_CLONE")
     (voices_dir / "my_recording.wav").write_bytes(b"PRIVATE_RECORDING")
 
-    # 3. Build real signed Companion ModelPack APK
-    out_apk = tmp_path / "out" / "Bellbird-ModelPack-voxcpm2-npu-v79-v1.0.0-test.apk"
-    pkg_name = MOD.sanitize_model_pack_package_name("voxcpm2-npu-v79")
-    result = MOD.build_model_pack_apk(
-        package_name=pkg_name,
-        version_code=9,
-        version_name="1.0.0-test-pack",
-        app_label="Bellbird Model Pack (voxcpm2-npu-v79)",
-        out_apk=out_apk,
-        android_sdk=sdk,
-        java_home=java_home,
-        key_properties_path=key_props,
-        allow_debug_sign=False,
+    # 3. Build signed .bbpack via build_bbpack_archive
+    out_bbpack = tmp_path / "out" / "bellbird-model-v4-sd8elite-v79.bbpack"
+    result = MOD.build_bbpack_archive(
+        pack_id="voxcpm2-npu-v79",
+        model_id="voxcpm2",
+        pack_version="v4",
+        target_arch="v79",
+        min_app_version_code=42,
+        out_bbpack=out_bbpack,
         model_qtts=qtts_path,
-        model_asset_name="voxcpm2.qtts",
+        model_asset_name="model.qtts",
         accel_backend="qnn",
         accel_bundle_dir=accel_dir,
+        qnn_sdk_version="2.48.0",
         voices_dir=voices_dir,
+        signing_key=priv_key,
     )
-    assert out_apk.is_file()
-    assert result["permissions"] == []
-    assert len(result["signer_cert_sha256"]) == 64
+    assert out_bbpack.is_file()
+    assert result["signed"] is True
+    assert result["min_app_version_code"] == 42
     assert len(result["apk_sha256"]) == 64
 
-    # 4. Verify ZIP_STORED (uncompressed) for .qtts & presence of accel + voices assets
-    with zipfile.ZipFile(out_apk, "r") as zf:
-        qtts_info = zf.getinfo("assets/voxcpm2.qtts")
+    # 4. Verify signature and archive entries via bbpack.verify_bbpack
+    verified = bbpack_mod.verify_bbpack(
+        out_bbpack,
+        public_key_hex=pub_hex,
+        require_signature=True,
+    )
+    assert verified["ok"] is True
+    assert verified["signatureVerified"] is True
+    assert verified["packId"] == "voxcpm2-npu-v79"
+    assert verified["minAppVersionCode"] == 42
+
+    with zipfile.ZipFile(out_bbpack, "r") as zf:
+        qtts_info = zf.getinfo("model.qtts")
         assert qtts_info.compress_type == zipfile.ZIP_STORED
-        assert "assets/accel/qnn/accel_bundle_manifest.json" in zf.namelist()
-        assert "assets/accel/qnn/voxcpm2.locdit.b1.ctx.onnx" in zf.namelist()
-        assert "assets/voices/voxcpm_default.wav" in zf.namelist()
-        assert "assets/voices/custom_private_00.wav" not in zf.namelist()
-        assert "assets/voices/my_recording.wav" not in zf.namelist()
-        assert not any(name.endswith(".dex") for name in zf.namelist())
+        assert "pack_manifest.json" in zf.namelist()
+        assert "pack_manifest.sig" in zf.namelist()
+        assert "accel/qnn/accel_bundle_manifest.json" in zf.namelist()
+        assert "accel/qnn/voxcpm2.locdit.b1.ctx.onnx" in zf.namelist()
+        assert "voices/voxcpm_default.wav" in zf.namelist()
+        assert "voices/custom_private_00.wav" not in zf.namelist()
+        assert "voices/my_recording.wav" not in zf.namelist()
 
-    # 5. Explicitly verify zipalign, apksigner, aapt2 permissions, and aapt2 xmltree
-    aapt2 = bt / "aapt2"
-    zipalign = bt / "zipalign"
-    apksigner = bt / "apksigner"
-    env = os.environ.copy()
-    env["JAVA_HOME"] = str(java_home)
-    env["PATH"] = f"{java_home / 'bin'}:{env.get('PATH', '')}"
+    # 5. Unsigned accel .bbpack must be rejected
+    with pytest.raises(ValueError, match="signing key is required"):
+        MOD.build_bbpack_archive(
+            pack_id="voxcpm2-npu-v79",
+            model_id="voxcpm2",
+            pack_version="v4",
+            target_arch="v79",
+            min_app_version_code=1,
+            out_bbpack=tmp_path / "unsigned.bbpack",
+            model_qtts=qtts_path,
+            model_asset_name="model.qtts",
+            accel_backend="qnn",
+            accel_bundle_dir=accel_dir,
+            signing_key=None,
+        )
 
-    subprocess.run([str(zipalign), "-c", "-P", "16", "4", str(out_apk)], env=env, check=True)
-    sig_out = subprocess.run(
-        [str(apksigner), "verify", "--print-certs", str(out_apk)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert result["signer_cert_sha256"] in sig_out.lower()
 
-    perms_out = subprocess.run(
-        [str(aapt2), "dump", "permissions", str(out_apk)],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert f"package: {pkg_name}" in perms_out
-    assert re.findall(r"uses-permission:", perms_out) == []
+def test_bbpack_signing_key_path_is_redacted_everywhere(tmp_path: Path, monkeypatch):
+    secret_dir = tmp_path / "secret" / "dummy"
+    secret_dir.mkdir(parents=True)
+    secret_key = secret_dir / "my_private_bbpack.pem"
+    secret_key.write_bytes(b"DUMMY_NOT_A_REAL_KEY")
+    qtts_path = tmp_path / "mini.qtts"
+    _make_fake_qtts(qtts_path, "a" * 32, encoder_stripped=False, arch="voxcpm2")
+    out_dir = tmp_path / "out_redacted"
 
-    xmltree_out = subprocess.run(
-        [str(aapt2), "dump", "xmltree", str(out_apk), "--file", "AndroidManifest.xml"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert "io.bellbird.tts.action.MODEL_PACK" in xmltree_out
-    assert "ModelPackMarker" in xmltree_out
-    # Confirm enabled=false on service and hasCode=false on application
-    assert re.search(r"A:\s+http://schemas\.android\.com/apk/res/android:enabled\([^)]*\)=false", xmltree_out) or re.search(
-        r"A:\s+android:enabled\([^)]*\)=\(type 0x12\)0x0", xmltree_out
+    # 1. --plan --json must not leak key path or filename
+    plan_args = MOD.parse_args(
+        [
+            "--profile",
+            "voxcpm2-npu-v79",
+            "--mode",
+            "bbpack",
+            "--no-local-config",
+            "--model",
+            str(qtts_path),
+            "--bbpack-signing-key",
+            str(secret_key),
+            "--out-dir",
+            str(out_dir),
+            "--plan",
+            "--json",
+        ]
     )
-    assert re.search(r"A:\s+http://schemas\.android\.com/apk/res/android:hasCode\([^)]*\)=false", xmltree_out) or re.search(
-        r"A:\s+android:hasCode\([^)]*\)=\(type 0x12\)0x0", xmltree_out
+    plan = MOD.resolve_plan(plan_args)
+    plan_json = json.dumps(MOD.plan_to_dict(plan))
+    assert "my_private_bbpack.pem" not in plan_json
+    assert str(secret_dir) not in plan_json
+    assert MOD.plan_to_dict(plan)["bbpack_signing_key_configured"] is True
+
+    # 2. --doctor --json must not leak key path or filename
+    _, checks, _ = MOD.run_doctor(plan)
+    doctor_json = json.dumps({"plan": MOD.plan_to_dict(plan), "checks": [c.to_dict() for c in checks]})
+    assert "my_private_bbpack.pem" not in doctor_json
+    assert str(secret_dir) not in doctor_json
+    assert {c.id: c for c in checks}["signing"].status == "ok"
+
+    # 3. build_bbpack_archive must pass key via env var, never argv
+    captured_cmds: list[list[str]] = []
+    captured_envs: list[dict[str, str]] = []
+    fake_out = tmp_path / "fake.bbpack"
+
+    def fake_run(cmd, cwd=None, env=None, label=None):
+        captured_cmds.append(list(cmd))
+        captured_envs.append(dict(env or {}))
+        out_idx = list(cmd).index("--output") + 1
+        Path(cmd[out_idx]).write_bytes(b"PK_FAKE")
+
+    import bbpack as bbpack_mod
+
+    monkeypatch.setattr(MOD, "_run", fake_run)
+    monkeypatch.setattr(bbpack_mod, "public_key_hex_from_private_key", lambda _: "00" * 32)
+    monkeypatch.setattr(
+        bbpack_mod,
+        "verify_bbpack",
+        lambda *a, **kw: {
+            "packId": "voxcpm2-npu-v79",
+            "modelId": "voxcpm2",
+            "modelFile": "model.qtts",
+            "minAppVersionCode": 1,
+            "signed": True,
+            "fileCount": 1,
+        },
     )
+    res = MOD.build_bbpack_archive(
+        pack_id="voxcpm2-npu-v79",
+        model_id="voxcpm2",
+        pack_version="v4",
+        target_arch="v79",
+        min_app_version_code=1,
+        out_bbpack=fake_out,
+        model_qtts=qtts_path,
+        model_asset_name="model.qtts",
+        accel_backend="qnn",
+        signing_key=secret_key,
+    )
+    assert len(captured_cmds) == 1
+    assert "--signing-key" not in captured_cmds[0]
+    assert all("my_private_bbpack.pem" not in arg for arg in captured_cmds[0])
+    assert captured_envs[0].get("BELLBIRD_BBPACK_SIGNING_KEY") == str(secret_key)
+    assert "my_private_bbpack.pem" not in json.dumps(res)
+    assert str(secret_dir) not in json.dumps(res)
+
+    # 4. execute_build receipt must not leak key path or filename
+    receipt = MOD.execute_build(plan_cpu := MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "shell",
+                "--mode",
+                "bbpack",
+                "--no-local-config",
+                "--model",
+                str(qtts_path),
+                "--bbpack-signing-key",
+                str(secret_key),
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+    ), MOD.inspect_qtts_header(qtts_path))
+    receipt_text = (out_dir / "build-receipt.json").read_text(encoding="utf-8")
+    assert "my_private_bbpack.pem" not in json.dumps(receipt)
+    assert "my_private_bbpack.pem" not in receipt_text
+    assert str(secret_dir) not in receipt_text
+    assert receipt["bbpack_signing_key_configured"] is True
 
 
 def test_doctor_mode_specific_requirements(tmp_path: Path):
@@ -465,14 +532,14 @@ def test_doctor_mode_specific_requirements(tmp_path: Path):
     assert by_id_core["model_qtts"].status == "ok"
     assert by_id_core["accel_graphs"].status == "ok"
 
-    # --mode model-pack does NOT require android_ndk, flutter, or accel_runtime_libs,
+    # --mode bbpack does NOT require android_sdk, android_ndk, flutter, jdk, or accel_runtime_libs,
     # and explicitly rejects shell profile with no .qtts
     args_pack_shell = MOD.parse_args(
         [
             "--profile",
             "shell",
             "--mode",
-            "model-pack",
+            "bbpack",
             "--no-local-config",
         ]
     )
@@ -480,9 +547,50 @@ def test_doctor_mode_specific_requirements(tmp_path: Path):
     ok_pack, checks_pack, _ = MOD.run_doctor(plan_pack_shell)
     by_id_pack = {c.id: c for c in checks_pack}
     assert ok_pack is False
+    assert by_id_pack["android_sdk"].status == "ok"
     assert by_id_pack["android_ndk"].status == "ok"
     assert by_id_pack["flutter"].status == "ok"
+    assert by_id_pack["jdk"].status == "ok"
     assert by_id_pack["model_qtts"].status == "fail"
+
+    # --mode bbpack with NPU backend requires signing key, and passes doctor without Android SDK when key present
+    fake_qtts = tmp_path / "mini.qtts"
+    _make_fake_qtts(fake_qtts, "a" * 32, encoder_stripped=False, arch="voxcpm2")
+    args_bbpack_cpu = MOD.parse_args(
+        [
+            "--profile",
+            "shell",
+            "--mode",
+            "bbpack",
+            "--no-local-config",
+            "--model",
+            str(fake_qtts),
+            "--android-sdk",
+            str(tmp_path / "missing_sdk"),
+        ]
+    )
+    plan_cpu = MOD.resolve_plan(args_bbpack_cpu)
+    ok_cpu, checks_cpu, _ = MOD.run_doctor(plan_cpu)
+    by_id_cpu = {c.id: c for c in checks_cpu}
+    assert ok_cpu is True
+    assert by_id_cpu["android_sdk"].status == "ok"
+    assert by_id_cpu["signing"].status == "ok"
+
+    args_bbpack_npu_nokey = MOD.parse_args(
+        [
+            "--profile",
+            "voxcpm2-npu-v79",
+            "--mode",
+            "bbpack",
+            "--no-local-config",
+            "--model",
+            str(fake_qtts),
+        ]
+    )
+    plan_nokey = MOD.resolve_plan(args_bbpack_npu_nokey)
+    ok_nokey, checks_nokey, _ = MOD.run_doctor(plan_nokey)
+    assert ok_nokey is False
+    assert {c.id: c for c in checks_nokey}["signing"].status == "fail"
 
 
 def test_backend_id_validation_and_symlink_rejection(tmp_path: Path):
@@ -516,34 +624,27 @@ def test_backend_id_validation_and_symlink_rejection(tmp_path: Path):
     with pytest.raises(ValueError, match="Refusing symlink"):
         MOD._iter_direct_regular_files(sym_dir)
 
-    # build_model_pack_apk rejects invalid backend ID and symlink model_qtts upfront
-    sdk = Path(os.environ.get("ANDROID_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/android-sdk")
+    # build_bbpack_archive rejects invalid backend ID and symlink model_qtts upfront
     with pytest.raises(ValueError, match="Invalid accel backend ID"):
-        MOD.build_model_pack_apk(
-            package_name="io.bellbird.pack.test",
-            version_code=1,
-            version_name="1.0.0",
-            app_label="Test",
-            out_apk=tmp_path / "out.apk",
-            android_sdk=sdk,
-            java_home=None,
-            key_properties_path=None,
-            allow_debug_sign=True,
+        MOD.build_bbpack_archive(
+            pack_id="test",
+            model_id="voxcpm2",
+            pack_version="v4",
+            target_arch="v79",
+            min_app_version_code=1,
+            out_bbpack=tmp_path / "out.bbpack",
             model_qtts=real_file,
             model_asset_name="model.qtts",
             accel_backend="../escape",
         )
     with pytest.raises(ValueError, match="Refusing symlink"):
-        MOD.build_model_pack_apk(
-            package_name="io.bellbird.pack.test",
-            version_code=1,
-            version_name="1.0.0",
-            app_label="Test",
-            out_apk=tmp_path / "out.apk",
-            android_sdk=sdk,
-            java_home=None,
-            key_properties_path=None,
-            allow_debug_sign=True,
+        MOD.build_bbpack_archive(
+            pack_id="test",
+            model_id="voxcpm2",
+            pack_version="v4",
+            target_arch="cpu",
+            min_app_version_code=1,
+            out_bbpack=tmp_path / "out.bbpack",
             model_qtts=sym_file,
             model_asset_name="model.qtts",
             accel_backend="none",
@@ -692,7 +793,6 @@ forbid_permissions = ["android.permission.INTERNET"]
                 require_16kb_align=False,
                 allow_debug_sign=True,
                 forbid_permissions=MOD.DEFAULT_FORBID_PERMISSIONS,
-                require_zero_permissions=False,
             )
 
 
@@ -1412,7 +1512,7 @@ def test_qcom_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path: Pat
     assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(plan.forbid_permissions)
 
     # Reject non-core modes on Qualcomm multi-arch Core profile
-    for bad_mode in ("all-in-one", "model-pack"):
+    for bad_mode in ("all-in-one", "bbpack"):
         with pytest.raises(ValueError, match="only supports --mode core"):
             MOD.resolve_plan(
                 MOD.parse_args(
@@ -1766,10 +1866,10 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
 
     # 2. ModelPack release naming: bellbird-model-<ver>-<chip>-<arch>.apk (no -arm64 suffix)
     expected_pack_names = [
-        ("voxcpm2-npu-v79", "bellbird-model-v1-sd8elite-v79.apk"),
-        ("voxcpm2-npu-v75", "bellbird-model-v1-sd8gen3-v75.apk"),
-        ("voxcpm2-npu-v69", "bellbird-model-v1-sd8g1-v69.apk"),
-        ("voxcpm2-npu-v81", "bellbird-model-v1-sd8eliteg5-v81.apk"),
+        ("voxcpm2-npu-v79", "bellbird-model-v1-sd8elite-v79.bbpack"),
+        ("voxcpm2-npu-v75", "bellbird-model-v1-sd8gen3-v75.bbpack"),
+        ("voxcpm2-npu-v69", "bellbird-model-v1-sd8g1-v69.bbpack"),
+        ("voxcpm2-npu-v81", "bellbird-model-v1-sd8eliteg5-v81.bbpack"),
     ]
     for prof_id, expected_name in expected_pack_names:
         p_pack_rel = MOD.resolve_plan(
@@ -1778,7 +1878,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
                     "--profile",
                     prof_id,
                     "--mode",
-                    "model-pack",
+                    "bbpack",
                     "--release-naming",
                     "--version",
                     "v1",
@@ -1794,7 +1894,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
                 "--profile",
                 "voxcpm2-npu-v75",
                 "--mode",
-                "model-pack",
+                "bbpack",
                 "--release-naming",
                 "--release-slug",
                 "sd8gen2-v73",
@@ -1804,7 +1904,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
             ]
         )
     )
-    assert p_pack_slug.artifact_name == "bellbird-model-v1-sd8gen2-v73.apk"
+    assert p_pack_slug.artifact_name == "bellbird-model-v1-sd8gen2-v73.bbpack"
 
     p_pack_dir = MOD.resolve_plan(
         MOD.parse_args(
@@ -1812,7 +1912,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
                 "--profile",
                 "voxcpm2-npu-v79",
                 "--mode",
-                "model-pack",
+                "bbpack",
                 "--release-naming",
                 "--bundle-prosody",
                 "--version",
@@ -1821,7 +1921,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
             ]
         )
     )
-    assert p_pack_dir.artifact_name == "bellbird-model-v1-sd8elite-v79-director.apk"
+    assert p_pack_dir.artifact_name == "bellbird-model-v1-sd8elite-v79-director.bbpack"
 
     # 3. Single-chip Core & All-in-One with --release-naming
     p_core_rel = MOD.resolve_plan(
@@ -1931,7 +2031,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
 
 def test_v3_recipe_selects_complete_modelpack_and_rejects_incompatible_overrides():
     args = ["--no-local-config", "--profile", "voxcpm2-npu-v79",
-            "--recipe", "voxcpm2-v3", "--mode", "model-pack"]
+            "--recipe", "voxcpm2-v3", "--mode", "bbpack"]
     plan = MOD.resolve_plan(MOD.parse_args(args))
     assert plan.recipe == "voxcpm2-v3"
     assert len(plan.subgraphs) == len(set(plan.subgraphs)) == 10
@@ -1966,15 +2066,15 @@ def test_recipe_rejects_mixed_artifacts_and_wrong_model(tmp_path, monkeypatch):
 def test_empty_recipe_fails_even_when_full_b4_default_exists(empty):
     with pytest.raises(ValueError, match="cannot be empty"):
         MOD.resolve_plan(MOD.parse_args([
-            "--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "model-pack",
+            "--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "bbpack",
             "--full-npu-b4", "--recipe", empty,
         ]))
 
 
-def test_model_pack_recipe_target_matrix(tmp_path):
+def test_bbpack_recipe_target_matrix(tmp_path):
     def plan(arch, name):
         return MOD.resolve_plan(MOD.parse_args([
-            "--no-local-config", "--profile", f"voxcpm2-npu-{arch}", "--mode", "model-pack",
+            "--no-local-config", "--profile", f"voxcpm2-npu-{arch}", "--mode", "bbpack",
             "--version", "v3", "--build-number", "3", "--release-naming",
             "--recipe", name, "--out-dir", str(tmp_path),
         ]))
@@ -1991,7 +2091,7 @@ def test_model_pack_recipe_target_matrix(tmp_path):
         assert meta["precision"]["locenc"]["o_down"] == (4 if name == "voxcpm2-v3" else 8)
         assert meta["precision"] == matrix["v79", name].quantization_plan["precision"]
         assert len(entry.subgraphs) == 10
-    assert matrix["v79", "voxcpm2-v3"].out_apk == tmp_path / "bellbird-model-v3-sd8elite-v79.apk"
+    assert matrix["v79", "voxcpm2-v3"].out_apk == tmp_path / "bellbird-model-v3-sd8elite-v79.bbpack"
 
 
 def test_custom_hexagon_registry_uses_shared_validation(tmp_path: Path):
@@ -2028,7 +2128,7 @@ qnn_soc_model = 123
 
 
 def test_archive_and_fresh_build_are_independent_of_recipe_name(tmp_path):
-    base = ["--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "model-pack",
+    base = ["--no-local-config", "--profile", "voxcpm2-npu-v79", "--mode", "bbpack",
             "--recipe", "voxcpm2-v3", "--out-dir", str(tmp_path)]
     original = MOD.resolve_plan(MOD.parse_args(base))
     fresh = MOD.resolve_plan(MOD.parse_args(base + ["--rebuild-recipe"]))

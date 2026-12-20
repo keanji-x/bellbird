@@ -14,10 +14,12 @@ Archive layout (ZIP):
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -346,43 +348,233 @@ def _collect_dir_files(root_dir: Path, archive_prefix: str) -> list[tuple[str, P
     return collected
 
 
-def _load_ed25519_private_key(key_path: Path):
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+# Pure Python 3.11+ stdlib RFC 8032 Ed25519 & RFC 8410 PKCS#8 PEM codec
+# (zero third-party Python dependencies).
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_IDENTITY = (0, 1, 1, 0)
+_PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 
-    _assert_regular_file_no_symlink(key_path)
-    raw = key_path.read_bytes()
+
+def _ed25519_point_add(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    p = _ED25519_P
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (t1 * 2 * _ED25519_D * t2) % p
+    d = (z1 * 2 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed25519_point_mul(
+    point: tuple[int, int, int, int],
+    scalar: int,
+) -> tuple[int, int, int, int]:
+    acc = _ED25519_IDENTITY
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            acc = _ed25519_point_add(acc, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return acc
+
+
+def _ed25519_point_equal(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> bool:
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    p = _ED25519_P
+    return (x1 * z2 - x2 * z1) % p == 0 and (y1 * z2 - y2 * z1) % p == 0
+
+
+def _ed25519_encode_point(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    p = _ED25519_P
+    zinv = pow(z, -1, p)
+    ax = (x * zinv) % p
+    ay = (y * zinv) % p
+    out = bytearray(ay.to_bytes(32, "little"))
+    if ax & 1:
+        out[31] |= 0x80
+    return bytes(out)
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int]:
+    if len(raw) != 32:
+        raise BbpackError("Invalid Ed25519 point length")
+    p = _ED25519_P
+    sign = (raw[31] >> 7) & 1
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= p:
+        raise BbpackError("Non-canonical Ed25519 y coordinate")
+    u = (y * y - 1) % p
+    v = (_ED25519_D * y * y + 1) % p
+    x2 = (u * pow(v, -1, p)) % p
+    x = pow(x2, (p + 3) // 8, p)
+    if (x * x - x2) % p != 0:
+        x = (x * _ED25519_I) % p
+    if (x * x - x2) % p != 0:
+        raise BbpackError("Invalid Ed25519 curve point")
+    if x == 0 and sign == 1:
+        raise BbpackError("Non-canonical Ed25519 zero x coordinate")
+    if (x & 1) != sign:
+        x = (p - x) % p
+    return (x, y, 1, (x * y) % p)
+
+
+def _ed25519_base_point() -> tuple[int, int, int, int]:
+    by = (4 * pow(5, -1, _ED25519_P)) % _ED25519_P
+    return _ed25519_decode_point(by.to_bytes(32, "little"))
+
+
+_ED25519_BASE = _ed25519_base_point()
+
+
+def _ed25519_clamp_scalar(digest_prefix: bytes) -> int:
+    arr = bytearray(digest_prefix[:32])
+    arr[0] &= 248
+    arr[31] &= 127
+    arr[31] |= 64
+    return int.from_bytes(arr, "little")
+
+
+def _ed25519_public_bytes_from_seed(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BbpackError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _ed25519_clamp_scalar(h[:32])
+    return _ed25519_encode_point(_ed25519_point_mul(_ED25519_BASE, a))
+
+
+def _ed25519_sign_seed(seed: bytes, message: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BbpackError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _ed25519_clamp_scalar(h[:32])
+    prefix = h[32:]
+    pub = _ed25519_encode_point(_ed25519_point_mul(_ED25519_BASE, a))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_bytes = _ed25519_encode_point(_ed25519_point_mul(_ED25519_BASE, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub + message).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return r_bytes + s.to_bytes(32, "little")
+
+
+def _ed25519_verify_raw(pub_bytes: bytes, sig_bytes: bytes, message: bytes) -> bool:
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    try:
+        a_point = _ed25519_decode_point(pub_bytes)
+        if _ed25519_point_equal(_ed25519_point_mul(a_point, 8), _ED25519_IDENTITY):
+            return False
+        r_point = _ed25519_decode_point(sig_bytes[:32])
+    except BbpackError:
+        return False
+    s = int.from_bytes(sig_bytes[32:], "little")
+    if s >= _ED25519_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig_bytes[:32] + pub_bytes + message).digest(), "little") % _ED25519_L
+    lhs = _ed25519_point_mul(_ED25519_BASE, s)
+    rhs = _ed25519_point_add(r_point, _ed25519_point_mul(a_point, k))
+    return _ed25519_point_equal(lhs, rhs)
+
+
+def _encode_ed25519_pkcs8_pem(seed: bytes) -> bytes:
+    if len(seed) != 32:
+        raise BbpackError("Ed25519 seed must be 32 bytes")
+    der = _PKCS8_ED25519_PREFIX + seed
+    b64 = base64.encodebytes(der).decode("ascii").strip()
+    return f"-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n".encode("ascii")
+
+
+def _parse_unencrypted_pkcs8_ed25519_seed(pem_bytes: bytes) -> bytes | None:
+    try:
+        text = pem_bytes.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if len(lines) < 3 or lines[0] != "-----BEGIN PRIVATE KEY-----" or lines[-1] != "-----END PRIVATE KEY-----":
+        return None
+    try:
+        der = base64.b64decode("".join(lines[1:-1]), validate=True)
+    except Exception:
+        return None
+    if len(der) == 48 and der[:16] == _PKCS8_ED25519_PREFIX:
+        return der[16:48]
+    return None
+
+
+def _load_ed25519_seed(key_path: Path) -> bytes:
+    try:
+        _assert_regular_file_no_symlink(key_path)
+        raw = key_path.read_bytes()
+    except BbpackError:
+        raise BbpackError("Invalid or symlinked Ed25519 signing key (<redacted>)") from None
+    except Exception:
+        raise BbpackError("Failed to load Ed25519 signing key (<redacted>)") from None
+
     password_env = os.environ.get("BELLBIRD_BBPACK_SIGNING_KEY_PASSWORD")
-    password = password_env.encode("utf-8") if password_env else None
-    key = serialization.load_pem_private_key(raw, password=password)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise BbpackError(f"Signing key is not an Ed25519 private key: {key_path}")
-    return key
+    if not password_env:
+        seed = _parse_unencrypted_pkcs8_ed25519_seed(raw)
+        if seed is not None:
+            return seed
+
+    # Optional fallback to `cryptography` for encrypted PEMs or non-minimal PKCS#8 wrappers.
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        password = password_env.encode("utf-8") if password_env else None
+        key = serialization.load_pem_private_key(raw, password=password)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise BbpackError("Signing key is not an Ed25519 private key (<redacted>)")
+        return key.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    except BbpackError:
+        raise
+    except Exception:
+        raise BbpackError("Failed to load Ed25519 signing key (<redacted>)") from None
+
+
+def public_key_hex_from_private_key(key_path: Path) -> str:
+    seed = _load_ed25519_seed(key_path)
+    return _ed25519_public_bytes_from_seed(seed).hex()
 
 
 def _sign_manifest_bytes(manifest_bytes: bytes, key_path: Path) -> bytes:
-    key = _load_ed25519_private_key(key_path)
-    sig_hex = key.sign(manifest_bytes).hex()
+    seed = _load_ed25519_seed(key_path)
+    sig_hex = _ed25519_sign_seed(seed, manifest_bytes).hex()
     return sig_hex.encode("ascii")
 
 
 def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_hex: str) -> None:
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
     if not ED25519_PUBKEY_HEX_RE.match(pubkey_hex):
-        raise BbpackError(f"Invalid Ed25519 public key hex (expected 64 lowercase hex chars)")
+        raise BbpackError("Invalid Ed25519 public key hex (expected 64 lowercase hex chars)")
     try:
         sig_text = sig_bytes.decode("ascii").strip()
     except UnicodeDecodeError as exc:
         raise BbpackError(f"{SIGNATURE_NAME} is not valid ASCII") from exc
     if not ED25519_SIG_HEX_RE.match(sig_text):
         raise BbpackError(f"{SIGNATURE_NAME} must be 128 lowercase hex chars")
-    pubkey = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pubkey_hex))
-    try:
-        pubkey.verify(bytes.fromhex(sig_text), manifest_bytes)
-    except InvalidSignature as exc:
-        raise BbpackError("Ed25519 signature verification failed") from exc
+    if not _ed25519_verify_raw(bytes.fromhex(pubkey_hex), bytes.fromhex(sig_text), manifest_bytes):
+        raise BbpackError("Ed25519 signature verification failed")
 
 
 def _write_zip_entry_from_file(zf: zipfile.ZipFile, arc_path: str, src: Path, compress_type: int) -> None:
@@ -407,39 +599,42 @@ def _write_zip_entry_from_bytes(zf: zipfile.ZipFile, arc_path: str, data: bytes,
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     priv_path = Path(args.private_key)
-    if priv_path.exists() and not args.force:
-        raise BbpackError(f"Refusing to overwrite existing key {priv_path} (pass --force)")
-    if priv_path.is_symlink():
-        raise BbpackError(f"Refusing to write to symlink {priv_path}")
-    priv_path.parent.mkdir(parents=True, exist_ok=True)
-
-    priv_key = Ed25519PrivateKey.generate()
-    pem_bytes = priv_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    pub_hex = priv_key.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    ).hex()
-
-    fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_key_", dir=priv_path.parent)
-    tmp_path = Path(tmp_name)
     try:
+        is_sym = priv_path.is_symlink()
+        exists = priv_path.exists()
+    except Exception:
+        raise BbpackError("Failed to inspect private key path (<redacted>)") from None
+    if is_sym:
+        raise BbpackError("Refusing to write private key to symlink (<redacted>)")
+    if exists and not args.force:
+        raise BbpackError("Refusing to overwrite existing private key (<redacted>) (pass --force)")
+
+    seed = secrets.token_bytes(32)
+    pem_bytes = _encode_ed25519_pkcs8_pem(seed)
+    pub_hex = _ed25519_public_bytes_from_seed(seed).hex()
+
+    tmp_path: Path | None = None
+    try:
+        priv_path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_no_symlink_ancestors(priv_path.parent)
+        fd, tmp_name = tempfile.mkstemp(prefix=".bbpack_key_", dir=priv_path.parent)
+        tmp_path = Path(tmp_name)
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(pem_bytes)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, priv_path)
+        tmp_path = None
     except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        raise BbpackError("Failed to create or write private key (<redacted>)") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     if args.public_key_out:
         pub_path = Path(args.public_key_out)

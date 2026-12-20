@@ -156,4 +156,117 @@ class ModelBenchmarkTest {
         assertTrue(decoded.containsKey("private_files:m9.qtts"))
         assertTrue(decoded.containsKey("private_files:m40.qtts"))
     }
+
+    @Test
+    fun filterBenchmarkRecordsForRemovalPurgesExactQttsOrWholePackId() {
+        val records = linkedMapOf<String, Map<String, Any?>>(
+            "private_files:alpha.qtts" to linkedMapOf("modelSourceKey" to "private_files", "modelName" to "alpha.qtts"),
+            "private_files:beta.qtts" to linkedMapOf("modelSourceKey" to "private_files", "modelName" to "beta.qtts"),
+            "bbpack:vox_v79:hash1:model.qtts" to linkedMapOf("modelSourceKey" to "bbpack:vox_v79:hash1", "modelName" to "model.qtts"),
+            "bbpack:vox_v79:hash2:model.qtts" to linkedMapOf("modelSourceKey" to "bbpack:vox_v79:hash2", "modelName" to "model.qtts"),
+            "bbpack:vox_v75:hash3:model.qtts" to linkedMapOf("modelSourceKey" to "bbpack:vox_v75:hash3", "modelName" to "model.qtts"),
+        )
+
+        val afterDeleteQtts = VoicePreferences.filterBenchmarkRecordsForRemoval(
+            records = records,
+            modelSourceKey = "private_files",
+            modelName = "alpha.qtts",
+        )
+        assertFalse(afterDeleteQtts.containsKey("private_files:alpha.qtts"))
+        assertTrue(afterDeleteQtts.containsKey("private_files:beta.qtts"))
+        assertEquals(4, afterDeleteQtts.size)
+
+        val afterDeletePack = VoicePreferences.filterBenchmarkRecordsForRemoval(
+            records = records,
+            packId = "vox_v79",
+        )
+        assertFalse(afterDeletePack.containsKey("bbpack:vox_v79:hash1:model.qtts"))
+        assertFalse(afterDeletePack.containsKey("bbpack:vox_v79:hash2:model.qtts"))
+        assertTrue(afterDeletePack.containsKey("bbpack:vox_v75:hash3:model.qtts"))
+        assertTrue(afterDeletePack.containsKey("private_files:alpha.qtts"))
+        assertEquals(3, afterDeletePack.size)
+    }
+
+    @Test
+    fun isBenchmarkTargetStillInstalledGuardsAgainstDeletedOrSwappedModels() {
+        val root = java.nio.file.Files.createTempDirectory("bellbird_bench_guard_").toFile()
+        try {
+            val modelsDir = java.io.File(root, "models").apply { mkdirs() }
+            val qtts1 = ByteArray(128).also { buf ->
+                "QTTS0001".toByteArray(Charsets.US_ASCII).copyInto(buf, 0)
+                buf[16] = 0x11
+            }
+            val qtts = java.io.File(modelsDir, "local.qtts").apply { writeBytes(qtts1) }
+            val stamp1 = BbpackInstaller.computeLocalQttsStamp(qtts)!!
+
+            assertTrue(
+                isBenchmarkTargetStillInstalled(
+                    modelsDir = modelsDir,
+                    boundaryDir = root,
+                    modelSourceKey = "private_files",
+                    modelName = "local.qtts",
+                    trustedPublicKeys = emptyList(),
+                    currentAppVersionCode = 1L,
+                    deviceHexagonArch = "v79",
+                    expectedLocalFileStamp = stamp1,
+                ),
+            )
+            // Missing/empty file stamp MUST fail closed.
+            assertFalse(
+                isBenchmarkTargetStillInstalled(
+                    modelsDir = modelsDir,
+                    boundaryDir = root,
+                    modelSourceKey = "private_files",
+                    modelName = "local.qtts",
+                    trustedPublicKeys = emptyList(),
+                    currentAppVersionCode = 1L,
+                    deviceHexagonArch = "v79",
+                    expectedLocalFileStamp = "",
+                ),
+            )
+            // Overwriting same-named bare .qtts with different content MUST fail the guard.
+            val qtts2 = ByteArray(128).also { buf ->
+                "QTTS0001".toByteArray(Charsets.US_ASCII).copyInto(buf, 0)
+                buf[16] = 0x22
+            }
+            qtts.writeBytes(qtts2)
+            assertFalse(
+                isBenchmarkTargetStillInstalled(
+                    modelsDir = modelsDir,
+                    boundaryDir = root,
+                    modelSourceKey = "private_files",
+                    modelName = "local.qtts",
+                    trustedPublicKeys = emptyList(),
+                    currentAppVersionCode = 1L,
+                    deviceHexagonArch = "v79",
+                    expectedLocalFileStamp = stamp1,
+                ),
+            )
+            qtts.delete()
+            assertFalse(
+                isBenchmarkTargetStillInstalled(
+                    modelsDir = modelsDir,
+                    boundaryDir = root,
+                    modelSourceKey = "private_files",
+                    modelName = "local.qtts",
+                    trustedPublicKeys = emptyList(),
+                    currentAppVersionCode = 1L,
+                    deviceHexagonArch = "v79",
+                ),
+            )
+            assertFalse(
+                isBenchmarkTargetStillInstalled(
+                    modelsDir = modelsDir,
+                    boundaryDir = root,
+                    modelSourceKey = "bbpack:vox_v79:0123456789ab",
+                    modelName = "model.qtts",
+                    trustedPublicKeys = emptyList(),
+                    currentAppVersionCode = 1L,
+                    deviceHexagonArch = "v79",
+                ),
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

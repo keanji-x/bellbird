@@ -266,6 +266,18 @@ internal class ModelsChannelHandler(
                         if (preferred == target || (preferred != null && preferred.startsWith("$target/"))) {
                             VoicePreferences.setPreferredLocalModel(appContext, null)
                         }
+                        if (isQttsFilename(target)) {
+                            VoicePreferences.removeModelBenchmarks(
+                                appContext,
+                                modelSourceKey = "private_files",
+                                modelName = target,
+                            )
+                        } else if (BbpackInstaller.isSafePackId(target)) {
+                            VoicePreferences.removeModelBenchmarks(
+                                appContext,
+                                packId = target,
+                            )
+                        }
                     }
                     completeReply(
                         pending,
@@ -331,10 +343,25 @@ internal class ModelsChannelHandler(
                         ownedDownloadToken.compareAndSet(token, null)
                     }
                     var initialized = EngineBridge.isInitialized()
-                    if (transfer["ok"] == true && !initialized) {
-                        initialized = runCatching {
-                            EngineBridge.ensureInitialized(appContext)
-                        }.getOrDefault(EngineBridge.isInitialized())
+                    if (transfer["ok"] == true) {
+                        val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
+                        val savedName = (transfer["fileName"] as? String).orEmpty().trim()
+                        if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
+                            VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
+                        } else if (isQttsFilename(savedName)) {
+                            VoicePreferences.removeModelBenchmarks(
+                                appContext,
+                                modelSourceKey = "private_files",
+                                modelName = savedName,
+                            )
+                        } else if (BbpackInstaller.isSafePackId(savedName)) {
+                            VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
+                        }
+                        if (!initialized) {
+                            initialized = runCatching {
+                                EngineBridge.ensureInitialized(appContext)
+                            }.getOrDefault(EngineBridge.isInitialized())
+                        }
                     }
                     val response = HashMap<String, Any?>(transfer).apply {
                         put("initialized", initialized)
@@ -425,14 +452,28 @@ internal class ModelsChannelHandler(
                 currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
                 deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
             )
+            val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
+                ?: emptyList()
+            for (name in imported) {
+                if (isQttsFilename(name)) {
+                    VoicePreferences.removeModelBenchmarks(
+                        appContext,
+                        modelSourceKey = "private_files",
+                        modelName = name,
+                    )
+                } else if (BbpackInstaller.isSafePackId(name)) {
+                    VoicePreferences.removeModelBenchmarks(
+                        appContext,
+                        packId = name,
+                    )
+                }
+            }
             var initialized = EngineBridge.isInitialized()
             if (outcome["ok"] == true && !initialized) {
                 initialized = runCatching {
                     EngineBridge.ensureInitialized(appContext)
                 }.getOrDefault(EngineBridge.isInitialized())
             }
-            val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
-                ?: emptyList()
             val response = mapOf(
                 "ok" to (outcome["ok"] == true),
                 "code" to (outcome["errorCode"] as? String),

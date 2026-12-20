@@ -10,10 +10,55 @@ import android.net.Uri
 import android.provider.Settings
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+internal fun isBenchmarkTargetStillInstalled(
+    modelsDir: File,
+    boundaryDir: File,
+    modelSourceKey: String,
+    modelName: String,
+    trustedPublicKeys: List<ByteArray>,
+    currentAppVersionCode: Long,
+    deviceHexagonArch: String,
+    expectedLocalFileStamp: String? = null,
+): Boolean {
+    val source = modelSourceKey.trim()
+    val name = modelName.trim()
+    if (name.isEmpty()) return false
+    return when {
+        source == "private_files" -> {
+            if (!isQttsFilename(name)) return false
+            val f = File(modelsDir, name)
+            if (!f.isFile || BbpackInstaller.hasSymlinkInRelativeChain(modelsDir, name)) {
+                return false
+            }
+            val expected = expectedLocalFileStamp?.trim().orEmpty()
+            if (expected.isEmpty()) return false
+            BbpackInstaller.computeLocalQttsStamp(f) == expected
+        }
+        source.startsWith("bbpack:") -> {
+            val parts = source.split(':')
+            if (parts.size != 3 || !BbpackInstaller.isSafePackId(parts[1])) return false
+            val packDir = File(modelsDir, parts[1])
+            if (!packDir.isDirectory) return false
+            val verified = BbpackInstaller.verifyInstalledPackDir(
+                packDir = packDir,
+                boundaryDir = boundaryDir,
+                trustedPublicKeys = trustedPublicKeys,
+                currentAppVersionCode = currentAppVersionCode,
+                deviceHexagonArch = deviceHexagonArch,
+            )
+            verified != null &&
+                verified.sourceKey == source &&
+                verified.manifest.modelFile == name
+        }
+        else -> true
+    }
+}
 
 internal class DiagnosticsChannelHandler(
     private val activity: Activity,
@@ -301,32 +346,48 @@ internal class DiagnosticsChannelHandler(
                         val chipCode = guide?.displaySocCode.orEmpty()
                         val hexagonArch = guide?.hexagonArch.orEmpty()
                         val testedAtMs = System.currentTimeMillis()
-                        runCatching {
-                            VoicePreferences.saveModelBenchmark(
-                                context = appContext,
+                        val stillInstalled = runCatching {
+                            isBenchmarkTargetStillInstalled(
+                                modelsDir = File(appContext.filesDir, "models"),
+                                boundaryDir = appContext.filesDir,
                                 modelSourceKey = modelSourceKey,
                                 modelName = modelName,
-                                rtf = rtf,
-                                firstPcmMs = check.firstPcmMs,
-                                htpActive = htpActive,
-                                chipCode = chipCode,
-                                hexagonArch = hexagonArch,
-                                testedAtMs = testedAtMs,
+                                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                                currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                                deviceHexagonArch = guide?.hexagonArch.orEmpty(),
+                                expectedLocalFileStamp = EngineBridge.activeLocalFileStamp(),
+                            )
+                        }.getOrDefault(false)
+                        if (!stillInstalled) {
+                            mapOf("ok" to false, "code" to "ENGINE_NOT_READY")
+                        } else {
+                            runCatching {
+                                VoicePreferences.saveModelBenchmark(
+                                    context = appContext,
+                                    modelSourceKey = modelSourceKey,
+                                    modelName = modelName,
+                                    rtf = rtf,
+                                    firstPcmMs = check.firstPcmMs,
+                                    htpActive = htpActive,
+                                    chipCode = chipCode,
+                                    hexagonArch = hexagonArch,
+                                    testedAtMs = testedAtMs,
+                                )
+                            }
+                            mapOf(
+                                "ok" to true,
+                                "code" to "OK",
+                                "modelKey" to VoicePreferences.benchmarkRecordKey(modelSourceKey, modelName),
+                                "modelName" to modelName,
+                                "modelSourceKey" to modelSourceKey,
+                                "rtf" to rtf,
+                                "firstPcmMs" to check.firstPcmMs,
+                                "htpActive" to htpActive,
+                                "chipCode" to chipCode,
+                                "hexagonArch" to hexagonArch,
+                                "testedAtMs" to testedAtMs,
                             )
                         }
-                        mapOf(
-                            "ok" to true,
-                            "code" to "OK",
-                            "modelKey" to VoicePreferences.benchmarkRecordKey(modelSourceKey, modelName),
-                            "modelName" to modelName,
-                            "modelSourceKey" to modelSourceKey,
-                            "rtf" to rtf,
-                            "firstPcmMs" to check.firstPcmMs,
-                            "htpActive" to htpActive,
-                            "chipCode" to chipCode,
-                            "hexagonArch" to hexagonArch,
-                            "testedAtMs" to testedAtMs,
-                        )
                     }
                 }
             } finally {

@@ -210,7 +210,7 @@ internal fun parseModelCatalogJson(raw: String): ParsedModelCatalog? {
             val version = t["version"] as? String ?: return null
             if (version.isEmpty()) return null
             val fileName = t["fileName"] as? String ?: return null
-            if (!isSafeModelFilename(fileName)) return null
+            if (!isDownloadableModelFilename(fileName)) return null
             val tSize = parseNonNegativeLongStrict(t["sizeBytes"]) ?: return null
             val sha256 = t["sha256"] as? String ?: return null
             val cnPath = t["cnPath"] as? String ?: return null

@@ -158,11 +158,11 @@ internal fun hasPersistedVoiceAnchor(voicesDir: File, voiceId: String): Boolean 
 }
 
 /**
- * Synchronizes optional pre-bundled studio built-in `.wav` anchors from the winning ModelPack/APK
- * `assets/voices/` into `<voicesDir>/bundled_anchors/` atomically:
+ * Synchronizes optional pre-bundled studio built-in `.wav` anchors from the winning `.bbpack`/APK
+ * `voices/` into `<voicesDir>/bundled_anchors/` atomically:
  * - Writes new seeds and atomically replaces existing seeds in `bundled_anchors/` when bytes differ.
  * - Withdraws all stale seeds in `bundled_anchors/` not present in the winning source (including
- *   when switching to a seedless ModelPack or local `.qtts` file).
+ *   when switching to a seedless `.bbpack` or local `.qtts` file).
  * - Never touches engine cold-generated anchors in `<voicesDir>/anchors/` or custom voices.
  */
 internal fun seedBundledBuiltinAnchors(

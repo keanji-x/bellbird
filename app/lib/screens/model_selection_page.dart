@@ -14,7 +14,6 @@ import 'benchmark_page.dart';
 
 enum _ModelSource { cn, intl, local }
 
-const String _modelScopeCnRepoUrl = 'https://modelscope.cn/models/KeanjiX/bellbird';
 const String _modelScopeCnResolveBase =
     'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/';
 
@@ -101,10 +100,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   void initState() {
     super.initState();
     final active = widget.engineStatus.modelName.trim();
+    final activeSource = widget.engineStatus.modelSourceKey.trim();
     if (widget.engineStatus.ready &&
-        widget.engineStatus.modelSourceKey == 'private_files' &&
+        activeSource == 'private_files' &&
         active.isNotEmpty) {
       _selectedLocalFileName = active;
+    } else if (widget.engineStatus.ready && activeSource.startsWith('bbpack:')) {
+      final parts = activeSource.split(':');
+      if (parts.length >= 2 && parts[1].isNotEmpty) {
+        _selectedLocalFileName = parts[1];
+      }
     }
     _downloadSub = widget.bridge.modelDownloadEvents.listen(_onDownloadEvent);
     unawaited(_loadInitialData());
@@ -176,6 +181,21 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }) {
     final composite = ModelBenchmarkRecord.recordKey(sourceKey, modelName);
     return _benchmarks[composite];
+  }
+
+  ModelBenchmarkRecord? _benchmarkForInstalledItem(InstalledLocalModel item) {
+    if (item.isBbpack) {
+      final exactSource = item.sourceKey?.trim() ?? '';
+      if (exactSource.isEmpty) return null;
+      return _benchmarkForModel(
+        sourceKey: exactSource,
+        modelName: item.effectiveModelName,
+      );
+    }
+    return _benchmarkForModel(
+      sourceKey: 'private_files',
+      modelName: item.fileName,
+    );
   }
 
   String _benchmarkStatusLabel(ModelBenchmarkRecord? record, AppStrings s) {
@@ -324,6 +344,33 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     return null;
   }
 
+  bool _isTargetAppUpdateRequired(ModelTargetArtifact? target) {
+    if (target == null) return false;
+    return target.minAppVersionCode > 0 &&
+        _guide.appVersionCode > 0 &&
+        target.minAppVersionCode > _guide.appVersionCode;
+  }
+
+  bool _isAppVersionUnknown(ModelTargetArtifact? target) {
+    if (target == null) return false;
+    return target.minAppVersionCode > 0 && _guide.appVersionCode <= 0;
+  }
+
+  String? _resolveTargetDownloadUrl(
+    ModelTargetArtifact? target,
+    _ModelSource source,
+  ) {
+    if (target == null || !target.isDirectDownload) return null;
+    return switch (source) {
+      _ModelSource.cn =>
+        target.cnPath.isNotEmpty
+            ? '$_modelScopeCnResolveBase${target.cnPath}'
+            : null,
+      _ModelSource.intl => target.intlUrl.isNotEmpty ? target.intlUrl : null,
+      _ModelSource.local => null,
+    };
+  }
+
   Future<void> _selectInstalledModel(String fileName) async {
     if (_downloading || _importing) return;
     HapticFeedback.selectionClick();
@@ -331,7 +378,13 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     if (!mounted) return;
     final s = AppStrings.of(context);
     if (!res.ok) {
-      _showSnack(s.modelSelectFailedSnack);
+      _showSnack(
+        res.code == 'APP_UPDATE_REQUIRED' ||
+                res.code == 'ARCH_INCOMPATIBLE' ||
+                res.code == 'UNTRUSTED_SIGNATURE'
+            ? s.modelErrorMessage(res.code)
+            : s.modelSelectFailedSnack,
+      );
       return;
     }
     setState(() {
@@ -347,6 +400,53 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
   }
 
+  Future<void> _confirmAndDeleteModel(
+    InstalledLocalModel item, {
+    required bool isActive,
+  }) async {
+    if (_downloading || _importing) return;
+    final s = AppStrings.of(context);
+    final displayName = item.isBbpack ? item.packId! : item.fileName;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(s.modelDeleteConfirmTitle),
+        content: Text(
+          isActive
+              ? '${s.modelDeleteConfirmBody(displayName)}\n\n${s.modelDeleteActiveWarning}'
+              : s.modelDeleteConfirmBody(displayName),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(MaterialLocalizations.of(ctx).cancelButtonLabel),
+          ),
+          TextButton(
+            key: const Key('confirm_delete_model_btn'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(s.modelDeleteConfirmBtn),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final res = await widget.bridge.deleteLocalModel(fileName: item.fileName);
+    if (!mounted) return;
+    if (res.ok) {
+      if (_selectedLocalFileName == item.fileName) {
+        setState(() => _selectedLocalFileName = null);
+      }
+      await Future.wait([
+        _refreshInstalledLocal(),
+        if (!widget.onboarding) _refreshBenchmarks(),
+      ]);
+      if (!mounted) return;
+      _showSnack(s.modelDeletedSnack);
+    } else {
+      _showSnack(s.modelDeleteFailedSnack);
+    }
+  }
+
   Future<void> _handlePrimaryAction() async {
     if (_downloading || _importing) return;
     HapticFeedback.selectionClick();
@@ -356,39 +456,32 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
 
     final target = _targetForDevice(_selectedEntry);
-    String url;
-    String fileName = '';
-    String sha256 = '';
-
-    if (_source == _ModelSource.cn) {
-      if (target != null && target.cnPath.isNotEmpty) {
-        url = '$_modelScopeCnResolveBase${target.cnPath}';
-        fileName = target.fileName;
-        sha256 = target.sha256;
-      } else {
-        url = _modelScopeCnRepoUrl;
-      }
-    } else {
-      if (target != null && target.intlUrl.isNotEmpty) {
-        url = target.intlUrl;
-        fileName = target.fileName;
-        sha256 = target.sha256;
-      } else {
-        url = _guide.downloadUrl;
-      }
+    if (_isAppVersionUnknown(target)) {
+      _showSnack(AppStrings.of(context).modelVersionUnknownNotice);
+      return;
     }
-
-    if (fileName.toLowerCase().endsWith('.qtts') && sha256.isNotEmpty) {
-      await _downloadQtts(url: url, fileName: fileName, expectedSha256: sha256);
-    } else {
-      await _openBrowserHandoff(url);
+    if (_isTargetAppUpdateRequired(target)) {
+      _showSnack(AppStrings.of(context).modelUpdateRequiredNotice);
+      return;
     }
+    final url = _resolveTargetDownloadUrl(target, _source);
+    if (target == null || url == null) {
+      _showSnack(AppStrings.of(context).modelSourceUnpublishedNotice);
+      return;
+    }
+    await _downloadModel(
+      url: url,
+      fileName: target.fileName,
+      expectedSha256: target.sha256,
+      expectedBytes: target.sizeBytes,
+    );
   }
 
-  Future<void> _downloadQtts({
+  Future<void> _downloadModel({
     required String url,
     required String fileName,
     required String expectedSha256,
+    int? expectedBytes,
   }) async {
     final gen = ++_downloadGen;
     setState(() {
@@ -401,16 +494,13 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         url: url,
         fileName: fileName,
         expectedSha256: expectedSha256,
+        expectedBytes: expectedBytes,
       );
       if (!mounted || gen != _downloadGen) return;
-      if (res.code == 'UNSUPPORTED_FORMAT') {
-        await _openBrowserHandoff(url);
-        return;
-      }
       final s = AppStrings.of(context);
       if (res.ok) {
         setState(() => _downloadProgress = 1.0);
-        await _refreshInstalledLocal();
+        await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
         if (!mounted || gen != _downloadGen) return;
         if (res.initialized) {
           _showSnack(s.modelDownloadSuccessSnack);
@@ -421,7 +511,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         return;
       }
       if (res.code == 'CANCELLED') return;
-      _showSnack(s.modelDownloadFailedSnack);
+      _showSnack(s.modelErrorMessage(res.code));
     } finally {
       if (mounted && gen == _downloadGen) {
         setState(() {
@@ -438,16 +528,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     await widget.bridge.cancelModelDownload();
   }
 
-  Future<void> _openBrowserHandoff(String url) async {
-    final opened = await widget.bridge.openExternalUrl(url);
-    if (!mounted) return;
-    if (!opened) {
-      await Clipboard.setData(ClipboardData(text: url));
-      if (!mounted) return;
-      _showSnack(AppStrings.of(context).modelGuideBrowserFallbackSnack);
-    }
-  }
-
   Future<void> _importFromFolder() async {
     setState(() => _importing = true);
     try {
@@ -455,7 +535,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       if (!mounted) return;
       final s = AppStrings.of(context);
       if (res.ok) {
-        await _refreshInstalledLocal();
+        await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
         if (!mounted) return;
         if (res.initialized) {
           _showSnack(s.modelImportSuccessSnack(res.importedFiles.length));
@@ -465,12 +545,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         }
         return;
       }
-      if (res.code == 'CANCELLED') return;
-      if (res.code == 'NO_QTTS_FOUND') {
-        _showSnack(s.modelImportEmptySnack);
-      } else {
-        _showSnack(s.modelImportFailedSnack);
+      if (res.importedFiles.isNotEmpty) {
+        await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
+        if (!mounted) return;
       }
+      if (res.code == 'CANCELLED') return;
+      _showSnack(s.modelErrorMessage(res.code, isImport: true));
     } finally {
       if (mounted) {
         setState(() => _importing = false);
@@ -693,15 +773,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   ) {
     final rows = <Widget>[];
     final activeName = widget.engineStatus.modelName.trim();
-    final isPrivateLocalActive =
-        widget.engineStatus.ready &&
-        widget.engineStatus.modelSourceKey == 'private_files';
     final selectedLocal = _selectedLocalFileName;
     final showExternalActiveRow =
         widget.engineStatus.ready &&
         activeName.isNotEmpty &&
-        (!isPrivateLocalActive ||
-            !_installedLocal.any((item) => item.fileName == activeName));
+        !_installedLocal.any((item) => item.matchesActiveEngine(widget.engineStatus));
     if (showExternalActiveRow) {
       final bench = _benchmarkForModel(
         sourceKey: widget.engineStatus.modelSourceKey,
@@ -729,38 +805,54 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
     }
     for (final item in _installedLocal) {
-      final isActive = isPrivateLocalActive && item.fileName == activeName;
+      final isActive = item.matchesActiveEngine(widget.engineStatus);
       final isSelected = selectedLocal != null
           ? item.fileName == selectedLocal
           : isActive;
-      final bench = _benchmarkForModel(
-        sourceKey: 'private_files',
-        modelName: item.fileName,
-      );
-      final subtitle = isActive
-          ? s.modelActiveTag
-          : (isSelected && widget.engineStatus.ready
-                ? s.modelPendingRestartTag
-                : s.modelInstalledTag);
+      final bench = _benchmarkForInstalledItem(item);
+      final benchSourceKey = item.isBbpack
+          ? (item.sourceKey?.trim() ?? '')
+          : 'private_files';
+      final subtitle = !item.compatible
+          ? s.modelIncompatibleTag(item.incompatibleReason)
+          : isActive
+              ? s.modelActiveTag
+              : (isSelected && widget.engineStatus.ready
+                    ? s.modelPendingRestartTag
+                    : s.modelInstalledTag);
       rows.add(
         _buildInstalledRow(
           rowKey: Key('installed_model_row_${item.fileName}'),
           benchmarkTriggerKey: isActive
               ? const Key('model_bench_trigger')
               : Key('model_bench_trigger_${item.fileName}'),
-          title: item.fileName,
+          deleteButtonKey: Key('delete_model_btn_${item.fileName}'),
+          title: item.isBbpack ? item.packId! : item.fileName,
           subtitle: subtitle,
-          benchmarkStatus: _benchmarkStatusLabel(bench, s),
+          benchmarkStatus: item.compatible
+              ? _benchmarkStatusLabel(bench, s)
+              : null,
           sizeLabel: _formatSize(item.sizeBytes),
           selected: isSelected,
+          incompatible: !item.compatible,
           pal: pal,
-          onTap: () => _selectInstalledModel(item.fileName),
-          benchmarkActionLabel: s.benchmarkTriggerAction,
-          onBenchmarkTap: () => _openBenchmark(
-            modelName: item.fileName,
-            modelSourceKey: 'private_files',
-            initialRecord: bench,
-          ),
+          onTap: item.compatible
+              ? () => _selectInstalledModel(item.fileName)
+              : null,
+          benchmarkActionLabel: item.compatible
+              ? s.benchmarkTriggerAction
+              : null,
+          onBenchmarkTap: item.compatible
+              ? () => _openBenchmark(
+                    modelName: item.effectiveModelName,
+                    modelSourceKey: benchSourceKey,
+                    initialRecord: bench,
+                  )
+              : null,
+          deleteTooltip: s.modelDeleteTooltip,
+          onDeleteTap: (_downloading || _importing)
+              ? null
+              : () => _confirmAndDeleteModel(item, isActive: isActive),
         ),
       );
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
@@ -771,15 +863,19 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   Widget _buildInstalledRow({
     Key? rowKey,
     Key? benchmarkTriggerKey,
+    Key? deleteButtonKey,
     required String title,
     required String subtitle,
     String? benchmarkStatus,
     required String sizeLabel,
     required bool selected,
+    bool incompatible = false,
     required MorandiPalette pal,
     required VoidCallback? onTap,
     String? benchmarkActionLabel,
     VoidCallback? onBenchmarkTap,
+    String? deleteTooltip,
+    VoidCallback? onDeleteTap,
   }) {
     final content = Padding(
       padding: const EdgeInsets.symmetric(vertical: 15),
@@ -787,9 +883,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           Icon(
-            selected ? Icons.check_circle_rounded : Icons.inventory_2_outlined,
+            incompatible
+                ? Icons.error_outline_rounded
+                : (selected
+                    ? Icons.check_circle_rounded
+                    : Icons.inventory_2_outlined),
             size: 19,
-            color: selected ? pal.accent : pal.inkSecondary,
+            color: incompatible
+                ? pal.inkSecondary.withValues(alpha: 0.72)
+                : (selected ? pal.accent : pal.inkSecondary),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -801,7 +903,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: pal.ink,
+                    color: incompatible ? pal.inkSecondary : pal.ink,
                     fontSize: 15.5,
                     fontWeight: FontWeight.w500,
                   ),
@@ -815,7 +917,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     Text(
                       subtitle,
                       style: TextStyle(
-                        color: selected ? pal.accent : pal.inkSecondary,
+                        color: (!incompatible && selected)
+                            ? pal.accent
+                            : pal.inkSecondary,
                         fontSize: 12.5,
                       ),
                     ),
@@ -842,7 +946,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             ),
           ),
           if (sizeLabel.isNotEmpty) ...[
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Text(
               sizeLabel,
               style: TextStyle(
@@ -853,7 +957,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             ),
           ],
           if (benchmarkActionLabel != null && onBenchmarkTap != null) ...[
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
             InkWell(
               key: benchmarkTriggerKey,
               borderRadius: BorderRadius.circular(8),
@@ -868,6 +972,22 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     fontWeight: FontWeight.w500,
                   ),
                 ),
+              ),
+            ),
+          ],
+          if (deleteButtonKey != null) ...[
+            const SizedBox(width: 2),
+            IconButton(
+              key: deleteButtonKey,
+              tooltip: deleteTooltip,
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.all(6),
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              onPressed: onDeleteTap,
+              icon: Icon(
+                Icons.delete_outline_rounded,
+                size: 18,
+                color: pal.inkSecondary.withValues(alpha: 0.72),
               ),
             ),
           ],
@@ -1110,6 +1230,20 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     };
 
     final showPrimaryCta = widget.onboarding || _manageShowAcquire;
+    final selectedTarget = _targetForDevice(_selectedEntry);
+    final versionUnknown =
+        _source != _ModelSource.local && _isAppVersionUnknown(selectedTarget);
+    final updateRequired =
+        _source != _ModelSource.local &&
+        !versionUnknown &&
+        _isTargetAppUpdateRequired(selectedTarget);
+    final sourceUnpublished =
+        _source != _ModelSource.local &&
+        !versionUnknown &&
+        !updateRequired &&
+        _resolveTargetDownloadUrl(selectedTarget, _source) == null;
+    final disablePrimaryCta =
+        _importing || versionUnknown || updateRequired || sourceUnpublished;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),
@@ -1156,13 +1290,65 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ),
             ),
           ] else if (showPrimaryCta) ...[
+            if (versionUnknown) ...[
+              Text(
+                s.modelVersionUnknownNotice,
+                key: const Key('model_version_unknown_notice'),
+                style: TextStyle(
+                  color: pal.inkSecondary,
+                  fontSize: 12.5,
+                  height: 1.35,
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  key: const Key('model_version_recheck_btn'),
+                  onPressed: _refreshGuide,
+                  style: TextButton.styleFrom(
+                    foregroundColor: pal.accent,
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    s.modelVersionRecheckBtn,
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+            ] else if (updateRequired) ...[
+              Text(
+                s.modelUpdateRequiredNotice,
+                key: const Key('model_update_required_notice'),
+                style: TextStyle(
+                  color: pal.inkSecondary,
+                  fontSize: 12.5,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 8),
+            ] else if (sourceUnpublished) ...[
+              Text(
+                s.modelSourceUnpublishedNotice,
+                key: const Key('model_source_unpublished_notice'),
+                style: TextStyle(
+                  color: pal.inkSecondary,
+                  fontSize: 12.5,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             FilledButton(
               key: const Key('model_primary_cta'),
-              onPressed: _importing ? null : _handlePrimaryAction,
+              onPressed: disablePrimaryCta ? null : _handlePrimaryAction,
               style: FilledButton.styleFrom(
                 backgroundColor: pal.accent,
                 foregroundColor: pal.surfaceBottom,
-                disabledBackgroundColor: pal.accent.withValues(alpha: 0.45),
+                disabledBackgroundColor: pal.accent.withValues(alpha: 0.35),
+                disabledForegroundColor: pal.surfaceBottom.withValues(alpha: 0.65),
                 minimumSize: const Size(double.infinity, 48),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),

@@ -23,7 +23,7 @@ class ModelCatalogPolicyTest {
         assertTrue(isAllowedBellbirdWebUrl("https://keanji-x.github.io/bellbird"))
         assertTrue(isAllowedBellbirdWebUrl("https://keanji-x.github.io/bellbird/models.json"))
         assertTrue(isAllowedBellbirdWebUrl("https://github.com/keanji-x/bellbird"))
-        assertTrue(isAllowedBellbirdWebUrl("https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk"))
+        assertTrue(isAllowedBellbirdWebUrl("https://github.com/keanji-x/bellbird/releases/download/model-v4/bellbird-voxcpm2-v79.bbpack"))
         assertTrue(isAllowedBellbirdWebUrl("https://modelscope.cn/models/KeanjiX/bellbird"))
         assertTrue(isAllowedBellbirdWebUrl("https://www.modelscope.cn/models/KeanjiX/bellbird/resolve/master/models.json"))
         assertTrue(isAllowedBellbirdWebUrl("https://modelscope.ai/models/KeanjiX/bellbird"))
@@ -98,36 +98,36 @@ class ModelCatalogPolicyTest {
 
     @Test
     fun filenameAndRelativeRepoPathValidation() {
-        assertTrue(isSafeModelFilename("bellbird-model-v1-sd8elite-v79.apk"))
+        assertTrue(isSafeModelFilename("bellbird-voxcpm2-v79.bbpack"))
         assertTrue(isSafeModelFilename("voxcpm2.qtts"))
         assertFalse(isSafeModelFilename(null))
         assertFalse(isSafeModelFilename(""))
         assertFalse(isSafeModelFilename(".hidden"))
         assertFalse(isSafeModelFilename(".."))
-        assertFalse(isSafeModelFilename("foo..bar.apk"))
-        assertFalse(isSafeModelFilename("dir/file.apk"))
-        assertFalse(isSafeModelFilename("dir\\file.apk"))
+        assertFalse(isSafeModelFilename("foo..bar.bbpack"))
+        assertFalse(isSafeModelFilename("dir/file.bbpack"))
+        assertFalse(isSafeModelFilename("dir\\file.bbpack"))
         assertFalse(isSafeModelFilename("a".repeat(129)))
 
-        assertTrue(isSafeRelativeRepoPath("bellbird-model-v1-sd8elite-v79.apk"))
-        assertTrue(isSafeRelativeRepoPath("releases/model-v1/bellbird-model-v1-sd8elite-v79.apk"))
+        assertTrue(isSafeRelativeRepoPath("bellbird-voxcpm2-v79.bbpack"))
+        assertTrue(isSafeRelativeRepoPath("releases/model-v4/bellbird-voxcpm2-v79.bbpack"))
         assertFalse(isSafeRelativeRepoPath(null))
         assertFalse(isSafeRelativeRepoPath(""))
-        assertFalse(isSafeRelativeRepoPath("/leading/slash.apk"))
+        assertFalse(isSafeRelativeRepoPath("/leading/slash.bbpack"))
         assertFalse(isSafeRelativeRepoPath("trailing/slash/"))
-        assertFalse(isSafeRelativeRepoPath("double//slash.apk"))
-        assertFalse(isSafeRelativeRepoPath("a/../b.apk"))
-        assertFalse(isSafeRelativeRepoPath("a/./b.apk"))
-        assertFalse(isSafeRelativeRepoPath("a\\b.apk"))
-        assertFalse(isSafeRelativeRepoPath("a/%2e%2e/b.apk"))
-        assertFalse(isSafeRelativeRepoPath("a/foo..bar.apk"))
+        assertFalse(isSafeRelativeRepoPath("double//slash.bbpack"))
+        assertFalse(isSafeRelativeRepoPath("a/../b.bbpack"))
+        assertFalse(isSafeRelativeRepoPath("a/./b.bbpack"))
+        assertFalse(isSafeRelativeRepoPath("a\\b.bbpack"))
+        assertFalse(isSafeRelativeRepoPath("a/%2e%2e/b.bbpack"))
+        assertFalse(isSafeRelativeRepoPath("a/foo..bar.bbpack"))
     }
 
     @Test
     fun resolveModelScopeCnUrlBuildsCanonicalUrlOrNull() {
         assertEquals(
-            "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/model-v1/bellbird-model-v1-sd8elite-v79.apk",
-            resolveModelScopeCnUrl("releases/model-v1/bellbird-model-v1-sd8elite-v79.apk"),
+            "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/model-v4/bellbird-voxcpm2-v79.bbpack",
+            resolveModelScopeCnUrl("releases/model-v4/bellbird-voxcpm2-v79.bbpack"),
         )
         assertNull(resolveModelScopeCnUrl(null))
         assertNull(resolveModelScopeCnUrl(""))
@@ -180,6 +180,7 @@ class ModelCatalogPolicyTest {
         val omitted = parseModelCatalogJson(baseJson.replace("\"minAppVersionCode\": __MIN_CODE__,", ""))
         assertEquals(0L, omitted?.models?.first()?.targets?.get("v79")?.minAppVersionCode)
 
+        assertNull(parseModelCatalogJson(baseJson.replace("\"minAppVersionCode\": __MIN_CODE__", "\"minAppVersionCode\": 0").replace("voxcpm2-v4-v79.bbpack", "legacy-pack.apk")))
         assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "-1")))
         assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "1.0")))
         assertNull(parseModelCatalogJson(baseJson.replace("__MIN_CODE__", "1.5")))

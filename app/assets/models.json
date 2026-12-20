@@ -10,22 +10,22 @@
       "status": "available",
       "targets": {
         "v79": {
-          "version": "model-v1",
-          "fileName": "bellbird-model-v1-sd8elite-v79.apk",
+          "version": "model-v4",
+          "fileName": "bellbird-voxcpm2-v79.bbpack",
           "sizeBytes": 1681376732,
-          "sha256": "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
+          "sha256": "",
           "minAppVersionCode": 1,
           "cnPath": "",
-          "intlUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk"
+          "intlUrl": ""
         },
         "v75": {
-          "version": "model-v1",
-          "fileName": "bellbird-model-v1-sd8gen3-v75.apk",
+          "version": "model-v4",
+          "fileName": "bellbird-voxcpm2-v75.bbpack",
           "sizeBytes": 1613333980,
-          "sha256": "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb",
+          "sha256": "",
           "minAppVersionCode": 1,
           "cnPath": "",
-          "intlUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk"
+          "intlUrl": ""
         }
       }
     },

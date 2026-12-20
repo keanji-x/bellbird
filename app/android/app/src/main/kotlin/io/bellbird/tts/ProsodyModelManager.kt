@@ -252,7 +252,6 @@ object ProsodyModelManager {
      * SAF user import, and respects any prior explicit user configuration (including OFF/delete).
      */
     private fun seedBundledProsodyAssetLocked(context: Context, capturedVersion: Long) {
-        var sourceAssets = context.assets
         var sourceStampPrefix = bundledProsodyInstallStamp(context)
         var bundledName = try {
             context.assets.list("prosody")
@@ -261,23 +260,45 @@ object ProsodyModelManager {
         } catch (_: Throwable) {
             null
         }
+        var openBundledStream: (() -> java.io.InputStream)? = bundledName?.let { name ->
+            { context.assets.open("prosody/$name") }
+        }
         if (bundledName == null) {
-            for (pack in discoverTrustedModelPacks(context)) {
-                val cand = try {
-                    pack.assets.list("prosody")
-                        ?.sorted()
-                        ?.firstOrNull { it.endsWith(".qtts.bin") || it.endsWith(".qtts") }
-                } catch (_: Throwable) {
-                    null
+            val installedPacks = try {
+                BbpackInstaller.listInstalledPacks(
+                    modelsDir = File(context.filesDir, "models"),
+                    boundaryDir = context.filesDir,
+                    trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                    currentAppVersionCode = DeviceModelGuide.appVersionCode(context),
+                    deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                )
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            for (pack in installedPacks) {
+                if (!pack.compatible) continue
+                val prosodySubdir = File(pack.packDir, "prosody")
+                if (!prosodySubdir.isDirectory || BbpackInstaller.hasSymlinkInRelativeChain(pack.packDir, "prosody")) {
+                    continue
                 }
+                val cand = prosodySubdir.listFiles()
+                    ?.filter { f ->
+                        f.isFile &&
+                            (f.name.endsWith(".qtts.bin") || f.name.endsWith(".qtts")) &&
+                            !BbpackInstaller.hasSymlinkInRelativeChain(prosodySubdir, f.name)
+                    }
+                    ?.sortedBy { it.name }
+                    ?.firstOrNull()
                 if (cand != null) {
-                    sourceAssets = pack.assets
-                    sourceStampPrefix = "pack:${pack.packageName}:${pack.versionCode}_${pack.lastUpdateTime}"
-                    bundledName = cand
+                    sourceStampPrefix = "bbpack:${pack.manifest.packId}:${pack.sourceKey}"
+                    bundledName = cand.name
+                    val candFile = cand
+                    openBundledStream = { candFile.inputStream() }
                     break
                 }
             }
         }
+        val opener = openBundledStream ?: return
         if (bundledName == null) return
 
         val stamp = "$sourceStampPrefix:$bundledName"
@@ -294,7 +315,7 @@ object ProsodyModelManager {
         val tmpFile = File(dir, ".tmp_bundled_${UUID.randomUUID()}.qtts")
         try {
             var totalBytes = 0L
-            sourceAssets.open("prosody/$bundledName").use { src ->
+            opener().use { src ->
                 FileOutputStream(tmpFile).use { dst ->
                     val buf = ByteArray(256 * 1024)
                     while (true) {

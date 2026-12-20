@@ -13,15 +13,16 @@ APK=dist/release/v3-voxcpm2-npu-v79-model-pack/bellbird-model-v3-sd8elite-v79.ap
 DIR=target/reference-v3
 python3 tools/qnn-locdit-export/model_recipe.py --recipe voxcpm2-v3 \
   --extract-apk "$APK" --out-dir "$DIR"
-args=(--profile voxcpm2-npu-v79 --mode model-pack --recipe voxcpm2-v3
+args=(--profile voxcpm2-npu-v79 --mode bbpack --recipe voxcpm2-v3
       --version v3 --build-number 3 --release-naming --out-dir target/rebuilt-v3
-      --model "$DIR/voxcpm2.qtts" --graph-dir "$DIR")
+      --model "$DIR/voxcpm2.qtts" --graph-dir "$DIR"
+      --bbpack-signing-key /path/to/ed25519_private.pem)
 python3 scripts/build-apk.py "${args[@]}" --doctor --json
 # ready 为 true 后执行
 python3 scripts/build-apk.py "${args[@]}"
 ```
 
-也可以用锁定的完整 QTTS 和已编译的单一图目录，打包器会裁剪并验证 slim QTTS。配方模式检查输入与实际暂存的 13 个图文件、5 份共享权重、模型摘要、SDK 和 KV 长度，并将配方和锁写入本地 build-receipt.json。用同一签名和构建工具重打后，可比对 reference_apk_sha256。该模式用于历史复刻，不能据此宣称新版本通过了音质验证。
+也可以用锁定的完整 QTTS 和已编译的单一图目录，打包器会裁剪并验证 slim QTTS。配方模式检查输入与实际暂存的 13 个图文件、5 份共享权重、模型摘要、SDK 和 KV 长度，并将配方和锁写入本地 build-receipt.json。新打包输出使用 Ed25519 签名的 `.bbpack` 归档。该模式用于历史复刻，不能据此宣称新版本通过了音质验证。
 
 ## 实验与新版本
 
@@ -47,9 +48,10 @@ python3 "$TOOLS/compile_htp_offline.py" --arch v79 --full-npu-b4 \
 只有登记到 candidates/ 的配方才可以按名称打包。编译器在四路模式下要求完整导出回执，检查十份输入的名称与摘要。候选打包检查编译清单对应的后端、SDK、全部图与权重，防止实验目录混用。以下示例只做预检，使用新的测试版本号和单独输出目录，不会更新手机。
 
 ```bash
-python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --mode model-pack \
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --mode bbpack \
   --recipe v3-locenc-mixed --graph-dir target/v3-trial-graphs \
   --model "$DIR/voxcpm2.qtts" --version v4 --build-number 4 \
+  --bbpack-signing-key /path/to/ed25519_private.pem \
   --out-dir target/v3-trial-pack --doctor --json
 ```
 
@@ -62,7 +64,7 @@ python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --mode model-pack \
 ```bash
 for arch in v79 v81; do
   for recipe in voxcpm2-v3 v3-locenc-mixed; do
-    python3 scripts/build-apk.py --no-local-config --mode model-pack \
+    python3 scripts/build-apk.py --no-local-config --mode bbpack \
       --profile "voxcpm2-npu-$arch" --recipe "$recipe" \
       --version v3 --build-number 3 --release-naming --plan --json
   done
@@ -89,5 +91,5 @@ done
 
 ```bash
 python3 scripts/build-apk.py --no-local-config --profile voxcpm2-npu-v79 \
-  --mode model-pack --recipe voxcpm2-v3 --rebuild-recipe --plan --json
+  --mode bbpack --recipe voxcpm2-v3 --rebuild-recipe --plan --json
 ```

@@ -32,18 +32,18 @@ internal data class EngineFacts(
     val anchorBefore: Boolean? = null,
     val packInit: InitState = InitState.UNKNOWN,
 ) {
-    fun preparing(tier: ModelSourceTier, version: Long?) = copy(
+    fun preparing(tier: ModelSourceTier, version: Long?, isPack: Boolean = false) = copy(
         source = tier,
         packCode = version ?: packCode,
         accelStage = Stage.UNKNOWN,
         init = InitState.LOADING,
-        packInit = if (tier == ModelSourceTier.COMPANION_PACK) InitState.LOADING else packInit,
+        packInit = if (isPack) InitState.LOADING else packInit,
     )
 
-    // Keep the last attempted pack's result even when a different tier wins.
+    // Keep the last attempted pack's result even when a different tier/fallback wins.
     fun progress(state: InitState) = copy(
         init = state,
-        packInit = if (source == ModelSourceTier.COMPANION_PACK) state else packInit,
+        packInit = if (packInit == InitState.LOADING) state else packInit,
     )
 }
 

@@ -53,6 +53,11 @@ object EngineBridge {
     private var activeModelSourceKey: String = ""
 
     @Volatile
+    private var activeLocalFileStamp: String = ""
+
+    internal fun activeLocalFileStamp(): String = activeLocalFileStamp
+
+    @Volatile
     private var lastInitError: String? = null
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
@@ -315,7 +320,6 @@ object EngineBridge {
         data class AssetPayload(
             val assets: AssetManager,
             val sourceStampSuffix: String?,
-            val packCode: Long? = null,
         ) : ModelSourcePayload()
 
         data class BbpackPayload(
@@ -361,7 +365,7 @@ object EngineBridge {
      * Synchronize optional accelerator assets strictly from a SINGLE source [sourceAssets]
      * (`assets/accel/<backend>/`, with legacy `assets/htp/` mapped to `qnn`), or pass
      * `sourceAssets = null` for filesystem models / empty builds so stale accel caches are pruned
-     * and unrelated companion graphs are NEVER inherited.
+     * and unrelated accelerator graphs are NEVER inherited.
      *
      * Uses content-addressed staging stamps (`content:<sha256>`) with exact two-way manifest
      * coverage and per-file SHA-256 verification before publish and on cache hits.
@@ -639,12 +643,8 @@ object EngineBridge {
         val appCtx = context.applicationContext
         installBreadcrumb(appCtx)
         Diagnostics.engine = EngineFacts(init = InitState.LOADING)
-        val trustedPacks = discoverTrustedModelPacks(appCtx) { state, rejected ->
-            Diagnostics.engine = Diagnostics.engine.copy(pack = state, signatureRejected = rejected)
-        }
         val bundledBackends = resolveBundledAccelBackends(appCtx)
         Diagnostics.engine = Diagnostics.engine.copy(
-            packCode = trustedPacks.singleOrNull()?.versionCode,
             qnnPlugin = "qnn" in bundledBackends,
         )
 
@@ -673,22 +673,6 @@ object EngineBridge {
             payload = ModelSourcePayload.AssetPayload(appCtx.assets, sourceStampSuffix = null),
             sourceKey = "local_apk",
         )
-        val companionSources = trustedPacks.map { pack ->
-            val packLabel = "companion pack ${pack.packageName}"
-            val packSnapshotKey = "${pack.packageName}:${pack.versionCode}:${pack.lastUpdateTime}"
-            ModelSourceBundle<ModelSourcePayload>(
-                tier = ModelSourceTier.COMPANION_PACK,
-                sourceLabel = packLabel,
-                modelNames = listQttsAssets(pack.assets, packLabel),
-                allowsSourceAccel = true,
-                payload = ModelSourcePayload.AssetPayload(
-                    assets = pack.assets,
-                    packCode = pack.versionCode,
-                    sourceStampSuffix = "${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}",
-                ),
-                sourceKey = "companion:$packSnapshotKey",
-            )
-        }
         val preferredLocal = VoicePreferences.getPreferredLocalModel(appCtx)
         val modelsRoot = File(appCtx.filesDir, "models")
         val appVersionCode = DeviceModelGuide.appVersionCode(appCtx)
@@ -712,6 +696,16 @@ object EngineBridge {
                     sourceKey = pack.sourceKey,
                 )
             }
+        val packState = when {
+            installedBbpacks.any { it.compatible && it.allowsSourceAccel } -> PackState.VERIFIED
+            installedBbpacks.isEmpty() -> PackState.NONE
+            else -> PackState.UNVERIFIED
+        }
+        Diagnostics.engine = Diagnostics.engine.copy(
+            pack = packState,
+            signatureRejected = installedBbpacks.any { it.incompatibleReason == "UNTRUSTED_SIGNATURE" },
+            packCode = installedBbpacks.singleOrNull()?.manifest?.minAppVersionCode?.takeIf { it > 0L },
+        )
         val privateFiles = listQttsFilesInDir(modelsRoot, preferredLocal)
         val privateSource = ModelSourceBundle<ModelSourcePayload>(
             tier = ModelSourceTier.PRIVATE_FILES_DIR,
@@ -734,7 +728,6 @@ object EngineBridge {
         val baseOrderedSources = prioritizeLastWinner(
             sources = buildOrderedModelSources(
                 localApk = localApkSource,
-                trustedPacks = companionSources,
                 privateFilesDir = privateSource,
                 externalFilesDir = externalSource,
                 privateBbpacks = bbpackSources,
@@ -755,6 +748,7 @@ object EngineBridge {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
             activeModelName = ""
             activeModelSourceKey = ""
+            activeLocalFileStamp = ""
             lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return@ensureInitialized false
@@ -800,8 +794,13 @@ object EngineBridge {
                 }
             },
             prepareSource = { source ->
-                val packCode = (source.payload as? ModelSourcePayload.AssetPayload)?.packCode
-                Diagnostics.engine = Diagnostics.engine.preparing(source.tier, packCode)
+                val bbPack = (source.payload as? ModelSourcePayload.BbpackPayload)?.installed
+                val packCode = bbPack?.manifest?.minAppVersionCode?.takeIf { it > 0L }
+                Diagnostics.engine = Diagnostics.engine.preparing(
+                    tier = source.tier,
+                    version = packCode,
+                    isPack = bbPack != null,
+                )
                 when (val payload = source.payload) {
                     is ModelSourcePayload.AssetPayload -> {
                         // Do NOT seed bundled voice anchors here: defer until openModel succeeds
@@ -937,6 +936,11 @@ object EngineBridge {
                 // Finalize engine metadata before EngineInitGate refreshes cachedVoices and releases initialized=true.
                 activeModelName = modelName
                 activeModelSourceKey = source.sourceKey
+                activeLocalFileStamp = when (val payload = source.payload) {
+                    is ModelSourcePayload.DirectoryPayload ->
+                        payload.filesByName[modelName]?.let(BbpackInstaller::computeLocalQttsStamp).orEmpty()
+                    else -> ""
+                }
                 lastInitError = null
                 registerThermalObserver(appCtx)
                 if (source.sourceKey.isNotEmpty()) {
@@ -954,6 +958,7 @@ object EngineBridge {
         }
         activeModelName = ""
         activeModelSourceKey = ""
+        activeLocalFileStamp = ""
         lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
         false

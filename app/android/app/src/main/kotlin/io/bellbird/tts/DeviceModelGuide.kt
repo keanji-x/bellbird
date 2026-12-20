@@ -10,9 +10,8 @@ const val MODEL_GUIDE_OTHER_URL = "$MODEL_GUIDE_BASE_URL?chip=other"
 const val DETECT_APK_FILENAME = "Bellbird-Detect.apk"
 
 /**
- * Read-only hardware identity & Model Pack recommendation returned to Flutter when the Core APK
- * has no initialized model yet. Pure resolution logic lives in [resolveDeviceModelGuideInfo] for
- * deterministic JVM unit testing.
+ * Read-only hardware identity & model target info returned to Flutter. Pure resolution logic lives
+ * in [resolveDeviceModelGuideInfo] for deterministic JVM unit testing.
  */
 data class DeviceModelGuideInfo(
     val socModel: String,
@@ -57,7 +56,7 @@ private data class SocGuideSpec(
     val targetTag: String,
     val hexagonArch: String,
     val supportTier: String,
-    val recommendedPackFilename: String = DETECT_APK_FILENAME,
+    val recommendedPackFilename: String = "",
     val chipQueryParam: String = "other",
 ) {
     val downloadUrl: String
@@ -78,7 +77,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v81",
         hexagonArch = "v81",
         supportTier = "detect_only",
-        recommendedPackFilename = DETECT_APK_FILENAME,
+        recommendedPackFilename = "",
         chipQueryParam = "other",
     ),
     SocGuideSpec(
@@ -90,7 +89,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v79",
         hexagonArch = "v79",
         supportTier = "verified",
-        recommendedPackFilename = "bellbird-model-v1-sd8elite-v79.apk",
+        recommendedPackFilename = "",
         chipQueryParam = "v79",
     ),
     SocGuideSpec(
@@ -102,7 +101,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v75",
         hexagonArch = "v75",
         supportTier = "compat",
-        recommendedPackFilename = "bellbird-model-v1-sd8gen3-v75.apk",
+        recommendedPackFilename = "",
         chipQueryParam = "v75",
     ),
     SocGuideSpec(
@@ -114,7 +113,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v73",
         hexagonArch = "v73",
         supportTier = "compat",
-        recommendedPackFilename = "bellbird-model-v1-sd8gen2-v73.apk",
+        recommendedPackFilename = "",
         chipQueryParam = "v73",
     ),
     SocGuideSpec(
@@ -126,7 +125,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v69",
         hexagonArch = "v69",
         supportTier = "verified",
-        recommendedPackFilename = "bellbird-model-v1-sd8g1-v69.apk",
+        recommendedPackFilename = "",
         chipQueryParam = "v69",
     ),
     SocGuideSpec(
@@ -138,7 +137,7 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v69",
         hexagonArch = "v69",
         supportTier = "compat",
-        recommendedPackFilename = "bellbird-model-v1-sd8g1-v69.apk",
+        recommendedPackFilename = "",
         chipQueryParam = "v69",
     ),
     SocGuideSpec(
@@ -315,7 +314,7 @@ internal fun resolveDeviceModelGuideInfo(
         targetTag = "unknown",
         hexagonArch = "",
         supportTier = "unknown",
-        recommendedPackFilename = DETECT_APK_FILENAME,
+        recommendedPackFilename = "",
         downloadUrl = MODEL_GUIDE_OTHER_URL,
         installedPackCount = installedPackCount,
         engineReady = engineReady,
@@ -360,22 +359,30 @@ object DeviceModelGuide {
         } else {
             pm.getPackageInfo(appCtx.packageName, 0)
         }
-        pkg.longVersionCode
+        pkg.longVersionCode.takeIf { it > 0L } ?: BuildConfig.VERSION_CODE.toLong()
     } catch (_: Exception) {
-        0L
+        BuildConfig.VERSION_CODE.toLong().coerceAtLeast(0L)
     }
 
     fun collect(context: Context): DeviceModelGuideInfo {
         val appCtx = context.applicationContext
+        val hw = hardware()
+        val verCode = appVersionCode(appCtx)
         val installedPacks = try {
-            discoverTrustedModelPacks(appCtx).size
+            BbpackInstaller.listInstalledPacks(
+                modelsDir = File(appCtx.filesDir, "models"),
+                boundaryDir = appCtx.filesDir,
+                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                currentAppVersionCode = verCode,
+                deviceHexagonArch = hw.hexagonArch,
+            ).size
         } catch (_: Exception) {
             0
         }
-        return hardware().copy(
+        return hw.copy(
             installedPackCount = installedPacks,
             engineReady = EngineBridge.isInitialized(),
-            appVersionCode = appVersionCode(appCtx),
+            appVersionCode = verCode,
         )
     }
 }
