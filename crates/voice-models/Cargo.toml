@@ -18,4 +18,3 @@ voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
 voice-nn = { path = "../voice-nn" }
 voice-runtime = { path = "../voice-runtime" }
-voice-tokenizer = { path = "../voice-tokenizer" }

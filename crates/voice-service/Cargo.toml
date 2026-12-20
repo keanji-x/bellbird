@@ -11,13 +11,14 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 default = ["mock-backend"]
 mock-backend = []
-kleidiai-backend = []
+kleidiai-backend = ["dep:voice-ming"]
 
 [dependencies]
 unicode-segmentation = "1.14"
 voice-align = { path = "../voice-align" }
 voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
+voice-ming = { path = "../voice-ming", optional = true }
 voice-models = { path = "../voice-models" }
 voice-prosody = { path = "../voice-prosody" }
 voice-runtime = { path = "../voice-runtime" }

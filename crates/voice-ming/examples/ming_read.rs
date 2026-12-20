@@ -2,11 +2,8 @@
 use std::{io::Write, path::Path, sync::Arc, time::Instant};
 use voice_contract::{CancelToken, ModelSource, SynthesisRequest, ThermalLevel, TtsError};
 use voice_hal::DeviceProfile;
-use voice_models::{
-    factory::{packaged_tts, OutputMode},
-    ming::MingPipeline,
-    VoicePipeline,
-};
+use voice_ming::{MingFactory, MingPipeline};
+use voice_models::{factory::OutputMode, VoicePipeline};
 use voice_runtime::{EngineRuntime, ModelLoadConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,9 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: ming_read PLUGIN_DIR GRAPH_DIR MODEL.qtts OUT.pcm TEXT".into());
     }
     let rt = EngineRuntime::new(DeviceProfile::probe());
-    for entry in packaged_tts(OutputMode::Contract) {
-        rt.register_factory(Arc::clone(entry.factory()));
-    }
+    rt.register_factory(Arc::new(MingFactory(OutputMode::Contract)));
     let mut config = ModelLoadConfig::default();
     config.accel.plugin_dir = Some(Path::new(&a[1]).canonicalize()?);
     config.accel.graph_dir = Some(Path::new(&a[2]).canonicalize()?);

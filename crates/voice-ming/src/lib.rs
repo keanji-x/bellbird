@@ -56,7 +56,7 @@ impl AcousticStep {
         self.advance_flow_with_params(condition, previous, noise, &self.params, cancel)
     }
 
-    pub(super) fn advance_flow_with_params(
+    pub(crate) fn advance_flow_with_params(
         &self,
         condition: &Hidden,
         previous: &Latent,
@@ -102,7 +102,7 @@ impl AcousticStep {
         self.advance_feedback_with_params(latent, &self.params, cancel)
     }
 
-    pub(super) fn advance_feedback_with_params(
+    pub(crate) fn advance_feedback_with_params(
         &self,
         latent: &Latent,
         params: &AccelRunParams,
@@ -126,15 +126,15 @@ impl AcousticStep {
 }
 
 /// A long text prompt can fit in the KV cache and still suffer acoustic drift.
-pub const READING_BUDGET: crate::text_frontend::ChunkBudget =
-    crate::text_frontend::ChunkBudget::Short(
-        crate::text_frontend::ShortChunks::new(8, 16, 24, 32).unwrap(),
+pub const READING_BUDGET: voice_models::text_frontend::ChunkBudget =
+    voice_models::text_frontend::ChunkBudget::Short(
+        voice_models::text_frontend::ShortChunks::new(8, 16, 24, 32).unwrap(),
     );
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_frontend::{
+    use voice_models::text_frontend::{
         plan_alignment_for_spoken_with_budget, split_with_ranges_budget, ShortChunks,
     };
 

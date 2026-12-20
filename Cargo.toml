@@ -8,6 +8,7 @@ members = [
     "crates/voice-nn",
     "crates/voice-runtime",
     "crates/voice-models",
+    "crates/voice-ming",
     "crates/voice-prosody",
     "crates/voice-service",
     "crates/voice-cli",

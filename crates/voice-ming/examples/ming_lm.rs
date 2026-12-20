@@ -1,7 +1,7 @@
 //! Compare one LM step and all appended KV rows with a fixed CPU fixture.
 use voice_contract::{CancelToken, ModelSource, TtsError};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::ming::backbone::{Backbone, State};
+use voice_ming::backbone::{Backbone, State};
 use voice_nn::CpuBackend;
 use voice_runtime::package::WeightPackage;
 
