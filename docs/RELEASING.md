@@ -8,7 +8,7 @@ Legacy dual-APK ModelPack publishing and `scripts/release.sh` are retired.
 | Channel | Contents | Notes |
 |---|---|---|
 | **GitHub Releases** | APKs only: `bellbird-<ver>-qcom-arm64.apk`, `Bellbird-Detect.apk`, `SHA256SUMS.txt` (`Bellbird-Detect.apk.sha256` for Detect) | Never attach `.bbpack` archives or legacy ModelPack APKs |
-| **GitHub Pages** (`gh-pages`) | Static download/demo site + lightweight `models.json` | Generated `site/releases.js` and byte-identical `site/models.json` |
+| **GitHub Pages** | Static download/demo site + lightweight `models.json` | Deployed from `main:site/` via `.github/workflows/deploy-pages.yml` (`actions/deploy-pages`) |
 | **ModelScope (CN)** | Ed25519-signed `.bbpack` models + `models.json` | `https://modelscope.cn/models/KeanjiX/bellbird` |
 | **Hugging Face (Global)** | Ed25519-signed `.bbpack` models + `models.json` | `https://huggingface.co/xiejiann/bellbird` |
 
@@ -85,4 +85,4 @@ gh api --method PATCH "repos/keanji-x/bellbird/releases/$RELEASE_ID" \
 python3 scripts/release_catalog.py --check-live
 ```
 
-Merging any `site/**` change (including catalog sync PRs) to `main` automatically triggers [`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml), which verifies `release_catalog.py --check` and publishes the exact `site/` snapshot (including `releases.js` and `models.json`) to `gh-pages`. If a published build is faulty, withdraw the recommendation and ship a fixed build with a higher `versionCode` rather than modifying assets in place.
+Merging any `site/**` change (including catalog sync PRs) to `main` automatically triggers [`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml), which verifies `release_catalog.py --check` and publishes `main:site/` (including `releases.js` and `models.json`) via official GitHub Pages artifact deployment (`actions/deploy-pages`; requires repo setting **Settings → Pages → Build and deployment → Source: GitHub Actions**). If a published build is faulty, withdraw the recommendation and ship a fixed build with a higher `versionCode` rather than modifying assets in place.

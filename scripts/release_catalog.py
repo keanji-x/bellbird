@@ -567,7 +567,7 @@ def refresh(assets, preview, releases, frozen=()):
     managed = {}
     for asset in assets.values():
         managed.setdefault(asset["tag"], set()).add(asset["file"])
-    for asset in assets.values():
+    for key, asset in assets.items():
         tag = asset["tag"]
         if not re.fullmatch(r"[a-z0-9.-]+", tag):
             raise ValueError("Invalid release tag")
@@ -576,7 +576,9 @@ def refresh(assets, preview, releases, frozen=()):
                 ["gh", "api", f"repos/{REPO}/releases/tags/{tag}"]
             ))
         release = releases[tag]
-        if release["draft"] or release["prerelease"] is not preview or release["tag_name"] != tag:
+        is_detect = key == "detect" or tag.startswith("detect-")
+        wrong_channel = False if is_detect else (bool(release["prerelease"]) is not preview)
+        if release["draft"] or wrong_channel or release["tag_name"] != tag:
             raise ValueError(f"Wrong release channel: {tag}")
         files = {a["name"]: a for a in release["assets"] if a["state"] == "uploaded"}
         if tag not in frozen and {f for f in files if f.endswith(".apk")} != managed[tag]:
@@ -931,8 +933,8 @@ def main():
     args = parser.parse_args()
     if args.check_live:
         args.check = args.refresh = True
-    if args.sync_release and args.check:
-        raise SystemExit("--sync-release cannot be combined with --check")
+    if args.sync_release and (args.check or args.refresh or args.notes_dir or args.check_live):
+        raise SystemExit("--sync-release cannot be combined with --check, --refresh, --notes-dir, or --check-live")
     data = json.loads(MANIFEST.read_text())
     releases = {}
     if args.sync_release:

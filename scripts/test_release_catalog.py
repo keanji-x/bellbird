@@ -654,8 +654,53 @@ def _fake_github_release(
     }
 
 
-def test_sync_release_preview_v040_rc1_activates_core_ready():
-    data = json.loads(MANIFEST.read_text())
+@pytest.fixture
+def archive_manifest():
+    """Self-contained pre-v0.4.0 archive fixture independent of live build/release-manifest.json."""
+    return {
+        "downloads": "preview",
+        "archive": {
+            "core_qcom": {
+                "tag": "v0.2.2",
+                "file": "bellbird-v0.2.2-qcom-arm64.apk",
+                "bytes": 44436632,
+                "sha256": "a" * 64,
+            },
+            "detect": {
+                "tag": "detect-v0.2.0",
+                "file": "Bellbird-Detect.apk",
+                "bytes": 2681611,
+                "sha256": "b" * 64,
+            },
+        },
+        "preview": {
+            "core_qcom": {
+                "tag": "v0.3.0-rc.2",
+                "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
+                "bytes": 44535660,
+                "sha256": "c" * 64,
+            },
+        },
+        "devices": [
+            {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
+            {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8850"},
+            {"soc": "sm8550"},
+            {"soc": "mt6991", "unsupported": True},
+            {"soc": "sm8475", "also": ["sm8450"], "unsupported": True},
+        ],
+        "notes": {
+            "v0.2.2": "Historical v0.2.2",
+            "detect-v0.2.0": "Detect v0.2.0",
+            "v0.3.0-rc.2": "Historical v0.3.0-rc.2",
+        },
+        "preview_warning": "Preview warning.",
+        "scope": {"zh": "高通范围", "en": "Qualcomm scope"},
+    }
+
+
+def test_sync_release_preview_v040_rc1_activates_core_ready(archive_manifest):
+    data = archive_manifest
     rel = _fake_github_release("v0.4.0-rc.1", "bellbird-v0.4.0-rc.1-qcom-arm64.apk", prerelease=True)
     updated, msg = sync_release(data, "v0.4.0-rc.1", release=rel)
     assert updated is True
@@ -674,8 +719,8 @@ def test_sync_release_preview_v040_rc1_activates_core_ready():
     assert updated_again is False
 
 
-def test_sync_release_stable_v040_migrates_archive_and_clears_older_preview():
-    data = json.loads(MANIFEST.read_text())
+def test_sync_release_stable_v040_migrates_archive_and_clears_older_preview(archive_manifest):
+    data = archive_manifest
     rel = _fake_github_release("v0.4.0", "bellbird-v0.4.0-qcom-arm64.apk", prerelease=False)
     updated, _ = sync_release(data, "v0.4.0", release=rel)
     assert updated is True
@@ -691,6 +736,10 @@ def test_sync_release_stable_v040_migrates_archive_and_clears_older_preview():
     assert set(notes) == {"v0.4.0", "detect-v0.2.0"}
     assert set(data["notes"]) == {"v0.4.0", "detect-v0.2.0"}
 
+    # Refreshing stable channel succeeds even when Detect release is marked prerelease=True on GitHub.
+    detect_pre = _fake_github_release("detect-v0.2.0", "Bellbird-Detect.apk", prerelease=True, size=2_681_611)
+    refresh(data["stable"], False, {"v0.4.0": rel, "detect-v0.2.0": detect_pre})
+
     # Cutting a newer preview RC after stable keeps downloads on stable.
     rc_rel = _fake_github_release("v0.4.1-rc.1", "bellbird-v0.4.1-rc.1-qcom-arm64.apk", prerelease=True)
     updated_rc, _ = sync_release(data, "v0.4.1-rc.1", release=rc_rel)
@@ -701,8 +750,8 @@ def test_sync_release_stable_v040_migrates_archive_and_clears_older_preview():
     assert set(render_notes(data, public2, channels2)) == {"v0.4.0", "v0.4.1-rc.1", "detect-v0.2.0"}
 
 
-def test_sync_release_detect_and_guardrails():
-    data = json.loads(MANIFEST.read_text())
+def test_sync_release_detect_and_guardrails(archive_manifest):
+    data = archive_manifest
     detect_rel = _fake_github_release("detect-v0.3.0", "Bellbird-Detect.apk", prerelease=False, size=2_800_000)
     updated, _ = sync_release(data, "detect-v0.3.0", release=detect_rel)
     assert updated is True
@@ -710,6 +759,9 @@ def test_sync_release_detect_and_guardrails():
     public, channels = catalog(data)
     assert "detect-v0.3.0" in render_notes(data, public, channels)
     assert "detect-v0.2.0" not in data["notes"]
+
+    # Refreshing archive Detect with prerelease=False matches sync_release channel policy.
+    refresh({"detect": data["archive"]["detect"]}, True, {"detect-v0.3.0": detect_rel})
 
     # Downgrading detect is ignored with ignore_unmanaged and rejected without it.
     older_detect = _fake_github_release("detect-v0.2.0", "Bellbird-Detect.apk", prerelease=True)

@@ -9,20 +9,29 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
-  group: deploy-pages
+  group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Verify catalog & publish site/ to gh-pages
+  build:
+    name: Verify catalog & build Pages artifact from main:site/
     runs-on: ubuntu-latest
     steps:
+      - name: Guard main branch on manual dispatch
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Manual Pages deployment must be dispatched from refs/heads/main (got ${GITHUB_REF})."
+          exit 1
+
       - name: Checkout main
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
 
       - name: Set up Python 3.11
@@ -33,27 +42,31 @@ jobs:
       - name: Verify release catalog & models.json parity
         run: python3 scripts/release_catalog.py --check
 
-      - name: Publish site/ snapshot to gh-pages
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Stage site/ with .nojekyll
         run: |
           set -euo pipefail
-          WORKTREE="${RUNNER_TEMP}/gh-pages"
-          rm -rf "$WORKTREE"
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git fetch origin gh-pages:refs/remotes/origin/gh-pages
-            git worktree add --detach "$WORKTREE" origin/gh-pages
-            find "$WORKTREE" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
-          else
-            git worktree add --orphan -b gh-pages "$WORKTREE"
-          fi
-          cp -a site/. "$WORKTREE/"
-          touch "$WORKTREE/.nojekyll"
-          cd "$WORKTREE"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "gh-pages is already up to date."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Deploy site from ${GITHUB_SHA:0:7}"
-          git push origin HEAD:gh-pages
+          STAGE="${RUNNER_TEMP}/pages-site"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -a site/. "$STAGE/"
+          touch "$STAGE/.nojekyll"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/pages-site
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
