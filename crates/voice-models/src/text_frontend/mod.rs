@@ -59,6 +59,52 @@ pub enum ChunkBudget {
     /// (Chunk 1..N packs `60..=90` chars, clause split at `96`, hard cap at `120`;
     /// Chunk 0 remains fast-start `>= 10` chars for zero TTFA regression).
     Extended,
+    /// Preserve sentence boundaries and prefer short clauses, without packing.
+    Short(ShortChunks),
+}
+
+/// Thresholds count cleaned characters. Tokens and punctuation runs stay atomic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortChunks {
+    terminal: usize,
+    pause: usize,
+    target: usize,
+    limit: usize,
+}
+
+impl ShortChunks {
+    pub const fn new(terminal: usize, pause: usize, target: usize, limit: usize) -> Option<Self> {
+        if terminal == 0 || terminal > pause || pause > target || target > limit {
+            return None;
+        }
+        Some(Self {
+            terminal,
+            pause,
+            target,
+            limit,
+        })
+    }
+
+    fn cut_at_pause(self, count: usize, rest: &str) -> bool {
+        if count < self.terminal {
+            return false;
+        }
+        let budget = self.limit.saturating_sub(count);
+        let mut ahead = 0;
+        for c in rest.chars().take(budget.saturating_add(1)) {
+            ahead += 1;
+            if ahead > budget {
+                return true;
+            }
+            if matches!(c, '。' | '！' | '？' | '；' | '!' | '?' | '\n') {
+                break;
+            }
+            if count < self.pause && matches!(c, '，' | ',' | '：' | ':') {
+                return false;
+            }
+        }
+        count >= self.pause && count + ahead > self.target && ahead >= self.terminal
+    }
 }
 
 impl ChunkBudget {
@@ -73,6 +119,7 @@ impl ChunkBudget {
         match self {
             Self::Standard => PACK_MIN_CHARS,
             Self::Extended => 60,
+            Self::Short(_) => 0,
         }
     }
 
@@ -80,6 +127,7 @@ impl ChunkBudget {
         match self {
             Self::Standard => PACK_SOFT_MAX_CHARS,
             Self::Extended => 90,
+            Self::Short(_) => 0,
         }
     }
 
@@ -87,6 +135,7 @@ impl ChunkBudget {
         match self {
             Self::Standard => CLAUSE_SPLIT_MIN_CHARS,
             Self::Extended => 96,
+            Self::Short(profile) => profile.pause,
         }
     }
 
@@ -94,6 +143,7 @@ impl ChunkBudget {
         match self {
             Self::Standard => HARD_MAX_CHARS,
             Self::Extended => 120,
+            Self::Short(profile) => profile.limit,
         }
     }
 }
@@ -318,7 +368,7 @@ struct TokenStep {
 /// Decode one atomic token at `text[pos..]` (expanded audiobook reading, atomic punctuation run,
 /// protected ASCII/decimal/version/title token, or single Unicode scalar). Shared identically by
 /// `split_impl` and `next_packable_sentence_chars` so lookahead never disagrees with main splitting.
-fn next_token_step(text: &str, pos: usize, chinese: bool) -> TokenStep {
+fn next_token_step(text: &str, pos: usize, chinese: bool, keep_words: bool) -> TokenStep {
     let s = &text[pos..];
     let c = s.chars().next().unwrap();
     let prev = text[..pos].chars().next_back();
@@ -362,7 +412,11 @@ fn next_token_step(text: &str, pos: usize, chinese: bool) -> TokenStep {
             if c.is_ascii_alphanumeric()
                 && !prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '.') =>
         {
-            protected(s).max(1)
+            protected(s).max(if keep_words {
+                s.bytes().take_while(u8::is_ascii_alphanumeric).count()
+            } else {
+                1
+            })
         }
         (None, None) => c.len_utf8(),
     };
@@ -409,7 +463,7 @@ fn next_packable_sentence_chars(
         if match_blank_line_run(s).is_some() {
             break;
         }
-        let step = next_token_step(text, pos, chinese);
+        let step = next_token_step(text, pos, chinese, false);
         let tok = &text[pos..pos + step.len];
         let ch = tok.chars().next()?;
         if ch == '\n' {
@@ -553,7 +607,7 @@ fn split_impl(
             width,
             reading,
             punct_run,
-        } = next_token_step(text, pos, chinese);
+        } = next_token_step(text, pos, chinese, matches!(budget, ChunkBudget::Short(_)));
         let c = s.chars().next().unwrap();
 
         // A protected token or atomic punctuation run can exceed the soft limit; never cut mid-token.
@@ -604,9 +658,18 @@ fn split_impl(
         let split_on_nl = c == '\n' && !is_hard_wrap_nl;
         let is_clause_punct = matches!(c, '，' | ',' | '：' | ':') || is_pause_run;
 
+        let terminal_min = match budget {
+            ChunkBudget::Short(p) => p.terminal,
+            _ => FAST_START_MIN_CHARS,
+        };
+        let cut_pause = is_clause_punct
+            && match budget {
+                ChunkBudget::Short(p) => p.cut_at_pause(count, &text[pos..]),
+                _ => count >= clause_split_min_chars,
+            };
         let candidate_break = if is_dialogue_nl && count >= DIALOGUE_TURN_MIN_CHARS {
             Some(BreakKind::DialogueTurn)
-        } else if (count >= FAST_START_MIN_CHARS || count >= hard_max_chars)
+        } else if (count >= terminal_min || count >= hard_max_chars)
             && (is_terminal_run || split_on_nl)
         {
             if is_expressive_term {
@@ -614,7 +677,7 @@ fn split_impl(
             } else {
                 Some(BreakKind::Sentence)
             }
-        } else if count >= hard_max_chars || (count >= clause_split_min_chars && is_clause_punct) {
+        } else if count >= hard_max_chars || cut_pause {
             Some(BreakKind::Clause)
         } else {
             None

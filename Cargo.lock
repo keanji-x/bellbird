@@ -291,6 +291,7 @@ dependencies = [
  "voice-hal",
  "voice-nn",
  "voice-runtime",
+ "voice-tokenizer",
 ]
 
 [[package]]

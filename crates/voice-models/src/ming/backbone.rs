@@ -1,0 +1,644 @@
+//! Dense Qwen2 token recurrence. New KV rows become visible only after every layer succeeds.
+mod team;
+
+use super::Hidden;
+use voice_contract::{CancelToken, TtsError};
+use voice_hal::{ops, row_q8::RowQ8};
+use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, RopeTable};
+use voice_runtime::package::WeightPackage;
+use voice_tokenizer::ByteLevelBpeTokenizer;
+
+const WIDTH: usize = 896;
+const FF: usize = 4864;
+const CONTEXT: usize = 1024;
+const LAYERS: usize = 24;
+
+fn finite_vec(name: &str, v: Vec<f32>) -> Result<Vec<f32>, TtsError> {
+    if v.iter().all(|x| x.is_finite()) {
+        Ok(v)
+    } else {
+        Err(TtsError::InvalidModel(format!(
+            "non-finite Ming tensor: {name}"
+        )))
+    }
+}
+
+struct Layer<'a> {
+    input: Vec<f32>,
+    post: Vec<f32>,
+    bias: Vec<f32>,
+    qkv: RowQ8<'a>,
+    out: RowQ8<'a>,
+    gate_up: RowQ8<'a>,
+    down: RowQ8<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct Prompt {
+    prefix: Vec<usize>,
+    suffix: Vec<usize>,
+    speaker_pad: usize,
+}
+
+pub struct Backbone<'a> {
+    layers: Vec<Layer<'a>>,
+    rope: RopeTable,
+    norm: Vec<f32>,
+    stop: Vec<f32>,
+    bias: Vec<f32>,
+    tokenizer: ByteLevelBpeTokenizer,
+    table: EmbeddingTable<'a>,
+    prompt: Prompt,
+}
+
+pub struct State {
+    pub cache: KvCache,
+    scratch: Vec<i8>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            cache: KvCache::new(LAYERS, 128, 256),
+            scratch: vec![0; FF * 2],
+        }
+    }
+}
+
+impl<'a> Backbone<'a> {
+    pub fn load(pkg: &'a WeightPackage) -> Result<Self, TtsError> {
+        if pkg.arch_str() != "ming_dense" {
+            return Err(TtsError::InvalidModel("expected ming_dense".into()));
+        }
+        let table = pkg.load_embedding("embeddings")?;
+        let prompt: Prompt = serde_json::from_value(pkg.metadata.model_config.clone())
+            .map_err(|e| TtsError::InvalidModel(e.to_string()))?;
+        if table.dim() != WIDTH
+            || prompt.speaker_pad >= prompt.prefix.len()
+            || prompt.suffix.is_empty()
+            || prompt
+                .prefix
+                .iter()
+                .chain(&prompt.suffix)
+                .any(|&i| i >= table.rows())
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid Ming prompt or embeddings".into(),
+            ));
+        }
+        let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
+            pkg.tokenizer_json_bytes()
+                .ok_or_else(|| TtsError::InvalidModel("missing tokenizer".into()))?,
+        )?;
+        tokenizer.validate_vocab_bounds(table.rows())?;
+        let mut layers = Vec::new();
+        for i in 0..LAYERS {
+            let row = |key, n, k| pkg.tensor_row_q8(&format!("layers.{i}.{key}"), n, k);
+            let vec = |key, n| {
+                let name = format!("layers.{i}.{key}");
+                finite_vec(&name, pkg.tensor_f32_vec_checked(&name, n)?)
+            };
+            layers.push(Layer {
+                input: vec("input_layernorm.weight", WIDTH)?,
+                post: vec("post_attention_layernorm.weight", WIDTH)?,
+                bias: vec("bias", 1152)?,
+                qkv: row("qkv", 1152, WIDTH)?,
+                out: row("out", WIDTH, WIDTH)?,
+                gate_up: row("gate_up", FF * 2, WIDTH)?,
+                down: row("down", WIDTH, FF)?,
+            });
+        }
+        Ok(Self {
+            layers,
+            table,
+            prompt,
+            tokenizer,
+            rope: RopeTable::new(64, CONTEXT, 1e6),
+            norm: finite_vec(
+                "model.model.norm.weight",
+                pkg.tensor_f32_vec_checked("model.model.norm.weight", WIDTH)?,
+            )?,
+            stop: finite_vec(
+                "stop_head.weight",
+                pkg.tensor_f32_vec_checked("stop_head.weight", 2 * WIDTH)?,
+            )?,
+            bias: finite_vec(
+                "stop_head.bias",
+                pkg.tensor_f32_vec_checked("stop_head.bias", 2)?,
+            )?,
+        })
+    }
+
+    /// Approximate resident CPU heap bytes owned by the backbone (scales, norms, biases, stop head).
+    pub fn heap_bytes(&self) -> u64 {
+        let f32_bytes = std::mem::size_of::<f32>() as u64;
+        let per_layer_f32: u64 = self
+            .layers
+            .iter()
+            .map(|l| {
+                (l.input.len()
+                    + l.post.len()
+                    + l.bias.len()
+                    + l.qkv.shape().0
+                    + l.out.shape().0
+                    + l.gate_up.shape().0
+                    + l.down.shape().0) as u64
+            })
+            .sum();
+        (per_layer_f32 + (self.norm.len() + self.stop.len() + self.bias.len()) as u64) * f32_bytes
+    }
+
+    /// Prefix and speaker slot are immutable for this package's single IP voice.
+    pub fn prefix_len(&self) -> usize {
+        self.prompt.prefix.len()
+    }
+
+    pub fn prompt(&self, text: &str) -> Result<Vec<Hidden>, TtsError> {
+        let body = self.tokenizer.encode_plain_text(text);
+        let p = &self.prompt;
+        if body.is_empty() || body.len() + p.prefix.len() + p.suffix.len() > 384 {
+            return Err(TtsError::InvalidArgument("Ming prompt length".into()));
+        }
+        let ids = p
+            .prefix
+            .iter()
+            .copied()
+            .chain(body.into_iter().map(|i| i as usize))
+            .chain(p.suffix.iter().copied());
+        ids.enumerate()
+            .map(|(j, id)| {
+                let mut x = [0.; WIDTH];
+                if j != p.speaker_pad {
+                    self.table.lookup(id, &mut x)?;
+                }
+                Ok(x)
+            })
+            .collect()
+    }
+
+    pub fn step(
+        &self,
+        cpu: &impl ComputeBackend,
+        state: &mut State,
+        mut x: Hidden,
+        cancel: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        let cache = &mut state.cache;
+        let pos = cache.len();
+        if pos >= CONTEXT || cache.num_layers() != self.layers.len() || cache.kv_dim() != 128 {
+            return Err(TtsError::InvalidArgument("Ming KV layout or length".into()));
+        }
+        cache.ensure_capacity(pos + 1);
+        if let Some(pool) = cpu.cpu_pool().filter(|p| p.num_threads() > 1) {
+            return team::step_team(self, pool, state, x, pos, cancel);
+        }
+        let mut qkv = [0.; 1152];
+        let mut h = [0.; WIDTH];
+        let mut attn = [0.; WIDTH];
+        let mut gu = [0.; 2 * FF];
+        let mut act = [0.; FF];
+        for (i, b) in self.layers.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            cpu.rmsnorm_batch(&x, &b.input, WIDTH, 1e-6, &mut h);
+            cpu.project_row_q8(&h, &b.qkv, &mut qkv, &mut state.scratch);
+            for (v, bias) in qkv.iter_mut().zip(&b.bias) {
+                *v += bias;
+            }
+            self.rope.apply_inplace(&mut qkv[..1024], 16, pos);
+            cache.write_token(i, pos, &qkv[896..1024], &qkv[1024..]);
+            let (k_used, v_used) = cache.layer_slices(i, pos + 1);
+            cpu.gqa_single::<CONTEXT>(&qkv[..896], k_used, v_used, pos + 1, 64, &mut attn);
+            cpu.project_row_q8(&attn, &b.out, &mut h, &mut state.scratch);
+            for (v, a) in x.iter_mut().zip(h) {
+                *v += a;
+            }
+            cpu.rmsnorm_batch(&x, &b.post, WIDTH, 1e-6, &mut h);
+            cpu.project_row_q8(&h, &b.gate_up, &mut gu, &mut state.scratch);
+            cpu.silu_mul(&gu[..FF], &gu[FF..], &mut act);
+            cpu.project_row_q8(&act, &b.down, &mut h, &mut state.scratch);
+            for (v, a) in x.iter_mut().zip(h) {
+                *v += a;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::Internal("invalid Ming hidden state".into()));
+        }
+        cache.advance(1);
+        Ok(x)
+    }
+
+    /// Batched causal CPU prefill over `tokens`, amortizing each W8 weight read across the full
+    /// prompt instead of reading 358 MB per token. Returns the final token's hidden state.
+    pub fn prefill_batch(
+        &self,
+        cpu: &impl ComputeBackend,
+        state: &mut State,
+        tokens: &[Hidden],
+        cancel: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        let m = tokens.len();
+        if m == 0 {
+            return Err(TtsError::InvalidArgument("empty Ming prefill batch".into()));
+        }
+        if m == 1 {
+            return self.step(cpu, state, tokens[0], cancel);
+        }
+        let cache = &mut state.cache;
+        let start_pos = cache.len();
+        if start_pos + m > CONTEXT
+            || cache.num_layers() != self.layers.len()
+            || cache.kv_dim() != 128
+        {
+            return Err(TtsError::InvalidArgument("Ming KV layout or length".into()));
+        }
+        cache.ensure_capacity(start_pos + m);
+
+        let mut x = vec![0.0_f32; m * WIDTH];
+        for (t, tok) in tokens.iter().enumerate() {
+            x[t * WIDTH..(t + 1) * WIDTH].copy_from_slice(tok);
+        }
+        let mut h = vec![0.0_f32; m * WIDTH];
+        let mut qkv = vec![0.0_f32; m * 1152];
+        let mut attn = vec![0.0_f32; m * WIDTH];
+        let mut gu = vec![0.0_f32; m * 2 * FF];
+        let mut act = vec![0.0_f32; m * FF];
+
+        for (i, b) in self.layers.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            cpu.rmsnorm_batch(&x, &b.input, WIDTH, 1e-6, &mut h);
+            cpu.project_row_q8_batch(m, &h, &b.qkv, &mut qkv);
+            for t in 0..m {
+                let row = &mut qkv[t * 1152..(t + 1) * 1152];
+                for (v, bias) in row.iter_mut().zip(&b.bias) {
+                    *v += bias;
+                }
+                self.rope.apply_inplace(&mut row[..1024], 16, start_pos + t);
+                cache.write_token(i, start_pos + t, &row[896..1024], &row[1024..]);
+            }
+            let (k_used, v_used) = cache.layer_slices(i, start_pos + m);
+            if let Some(pool) = cpu.cpu_pool() {
+                pool.parallel_chunks_mut(&mut attn, 64, |first_slot, sub| {
+                    let mut scores = [0.0_f32; CONTEXT];
+                    for (local_s, dst) in sub.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                        let slot = first_slot + local_s;
+                        let t = slot / 14;
+                        let head = slot % 14;
+                        let kv_len = start_pos + t + 1;
+                        let kv_off = (head / 7) * 64;
+                        let q_h = &qkv[t * 1152 + head * 64..][..64];
+                        gqa_attend_single(
+                            q_h,
+                            &k_used[kv_off..],
+                            &v_used[kv_off..],
+                            kv_len,
+                            1,
+                            1,
+                            64,
+                            128,
+                            0.125,
+                            &mut scores,
+                            dst,
+                        );
+                    }
+                });
+            } else {
+                let mut scores = [0.0_f32; CONTEXT];
+                for t in 0..m {
+                    let kv_len = start_pos + t + 1;
+                    gqa_attend_single(
+                        &qkv[t * 1152..t * 1152 + 896],
+                        k_used,
+                        v_used,
+                        kv_len,
+                        14,
+                        7,
+                        64,
+                        128,
+                        0.125,
+                        &mut scores,
+                        &mut attn[t * WIDTH..(t + 1) * WIDTH],
+                    );
+                }
+            }
+            cpu.project_row_q8_batch(m, &attn, &b.out, &mut h);
+            for (v, a) in x.iter_mut().zip(&h) {
+                *v += a;
+            }
+            cpu.rmsnorm_batch(&x, &b.post, WIDTH, 1e-6, &mut h);
+            cpu.project_row_q8_batch(m, &h, &b.gate_up, &mut gu);
+            if let Some(pool) = cpu.cpu_pool() {
+                pool.parallel_chunks_mut(&mut act, FF, |first_t, sub| {
+                    for (local_t, dst) in sub.as_chunks_mut::<FF>().0.iter_mut().enumerate() {
+                        let t = first_t + local_t;
+                        let base = t * 2 * FF;
+                        ops::silu_mul(&gu[base..base + FF], &gu[base + FF..base + 2 * FF], dst);
+                    }
+                });
+            } else {
+                for t in 0..m {
+                    let base = t * 2 * FF;
+                    ops::silu_mul(
+                        &gu[base..base + FF],
+                        &gu[base + FF..base + 2 * FF],
+                        &mut act[t * FF..(t + 1) * FF],
+                    );
+                }
+            }
+            cpu.project_row_q8_batch(m, &act, &b.down, &mut h);
+            for (v, a) in x.iter_mut().zip(&h) {
+                *v += a;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::Internal("invalid Ming hidden state".into()));
+        }
+        cache.advance(m);
+        let mut last = [0.0_f32; WIDTH];
+        last.copy_from_slice(&x[(m - 1) * WIDTH..m * WIDTH]);
+        Ok(last)
+    }
+
+    pub fn condition(
+        &self,
+        cpu: &impl ComputeBackend,
+        mut x: Hidden,
+    ) -> Result<(Hidden, bool), TtsError> {
+        cpu.rmsnorm_inplace(&mut x, &self.norm, 1e-6);
+        let logit = |i: usize| {
+            self.stop[i * WIDTH..(i + 1) * WIDTH]
+                .iter()
+                .zip(&x)
+                .fold(self.bias[i], |sum, (w, v)| sum + w * v)
+        };
+        let l0 = logit(0);
+        let l1 = logit(1);
+        if !l0.is_finite() || !l1.is_finite() || !x.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::Internal("non-finite Ming stop logits".into()));
+        }
+        Ok((x, l1 > l0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use voice_hal::{ClusterRole, ClusterThreadPool};
+    use voice_nn::CpuBackend;
+
+    fn make_row_q8_payload(n: usize, k: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as i32 % 11 - 5) as i8 as u8
+        };
+        let mut bytes = Vec::with_capacity(n * k + n * 4);
+        for i in 0..n {
+            let scale = 0.002_f32 + (i % 7) as f32 * 0.0005;
+            bytes.extend_from_slice(&scale.to_le_bytes());
+        }
+        for _ in 0..n * k {
+            bytes.push(next());
+        }
+        bytes
+    }
+
+    fn make_synthetic_backbone<'a>(
+        n_layers: usize,
+        payloads: &'a [Vec<u8>],
+        embed_bytes: &'a [u8],
+    ) -> Backbone<'a> {
+        let mut layers = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let idx = l * 4;
+            layers.push(Layer {
+                input: vec![1.0; WIDTH],
+                post: vec![1.0; WIDTH],
+                bias: (0..1152).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect(),
+                qkv: RowQ8::from_payload(1152, WIDTH, &payloads[idx]).unwrap(),
+                out: RowQ8::from_payload(WIDTH, WIDTH, &payloads[idx + 1]).unwrap(),
+                gate_up: RowQ8::from_payload(FF * 2, WIDTH, &payloads[idx + 2]).unwrap(),
+                down: RowQ8::from_payload(WIDTH, FF, &payloads[idx + 3]).unwrap(),
+            });
+        }
+        let mut vocab = serde_json::Map::new();
+        let mut n = 0u32;
+        for b in 0u32..=255 {
+            let ch = if (33..=126).contains(&b)
+                || (161..=172).contains(&b)
+                || (174..=255).contains(&b)
+            {
+                char::from_u32(b).unwrap()
+            } else {
+                let c = char::from_u32(256 + n).unwrap();
+                n += 1;
+                c
+            };
+            vocab.insert(ch.to_string(), serde_json::Value::from(b));
+        }
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": { "vocab": vocab, "merges": [] }
+        }))
+        .unwrap();
+        Backbone {
+            layers,
+            rope: RopeTable::new(64, CONTEXT, 1e6),
+            norm: vec![1.0; WIDTH],
+            stop: vec![0.0; 2 * WIDTH],
+            bias: vec![0.0; 2],
+            tokenizer: ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&tok_json).unwrap(),
+            table: EmbeddingTable::from_bf16_bytes("embeddings", 1, WIDTH, embed_bytes).unwrap(),
+            prompt: Prompt {
+                prefix: vec![0],
+                suffix: vec![0],
+                speaker_pad: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn step_team_and_prefill_batch_match_sequential_reference() {
+        let n_layers = 2usize;
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        for l in 0..n_layers {
+            let base = (l as u64 + 1) * 100;
+            payloads.push(make_row_q8_payload(1152, WIDTH, base + 1));
+            payloads.push(make_row_q8_payload(WIDTH, WIDTH, base + 2));
+            payloads.push(make_row_q8_payload(FF * 2, WIDTH, base + 3));
+            payloads.push(make_row_q8_payload(WIDTH, FF, base + 4));
+        }
+        let embed_bytes = vec![0u8; WIDTH * 2];
+        let backbone = make_synthetic_backbone(n_layers, &payloads, &embed_bytes);
+
+        let pool_serial = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let cpu_serial = CpuBackend::pool_only(&pool_serial);
+        let cancel = CancelToken::new();
+
+        // Build 7 deterministic token vectors (exercises 4 + 2 + 1 batch tiles).
+        let tokens: Vec<Hidden> = (0..7)
+            .map(|t| {
+                let mut h = [0.0_f32; WIDTH];
+                for (i, v) in h.iter_mut().enumerate() {
+                    *v = (((t * 37 + i * 13) % 29) as f32 - 14.0) * 0.03;
+                }
+                h
+            })
+            .collect();
+
+        let mut st_ref = State {
+            cache: KvCache::new(n_layers, 128, 32),
+            scratch: vec![0; FF * 2],
+        };
+        let mut last_ref = [0.0_f32; WIDTH];
+        for tok in &tokens {
+            last_ref = backbone.step(&cpu_serial, &mut st_ref, *tok, &cancel).unwrap();
+        }
+
+        // Exercise true multi-worker concurrency across 2, 3, and 4 workers (explicit non-empty
+        // core masks so `active_threads == n_workers`, never collapsing to 1).
+        for n_workers in [2usize, 3, 4] {
+            let cores: Vec<usize> = (0..n_workers).collect();
+            let pool_team = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, cores);
+            let observed_workers = AtomicUsize::new(0);
+            pool_team.run_team(|_, nw, barrier| {
+                observed_workers.store(nw, Ordering::Relaxed);
+                let _ = barrier.wait();
+            });
+            assert_eq!(
+                observed_workers.load(Ordering::Relaxed),
+                n_workers,
+                "run_team did not engage all {n_workers} workers"
+            );
+
+            let cpu_team = CpuBackend::pool_only(&pool_team);
+            let mut st_team = State {
+                cache: KvCache::new(n_layers, 128, 32),
+                scratch: vec![0; FF * 2],
+            };
+            let mut last_team = [0.0_f32; WIDTH];
+            for tok in &tokens {
+                last_team = backbone.step(&cpu_team, &mut st_team, *tok, &cancel).unwrap();
+            }
+            let max_team_diff = last_ref
+                .iter()
+                .zip(&last_team)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_team_diff < 1e-5,
+                "step_team ({n_workers}w) diverged from serial: max_diff={max_team_diff}"
+            );
+            assert_eq!(st_team.cache.len(), 7);
+            for l in 0..n_layers {
+                let (kr, vr) = st_ref.cache.layer(l);
+                let (kt, vt) = st_team.cache.layer(l);
+                let k_diff = kr
+                    .iter()
+                    .zip(kt)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let v_diff = vr
+                    .iter()
+                    .zip(vt)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    k_diff < 1e-5 && v_diff < 1e-5,
+                    "KV team ({n_workers}w) diff layer {l}: {k_diff}/{v_diff}"
+                );
+            }
+
+            // Also verify prefill_batch under 4 real workers.
+            if n_workers == 4 {
+                let mut st_batch = State {
+                    cache: KvCache::new(n_layers, 128, 32),
+                    scratch: vec![0; FF * 2],
+                };
+                let last_batch = backbone
+                    .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
+                    .unwrap();
+                let max_batch_diff = last_ref
+                    .iter()
+                    .zip(&last_batch)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_batch_diff < 1e-5,
+                    "prefill_batch diverged from serial: max_diff={max_batch_diff}"
+                );
+                assert_eq!(st_batch.cache.len(), 7);
+                for l in 0..n_layers {
+                    let (kr, vr) = st_ref.cache.layer(l);
+                    let (kb, vb) = st_batch.cache.layer(l);
+                    let k_diff = kr
+                        .iter()
+                        .zip(kb)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    let v_diff = vr
+                        .iter()
+                        .zip(vb)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        k_diff < 1e-5 && v_diff < 1e-5,
+                        "KV batch diff layer {l}: {k_diff}/{v_diff}"
+                    );
+                }
+
+                // Multi-worker cancellation (both pre-cancelled and concurrent mid-step)
+                // leaves cache.len() untouched and allows subsequent retries to succeed.
+                let cancel_now = CancelToken::new();
+                cancel_now.cancel();
+                let len_before = st_team.cache.len();
+                assert!(matches!(
+                    backbone.step(&cpu_team, &mut st_team, tokens[0], &cancel_now),
+                    Err(TtsError::Cancelled)
+                ));
+                assert_eq!(st_team.cache.len(), len_before);
+
+                let mid_cancel = CancelToken::new();
+                let trigger = mid_cancel.clone();
+                let canceller = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    trigger.cancel();
+                });
+                let mid_res = backbone.step(&cpu_team, &mut st_team, tokens[0], &mid_cancel);
+                canceller.join().unwrap();
+                match mid_res {
+                    Err(TtsError::Cancelled) => assert_eq!(st_team.cache.len(), len_before),
+                    Ok(_) => assert_eq!(st_team.cache.len(), len_before + 1),
+                    Err(other) => panic!("unexpected error on mid-step cancel: {other:?}"),
+                }
+                let after_len = st_team.cache.len();
+                backbone
+                    .step(&cpu_team, &mut st_team, tokens[0], &CancelToken::new())
+                    .unwrap();
+                assert_eq!(st_team.cache.len(), after_len + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn condition_rejects_non_finite_stop_logits() {
+        let embed_bytes = vec![0u8; WIDTH * 2];
+        let mut backbone = make_synthetic_backbone(0, &[], &embed_bytes);
+        backbone.bias = vec![0.0, f32::NAN];
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let cpu = CpuBackend::pool_only(&pool);
+        assert!(matches!(
+            backbone.condition(&cpu, [1.0; WIDTH]),
+            Err(TtsError::Internal(_))
+        ));
+    }
+}
