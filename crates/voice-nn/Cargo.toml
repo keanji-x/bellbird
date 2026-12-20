@@ -1,0 +1,9 @@
+[package]
+name = "voice-nn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+voice-contract = { path = "../voice-contract" }
+voice-hal = { path = "../voice-hal" }

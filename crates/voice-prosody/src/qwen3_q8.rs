@@ -14,13 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use voice_contract::{CancelToken, TtsError};
-use voice_hal::ops::{
-    matmul_q8_g32_prequant, quantize_lhs_q8_g32, rmsnorm_batch, rmsnorm_inplace, silu_mul,
-    Q8LhsScratch, RopeTable,
-};
-use voice_hal::quant::{bf16_from_f32, bf16_to_f32, CanonicalQ8G32View};
+use voice_hal::ops::Q8LhsScratch;
+use voice_hal::quant::{bf16_from_f32, CanonicalQ8G32View};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::qtts_format::QttsContainer;
+use voice_nn::attention::{axpy_128_bf16, axpy_128_f32, dot_128_bf16, dot_128_f32};
+use voice_nn::{ComputeBackend, CpuBackend, EmbeddingTable, HeadMajorBf16Kv, RopeTable};
 
 use crate::schema::{ProsodyBackboneDims, ProsodyLmProfile};
 
@@ -36,13 +35,6 @@ struct LayerNorms {
     gate_name: String,
     up_name: String,
     down_name: String,
-}
-
-struct PrefixKvBf16 {
-    len: usize,
-    // Head-major layout: [num_layers][kv_heads * len * head_dim]
-    k: Vec<Vec<u16>>,
-    v: Vec<Vec<u16>>,
 }
 
 struct WorkBuffers {
@@ -127,7 +119,7 @@ pub struct Qwen3Q8Backend {
     final_norm: Vec<f32>,
     layers: Vec<LayerNorms>,
     rope: RopeTable,
-    prefix_kv: PrefixKvBf16,
+    prefix_kv: HeadMajorBf16Kv,
     pool: ClusterThreadPool,
     work: Mutex<WorkBuffers>,
 }
@@ -281,6 +273,7 @@ impl Qwen3Q8Backend {
 
         // Build dynamic BF16 Prefix KV once for the static system prompt (cancellable!)
         let dummy_stream_cancel = CancelToken::new();
+        let backend = CpuBackend::pool_only(&pool);
         let (_, prefix_opt) = forward_inner(
             &container,
             &dims,
@@ -288,7 +281,7 @@ impl Qwen3Q8Backend {
             &final_norm,
             &layers,
             &rope,
-            &pool,
+            &backend,
             &mut work,
             &validated.chat_template.prefix_ids,
             None,
@@ -324,14 +317,15 @@ impl ProsodyBackend for Qwen3Q8Backend {
         if input_ids.is_empty() {
             return Err(TtsError::InvalidArgument("empty prosody input_ids".into()));
         }
-        if self.prefix_kv.len + input_ids.len() > self.dims.max_seq {
+        if self.prefix_kv.len() + input_ids.len() > self.dims.max_seq {
             return Err(TtsError::InvalidArgument(format!(
                 "prosody sequence length {} exceeds max_seq {}",
-                self.prefix_kv.len + input_ids.len(),
+                self.prefix_kv.len() + input_ids.len(),
                 self.dims.max_seq
             )));
         }
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = CpuBackend::pool_only(&self.pool);
         let (probs_opt, _) = forward_inner(
             &self.container,
             &self.dims,
@@ -339,7 +333,7 @@ impl ProsodyBackend for Qwen3Q8Backend {
             &self.final_norm,
             &self.layers,
             &self.rope,
-            &self.pool,
+            &backend,
             &mut work,
             input_ids,
             Some(&self.prefix_kv),
@@ -356,145 +350,6 @@ fn is_cancelled(stream_cancel: &CancelToken, task_cancel: &AtomicBool) -> bool {
     stream_cancel.is_cancelled() || task_cancel.load(Ordering::Acquire)
 }
 
-fn lookup_q8_row(view: &CanonicalQ8G32View<'_>, row: usize, out: &mut [f32]) {
-    let k = view.k;
-    let gs = view.group_size;
-    let blocks = k / gs;
-    let scale_row = &view.scales_bf16[row * blocks..(row + 1) * blocks];
-    let q_row = &view.quants_i8[row * k..(row + 1) * k];
-    for (b, &scale_bf16) in scale_row.iter().enumerate() {
-        let sc = bf16_to_f32(scale_bf16);
-        let base = b * gs;
-        for j in 0..gs {
-            out[base + j] = (q_row[base + j] as f32) * sc;
-        }
-    }
-}
-
-#[inline(always)]
-fn dot_128_f32(a: &[f32; 128], b: &[f32; 128]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut s0 = vdupq_n_f32(0.0);
-        let mut s1 = vdupq_n_f32(0.0);
-        let mut s2 = vdupq_n_f32(0.0);
-        let mut s3 = vdupq_n_f32(0.0);
-        let pa = a.as_ptr();
-        let pb = b.as_ptr();
-        let mut i = 0usize;
-        while i < 128 {
-            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
-            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
-            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
-            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
-            i += 16;
-        }
-        vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)))
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut s = 0.0f32;
-        for d in 0..128 {
-            s += a[d] * b[d];
-        }
-        s
-    }
-}
-
-#[inline(always)]
-fn dot_128_bf16(a: &[f32; 128], b_bf16: &[u16; 128]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut s0 = vdupq_n_f32(0.0);
-        let mut s1 = vdupq_n_f32(0.0);
-        let mut s2 = vdupq_n_f32(0.0);
-        let mut s3 = vdupq_n_f32(0.0);
-        let pa = a.as_ptr();
-        let pb = b_bf16.as_ptr();
-        let mut i = 0usize;
-        while i < 128 {
-            let b0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i)), 16));
-            let b1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 4)), 16));
-            let b2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 8)), 16));
-            let b3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pb.add(i + 12)), 16));
-            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), b0);
-            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), b1);
-            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), b2);
-            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), b3);
-            i += 16;
-        }
-        vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)))
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut s = 0.0f32;
-        for d in 0..128 {
-            s += a[d] * bf16_to_f32(b_bf16[d]);
-        }
-        s
-    }
-}
-
-#[inline(always)]
-fn axpy_128_f32(out: &mut [f32; 128], w: f32, v: &[f32; 128]) {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let vw = vdupq_n_f32(w);
-        let po = out.as_mut_ptr();
-        let pv = v.as_ptr();
-        let mut i = 0usize;
-        while i < 128 {
-            let o0 = vfmaq_f32(vld1q_f32(po.add(i)), vw, vld1q_f32(pv.add(i)));
-            let o1 = vfmaq_f32(vld1q_f32(po.add(i + 4)), vw, vld1q_f32(pv.add(i + 4)));
-            let o2 = vfmaq_f32(vld1q_f32(po.add(i + 8)), vw, vld1q_f32(pv.add(i + 8)));
-            let o3 = vfmaq_f32(vld1q_f32(po.add(i + 12)), vw, vld1q_f32(pv.add(i + 12)));
-            vst1q_f32(po.add(i), o0);
-            vst1q_f32(po.add(i + 4), o1);
-            vst1q_f32(po.add(i + 8), o2);
-            vst1q_f32(po.add(i + 12), o3);
-            i += 16;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for d in 0..128 {
-            out[d] += w * v[d];
-        }
-    }
-}
-
-#[inline(always)]
-fn axpy_128_bf16(out: &mut [f32; 128], w: f32, v_bf16: &[u16; 128]) {
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let vw = vdupq_n_f32(w);
-        let po = out.as_mut_ptr();
-        let pv = v_bf16.as_ptr();
-        let mut i = 0usize;
-        while i < 128 {
-            let v0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i)), 16));
-            let v1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 4)), 16));
-            let v2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 8)), 16));
-            let v3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(pv.add(i + 12)), 16));
-            vst1q_f32(po.add(i), vfmaq_f32(vld1q_f32(po.add(i)), vw, v0));
-            vst1q_f32(po.add(i + 4), vfmaq_f32(vld1q_f32(po.add(i + 4)), vw, v1));
-            vst1q_f32(po.add(i + 8), vfmaq_f32(vld1q_f32(po.add(i + 8)), vw, v2));
-            vst1q_f32(po.add(i + 12), vfmaq_f32(vld1q_f32(po.add(i + 12)), vw, v3));
-            i += 16;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for d in 0..128 {
-            out[d] += w * bf16_to_f32(v_bf16[d]);
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn forward_inner(
     container: &QttsContainer,
@@ -503,20 +358,20 @@ fn forward_inner(
     final_norm: &[f32],
     layers: &[LayerNorms],
     rope: &RopeTable,
-    pool: &ClusterThreadPool,
+    backend: &CpuBackend<'_>,
     work: &mut WorkBuffers,
     ids: &[u32],
-    prefix: Option<&PrefixKvBf16>,
+    prefix: Option<&HeadMajorBf16Kv>,
     capture_kv: bool,
     stream_cancel: &CancelToken,
     task_cancel: &AtomicBool,
-) -> Result<(Option<Vec<f32>>, Option<PrefixKvBf16>), TtsError> {
+) -> Result<(Option<Vec<f32>>, Option<HeadMajorBf16Kv>), TtsError> {
     if is_cancelled(stream_cancel, task_cancel) {
         return Ok((None, None));
     }
 
     let t = ids.len();
-    let p_len = prefix.map_or(0, |p| p.len);
+    let p_len = prefix.map_or(0, |p| p.len());
     let total_len = p_len + t;
     let h = dims.hidden_size;
     let heads = dims.num_attention_heads;
@@ -529,16 +384,13 @@ fn forward_inner(
     let n_rep = heads / kv_heads;
     let eps = dims.rms_norm_eps;
     let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+    let pool = backend.pool();
 
     work.ensure_len(t, dims);
 
-    let embed = container.tensor_q8_view("model.embed_tokens.weight")?;
+    let embed = EmbeddingTable::from_q8(container.tensor_q8_view("model.embed_tokens.weight")?);
     for (i, &id) in ids.iter().enumerate() {
-        let idx = id as usize;
-        if idx >= dims.vocab_size {
-            return Err(TtsError::InvalidArgument(format!("token id {id} out of range")));
-        }
-        lookup_q8_row(&embed, idx, &mut work.x[i * h..(i + 1) * h]);
+        embed.lookup(id as usize, &mut work.x[i * h..(i + 1) * h])?;
     }
 
     let mut out_k = if capture_kv { Vec::with_capacity(layers.len()) } else { Vec::new() };
@@ -559,16 +411,28 @@ fn forward_inner(
             return Ok((None, None));
         }
 
-        rmsnorm_batch(&work.x[..t * h], &ly.in_norm, h, eps, &mut work.norm_buf[..t * h]);
+        backend.rmsnorm_batch(&work.x[..t * h], &ly.in_norm, h, eps, &mut work.norm_buf[..t * h]);
 
         // Quantize LHS ONCE for Q, K, and V projections!
-        quantize_lhs_q8_g32(t, h, 32, &work.norm_buf[..t * h], &mut work.lhs_scratch);
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.q_name)?, &mut work.q_buf[..t * q_dim]);
+        backend.quantize_lhs_q8_g32(t, h, 32, &work.norm_buf[..t * h], &mut work.lhs_scratch);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.q_name)?,
+            &mut work.q_buf[..t * q_dim],
+        );
         if is_cancelled(stream_cancel, task_cancel) {
             return Ok((None, None));
         }
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.k_name)?, &mut work.k_buf[..t * kv_dim]);
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.v_name)?, &mut work.v_buf[..t * kv_dim]);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.k_name)?,
+            &mut work.k_buf[..t * kv_dim],
+        );
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.v_name)?,
+            &mut work.v_buf[..t * kv_dim],
+        );
 
         if is_cancelled(stream_cancel, task_cancel) {
             return Ok((None, None));
@@ -581,18 +445,27 @@ fn forward_inner(
         let khm_ptr = work.k_hm.as_mut_ptr() as usize;
         let vhm_ptr = work.v_hm.as_mut_ptr() as usize;
         pool.parallel_for(t, 4, |ti_s, ti_e| {
+            let worker_backend = CpuBackend::pool_only(pool);
             for ti in ti_s..ti_e {
                 let pos = p_len + ti;
                 unsafe {
                     let q_row = std::slice::from_raw_parts_mut((q_ptr as *mut f32).add(ti * q_dim), q_dim);
                     for hh in 0..heads {
-                        rmsnorm_inplace(&mut q_row[hh * hd..(hh + 1) * hd], &ly.q_norm, eps);
+                        worker_backend.rmsnorm_inplace(
+                            &mut q_row[hh * hd..(hh + 1) * hd],
+                            &ly.q_norm,
+                            eps,
+                        );
                     }
                     rope.apply_inplace(q_row, heads, pos);
 
                     let k_row = std::slice::from_raw_parts_mut((k_ptr as *mut f32).add(ti * kv_dim), kv_dim);
                     for kvh in 0..kv_heads {
-                        rmsnorm_inplace(&mut k_row[kvh * hd..(kvh + 1) * hd], &ly.k_norm, eps);
+                        worker_backend.rmsnorm_inplace(
+                            &mut k_row[kvh * hd..(kvh + 1) * hd],
+                            &ly.k_norm,
+                            eps,
+                        );
                     }
                     rope.apply_inplace(k_row, kv_heads, pos);
 
@@ -620,8 +493,6 @@ fn forward_inner(
         }
 
         // Parallel NEON Causal GQA attention across heads
-        let pk_layer = prefix.map(|p| p.k[l_idx].as_slice());
-        let pv_layer = prefix.map(|p| p.v[l_idx].as_slice());
         let q_ro = &work.q_buf[..t * q_dim];
         let khm_ro = &work.k_hm[..t * kv_dim];
         let vhm_ro = &work.v_hm[..t * kv_dim];
@@ -634,8 +505,13 @@ fn forward_inner(
                     return;
                 }
                 let kvh = hh / n_rep;
-                let pk_h = pk_layer.map(|pk| &pk[kvh * p_len * hd..(kvh + 1) * p_len * hd]);
-                let pv_h = pv_layer.map(|pv| &pv[kvh * p_len * hd..(kvh + 1) * p_len * hd]);
+                let (pk_h, pv_h) = match prefix {
+                    Some(p) => {
+                        let (k, v) = p.layer_head(l_idx, kvh);
+                        (Some(k), Some(v))
+                    }
+                    None => (None, None),
+                };
                 let lk_h = &khm_ro[kvh * t * hd..(kvh + 1) * t * hd];
                 let lv_h = &vhm_ro[kvh * t * hd..(kvh + 1) * t * hd];
 
@@ -704,8 +580,12 @@ fn forward_inner(
             return Ok((None, None));
         }
 
-        quantize_lhs_q8_g32(t, q_dim, 32, &work.attn_out[..t * q_dim], &mut work.lhs_scratch);
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.o_name)?, &mut work.o_buf[..t * h]);
+        backend.quantize_lhs_q8_g32(t, q_dim, 32, &work.attn_out[..t * q_dim], &mut work.lhs_scratch);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.o_name)?,
+            &mut work.o_buf[..t * h],
+        );
         for i in 0..t * h {
             work.x[i] += work.o_buf[i];
         }
@@ -714,35 +594,54 @@ fn forward_inner(
             return Ok((None, None));
         }
 
-        rmsnorm_batch(&work.x[..t * h], &ly.post_norm, h, eps, &mut work.norm_buf[..t * h]);
+        backend.rmsnorm_batch(&work.x[..t * h], &ly.post_norm, h, eps, &mut work.norm_buf[..t * h]);
 
         // Quantize LHS ONCE for Gate and Up projections!
-        quantize_lhs_q8_g32(t, h, 32, &work.norm_buf[..t * h], &mut work.lhs_scratch);
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.gate_name)?, &mut work.gate_buf[..t * inter]);
+        backend.quantize_lhs_q8_g32(t, h, 32, &work.norm_buf[..t * h], &mut work.lhs_scratch);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.gate_name)?,
+            &mut work.gate_buf[..t * inter],
+        );
         if is_cancelled(stream_cancel, task_cancel) {
             return Ok((None, None));
         }
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.up_name)?, &mut work.up_buf[..t * inter]);
-        silu_mul(&work.gate_buf[..t * inter], &work.up_buf[..t * inter], &mut work.act_buf[..t * inter]);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.up_name)?,
+            &mut work.up_buf[..t * inter],
+        );
+        backend.silu_mul(
+            &work.gate_buf[..t * inter],
+            &work.up_buf[..t * inter],
+            &mut work.act_buf[..t * inter],
+        );
 
         if is_cancelled(stream_cancel, task_cancel) {
             return Ok((None, None));
         }
 
-        quantize_lhs_q8_g32(t, inter, 32, &work.act_buf[..t * inter], &mut work.lhs_scratch);
-        matmul_q8_g32_prequant(pool, &work.lhs_scratch, container.tensor_q8_view(&ly.down_name)?, &mut work.o_buf[..t * h]);
+        backend.quantize_lhs_q8_g32(t, inter, 32, &work.act_buf[..t * inter], &mut work.lhs_scratch);
+        backend.matmul_q8_g32_prequant(
+            &work.lhs_scratch,
+            container.tensor_q8_view(&ly.down_name)?,
+            &mut work.o_buf[..t * h],
+        );
         for i in 0..t * h {
             work.x[i] += work.o_buf[i];
         }
     }
 
     if capture_kv {
-        return Ok((None, Some(PrefixKvBf16 { len: t, k: out_k, v: out_v })));
+        return Ok((
+            None,
+            Some(HeadMajorBf16Kv::from_layers(t, kv_heads, hd, out_k, out_v)?),
+        ));
     }
 
     // Final norm on last token + restricted [K, H] label head dot product
     work.last_h.copy_from_slice(&work.x[(t - 1) * h..t * h]);
-    rmsnorm_inplace(&mut work.last_h, final_norm, eps);
+    backend.rmsnorm_inplace(&mut work.last_h, final_norm, eps);
     let n_lbl = label_head.len() / h;
     let mut logits = vec![0.0f32; n_lbl];
     for c in 0..n_lbl {

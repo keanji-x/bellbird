@@ -3,56 +3,23 @@
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ops::{
     has_arm_i8mm_w8a8, pack_b_w8_smmla, quantize_rows_i8, sgemm_nt_f32_f16, sgemm_nt_f32_f32,
-    sgemm_nt_w8a8, snake_beta_inplace_time_major, snake_beta_time_major,
+    sgemm_nt_w8a8,
 };
 use voice_hal::quant::f16_to_f32;
 use voice_hal::ClusterThreadPool;
+use voice_nn::{
+    extract_trans_conv1d_tap_f16, DepthwiseCausalConv1d, FloatWeightView, Snake1dParams,
+};
 
-use crate::nn::{extract_trans_conv1d_tap_f16, FloatWeightView};
+use crate::nn::{depthwise_conv_from_qtts, float_weight_from_qtts, snake1d_from_qtts};
 use crate::qtts_format::QttsContainer;
 use crate::runtime::VocoderPrecision;
 
-use super::{VoxCpm15Dims, RESUNIT_DILATIONS, SNAKE1D_EPS};
+use super::{VoxCpm15Dims, RESUNIT_DILATIONS};
 
 // ============================================================================
 // 6. 44.1 kHz Causal `AudioVAE` Decoder (NEON FP16 GEMM + Snake1d + Stateful)
 // ============================================================================
-
-/// Precomputed `Snake1d` parameters (`y = x + (1 / (alpha + 1e-9)) * sin^2(alpha * x)`),
-/// directly reusing `voice_hal::ops::snake_beta_time_major` NEON kernel!
-#[derive(Debug, Clone)]
-pub struct Snake1dParams {
-    pub alpha: Vec<f32>,
-    pub inv_alpha: Vec<f32>,
-}
-
-impl Snake1dParams {
-    pub fn from_alpha(alpha: Vec<f32>) -> Self {
-        let inv_alpha = alpha.iter().map(|&a| 1.0f32 / (a + SNAKE1D_EPS)).collect();
-        Self { alpha, inv_alpha }
-    }
-
-    pub(super) fn load(container: &QttsContainer, name: &str) -> Result<Self, TtsError> {
-        let alpha = container.tensor_f32_vec(name)?;
-        Ok(Self::from_alpha(alpha))
-    }
-
-    #[inline]
-    pub fn apply_inplace(&self, pool: &ClusterThreadPool, data: &mut [f32], frames: usize) {
-        snake_beta_inplace_time_major(pool, data, frames, &self.alpha, &self.inv_alpha);
-    }
-
-    #[inline]
-    pub fn apply_into(
-        &self,
-        pool: &ClusterThreadPool,
-        src: &[f32],
-        dst: &mut [f32],
-        frames: usize,
-    ) {
-        snake_beta_time_major(pool, src, dst, frames, &self.alpha, &self.inv_alpha);
-    }
-}
 
 /// Grow-only high-water-mark scratch buffer helper: avoids per-chunk zero-fill `memset`
 /// when activation scratch shrinks and regrows across frames.
@@ -62,132 +29,6 @@ fn ensure_scratch<T: Copy>(buf: &mut Vec<T>, need: usize, fill: T) -> &mut [T] {
         buf.resize(need, fill);
     }
     &mut buf[..need]
-}
-
-/// Depthwise Causal Conv1d (`groups == C`, unpacked `[kernel, C]` for contiguous SIMD).
-pub(super) struct DepthwiseConv1d {
-    pub(super) weight_kc: Vec<f32>, // [kernel, C]
-    pub(super) bias: Vec<f32>,      // [C]
-    pub(super) channels: usize,
-    pub(super) kernel: usize,
-    pub(super) dilation: usize,
-}
-
-impl DepthwiseConv1d {
-    pub(super) fn load(
-        container: &QttsContainer,
-        prefix: &str,
-        dilation: usize,
-    ) -> Result<Self, TtsError> {
-        let w = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
-        let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
-        if w.ndim != 3 || w.shape[1] != 1 || w.shape[0] != bias.len() {
-            return Err(TtsError::InvalidModel(format!(
-                "invalid depthwise conv at {prefix}: shape={:?} bias={}",
-                w.shape,
-                bias.len()
-            )));
-        }
-        let channels = w.shape[0];
-        let kernel = w.shape[2];
-        let mut weight_kc = vec![0.0f32; kernel * channels];
-        for c in 0..channels {
-            for k in 0..kernel {
-                weight_kc[k * channels + c] = w.get_f32(c * kernel + k);
-            }
-        }
-        Ok(Self {
-            weight_kc,
-            bias,
-            channels,
-            kernel,
-            dilation,
-        })
-    }
-
-    pub(super) fn left_pad(&self) -> usize {
-        (self.kernel - 1) * self.dilation
-    }
-
-    /// Stateful depthwise causal conv1d in time-major `[T, C]` layout.
-    /// `hist` has shape `[left_pad, C]` holding the last `left_pad` input frames (zero-initialized).
-    pub(super) fn forward_stateful(
-        &self,
-        pool: &ClusterThreadPool,
-        input: &[f32],
-        t_len: usize,
-        hist: &mut [f32],
-        out: &mut [f32],
-    ) {
-        let c = self.channels;
-        let k_size = self.kernel;
-        let dil = self.dilation;
-        let pad = self.left_pad();
-        debug_assert_eq!(input.len(), t_len * c);
-        debug_assert_eq!(out.len(), t_len * c);
-        debug_assert_eq!(hist.len(), pad * c);
-        if t_len == 0 || c == 0 {
-            return;
-        }
-
-        let hist_ref: &[f32] = hist;
-        let w_kc = &self.weight_kc;
-        let bias = &self.bias;
-        let grain = (4096 / c.max(1)).clamp(4, 256);
-        pool.parallel_chunks_mut(out, grain * c, |chunk_idx, out_chunk| {
-            let t_start = chunk_idx * grain;
-            let chunk_frames = out_chunk.len() / c;
-            // Prefix frames (`t < pad`) may tap into `hist_ref`.
-            let prefix_frames = pad.saturating_sub(t_start).min(chunk_frames);
-            for (dt, dst) in out_chunk[..prefix_frames * c]
-                .chunks_exact_mut(c)
-                .enumerate()
-            {
-                let t = t_start + dt;
-                dst.copy_from_slice(bias);
-                for k in 0..k_size {
-                    let tap = (k_size - 1 - k) * dil;
-                    let src_row = if t >= tap {
-                        &input[(t - tap) * c..(t - tap + 1) * c]
-                    } else {
-                        let h_idx = pad - (tap - t);
-                        &hist_ref[h_idx * c..(h_idx + 1) * c]
-                    };
-                    let w_row = &w_kc[k * c..(k + 1) * c];
-                    for (d, (&s, &w)) in dst.iter_mut().zip(src_row.iter().zip(w_row.iter())) {
-                        *d += s * w;
-                    }
-                }
-            }
-            // Interior frames (`t >= pad`): branch-free direct indexing into `input`.
-            for (dt, dst) in out_chunk[prefix_frames * c..]
-                .chunks_exact_mut(c)
-                .enumerate()
-            {
-                let t = t_start + prefix_frames + dt;
-                dst.copy_from_slice(bias);
-                for k in 0..k_size {
-                    let tap = (k_size - 1 - k) * dil;
-                    let src_row = &input[(t - tap) * c..(t - tap + 1) * c];
-                    let w_row = &w_kc[k * c..(k + 1) * c];
-                    for (d, (&s, &w)) in dst.iter_mut().zip(src_row.iter().zip(w_row.iter())) {
-                        *d += s * w;
-                    }
-                }
-            }
-        });
-
-        // Update causal left history with last `pad` frames of `(old_hist ++ input)`
-        if pad > 0 {
-            if t_len >= pad {
-                hist.copy_from_slice(&input[(t_len - pad) * c..t_len * c]);
-            } else {
-                let keep = pad - t_len;
-                hist.copy_within(t_len * c..pad * c, 0);
-                hist[keep * c..pad * c].copy_from_slice(input);
-            }
-        }
-    }
 }
 
 fn pack_f16_matrix_to_i8_smmla(w_f16: &[u16], n: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
@@ -227,7 +68,7 @@ pub(super) struct PointwiseConv1d<'a> {
 
 impl<'a> PointwiseConv1d<'a> {
     pub(super) fn load(container: &'a QttsContainer, prefix: &str, use_int8: bool) -> Result<Self, TtsError> {
-        let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if weight.ndim != 3 || weight.shape[2] != 1 || weight.shape[0] != bias.len() {
             return Err(TtsError::InvalidModel(format!(
@@ -394,7 +235,7 @@ impl<'a> CausalTransConv1d<'a> {
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         let taps_name = format!("{prefix}.weight_taps");
         if container.tensor_bytes(&taps_name).is_some() {
-            let taps_view = FloatWeightView::from_qtts(container, &taps_name)?;
+            let taps_view = float_weight_from_qtts(container, &taps_name)?;
             if taps_view.ndim != 3
                 || taps_view.shape[0] != 2 * stride
                 || taps_view.shape[1] != bias.len()
@@ -428,7 +269,7 @@ impl<'a> CausalTransConv1d<'a> {
             });
         }
 
-        let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
         if weight.ndim != 3 || weight.shape[1] != bias.len() || weight.shape[2] != 2 * stride {
             return Err(TtsError::InvalidModel(format!(
                 "invalid CausalTransConv1d at {prefix}: shape={:?} stride={stride} bias={}",
@@ -775,7 +616,7 @@ pub(super) struct FinalAudioConv1d {
 
 impl FinalAudioConv1d {
     pub(super) fn load(container: &QttsContainer, prefix: &str) -> Result<Self, TtsError> {
-        let w = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
+        let w = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if w.ndim != 3 || w.shape[0] != 1 || bias.len() != 1 {
             return Err(TtsError::InvalidModel(format!(
@@ -879,7 +720,7 @@ impl FinalAudioConv1d {
 
 struct VaeResidualUnit<'a> {
     act1: Snake1dParams,
-    dw_conv: DepthwiseConv1d,
+    dw_conv: DepthwiseCausalConv1d,
     act2: Snake1dParams,
     pw_conv: PointwiseConv1d<'a>,
 }
@@ -931,7 +772,7 @@ pub struct AudioVaeDecoder<'a> {
     pub latent_dim: usize,
     pub hop_length: usize,
     pub decoder_rates: Vec<usize>,
-    pub(super) init_dw: DepthwiseConv1d,
+    pub(super) init_dw: DepthwiseCausalConv1d,
     pub(super) init_pw: PointwiseConv1d<'a>,
     pub(super) blocks: Vec<VaeDecoderBlock<'a>>,
     pub(super) final_act: Snake1dParams,
@@ -950,7 +791,7 @@ impl<'a> AudioVaeDecoder<'a> {
     ) -> Result<Self, TtsError> {
         let use_int8 = precision.use_int8(has_arm_i8mm_w8a8());
         let root = "audio_vae.decoder.model";
-        let init_dw = DepthwiseConv1d::load(container, &format!("{root}.0"), 1)?;
+        let init_dw = depthwise_conv_from_qtts(container, &format!("{root}.0"), 1)?;
         let init_pw = PointwiseConv1d::load(container, &format!("{root}.1"), use_int8)?;
 
         if init_dw.channels != dims.feat_dim
@@ -997,16 +838,16 @@ impl<'a> AudioVaeDecoder<'a> {
             } else {
                 None
             };
-            let act = Snake1dParams::load(container, &format!("{bp}.0.alpha"))?;
+            let act = snake1d_from_qtts(container, &format!("{bp}.0.alpha"))?;
             let transconv =
                 CausalTransConv1d::load(container, &format!("{bp}.1"), stride, use_int8)?;
             let mut res_units = Vec::with_capacity(RESUNIT_DILATIONS.len());
             for (r_idx, &dil) in RESUNIT_DILATIONS.iter().enumerate() {
                 let rp = format!("{bp}.{}.block", 2 + r_idx);
                 res_units.push(VaeResidualUnit {
-                    act1: Snake1dParams::load(container, &format!("{rp}.0.alpha"))?,
-                    dw_conv: DepthwiseConv1d::load(container, &format!("{rp}.1"), dil)?,
-                    act2: Snake1dParams::load(container, &format!("{rp}.2.alpha"))?,
+                    act1: snake1d_from_qtts(container, &format!("{rp}.0.alpha"))?,
+                    dw_conv: depthwise_conv_from_qtts(container, &format!("{rp}.1"), dil)?,
+                    act2: snake1d_from_qtts(container, &format!("{rp}.2.alpha"))?,
                     pw_conv: PointwiseConv1d::load(container, &format!("{rp}.3"), use_int8)?,
                 });
             }
@@ -1035,7 +876,7 @@ impl<'a> AudioVaeDecoder<'a> {
         }
 
         let final_idx = 2 + dims.decoder_rates.len();
-        let final_act = Snake1dParams::load(container, &format!("{root}.{final_idx}.alpha"))?;
+        let final_act = snake1d_from_qtts(container, &format!("{root}.{final_idx}.alpha"))?;
         let final_conv = FinalAudioConv1d::load(container, &format!("{root}.{}", final_idx + 1))?;
 
         if final_act.alpha.len() != channels || final_conv.c_in != channels {
@@ -1888,11 +1729,11 @@ mod tests {
         let profile = DeviceProfile::probe();
         let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
 
-        // 1. DepthwiseConv1d across t_len < pad, t_len == pad, and t_len > pad (including 257).
+        // 1. DepthwiseCausalConv1d across t_len < pad, t_len == pad, and t_len > pad (including 257).
         let c = 12usize;
         let kernel = 7usize;
         let dil = 3usize;
-        let dw = DepthwiseConv1d {
+        let dw = DepthwiseCausalConv1d {
             weight_kc: (0..kernel * c)
                 .map(|i| ((i as f32) * 0.13).sin() * 0.25)
                 .collect(),
@@ -2149,7 +1990,7 @@ mod tests {
                 latent_dim,
                 hop_length: stride,
                 decoder_rates: vec![stride],
-                init_dw: DepthwiseConv1d {
+                init_dw: DepthwiseCausalConv1d {
                     weight_kc: (0..3 * latent_dim)
                         .map(|i| ((i as f32) * 0.13).sin() * 0.2)
                         .collect(),
@@ -2180,7 +2021,7 @@ mod tests {
                 },
                 blocks: vec![VaeDecoderBlock {
                     sr_cond: Some((vec![1.05; hid_dim], vec![0.02; hid_dim])),
-                    act: Snake1dParams::from_alpha(vec![0.8; hid_dim]),
+                    act: Snake1dParams::from_alpha_default(vec![0.8; hid_dim]),
                     transconv: CausalTransConv1d {
                         weight: tc_weight,
                         taps_mmap_f16: None,
@@ -2193,8 +2034,8 @@ mod tests {
                         stride,
                     },
                     res_units: vec![VaeResidualUnit {
-                        act1: Snake1dParams::from_alpha(vec![1.1; out_dim]),
-                        dw_conv: DepthwiseConv1d {
+                        act1: Snake1dParams::from_alpha_default(vec![1.1; out_dim]),
+                        dw_conv: DepthwiseCausalConv1d {
                             weight_kc: (0..5 * out_dim)
                                 .map(|i| ((i as f32) * 0.19).cos() * 0.15)
                                 .collect(),
@@ -2203,7 +2044,7 @@ mod tests {
                             kernel: 5,
                             dilation: 2,
                         },
-                        act2: Snake1dParams::from_alpha(vec![0.9; out_dim]),
+                        act2: Snake1dParams::from_alpha_default(vec![0.9; out_dim]),
                         pw_conv: PointwiseConv1d {
                             weight: FloatWeightView {
                                 dtype: if use_bf16 {
@@ -2226,7 +2067,7 @@ mod tests {
                         },
                     }],
                 }],
-                final_act: Snake1dParams::from_alpha(vec![1.0; out_dim]),
+                final_act: Snake1dParams::from_alpha_default(vec![1.0; out_dim]),
                 final_conv: FinalAudioConv1d {
                     weight_kc: (0..7 * out_dim)
                         .map(|i| ((i as f32) * 0.23).sin() * 0.08)
