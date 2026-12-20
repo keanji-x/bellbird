@@ -91,7 +91,7 @@ impl Prefill {
         &self,
         prompt: &[Hidden],
         lm: &super::backbone::Backbone<'_>,
-        cpu: &impl voice_nn::ComputeBackend,
+        cpu: &voice_nn::CpuBackend<'_>,
         state: &mut super::backbone::State,
         hint: PerfHint,
         cancel: &CancelToken,
@@ -109,13 +109,15 @@ impl Prefill {
             let _ = self.prefix.set(rows);
         }
         let prefix = self.prefix.get().expect("initialized above");
-        let cache = &mut state.cache;
         let prompt = &prompt[P..];
         let n = prompt.len().min(S);
-        let mut x = vec![prompt[n - 1]; S];
-        x[..n].copy_from_slice(&prompt[..n]);
-        let mut y = vec![[0.; WIDTH]; S];
-        let mut kv = vec![0.; 16 * S * 64];
+        let pad_tok = prompt[n - 1];
+        let (cache, scratch) = state.cache_and_prefill();
+        scratch.x.resize(S, [0.; WIDTH]);
+        scratch.x[..n].copy_from_slice(&prompt[..n]);
+        scratch.x[n..S].fill(pad_tok);
+        scratch.y.resize(S, [0.; WIDTH]);
+        scratch.kv.resize(16 * S * 64, 0.0);
         let shape = [S as u32, WIDTH as u32, 0, 0];
         let params = AccelRunParams::new(1, hint.to_abi());
         cache.reset();
@@ -125,22 +127,22 @@ impl Prefill {
             graph.run_guarded(
                 "ming.prefill",
                 &[
-                    TensorIn::new(c"input", x.as_flattened(), 2, shape),
+                    TensorIn::new(c"input", scratch.x.as_flattened(), 2, shape),
                     TensorIn::new(c"past", past, 4, [1, 16, P as u32, 64]),
                 ],
                 &mut [
-                    TensorOut::new(c"hidden", y.as_flattened_mut(), 2, shape),
-                    TensorOut::new(c"kv", &mut kv, 4, [1, 16, S as u32, 64]),
+                    TensorOut::new(c"hidden", scratch.y.as_flattened_mut(), 2, shape),
+                    TensorOut::new(c"kv", &mut scratch.kv, 4, [1, 16, S as u32, 64]),
                 ],
                 &params,
                 cancel,
             )?;
             import_group(cache, group, 0, P, P, past);
-            import_group(cache, group, P, S, n, &kv);
-            std::mem::swap(&mut x, &mut y);
+            import_group(cache, group, P, S, n, &scratch.kv);
+            std::mem::swap(&mut scratch.x, &mut scratch.y);
         }
         cache.set_len(P + n);
-        Ok(x[n - 1])
+        Ok(scratch.x[n - 1])
     }
 }
 

@@ -18,8 +18,8 @@ use std::{
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
 use voice_hal::{
-    adpf::query_thermal_headroom, f32_to_pcm16_le, ClusterRole, ClusterThreadPool, DeviceProfile,
-    SonicTimeScaler,
+    adpf::query_thermal_headroom, dsp::SonicStreamScaler, f32_to_pcm16_le, ClusterRole,
+    ClusterThreadPool, DeviceProfile,
 };
 use voice_nn::{resample::StreamingResampler, CpuBackend, SplitMix64};
 use voice_runtime::{
@@ -247,13 +247,13 @@ impl VoicePipeline for MingPipeline {
                 let _permit = permit;
                 let run = || -> Result<(), TtsError> {
                     let cpu = CpuBackend::pool_only(&pool);
-                    let sonic = SonicTimeScaler::new(rate as usize);
                     let mut resampler = StreamingResampler::new(44100, rate);
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
                     let mut state = State::default();
                     let mut rng = SplitMix64::new(1234);
                     let clamped_rate = req.clamped_rate();
+                    let use_scaler = (clamped_rate - 1.0).abs() >= 1e-3;
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
                             .into_iter()
@@ -292,23 +292,41 @@ impl VoicePipeline for MingPipeline {
                             None
                         };
                         let active_hint = if eco { PerfHint::Eco } else { base_hint };
-                        let frames = resident.generate(
+                        wave_frag.reset();
+                        wave_frag.set_perf_hint(active_hint);
+                        let mut scaler = SonicStreamScaler::new(rate as usize);
+                        let mut emit_pcm = |samples_44k: &[f32], is_final: bool| -> Result<(), TtsError> {
+                            if samples_44k.is_empty() && !is_final {
+                                return Ok(());
+                            }
+                            let pcm = resampler.convert(samples_44k, is_final);
+                            let scaled: std::borrow::Cow<'_, [f32]> = if use_scaler {
+                                let mut s = scaler.push(&pcm, clamped_rate);
+                                if is_final {
+                                    s.extend_from_slice(&scaler.flush(clamped_rate));
+                                }
+                                std::borrow::Cow::Owned(s)
+                            } else {
+                                pcm
+                            };
+                            if !scaled.is_empty() {
+                                let mut bytes = vec![0; scaled.len() * 2];
+                                f32_to_pcm16_le(&scaled, &mut bytes);
+                                tx.send(StreamItem::PcmBytes(bytes), &token)?;
+                            }
+                            Ok(())
+                        };
+                        resident.generate_streaming(
                             lm,
                             &cpu,
                             &mut state,
+                            &mut wave_frag,
                             &piece.spoken,
                             &mut rng,
                             active_hint,
                             &token,
+                            &mut emit_pcm,
                         )?;
-                        wave_frag.reset();
-                        wave_frag.set_perf_hint(active_hint);
-                        let samples = wave_frag.decode(&frames, &pool, &token)?;
-                        let pcm = resampler.convert(&samples, true);
-                        let scaled = sonic.process(&pcm, clamped_rate);
-                        let mut bytes = vec![0; scaled.len() * 2];
-                        f32_to_pcm16_le(&scaled, &mut bytes);
-                        tx.send(StreamItem::PcmBytes(bytes), &token)?;
                     }
                     Ok(())
                 };
@@ -325,16 +343,18 @@ impl VoicePipeline for MingPipeline {
 
 impl Resident {
     #[allow(clippy::too_many_arguments)]
-    fn generate(
+    fn generate_streaming(
         &self,
         lm: &Backbone<'_>,
         cpu: &CpuBackend<'_>,
         state: &mut State,
+        wave_frag: &mut Fragment,
         text: &str,
         rng: &mut SplitMix64,
         hint: PerfHint,
         token: &CancelToken,
-    ) -> Result<Vec<Latent>, TtsError> {
+        on_pcm: &mut impl FnMut(&[f32], bool) -> Result<(), TtsError>,
+    ) -> Result<(), TtsError> {
         let prompt = lm.prompt(text)?;
         let mut hidden = if let Some(pre) = &self.prefill {
             pre.run(&prompt, lm, cpu, state, hint, token)?
@@ -350,7 +370,6 @@ impl Resident {
             hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
         }
         let params = AccelRunParams::new(1, hint.to_abi());
-        let mut frames = Vec::new();
         let mut prev = [0.; 64];
         for i in 0..640 {
             let (cond, stop) = lm.condition(cpu, hidden)?;
@@ -364,7 +383,10 @@ impl Resident {
             let z = self
                 .step
                 .advance_flow_with_params(&cond, &prev, noise, &params, token)?;
-            frames.push(z);
+            let ready_pcm = wave_frag.push_frame(z, cpu.pool(), token)?;
+            if !ready_pcm.is_empty() {
+                on_pcm(&ready_pcm, false)?;
+            }
             if stop && i > 3 {
                 break;
             }
@@ -377,6 +399,8 @@ impl Resident {
             prev = z;
             hidden = lm.step(cpu, state, next, token)?;
         }
-        Ok(frames)
+        let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
+        on_pcm(&tail_pcm, true)?;
+        Ok(())
     }
 }
