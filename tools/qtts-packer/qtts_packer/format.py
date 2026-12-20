@@ -44,6 +44,7 @@ class QuantDType(IntEnum):
     BF16 = 2
     Q8_0G32 = 3
     Q4_0G32 = 4
+    Q8_ROW = 5
 
 
 @dataclass

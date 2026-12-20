@@ -203,6 +203,19 @@ impl QttsTensorEntry {
                 let width = if self.dtype == QuantDType::F32 { 4 } else { 2 };
                 elements.checked_mul(width).ok_or_else(size_error)?
             }
+            QuantDType::Q8Row => {
+                const MAX_Q8_ROW_K: u64 = (i32::MAX as u64) / (128 * 128);
+                if self.ndim != 2
+                    || self.group_size != 0
+                    || self.shape[0] == 0
+                    || self.shape[1] == 0
+                    || self.shape[1] > MAX_Q8_ROW_K
+                {
+                    return Err(invalid());
+                }
+                let scales = checked_size(self.shape[0])?.checked_mul(4).ok_or_else(size_error)?;
+                elements.checked_add(scales).ok_or_else(size_error)?
+            }
             QuantDType::Q4_0G32 | QuantDType::Q8_0G32 => {
                 if self.ndim != 2 || self.group_size != 32 || !self.shape[1].is_multiple_of(32) {
                     return Err(invalid());
@@ -483,6 +496,22 @@ impl WeightPackage {
         Some((entry, bytes))
     }
 
+    /// Borrow signed weights and validate the per-output FP32 scale vector once.
+    pub fn tensor_row_q8(
+        &self,
+        name: &str,
+        n: usize,
+        k: usize,
+    ) -> Result<voice_hal::row_q8::RowQ8<'_>, TtsError> {
+        let invalid = || TtsError::InvalidModel(format!("expected Q8_ROW [{n},{k}] for {name}"));
+        let (entry, bytes) = self.tensor_bytes(name).ok_or_else(invalid)?;
+        entry.validate_layout()?;
+        if entry.dtype != QuantDType::Q8Row || entry.shape[..2] != [n as u64, k as u64] {
+            return Err(invalid());
+        }
+        voice_hal::row_q8::RowQ8::from_payload(n, k, bytes).ok_or_else(invalid)
+    }
+
     /// Borrow a 2D `Q8_0_G32` tensor directly from `mmap` with zero copies.
     pub fn tensor_q8_view(&self, name: &str) -> Result<CanonicalQ8G32View<'_>, TtsError> {
         let (entry, bytes) = self
@@ -565,7 +594,7 @@ impl WeightPackage {
         BiasedLinear::new(prefix, weight, bias)
     }
 
-    /// Borrow a 2D token/discrete embedding table (`F16` or `Q8_0_G32`) with zero copies.
+    /// Borrow a 2D token/discrete embedding table (`F16`, `BF16` or `Q8_0_G32`) with zero copies.
     pub fn load_embedding(&self, name: &str) -> Result<EmbeddingTable<'_>, TtsError> {
         let (entry, bytes) = self
             .tensor_bytes(name)
@@ -584,6 +613,7 @@ impl WeightPackage {
             )));
         }
         match entry.dtype {
+            QuantDType::Bf16 => EmbeddingTable::from_bf16_bytes(name, rows, dim, bytes),
             QuantDType::F16 => EmbeddingTable::from_f16_bytes(name, rows, dim, bytes),
             QuantDType::Q8_0G32 => Ok(EmbeddingTable::from_q8(self.tensor_q8_view(name)?)),
             other => Err(TtsError::InvalidModel(format!(
@@ -1462,6 +1492,24 @@ mod tests {
 
     fn reject(bytes: &[u8]) {
         assert!(matches!(parse(bytes), Err(TtsError::InvalidModel(_))));
+    }
+
+    #[test]
+    fn row_q8_layout_is_distinct_from_grouped_q8() {
+        let mut bytes = fixture();
+        let off = INDEX + 64;
+        bytes[off + 10..off + 12].copy_from_slice(&5u16.to_le_bytes());
+        bytes[off + 12..off + 14].fill(0);
+        bytes[off + 56..off + 64].copy_from_slice(&36u64.to_le_bytes());
+        bytes[512..516].copy_from_slice(&0.5f32.to_le_bytes());
+        let model = parse(&bytes).unwrap();
+        assert_eq!(model.tensor_row_q8("head", 1, 32).unwrap().shape(), (1, 32));
+        assert!(model.tensor_row_q8("head", 32, 1).is_err());
+        assert!(model.tensor_q8_view("head").is_err());
+        bytes[512..516].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse(&bytes).unwrap().tensor_row_q8("head", 1, 32).is_err());
+        bytes[off + 12..off + 14].copy_from_slice(&32u16.to_le_bytes());
+        reject(&bytes);
     }
 
     #[test]

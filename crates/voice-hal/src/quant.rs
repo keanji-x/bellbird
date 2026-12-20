@@ -39,6 +39,8 @@ pub enum QuantDType {
     Bf16 = 2,
     Q8_0G32 = 3,
     Q4_0G32 = 4,
+    /// Signed row-major bytes with one FP32 scale per output row.
+    Q8Row = 5,
 }
 
 impl QuantDType {
@@ -49,6 +51,7 @@ impl QuantDType {
             2 => Some(Self::Bf16),
             3 => Some(Self::Q8_0G32),
             4 => Some(Self::Q4_0G32),
+            5 => Some(Self::Q8Row),
             _ => None,
         }
     }
