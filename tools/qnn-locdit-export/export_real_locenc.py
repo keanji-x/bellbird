@@ -29,7 +29,7 @@ from typing import Dict, List, Set, Tuple
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper
 import onnxruntime as ort
 from safetensors import safe_open
 import torch
@@ -43,15 +43,16 @@ if _SCRIPT_DIR not in sys.path:
 from export_common import (
     build_longrope_tables,
     default_voxcpm2_hf_dir,
-    make_int4_initializer,
+)
+from htp_ops import (
+    HtpGraphBuilder,
+    compute_act_qparams,
 )
 from export_real_locdit import (
     RealLocDiTV2Ref,
     apply_rope_pt,
     calc_metrics,
     collect_real_calibration_trajectories,
-    compute_act_qparams,
-    quantize_weight_per_channel,
     rms_norm_pt,
     save_calib_cache,
 )
@@ -252,16 +253,21 @@ def export_locenc_qdq_onnx(
     headroom = 1.05 if dtype_act == "uint16" else 1.02
     act_qdq_domain = "com.microsoft" if dtype_act == "uint16" else ""
 
-    nodes: List[onnx.NodeProto] = []
-    inits: List[onnx.TensorProto] = []
-    used_names = set()
-    idx = 0
+    b = HtpGraphBuilder()
+    nodes = b.nodes
+    add_const = b.add_const
 
-    def add_const(name: str, arr: np.ndarray) -> str:
-        assert name not in used_names, f"duplicate initializer {name}"
-        used_names.add(name)
-        inits.append(numpy_helper.from_array(arr, name=name))
-        return name
+    def act_qparams(
+        trace_key: str,
+        fixed_range: Tuple[float, float] | None = None,
+    ) -> Tuple[np.float32, np.uint8 | np.uint16]:
+        return compute_act_qparams(
+            trace[trace_key] if fixed_range is None else [],
+            dtype_act=dtype_act,
+            percentile=pct,
+            headroom=headroom,
+            fixed_range=fixed_range,
+        )
 
     def qdq_act(
         x_name: str,
@@ -269,21 +275,8 @@ def export_locenc_qdq_onnx(
         tag: str,
         fixed_range: Tuple[float, float] | None = None,
     ) -> Tuple[str, np.float32, np.uint8 | np.uint16]:
-        nonlocal idx
-        idx += 1
-        scale, zp = compute_act_qparams(
-            trace[trace_key] if fixed_range is None else [],
-            dtype_act=dtype_act,
-            percentile=pct,
-            headroom=headroom,
-            fixed_range=fixed_range,
-        )
-        sn = add_const(f"{tag}_s_{idx}", np.array(scale, dtype=np.float32))
-        zn = add_const(f"{tag}_z_{idx}", np.array(zp, dtype=zp.dtype))
-        q = f"{tag}_q_{idx}"
-        dq = f"{tag}_dq_{idx}"
-        nodes.append(helper.make_node("QuantizeLinear", [x_name, sn, zn], [q], domain=act_qdq_domain))
-        nodes.append(helper.make_node("DequantizeLinear", [q, sn, zn], [dq], domain=act_qdq_domain))
+        scale, zp = act_qparams(trace_key, fixed_range=fixed_range)
+        dq = b.qdq(x_name, scale, zp, tag, domain=act_qdq_domain)
         return dq, scale, zp
 
     def float_linear(
@@ -293,19 +286,9 @@ def export_locenc_qdq_onnx(
         bias_key: str | None = None,
     ) -> str:
         """Pure FP32/FP16 linear (no standalone per-channel DQ) -> HTP native FP16, 100% QNN EP."""
-        nonlocal idx
-        idx += 1
-        w_np = enc_ref.w[w_key].numpy().astype(np.float32).T.copy()
-        wn = add_const(f"{tag}_wf_{idx}", w_np)
-        mm = f"{tag}_mmf_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_in, wn], [mm]))
-        if bias_key is not None:
-            b_np = enc_ref.w[bias_key].numpy().astype(np.float32)
-            bn = add_const(f"{tag}_bf_{idx}", b_np)
-            out_n = f"{tag}_addbf_{idx}"
-            nodes.append(helper.make_node("Add", [mm, bn], [out_n]))
-            return out_n
-        return mm
+        w_np = enc_ref.w[w_key].numpy()
+        b_np = enc_ref.w[bias_key].numpy() if bias_key is not None else None
+        return b.float_linear(x_in, w_np, tag, bias=b_np)
 
     def qlinear(
         x_dq: str,
@@ -315,8 +298,6 @@ def export_locenc_qdq_onnx(
         bias_key: str | None = None,
         quantize_output: bool = True,
     ) -> str:
-        nonlocal idx
-        idx += 1
         w_np = enc_ref.w[w_key].numpy()
         # Mixed-precision safety guard under W4: keep attention output (`o_proj`),
         # FFN down-projection (`down_proj`), and LM bridge (`enc_to_lm_proj`) in INT8
@@ -327,42 +308,19 @@ def export_locenc_qdq_onnx(
             or "enc_to_lm_proj" in w_key
         )
         use_w4 = (weight_bits == 4) and (not is_sensitive_w8) and (w_np.size >= 262_144)
-        wdq = f"{tag}_wdq_{idx}"
-        if use_w4:
-            # Per-channel symmetric INT4 (axis=1) avoids ORT QNN EP 1.29 block_size=32 miscompilation on v79.
-            w_t = w_np.T.astype(np.float32)  # [K, N]
-            max_abs = np.max(np.abs(w_t), axis=0)
-            w_s = np.maximum(max_abs / 7.0, 1e-8).astype(np.float32)
-            w_q = np.clip(np.round(w_t / w_s[None, :]), -8, 7).astype(np.int8)
-            w_z = np.zeros(w_t.shape[1], dtype=np.int8)
-            wn = f"{tag}_w_{idx}"
-            wz = f"{tag}_wz_{idx}"
-            assert wn not in used_names and wz not in used_names
-            used_names.add(wn)
-            used_names.add(wz)
-            inits.append(make_int4_initializer(wn, w_q))
-            ws = add_const(f"{tag}_ws_{idx}", w_s)
-            inits.append(make_int4_initializer(wz, w_z))
-            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
-        else:
-            w_q, w_s, w_z = quantize_weight_per_channel(w_np)
-            wn = add_const(f"{tag}_w_{idx}", w_q)
-            ws = add_const(f"{tag}_ws_{idx}", w_s)
-            wz = add_const(f"{tag}_wz_{idx}", w_z)
-            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
-        mm = f"{tag}_mm_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_dq, wdq], [mm]))
-        cur_out = mm
-        if bias_key is not None:
-            b_np = enc_ref.w[bias_key].numpy().astype(np.float32)
-            bn = add_const(f"{tag}_b_{idx}", b_np)
-            add_out = f"{tag}_addb_{idx}"
-            nodes.append(helper.make_node("Add", [mm, bn], [add_out]))
-            cur_out = add_out
-        if quantize_output:
-            out_dq, _, _ = qdq_act(cur_out, trace_key, f"{tag}_out")
-            return out_dq
-        return cur_out
+        b_np = enc_ref.w[bias_key].numpy() if bias_key is not None else None
+        out_qp = act_qparams(trace_key) if quantize_output else None
+        # Per-channel symmetric INT4 (axis=1) avoids ORT QNN EP 1.29 block_size=32 miscompilation on v79.
+        return b.qlinear(
+            x_dq,
+            w_np,
+            tag,
+            bits=4 if use_w4 else 8,
+            block_size=None,
+            min_scale=1e-8 if use_w4 else 1e-7,
+            bias=b_np,
+            out_qparams=out_qp,
+        )
 
     eps_c = add_const("rms_eps", np.array(enc_ref.EPS, dtype=np.float32))
     axes_neg1 = add_const("axes_neg1", np.array([-1], dtype=np.int64)) if weight_bits == 4 else None
@@ -391,11 +349,7 @@ def export_locenc_qdq_onnx(
     shape_cls_2d = add_const("shape_cls_2d", np.array([B, H], dtype=np.int64))
 
     def rmsnorm(x_in_name: str, weight_key: str, trace_key: str, tag: str, input_max: float) -> str:
-        nonlocal idx
-        idx += 1
-        g_np = enc_ref.w[weight_key].numpy().astype(np.float32)
-        g = add_const(f"{tag}_g_{idx}", g_np)
-
+        g_np = enc_ref.w[weight_key].numpy()
         if input_max > 8192.0:
             scale_c = 1.0 / 256.0
             eps_val = max(enc_ref.EPS * (scale_c * scale_c), 2.4e-7)
@@ -409,52 +363,29 @@ def export_locenc_qdq_onnx(
             scale_c = 1.0
             eps_val = enc_ref.EPS
 
-        if scale_c != 1.0:
-            sc_c = add_const(f"{tag}_sc_{idx}", np.array(scale_c, dtype=np.float32))
-            ep_c = add_const(f"{tag}_ep_{idx}", np.array(eps_val, dtype=np.float32))
-            xs = f"{tag}_xs_{idx}"
-            nodes.append(helper.make_node("Mul", [x_in_name, sc_c], [xs]))
-        else:
-            xs = x_in_name
-            ep_c = eps_c
-
-        sq = f"{tag}_sq_{idx}"
-        mean = f"{tag}_mean_{idx}"
-        add = f"{tag}_add_{idx}"
-        rs = f"{tag}_sqrt_{idx}"
-        norm = f"{tag}_norm_{idx}"
-        out = f"{tag}_rn_{idx}"
-        nodes.append(helper.make_node("Mul", [xs, xs], [sq]))
-        if axes_neg1 is not None:
-            nodes.append(helper.make_node("ReduceMean", [sq, axes_neg1], [mean], keepdims=1))
-        else:
-            nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
-        nodes.append(helper.make_node("Add", [mean, ep_c], [add]))
-        nodes.append(helper.make_node("Sqrt", [add], [rs]))
-        nodes.append(helper.make_node("Div", [xs, rs], [norm]))
-        nodes.append(helper.make_node("Mul", [norm, g], [out]))
-        rn_dq, _, _ = qdq_act(out, trace_key, f"{tag}_rnq")
-        return rn_dq
+        return b.rmsnorm(
+            x_in_name,
+            g_np,
+            tag,
+            eps_const=eps_c,
+            axes_const=axes_neg1,
+            prescale=(scale_c, eps_val),
+            out_qparams=act_qparams(trace_key),
+        )
 
     def apply_rope(x_4d: str, trace_key: str, tag: str) -> str:
-        nonlocal idx
-        idx += 1
-        x1 = f"{tag}_x1_{idx}"
-        x2 = f"{tag}_x2_{idx}"
-        nx2 = f"{tag}_nx2_{idx}"
-        rot = f"{tag}_rot_{idx}"
-        mc = f"{tag}_mc_{idx}"
-        ms = f"{tag}_ms_{idx}"
-        out = f"{tag}_out_{idx}"
-        nodes.append(helper.make_node("Slice", [x_4d, sl_0, sl_64, sl_ax3], [x1]))
-        nodes.append(helper.make_node("Slice", [x_4d, sl_64, sl_128, sl_ax3], [x2]))
-        nodes.append(helper.make_node("Mul", [x2, neg_one], [nx2]))
-        nodes.append(helper.make_node("Concat", [nx2, x1], [rot], axis=3))
-        nodes.append(helper.make_node("Mul", [x_4d, rope_cos], [mc]))
-        nodes.append(helper.make_node("Mul", [rot, rope_sin], [ms]))
-        nodes.append(helper.make_node("Add", [mc, ms], [out]))
-        out_dq, _, _ = qdq_act(out, trace_key, f"{tag}_q")
-        return out_dq
+        return b.apply_rope(
+            x_4d,
+            rope_cos,
+            rope_sin,
+            tag,
+            sl_0=sl_0,
+            sl_half=sl_64,
+            sl_hd=sl_128,
+            sl_ax3=sl_ax3,
+            neg_one=neg_one,
+            out_qparams=act_qparams(trace_key),
+        )
 
     def trace_max_abs(key: str) -> float:
         return float(max(np.abs(a).max() for a in trace[key]))
@@ -549,11 +480,11 @@ def export_locenc_qdq_onnx(
     out = helper.make_tensor_value_info("lm_embed", TensorProto.FLOAT, [B, LM_H])
 
     graph = helper.make_graph(
-        nodes,
+        b.nodes,
         f"voxcpm2_locenc_v2_real_b{B}_{dtype_act}",
         [inp],
         [out],
-        inits,
+        b.inits,
     )
     opset_imports = [helper.make_opsetid("", 21 if weight_bits == 4 else 17)]
     if act_qdq_domain:

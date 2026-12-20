@@ -20,7 +20,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper
 import onnxruntime as ort
 from safetensors import safe_open
 import torch
@@ -34,7 +34,10 @@ if _SCRIPT_DIR not in sys.path:
 from export_common import (
     build_longrope_tables,
     default_voxcpm2_hf_dir,
-    make_int4_initializer,
+)
+from htp_ops import (
+    HtpGraphBuilder,
+    compute_act_qparams,
 )
 
 
@@ -575,75 +578,6 @@ def collect_real_calibration_trajectories(
 # ============================================================================
 
 
-def compute_act_qparams(
-    arrays: List[np.ndarray],
-    dtype_act: str,
-    percentile: float | None = None,
-    headroom: float = 1.02,
-    fixed_range: Tuple[float, float] | None = None,
-) -> Tuple[np.float32, np.uint8 | np.uint16]:
-    if dtype_act == "uint16":
-        qmax = 65535
-        zp_dtype = np.uint16
-    elif dtype_act == "uint8":
-        qmax = 255
-        zp_dtype = np.uint8
-    else:
-        raise ValueError(f"Unsupported dtype_act: {dtype_act}")
-
-    if fixed_range is not None:
-        rmin, rmax = fixed_range
-    else:
-        flat = np.concatenate([a.ravel() for a in arrays]).astype(np.float32)
-        if percentile is not None and percentile < 100.0:
-            lo = (100.0 - percentile) * 0.5
-            hi = 100.0 - lo
-            rmin = float(np.percentile(flat, lo))
-            rmax = float(np.percentile(flat, hi))
-        else:
-            rmin = float(flat.min())
-            rmax = float(flat.max())
-        rmin = min(rmin, 0.0) * headroom
-        rmax = max(rmax, 0.0) * headroom
-
-    span = max(rmax - rmin, 1e-6)
-    scale = np.float32(span / float(qmax))
-    zp_int = int(round(-rmin / float(scale)))
-    zp_int = max(0, min(qmax, zp_int))
-    return scale, zp_dtype(zp_int)
-
-
-def quantize_weight_per_channel(w_nk: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per-channel symmetric INT8 quantization for MatMul [M, K] x [K, N] (axis=1).
-
-    w_nk: PyTorch Linear weight [N, K] -> transposed to [K, N].
-    """
-    w_kn = w_nk.T.astype(np.float32, copy=True)  # [K, N]
-    max_abs = np.max(np.abs(w_kn), axis=0)        # [N]
-    scales = np.maximum(max_abs / 127.0, 1e-7).astype(np.float32)
-    w_q = np.clip(np.rint(w_kn / scales[None, :]), -127, 127).astype(np.int8)
-    w_zp = np.zeros((w_kn.shape[1],), dtype=np.int8)
-    return w_q, scales, w_zp
-
-
-def quantize_weight_int4_block32(w_nk: np.ndarray, block_size: int = 32) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Symmetric blockwise INT4 (group=32 along K, axis=0) for Hexagon v73+/v79 native W4A16.
-
-    w_nk: PyTorch Linear weight [N, K] -> transposed to [K, N].
-    Returns (w_q_i8 [K, N], scales [K // block_size, N], zp_i8 [K // block_size, N]).
-    """
-    w_kn = w_nk.T.astype(np.float32, copy=True)  # [K, N]
-    K, N = w_kn.shape
-    assert K % block_size == 0, f"K={K} must be divisible by block_size={block_size}"
-    nb = K // block_size
-    blocks = w_kn.reshape(nb, block_size, N)
-    max_abs = np.max(np.abs(blocks), axis=1)  # [nb, N]
-    scales = np.maximum(max_abs / 7.0, 1e-7).astype(np.float32)
-    w_q = np.clip(np.rint(blocks / scales[:, None, :]), -7, 7).astype(np.int8).reshape(K, N)
-    w_zp = np.zeros((nb, N), dtype=np.int8)
-    return w_q, scales, w_zp
-
-
 def save_calib_cache(path: str, samples: List[Dict[str, np.ndarray]]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     solved_patches = [s["solved_patch"] for s in samples if "solved_patch" in s]
@@ -729,16 +663,24 @@ def export_calibrated_qdq_onnx(
 
     uses_uint16 = (io_act_dtype == "uint16") or any(d == "uint16" for d in layer_act_dtypes)
 
-    nodes: List[onnx.NodeProto] = []
-    inits: List[onnx.TensorProto] = []
-    used_names = set()
-    idx = 0
+    b = HtpGraphBuilder()
+    nodes = b.nodes
+    add_const = b.add_const
 
-    def add_const(name: str, arr: np.ndarray) -> str:
-        assert name not in used_names, f"duplicate initializer {name}"
-        used_names.add(name)
-        inits.append(numpy_helper.from_array(arr, name=name))
-        return name
+    def act_qparams(
+        trace_key: str,
+        act_dtype: str,
+        fixed_range: Tuple[float, float] | None = None,
+    ) -> Tuple[np.float32, np.uint8 | np.uint16]:
+        pct = None if act_dtype == "uint16" else 99.98
+        headroom = 1.05 if act_dtype == "uint16" else 1.02
+        return compute_act_qparams(
+            trace[trace_key] if fixed_range is None else [],
+            dtype_act=act_dtype,
+            percentile=pct,
+            headroom=headroom,
+            fixed_range=fixed_range,
+        )
 
     def qdq_act(
         x_name: str,
@@ -747,24 +689,9 @@ def export_calibrated_qdq_onnx(
         act_dtype: str,
         fixed_range: Tuple[float, float] | None = None,
     ) -> Tuple[str, np.float32, np.uint8 | np.uint16]:
-        nonlocal idx
-        idx += 1
-        pct = None if act_dtype == "uint16" else 99.98
-        headroom = 1.05 if act_dtype == "uint16" else 1.02
+        scale, zp = act_qparams(trace_key, act_dtype, fixed_range=fixed_range)
         domain = "com.microsoft" if act_dtype == "uint16" else ""
-        scale, zp = compute_act_qparams(
-            trace[trace_key] if fixed_range is None else [],
-            dtype_act=act_dtype,
-            percentile=pct,
-            headroom=headroom,
-            fixed_range=fixed_range,
-        )
-        sn = add_const(f"{tag}_s_{idx}", np.array(scale, dtype=np.float32))
-        zn = add_const(f"{tag}_z_{idx}", np.array(zp, dtype=zp.dtype))
-        q = f"{tag}_q_{idx}"
-        dq = f"{tag}_dq_{idx}"
-        nodes.append(helper.make_node("QuantizeLinear", [x_name, sn, zn], [q], domain=domain))
-        nodes.append(helper.make_node("DequantizeLinear", [q, sn, zn], [dq], domain=domain))
+        dq = b.qdq(x_name, scale, zp, tag, domain=domain)
         return dq, scale, zp
 
     def float_linear(
@@ -774,19 +701,9 @@ def export_calibrated_qdq_onnx(
         bias_key: str | None = None,
     ) -> str:
         """Pure FP32/FP16 linear (no per-channel DQ) so QNN HTP runs it natively in FP16 with zero fallback."""
-        nonlocal idx
-        idx += 1
-        w_np = dit_ref.w[f"feat_decoder.estimator.{w_key}"].numpy().astype(np.float32).T.copy()
-        wn = add_const(f"{tag}_wf_{idx}", w_np)
-        mm = f"{tag}_mmf_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_in, wn], [mm]))
-        if bias_key is not None:
-            b_np = dit_ref.w[f"feat_decoder.estimator.{bias_key}"].numpy().astype(np.float32)
-            bn = add_const(f"{tag}_bf_{idx}", b_np)
-            out_n = f"{tag}_addbf_{idx}"
-            nodes.append(helper.make_node("Add", [mm, bn], [out_n]))
-            return out_n
-        return mm
+        w_np = dit_ref.w[f"feat_decoder.estimator.{w_key}"].numpy()
+        b_np = dit_ref.w[f"feat_decoder.estimator.{bias_key}"].numpy() if bias_key is not None else None
+        return b.float_linear(x_in, w_np, tag, bias=b_np)
 
     def qlinear(
         x_dq: str,
@@ -797,8 +714,6 @@ def export_calibrated_qdq_onnx(
         bias_key: str | None = None,
         quantize_output: bool = True,
     ) -> str:
-        nonlocal idx
-        idx += 1
         w_np = dit_ref.w[f"feat_decoder.estimator.{w_key}"].numpy()
         # Use native group-32 INT4 for large backbone projections on v73+/v79; keep sensitive
         # v_proj / down_proj and tiny I/O MLPs in INT8 (matching our validated CPU Q4/Q8 recipe).
@@ -809,37 +724,17 @@ def export_calibrated_qdq_onnx(
             and (w_np.shape[1] % 32 == 0)
             and (w_np.size >= 262_144)
         )
-        wdq = f"{tag}_wdq_{idx}"
-        if use_w4:
-            w_q, w_s, w_z = quantize_weight_int4_block32(w_np, block_size=32)
-            wn = f"{tag}_w_{idx}"
-            wz = f"{tag}_wz_{idx}"
-            assert wn not in used_names and wz not in used_names
-            used_names.add(wn)
-            used_names.add(wz)
-            inits.append(make_int4_initializer(wn, w_q))
-            ws = add_const(f"{tag}_ws_{idx}", w_s)
-            inits.append(make_int4_initializer(wz, w_z))
-            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=0, block_size=32))
-        else:
-            w_q, w_s, w_z = quantize_weight_per_channel(w_np)
-            wn = add_const(f"{tag}_w_{idx}", w_q)
-            ws = add_const(f"{tag}_ws_{idx}", w_s)
-            wz = add_const(f"{tag}_wz_{idx}", w_z)
-            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
-        mm = f"{tag}_mm_{idx}"
-        nodes.append(helper.make_node("MatMul", [x_dq, wdq], [mm]))
-        cur_out = mm
-        if bias_key is not None:
-            b_np = dit_ref.w[f"feat_decoder.estimator.{bias_key}"].numpy().astype(np.float32)
-            bn = add_const(f"{tag}_b_{idx}", b_np)
-            add_out = f"{tag}_addb_{idx}"
-            nodes.append(helper.make_node("Add", [mm, bn], [add_out]))
-            cur_out = add_out
-        if quantize_output:
-            out_dq, _, _ = qdq_act(cur_out, trace_key, f"{tag}_out", act_dtype)
-            return out_dq
-        return cur_out
+        b_np = dit_ref.w[f"feat_decoder.estimator.{bias_key}"].numpy() if bias_key is not None else None
+        out_qp = act_qparams(trace_key, act_dtype) if quantize_output else None
+        return b.qlinear(
+            x_dq,
+            w_np,
+            tag,
+            bits=4 if use_w4 else 8,
+            block_size=32 if use_w4 else None,
+            bias=b_np,
+            out_qparams=out_qp,
+        )
 
     eps_c = add_const("rms_eps", np.array(dit_ref.EPS, dtype=np.float32))
     axes_neg1 = add_const("axes_neg1", np.array([-1], dtype=np.int64)) if weight_bits == 4 else None
@@ -878,11 +773,7 @@ def export_calibrated_qdq_onnx(
         input_max: float,
         act_dtype: str,
     ) -> str:
-        nonlocal idx
-        idx += 1
-        g_np = dit_ref.w[f"feat_decoder.estimator.{weight_key}"].numpy().astype(np.float32)
-        g = add_const(f"{tag}_g_{idx}", g_np)
-
+        g_np = dit_ref.w[f"feat_decoder.estimator.{weight_key}"].numpy()
         if input_max > 128.0:
             scale_c = 1.0 / 64.0
             eps_val = max(dit_ref.EPS * (scale_c * scale_c), 2.4e-7)
@@ -893,52 +784,29 @@ def export_calibrated_qdq_onnx(
             scale_c = 1.0
             eps_val = dit_ref.EPS
 
-        if scale_c != 1.0:
-            sc_c = add_const(f"{tag}_sc_{idx}", np.array(scale_c, dtype=np.float32))
-            ep_c = add_const(f"{tag}_ep_{idx}", np.array(eps_val, dtype=np.float32))
-            xs = f"{tag}_xs_{idx}"
-            nodes.append(helper.make_node("Mul", [x_in_name, sc_c], [xs]))
-        else:
-            xs = x_in_name
-            ep_c = eps_c
-
-        sq = f"{tag}_sq_{idx}"
-        mean = f"{tag}_mean_{idx}"
-        add = f"{tag}_add_{idx}"
-        rs = f"{tag}_sqrt_{idx}"
-        norm = f"{tag}_norm_{idx}"
-        out = f"{tag}_rn_{idx}"
-        nodes.append(helper.make_node("Mul", [xs, xs], [sq]))
-        if axes_neg1 is not None:
-            nodes.append(helper.make_node("ReduceMean", [sq, axes_neg1], [mean], keepdims=1))
-        else:
-            nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
-        nodes.append(helper.make_node("Add", [mean, ep_c], [add]))
-        nodes.append(helper.make_node("Sqrt", [add], [rs]))
-        nodes.append(helper.make_node("Div", [xs, rs], [norm]))
-        nodes.append(helper.make_node("Mul", [norm, g], [out]))
-        rn_dq, _, _ = qdq_act(out, trace_key, f"{tag}_rnq", act_dtype)
-        return rn_dq
+        return b.rmsnorm(
+            x_in_name,
+            g_np,
+            tag,
+            eps_const=eps_c,
+            axes_const=axes_neg1,
+            prescale=(scale_c, eps_val),
+            out_qparams=act_qparams(trace_key, act_dtype),
+        )
 
     def apply_rope(x_4d: str, trace_key: str, tag: str, act_dtype: str) -> str:
-        nonlocal idx
-        idx += 1
-        x1 = f"{tag}_x1_{idx}"
-        x2 = f"{tag}_x2_{idx}"
-        nx2 = f"{tag}_nx2_{idx}"
-        rot = f"{tag}_rot_{idx}"
-        mc = f"{tag}_mc_{idx}"
-        ms = f"{tag}_ms_{idx}"
-        out = f"{tag}_out_{idx}"
-        nodes.append(helper.make_node("Slice", [x_4d, sl_0, sl_64, sl_ax3], [x1]))
-        nodes.append(helper.make_node("Slice", [x_4d, sl_64, sl_128, sl_ax3], [x2]))
-        nodes.append(helper.make_node("Mul", [x2, neg_one], [nx2]))
-        nodes.append(helper.make_node("Concat", [nx2, x1], [rot], axis=3))
-        nodes.append(helper.make_node("Mul", [x_4d, rope_cos], [mc]))
-        nodes.append(helper.make_node("Mul", [rot, rope_sin], [ms]))
-        nodes.append(helper.make_node("Add", [mc, ms], [out]))
-        out_dq, _, _ = qdq_act(out, trace_key, f"{tag}_q", act_dtype)
-        return out_dq
+        return b.apply_rope(
+            x_4d,
+            rope_cos,
+            rope_sin,
+            tag,
+            sl_0=sl_0,
+            sl_half=sl_64,
+            sl_hd=sl_128,
+            sl_ax3=sl_ax3,
+            neg_one=neg_one,
+            out_qparams=act_qparams(trace_key, act_dtype),
+        )
 
     # Graph Inputs (all FP32, static shapes)
     if B_SENT == 1:
@@ -1103,11 +971,11 @@ def export_calibrated_qdq_onnx(
 
     ptag = precision_tag or dtype_act
     graph = helper.make_graph(
-        nodes,
+        b.nodes,
         f"voxcpm2_locdit_v2_real_b{B_SENT}_{ptag}",
         inputs,
         [out],
-        inits,
+        b.inits,
     )
     opset_imports = [helper.make_opsetid("", 21 if weight_bits == 4 else 17)]
     if uses_uint16:

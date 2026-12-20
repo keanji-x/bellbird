@@ -18,7 +18,7 @@ from qnn_targets import resolve_target
 TOOLS = Path(__file__).resolve().parent
 RECIPES = TOOLS.parents[1] / "build" / "recipes"
 EXPORTERS = ("export_real_lm.py", "export_real_locenc.py", "export_real_locdit.py",
-             "export_common.py", "model_recipe.py")
+             "export_common.py", "htp_ops.py", "model_recipe.py")
 
 
 def digest(path: Path) -> str:
