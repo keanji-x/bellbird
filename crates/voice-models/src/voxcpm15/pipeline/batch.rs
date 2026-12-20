@@ -16,11 +16,14 @@ use super::super::{
     scheduler, BatchPatchEvent, StreamingResampler, VoxCpmGenerateConfig, VoxCpmVoicePrompt,
     VOCODER_JOB_QUEUE_CAPACITY,
 };
+use super::super::audio_vae::AudioVaeStage;
 use super::{snapshot_voice_prompt, VoxCpm15Pipeline};
-use crate::runtime::decoder::{AudioVaeStage, DecoderSession};
-use crate::runtime::profile::Stage;
-use crate::runtime::stream::WorkerPermit;
-use crate::runtime::subgraph::PerfHint;
+use voice_runtime::accel::PerfHint;
+use voice_runtime::decoder::DecoderSession;
+use voice_runtime::diagnostics;
+use voice_runtime::profile::Stage;
+use voice_runtime::stream::WorkerPermit;
+use voice_runtime::thermal;
 use crate::voice_store::is_valid_custom_voice_id;
 use crate::VoicePipeline;
 
@@ -151,7 +154,7 @@ impl VoxCpm15Pipeline {
                 let level = || ThermalLevel::from(status.load(Ordering::Acquire));
 
                 let ar_threads =
-                    crate::runtime::thermal::select_ar_threads_for_batch(&profile, level(), 4);
+                    thermal::select_ar_threads_for_batch(&profile, level(), 4);
                 let ar_pool =
                     ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
                 let _ = ar_pool.pin_caller_slot();
@@ -346,7 +349,7 @@ impl VoxCpm15Pipeline {
                                 return Err(TtsError::Cancelled);
                             }
                             if sentence_done {
-                                crate::diagnostics::log(|| format!("decoder finished owner={sentence_idx}"));
+                                diagnostics::log(|| format!("decoder finished owner={sentence_idx}"));
                             }
                             decoder.reset();
                             resampler.reset();

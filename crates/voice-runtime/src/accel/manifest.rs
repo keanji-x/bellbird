@@ -1,0 +1,377 @@
+//! Model-agnostic Android staged asset manifest and bundle manifest discovery.
+//!
+//! Preserves strict fail-closed safety guards against symlinks, path traversal,
+//! stale/revoked files, oversized manifests, and `cpu_fallback` directory escape.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::observation::Catalog;
+
+/// Top-level manifest written atomically by Android `AccelAssetStaging.kt` inside `cacheDir`
+/// once all per-backend `assets/accel/<backend>/` assets have been SHA-256 verified and committed.
+pub const ACCEL_STAGED_MANIFEST_FILENAME: &str = ".accel_staged_manifest";
+const ACCEL_BACKEND_MANIFEST_FILENAME: &str = ".accel_backend_manifest";
+const ACCEL_INCOMPLETE_STAMP: &str = "INCOMPLETE";
+
+/// Maximum size (64 KiB) accepted when reading `accel_bundle_manifest.json` from `backend_cache_dir`.
+const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
+const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
+
+/// Bounds enforced when parsing optional `compile_options.lm_max_seq` from a bundle manifest.
+pub const MIN_MANIFEST_LM_MAX_SEQ: usize = 64;
+pub const MAX_MANIFEST_LM_MAX_SEQ: usize = 4096;
+
+/// Parsed metadata from a per-backend `accel_bundle_manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleManifestMeta {
+    pub subgraphs: Vec<String>,
+    pub lm_max_seq: Option<usize>,
+}
+
+fn is_safe_staged_asset_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 160
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".onnx")
+        || lower.ends_with(".onnx.data")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".json")
+}
+
+fn is_lower_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_real_non_symlink_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_real_non_symlink_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn is_valid_generation_dir_name(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix("gen_") else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Verify and parse the Android top-level `.accel_staged_manifest` inside `cache_dir`.
+///
+/// Fail-closed rules (closes Android `cpu_fallback` plugin-escape and stale/revoked-file shadowing):
+/// - Returns `None` if `cache_dir` ends with `cpu_fallback`, is a symlink, or if
+///   `.accel_staged_manifest` is missing, a symlink, unreadable, empty, or stamped `INCOMPLETE`.
+/// - Every listed `backend_id` must be unique, pass `is_valid_backend_id`, have a committed,
+///   non-symlink `cache_dir/accel/<backend_id>/.accel_backend_manifest` whose line 1 matches the
+///   top-level stamp and whose line 2 names a generation-isolated `gen=<gen_16hex>` directory.
+/// - The generation directory `cache_dir/accel/<backend_id>/<gen_16hex>` must be a real
+///   non-symlink directory containing ONLY the exact non-empty unique `<name>\t<size>\t<sha256>`
+///   entries listed in `.accel_backend_manifest` (zero stray/revoked files!).
+/// - For `qnn`, the staged file set MUST explicitly include `accel_bundle_manifest.json` so a
+///   lone unrelated JSON file can never authorize QNN.
+pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, PathBuf)>> {
+    if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
+        return None;
+    }
+    if !is_real_non_symlink_dir(cache_dir) {
+        return None;
+    }
+    let manifest_path = cache_dir.join(ACCEL_STAGED_MANIFEST_FILENAME);
+    if !is_real_non_symlink_file(&manifest_path) {
+        return None;
+    }
+    let accel_root = cache_dir.join("accel");
+    if !is_real_non_symlink_dir(&accel_root) {
+        return None;
+    }
+    let content = std::fs::read_to_string(&manifest_path).ok()?;
+    let mut lines = content.lines().map(str::trim);
+    let stamp = lines.next()?;
+    if stamp.is_empty() || stamp == ACCEL_INCOMPLETE_STAMP {
+        return None;
+    }
+    let mut backends = Vec::new();
+    let mut seen_backends = HashSet::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if !voice_hal::plugin_abi::is_valid_backend_id(line) {
+            return None;
+        }
+        if !seen_backends.insert(line.to_string()) {
+            return None;
+        }
+        let backend_dir = accel_root.join(line);
+        if !is_real_non_symlink_dir(&backend_dir) {
+            return None;
+        }
+        let backend_manifest = backend_dir.join(ACCEL_BACKEND_MANIFEST_FILENAME);
+        if !is_real_non_symlink_file(&backend_manifest) {
+            return None;
+        }
+        let b_content = std::fs::read_to_string(&backend_manifest).ok()?;
+        let mut b_lines = b_content.lines();
+        let b_stamp = b_lines.next().map(str::trim).unwrap_or("");
+        if b_stamp != stamp {
+            return None;
+        }
+        let gen_line = b_lines.next().map(str::trim).unwrap_or("");
+        let gen_name = gen_line.strip_prefix("gen=")?;
+        if !is_valid_generation_dir_name(gen_name) {
+            return None;
+        }
+        let gen_dir = backend_dir.join(gen_name);
+        if !is_real_non_symlink_dir(&gen_dir) {
+            return None;
+        }
+
+        let mut seen_files = HashSet::new();
+        for raw_entry in b_lines {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.split('\t');
+            let name = cols.next()?;
+            let size_str = cols.next()?;
+            let sha = cols.next()?;
+            if cols.next().is_some() {
+                return None;
+            }
+            let size: u64 = size_str.parse().ok()?;
+            if !is_safe_staged_asset_name(name)
+                || size == 0
+                || !is_lower_hex_sha256(sha)
+                || !seen_files.insert(name.to_string())
+            {
+                return None;
+            }
+            let asset_path = gen_dir.join(name);
+            let meta = std::fs::symlink_metadata(&asset_path).ok()?;
+            if !meta.file_type().is_file() || meta.len() != size {
+                return None;
+            }
+        }
+        if seen_files.is_empty() {
+            return None;
+        }
+        if line == "qnn" && !seen_files.contains("accel_bundle_manifest.json") {
+            return None;
+        }
+        // Closed-directory guarantee: generation dir must contain ONLY declared entries.
+        let mut dir_count = 0usize;
+        for entry in std::fs::read_dir(&gen_dir).ok()? {
+            let entry = entry.ok()?;
+            let fname = entry.file_name();
+            let fname_str = fname.to_str()?;
+            if !seen_files.contains(fname_str) {
+                return None;
+            }
+            dir_count += 1;
+        }
+        if dir_count != seen_files.len() {
+            return None;
+        }
+        backends.push((line.to_string(), gen_dir));
+    }
+    if backends.is_empty() {
+        None
+    } else {
+        Some(backends)
+    }
+}
+
+/// Read the declared subgraph IDs from `backend_cache_dir/accel_bundle_manifest.json` (bounded <= 64 KiB).
+///
+/// Accepts both the production object form (`"subgraphs": { "<id>": { ... } }`) emitted by
+/// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
+/// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs.
+pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
+    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default()).map(|m| m.subgraphs)
+}
+
+/// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
+/// `64..=4096`). Legacy manifests omit this field (`None`).
+pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
+    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default())
+        .and_then(|m| m.lm_max_seq)
+}
+
+/// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata.
+pub fn read_bundle_manifest_catalog(
+    backend_cache_dir: &Path,
+    catalog: &mut Catalog,
+) -> Option<BundleManifestMeta> {
+    use std::io::Read;
+
+    let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
+    if !is_real_non_symlink_file(&path) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_BUNDLE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    catalog.manifest(&parsed);
+    let root = parsed.as_object()?;
+    let lm_max_seq = root
+        .get("compile_options")
+        .and_then(|co| co.get("lm_max_seq"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| (MIN_MANIFEST_LM_MAX_SEQ..=MAX_MANIFEST_LM_MAX_SEQ).contains(&v));
+    let subgraphs = root.get("subgraphs")?;
+    let declared = match subgraphs {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for key in map.keys() {
+                if key.is_empty() {
+                    return None;
+                }
+                out.push(key.clone());
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(BundleManifestMeta {
+        subgraphs: declared,
+        lm_max_seq,
+    })
+}
+
+/// Check whether `backend_cache_dir` contains a real (non-symlink) `.ctx.onnx` or `.onnx` graph
+/// file for `subgraph_id`.
+pub fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
+    is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.ctx.onnx")))
+        || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.onnx")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "voice_runtime_manifest_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn staged_manifest_enforces_closed_dir_sha_gen_and_blocks_cpu_fallback() {
+        let sha = "a".repeat(64);
+        let root = temp_dir("staged");
+        let gen_dir = root.join("accel").join("qnn").join("gen_0123456789abcdef");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        let manifest_bytes = br#"{"subgraphs":{"demo.sg":{"qnn_sdk_version":"2.53.0"}}}"#;
+        std::fs::write(gen_dir.join("accel_bundle_manifest.json"), manifest_bytes).unwrap();
+        std::fs::write(
+            root.join("accel").join("qnn").join(".accel_backend_manifest"),
+            format!(
+                "stamp1\ngen=gen_0123456789abcdef\naccel_bundle_manifest.json\t{}\t{sha}\n",
+                manifest_bytes.len()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(ACCEL_STAGED_MANIFEST_FILENAME), "stamp1\nqnn\n").unwrap();
+
+        // Valid staged tree parses cleanly.
+        let parsed = parse_android_staged_manifest(&root).expect("valid staged manifest");
+        assert_eq!(parsed, vec![("qnn".to_string(), gen_dir.clone())]);
+        assert_eq!(
+            read_bundle_manifest_subgraphs(&gen_dir).unwrap(),
+            vec!["demo.sg".to_string()]
+        );
+
+        // Stray undeclared file fails closed.
+        let stray = gen_dir.join("stray.bin");
+        std::fs::write(&stray, b"evil").unwrap();
+        assert!(parse_android_staged_manifest(&root).is_none());
+        std::fs::remove_file(&stray).unwrap();
+
+        // INCOMPLETE stamp fails closed.
+        std::fs::write(
+            root.join(ACCEL_STAGED_MANIFEST_FILENAME),
+            "INCOMPLETE\nqnn\n",
+        )
+        .unwrap();
+        assert!(parse_android_staged_manifest(&root).is_none());
+
+        // Directory named `cpu_fallback` always returns None.
+        let fb = root.join("cpu_fallback");
+        std::fs::create_dir_all(&fb).unwrap();
+        assert!(parse_android_staged_manifest(&fb).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundle_manifest_reader_validates_lm_max_seq_and_size_bounds() {
+        let dir = temp_dir("bundle");
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            r#"{"compile_options":{"lm_max_seq":512},"subgraphs":["sg.a","sg.b"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_bundle_manifest_lm_max_seq(&dir), Some(512));
+        assert_eq!(
+            read_bundle_manifest_subgraphs(&dir).unwrap(),
+            vec!["sg.a".to_string(), "sg.b".to_string()]
+        );
+
+        // Out-of-bounds lm_max_seq is ignored cleanly.
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            r#"{"compile_options":{"lm_max_seq":32},"subgraphs":["sg.a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_bundle_manifest_lm_max_seq(&dir), None);
+
+        // Oversized manifest (> 64 KiB) rejected.
+        let oversized = format!(
+            "{{\"subgraphs\":[\"{}\"]}}",
+            "x".repeat(MAX_BUNDLE_MANIFEST_BYTES as usize + 16)
+        );
+        std::fs::write(dir.join("accel_bundle_manifest.json"), oversized).unwrap();
+        assert!(read_bundle_manifest_subgraphs(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

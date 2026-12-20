@@ -15,6 +15,10 @@ use voice_hal::{
     quant::{bf16_to_f32, f16_to_f32},
     CanonicalQ4Source, CanonicalQ8G32View, IsaTier, QuantDType, RepackCache,
 };
+use voice_nn::{
+    BiasedLinear, DepthwiseCausalConv1d, EmbeddingTable, FloatWeightView, LinearWeight,
+    Snake1dParams,
+};
 
 pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 pub const QTTS_VERSION: u32 = 1;
@@ -123,6 +127,11 @@ pub struct QttsMetadata {
 }
 
 impl QttsMetadata {
+    /// Open architecture string from metadata JSON (supports arbitrary future model families).
+    pub fn arch_str(&self) -> &str {
+        self.model_arch.as_str()
+    }
+
     /// Detect the typed model architecture family (`voxcpm15`, `prosody_lm`, or unknown/retired).
     pub fn arch(&self) -> ModelArch {
         ModelArch::from_arch_str(&self.model_arch)
@@ -216,8 +225,9 @@ impl QttsTensorEntry {
     }
 }
 
-/// Memory-mapped `.qtts` container supporting zero-copy inspection & online ISA repack.
-pub struct QttsContainer {
+/// Generalized memory-mapped `.qtts` (`QTTS0001` v1) weight package supporting zero-copy
+/// inspection, typed `voice-nn` loaders, and online ISA repack.
+pub struct WeightPackage {
     mmap: Mmap,
     pub version: u32,
     pub flags: u32,
@@ -229,7 +239,10 @@ pub struct QttsContainer {
     tensor_by_name: HashMap<String, usize>,
 }
 
-impl QttsContainer {
+/// Backward-compatible alias for [`WeightPackage`].
+pub type QttsContainer = WeightPackage;
+
+impl WeightPackage {
     /// Open a `.qtts` container from a cross-platform `ModelSource`.
     pub fn open(source: &ModelSource) -> Result<Self, TtsError> {
         let mmap = match source {
@@ -434,6 +447,11 @@ impl QttsContainer {
         })
     }
 
+    /// Open architecture string from package metadata (e.g. `"voxcpm15"`, `"prosody_lm"`, `"ming"`).
+    pub fn arch_str(&self) -> &str {
+        self.metadata.arch_str()
+    }
+
     pub fn arch(&self) -> ModelArch {
         self.metadata.arch()
     }
@@ -483,6 +501,116 @@ impl QttsContainer {
             TtsError::InvalidModel(format!(
                 "invalid Q8_0G32 payload for {name} (shape=[{n}, {k}], gs={gs}, bytes={})",
                 bytes.len()
+            ))
+        })
+    }
+
+    /// Borrow a raw floating-point (`F32` / `F16` / `BF16`) weight tensor directly from `mmap`.
+    pub fn load_float_weight(&self, name: &str) -> Result<FloatWeightView<'_>, TtsError> {
+        let (entry, bytes) = self
+            .tensor_bytes(name)
+            .ok_or_else(|| TtsError::InvalidModel(format!("missing float tensor: {name}")))?;
+        FloatWeightView::from_raw(
+            name,
+            entry.dtype,
+            bytes,
+            [
+                entry.shape[0] as usize,
+                entry.shape[1] as usize,
+                entry.shape[2] as usize,
+                entry.shape[3] as usize,
+            ],
+            entry.ndim as usize,
+        )
+    }
+
+    /// Resolve a 2D quantized linear projection weight (`Q4_0_G32` via `RepackCache` or zero-copy `Q8_0_G32`).
+    pub fn load_linear_weight<'a>(
+        &'a self,
+        repack: &'a RepackCache,
+        name: &str,
+    ) -> Result<LinearWeight<'a>, TtsError> {
+        let (entry, _) = self
+            .tensor_bytes(name)
+            .ok_or_else(|| TtsError::InvalidModel(format!("missing linear tensor: {name}")))?;
+        match entry.dtype {
+            QuantDType::Q4_0G32 => {
+                let view = repack.get(name).ok_or_else(|| {
+                    TtsError::InvalidModel(format!(
+                        "missing repacked Q4 tensor in RepackCache: {name}"
+                    ))
+                })?;
+                if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
+                    return Err(TtsError::InvalidModel(format!(
+                        "repacked dimensions differ for {name}"
+                    )));
+                }
+                Ok(LinearWeight::Q4(view))
+            }
+            QuantDType::Q8_0G32 => Ok(LinearWeight::Q8(self.tensor_q8_view(name)?)),
+            other => Err(TtsError::InvalidModel(format!(
+                "unsupported linear weight dtype {other:?} for {name}"
+            ))),
+        }
+    }
+
+    /// Load a quantized linear layer with mandatory bias (`{prefix}.weight` + `{prefix}.bias`).
+    pub fn load_biased_linear<'a>(
+        &'a self,
+        repack: &'a RepackCache,
+        prefix: &str,
+    ) -> Result<BiasedLinear<'a>, TtsError> {
+        let weight = self.load_linear_weight(repack, &format!("{prefix}.weight"))?;
+        let bias = self.tensor_f32_vec(&format!("{prefix}.bias"))?;
+        BiasedLinear::new(prefix, weight, bias)
+    }
+
+    /// Borrow a 2D token/discrete embedding table (`F16` or `Q8_0_G32`) with zero copies.
+    pub fn load_embedding(&self, name: &str) -> Result<EmbeddingTable<'_>, TtsError> {
+        let (entry, bytes) = self
+            .tensor_bytes(name)
+            .ok_or_else(|| TtsError::InvalidModel(format!("missing embedding tensor: {name}")))?;
+        if entry.ndim != 2 {
+            return Err(TtsError::InvalidModel(format!(
+                "embedding {name} must be 2D, got ndim={}",
+                entry.ndim
+            )));
+        }
+        let rows = entry.shape[0] as usize;
+        let dim = entry.shape[1] as usize;
+        if rows == 0 || dim == 0 {
+            return Err(TtsError::InvalidModel(format!(
+                "embedding {name} has empty shape [{rows}, {dim}]"
+            )));
+        }
+        match entry.dtype {
+            QuantDType::F16 => EmbeddingTable::from_f16_bytes(name, rows, dim, bytes),
+            QuantDType::Q8_0G32 => Ok(EmbeddingTable::from_q8(self.tensor_q8_view(name)?)),
+            other => Err(TtsError::InvalidModel(format!(
+                "unsupported embedding dtype {other:?} for {name}"
+            ))),
+        }
+    }
+
+    /// Load 1D Snake activation `alpha` parameters from `name`.
+    pub fn load_snake1d(&self, name: &str) -> Result<Snake1dParams, TtsError> {
+        let alpha = self.tensor_f32_vec(name)?;
+        Ok(Snake1dParams::from_alpha_default(alpha))
+    }
+
+    /// Load a depthwise causal 1D convolution (`{prefix}.weight` + `{prefix}.bias`).
+    pub fn load_depthwise_conv1d(
+        &self,
+        prefix: &str,
+        dilation: usize,
+    ) -> Result<DepthwiseCausalConv1d, TtsError> {
+        let w = self.load_float_weight(&format!("{prefix}.weight"))?;
+        let bias = self.tensor_f32_vec(&format!("{prefix}.bias"))?;
+        let bias_len = bias.len();
+        DepthwiseCausalConv1d::from_weight_view(w, bias, dilation).map_err(|_| {
+            TtsError::InvalidModel(format!(
+                "invalid depthwise conv at {prefix}: shape={:?} bias={bias_len}",
+                w.shape
             ))
         })
     }
@@ -1050,7 +1178,7 @@ pub struct QttsVerifiedIndex {
 }
 
 /// Minimal dependency-free RFC 6234 streaming SHA-256 hasher for QTTS integrity verification.
-pub(crate) struct Sha256 {
+pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -1069,7 +1197,7 @@ impl Sha256 {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             h: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -1118,7 +1246,7 @@ impl Sha256 {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    pub(crate) fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -1142,7 +1270,7 @@ impl Sha256 {
         }
     }
 
-    pub(crate) fn finalize(mut self) -> [u8; 32] {
+    pub fn finalize(mut self) -> [u8; 32] {
         let bits = self.total_bits;
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -1161,6 +1289,12 @@ impl Sha256 {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         out
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1561,5 +1695,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err_oor.contains("out of range"), "unexpected err: {err_oor}");
+    }
+
+    #[test]
+    fn weight_package_open_arch_str_and_nn_loaders() {
+        let model = parse(&fixture()).unwrap();
+        // Default arch_str is open string even when not a built-in ModelArch variant.
+        assert_eq!(model.arch_str(), "qwen3_tts");
+        assert_eq!(model.metadata.arch_str(), "qwen3_tts");
+
+        // Open custom model arch string round-trips through metadata.
+        let ming_meta: QttsMetadata = serde_json::from_str(
+            r#"{"model_arch":"ming_omni_v1","model_id":"ming","preset":"q4","sample_rate":24000,"frame_rate_hz":12.5}"#,
+        )
+        .unwrap();
+        assert_eq!(ming_meta.arch_str(), "ming_omni_v1");
+        assert_eq!(ming_meta.arch(), ModelArch::Unknown("ming_omni_v1".into()));
+
+        // Typed voice-nn zero-copy loaders work directly on WeightPackage.
+        let emb = model.load_embedding("head").expect("Q8 embedding view");
+        assert_eq!(emb.rows(), 1);
+        assert_eq!(emb.dim(), 32);
+
+        let dir = std::env::temp_dir().join(format!(
+            "voice_runtime_pkg_repack_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repack = model
+            .open_or_build_repack_cache(&dir, IsaTier::Scalar)
+            .expect("repack Q4");
+        let lin_q4 = model
+            .load_linear_weight(&repack, "proj")
+            .expect("Q4 linear weight");
+        assert!(matches!(lin_q4, LinearWeight::Q4(_)));
+        let lin_q8 = model
+            .load_linear_weight(&repack, "head")
+            .expect("Q8 linear weight");
+        assert!(matches!(lin_q8, LinearWeight::Q8(_)));
+        assert!(model.load_float_weight("missing").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

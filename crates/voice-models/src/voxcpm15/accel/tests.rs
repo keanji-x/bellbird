@@ -1,8 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use super::plugin::{LmSessionGate, LmSessionPermit};
 use super::*;
 use voice_hal::{ClusterRole, DeviceProfile, IsaFeatures, NpuCapability};
+use voice_runtime::accel::{
+    parse_android_staged_manifest, read_bundle_manifest_lm_max_seq,
+    read_bundle_manifest_subgraphs, recover_resident_if_needed, select_execution_profile,
+    AccelOffloadConfig, AccelPolicy, AccelTarget, ACCEL_STAGED_MANIFEST_FILENAME,
+};
 
 struct MockSolver {
     emit_nan: bool,

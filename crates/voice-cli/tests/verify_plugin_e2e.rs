@@ -10,11 +10,14 @@ use voice_hal::plugin_abi::{
     discover_plugin_candidates, AccelPluginLibrary, AccelSubgraphHandle,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool, NpuCapability};
-use voice_models::runtime::subgraph::{
-    recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
-    PatchDiffusionSolver, PatchSolveInput, PerfHint, PluginLocDiTSolver,
+use voice_models::voxcpm15::accel::{
+    PatchDiffusionSolver, PatchSolveInput, PluginLocDiTSolver,
 };
 use voice_models::voxcpm15::solve_cfm_euler_cfg;
+use voice_runtime::accel::{
+    recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
+    PerfHint,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

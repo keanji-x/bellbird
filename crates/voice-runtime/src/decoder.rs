@@ -1,12 +1,13 @@
 //! Stateful decoder boundary. A factory creates one session per utterance.
 //! Implementations must complete device work before returning owned mono PCM.
 //! No borrowed input or CPU pool may be retained after a call.
-use crate::voxcpm15::{AudioVaeDecoder, AudioVaeStreamState};
 use std::sync::Arc;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ClusterThreadPool;
 
-/// Stateful streaming decoder boundary (e.g. flattened time-major Vox latent vectors).
+use crate::profile::{Stage, StageTimer};
+
+/// Stateful streaming decoder boundary (e.g. flattened time-major latent vectors).
 /// Reset clears all causal history at a sentence boundary.
 pub trait StreamingDecoder<I: ?Sized>: Send {
     fn backend(&self) -> &'static str;
@@ -24,63 +25,25 @@ pub trait StreamingDecoder<I: ?Sized>: Send {
 pub type DecoderFactory<I> =
     Arc<dyn Fn() -> Result<Box<dyn StreamingDecoder<I>>, TtsError> + Send + Sync>;
 
-pub struct AudioVaeStage<'a> {
-    model: &'a AudioVaeDecoder<'a>,
-    state: AudioVaeStreamState,
-}
-
-impl<'a> AudioVaeStage<'a> {
-    pub fn new(model: &'a AudioVaeDecoder<'a>) -> Self {
-        Self {
-            model,
-            state: model.new_stream_state(),
-        }
-    }
-}
-
-impl StreamingDecoder<[f32]> for AudioVaeStage<'_> {
-    fn backend(&self) -> &'static str {
-        "cpu"
-    }
-    fn reset(&mut self) {
-        self.state.reset();
-    }
-    fn decode(
-        &mut self,
-        input: &[f32],
-        pool: &ClusterThreadPool,
-        cancel: &CancelToken,
-    ) -> Result<Vec<f32>, TtsError> {
-        let width = self.model.latent_dim;
-        if width == 0 || !input.len().is_multiple_of(width) {
-            return Err(TtsError::InvalidArgument(
-                "incomplete AudioVAE latent frame".into(),
-            ));
-        }
-        self.model
-            .decode_chunk_stateful(pool, &mut self.state, input, input.len() / width, cancel)
-    }
-}
-
 /// Validate the contract before passing a block to the resampler or sink.
-pub(crate) struct DecoderSession<'a, I: ?Sized> {
+pub struct DecoderSession<'a, I: ?Sized> {
     inner: Box<dyn StreamingDecoder<I> + 'a>,
     samples_per_frame: usize,
-    timer: super::profile::StageTimer,
+    timer: StageTimer,
 }
 
 impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
-    pub(crate) fn new(
+    pub fn new(
         factory: Option<&DecoderFactory<I>>,
         cpu: impl FnOnce() -> Box<dyn StreamingDecoder<I> + 'a>,
         samples_per_frame: usize,
-        stage: super::profile::Stage,
+        stage: Stage,
     ) -> Result<Self, TtsError> {
         let inner: Box<dyn StreamingDecoder<I> + 'a> = match factory {
             Some(create) => create()?,
             None => cpu(),
         };
-        let timer = super::profile::StageTimer::new(stage, inner.backend());
+        let timer = StageTimer::new(stage, inner.backend());
         Ok(Self {
             inner,
             samples_per_frame,
@@ -88,11 +51,11 @@ impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
         })
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.inner.reset();
     }
 
-    pub(crate) fn decode(
+    pub fn decode(
         &mut self,
         input: &I,
         frames: usize,
@@ -123,7 +86,6 @@ impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::profile::Stage;
     use voice_hal::ClusterRole;
 
     struct TestSession(f32);

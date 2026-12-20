@@ -184,6 +184,7 @@ dependencies = [
  "voice-contract",
  "voice-hal",
  "voice-models",
+ "voice-runtime",
  "voice-service",
 ]
 
@@ -217,6 +218,7 @@ dependencies = [
  "voice-contract",
  "voice-hal",
  "voice-nn",
+ "voice-runtime",
 ]
 
 [[package]]
@@ -236,7 +238,19 @@ dependencies = [
  "unicode-normalization",
  "voice-contract",
  "voice-hal",
- "voice-models",
+ "voice-nn",
+ "voice-runtime",
+]
+
+[[package]]
+name = "voice-runtime"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "serde",
+ "serde_json",
+ "voice-contract",
+ "voice-hal",
  "voice-nn",
 ]
 
@@ -250,6 +264,7 @@ dependencies = [
  "voice-hal",
  "voice-models",
  "voice-prosody",
+ "voice-runtime",
 ]
 
 [[package]]

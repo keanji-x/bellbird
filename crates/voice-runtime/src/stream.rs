@@ -1,6 +1,6 @@
-//! Admission, producer backpressure and pull-stream terminal state shared by both models.
-use super::buffering::{duration, BufferState, Buffering};
-use crate::PcmStream;
+//! Pull-mode PCM streams, admission, producer backpressure, and terminal state.
+use crate::buffering::{duration, BufferState, Buffering};
+use crate::observation::Observation;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -9,13 +9,51 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use voice_contract::{CancelToken, ChunkMeta, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 
-pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 64;
-/// Bound real inference workers across both pipelines before allocating their queues and pools.
+/// Pull-mode PCM stream returned by any Voice pipeline.
+pub trait PcmStream: Send {
+    fn observation(&self) -> Option<&Observation> {
+        None
+    }
+
+    /// Configure a queued stream before its first read. On-demand sources have no queue.
+    fn configure_buffering(&mut self, _: Buffering) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError>;
+}
+
+/// Metadata for one pulled PCM chunk from a batched multi-sentence stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchChunkMeta {
+    /// Number of valid PCM16 bytes written into caller's buffer (even, 2 bytes per sample).
+    pub bytes_written: u32,
+    /// Zero-based index into the caller-supplied sentence list for this chunk.
+    pub sentence_index: u32,
+    /// True if this chunk completes `sentence_index`.
+    pub sentence_done: bool,
+    /// True if this chunk completes the entire batch stream (or stream was cancelled cleanly).
+    pub is_final: bool,
+}
+
+/// Pull-mode multi-sentence PCM stream returned by batched pipelines (e.g. Hybrid B=4).
+///
+/// Guarantees a single `read_pcm_into` call never mixes audio from two different sentences.
+pub trait BatchPcmStream: Send {
+    /// Remaining playable wall time. Explicit fixed-width users omit this feedback.
+    fn report_runway(&mut self, _seconds: f64) {}
+
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<BatchChunkMeta>, TtsError>;
+}
+
+pub const STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Bound real inference workers across pipelines before allocating their queues and pools.
 /// Allow simultaneous system TTS and preview while cool. Existing streams survive a level change.
-pub(crate) struct WorkerPermit(&'static AtomicUsize);
+pub struct WorkerPermit(&'static AtomicUsize);
 
 impl WorkerPermit {
-    pub(crate) fn acquire_with_cap(
+    pub fn acquire_with_cap(
         status: &AtomicU8,
         max_concurrent: usize,
     ) -> Result<Self, TtsError> {
@@ -55,7 +93,7 @@ impl Drop for WorkerPermit {
     }
 }
 
-pub(crate) enum StreamItem {
+pub enum StreamItem {
     PcmBytes(Vec<u8>),
     Error(TtsError),
     Done,
@@ -63,7 +101,7 @@ pub(crate) enum StreamItem {
 
 /// Bytes ready inside Rust, including the partially consumed block. Android's
 /// playback position is unknown. Permit one oversized block on an empty queue.
-pub(crate) struct PcmBudget {
+pub struct PcmBudget {
     rate: NonZeroU32,
     state: std::sync::Mutex<BudgetState>,
     changed: std::sync::Condvar,
@@ -171,13 +209,13 @@ impl PcmBudget {
 }
 
 #[derive(Clone)]
-pub(crate) struct StreamSender {
+pub struct StreamSender {
     tx: SyncSender<StreamItem>,
     budget: Arc<PcmBudget>,
 }
 
 impl StreamSender {
-    pub(crate) fn new(tx: SyncSender<StreamItem>, output_hz: u32) -> Result<Self, TtsError> {
+    pub fn new(tx: SyncSender<StreamItem>, output_hz: u32) -> Result<Self, TtsError> {
         let rate = NonZeroU32::new(output_hz)
             .ok_or_else(|| TtsError::InvalidArgument("zero PCM output rate".into()))?;
         Ok(Self {
@@ -186,11 +224,11 @@ impl StreamSender {
         })
     }
 
-    pub(crate) fn budget(&self) -> Arc<PcmBudget> {
+    pub fn budget(&self) -> Arc<PcmBudget> {
         self.budget.clone()
     }
 
-    pub(crate) fn send(&self, item: StreamItem, cancel: &CancelToken) -> Result<(), TtsError> {
+    pub fn send(&self, item: StreamItem, cancel: &CancelToken) -> Result<(), TtsError> {
         let n = match &item {
             StreamItem::PcmBytes(bytes) => bytes.len(),
             _ => {
@@ -214,18 +252,21 @@ enum ReadState {
     Cancelled,
 }
 
-/// Shared pull protocol for both model workers. Only Done is a successful EOF.
-pub(crate) struct WorkerPcmStream {
+/// Shared pull protocol for background model workers. Only `StreamItem::Done` is a successful EOF.
+pub struct WorkerPcmStream {
     budget: Arc<PcmBudget>,
     rx: Option<Receiver<StreamItem>>,
     cancel: CancelToken,
     pending: Vec<u8>,
-    observation: Option<crate::observation::Observation>,
+    observation: Option<Observation>,
     pending_pos: usize,
     started: bool,
     state: ReadState,
     worker: Option<JoinHandle<()>>,
 }
+
+/// Alias for [`WorkerPcmStream`].
+pub type BackgroundPcmStream = WorkerPcmStream;
 
 impl Drop for WorkerPcmStream {
     fn drop(&mut self) {
@@ -241,7 +282,7 @@ impl Drop for WorkerPcmStream {
 }
 
 impl WorkerPcmStream {
-    pub(crate) fn new(
+    pub fn new(
         rx: Receiver<StreamItem>,
         cancel: CancelToken,
         worker: JoinHandle<()>,
@@ -260,7 +301,7 @@ impl WorkerPcmStream {
         }
     }
 
-    pub(crate) fn observed(mut self, obs: crate::observation::Observation) -> Self {
+    pub fn observed(mut self, obs: Observation) -> Self {
         self.observation = Some(obs);
         self
     }
@@ -290,7 +331,7 @@ impl WorkerPcmStream {
 }
 
 impl PcmStream for WorkerPcmStream {
-    fn observation(&self) -> Option<&crate::observation::Observation> {
+    fn observation(&self) -> Option<&Observation> {
         self.observation.as_ref()
     }
 
@@ -354,7 +395,7 @@ impl PcmStream for WorkerPcmStream {
     }
 }
 
-pub(crate) fn send_stream_item_cancellable(
+pub fn send_stream_item_cancellable(
     tx: &SyncSender<StreamItem>,
     mut item: StreamItem,
     cancel: &CancelToken,
@@ -382,6 +423,7 @@ pub(crate) fn send_stream_item_cancellable(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
     #[test]
     fn stream_rejects_zero_output_rate() {
         let (tx, _rx) = mpsc::sync_channel(1);
@@ -525,7 +567,7 @@ mod tests {
 
     #[test]
     fn only_delivered_block_edges_count_as_seams() {
-        let obs = crate::observation::Observation::default();
+        let obs = Observation::default();
         let mut stream = queued_stream(3, Buffering::immediate(), |tx, token| {
             for block in [vec![0, 0, 0, 64], vec![0, 0]] {
                 tx.send(StreamItem::PcmBytes(block), &token).unwrap();
@@ -541,7 +583,7 @@ mod tests {
 
     #[test]
     fn faulty_policy_returns_error_and_does_not_poison_the_reader() {
-        use crate::runtime::buffering::BackpressurePolicy;
+        use crate::buffering::BackpressurePolicy;
         struct Fault;
         impl BackpressurePolicy for Fault {
             fn should_wait(&self, _: BufferState) -> bool {
@@ -668,7 +710,7 @@ mod tests {
 
     #[test]
     fn watermark_waits_for_low_while_fixed_resumes_as_soon_as_it_fits() {
-        use crate::runtime::buffering::FixedBudget;
+        use crate::buffering::FixedBudget;
         check_watermarks(24_000);
         check_watermarks(44_100);
         check_watermarks(48_000);
@@ -681,7 +723,7 @@ mod tests {
     }
 
     fn check_watermarks(hz: u32) {
-        use crate::runtime::buffering::FixedBudget;
+        use crate::buffering::FixedBudget;
         let second = hz as usize * AUDIO_BYTES_PER_SAMPLE;
         for hysteresis in [true, false] {
             let b = Arc::new(PcmBudget::new(NonZeroU32::new(hz).unwrap()));

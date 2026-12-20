@@ -11,9 +11,9 @@ use voice_nn::{
     extract_trans_conv1d_tap_f16, DepthwiseCausalConv1d, FloatWeightView, Snake1dParams,
 };
 
-use crate::nn::{depthwise_conv_from_qtts, float_weight_from_qtts, snake1d_from_qtts};
-use crate::qtts_format::QttsContainer;
-use crate::runtime::VocoderPrecision;
+use voice_runtime::decoder::StreamingDecoder;
+use voice_runtime::package::QttsContainer;
+use voice_runtime::VocoderPrecision;
 
 use super::{VoxCpm15Dims, RESUNIT_DILATIONS};
 
@@ -68,7 +68,7 @@ pub(super) struct PointwiseConv1d<'a> {
 
 impl<'a> PointwiseConv1d<'a> {
     pub(super) fn load(container: &'a QttsContainer, prefix: &str, use_int8: bool) -> Result<Self, TtsError> {
-        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = container.load_float_weight(&format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if weight.ndim != 3 || weight.shape[2] != 1 || weight.shape[0] != bias.len() {
             return Err(TtsError::InvalidModel(format!(
@@ -235,7 +235,7 @@ impl<'a> CausalTransConv1d<'a> {
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         let taps_name = format!("{prefix}.weight_taps");
         if container.tensor_bytes(&taps_name).is_some() {
-            let taps_view = float_weight_from_qtts(container, &taps_name)?;
+            let taps_view = container.load_float_weight(&taps_name)?;
             if taps_view.ndim != 3
                 || taps_view.shape[0] != 2 * stride
                 || taps_view.shape[1] != bias.len()
@@ -269,7 +269,7 @@ impl<'a> CausalTransConv1d<'a> {
             });
         }
 
-        let weight = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
+        let weight = container.load_float_weight(&format!("{prefix}.weight"))?;
         if weight.ndim != 3 || weight.shape[1] != bias.len() || weight.shape[2] != 2 * stride {
             return Err(TtsError::InvalidModel(format!(
                 "invalid CausalTransConv1d at {prefix}: shape={:?} stride={stride} bias={}",
@@ -616,7 +616,7 @@ pub(super) struct FinalAudioConv1d {
 
 impl FinalAudioConv1d {
     pub(super) fn load(container: &QttsContainer, prefix: &str) -> Result<Self, TtsError> {
-        let w = float_weight_from_qtts(container, &format!("{prefix}.weight"))?;
+        let w = container.load_float_weight(&format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if w.ndim != 3 || w.shape[0] != 1 || bias.len() != 1 {
             return Err(TtsError::InvalidModel(format!(
@@ -791,7 +791,7 @@ impl<'a> AudioVaeDecoder<'a> {
     ) -> Result<Self, TtsError> {
         let use_int8 = precision.use_int8(has_arm_i8mm_w8a8());
         let root = "audio_vae.decoder.model";
-        let init_dw = depthwise_conv_from_qtts(container, &format!("{root}.0"), 1)?;
+        let init_dw = container.load_depthwise_conv1d(&format!("{root}.0"), 1)?;
         let init_pw = PointwiseConv1d::load(container, &format!("{root}.1"), use_int8)?;
 
         if init_dw.channels != dims.feat_dim
@@ -838,16 +838,16 @@ impl<'a> AudioVaeDecoder<'a> {
             } else {
                 None
             };
-            let act = snake1d_from_qtts(container, &format!("{bp}.0.alpha"))?;
+            let act = container.load_snake1d(&format!("{bp}.0.alpha"))?;
             let transconv =
                 CausalTransConv1d::load(container, &format!("{bp}.1"), stride, use_int8)?;
             let mut res_units = Vec::with_capacity(RESUNIT_DILATIONS.len());
             for (r_idx, &dil) in RESUNIT_DILATIONS.iter().enumerate() {
                 let rp = format!("{bp}.{}.block", 2 + r_idx);
                 res_units.push(VaeResidualUnit {
-                    act1: snake1d_from_qtts(container, &format!("{rp}.0.alpha"))?,
-                    dw_conv: depthwise_conv_from_qtts(container, &format!("{rp}.1"), dil)?,
-                    act2: snake1d_from_qtts(container, &format!("{rp}.2.alpha"))?,
+                    act1: container.load_snake1d(&format!("{rp}.0.alpha"))?,
+                    dw_conv: container.load_depthwise_conv1d(&format!("{rp}.1"), dil)?,
+                    act2: container.load_snake1d(&format!("{rp}.2.alpha"))?,
                     pw_conv: PointwiseConv1d::load(container, &format!("{rp}.3"), use_int8)?,
                 });
             }
@@ -876,7 +876,7 @@ impl<'a> AudioVaeDecoder<'a> {
         }
 
         let final_idx = 2 + dims.decoder_rates.len();
-        let final_act = snake1d_from_qtts(container, &format!("{root}.{final_idx}.alpha"))?;
+        let final_act = container.load_snake1d(&format!("{root}.{final_idx}.alpha"))?;
         let final_conv = FinalAudioConv1d::load(container, &format!("{root}.{}", final_idx + 1))?;
 
         if final_act.alpha.len() != channels || final_conv.c_in != channels {
@@ -1431,6 +1431,45 @@ impl StreamingResampler {
             self.reset();
         }
         out.into()
+    }
+}
+
+/// Stateful VoxCPM `AudioVAE` stage implementing `voice_runtime::decoder::StreamingDecoder`.
+pub struct AudioVaeStage<'a> {
+    model: &'a AudioVaeDecoder<'a>,
+    state: AudioVaeStreamState,
+}
+
+impl<'a> AudioVaeStage<'a> {
+    pub fn new(model: &'a AudioVaeDecoder<'a>) -> Self {
+        Self {
+            model,
+            state: model.new_stream_state(),
+        }
+    }
+}
+
+impl StreamingDecoder<[f32]> for AudioVaeStage<'_> {
+    fn backend(&self) -> &'static str {
+        "cpu"
+    }
+    fn reset(&mut self) {
+        self.state.reset();
+    }
+    fn decode(
+        &mut self,
+        input: &[f32],
+        pool: &ClusterThreadPool,
+        cancel: &CancelToken,
+    ) -> Result<Vec<f32>, TtsError> {
+        let width = self.model.latent_dim;
+        if width == 0 || !input.len().is_multiple_of(width) {
+            return Err(TtsError::InvalidArgument(
+                "incomplete AudioVAE latent frame".into(),
+            ));
+        }
+        self.model
+            .decode_chunk_stateful(pool, &mut self.state, input, input.len() / width, cancel)
     }
 }
 

@@ -4,7 +4,7 @@ use voice_contract::ThermalLevel;
 use voice_hal::{pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, DeviceProfile};
 
 /// Maximum worker threads permitted for a thermal state (and optional ADPF hot headroom signal).
-pub(crate) fn thermal_max_threads(level: ThermalLevel, hot: bool) -> usize {
+pub fn thermal_max_threads(level: ThermalLevel, hot: bool) -> usize {
     if hot || level >= ThermalLevel::Severe {
         2
     } else if level == ThermalLevel::Moderate {
@@ -43,7 +43,7 @@ pub fn select_thermal_threads(profile: &DeviceProfile, thermal: ThermalLevel) ->
 
 /// A cooler pool can replace the frame computation without discarding the current KV cache.
 /// The original pool remains idle until the sentence/batch ends or pressure subsides.
-pub(crate) fn frame_pool<'p>(
+pub fn frame_pool<'p>(
     original: &'p ClusterThreadPool,
     limited: &'p mut Option<ClusterThreadPool>,
     status: Option<&AtomicU8>,
@@ -75,7 +75,7 @@ pub(crate) fn frame_pool<'p>(
 }
 
 /// Re-evaluate both role and budget for every chunk, including chunks after takeover.
-pub(crate) fn refresh_vocoder_pool(
+pub fn refresh_vocoder_pool(
     pool: &mut ClusterThreadPool,
     profile: &DeviceProfile,
     level: ThermalLevel,

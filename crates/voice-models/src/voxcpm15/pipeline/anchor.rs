@@ -12,10 +12,11 @@ use super::super::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmVoicePrompt,
     VOXCPM2_REF_PREFIX_MAX_PATCHES,
 };
-use crate::observation;
-use crate::qtts_format::QttsContainer;
+use voice_runtime::accel::PerfHint;
+use voice_runtime::diagnostics;
+use voice_runtime::observation;
+use voice_runtime::package::QttsContainer;
 use crate::ref_audio::preprocess_reference_pcm16;
-use crate::runtime::subgraph::PerfHint;
 use crate::voice_store::AnchorOrigin;
 
 pub(super) const CANONICAL_BUILTIN_ANCHOR_TEXT: &str =
@@ -191,7 +192,7 @@ pub(super) fn try_reencode_anchor_waveform(
     ) {
         Ok(pair) => pair,
         Err(err) => {
-            crate::diagnostics::log(|| {
+            diagnostics::log(|| {
                 format!("stage=anchor_reencode_skip reason=preprocess err={err}")
             });
             return Ok(None);
@@ -201,7 +202,7 @@ pub(super) fn try_reencode_anchor_waveform(
     let encoder = match AudioVaeEncoder::load(container, dims) {
         Ok(enc) => enc,
         Err(err) => {
-            crate::diagnostics::log(|| {
+            diagnostics::log(|| {
                 format!("stage=anchor_reencode_skip reason=load_encoder err={err}")
             });
             return Ok(None);
@@ -213,7 +214,7 @@ pub(super) fn try_reencode_anchor_waveform(
         Ok(patches) => patches,
         Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
         Err(err) => {
-            crate::diagnostics::log(|| {
+            diagnostics::log(|| {
                 format!("stage=anchor_reencode_skip reason=encode err={err}")
             });
             return Ok(None);
@@ -345,7 +346,7 @@ where
             Ok(pcm) => Some(pcm),
             Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
             Err(err) => {
-                crate::diagnostics::log(|| {
+                diagnostics::log(|| {
                     format!("stage=cold_anchor_decode_skip attempt={attempt} seed={seed} err={err}")
                 });
                 last_invalid_detail = format!("attempt={attempt} seed={seed} decode_err={err}");
@@ -355,7 +356,7 @@ where
 
         if let Some(pcm) = pcm_opt {
             let health = assess_anchor_waveform_health(&pcm);
-            crate::diagnostics::log(|| {
+            diagnostics::log(|| {
                 format!(
                     "stage=cold_anchor_health attempt={attempt} seed={seed} patches={} rms={:.4} peak={:.4} clips={} jump={:.4} healthy={}",
                     ref_patches.len(),
@@ -370,7 +371,7 @@ where
                 if is_v2 && use_encoder {
                     match reencode_fn(&pcm)? {
                         Some(reencoded) => {
-                            crate::diagnostics::log(|| {
+                            diagnostics::log(|| {
                                 format!(
                                     "stage=cold_anchor_reencoded raw_patches={} enc_patches={}",
                                     ref_patches.len(),

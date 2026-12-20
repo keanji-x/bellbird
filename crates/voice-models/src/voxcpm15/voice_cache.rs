@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use voice_hal::quant::{f16_from_f32_finite, f16_to_f32};
 
-use crate::qtts_format::crc32_ieee;
+use voice_runtime::package::crc32_ieee;
 use crate::ref_audio::MIN_REF_PATCHES;
 use crate::voice_store::format_digest_hex;
 

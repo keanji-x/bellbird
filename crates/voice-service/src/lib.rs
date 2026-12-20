@@ -18,12 +18,13 @@ use voice_hal::DeviceProfile;
 #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
 use voice_models::mock::MockPipeline;
 #[cfg(feature = "kleidiai-backend")]
-use voice_models::qtts_format::{ModelArch, QttsContainer};
+use voice_runtime::package::{ModelArch, QttsContainer};
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
-use voice_models::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
+use voice_models::VoicePipeline;
+use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
 pub struct StreamHandle {

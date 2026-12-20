@@ -10,7 +10,7 @@ pub struct BufferState {
     pub paused: bool,
 }
 
-pub(crate) fn duration(bytes: usize, rate: std::num::NonZeroU32) -> Duration {
+pub fn duration(bytes: usize, rate: std::num::NonZeroU32) -> Duration {
     let samples = bytes / AUDIO_BYTES_PER_SAMPLE;
     let rate = rate.get() as usize;
     Duration::new(
@@ -83,7 +83,7 @@ impl Buffering {
     /// Default low-latency streaming buffer (System TTS & AIDL B=1): zero startup gate so TTFA is
     /// unaffected, paired with a 10 s pre-synthesis runway (~480 KB PCM16 @ 24 kHz) to absorb
     /// mid-paragraph thermal or scheduler jitter without stalling playback.
-    pub(crate) fn immediate() -> Self {
+    pub fn immediate() -> Self {
         Self {
             startup: Duration::ZERO,
             capacity: Duration::from_secs(10),

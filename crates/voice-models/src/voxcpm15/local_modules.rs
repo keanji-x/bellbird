@@ -9,8 +9,8 @@ use voice_nn::{
     SPLITMIX64_GAMMA,
 };
 
-use crate::nn::{biased_linear_from_qtts, linear_weight_from_qtts};
-use crate::qtts_format::QttsContainer;
+use voice_runtime::observation::{self, Op, Probe};
+use voice_runtime::package::QttsContainer;
 
 use super::backbone::{MiniCpmBackbone, MiniCpmScratch};
 use super::VoxCpm15Dims;
@@ -42,8 +42,8 @@ impl<'a> FsqLayer<'a> {
         scale: f32,
     ) -> Result<Self, TtsError> {
         Ok(Self {
-            in_proj: biased_linear_from_qtts(container, repack, "fsq_layer.in_proj")?,
-            out_proj: biased_linear_from_qtts(container, repack, "fsq_layer.out_proj")?,
+            in_proj: container.load_biased_linear(repack, "fsq_layer.in_proj")?,
+            out_proj: container.load_biased_linear(repack, "fsq_layer.out_proj")?,
             scale,
         })
     }
@@ -84,8 +84,8 @@ pub(super) struct StopPredictor<'a> {
 impl<'a> StopPredictor<'a> {
     pub(super) fn load(container: &'a QttsContainer, repack: &'a RepackCache) -> Result<Self, TtsError> {
         Ok(Self {
-            stop_proj: biased_linear_from_qtts(container, repack, "stop_proj")?,
-            stop_head: linear_weight_from_qtts(container, repack, "stop_head.weight")?,
+            stop_proj: container.load_biased_linear(repack, "stop_proj")?,
+            stop_head: container.load_linear_weight(repack, "stop_head.weight")?,
         })
     }
 
@@ -150,7 +150,7 @@ impl<'a> VoxCpmLocEnc<'a> {
         }
         Ok(Self {
             special_token,
-            in_proj: biased_linear_from_qtts(container, repack, "feat_encoder.in_proj")?,
+            in_proj: container.load_biased_linear(repack, "feat_encoder.in_proj")?,
             encoder: MiniCpmBackbone::load(
                 container,
                 repack,
@@ -164,7 +164,7 @@ impl<'a> VoxCpmLocEnc<'a> {
                 true,
                 dims,
             )?,
-            enc_to_lm_proj: biased_linear_from_qtts(container, repack, "enc_to_lm_proj")?,
+            enc_to_lm_proj: container.load_biased_linear(repack, "enc_to_lm_proj")?,
             patch_size: dims.patch_size,
             feat_dim: dims.feat_dim,
         })
@@ -420,7 +420,7 @@ where
 
         if !(use_cfg_zero_star && step <= zero_init_steps) {
             step_guard(&mut || {
-                let probe = crate::observation::Probe::start(crate::observation::Op::Dit);
+                let probe = Probe::start(Op::Dit);
                 eval_velocity(t, dt, out_patches, vel_active).inspect_err(|err| probe.record_error(err))?;
                 // Verify output integrity BEFORE checking post-call cancellation so a faulty
                 // plugin returning NaN/unwritten sentinel during concurrent cancel still poisons!
@@ -446,7 +446,7 @@ where
                         1.0f32
                     };
                     if !st_star.is_finite() {
-                        crate::observation::record(|s| s.latent_bad += 1);
+                        observation::record(|s| s.latent_bad += 1);
                         return Err(TtsError::Internal(
                             "CFM CFG-Zero* produced non-finite scale".into(),
                         ));
@@ -460,7 +460,7 @@ where
                 }
                 if !out_patches.iter().all(|v| v.is_finite()) {
                     let bad = out_patches.iter().filter(|v| !v.is_finite()).count();
-                    crate::observation::record(|s| s.latent_bad += bad as u64);
+                    observation::record(|s| s.latent_bad += bad as u64);
                     return Err(TtsError::Internal(
                         "CFM Euler update produced non-finite patch state".into(),
                     ));
@@ -493,8 +493,8 @@ impl<'a> TimestepMlp<'a> {
         prefix: &str,
     ) -> Result<Self, TtsError> {
         Ok(Self {
-            linear_1: biased_linear_from_qtts(container, repack, &format!("{prefix}.linear_1"))?,
-            linear_2: biased_linear_from_qtts(container, repack, &format!("{prefix}.linear_2"))?,
+            linear_1: container.load_biased_linear(repack, &format!("{prefix}.linear_1"))?,
+            linear_2: container.load_biased_linear(repack, &format!("{prefix}.linear_2"))?,
         })
     }
 
@@ -536,9 +536,9 @@ impl<'a> VoxCpmLocDiT<'a> {
         backend: &KleidiCpuBackend,
     ) -> Result<Self, TtsError> {
         let p = "feat_decoder.estimator";
-        let in_proj = biased_linear_from_qtts(container, repack, &format!("{p}.in_proj"))?;
-        let cond_proj = biased_linear_from_qtts(container, repack, &format!("{p}.cond_proj"))?;
-        let out_proj = biased_linear_from_qtts(container, repack, &format!("{p}.out_proj"))?;
+        let in_proj = container.load_biased_linear(repack, &format!("{p}.in_proj"))?;
+        let cond_proj = container.load_biased_linear(repack, &format!("{p}.cond_proj"))?;
+        let out_proj = container.load_biased_linear(repack, &format!("{p}.out_proj"))?;
         let time_mlp = TimestepMlp::load(container, repack, &format!("{p}.time_mlp"))?;
         let delta_time_mlp = TimestepMlp::load(container, repack, &format!("{p}.delta_time_mlp"))?;
         let decoder = MiniCpmBackbone::load(

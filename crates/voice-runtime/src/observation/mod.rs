@@ -3,7 +3,7 @@
 mod breadcrumb;
 #[cfg(unix)]
 pub use breadcrumb::install;
-pub(crate) use breadcrumb::{enter, Phase};
+pub use breadcrumb::{enter, Guard, Phase};
 use std::{
     cell::{Cell, RefCell},
     sync::{Arc, Mutex},
@@ -13,13 +13,13 @@ use std::{
 macro_rules! operators {
     ($($op:ident=$id:literal, $name:literal, $phase:ident;)*) => {
         #[derive(Clone,Copy,Debug,PartialEq)]
-        pub(crate) enum Op { $($op,)* }
+        pub enum Op { $($op,)* }
         impl Op {
-            const ALL:&'static [Self]=&[$(Self::$op,)*];
-            fn id(self)->u16 {match self {$(Self::$op=>$id,)*}}
-            fn name(self)->&'static str {match self {$(Self::$op=>$name,)*}}
-            pub(crate) fn phase(self)->Phase {match self {$(Self::$op=>Phase::$phase,)*}}
-            pub(crate) fn find(name:&str)->Option<Self> { Self::ALL.iter().copied().find(|op|op.name()==name) }
+            pub const ALL:&'static [Self]=&[$(Self::$op,)*];
+            pub fn id(self)->u16 {match self {$(Self::$op=>$id,)*}}
+            pub fn name(self)->&'static str {match self {$(Self::$op=>$name,)*}}
+            pub fn phase(self)->Phase {match self {$(Self::$op=>Phase::$phase,)*}}
+            pub fn find(name:&str)->Option<Self> { Self::ALL.iter().copied().find(|op|op.name()==name) }
         }
     }
 }
@@ -33,7 +33,7 @@ operators! {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Backend {
+pub enum Backend {
     #[default]
     Missing,
     Htp,
@@ -49,8 +49,8 @@ struct Identity {
     open_failed: bool,
 }
 #[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Catalog([Identity; Op::ALL.len()]);
-pub(crate) static LATEST: Mutex<Catalog> = Mutex::new(Catalog(
+pub struct Catalog([Identity; Op::ALL.len()]);
+pub static LATEST: Mutex<Catalog> = Mutex::new(Catalog(
     [Identity {
         backend: Backend::Missing,
         sdk: None,
@@ -71,14 +71,14 @@ fn sdk(raw: &str) -> Option<(u16, u16)> {
         .then_some(version)
 }
 impl Catalog {
-    pub(crate) fn manifest(&mut self, root: &serde_json::Value) {
+    pub fn manifest(&mut self, root: &serde_json::Value) {
         for &op in Op::ALL {
             self.0[op as usize].sdk = root["subgraphs"][op.name()]["qnn_sdk_version"]
                 .as_str()
                 .and_then(sdk);
         }
     }
-    pub(crate) fn opened(&mut self, op: Op, ok: bool, qnn: bool) {
+    pub fn opened(&mut self, op: Op, ok: bool, qnn: bool) {
         self.0[op as usize].backend = if !ok {
             Backend::Failed
         } else if qnn {
@@ -89,25 +89,25 @@ impl Catalog {
         self.0[op as usize].open_failed |= !ok;
         self.publish();
     }
-    pub(crate) fn cpu(&mut self, ops: &[Op]) {
+    pub fn cpu(&mut self, ops: &[Op]) {
         for &op in ops {
             self.0[op as usize].backend = Backend::Cpu;
         }
     }
-    pub(crate) fn publish(self) {
+    pub fn publish(self) {
         *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = self;
     }
 }
 
 #[derive(Default, Clone, Copy)]
-struct Metric {
-    calls: u64,
-    ns: u64,
-    peak: f32,
-    power: f64,
-    n: u64,
-    bad: u64,
-    failed: bool,
+pub struct Metric {
+    pub calls: u64,
+    pub ns: u64,
+    pub peak: f32,
+    pub power: f64,
+    pub n: u64,
+    pub bad: u64,
+    pub failed: bool,
 }
 impl Metric {
     // Independent lanes let LLVM vectorize the common finite case. Fall back
@@ -158,9 +158,9 @@ impl Metric {
 }
 
 #[derive(Default)]
-pub(crate) struct Facts {
+pub struct Facts {
     pub catalog: Catalog,
-    metrics: [Metric; Op::ALL.len()],
+    pub metrics: [Metric; Op::ALL.len()],
     pub anchor_ms: f64,
     pub prefill: f64,
     pub lm: f64,
@@ -282,7 +282,7 @@ impl Facts {
 #[derive(Default, Clone)]
 pub struct Observation(Arc<Mutex<Facts>>);
 impl Observation {
-    pub(crate) fn update<R>(&self, f: impl FnOnce(&mut Facts) -> R) -> R {
+    pub fn update<R>(&self, f: impl FnOnce(&mut Facts) -> R) -> R {
         f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
     pub fn encode(&self, out: &mut [f64]) -> usize {
@@ -295,7 +295,7 @@ impl Observation {
         }
         .encode(out)
     }
-    pub(crate) fn attach(&self) -> Scope {
+    pub fn attach(&self) -> Scope {
         Scope(CURRENT.replace(Some(self.clone())))
     }
 }
@@ -303,8 +303,8 @@ thread_local! {
     static CURRENT:RefCell<Option<Observation>>=const{RefCell::new(None)};
     static CHECK:Cell<bool>=const{Cell::new(false)};
 }
-pub(crate) struct CheckScope(bool);
-pub(crate) fn public_check() -> CheckScope {
+pub struct CheckScope(bool);
+pub fn public_check() -> CheckScope {
     CheckScope(CHECK.replace(true))
 }
 impl Drop for CheckScope {
@@ -312,16 +312,16 @@ impl Drop for CheckScope {
         CHECK.set(self.0);
     }
 }
-pub(crate) fn checking() -> bool {
+pub fn checking() -> bool {
     CHECK.get()
 }
-pub(crate) struct Scope(Option<Observation>);
+pub struct Scope(Option<Observation>);
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.set(self.0.take());
     }
 }
-pub(crate) fn record(f: impl FnOnce(&mut Facts)) {
+pub fn record(f: impl FnOnce(&mut Facts)) {
     CURRENT.with_borrow(|s| {
         if let Some(obs) = s {
             obs.update(f)
@@ -329,7 +329,7 @@ pub(crate) fn record(f: impl FnOnce(&mut Facts)) {
     });
 }
 
-pub(crate) struct Probe(Op, Instant);
+pub struct Probe(Op, Instant);
 impl Probe {
     pub fn start(op: Op) -> Self {
         Self(op, Instant::now())
@@ -414,64 +414,6 @@ mod tests {
         assert_eq!(c.0[0].sdk, Some((2, 48)));
         assert_eq!(c.0[1].sdk, Some((2, 42)));
         assert_eq!(c.0[2].sdk, None);
-    }
-    #[test]
-    fn cancellation_does_not_poison_cpu_probes() {
-        use voice_contract::{CancelToken, TtsError};
-        let obs = Observation::default();
-        let _scope = obs.attach();
-        obs.update(|s| s.catalog.cpu(&[Op::Enc, Op::Dit]));
-        Probe::start(Op::Enc).record_error(&TtsError::Cancelled);
-        let result = crate::voxcpm15::solve_cfm_euler_cfg(
-            1,
-            1,
-            &[0.],
-            1,
-            2.,
-            false,
-            &mut [0.; 2],
-            &mut [0.],
-            &CancelToken::new(),
-            |_, _, _, _| Err(TtsError::Cancelled),
-        );
-        assert!(matches!(result, Err(TtsError::Cancelled)));
-        obs.update(|s| {
-            for op in [Op::Enc, Op::Dit] {
-                let m = s.metrics[op as usize];
-                assert!(!m.failed);
-                assert_eq!(m.calls, 0);
-            }
-        });
-        Probe::start(Op::Enc).record_error(&TtsError::Internal("fault".into()));
-        obs.update(|s| assert!(s.metrics[Op::Enc as usize].failed));
-    }
-
-    #[test]
-    fn distinguish_velocity_failure_from_euler_overflow() {
-        for (velocity, graph, latent) in [(f32::NAN, 1, 0), (f32::MAX, 0, 1)] {
-            let obs = Observation::default();
-            let _scope = obs.attach();
-            let result = crate::voxcpm15::solve_cfm_euler_cfg(
-                1,
-                1,
-                &[0.],
-                1,
-                2.,
-                false,
-                &mut [0.; 2],
-                &mut [0.],
-                &voice_contract::CancelToken::new(),
-                |_, _, _, out| {
-                    out.copy_from_slice(&[velocity, 0.]);
-                    Ok(())
-                },
-            );
-            assert!(result.is_err());
-            obs.update(|s| {
-                assert_eq!(s.metrics[Op::Dit as usize].bad, graph);
-                assert_eq!(s.latent_bad, latent);
-            });
-        }
     }
 
     #[test]

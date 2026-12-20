@@ -31,7 +31,7 @@ fn env_profile_enabled() -> bool {
     })
 }
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     #[cfg(target_os = "android")]
     if android::enabled() {
         return true;
@@ -39,7 +39,7 @@ pub(crate) fn enabled() -> bool {
     env_profile_enabled()
 }
 
-pub(crate) fn log(make: impl FnOnce() -> String) {
+pub fn log(make: impl FnOnce() -> String) {
     if env_profile_enabled() {
         eprintln!("{}", make());
     } else {

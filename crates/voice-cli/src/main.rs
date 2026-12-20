@@ -22,17 +22,16 @@ use voice_contract::{
 use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
 use voice_hal::dsp::SonicTimeScaler;
 use voice_hal::{has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::qtts_format::{ModelArch, QttsContainer};
-use voice_models::runtime::buffering::{Buffering, FixedBudget};
-use voice_models::runtime::subgraph::{
-    resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PerfHint,
-};
-use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
 use voice_models::text_frontend::split_sentences;
+use voice_models::voxcpm15::accel::resolve_voxcpm_htp_bundle;
 use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 use voice_models::VoicePipeline;
+use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
+use voice_runtime::buffering::{Buffering, FixedBudget};
+use voice_runtime::package::{ModelArch, QttsContainer};
+use voice_runtime::{ModelLoadConfig, VocoderPrecision};
 
 const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
 
@@ -347,7 +346,7 @@ fn run_inspect_qtts(args: &[String]) {
         );
     }
     if let Some(v) = &container.vocab {
-        let pruned = (container.flags & voice_models::qtts_format::QTTS_FLAG_VOCAB_PRUNED) != 0;
+        let pruned = (container.flags & voice_runtime::package::QTTS_FLAG_VOCAB_PRUNED) != 0;
         println!(
             "  {} Vocab: {} / {} tokens ({:.1}% kept), tokenizer_json={} bytes",
             if pruned { "Pruned" } else { "Full" },
@@ -751,7 +750,7 @@ fn run_stress(args: &[String]) {
                 &repack,
                 profile.isa_tier,
                 &shared,
-                &voice_models::runtime::subgraph::VoxCpmHtpBundle::cpu_only(),
+                &voice_models::voxcpm15::accel::VoxCpmHtpBundle::cpu_only(),
                 parse_vocoder_precision_flag(args).unwrap_or(VocoderPrecision::Auto),
             )
             .expect("load VoxCpm15Engine");
@@ -1094,7 +1093,7 @@ fn parse_vox2_batch_config(args: &[String]) -> Result<(usize, AccelOffloadConfig
 
 fn plan_vox2_batch_execution(
     requested_batch: usize,
-    exec_profile: voice_models::runtime::subgraph::ExecutionProfile,
+    exec_profile: voice_runtime::accel::ExecutionProfile,
     lock_voice: bool,
     has_loc_dit_b4: bool,
     has_loc_enc_b4: bool,
@@ -1635,7 +1634,7 @@ mod probe_device_tests {
     #[test]
     fn unified_accel_cli_flags_and_legacy_shim_validation() {
         use super::parse_accel_offload_config;
-        use voice_models::runtime::subgraph::{AccelPolicy, PerfHint};
+        use voice_runtime::accel::{AccelPolicy, PerfHint};
 
         // 1. Unified flags parse cleanly
         let c1 = parse_accel_offload_config(
@@ -1713,7 +1712,7 @@ mod probe_device_tests {
 
     #[test]
     fn vox2_full_accel_batch_requires_both_b4_graphs() {
-        use voice_models::runtime::subgraph::{AccelTarget, ExecutionProfile};
+        use voice_runtime::accel::{AccelTarget, ExecutionProfile};
 
         let profile = ExecutionProfile::FullAccel(AccelTarget::from_tag("qnn:v79").unwrap());
         for (dit, enc, expected) in [(true, true, 4), (true, false, 1), (false, true, 1)] {
@@ -1731,9 +1730,7 @@ mod probe_device_tests {
             plan_vox2_batch_execution,
         };
         use voice_hal::IsaTier;
-        use voice_models::runtime::subgraph::{
-            AccelPolicy, AccelTarget, ExecutionProfile, PerfHint,
-        };
+        use voice_runtime::accel::{AccelPolicy, AccelTarget, ExecutionProfile, PerfHint};
 
         // 1. Explicit B>1 (or default B=4) + Full-Accel LM MUST fail before model load
         for bad in [
