@@ -19,16 +19,17 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 ## 下载与安装
 
 <!-- support:start -->
-支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
+支持具备原生 W4A16 的高通骁龙旗舰芯片（v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
-1. **安装 Android 主程序。** [下载 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
-2. **按芯片安装一个模型包。**
+1. **安装 1 个高通多架构主程序 APK。** [下载 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
+2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** 支持 [国内站 ModelScope](https://modelscope.cn/models/KeanjiX/bellbird)、[国际站 Hugging Face](https://huggingface.co/xiejiann/bellbird) 或本地文件夹导入。
 
-| 芯片 | 机型记录 | 模型包 |
-|---|---|---|
-| 骁龙 8 Gen 3 | 🟡 联想 TB710FU | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk) |
-| 骁龙 8 至尊版 | 🟢 小米 15 | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk) |
-| 骁龙 8 Elite Gen 5 |  | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk) |
+| 芯片 | 架构 | 机型记录 | 模型获取 |
+|---|---|---|---|
+| 骁龙 8 Elite Gen 5 | `v81` |  | 应用内直下 .bbpack |
+| 骁龙 8 至尊版 | `v79` | 🟢 小米 15 | 应用内直下 .bbpack |
+| 骁龙 8 Gen 3 | `v75` | 🟡 联想 TB710FU | 应用内直下 .bbpack |
+| 骁龙 8 Gen 2 | `v73` |  | 应用内直下 .bbpack |
 
 🟢 项目实测　🟡 社区反馈　·　当前版本待验证
 <!-- support:end -->

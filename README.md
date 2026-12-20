@@ -19,16 +19,17 @@ Bellbird is an open-source text-to-speech engine for Android with 100% offline i
 ## Download and install
 
 <!-- support:start -->
-Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
+Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
-1. **Install the Android app.** [Download 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
-2. **Install one model pack for your chipset.**
+1. **Install 1 Qualcomm multi-arch Core APK.** [Download 44.5 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk)
+2. **Open Bellbird and download `.bbpack` in-app.** Choose [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird), [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird), or Local Folder.
 
-| Chipset | Device history | Model pack |
-|---|---|---|
-| Snapdragon 8 Gen 3 | 🟡 Lenovo TB710FU | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk) |
-| Snapdragon 8 Elite | 🟢 Xiaomi 15 | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk) |
-| Snapdragon 8 Elite Gen 5 |  | [↓ 1.62 GB](https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk) |
+| Chipset | Arch | Device history | Model delivery |
+|---|---|---|---|
+| Snapdragon 8 Elite Gen 5 | `v81` |  | In-app .bbpack |
+| Snapdragon 8 Elite | `v79` | 🟢 Xiaomi 15 | In-app .bbpack |
+| Snapdragon 8 Gen 3 | `v75` | 🟡 Lenovo TB710FU | In-app .bbpack |
+| Snapdragon 8 Gen 2 | `v73` |  | In-app .bbpack |
 
 🟢 Project test · 🟡 Community report · Current build awaiting device tests
 <!-- support:end -->

@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="按手机型号或芯片下载 Bellbird 主程序和模型包。"
+      content="按手机型号或芯片下载 Bellbird 主程序，并在应用内选源直下 .bbpack 模型。"
     />
     <meta property="og:site_name" content="Bellbird" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Bellbird · 安装指南" />
     <meta
       property="og:description"
-      content="按手机型号或芯片三步匹配 Bellbird 离线 AI 听书安装包（VoxCPM2 2.0B · 48 kHz 端侧 NPU）。"
+      content="三步完成 Bellbird 离线 AI 听书安装：1 个高通通用主程序 APK，打开应用选源直下 .bbpack 模型。"
     />
     <meta
       property="og:url"
@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 安装指南</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=8" />
+    <link rel="stylesheet" href="download.css?v=9" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -138,29 +138,57 @@
         <div class="step-head">
           <h2>
             <span class="number">02</span
-            ><span id="install-title">安装主程序和模型包</span>
+            ><span id="install-title">安装主程序并下载模型</span>
           </h2>
         </div>
         <p id="waiting" aria-live="polite">选择型号后即可下载。</p>
+        <div id="guidance" hidden role="status" aria-live="polite">
+          <p id="guidance-title" class="guidance-title"></p>
+          <p id="guidance-body" class="guidance-body"></p>
+          <p id="guidance-scope" class="guidance-scope"></p>
+          <div id="guidance-actions" class="guidance-actions"></div>
+        </div>
         <div id="matched" hidden>
           <details id="upgrade">
             <summary>升级前须知</summary>
             <p>
               <span id="warning"
-                >覆盖安装后可能无法直接降级。请配套使用以下两个安装包。</span
+                >覆盖安装后可能无法直接降级。安装主程序后请在应用内下载对应模型。</span
               >
               <a id="notes">查看版本说明 ↗</a>
             </p>
           </details>
           <div class="row">
-            <div><b>先装主程序</b></div>
+            <div>
+              <b id="coreLabel">下载 Bellbird 主程序（1 个 APK）</b>
+              <small id="coreMeta"></small>
+            </div>
             <a class="btn btn--primary" id="core"></a>
           </div>
-          <div class="row">
-            <div><b>再装模型包</b><small id="modelName"></small></div>
-            <a class="btn btn--primary" id="pack"></a>
+          <div class="bbpack-guide">
+            <p class="bbpack-title" id="bbpackTitle">打开应用，选源直下模型</p>
+            <p class="bbpack-desc" id="bbpackDesc">
+              打开 Bellbird，在全屏模型页选择<strong>国内站 ModelScope</strong>、<strong>国际站 Hugging Face</strong>或<strong>本地文件夹</strong>，自动校验并导入对应的 <code>.bbpack</code> 模型包。
+            </p>
+            <p class="mirror-links">
+              <span id="mirrorLabel">离线手动下载：</span>
+              <a
+                id="mirror-cn"
+                href="https://modelscope.cn/models/KeanjiX/bellbird"
+                target="_blank"
+                rel="noopener"
+                >ModelScope ↗</a
+              >
+              <span aria-hidden="true">·</span>
+              <a
+                id="mirror-intl"
+                href="https://huggingface.co/xiejiann/bellbird"
+                target="_blank"
+                rel="noopener"
+                >Hugging Face ↗</a
+              >
+            </p>
           </div>
-          <p class="tip">模型包没有桌面图标，安装后打开 Bellbird 即可。</p>
         </div>
       </section>
       <section>
@@ -172,7 +200,7 @@
         </div>
         <p class="steps">
           <strong>在 Bellbird 里</strong
-          >，点「设为手机朗读引擎」，将首选引擎设为 Bellbird。
+          >，下载一个模型并设为手机首选文字转语音引擎。
         </p>
         <p class="steps">
           <strong>在阅读器里</strong>，打开一本书，选择「系统朗读」或「系统
@@ -180,8 +208,8 @@
         </p>
       </section>
     </main>
-    <script src="releases.js?v=4"></script>
-    <script src="download.js?v=12"></script>
+    <script src="releases.js?v=5"></script>
+    <script src="download.js?v=13"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

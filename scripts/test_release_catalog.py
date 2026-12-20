@@ -5,6 +5,7 @@ import pytest
 from release_catalog import (
     GUIDE,
     MANIFEST,
+    MIRRORS,
     catalog,
     derive_version_code_from_tag,
     max_published_core_version_code,
@@ -29,8 +30,9 @@ def test_preview_only(manifest):
     public, channels = catalog(manifest)
     assert "stable" not in channels
     assert public["assets"]["core_qcom"]["version"] == manifest["preview"]["core_qcom"]["tag"]
+    assert public["mirrors"] == MIRRORS
     docs = render_notes(manifest, public, channels)
-    assert "v0.2.2" not in docs and "model-v1" not in docs
+    assert "v0.2.2" not in docs and "model-v1" not in docs and "model-v4-rc.1" not in docs
     assert "Archived" not in docs["detect-v0.2.0"]["name"]
     assert "稳定版" not in docs[manifest["preview"]["core_qcom"]["tag"]]["body"]
     for choice in ("archive", "stable"):
@@ -48,19 +50,19 @@ def test_routes(manifest, choice):
         text = table(public, lang)
         assert text.count(GUIDE) == 1
         assert text.count(selected["core_qcom"]["downloadUrl"]) == 1
+        assert MIRRORS["cn"] in text and MIRRORS["intl"] in text
         for key, chip in public["chips"].items():
             label = chip["nameZh" if lang == "zh" else "name"]
             rows = [line for line in text.splitlines() if line.startswith(f"| {label} |")]
-            model = selected.get("model_" + key)
-            if not model:
-                assert not chip["model"] and not rows
+            if not chip["core"]:
+                assert chip["unsupported"] and not rows
                 continue
             row, = rows
-            assert model["downloadUrl"] in row
-            assert f"{model['bytes'] / 1e9:.2f} GB" in row
-        assert ("rc.1" in text) == (choice == "preview")
+            assert f"`{key}`" in row
+            assert ".bbpack" in row
+        assert "ModelPack" not in text
         assert "issues/17" not in text
-        assert text.count(".apk)") == len(selected) - int("detect" in selected)
+        assert text.count(".apk)") == 1
 
 
 def test_duplicate_route(manifest):
@@ -70,18 +72,31 @@ def test_duplicate_route(manifest):
 
 
 @pytest.mark.parametrize("field,value", [
-    ("tag", "model-v4-rc1"), ("bytes", True), ("sha256", "bad"),
-    ("file", "bellbird-model-v1-sd8gen3-v75.apk"),
+    ("tag", "v0.2.2-rc.1"),
+    ("tag", "model-v4-rc.1"),
+    ("bytes", True),
+    ("sha256", "bad"),
+    ("file", "bellbird-v0.2.2-other.apk"),
 ])
 def test_bad_asset(manifest, field, value):
-    manifest["stable"]["model_v79"][field] = value
+    manifest["stable"]["core_qcom"][field] = value
     with pytest.raises(ValueError):
         catalog(manifest)
 
 
-def test_cross_target(manifest):
-    manifest["stable"]["model_v79"] = manifest["stable"]["model_v75"]
-    with pytest.raises(ValueError, match="Mismatched"):
+@pytest.mark.parametrize("channel_name,preview", [("stable", False), ("preview", True)])
+def test_legacy_model_pack_assets_rejected(manifest, channel_name, preview):
+    manifest[channel_name]["model_v79"] = {
+        "tag": "model-v4-rc.1" if preview else "model-v1",
+        "file": (
+            "bellbird-model-v4-rc.1-sd8elite-v79.apk"
+            if preview
+            else "bellbird-model-v1-sd8elite-v79.apk"
+        ),
+        "bytes": 1621551193,
+        "sha256": "a" * 64,
+    }
+    with pytest.raises(ValueError, match="Legacy|unexpected"):
         catalog(manifest)
 
 
@@ -97,17 +112,23 @@ def test_channel_isolation(manifest):
     public, channels = catalog(manifest)
     docs = render_notes(manifest, public, channels)
     chip = public["chips"]["v81"]
-    assert chip["core"] == "core_qcom" and chip["model"] == "model_v81"
-    assert len(docs) == 5
+    assert chip["core"] == "core_qcom" and chip["supported"] and not chip["unsupported"]
+    assert len(docs) == 3  # v0.2.2, detect-v0.2.0, v0.3.0-rc.2
     for tag, doc in docs.items():
         text = doc["body"]
         if tag.startswith("detect-"):
             assert "qcom-arm64.apk" not in text
             continue
         testing = "-rc." in tag
-        matching, other = (channels["preview"], channels["stable"]) if testing else (channels["stable"], channels["preview"])
+        matching, other = (
+            (channels["preview"], channels["stable"])
+            if testing
+            else (channels["stable"], channels["preview"])
+        )
         assert matching["core_qcom"]["downloadUrl"] in text
         assert all(a["downloadUrl"] not in text for a in other.values())
+        assert MIRRORS["cn"] in text and MIRRORS["intl"] in text
+        assert "ModelPack" not in text
         assert ("待真机验证" in text) == testing
         assert ("TB710FU" in text) != testing
         assert "issues/17" not in text
@@ -126,9 +147,9 @@ def test_no_preview(manifest):
     manifest["downloads"] = "stable"
     manifest["notes"] = {k: v for k, v in manifest["notes"].items() if "-rc." not in k}
     public, channels = catalog(manifest)
-    assert not public["chips"]["v81"]["model"]
-    assert len(render_notes(manifest, public, channels)) == 3
-    assert "rc.1" not in table(public, "en")
+    assert public["chips"]["v73"]["core"] == "core_qcom"
+    assert len(render_notes(manifest, public, channels)) == 2
+    assert "rc.2" not in table(public, "en")
 
 
 def test_refresh_rejects_wrong_channel(manifest):
@@ -139,12 +160,18 @@ def test_refresh_rejects_wrong_channel(manifest):
 
 
 def test_active_channel_does_not_rewrite_partial_history(manifest):
-    asset = manifest["stable"]["model_v75"]
-    release = dict(tag_name=asset["tag"], draft=False, prerelease=False,
-                   assets=[dict(name=a["file"], state="uploaded")
-                           for k, a in manifest["stable"].items() if k.startswith("model_")])
+    asset = manifest["stable"]["core_qcom"]
+    release = dict(
+        tag_name=asset["tag"],
+        draft=False,
+        prerelease=False,
+        assets=[
+            dict(name=asset["file"], state="uploaded"),
+            dict(name="bellbird-extra.apk", state="uploaded"),
+        ],
+    )
     with pytest.raises(ValueError, match="Partial release"):
-        refresh({"model_v75": asset}, False, {asset["tag"]: release})
+        refresh({"core_qcom": asset}, False, {asset["tag"]: release})
 
 
 def test_phone_mapping(manifest):
@@ -157,34 +184,50 @@ def test_phone_mapping(manifest):
         catalog(manifest)
 
 
-def test_frozen_history_keeps_download_without_regenerating_notes(manifest):
+def test_frozen_history_is_rejected(manifest):
     manifest["frozen"] = ["model-v1"]
-    del manifest["notes"]["model-v1"]
     public, channels = catalog(manifest)
-    docs = render_notes(manifest, public, channels)
-    assert "model-v1" not in docs
-    assert channels["stable"]["model_v79"]["downloadUrl"] in docs["v0.2.2"]["body"]
+    with pytest.raises(ValueError, match="no longer supported"):
+        render_notes(manifest, public, channels)
 
 
 def test_verified_device_is_explicit(manifest):
-    public, channels = catalog(manifest)
+    public, _ = catalog(manifest)
     for lang, phone in [("en", "Xiaomi 15"), ("zh", "小米 15")]:
         rows = [line for line in table(public, lang).splitlines() if line.startswith("|")]
-        assert [r.split("|")[2].strip() for r in rows if "🟢" in r] == ["🟢 " + phone]
-        device = next(r for r in rows if "Gen 3" in r).split("|")[2].strip()
+        assert [r.split("|")[3].strip() for r in rows if "🟢" in r] == ["🟢 " + phone]
+        device = next(r for r in rows if "Gen 3" in r).split("|")[3].strip()
         assert device == ("🟡 Lenovo TB710FU" if lang == "en" else "🟡 联想 TB710FU")
-        assert not next(r for r in rows if "Gen 5" in r).split("|")[2].strip()
+        assert not next(r for r in rows if "Gen 5" in r).split("|")[3].strip()
+        assert not next(r for r in rows if "Gen 2" in r).split("|")[3].strip()
     del manifest["devices"][0]["device"]
     assert not catalog(manifest)[0]["chips"]["v79"]["verifiedDevice"]
 
 
-def test_unsupported_is_not_downloadable(manifest):
+def test_supported_and_unsupported_reasons(manifest):
     public, _ = catalog(manifest)
-    for key in ("v69", "v73", "mt6991"):
+    for key in ("v81", "v79", "v75", "v73"):
         chip = public["chips"][key]
-        assert chip["unsupported"] and not any(chip[k] for k in ("core", "model"))
+        assert chip["supported"] and not chip["unsupported"]
+        assert chip["core"] == "core_qcom"
+        assert chip["unsupportedReason"] == ""
+    assert public["chips"]["v69"]["unsupported"]
+    assert public["chips"]["v69"]["core"] is None
+    assert public["chips"]["v69"]["unsupportedReason"] == "v69_no_w4a16"
+    assert public["chips"]["mt6991"]["unsupported"]
+    assert public["chips"]["mt6991"]["core"] is None
+    assert public["chips"]["mt6991"]["unsupportedReason"] == "mediatek_npu_closed"
+
+    # Marking a verified device entry unsupported fails device record validation.
     manifest["devices"][0]["unsupported"] = True
-    with pytest.raises(ValueError, match="Unsupported"):
+    with pytest.raises(ValueError, match="Invalid device record"):
+        catalog(manifest)
+    manifest["devices"][0]["unsupported"] = False
+
+    # Marking a phone-mapped flagship without a device record unsupported fails phone routing.
+    sm8850 = next(row for row in manifest["devices"] if row["soc"] == "sm8850")
+    sm8850["unsupported"] = True
+    with pytest.raises(ValueError, match="Invalid phone route"):
         catalog(manifest)
 
 
@@ -419,7 +462,6 @@ def test_validate_models_catalog_enforces_client_parser_parity(manifest, tmp_pat
     write_pair(json.dumps(big_doc))
     with pytest.raises(ValueError, match="out of allowed range"):
         validate_models_catalog(manifest, site_models, asset_models)
-
 
 
 @pytest.mark.parametrize("value", [True, 1, "true"])

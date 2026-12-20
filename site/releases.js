@@ -14,45 +14,6 @@ const RELEASES = {
       "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/SHA256SUMS.txt",
       "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.2"
     },
-    "model_v79": {
-      "id": "model_v79",
-      "kind": "model",
-      "status": "available",
-      "version": "model-v4-rc.1",
-      "fileName": "bellbird-model-v4-rc.1-sd8elite-v79.apk",
-      "bytes": 1621551193,
-      "size": "1.62 GB",
-      "sha256": "a208be629df67c0e6a887ecd1c46e6002e17eedfd88f28876986635ca1257423",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8elite-v79.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
-    },
-    "model_v81": {
-      "id": "model_v81",
-      "kind": "model",
-      "status": "available",
-      "version": "model-v4-rc.1",
-      "fileName": "bellbird-model-v4-rc.1-sd8eliteg5-v81.apk",
-      "bytes": 1623087193,
-      "size": "1.62 GB",
-      "sha256": "9dd9ec630a3a9df8966e24484e98ad3586cee61fdde59492027212304304c28a",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8eliteg5-v81.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
-    },
-    "model_v75": {
-      "id": "model_v75",
-      "kind": "model",
-      "status": "available",
-      "version": "model-v4-rc.1",
-      "fileName": "bellbird-model-v4-rc.1-sd8gen3-v75.apk",
-      "bytes": 1622505561,
-      "size": "1.62 GB",
-      "sha256": "edc25bb4143e99baa09b1b0c2bb5ede56f9b861c5a553130e02e5e6cae946aa0",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/bellbird-model-v4-rc.1-sd8gen3-v75.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/model-v4-rc.1/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/model-v4-rc.1"
-    },
     "detect": {
       "id": "detect",
       "kind": "detect",
@@ -67,6 +28,11 @@ const RELEASES = {
       "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0"
     }
   },
+  "mirrors": {
+    "cn": "https://modelscope.cn/models/KeanjiX/bellbird",
+    "intl": "https://huggingface.co/xiejiann/bellbird",
+    "pages": "https://keanji-x.github.io/bellbird/models.json"
+  },
   "chips": {
     "v79": {
       "name": "Snapdragon 8 Elite",
@@ -75,8 +41,9 @@ const RELEASES = {
         "SM8750"
       ],
       "core": "core_qcom",
-      "model": "model_v79",
+      "supported": true,
       "unsupported": false,
+      "unsupportedReason": "",
       "verifiedDevice": true,
       "record": {
         "zh": "小米 15",
@@ -92,8 +59,9 @@ const RELEASES = {
         "SM8650Q"
       ],
       "core": "core_qcom",
-      "model": "model_v75",
+      "supported": true,
       "unsupported": false,
+      "unsupportedReason": "",
       "verifiedDevice": false,
       "record": {
         "zh": "联想 TB710FU",
@@ -108,8 +76,26 @@ const RELEASES = {
         "SM8850"
       ],
       "core": "core_qcom",
-      "model": "model_v81",
+      "supported": true,
       "unsupported": false,
+      "unsupportedReason": "",
+      "verifiedDevice": false,
+      "record": {
+        "zh": "",
+        "en": ""
+      },
+      "communityReport": false
+    },
+    "v73": {
+      "name": "Snapdragon 8 Gen 2",
+      "nameZh": "骁龙 8 Gen 2",
+      "models": [
+        "SM8550"
+      ],
+      "core": "core_qcom",
+      "supported": true,
+      "unsupported": false,
+      "unsupportedReason": "",
       "verifiedDevice": false,
       "record": {
         "zh": "",
@@ -124,24 +110,9 @@ const RELEASES = {
         "MT6991"
       ],
       "core": null,
-      "model": null,
+      "supported": false,
       "unsupported": true,
-      "verifiedDevice": false,
-      "record": {
-        "zh": "",
-        "en": ""
-      },
-      "communityReport": false
-    },
-    "v73": {
-      "name": "Snapdragon 8 Gen 2",
-      "nameZh": "骁龙 8 Gen 2",
-      "models": [
-        "SM8550"
-      ],
-      "core": null,
-      "model": null,
-      "unsupported": true,
+      "unsupportedReason": "mediatek_npu_closed",
       "verifiedDevice": false,
       "record": {
         "zh": "",
@@ -157,8 +128,9 @@ const RELEASES = {
         "SM8450"
       ],
       "core": null,
-      "model": null,
+      "supported": false,
       "unsupported": true,
+      "unsupportedReason": "v69_no_w4a16",
       "verifiedDevice": false,
       "record": {
         "zh": "",
@@ -168,8 +140,8 @@ const RELEASES = {
     }
   },
   "scope": {
-    "zh": "支持下表芯片，从骁龙 8 Gen 3（小米 14）起。更早型号暂不支持。",
-    "en": "Support starts with Snapdragon 8 Gen 3 (Xiaomi 14). Earlier chips are unsupported."
+    "zh": "支持具备原生 W4A16 的高通骁龙旗舰芯片（v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。",
+    "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
   },
   "phones": {
     "小米": {

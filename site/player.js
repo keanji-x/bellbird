@@ -1001,8 +1001,7 @@ if (en) {
   }
   const guideBottom = $("#guide-bottom");
   if (guideBottom) {
-    guideBottom.textContent =
-      "Not sure which APK to pick? Find your phone ↗";
+    guideBottom.textContent = "Check phone compatibility & download ↗";
     guideBottom.href = "download.html?lang=en";
   }
   $("#slogan").innerHTML = "Give every <br>book a voice.";
@@ -1016,9 +1015,14 @@ if (en) {
   $("#after").textContent = "Listen to your own books ↗";
   $("#install").textContent = "Device support";
   $("#download p").textContent =
-    "Android · ARM64 · VoxCPM2 2.0B (48 kHz) On-Device NPU";
-  $("#download ol").innerHTML =
-    "<li>Install Core first, then the matching model pack. The pack has no launcher icon.</li><li>Choose Bellbird as your preferred Android text-to-speech engine.</li><li>Choose system narration in your reader.</li>";
+    "Android · ARM64 · Qualcomm Snapdragon NPU (W4A16: v73 / v75 / v79 / v81)";
+  $("#download ol").replaceChildren(
+    ...[
+      "Download and install 1 Bellbird Core APK.",
+      "Open Bellbird and download .bbpack in-app (ModelScope CN / Hugging Face Global / Local Folder).",
+      "Set Bellbird as your preferred Android TTS engine and choose system TTS in your reader.",
+    ].map((text) => Object.assign(document.createElement("li"), { textContent: text })),
+  );
   $("#download small").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
   $("#download .primary").textContent = "Find your phone ↗";
@@ -1218,11 +1222,17 @@ if (RELEASES.unverified) {
   key.append(en ? "Current build awaiting device tests" : "当前版本待验证");
 }
 if (en) {
-  const labels = ["Chipset", "Device history", "Model pack"];
+  const labels = ["Chipset", "Device history", "Install"];
   support.querySelectorAll("th").forEach((th, i) => (th.textContent = labels[i]));
 }
-for (const [id, chip] of Object.entries(RELEASES.chips)) {
-  if (!chip.model) continue;
+const chipRank = (id) => {
+  const m = /^v(\d+)$/.exec(id);
+  return m ? Number(m[1]) : 0;
+};
+for (const [id, chip] of Object.entries(RELEASES.chips).sort(
+  (a, b) => chipRank(b[0]) - chipRank(a[0]),
+)) {
+  if (!chip.core) continue;
   const row = support.tBodies[0].insertRow();
   row.insertCell().textContent = en ? chip.name : chip.nameZh;
   const record = row.insertCell();
