@@ -1001,7 +1001,7 @@ if (en) {
   }
   const guideBottom = $("#guide-bottom");
   if (guideBottom) {
-    guideBottom.textContent = "Check phone compatibility & download ↗";
+    guideBottom.textContent = "Supported chipsets & install guide ↗";
     guideBottom.href = "download.html?lang=en";
   }
   $("#slogan").innerHTML = "Give every <br>book a voice.";
@@ -1025,7 +1025,7 @@ if (en) {
   );
   $("#sample-origin").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
-  $("#download .primary").textContent = "Find your phone ↗";
+  $("#download .primary").textContent = "Installation guide ↗";
   $("#download .primary").href = "download.html?lang=en";
   const secondaryLink = $("#download .secondary-link");
   if (secondaryLink) secondaryLink.textContent = "Browse all GitHub Releases ↗";

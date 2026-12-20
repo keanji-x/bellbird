@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="按手机型号或芯片下载 Bellbird 主程序，并在应用内选源直下 .bbpack 模型。"
+      content="下载 1 个 Bellbird 高通通用主程序 APK，查看支持芯片并在应用内选源直下 .bbpack 模型。"
     />
     <meta property="og:site_name" content="Bellbird" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Bellbird · 安装指南" />
     <meta
       property="og:description"
-      content="三步完成 Bellbird 离线 AI 听书安装：1 个高通通用主程序 APK，打开应用选源直下 .bbpack 模型。"
+      content="三步完成 Bellbird 离线 AI 听书安装：1 个高通通用主程序 APK，打开应用自动识别芯片并直下 .bbpack 模型。"
     />
     <meta
       property="og:url"
@@ -25,7 +25,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <title>Bellbird · 安装指南</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="download.css?v=9" />
+    <link rel="stylesheet" href="download.css?v=11" />
   </head>
   <body class="download-page">
     <div class="bg-backdrop" aria-hidden="true"></div>
@@ -88,120 +88,122 @@
 
     <main class="dl-main">
       <h1>安装 Bellbird</h1>
+
+      <aside id="guidance" hidden role="status" aria-live="polite">
+        <p id="guidance-title" class="guidance-title"></p>
+        <p id="guidance-body" class="guidance-body"></p>
+        <p id="guidance-scope" class="guidance-scope"></p>
+        <div id="guidance-actions" class="guidance-actions"></div>
+      </aside>
+
       <section>
-        <svg aria-hidden="true" width="0" height="0" style="position: absolute">
-          <symbol id="soc" viewBox="0 0 24 24">
-            <rect x="5" y="5" width="14" height="14" rx="3" />
-            <rect x="9" y="9" width="6" height="6" rx="1" />
-            <path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3" />
-          </symbol>
-        </svg>
         <div class="step-head">
           <h2>
             <span class="number">01</span
-            ><label for="chip" id="prompt">选择手机型号</label>
+            ><span id="step1-title">下载主程序并确认支持芯片</span>
           </h2>
-          <button id="switch" type="button">按芯片选</button>
         </div>
-        <div class="pick">
-          <img id="phone" alt="" width="23" height="23" hidden />
-          <svg id="silicon" hidden aria-hidden="true"><use href="#soc" /></svg>
-          <svg id="glass" aria-hidden="true" viewBox="0 0 24 24">
-            <circle cx="10" cy="10" r="6.5" />
-            <path d="m15 15 6 6" />
-          </svg>
-          <input
-            id="chip"
-            type="text"
-            role="combobox"
-            aria-expanded="false"
-            aria-controls="results"
-            aria-autocomplete="list"
-            placeholder="搜索品牌、型号或芯片"
-            autocomplete="off"
-            spellcheck="false"
-          />
-          <button id="reset" aria-label="清空选择" hidden>×</button>
+
+        <div class="row">
+          <div class="row-text">
+            <b id="coreLabel">Bellbird 高通通用主程序（1 个 APK）</b>
+            <small id="coreMeta"></small>
+          </div>
+          <a class="btn btn--disabled" id="core" aria-disabled="true"></a>
         </div>
-        <div id="brands" aria-label="按品牌筛选"></div>
-        <div role="listbox" id="results" aria-label="匹配结果" hidden></div>
-        <p id="none" hidden role="status">
-          没找到对应型号。请核对完整名称，或按芯片选择。
-        </p>
-        <p id="match" hidden role="status">
-          <svg aria-hidden="true"><use href="#soc" /></svg
-          ><span id="chipName"></span>
-        </p>
-        <p id="variants" hidden></p>
+
+        <p class="model-status-note" id="modelStatusNote" hidden></p>
+
+        <details id="upgrade">
+          <summary>升级前须知</summary>
+          <p>
+            <span id="warning"
+              >覆盖安装后可能无法直接降级。安装主程序后请在应用内下载对应模型。</span
+            >
+            <a id="notes" target="_blank" rel="noopener">查看版本说明 ↗</a>
+          </p>
+        </details>
+
+        <div class="chip-block">
+          <table class="chip-table" id="chip-table">
+            <thead>
+              <tr>
+                <th id="th-chip">芯片</th>
+                <th id="th-arch">架构</th>
+                <th id="th-record">实测记录</th>
+                <th id="th-model">模型状态</th>
+              </tr>
+            </thead>
+            <tbody id="chip-rows"></tbody>
+          </table>
+          <p class="boundary-note" id="boundary-note">
+            仅支持具备原生 W4A16 的高通骁龙旗舰芯片（骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。天玑等非高通芯片规划后续走 Vulkan GPU。
+          </p>
+          <p class="chip-legend" id="chip-legend">
+            <span class="record-project">项目实测</span>
+            <span class="record-community">社区反馈</span>
+          </p>
+          <p class="inline-help">
+            <span id="help-prefix">不确定本机芯片？</span>
+            <a
+              id="detect-link"
+              href="https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0"
+              target="_blank"
+              rel="noopener"
+              >下载 Bellbird-Detect.apk</a
+            >
+            <span aria-hidden="true">·</span>
+            <a
+              id="issue-link"
+              href="https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml"
+              target="_blank"
+              rel="noopener"
+              >提交设备硬件报告 ↗</a
+            >
+          </p>
+        </div>
       </section>
+
       <section>
         <div class="step-head">
           <h2>
             <span class="number">02</span
-            ><span id="install-title">安装主程序并下载模型</span>
+            ><span id="step2-title">打开应用，选源直下 .bbpack 模型</span>
           </h2>
         </div>
-        <p id="waiting" aria-live="polite">选择型号后即可下载。</p>
-        <div id="guidance" hidden role="status" aria-live="polite">
-          <p id="guidance-title" class="guidance-title"></p>
-          <p id="guidance-body" class="guidance-body"></p>
-          <p id="guidance-scope" class="guidance-scope"></p>
-          <div id="guidance-actions" class="guidance-actions"></div>
-        </div>
-        <div id="matched" hidden>
-          <details id="upgrade">
-            <summary>升级前须知</summary>
-            <p>
-              <span id="warning"
-                >覆盖安装后可能无法直接降级。安装主程序后请在应用内下载对应模型。</span
-              >
-              <a id="notes">查看版本说明 ↗</a>
-            </p>
-          </details>
-          <div class="row">
-            <div>
-              <b id="coreLabel">下载 Bellbird 主程序（1 个 APK）</b>
-              <small id="coreMeta"></small>
-            </div>
-            <a class="btn btn--primary" id="core"></a>
-          </div>
-          <div class="bbpack-guide">
-            <p class="bbpack-title" id="bbpackTitle">打开应用，选源直下模型</p>
-            <p class="model-status-note" id="modelStatusNote" hidden></p>
-            <p class="bbpack-desc" id="bbpackDesc">
-              打开 Bellbird，在全屏模型页选择<strong>国内站 ModelScope</strong>、<strong>国际站 Hugging Face</strong> 或<strong>本地文件夹</strong>，自动校验并导入对应的 <code>.bbpack</code> 模型包。
-            </p>
-            <p class="mirror-links">
-              <span id="mirrorLabel">离线手动下载：</span>
-              <a
-                id="mirror-cn"
-                href="https://modelscope.cn/models/KeanjiX/bellbird"
-                target="_blank"
-                rel="noopener"
-                >ModelScope ↗</a
-              >
-              <span aria-hidden="true">·</span>
-              <a
-                id="mirror-intl"
-                href="https://huggingface.co/xiejiann/bellbird"
-                target="_blank"
-                rel="noopener"
-                >Hugging Face ↗</a
-              >
-            </p>
-          </div>
-        </div>
+        <p class="bbpack-desc" id="bbpackDesc">
+          应用会自动识别本机芯片，在全屏模型页选择<strong>国内站 ModelScope</strong>、<strong>国际站 Hugging Face</strong> 或<strong>本地文件夹</strong>，下载并校验对应的 <code>.bbpack</code> 模型包。
+        </p>
+        <p class="mirror-links">
+          <span id="mirrorLabel">离线手动下载：</span>
+          <a
+            id="mirror-cn"
+            href="https://modelscope.cn/models/KeanjiX/bellbird"
+            target="_blank"
+            rel="noopener"
+            >ModelScope ↗</a
+          >
+          <span aria-hidden="true">·</span>
+          <a
+            id="mirror-intl"
+            href="https://huggingface.co/xiejiann/bellbird"
+            target="_blank"
+            rel="noopener"
+            >Hugging Face ↗</a
+          >
+        </p>
       </section>
+
       <section>
         <div class="step-head">
           <h2>
             <span class="number">03</span
-            ><span id="listen-title">开始听书</span>
+            ><span id="step3-title">开始听书</span>
           </h2>
         </div>
         <p class="steps">
           <strong>在 Bellbird 里</strong
-          >，下载一个模型并设为手机首选文字转语音引擎。
+          >，完成模型下载后将 Bellbird 设为手机首选文字转语音引擎。
         </p>
         <p class="steps">
           <strong>在阅读器里</strong>，打开一本书，选择「系统朗读」或「系统
@@ -209,8 +211,9 @@
         </p>
       </section>
     </main>
-    <script src="releases.js?v=5"></script>
-    <script src="download.js?v=13"></script>
+
+    <script src="releases.js?v=6"></script>
+    <script src="download.js?v=15"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

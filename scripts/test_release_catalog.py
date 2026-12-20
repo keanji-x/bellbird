@@ -319,14 +319,19 @@ def test_active_channel_does_not_rewrite_partial_history(manifest):
         refresh({"core_qcom": asset}, False, {asset["tag"]: release})
 
 
-def test_phone_mapping(manifest):
+def test_chip_table_without_phones(manifest):
     public, _ = catalog(manifest)
-    assert public["phones"]["小米"]["devices"][1]["arch"] == "v79"
-    assert [d["arch"] for d in public["phones"]["REDMI"]["devices"]] == ["v75", "v79"]
+    assert "phones" not in public
+    assert set(public["chips"]) == {"v81", "v79", "v75", "v73", "v69", "mt6991"}
     assert "previewUrl" not in public["chips"]["v79"]
-    manifest["devices"] = [r for r in manifest["devices"] if r["soc"] != "sm8850"]
-    with pytest.raises(ValueError):
-        catalog(manifest)
+    for lang in ("zh", "en"):
+        text = table(public, lang)
+        assert "| `v81` |" in text
+        assert "| `v79` |" in text
+        assert "| `v75` |" in text
+        assert "| `v73` |" in text
+        assert "`v69`" not in text.split("\n\n", 1)[1]
+        assert "`mt6991`" not in text.split("\n\n", 1)[1]
 
 
 def test_frozen_history_is_rejected(manifest):
@@ -369,11 +374,12 @@ def test_supported_and_unsupported_reasons(manifest):
         catalog(manifest)
     manifest["devices"][0]["unsupported"] = False
 
-    # Marking a phone-mapped flagship without a device record unsupported fails phone routing.
+    # Marking a flagship without a device record unsupported omits it from Core-supported chips.
     sm8850 = next(row for row in manifest["devices"] if row["soc"] == "sm8850")
     sm8850["unsupported"] = True
-    with pytest.raises(ValueError, match="Invalid phone route"):
-        catalog(manifest)
+    updated_public, _ = catalog(manifest)
+    assert updated_public["chips"]["v81"]["unsupported"]
+    assert updated_public["chips"]["v81"]["core"] is None
 
 
 def test_derive_version_code_from_tag_monotonic_and_bounded():

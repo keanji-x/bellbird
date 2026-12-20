@@ -426,30 +426,6 @@ def channel(assets, preview):
     return packages
 
 
-def phone_choices(brands, routes, chips):
-    """Resolve phone names through registered SoCs, never infer from model numbers."""
-    result = {}
-    for brand, group in brands.items():
-        icon = group["icon"]
-        if not re.fullmatch(r"[a-z0-9-]+\.(png|ico|svg)", icon) or not (ROOT / "site/icons" / icon).is_file():
-            raise ValueError(f"Invalid icon for {brand}")
-        devices = []
-        seen = set()
-        for row in group["devices"]:
-            arch = routes.get(row["soc"])
-            if not arch or chips[arch]["unsupported"]:
-                raise ValueError(f"Invalid phone route for {brand} {row['model']}")
-            if row["model"] in seen or not row["source"].startswith("https://"):
-                raise ValueError(f"Duplicate phone or missing source for {brand}")
-            seen.add(row["model"])
-            if chips[arch]["core"]:
-                device = {k: v for k, v in row.items() if k not in ("source", "soc")}
-                devices.append(dict(device, arch=arch))
-        if devices:
-            result[brand] = dict(group, devices=devices)
-    return result
-
-
 def _published_model_arches(models_doc: dict | None, core_vc: int) -> set[str]:
     """Return arch keys (e.g. 'v79') that have at least one published downloadable .bbpack target."""
     if not isinstance(models_doc, dict):
@@ -517,7 +493,6 @@ def catalog(data, models_doc=None):
         models_doc = _loads_strict_json(SITE_MODELS.read_text(encoding="utf-8"))
     published_arches = _published_model_arches(models_doc, selected_core_vc) if core_ready else set()
     chips = {}
-    routes = {}
     for row in data["devices"]:
         soc = socs[row["soc"]]
         group = [soc] + [socs[key] for key in row.get("also", [])]
@@ -527,8 +502,6 @@ def catalog(data, models_doc=None):
         key = f"v{arch}" if arch else soc["id"]
         if key in chips:
             raise ValueError(f"Duplicate download route: {key}")
-        for member in group:
-            routes[member["id"]] = key
         unsupported = row.get("unsupported", False)
         if type(unsupported) is not bool:
             raise ValueError(f"Invalid support flag: {key}")
@@ -573,7 +546,6 @@ def catalog(data, models_doc=None):
             record={lang: device.get(lang, "") for lang in ("zh", "en")},
             communityReport=bool(device.get("issue")),
         )
-    phones = phone_choices(json.loads((ROOT / "build/phones.json").read_text()), routes, chips)
     assets = dict(selected, detect=stable["detect"])
     for key, item in assets.items():
         size = item["bytes"]
@@ -584,7 +556,6 @@ def catalog(data, models_doc=None):
         mirrors=dict(MIRRORS),
         chips=chips,
         scope=data["scope"],
-        phones=phones,
         coreReady=core_ready,
         unverified=data["downloads"] == "preview",
     )
