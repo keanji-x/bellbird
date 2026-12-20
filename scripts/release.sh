@@ -7,11 +7,11 @@ TARGET="all"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/release.sh [--version <ver>] [--target <qwen3|voxcpm15|shell|all>]
+Usage: scripts/release.sh [--version <ver>] [--target <voxcpm15|shell|all>]
 
 Options:
   --version <ver>     Release version tag (default: v1.0.0-beta.1)
-  --target <target>   Artifact target: qwen3 | voxcpm15 | shell | all (default: all)
+  --target <target>   Artifact target: voxcpm15 | shell | all (default: all)
   -h, --help          Show this help message
 
 Environment overrides:
@@ -49,9 +49,9 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 case "$TARGET" in
-    qwen3|voxcpm15|shell|all) ;;
+    voxcpm15|shell|all) ;;
     *)
-        echo "ERROR: Invalid --target '$TARGET' (expected qwen3|voxcpm15|shell|all)." >&2
+        echo "ERROR: Invalid --target '$TARGET' (expected voxcpm15|shell|all)." >&2
         exit 1
         ;;
 esac
@@ -335,14 +335,6 @@ build_apk_variant() {
 
 echo ""
 echo "==> [2/4] Building Release APK artifact(s)..."
-if [[ "$TARGET" == "qwen3" || "$TARGET" == "all" ]]; then
-    build_apk_variant \
-        "qwen3-1.7b" \
-        "Bellbird-${VERSION}-qwen3-1.7b-arm64.apk" \
-        "$MODELS_DIR/qwen3_tts_1.7b_customvoice.qtts" \
-        "qwen3_1.7b_customvoice.qtts"
-fi
-
 if [[ "$TARGET" == "voxcpm15" || "$TARGET" == "all" ]]; then
     build_apk_variant \
         "voxcpm15" \

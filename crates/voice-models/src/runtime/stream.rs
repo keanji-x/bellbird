@@ -15,10 +15,6 @@ pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 64;
 pub(crate) struct WorkerPermit(&'static AtomicUsize);
 
 impl WorkerPermit {
-    pub(crate) fn acquire(status: &AtomicU8) -> Result<Self, TtsError> {
-        Self::acquire_with_cap(status, 2)
-    }
-
     pub(crate) fn acquire_with_cap(
         status: &AtomicU8,
         max_concurrent: usize,

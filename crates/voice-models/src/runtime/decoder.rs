@@ -1,16 +1,12 @@
 //! Stateful decoder boundary. A factory creates one session per utterance.
 //! Implementations must complete device work before returning owned mono PCM.
 //! No borrowed input or CPU pool may be retained after a call.
-use crate::code2wav::{Code2WavDecoder, Code2WavStreamState};
-use crate::qwen3_ar::NUM_CODEBOOKS;
 use crate::voxcpm15::{AudioVaeDecoder, AudioVaeStreamState};
 use std::sync::Arc;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ClusterThreadPool;
 
-pub type CodeFrames = [[u16; NUM_CODEBOOKS]];
-
-/// Input is either Qwen RVQ frames or flattened time-major Vox latent vectors.
+/// Stateful streaming decoder boundary (e.g. flattened time-major Vox latent vectors).
 /// Reset clears all causal history at a sentence boundary.
 pub trait StreamingDecoder<I: ?Sized>: Send {
     fn backend(&self) -> &'static str;
@@ -27,38 +23,6 @@ pub trait StreamingDecoder<I: ?Sized>: Send {
 /// Each call must return a fresh, independent session. Errors stop the stream.
 pub type DecoderFactory<I> =
     Arc<dyn Fn() -> Result<Box<dyn StreamingDecoder<I>>, TtsError> + Send + Sync>;
-
-pub struct Code2WavStage<'a> {
-    model: &'a Code2WavDecoder<'a>,
-    state: Code2WavStreamState,
-}
-
-impl<'a> Code2WavStage<'a> {
-    pub fn new(model: &'a Code2WavDecoder<'a>) -> Self {
-        Self {
-            model,
-            state: model.new_stream_state(),
-        }
-    }
-}
-
-impl StreamingDecoder<CodeFrames> for Code2WavStage<'_> {
-    fn backend(&self) -> &'static str {
-        "cpu"
-    }
-    fn reset(&mut self) {
-        self.state.reset();
-    }
-    fn decode(
-        &mut self,
-        input: &CodeFrames,
-        pool: &ClusterThreadPool,
-        cancel: &CancelToken,
-    ) -> Result<Vec<f32>, TtsError> {
-        self.model
-            .decode_step_cancellable(&mut self.state, pool, input, Some(cancel))
-    }
-}
 
 pub struct AudioVaeStage<'a> {
     model: &'a AudioVaeDecoder<'a>,
@@ -99,7 +63,6 @@ impl StreamingDecoder<[f32]> for AudioVaeStage<'_> {
 }
 
 /// Validate the contract before passing a block to the resampler or sink.
-/// The input width is one for Qwen and the latent dimension for Vox.
 pub(crate) struct DecoderSession<'a, I: ?Sized> {
     inner: Box<dyn StreamingDecoder<I> + 'a>,
     samples_per_frame: usize,

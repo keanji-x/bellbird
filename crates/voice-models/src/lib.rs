@@ -1,18 +1,13 @@
 //! Layer 1: Voice Model Pipelines built on top of `voice-hal`.
 //!
-//! - `mock`: Day-1 zero-weight mock pipeline so Track B (Client/UI/Kotlin Shell) can test
-//!   end-to-end with Legado without waiting for quantized weights.
-//! - `qwen3_tts`: Flagship `Qwen3-TTS-12Hz-1.7B-CustomVoice` pipeline (Track A target).
+//! - `mock`: Zero-weight mock pipeline for host/integration testing without quantized weights.
+//! - `voxcpm15`: VoxCPM 1.5 / VoxCPM2 end-to-end streaming neural TTS pipeline.
 
-pub mod code2wav;
 mod diagnostics;
-pub mod observation;
 pub mod mock;
 pub(crate) mod nn;
+pub mod observation;
 pub mod qtts_format;
-pub mod qwen3_ar;
-pub mod qwen3_tokenizer;
-pub mod qwen3_tts;
 pub mod ref_audio;
 pub mod runtime;
 pub mod style;

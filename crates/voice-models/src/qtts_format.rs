@@ -68,7 +68,6 @@ impl From<QttsVoiceMeta> for VoiceInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelArch {
-    Qwen3Tts,
     VoxCpm15,
     ProsodyLm,
     Unknown(String),
@@ -77,7 +76,6 @@ pub enum ModelArch {
 impl ModelArch {
     pub fn from_arch_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "qwen3_tts" | "qwen3-tts" => Self::Qwen3Tts,
             "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" | "voxcpm2" | "voxcpm2.0"
             | "voxcpm-2" => Self::VoxCpm15,
             "prosody_lm" | "prosody-lm" => Self::ProsodyLm,
@@ -87,7 +85,6 @@ impl ModelArch {
 
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Qwen3Tts => "qwen3_tts",
             Self::VoxCpm15 => "voxcpm15",
             Self::ProsodyLm => "prosody_lm",
             Self::Unknown(s) => s.as_str(),
@@ -126,7 +123,7 @@ pub struct QttsMetadata {
 }
 
 impl QttsMetadata {
-    /// Detect the typed model architecture family (`qwen3_tts` vs `voxcpm15`).
+    /// Detect the typed model architecture family (`voxcpm15`, `prosody_lm`, or unknown/retired).
     pub fn arch(&self) -> ModelArch {
         ModelArch::from_arch_str(&self.model_arch)
     }
@@ -1446,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_backward_compat_defaults_to_qwen3_tts() {
+    fn metadata_retired_qwen3_tts_maps_to_unknown() {
         let legacy_json = r#"{
             "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
             "preset": "qwen3-tts-12hz-1.7b",
@@ -1455,7 +1452,7 @@ mod tests {
             "num_codebooks": 16
         }"#;
         let meta: QttsMetadata = serde_json::from_str(legacy_json).expect("parse legacy meta");
-        assert_eq!(meta.arch(), ModelArch::Qwen3Tts);
+        assert_eq!(meta.arch(), ModelArch::Unknown("qwen3_tts".to_owned()));
         assert_eq!(meta.model_arch, "qwen3_tts");
         assert!(meta.model_config.is_null());
     }

@@ -21,29 +21,24 @@ def matrix(quick=False):
     for i, case in enumerate(corpus()):
         if quick and i % 4:
             continue
-        # Quick smoke test: all categories, full rate/model/path controls on one short case.
+        # Quick smoke test: all categories, full rate/path controls on one short case.
         detailed = not quick or case["id"] == "short_first_sentence_1"
-        for model in ("qwen", "vox") if detailed else ("qwen",):
-            for speed in RATES if detailed else (1.0,):
-                yield case, model, "stream", speed
-            if detailed:
-                if model == "qwen":
-                    yield case, model, "single", 1.0
-                yield case, model, "whole", 1.0
+        for speed in RATES if detailed else (1.0,):
+            yield case, "vox", "stream", speed
+        if detailed:
+            yield case, "vox", "whole", 1.0
 
 
 def voice_args(case, model, mode, rate, root, out):
-    path = QWEN if model == "qwen" else VOX
-    speaker = (
-        case.get("voice", "zh_narrator_calm") if model == "qwen" else "voxcpm_default"
-    )
+    if model != "vox":
+        raise ValueError(f"unsupported retired eval model: {model}")
     command = "stream-sim" if mode == "stream" else "synth"
     args = [
         command,
         "--qtts",
-        str(root / path),
+        str(root / VOX),
         "--speaker",
-        speaker,
+        "voxcpm_default",
         "--rate",
         str(rate),
         "--text",
@@ -53,17 +48,6 @@ def voice_args(case, model, mode, rate, root, out):
     ]
     if mode != "stream":
         args += ["--seed", "42"]
-        if model == "qwen":
-            # Existing CLI spelling of force_single_sentence. Match sampling for both controls.
-            args += [
-                "--mode",
-                "single",
-                "--greedy",
-                "--max-frames",
-                str(len(case["text"]) * 6 + 48),
-            ]
-            if mode == "whole":
-                args += ["--no-chunk"]
     return args
 
 
@@ -150,7 +134,6 @@ def ablation(args):
         )
         args.cli = build / "release/voice-cli"
     quick = args.quick
-    token = tokenizer_diff.run()
     asr = BlindASR()
     playback = None
     if args.logcat:
@@ -173,9 +156,6 @@ def ablation(args):
         )
         rows.append(row)
     pair(rows)
-    control = {r["id"]: r["wav_sha256"] for r in rows if r["group"] == "qwen_single"}
-    whole = [r for r in rows if r["group"] == "qwen_whole"]
-    matched = sum(r["wav_sha256"] == control[r["id"]] for r in whole)
     groups = {}
     for row in rows:
         groups.setdefault(f"{row['group']}@{row['rate']:.2f}", []).append(row)
@@ -186,7 +166,6 @@ def ablation(args):
     failed = (
         sim > 0
         or log_gate == "FAIL"
-        or token["lossless"] != token["samples"]
         or any(not s["audio_gate"] for s in summaries.values())
     )
     complete = (
@@ -200,10 +179,6 @@ def ablation(args):
         "# 五层消融",
         "",
         f"目标 {args.target} · {'quick' if quick else 'full'} · Release Gate **{gate}**",
-        "",
-        f"Layer 1 [分词](tokenizer_diff.md) · 一致 {token['equal']}/{token['samples']} · 保字 {token['lossless']}/{token['samples']}",
-        "",
-        f"Layer 4 Qwen 整句分块和不分块 WAV 完全一致 {matched}/{len(whole)}。差异需查看波形与识别结果。",
         "",
         f"Layer 5 模拟欠载 {sim} 次 · App 日志 {log_gate} · 覆盖 {', '.join(sorted(coverage)) or '无'}",
         "",
@@ -219,11 +194,9 @@ def ablation(args):
             "asr": MODEL,
             "target": args.target,
             "quick": quick,
-            "tokenizer": token,
             "rows": rows,
             "summary": summaries,
             "sim_underruns": sim,
-            "qwen_identical_wavs": matched,
             "playback": playback,
             "gate": gate,
         },

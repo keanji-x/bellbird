@@ -1,5 +1,5 @@
 //! Shared zero-copy weight views, linear/embedding layers, PRNG, and safe tap helpers
-//! used across Qwen3-TTS, Code2Wav, and VoxCPM 1.5.
+//! used across VoxCPM 1.5 / VoxCPM2.
 
 use crate::qtts_format::QttsContainer;
 use voice_contract::TtsError;
@@ -35,8 +35,9 @@ pub(crate) fn bytes_as_slice<T: Pod>(bytes: &[u8]) -> Option<&[T]> {
 }
 
 /// Zero-copy byte view of an initialized `&[T]` slice (`T: Pod`).
+#[cfg(test)]
 #[inline]
-pub(crate) fn slice_as_bytes<T: Pod>(slice: &[T]) -> &[u8] {
+fn slice_as_bytes<T: Pod>(slice: &[T]) -> &[u8] {
     // SAFETY: `T: Pod` has no padding bytes and `u8` has alignment 1, so `align_to::<u8>()`
     // always places all bytes in the middle slice.
     let (head, bytes, tail) = unsafe { slice.align_to::<u8>() };
@@ -150,12 +151,6 @@ impl<'a> FloatWeightView<'a> {
             }
             _ => unreachable!(),
         }
-    }
-
-    pub(crate) fn decode_all_into(&self, dst: &mut Vec<f32>) {
-        let elems = self.num_elems();
-        dst.resize(elems, 0.0);
-        self.decode_range(0, dst);
     }
 
     /// Zero-copy view as IEEE-754 `u16` FP16 slice when `dtype == F16` and 2-byte aligned.
@@ -313,38 +308,6 @@ impl<'a> EmbeddingTable<'a> {
     }
 
     #[inline]
-    pub(crate) fn lookup(&self, idx: usize, dst: &mut [f32]) {
-        assert!(idx < self.rows(), "embedding row index out of bounds");
-        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
-        match *self {
-            Self::F16 { dim, bytes, .. } => {
-                let start = idx * dim * 2;
-                let row_bytes = &bytes[start..start + dim * 2];
-                for (d, &chunk) in dst.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
-                    *d = f16_to_f32(u16::from_le_bytes(chunk));
-                }
-            }
-            Self::Q8(v) => v.dequantize_row(idx, dst),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn add_lookup(&self, idx: usize, dst: &mut [f32]) {
-        assert!(idx < self.rows(), "embedding row index out of bounds");
-        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
-        match *self {
-            Self::F16 { dim, bytes, .. } => {
-                let start = idx * dim * 2;
-                let row_bytes = &bytes[start..start + dim * 2];
-                for (d, &chunk) in dst.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
-                    *d += f16_to_f32(u16::from_le_bytes(chunk));
-                }
-            }
-            Self::Q8(v) => v.add_dequantized_row(idx, dst),
-        }
-    }
-
-    #[inline]
     pub(crate) fn lookup_scaled(&self, idx: usize, scale: f32, dst: &mut [f32]) {
         let id = idx.min(self.rows().saturating_sub(1));
         assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
@@ -388,12 +351,6 @@ impl SplitMix64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
-    }
-
-    #[inline]
-    pub(crate) fn next_f32(&mut self) -> f32 {
-        let u = (self.next_u64() >> 40) as f32;
-        u / ((1u32 << 24) as f32)
     }
 
     #[inline]

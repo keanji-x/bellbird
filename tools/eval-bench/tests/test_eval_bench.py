@@ -176,13 +176,14 @@ def test_logcat_missing_coverage():
 
 
 def test_matrix_and_sim():
-    assert len(list(runner.matrix())) == 32 * 11
+    assert len(list(runner.matrix())) == 32 * 5
     assert len({r[0]["category"] for r in runner.matrix(True)}) == 8
     for case, model, mode, rate in runner.matrix(True):
         opts = runner.voice_args(case, model, mode, rate, Path("root"), "tmp.wav")
+        assert model == "vox"
         assert opts[opts.index("--text") + 1] == case["text"]
-        assert ("--no-chunk" in opts) == (mode == "whole" and model == "qwen")
-        assert ("voxcpm_default" in opts) == (model == "vox")
+        assert "--no-chunk" not in opts
+        assert "voxcpm_default" in opts
     sim = runner.parse_sim(
         "RTF=0.66 | TTFA=270.3ms | underruns=2 | total_stall=110.0ms | max_stall=100.1ms"
     )
@@ -195,11 +196,6 @@ def test_host_report_without_device(monkeypatch, tmp_path):
     import eval_bench
 
     monkeypatch.setattr(eval_bench, "REPORTS", tmp_path)
-    monkeypatch.setattr(
-        runner.tokenizer_diff,
-        "run",
-        lambda: {"lossless": 32, "samples": 32, "equal": 17},
-    )
     monkeypatch.setattr(runner, "BlindASR", object)
     monkeypatch.setattr(runner, "digest", lambda path: "fixture")
     monkeypatch.setattr(
