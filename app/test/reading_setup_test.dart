@@ -101,7 +101,7 @@ void main() {
       fake.engineStatus = const EngineStatus(ready: false);
       await _tap(tester, '未能确认 · 重新检测');
       expect(find.text('已设置'), findsNothing);
-      expect(find.byKey(const Key('missing_model_notice_bar')), findsOneWidget);
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
     },
   );
 

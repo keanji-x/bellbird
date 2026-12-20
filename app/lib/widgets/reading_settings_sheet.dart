@@ -11,7 +11,7 @@ const String kBellbirdDisplayVersion = String.fromEnvironment(
   defaultValue: 'v0.2.0',
 );
 
-enum ReadingSettingsAction { system, guide, diagnostics }
+enum ReadingSettingsAction { models, system, guide, diagnostics }
 
 Future<ReadingSettingsAction?> showReadingSettings({
   required BuildContext context,
@@ -183,6 +183,16 @@ Future<ReadingSettingsAction?> showReadingSettings({
                   onTap: () => openHelp(openAutoStart),
                 ),
               ],
+              const SizedBox(height: 10),
+              _SettingsRow(
+                key: const Key('settings_models_row'),
+                icon: Icons.layers_outlined,
+                title: s.settingsModelsTitle,
+                subtitle: s.settingsModelsSubtitle,
+                accent: accent,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.models),
+              ),
               const SizedBox(height: 10),
               _SettingsRow(
                 icon: Icons.monitor_heart_outlined,
@@ -522,6 +532,7 @@ class _LanguageSwitcherBar extends StatelessWidget {
 
 class _SettingsRow extends StatelessWidget {
   const _SettingsRow({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,

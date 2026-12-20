@@ -46,7 +46,7 @@ void main() {
       expect(retry, findsOneWidget);
       expect(play, findsNothing);
       expect(find.text('NPU'), findsOneWidget);
-      expect(find.byKey(const Key('model_pack_setup_card')), findsNothing);
+      expect(find.byKey(const Key('model_selection_page')), findsNothing);
 
       bridge.voices = FakeVoicePlatformBridge.sampleSpeakers();
       if (resume) {
@@ -291,17 +291,15 @@ void main() {
       await tester.pumpWidget(BellbirdApp(bridge: bridge));
       await tester.pumpAndSettle();
 
-      final header = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
-      expect(header.palette.key, MorandiPalette.defaultSurface.key);
-      expect(header.palette.surfaceTop, MorandiPalette.slateMist.surfaceTop);
-      expect(header.htpActive, isNull);
+      expect(find.byType(VoiceHeader), findsNothing);
       expect(find.text('Bellbird'), findsOneWidget);
       expect(find.text('温润女播音'), findsNothing);
-      expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
-      expect(find.byKey(const Key('header_backend_badge')), findsNothing);
-      expect(find.byKey(const Key('voice_title_picker_trigger')), findsNothing);
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
       expect(find.byKey(const Key('next_voice_btn')), findsNothing);
       expect(find.byKey(const Key('system_settings_btn')), findsOneWidget);
+      final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+      expect(scaffold.backgroundColor, MorandiPalette.defaultSurface.surfaceBottom);
     },
   );
 

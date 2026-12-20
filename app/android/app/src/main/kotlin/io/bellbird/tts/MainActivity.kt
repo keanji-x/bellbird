@@ -40,10 +40,12 @@ class MainActivity : FlutterActivity() {
         private const val METHOD_CHANNEL = "io.bellbird.tts/tts"
         private const val EVENT_CHANNEL = "io.bellbird.tts/preview_events"
         private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
+        private const val MODEL_DOWNLOAD_EVENT_CHANNEL = "io.bellbird.tts/model_download_events"
     }
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
+    private var modelDownloadEventSink: EventChannel.EventSink? = null
     private lateinit var roleMedia: RoleMedia
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
@@ -90,7 +92,14 @@ class MainActivity : FlutterActivity() {
             appContext = applicationContext,
             activityDestroyed = activityDestroyed,
         )
-        methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler)
+        val modelsHandler = ModelsChannelHandler(
+            activity = this,
+            appContext = applicationContext,
+            executor = workerExecutor,
+            activityDestroyed = activityDestroyed,
+            emitDownloadEvent = { payload -> modelDownloadEventSink?.success(payload) },
+        )
+        methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler)
 
         roleMedia = RoleMedia(
             activity = this,
@@ -121,6 +130,17 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     recordingEventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, MODEL_DOWNLOAD_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    modelDownloadEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    modelDownloadEventSink = null
                 }
             })
 
