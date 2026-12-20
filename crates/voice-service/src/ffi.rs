@@ -1284,6 +1284,9 @@ pub extern "C" fn bellbird_open_self_check() -> *mut StreamHandle {
     let Ok(engine) = crate::current_engine() else {
         return ptr::null_mut();
     };
+    let Ok(lease) = crate::runtime().acquire_npu_lease(engine.handle) else {
+        return ptr::null_mut();
+    };
     let thermal = crate::ThermalLevel::from(engine.thermal.load(std::sync::atomic::Ordering::Acquire));
     let Ok(inner) = engine.pipeline.public_self_check(thermal) else {
         return ptr::null_mut();
@@ -1291,6 +1294,7 @@ pub extern "C" fn bellbird_open_self_check() -> *mut StreamHandle {
     Box::into_raw(Box::new(StreamHandle {
         inner,
         alignment: Default::default(),
+        _lease: Some(lease),
     }))
 }
 
@@ -1359,6 +1363,7 @@ mod tests {
         let mut stream = StreamHandle {
             inner: Box::new(Started),
             alignment: Default::default(),
+            _lease: None,
         };
         unsafe {
             for handle in [ptr::null_mut(), &mut stream as *mut _] {
@@ -1415,6 +1420,7 @@ mod tests {
         let mut handle = StreamHandle {
             inner: Box::new(Failed),
             alignment: Default::default(),
+            _lease: None,
         };
         let mut meta = VoiceChunkMeta {
             bytes_written: 9,

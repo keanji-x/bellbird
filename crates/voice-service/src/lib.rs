@@ -28,15 +28,21 @@ use voice_prosody::ProsodyModelFactory;
 #[cfg(feature = "kleidiai-backend")]
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
+#[cfg(feature = "kleidiai-backend")]
+use voice_runtime::{ModelFactory, ModelLoadRequest};
 pub use voice_runtime::{
-    EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuPolicy,
-    ResidencyState,
+    EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuLeaseGuard,
+    NpuPolicy, ResidencyState,
 };
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
+///
+/// Field declaration order guarantees `inner` (the background worker stream) drops BEFORE
+/// `_lease`, so the worker exits completely before releasing exclusive NPU ownership.
 pub struct StreamHandle {
     inner: Box<dyn PcmStream>,
     alignment: ReaderAlignment,
+    _lease: Option<NpuLeaseGuard>,
 }
 
 /// Maximum number of sentences accepted in a single batched synthesis request.
@@ -45,9 +51,12 @@ pub const MAX_BATCH_SENTENCES: usize = 256;
 pub const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024;
 
 /// Opaque Pull-mode multi-sentence batched stream handle (`Hybrid B=4` batch streaming).
+///
+/// Field declaration order guarantees `inner` drops BEFORE `_lease`.
 pub struct BatchStreamHandle {
     inner: Box<dyn BatchPcmStream>,
     alignment: ReaderAlignment,
+    _lease: Option<NpuLeaseGuard>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +130,10 @@ impl SourceKey {
 
 static GLOBAL_RUNTIME: OnceLock<EngineRuntime> = OnceLock::new();
 static DEFAULT_TTS_SLOT: RwLock<Option<DefaultTtsBinding>> = RwLock::new(None);
-static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// `(voices_dir, monotonic_generation)` so late init reconciliation never overwrites newer updates.
+static GLOBAL_VOICES_DIR: Mutex<(Option<PathBuf>, u64)> = Mutex::new((None, 0));
+/// Serializes applying the latest `GLOBAL_VOICES_DIR` generation to `DEFAULT_TTS_SLOT`.
+static VOICES_DIR_APPLY_MUTEX: Mutex<()> = Mutex::new(());
 static INIT_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Return the process-wide multi-model [`EngineRuntime`].
@@ -151,12 +163,30 @@ pub fn load_model(
 }
 
 /// Unload a model from the global [`EngineRuntime`], clearing the default TTS binding if matched.
+///
+/// Serialized with [`init_engine`] via `INIT_MUTEX`. Service-owned handles that are NOT the
+/// default TTS binding (such as the active prosody proxy handle) remain protected and are rejected
+/// by [`EngineRuntime::unload`]. The dropped binding's pipeline is released strictly outside locks.
 pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
-    runtime().unload(handle)?;
-    let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
-    if slot.as_ref().is_some_and(|b| b.handle == handle) {
-        *slot = None;
-    }
+    let old_binding = {
+        let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let is_default = DEFAULT_TTS_SLOT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|b| b.handle == handle);
+        if is_default {
+            runtime().unload_protected(handle)?;
+            DEFAULT_TTS_SLOT
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        } else {
+            runtime().unload(handle)?;
+            None
+        }
+    };
+    drop(old_binding);
     Ok(())
 }
 
@@ -220,7 +250,7 @@ fn init_with_output(
 
     let rt = runtime();
     let thermal = rt.thermal().clone();
-    let applied_voices_dir = GLOBAL_VOICES_DIR
+    let (applied_voices_dir, mut applied_voices_gen) = GLOBAL_VOICES_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
@@ -228,17 +258,18 @@ fn init_with_output(
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
         let cache_path = Path::new(&cache_dir);
-        let handle = rt.load_with_arch("mock", &source, cache_path, ModelLoadConfig::default())?;
+        let handle =
+            rt.load_with_arch_protected("mock", &source, cache_path, ModelLoadConfig::default())?;
         let mock = match rt.get_typed::<MockPipeline>(handle) {
             Ok(m) => m,
             Err(e) => {
-                let _ = rt.unload(handle);
+                let _ = rt.unload_protected(handle);
                 return Err(e);
             }
         };
         if let Some(ref dir) = applied_voices_dir {
             if let Err(e) = mock.set_voices_dir(dir) {
-                let _ = rt.unload(handle);
+                let _ = rt.unload_protected(handle);
                 return Err(e);
             }
         }
@@ -251,17 +282,32 @@ fn init_with_output(
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
             ModelArch::VoxCpm15 => {
-                let profile = rt.device_profile().clone();
-                let vox = VoxCpm15Pipeline::from_container(container, cache_path, profile)?
-                    .with_thermal_status(thermal.clone());
-                let vox = Arc::new(match output {
-                    OutputMode::Native => vox.with_native_output(),
-                    OutputMode::Contract => vox,
+                let factory: Arc<dyn ModelFactory> = Arc::new(match output {
+                    OutputMode::Native => VoxCpmModelFactory::native(),
+                    OutputMode::Contract => VoxCpmModelFactory::contract(),
                 });
+                let req = ModelLoadRequest {
+                    source: &source,
+                    package: Some(container),
+                    cache_dir: cache_path,
+                    device: rt.device_profile(),
+                    thermal: thermal.clone(),
+                    config: ModelLoadConfig::default(),
+                };
+                let handle = rt.load_with_factory_protected(&factory, &req)?;
+                let vox = match rt.get_typed::<VoxCpm15Pipeline>(handle) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = rt.unload_protected(handle);
+                        return Err(e);
+                    }
+                };
                 if let Some(ref dir) = applied_voices_dir {
-                    vox.set_voices_dir(dir)?;
+                    if let Err(e) = vox.set_voices_dir(dir) {
+                        let _ = rt.unload_protected(handle);
+                        return Err(e);
+                    }
                 }
-                let handle = rt.register_loaded(Arc::clone(&vox) as Arc<dyn LoadedModel>)?;
                 (handle, vox as Arc<dyn VoicePipeline>)
             }
             ModelArch::ProsodyLm => {
@@ -279,7 +325,7 @@ fn init_with_output(
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
     let (handle, pipeline): (ModelHandle, Arc<dyn VoicePipeline>) = {
-        let _ = (source, cache_dir, applied_voices_dir);
+        let _ = (source, cache_dir, applied_voices_dir, &mut applied_voices_gen);
         return Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
         ));
@@ -295,13 +341,21 @@ fn init_with_output(
             source: key,
         });
     }
-    // Close the init_engine vs concurrent set_voices_dir race: if another thread updated
-    // GLOBAL_VOICES_DIR between our snapshot above and publishing DEFAULT_TTS_SLOT, apply it now.
-    let latest_voices_dir = GLOBAL_VOICES_DIR
+    // Close the init_engine vs concurrent set_voices_dir race: reconcile under
+    // VOICES_DIR_APPLY_MUTEX using monotonic generations so a stale snapshot can never overwrite
+    // a newer set_voices_dir call.
+    let _apply_guard = VOICES_DIR_APPLY_MUTEX
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if latest_voices_dir != applied_voices_dir {
+        .unwrap_or_else(|e| e.into_inner());
+    loop {
+        let (latest_voices_dir, latest_gen) = GLOBAL_VOICES_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if latest_gen == applied_voices_gen {
+            break;
+        }
+        applied_voices_gen = latest_gen;
         if let Some(dir) = latest_voices_dir {
             pipeline.set_voices_dir(&dir)?;
         }
@@ -345,9 +399,24 @@ pub fn set_voices_dir(dir: &Path) -> Result<(), TtsError> {
     if dir.as_os_str().is_empty() {
         return Err(TtsError::InvalidArgument("voices_dir must not be empty".into()));
     }
-    *GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
-    if let Ok(eng) = current_engine() {
-        eng.pipeline.set_voices_dir(dir)?;
+    {
+        let mut guard = GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Some(dir.to_path_buf());
+        guard.1 = guard.1.wrapping_add(1);
+    }
+    let _apply_guard = VOICES_DIR_APPLY_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (latest_dir, eng_opt) = {
+        let guard = GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner());
+        let eng = DEFAULT_TTS_SLOT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (guard.0.clone(), eng)
+    };
+    if let (Some(dir), Some(eng)) = (latest_dir, eng_opt) {
+        eng.pipeline.set_voices_dir(&dir)?;
     }
     Ok(())
 }
@@ -374,6 +443,7 @@ pub fn create_voice_from_pcm(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let _lease = runtime().acquire_npu_lease(eng.handle)?;
     eng.pipeline
         .create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
 }
@@ -387,6 +457,7 @@ pub fn create_voice_from_style(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let _lease = runtime().acquire_npu_lease(eng.handle)?;
     eng.pipeline
         .create_voice_from_style(display_name, control_prompt, language_tag, cancel)
 }
@@ -414,6 +485,7 @@ pub fn import_anchor_wav(
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
+    let _lease = runtime().acquire_npu_lease(eng.handle)?;
     eng.pipeline
         .import_anchor_wav(wav_bytes, display_name_override, cancel)
 }
@@ -460,6 +532,7 @@ pub fn synthesize_batch_stream(
         )));
     }
     let eng = current_engine()?;
+    let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let alignment = ReaderAlignment::new(
         eng.pipeline.output_sample_rate(),
@@ -478,6 +551,7 @@ pub fn synthesize_batch_stream(
     Ok(BatchStreamHandle {
         inner: stream,
         alignment,
+        _lease: Some(lease),
     })
 }
 
@@ -529,6 +603,7 @@ pub fn synthesize_stream_with_intent(
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
     let eng = current_engine()?;
+    let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let resolver = match &intent {
         ProsodyControlIntent::ManualOverride(_) => None,
@@ -546,6 +621,7 @@ pub fn synthesize_stream_with_intent(
     Ok(StreamHandle {
         inner: stream,
         alignment,
+        _lease: Some(lease),
     })
 }
 
@@ -557,6 +633,7 @@ pub fn synthesize_voice_design_preview(
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
     let eng = current_engine()?;
+    let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let stream = eng
         .pipeline
@@ -564,6 +641,7 @@ pub fn synthesize_voice_design_preview(
     Ok(StreamHandle {
         inner: stream,
         alignment: ReaderAlignment::default(),
+        _lease: Some(lease),
     })
 }
 
@@ -600,8 +678,12 @@ mod tests {
     use super::*;
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    static TEST_DEFAULT_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn end_to_end_6_api_mock_flow() {
+        let _serial = TEST_DEFAULT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         init_engine(
             ModelSource::FilePath("mock.qtts".into()),
             "/tmp/voice_cache".into(),
@@ -660,6 +742,72 @@ mod tests {
             list_loaded_models().iter().any(|m| m.arch == "mock"),
             "initialized mock engine must be visible in EngineRuntime::list_models"
         );
+    }
+
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[test]
+    fn default_tts_handle_is_protected_and_stream_holds_tracked_npu_lease() {
+        let _serial = TEST_DEFAULT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = {
+            let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            DEFAULT_TTS_SLOT
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+
+        let exclusive_mock = Arc::new(
+            MockPipeline::new()
+                .with_model_id("svc_exclusive_mock")
+                .with_npu_policy(NpuPolicy::ExclusiveNpu),
+        );
+        let handle = runtime()
+            .register_protected(Arc::clone(&exclusive_mock) as Arc<dyn LoadedModel>)
+            .expect("register protected exclusive mock");
+        {
+            let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(DefaultTtsBinding {
+                handle,
+                output: OutputMode::Contract,
+                pipeline: Arc::clone(&exclusive_mock) as Arc<dyn VoicePipeline>,
+                thermal: runtime().thermal().clone(),
+                source: SourceKey::Path("exclusive_mock.qtts".into()),
+            });
+        }
+
+        // Raw runtime().unload must be rejected for the service-owned default TTS handle.
+        assert!(matches!(
+            runtime().unload(handle),
+            Err(TtsError::InvalidArgument(_))
+        ));
+        assert!(current_engine().is_ok());
+
+        // Active StreamHandle pins the exclusive NPU lease so park/unload fail fast.
+        let voice_id = exclusive_mock.list_voices()[0].voice_id.clone();
+        let stream = synthesize_stream(
+            SynthesisRequest {
+                text: "测试租约保护。".into(),
+                voice_id,
+                speech_rate: 1.0,
+            },
+            CancelToken::new(),
+        )
+        .expect("stream opens with lease");
+        assert!(matches!(park_model(handle), Err(TtsError::Internal(_))));
+        assert!(matches!(unload_model(handle), Err(TtsError::Internal(_))));
+
+        // Once stream drops, park and service unload succeed and clear DEFAULT_TTS_SLOT.
+        drop(stream);
+        park_model(handle).expect("park succeeds after stream drop");
+        unload_model(handle).expect("unload_model clears default slot");
+        assert!(matches!(current_engine(), Err(TtsError::NotInitialized)));
+        assert!(runtime().get_model(handle).is_err());
+
+        // Restore previous binding so other tests sharing the process are unaffected.
+        if let Some(binding) = prev {
+            let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(binding);
+        }
     }
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]

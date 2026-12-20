@@ -1681,6 +1681,25 @@ impl VoxCpm15Pipeline {
     }
 }
 
+/// Atomically transition a resident slot to [`ResidencyState::Parked`] only when no worker
+/// holds an extra `Arc` clone. Fails fast without modifying `slot` or `residency` if a worker
+/// is still active or unwinding.
+pub(super) fn take_resident_if_idle<T>(
+    prepared: &std::sync::RwLock<Option<Arc<T>>>,
+    residency: &AtomicU8,
+) -> Result<Option<Arc<T>>, TtsError> {
+    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = slot.as_ref() {
+        if Arc::strong_count(active) > 1 {
+            return Err(TtsError::Internal(
+                "VoxCPM worker still active; cannot park NPU".into(),
+            ));
+        }
+    }
+    residency.store(ResidencyState::Parked as u8, Ordering::Release);
+    Ok(slot.take())
+}
+
 impl LoadedModel for VoxCpm15Pipeline {
     fn model_id(&self) -> &str {
         self.container.metadata.model_id.as_str()
@@ -1716,12 +1735,7 @@ impl LoadedModel for VoxCpm15Pipeline {
 
     fn park_npu(&self) -> Result<(), TtsError> {
         let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let old = {
-            let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
-            self.residency
-                .store(ResidencyState::Parked as u8, Ordering::Release);
-            slot.take()
-        };
+        let old = take_resident_if_idle(&self.prepared, &self.residency)?;
         // Drop `PreparedVox` strictly outside the `prepared` write lock so all ABI v3
         // `AccelSubgraphHandle`s close (`voice_accel_close_v3`) and release HTP VTCM/ION/KV
         // while keeping `WeightPackage` mmap, `RepackCache`, and `VoxCpmSharedCache` warm.
@@ -1813,6 +1827,10 @@ impl VoxCpmModelFactory {
 impl ModelFactory for VoxCpmModelFactory {
     fn supports_arch(&self, arch: &str) -> bool {
         matches!(ModelArch::from_arch_str(arch), ModelArch::VoxCpm15)
+    }
+
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::ExclusiveNpu
     }
 
     fn load(&self, req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {

@@ -251,6 +251,10 @@ impl ModelFactory for ProsodyModelFactory {
         matches!(ModelArch::from_arch_str(arch), ModelArch::ProsodyLm)
     }
 
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::CoResident
+    }
+
     fn load(&self, req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
         let cancel = AtomicBool::new(false);
         let dir = QttsProsodyDirector::open(req.source, req.device, &cancel)?;

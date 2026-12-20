@@ -229,6 +229,10 @@ impl ModelFactory for MockModelFactory {
         arch.trim().eq_ignore_ascii_case("mock")
     }
 
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::CoResident
+    }
+
     fn load(&self, _req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
         Ok(Arc::new(MockPipeline::new()))
     }
