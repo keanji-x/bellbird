@@ -481,6 +481,56 @@ pub struct PluginAccelBackend {
 }
 
 impl PluginAccelBackend {
+    /// Resolve a mandatory plugin and graph directory without silent CPU fallback.
+    /// Explicit deployments supply both paths. Android discovery is manifest-gated.
+    pub fn required(
+        npu: &NpuCapability,
+        config: &AccelOffloadConfig,
+        cache: &Path,
+        id: &str,
+    ) -> Result<(Self, PathBuf), TtsError> {
+        if config.policy == AccelPolicy::CpuOnly {
+            return Err(TtsError::InvalidArgument(
+                "model requires an accelerator".into(),
+            ));
+        }
+        let auth = |tag| {
+            npu.auth_policy
+                .authorize_backend(id, npu.fast_rpc_accessible, tag)
+                .map_err(|e| TtsError::InvalidModel(format!("HAL denied {id}: {e}")))
+        };
+        let expected = auth(None)?;
+        let (plugin, graphs) = match &config.plugin_dir {
+            Some(dir) => (
+                dir.clone(),
+                config.graph_dir.clone().unwrap_or_else(|| dir.clone()),
+            ),
+            None => {
+                let dir = parse_android_staged_manifest(cache)
+                    .and_then(|list| list.into_iter().find(|(name, _)| name == id))
+                    .ok_or_else(|| TtsError::InvalidModel(format!("missing staged {id} graphs")))?
+                    .1;
+                let plugin = voice_hal::plugin_abi::discover_sibling_plugin_dir()
+                    .ok_or_else(|| TtsError::InvalidModel("missing sibling plugins".into()))?;
+                (plugin, dir)
+            }
+        };
+        let lib =
+            AccelPluginLibrary::load_backend(&plugin, id, expected).map_err(TtsError::Internal)?;
+        auth(Some(&lib.info().target_tag))?;
+        let target = AccelTarget::from_tag(&lib.info().target_tag)
+            .ok_or_else(|| TtsError::InvalidModel("invalid accelerator target".into()))?;
+        Ok((
+            Self::new(
+                Arc::new(lib),
+                plugin,
+                target,
+                Arc::new(AccelBackendHealth::new()),
+            ),
+            graphs,
+        ))
+    }
+
     pub fn new(
         library: Arc<AccelPluginLibrary>,
         runtime_dir: PathBuf,

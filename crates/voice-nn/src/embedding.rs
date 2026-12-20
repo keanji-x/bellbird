@@ -1,12 +1,17 @@
-//! Zero-copy token embedding table primitive supporting `F16` and `Q8_0_G32` rows.
+//! Zero-copy token embedding table primitive supporting `F16`, `BF16` and `Q8_0_G32` rows.
 
 use voice_contract::TtsError;
-use voice_hal::quant::{f16_to_f32, CanonicalQ8G32View};
+use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ8G32View};
 
-/// Zero-copy embedding table supporting `F16` and `Q8_0_G32` rows.
+/// Zero-copy embedding table supporting `F16`, `BF16` and `Q8_0_G32` rows.
 #[derive(Clone, Copy)]
 pub enum EmbeddingTable<'a> {
     F16 {
+        rows: usize,
+        dim: usize,
+        bytes: &'a [u8],
+    },
+    Bf16 {
         rows: usize,
         dim: usize,
         bytes: &'a [u8],
@@ -15,13 +20,27 @@ pub enum EmbeddingTable<'a> {
 }
 
 impl<'a> EmbeddingTable<'a> {
-    /// Construct and validate an `F16` embedding table from raw row-major bytes.
     pub fn from_f16_bytes(
         name: &str,
         rows: usize,
         dim: usize,
         bytes: &'a [u8],
     ) -> Result<Self, TtsError> {
+        Self::validate_16(name, rows, dim, bytes)?;
+        Ok(Self::F16 { rows, dim, bytes })
+    }
+
+    pub fn from_bf16_bytes(
+        name: &str,
+        rows: usize,
+        dim: usize,
+        bytes: &'a [u8],
+    ) -> Result<Self, TtsError> {
+        Self::validate_16(name, rows, dim, bytes)?;
+        Ok(Self::Bf16 { rows, dim, bytes })
+    }
+
+    fn validate_16(name: &str, rows: usize, dim: usize, bytes: &'a [u8]) -> Result<(), TtsError> {
         if rows == 0 || dim == 0 {
             return Err(TtsError::InvalidModel(format!(
                 "embedding {name} has empty shape [{rows}, {dim}]"
@@ -29,10 +48,10 @@ impl<'a> EmbeddingTable<'a> {
         }
         if rows.checked_mul(dim).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
             return Err(TtsError::InvalidModel(format!(
-                "truncated F16 embedding {name}"
+                "truncated 16-bit embedding {name}"
             )));
         }
-        Ok(Self::F16 { rows, dim, bytes })
+        Ok(())
     }
 
     /// Construct a `Q8_0_G32` embedding table from a validated canonical view.
@@ -44,7 +63,7 @@ impl<'a> EmbeddingTable<'a> {
     #[inline]
     pub fn rows(&self) -> usize {
         match self {
-            Self::F16 { rows, .. } => *rows,
+            Self::F16 { rows, .. } | Self::Bf16 { rows, .. } => *rows,
             Self::Q8(v) => v.n,
         }
     }
@@ -52,7 +71,7 @@ impl<'a> EmbeddingTable<'a> {
     #[inline]
     pub fn dim(&self) -> usize {
         match self {
-            Self::F16 { dim, .. } => *dim,
+            Self::F16 { dim, .. } | Self::Bf16 { dim, .. } => *dim,
             Self::Q8(v) => v.k,
         }
     }
@@ -75,11 +94,16 @@ impl<'a> EmbeddingTable<'a> {
             )));
         }
         match *self {
-            Self::F16 { bytes, .. } => {
+            Self::F16 { bytes, .. } | Self::Bf16 { bytes, .. } => {
+                let decode = if matches!(self, Self::Bf16 { .. }) {
+                    bf16_to_f32
+                } else {
+                    f16_to_f32
+                };
                 let start = idx * dim * 2;
                 let row = &bytes[start..start + dim * 2];
                 for (d, &ch) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
-                    *d = f16_to_f32(u16::from_le_bytes(ch));
+                    *d = decode(u16::from_le_bytes(ch));
                 }
             }
             Self::Q8(v) => v.dequantize_row(idx, dst),
@@ -92,21 +116,14 @@ impl<'a> EmbeddingTable<'a> {
     pub fn lookup_clamped_scaled(&self, idx: usize, scale: f32, dst: &mut [f32]) {
         assert!(self.rows() > 0, "cannot lookup into empty embedding table");
         let id = idx.min(self.rows() - 1);
-        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
-        match *self {
-            Self::F16 { dim, bytes, .. } => {
-                let start = id * dim * 2;
-                let row = &bytes[start..start + dim * 2];
-                for (d, &ch) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
-                    *d = f16_to_f32(u16::from_le_bytes(ch)) * scale;
-                }
-            }
-            Self::Q8(v) => {
-                v.dequantize_row(id, dst);
-                for x in dst.iter_mut() {
-                    *x *= scale;
-                }
-            }
+        assert_eq!(
+            dst.len(),
+            self.dim(),
+            "embedding destination length mismatch"
+        );
+        self.lookup(id, dst).expect("clamped lookup");
+        for x in dst {
+            *x *= scale;
         }
     }
 }

@@ -19,6 +19,17 @@ pub fn gqa_attend_single(
     scores: &mut [f32],
     o_tok: &mut [f32],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    if head_dim == 64 && kv_len > 0 {
+        // SAFETY: NEON is mandatory on AArch64; slice bounds are verified inside helper.
+        unsafe {
+            gqa_attend_single_d64_neon(
+                q_tok, k_seq, v_seq, kv_len, num_heads, group_size, kv_dim, scale, scores, o_tok,
+            );
+        }
+        return;
+    }
+
     for head in 0..num_heads {
         let kv_h = head / group_size;
         let q_h = &q_tok[head * head_dim..(head + 1) * head_dim];
@@ -53,6 +64,118 @@ pub fn gqa_attend_single(
             for d in 0..head_dim {
                 o_h[d] += w * v_h[d];
             }
+        }
+    }
+}
+
+/// AArch64 NEON fast path for `head_dim == 64`: keeps the 64-dim query and output accumulators
+/// resident in 16 NEON registers across the sequence scan and uses 4-wide NEON `exp` for softmax.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gqa_attend_single_d64_neon(
+    q_tok: &[f32],
+    k_seq: &[f32],
+    v_seq: &[f32],
+    kv_len: usize,
+    num_heads: usize,
+    group_size: usize,
+    kv_dim: usize,
+    scale: f32,
+    scores: &mut [f32],
+    o_tok: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    assert!(group_size > 0, "gqa group_size must be positive");
+    assert!(scores.len() >= kv_len);
+    let q_elems = num_heads.checked_mul(64).expect("gqa num_heads overflow");
+    assert!(q_tok.len() >= q_elems && o_tok.len() >= q_elems);
+    if num_heads == 0 {
+        return;
+    }
+    let max_kv_h = (num_heads - 1) / group_size;
+    let head_end = max_kv_h
+        .checked_add(1)
+        .and_then(|h| h.checked_mul(64))
+        .expect("gqa kv head overflow");
+    let needed_kv = (kv_len - 1)
+        .checked_mul(kv_dim)
+        .and_then(|row_off| row_off.checked_add(head_end))
+        .expect("gqa kv buffer size overflow");
+    assert!(k_seq.len() >= needed_kv && v_seq.len() >= needed_kv);
+
+    let pk_base = k_seq.as_ptr();
+    let pv_base = v_seq.as_ptr();
+
+    for head in 0..num_heads {
+        let kv_h = head / group_size;
+        let kv_off = kv_h * 64;
+        let pq = q_tok.as_ptr().add(head * 64);
+        let q: [float32x4_t; 16] = [
+            vld1q_f32(pq),
+            vld1q_f32(pq.add(4)),
+            vld1q_f32(pq.add(8)),
+            vld1q_f32(pq.add(12)),
+            vld1q_f32(pq.add(16)),
+            vld1q_f32(pq.add(20)),
+            vld1q_f32(pq.add(24)),
+            vld1q_f32(pq.add(28)),
+            vld1q_f32(pq.add(32)),
+            vld1q_f32(pq.add(36)),
+            vld1q_f32(pq.add(40)),
+            vld1q_f32(pq.add(44)),
+            vld1q_f32(pq.add(48)),
+            vld1q_f32(pq.add(52)),
+            vld1q_f32(pq.add(56)),
+            vld1q_f32(pq.add(60)),
+        ];
+
+        for (t, score_slot) in scores[..kv_len].iter_mut().enumerate() {
+            // Compute exact in-bounds row pointer per step so no past-the-end pointer is formed.
+            let pk = pk_base.add(t * kv_dim + kv_off);
+            let mut s0 = vmulq_f32(q[0], vld1q_f32(pk));
+            let mut s1 = vmulq_f32(q[1], vld1q_f32(pk.add(4)));
+            let mut s2 = vmulq_f32(q[2], vld1q_f32(pk.add(8)));
+            let mut s3 = vmulq_f32(q[3], vld1q_f32(pk.add(12)));
+            s0 = vfmaq_f32(s0, q[4], vld1q_f32(pk.add(16)));
+            s1 = vfmaq_f32(s1, q[5], vld1q_f32(pk.add(20)));
+            s2 = vfmaq_f32(s2, q[6], vld1q_f32(pk.add(24)));
+            s3 = vfmaq_f32(s3, q[7], vld1q_f32(pk.add(28)));
+            s0 = vfmaq_f32(s0, q[8], vld1q_f32(pk.add(32)));
+            s1 = vfmaq_f32(s1, q[9], vld1q_f32(pk.add(36)));
+            s2 = vfmaq_f32(s2, q[10], vld1q_f32(pk.add(40)));
+            s3 = vfmaq_f32(s3, q[11], vld1q_f32(pk.add(44)));
+            s0 = vfmaq_f32(s0, q[12], vld1q_f32(pk.add(48)));
+            s1 = vfmaq_f32(s1, q[13], vld1q_f32(pk.add(52)));
+            s2 = vfmaq_f32(s2, q[14], vld1q_f32(pk.add(56)));
+            s3 = vfmaq_f32(s3, q[15], vld1q_f32(pk.add(60)));
+            *score_slot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))) * scale;
+        }
+
+        voice_hal::ops::softmax_inplace(&mut scores[..kv_len]);
+
+        let mut o = [vdupq_n_f32(0.0); 16];
+        for (ti, &w) in scores[..kv_len].iter().enumerate() {
+            let pv = pv_base.add(ti * kv_dim + kv_off);
+            o[0] = vfmaq_n_f32(o[0], vld1q_f32(pv), w);
+            o[1] = vfmaq_n_f32(o[1], vld1q_f32(pv.add(4)), w);
+            o[2] = vfmaq_n_f32(o[2], vld1q_f32(pv.add(8)), w);
+            o[3] = vfmaq_n_f32(o[3], vld1q_f32(pv.add(12)), w);
+            o[4] = vfmaq_n_f32(o[4], vld1q_f32(pv.add(16)), w);
+            o[5] = vfmaq_n_f32(o[5], vld1q_f32(pv.add(20)), w);
+            o[6] = vfmaq_n_f32(o[6], vld1q_f32(pv.add(24)), w);
+            o[7] = vfmaq_n_f32(o[7], vld1q_f32(pv.add(28)), w);
+            o[8] = vfmaq_n_f32(o[8], vld1q_f32(pv.add(32)), w);
+            o[9] = vfmaq_n_f32(o[9], vld1q_f32(pv.add(36)), w);
+            o[10] = vfmaq_n_f32(o[10], vld1q_f32(pv.add(40)), w);
+            o[11] = vfmaq_n_f32(o[11], vld1q_f32(pv.add(44)), w);
+            o[12] = vfmaq_n_f32(o[12], vld1q_f32(pv.add(48)), w);
+            o[13] = vfmaq_n_f32(o[13], vld1q_f32(pv.add(52)), w);
+            o[14] = vfmaq_n_f32(o[14], vld1q_f32(pv.add(56)), w);
+            o[15] = vfmaq_n_f32(o[15], vld1q_f32(pv.add(60)), w);
+        }
+        let po = o_tok.as_mut_ptr().add(head * 64);
+        for (j, reg) in o.iter().enumerate() {
+            vst1q_f32(po.add(j * 4), *reg);
         }
     }
 }
@@ -183,4 +306,72 @@ pub fn axpy_128_bf16(out: &mut [f32; 128], w: f32, v_bf16: &[u16; 128]) {
             out[d] += w * bf16_to_f32(v_bf16[d]);
         }
     }
+}
+
+/// Parallel single-token GQA. Partition queries only, preserving the scalar
+/// accumulation order for each head and sharing the existing CPU pool.
+/// Each worker owns a bounded stack buffer sized to the model context.
+pub fn gqa_parallel<const CAP: usize>(
+    pool: &voice_hal::ClusterThreadPool,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    len: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    assert!(len > 0 && len <= CAP && head_dim > 0);
+    assert_eq!(q.len(), out.len());
+    assert!(q.len().is_multiple_of(head_dim));
+    assert_eq!(k.len(), v.len());
+    assert!(k.len().is_multiple_of(len));
+    let stride = k.len() / len;
+    assert!(stride > 0 && stride.is_multiple_of(head_dim) && q.len().is_multiple_of(stride));
+    let group_size = q.len() / stride;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    pool.parallel_chunks_mut(out, head_dim, |first, heads| {
+        let mut scores = [0.; CAP];
+        for (i, dst) in heads.chunks_exact_mut(head_dim).enumerate() {
+            let head = first + i;
+            let offset = (head / group_size) * head_dim;
+            gqa_attend_single(
+                &q[head * head_dim..][..head_dim],
+                &k[offset..],
+                &v[offset..],
+                len,
+                1,
+                1,
+                head_dim,
+                stride,
+                scale,
+                &mut scores,
+                dst,
+            );
+        }
+    });
+}
+
+#[test]
+fn grouped_parallel_matches_serial_across_uneven_partitions() {
+    use voice_hal::{ClusterRole, ClusterThreadPool};
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+    let values = |n| (0..n).map(|i| (i as f32 * 0.03).sin()).collect::<Vec<_>>();
+    let (q, k, v) = (values(896), values(128 * 17), values(128 * 17));
+    let mut expected = [0.; 896];
+    let mut actual = [0.; 896];
+    gqa_attend_single(
+        &q,
+        &k,
+        &v,
+        17,
+        14,
+        7,
+        64,
+        128,
+        0.125,
+        &mut [0.; 17],
+        &mut expected,
+    );
+    gqa_parallel::<32>(&pool, &q, &k, &v, 17, 64, &mut actual);
+    assert_eq!(actual, expected);
 }

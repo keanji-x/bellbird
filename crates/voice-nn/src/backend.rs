@@ -4,7 +4,7 @@ use voice_hal::arena::StaticArena;
 use voice_hal::kleidiai::{KleidiCpuBackend, RepackedQ4View};
 use voice_hal::ops::{
     matmul_q8_g32_prequant, matmul_q8_g32_view, quantize_lhs_q8_g32, rmsnorm_batch,
-    rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul, Q8LhsScratch,
+    rmsnorm_inplace, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul_parallel, Q8LhsScratch,
 };
 use voice_hal::quant::CanonicalQ8G32View;
 use voice_hal::thread_pool::ClusterThreadPool;
@@ -14,6 +14,19 @@ use voice_hal::thread_pool::ClusterThreadPool;
 /// NPU / DSP execution intentionally lives at the coarser compiled-subgraph boundary rather than
 /// per-operator dispatch so AOT fusion and on-chip VTCM residency are preserved.
 pub trait ComputeBackend {
+    fn gqa_single<const CAP: usize>(
+        &self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        len: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) where
+        Self: Sized;
+    fn cpu_pool(&self) -> Option<&ClusterThreadPool> {
+        None
+    }
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]);
     fn matmul_q8_g32(&self, m: usize, lhs: &[f32], rhs: CanonicalQ8G32View<'_>, dst: &mut [f32]);
     fn quantize_lhs_q8_g32(
@@ -82,6 +95,23 @@ impl<'a> CpuBackend<'a> {
 }
 
 impl ComputeBackend for CpuBackend<'_> {
+    fn gqa_single<const CAP: usize>(
+        &self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        len: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
+        crate::attention::gqa_parallel::<CAP>(self.pool, query, keys, values, len, head_dim, out);
+    }
+
+    #[inline]
+    fn cpu_pool(&self) -> Option<&ClusterThreadPool> {
+        Some(self.pool)
+    }
+
     #[inline]
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]) {
         let (kleidi, arena) = match (self.kleidi, self.arena) {
@@ -132,7 +162,7 @@ impl ComputeBackend for CpuBackend<'_> {
 
     #[inline]
     fn silu_mul(&self, gate: &[f32], up: &[f32], out: &mut [f32]) {
-        silu_mul(gate, up, out);
+        silu_mul_parallel(self.pool, gate, up, out);
     }
 
     #[inline]

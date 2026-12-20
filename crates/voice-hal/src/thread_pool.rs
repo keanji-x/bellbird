@@ -258,6 +258,62 @@ impl Drop for WorkerDoneGuard<'_> {
     }
 }
 
+/// Reusable lock-free generation barrier for [`ClusterThreadPool::run_team`].
+///
+/// Allows multi-layer CPU loops to synchronize across phases inside a single team dispatch
+/// without re-entering the pool dispatcher between operators. Automatically wakes all waiting
+/// siblings if any worker panics so unwinding never deadlocks.
+pub struct TeamBarrier {
+    parties: usize,
+    arrived: CachePadded<AtomicUsize>,
+    generation: CachePadded<AtomicUsize>,
+    poisoned: CachePadded<AtomicBool>,
+}
+
+impl TeamBarrier {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties: parties.max(1),
+            arrived: CachePadded(AtomicUsize::new(0)),
+            generation: CachePadded(AtomicUsize::new(0)),
+            poisoned: CachePadded(AtomicBool::new(false)),
+        }
+    }
+
+    fn poison(&self) {
+        self.poisoned.0.store(true, Ordering::Release);
+    }
+
+    /// Wait for all team members to reach this barrier. Returns `false` if a sibling panicked.
+    #[inline]
+    pub fn wait(&self) -> bool {
+        if self.parties <= 1 {
+            return !self.poisoned.0.load(Ordering::Acquire);
+        }
+        let gen = self.generation.0.load(Ordering::Acquire);
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.parties {
+            self.arrived.0.store(0, Ordering::Relaxed);
+            self.generation
+                .0
+                .store(gen.wrapping_add(1), Ordering::Release);
+            return !self.poisoned.0.load(Ordering::Acquire);
+        }
+        let mut spins = 0usize;
+        while self.generation.0.load(Ordering::Acquire) == gen {
+            if self.poisoned.0.load(Ordering::Acquire) {
+                return false;
+            }
+            if spins < 8_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
+            }
+        }
+        !self.poisoned.0.load(Ordering::Acquire)
+    }
+}
+
 /// Persistent affinity-pinned worker pool for a specific CPU cluster.
 pub struct ClusterThreadPool {
     role: ClusterRole,
@@ -372,6 +428,11 @@ impl ClusterThreadPool {
         affinity_mask: Vec<usize>,
         spin_iters: usize,
     ) -> Self {
+        assert!(
+            core_ids.len() <= u16::MAX as usize,
+            "ClusterThreadPool worker count {} exceeds 16-bit dispatch_state capacity",
+            core_ids.len()
+        );
         let num_bg = core_ids.len().saturating_sub(1);
 
         let mask_len = affinity_mask.len().max(1);
@@ -605,21 +666,43 @@ impl ClusterThreadPool {
         };
         self.check_health(); // another caller may have failed while we waited
         let active_threads = worker_cap.min(total_tiles);
-        let active_bg = active_threads - 1;
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
             let func = &*(ctx as *const F);
             func(start, end);
         }
 
-        let ctx_ptr = (&f as *const F) as *const ();
+        self.dispatch_epoch(
+            trampoline::<F>,
+            (&f as *const F) as *const (),
+            total_items,
+            grain,
+            active_threads,
+            || {
+                if let Some((start, end)) = compute_slice(0, active_threads, total_items, grain) {
+                    in_callback(&self.shared, || f(start, end));
+                }
+            },
+        );
+    }
 
-        // Safety: `_dispatch_guard` serializes callers, and the previous epoch waited until
-        // all active background workers of that epoch finished reading `job`. Inactive workers
-        // (`worker_id >= active_threads`) never dereference `job`.
+    /// Shared lock-free epoch dispatch used by both [`parallel_for`] and [`run_team`].
+    /// Caller MUST hold `dispatch_busy` and ensure `active_threads >= 2`.
+    fn dispatch_epoch(
+        &self,
+        func: JobFn,
+        ctx_ptr: *const (),
+        total_items: usize,
+        grain: usize,
+        active_threads: usize,
+        run_caller: impl FnOnce(),
+    ) {
+        let active_bg = active_threads - 1;
+        // Safety: caller holds `_dispatch_guard`, and the previous epoch joined all active
+        // background workers before returning. Inactive workers (`>= active_threads`) never read `job`.
         unsafe {
             let job = &mut *self.shared.job.get();
-            job.func = Some(trampoline::<F>);
+            job.func = Some(func);
             job.ctx = ctx_ptr;
             job.total_items = total_items;
             job.grain = grain;
@@ -627,7 +710,8 @@ impl ClusterThreadPool {
         }
 
         self.shared.done_count.0.store(0, Ordering::Relaxed);
-        let prev_epoch = unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
+        let prev_epoch =
+            unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
         let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
         let next_epoch = if next_epoch == 0 { 1 } else { next_epoch };
         // SeqCst pairs with worker's `parked_mask.fetch_or(..., SeqCst)` + `dispatch_state.load(SeqCst)`
@@ -661,16 +745,97 @@ impl ClusterThreadPool {
             expected_done: active_bg,
         };
 
-        // Caller thread executes slice 0 immediately (zero handoff latency!).
-        if let Some((start, end)) = compute_slice(0, active_threads, total_items, grain) {
-            in_callback(&self.shared, || f(start, end));
-        }
-        // No worker may still borrow f when the original panic is resumed.
+        run_caller();
         drop(_wait_guard);
         if self.shared.failed.load(Ordering::Acquire) {
             let payload = self.shared.panic_payloads.lock().unwrap().remove(0);
             resume_unwind(payload);
         }
+    }
+
+    /// Execute `f(worker_id, num_workers, barrier)` once on each active worker inside a single
+    /// persistent parallel region, avoiding per-operator pool dispatch overhead across multi-layer
+    /// inference loops.
+    ///
+    /// # Barrier Contract
+    /// All active workers MUST arrive at the exact same sequence of `barrier.wait()` calls.
+    /// To exit early (e.g., on cancellation), have worker 0 publish a shared stop flag before a
+    /// barrier and have every worker check that flag immediately after `barrier.wait()` returns.
+    /// Returning from a subset of workers before a barrier will deadlock the remaining siblings
+    /// (only panics automatically poison the barrier).
+    ///
+    /// Respects live `mask_core_count`, `max_active_workers`, and nested recursion safety.
+    pub fn run_team<F>(&self, f: F)
+    where
+        F: Fn(usize, usize, &TeamBarrier) + Sync,
+    {
+        self.check_health();
+        let active = ACTIVE_POOL.get();
+        let n_threads = self.core_ids.len();
+        if !active.is_null() || n_threads <= 1 {
+            let barrier = TeamBarrier::new(1);
+            in_callback(&self.shared, || f(0, 1, &barrier));
+            return;
+        }
+
+        let _dispatch_guard = self.acquire_dispatch_lock();
+        self.check_health();
+        let mask_cap = self.shared.mask_core_count.load(Ordering::Acquire).max(1);
+        let active_threads = self
+            .shared
+            .max_active_workers
+            .load(Ordering::Acquire)
+            .min(mask_cap)
+            .clamp(1, n_threads);
+        if active_threads <= 1 {
+            let barrier = TeamBarrier::new(1);
+            in_callback(&self.shared, || f(0, 1, &barrier));
+            return;
+        }
+
+        let barrier = TeamBarrier::new(active_threads);
+
+        struct TeamCtx<'a, F> {
+            func: &'a F,
+            barrier: &'a TeamBarrier,
+            active_threads: usize,
+        }
+        struct PoisonOnPanic<'a>(&'a TeamBarrier, bool);
+        impl Drop for PoisonOnPanic<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.poison();
+                }
+            }
+        }
+        unsafe fn team_trampoline<F: Fn(usize, usize, &TeamBarrier) + Sync>(
+            ctx: *const (),
+            start: usize,
+            _end: usize,
+        ) {
+            let c = &*(ctx as *const TeamCtx<'_, F>);
+            let mut guard = PoisonOnPanic(c.barrier, false);
+            (c.func)(start, c.active_threads, c.barrier);
+            guard.1 = true;
+        }
+
+        let ctx = TeamCtx {
+            func: &f,
+            barrier: &barrier,
+            active_threads,
+        };
+        self.dispatch_epoch(
+            team_trampoline::<F>,
+            (&ctx as *const TeamCtx<'_, F>) as *const (),
+            active_threads,
+            1,
+            active_threads,
+            || {
+                let mut guard = PoisonOnPanic(&barrier, false);
+                in_callback(&self.shared, || f(0, active_threads, &barrier));
+                guard.1 = true;
+            },
+        );
     }
 
     /// Execute `f(chunk_start, subslice)` in parallel over disjoint mutable chunks of `slice`.
@@ -1242,5 +1407,33 @@ mod tests {
         let got: Vec<usize> = cells.into_iter().map(Cell::into_inner).collect();
         let expected: Vec<usize> = (1..=48).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn run_team_synchronizes_multi_phase_work_and_propagates_panic_without_deadlock() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let phase_a: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        let phase_b = AtomicUsize::new(0);
+        pool.run_team(|tid, n, barrier| {
+            assert_eq!(n, 4);
+            phase_a[tid].store(tid + 1, Ordering::Release);
+            assert!(barrier.wait());
+            let sum: usize = phase_a.iter().map(|v| v.load(Ordering::Acquire)).sum();
+            assert_eq!(sum, 10);
+            assert!(barrier.wait());
+            phase_b.fetch_add(sum, Ordering::Relaxed);
+        });
+        assert_eq!(phase_b.load(Ordering::Relaxed), 40);
+
+        let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            panic_pool.run_team(|tid, _, barrier| {
+                if tid == 2 {
+                    panic!("team boom");
+                }
+                let _ = barrier.wait();
+            });
+        }));
+        assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"team boom"));
     }
 }

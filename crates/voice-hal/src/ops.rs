@@ -41,6 +41,107 @@ fn check_stride(len: usize, rows: usize, cols: usize, stride: usize) {
     );
 }
 
+/// Fast, accurate 4-lane AArch64 NEON `exp(x)` using Cody-Waite range reduction and a degree-6
+/// Taylor polynomial (< 3 ULP relative error across `[-87.3, 88.3]`). Lanes below `-87.33655`
+/// (including `-inf` attention masks) flush to exact `0.0`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_exp_f32x4(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    let lo = vdupq_n_f32(-87.336_55_f32);
+    let hi = vdupq_n_f32(88.376_26_f32);
+    let underflow = vcltq_f32(x, lo);
+    let xc = vminq_f32(vmaxq_f32(x, lo), hi);
+    let log2e = vdupq_n_f32(std::f32::consts::LOG2_E);
+    let n_f = vrndnq_f32(vmulq_f32(xc, log2e));
+    let ln2_hi = vdupq_n_f32(0.693_145_75_f32);
+    let ln2_lo = vdupq_n_f32(1.428_606_8e-6_f32);
+    let r = vfmsq_f32(vfmsq_f32(xc, n_f, ln2_hi), n_f, ln2_lo);
+    let mut p = vdupq_n_f32(1.388_888_9e-3_f32);
+    p = vfmaq_f32(vdupq_n_f32(8.333_334e-3_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.166_666_8e-2_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.666_666_7e-1_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5_f32), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0_f32), p, r);
+    let poly = vfmaq_f32(vdupq_n_f32(1.0_f32), p, r);
+    let n_i = vcvtnq_s32_f32(n_f);
+    let pow2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_i, vdupq_n_s32(127))));
+    let res = vmulq_f32(poly, pow2);
+    vbslq_f32(underflow, vdupq_n_f32(0.0), res)
+}
+
+/// Numerically stable in-place softmax over `scores`, using 4-wide NEON `exp` on AArch64.
+#[inline]
+pub fn softmax_inplace(scores: &mut [f32]) {
+    let n = scores.len();
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let ps = scores.as_mut_ptr();
+        let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            vmax = vmaxq_f32(vmax, vld1q_f32(ps.add(i)));
+            i += 4;
+        }
+        let mut max_s = vmaxvq_f32(vmax);
+        while i < n {
+            max_s = max_s.max(*ps.add(i));
+            i += 1;
+        }
+        let vmax = vdupq_n_f32(max_s);
+        let mut vsum = vdupq_n_f32(0.0);
+        let mut j = 0usize;
+        while j + 4 <= n {
+            let e = neon_exp_f32x4(vsubq_f32(vld1q_f32(ps.add(j)), vmax));
+            vst1q_f32(ps.add(j), e);
+            vsum = vaddq_f32(vsum, e);
+            j += 4;
+        }
+        let mut sum_exp = vaddvq_f32(vsum);
+        while j < n {
+            let e = (*ps.add(j) - max_s).exp();
+            *ps.add(j) = e;
+            sum_exp += e;
+            j += 1;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+        let vinv = vdupq_n_f32(inv_sum);
+        let mut k = 0usize;
+        while k + 4 <= n {
+            vst1q_f32(ps.add(k), vmulq_f32(vld1q_f32(ps.add(k)), vinv));
+            k += 4;
+        }
+        while k < n {
+            *ps.add(k) *= inv_sum;
+            k += 1;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut max_s = f32::NEG_INFINITY;
+        for &s in scores.iter() {
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for s in scores.iter_mut() {
+            let e = (*s - max_s).exp();
+            *s = e;
+            sum_exp += e;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+        for s in scores.iter_mut() {
+            *s *= inv_sum;
+        }
+    }
+}
+
 /// RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
 #[inline]
 pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
@@ -48,13 +149,61 @@ pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     assert_eq!(weight.len(), n);
     assert_eq!(out.len(), n);
 
-    let mut sum_sq = 0.0f32;
-    for &v in x {
-        sum_sq += v * v;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let px = x.as_ptr();
+        let pw = weight.as_ptr();
+        let po = out.as_mut_ptr();
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut s2 = vdupq_n_f32(0.0);
+        let mut s3 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let v0 = vld1q_f32(px.add(i));
+            let v1 = vld1q_f32(px.add(i + 4));
+            let v2 = vld1q_f32(px.add(i + 8));
+            let v3 = vld1q_f32(px.add(i + 12));
+            s0 = vfmaq_f32(s0, v0, v0);
+            s1 = vfmaq_f32(s1, v1, v1);
+            s2 = vfmaq_f32(s2, v2, v2);
+            s3 = vfmaq_f32(s3, v3, v3);
+            i += 16;
+        }
+        let mut sum_sq = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+        while i < n {
+            let v = *px.add(i);
+            sum_sq += v * v;
+            i += 1;
+        }
+        let inv_rms = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
+        let vinv = vdupq_n_f32(inv_rms);
+        let mut j = 0usize;
+        while j + 16 <= n {
+            vst1q_f32(po.add(j), vmulq_f32(vmulq_f32(vld1q_f32(px.add(j)), vinv), vld1q_f32(pw.add(j))));
+            vst1q_f32(po.add(j + 4), vmulq_f32(vmulq_f32(vld1q_f32(px.add(j + 4)), vinv), vld1q_f32(pw.add(j + 4))));
+            vst1q_f32(po.add(j + 8), vmulq_f32(vmulq_f32(vld1q_f32(px.add(j + 8)), vinv), vld1q_f32(pw.add(j + 8))));
+            vst1q_f32(po.add(j + 12), vmulq_f32(vmulq_f32(vld1q_f32(px.add(j + 12)), vinv), vld1q_f32(pw.add(j + 12))));
+            j += 16;
+        }
+        while j < n {
+            *po.add(j) = *px.add(j) * inv_rms * *pw.add(j);
+            j += 1;
+        }
+        return;
     }
-    let inv_rms = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
-    for i in 0..n {
-        out[i] = x[i] * inv_rms * weight[i];
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum_sq = 0.0f32;
+        for &v in x {
+            sum_sq += v * v;
+        }
+        let inv_rms = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
+        for i in 0..n {
+            out[i] = x[i] * inv_rms * weight[i];
+        }
     }
 }
 
@@ -95,11 +244,53 @@ pub fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let n = gate.len();
     assert_eq!(up.len(), n);
     assert_eq!(out.len(), n);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let pg = gate.as_ptr();
+        let pu = up.as_ptr();
+        let po = out.as_mut_ptr();
+        let one = vdupq_n_f32(1.0_f32);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let g = vld1q_f32(pg.add(i));
+            let u = vld1q_f32(pu.add(i));
+            let e = neon_exp_f32x4(vnegq_f32(g));
+            let sig = vdivq_f32(one, vaddq_f32(one, e));
+            vst1q_f32(po.add(i), vmulq_f32(vmulq_f32(g, sig), u));
+            i += 4;
+        }
+        while i < n {
+            let g = *pg.add(i);
+            let sig = 1.0f32 / (1.0f32 + (-g).exp());
+            *po.add(i) = (g * sig) * *pu.add(i);
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for i in 0..n {
         let g = gate[i];
         let sig = 1.0f32 / (1.0f32 + (-g).exp());
         out[i] = (g * sig) * up[i];
     }
+}
+
+/// Parallel fused SwiGLU across `pool` for wide MLP vectors (e.g. `FF = 4864`), avoiding
+/// single-threaded stalls between consecutive parallel GEMVs.
+pub fn silu_mul_parallel(pool: &ClusterThreadPool, gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    assert_eq!(up.len(), n);
+    assert_eq!(out.len(), n);
+    if n < 1024 || pool.num_threads() <= 1 {
+        silu_mul(gate, up, out);
+        return;
+    }
+    pool.parallel_chunks_mut(out, 256, |chunk, dst| {
+        let start = chunk * 256;
+        let end = start + dst.len();
+        silu_mul(&gate[start..end], &up[start..end], dst);
+    });
 }
 
 /// Precomputed Rotary Positional Embedding (RoPE) cos/sin table for positions `[0, max_seq)`.
