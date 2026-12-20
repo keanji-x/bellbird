@@ -299,7 +299,7 @@ fn init_with_output(
         if let Some(ref dir) = voices_dir_opt {
             pipeline.set_voices_dir(dir)?;
         }
-        Ok((pipeline, apply_guard))
+        Ok::<_, TtsError>((pipeline, apply_guard))
     };
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
