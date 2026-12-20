@@ -230,7 +230,7 @@ object VoicePreferences {
     // Commit the source and its delivery together for background TTS.
     private fun android.content.SharedPreferences.Editor.select(item: StylePresetEntry) =
         putString(KEY_DEFAULT_STYLE_PRESET_ID, item.id)
-            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { DEFAULT_VOICE_ID })
+            .putString(KEY_DEFAULT_VOICE_ID, item.backing.speakerVoiceId)
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -244,8 +244,12 @@ object VoicePreferences {
             val id = (obj["id"] as? String).orEmpty().trim()
             val prompt = sanitizeControlPrompt(obj["controlPrompt"] as? String)
             val source = (obj["sourceId"] as? String).orEmpty().trim()
-            if (id.isEmpty() || (prompt.isEmpty() && source.isEmpty())) continue
-            val sourceIsDesigned = source.isNotEmpty() && (obj["sourceIsDesigned"] as? Boolean == true)
+            val backing = RoleBacking.fromRaw(
+                sourceId = source,
+                sourceIsDesigned = obj["sourceIsDesigned"] as? Boolean == true,
+                controlPrompt = prompt,
+            )
+            if (id.isEmpty() || backing is RoleBacking.BuiltinDefault) continue
             val displayName = truncateCodePoints((obj["displayName"] as? String).orEmpty().trim(), MAX_DISPLAY_NAME_CHARS)
                 .ifEmpty { truncateCodePoints(prompt, 12) }
             val description = truncateCodePoints((obj["description"] as? String).orEmpty().trim(), MAX_DESCRIPTION_CHARS)
@@ -254,8 +258,8 @@ object VoicePreferences {
                     id = id,
                     displayName = displayName,
                     controlPrompt = prompt,
-                    sourceId = source,
-                    sourceIsDesigned = sourceIsDesigned,
+                    sourceId = backing.anchoredVoiceId.orEmpty(),
+                    sourceIsDesigned = backing.isDesignedAnchor,
                     description = description,
                     isCustom = true,
                 )
@@ -281,7 +285,7 @@ object VoicePreferences {
             sb.append(",\"sourceId\":")
             appendJsonString(sb, p.sourceId)
             sb.append(",\"sourceIsDesigned\":")
-            sb.append(p.sourceIsDesigned && p.sourceId.isNotEmpty())
+            sb.append(p.backing.isDesignedAnchor)
             sb.append('}')
         }
         sb.append(']')
@@ -546,7 +550,12 @@ object VoicePreferences {
     ): StylePresetEntry? {
         val cleanPrompt = sanitizeControlPrompt(controlPrompt)
         val cleanSource = sourceId.trim()
-        if (cleanPrompt.isEmpty() && cleanSource.isEmpty()) return null
+        val backing = RoleBacking.fromRaw(
+            sourceId = cleanSource,
+            sourceIsDesigned = sourceIsDesigned,
+            controlPrompt = cleanPrompt,
+        )
+        if (backing is RoleBacking.BuiltinDefault) return null
         val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
             ?: "custom_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         if (cleanId == DEFAULT_STYLE_PRESET_ID || cleanId in builtinIds) return null
@@ -561,8 +570,8 @@ object VoicePreferences {
                 id = cleanId,
                 displayName = cleanName,
                 controlPrompt = cleanPrompt,
-                sourceId = cleanSource,
-                sourceIsDesigned = sourceIsDesigned && cleanSource.isNotEmpty(),
+                sourceId = backing.anchoredVoiceId.orEmpty(),
+                sourceIsDesigned = backing.isDesignedAnchor,
                 description = cleanDesc,
                 isCustom = true,
             )
@@ -631,16 +640,14 @@ object VoicePreferences {
     }
 
     /**
-     * Effective delivery control prompt for a saved preset.
+     * Effective delivery control prompt for a saved preset, derived from [RoleBacking].
      *
-     * Saved Voice-Designed `.bbvoice` roles (`sourceIsDesigned && sourceId.isNotEmpty()`) ALREADY
-     * have their design prompt baked into their acoustic anchor; re-applying it on top of
+     * Saved Voice-Designed `.bbvoice` roles (`RoleBacking.DesignedAnchor`) ALREADY have their
+     * design prompt baked into their acoustic anchor; re-applying it on top of
      * `[103, ref_patches, 104]` causes double-application buzz and timbre drift.
      */
-    internal fun effectiveDeliveryPrompt(entry: StylePresetEntry): String? {
-        if (entry.sourceIsDesigned && entry.sourceId.isNotEmpty()) return null
-        return sanitizeControlPrompt(entry.controlPrompt).takeIf { it.isNotEmpty() }
-    }
+    internal fun effectiveDeliveryPrompt(entry: StylePresetEntry): String? =
+        entry.backing.effectiveDeliveryPrompt
 
     /**
      * Resolve a preset ID to its sanitized semantic control prompt, or `null` for neutral/unknown
@@ -683,9 +690,10 @@ object VoicePreferences {
         val match = (builtins + customs).firstOrNull { it.id == activeId } ?: return null
         // A client may pin a different voice. A speaker can back multiple roles,
         // so never infer a delivery style from the speaker alone.
+        val backing = match.backing
         val targetVoice = voiceId.trim().ifEmpty { DEFAULT_VOICE_ID }
-        if (targetVoice != match.sourceId.ifEmpty { DEFAULT_VOICE_ID }) return null
-        return effectiveDeliveryPrompt(match)
+        if (targetVoice != backing.speakerVoiceId) return null
+        return backing.effectiveDeliveryPrompt
     }
 
     fun hasOpenedSetup(context: Context): Boolean =

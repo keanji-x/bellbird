@@ -413,20 +413,26 @@ internal data class BatchStylePresetMeta(
 )
 
 internal fun StylePresetEntry.toBatchStylePresetMeta(): BatchStylePresetMeta {
-    val cleanSource = sourceId.trim().takeIf { it.isNotEmpty() }
-    val isDesigned = sourceIsDesigned && cleanSource != null
+    val roleBacking = backing
     return BatchStylePresetMeta(
         id = id,
-        deliveryPrompt = VoicePreferences.effectiveDeliveryPrompt(this) ?: "",
-        sourceId = cleanSource,
-        sourceIsDesigned = isDesigned,
-        bakedPrompt = if (isDesigned) {
-            VoicePreferences.sanitizeControlPrompt(controlPrompt).takeIf { it.isNotEmpty() }
-        } else {
-            null
-        },
+        deliveryPrompt = roleBacking.effectiveDeliveryPrompt ?: "",
+        sourceId = roleBacking.anchoredVoiceId,
+        sourceIsDesigned = roleBacking.isDesignedAnchor,
+        bakedPrompt = (roleBacking as? RoleBacking.DesignedAnchor)
+            ?.bakedPrompt
+            ?.takeIf { it.isNotEmpty() },
     )
 }
+
+internal fun BatchStylePresetMeta.toRoleBacking(
+    sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
+): RoleBacking = RoleBacking.fromRaw(
+    sourceId = sourceId.orEmpty(),
+    sourceIsDesigned = sourceIsDesigned,
+    controlPrompt = if (sourceIsDesigned) bakedPrompt.orEmpty() else deliveryPrompt,
+    sanitize = { sanitizeControl(it) },
+)
 
 internal sealed class PreviewStartResolution {
     data class Ready(
@@ -440,11 +446,11 @@ internal sealed class PreviewStartResolution {
 
 /**
  * Pure voiceId + delivery-control resolution for `MainActivity.startPreview`:
- * - Preset-only requests prefer `match.sourceId` when `requestedVoiceId` is null/blank so
- *   non-active saved roles (cloned or designed) do not silently fall back to the global default.
- * - Saved Voice-Designed roles (`sourceIsDesigned && sourceId.isNotEmpty()`) suppress re-applying
- *   their baked design prompt when `voiceDesign == false` (both via preset lookup and when echoed
- *   in `explicitPrompt`), while preserving distinct delivery instructions and `voiceDesign == true`.
+ * - Preset-only requests prefer `RoleBacking.anchoredVoiceId` when `requestedVoiceId` is null/blank
+ *   so non-active saved roles (cloned or designed) do not silently fall back to the global default.
+ * - Saved Voice-Designed roles (`RoleBacking.DesignedAnchor`) suppress re-applying their baked
+ *   design prompt when `voiceDesign == false` (both via preset lookup and when echoed in
+ *   `explicitPrompt`), while preserving distinct delivery instructions and `voiceDesign == true`.
  */
 internal fun resolvePreviewStartRequest(
     requestedVoiceId: String?,
@@ -462,15 +468,16 @@ internal fun resolvePreviewStartRequest(
     } else {
         null
     }
+    val matchedBacking = matchedPreset?.backing { sanitizeControl(it) }
 
     if (explicitPrompt == null && cleanPresetId.isNotEmpty()) {
-        if (matchedPreset == null) {
+        if (matchedBacking == null) {
             return PreviewStartResolution.UnknownPreset(cleanPresetId)
         }
         val resolvedVoiceId = cleanRequestedVoice.ifEmpty {
-            matchedPreset.sourceId.trim().ifEmpty { defaultVoiceId }
+            matchedBacking.anchoredVoiceId ?: defaultVoiceId
         }
-        val delivery = VoicePreferences.effectiveDeliveryPrompt(matchedPreset).orEmpty()
+        val delivery = matchedBacking.effectiveDeliveryPrompt.orEmpty()
         val effectivePrompt = if (
             delivery.isNotEmpty() &&
             isBakedDesignedPromptForVoice(resolvedVoiceId, delivery, allPresets, sanitizeControl)
@@ -487,7 +494,7 @@ internal fun resolvePreviewStartRequest(
     }
 
     val resolvedVoiceId = cleanRequestedVoice.ifEmpty {
-        matchedPreset?.sourceId?.trim()?.takeIf { it.isNotEmpty() } ?: defaultVoiceId
+        matchedBacking?.anchoredVoiceId ?: defaultVoiceId
     }
     val resolvedPrompt = if (
         explicitPrompt != null &&
@@ -516,9 +523,7 @@ private fun isBakedDesignedPromptForVoice(
     val cleanPrompt = sanitizeControl(prompt)
     if (cleanPrompt.isEmpty()) return false
     return allPresets.any { entry ->
-        entry.sourceIsDesigned &&
-            entry.sourceId.trim() == cleanVoice &&
-            sanitizeControl(entry.controlPrompt) == cleanPrompt
+        entry.backing { sanitizeControl(it) }.isBakedDesignPromptFor(cleanVoice, cleanPrompt)
     }
 }
 
@@ -679,9 +684,8 @@ internal object BatchStreamValidator {
     /**
      * Suppresses [ValidatedBatchItem.effectiveControl] to `null` ONLY when it matches a baked
      * Voice-Design description already embedded in [resolvedVoiceId]'s acoustic anchor
-     * (`sourceIsDesigned == true && sourceId == resolvedVoiceId`). Distinct delivery instructions
-     * on that designed voice and all prompts on cloned voices (`sourceIsDesigned == false`) are
-     * preserved untouched.
+     * ([RoleBacking.DesignedAnchor]). Distinct delivery instructions on that designed voice and
+     * all prompts on cloned voices ([RoleBacking.ClonedAnchor]) are preserved untouched.
      */
     fun suppressBakedDesignedPrompts(
         items: List<ValidatedBatchItem>,
@@ -692,11 +696,10 @@ internal object BatchStreamValidator {
         val cleanVoiceId = resolvedVoiceId.trim()
         if (cleanVoiceId.isEmpty() || items.isEmpty()) return items
         val bakedPrompts = knownPresets.mapNotNullTo(HashSet()) { meta ->
-            if (meta.sourceIsDesigned && meta.sourceId?.trim() == cleanVoiceId) {
-                sanitizeControl(meta.bakedPrompt).takeIf { it.isNotEmpty() }
-            } else {
-                null
-            }
+            val backing = meta.toRoleBacking(sanitizeControl)
+            (backing as? RoleBacking.DesignedAnchor)
+                ?.takeIf { it.voiceId == cleanVoiceId && it.bakedPrompt.isNotEmpty() }
+                ?.bakedPrompt
         }
         if (bakedPrompts.isEmpty()) return items
         return items.map { item ->
