@@ -1,5 +1,7 @@
 """Build the denoiser's entry and exit projections and pack the fixed test window."""
 
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -7,9 +9,9 @@ import numpy as np
 from tower import Graph, tensors
 
 
-def export(gguf, ref, directory, frames=128):
+def export(gguf, ref, directory, frames=128, quant=None, calib=None):
     weights = tensors(gguf)
-    g = Graph(weights, "dit", 279)
+    g = Graph(weights, "dit", 279, quant=quant, calib=calib)
     g.prefix = "dit/model."
     prefix = 2 + sum(
         (ref / (name + ".f32")).stat().st_size // 4096 for name in ("prompt", "lyrics")
@@ -79,7 +81,7 @@ def export(gguf, ref, directory, frames=128):
         [prefix + frames, hidden],
         directory / "front.onnx",
     )
-    g = Graph(weights, "dit", 279)
+    g = Graph(weights, "dit", 279, quant=quant, calib=calib)
     g.prefix = "dit/model."
     out = g.project(
         g.project(
@@ -91,4 +93,13 @@ def export(gguf, ref, directory, frames=128):
 
 
 if __name__ == "__main__":
-    export(*map(Path, sys.argv[1:]))
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("gguf", type=Path)
+    p.add_argument("ref", type=Path)
+    p.add_argument("directory", type=Path)
+    p.add_argument("--frames", type=int, default=128)
+    p.add_argument("--quant", choices=["w4a16", "w8a16", "w8a8"], default=None)
+    p.add_argument("--calib", type=Path, default=None)
+    a = p.parse_args()
+    calib = json.loads(a.calib.read_text()) if a.calib else None
+    export(a.gguf, a.ref, a.directory, frames=a.frames, quant=a.quant, calib=calib)

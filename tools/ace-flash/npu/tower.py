@@ -1,6 +1,8 @@
 """Fixed-shape ACE Flash transformer export for the SM8750 experiment."""
 
 import argparse
+import json
+import sys
 from pathlib import Path
 
 import gguf
@@ -9,6 +11,16 @@ import onnx
 from extract import WeightsOnly
 from onnx import TensorProto, numpy_helper
 from onnx import helper as h
+
+_EXPORT_DIR = str(Path(__file__).resolve().parents[2] / "qnn-locdit-export")
+if _EXPORT_DIR not in sys.path:
+    sys.path.insert(0, _EXPORT_DIR)
+from export_common import make_int4_initializer
+from htp_ops import (
+    compute_act_qparams_from_range,
+    quantize_weight_int4_block32,
+    quantize_weight_per_channel,
+)
 
 PREFIX = {
     "dit": "dit/model.transformer",
@@ -30,11 +42,26 @@ def tensors(path):
 
 
 class Graph:
-    def __init__(self, weights, tower, n, frames=128):
+    def __init__(
+        self,
+        weights,
+        tower,
+        n,
+        frames=128,
+        quant=None,
+        calib=None,
+        record_io=False,
+        chunk_size=64,
+    ):
         self.weights = weights
         self.tower = tower
         self.width = 2048 if tower in ("dit", "lm") else 1024
         self.n, self.frames = n, frames
+        self.quant = quant  # None | "w4a16" | "w8a16" | "w8a8"
+        self.calib = calib or {}
+        self.record_io = record_io
+        self.recorded = {}  # key -> tensor_name
+        self.chunk_size = chunk_size
         self.nodes = []
         self.params = {}
         self.prefix = ""
@@ -46,28 +73,92 @@ class Graph:
             name = "const_" + str(len(self.params))
         if name not in self.params:
             value = np.asarray(x)
-            value = value.astype(
-                np.int64 if value.dtype.kind in "iu" else np.float32, copy=False
-            )
+            if value.dtype in (np.int8, np.uint8, np.uint16, np.int16):
+                pass
+            else:
+                value = value.astype(
+                    np.int64 if value.dtype.kind in "iu" else np.float32, copy=False
+                )
             self.params[name] = numpy_helper.from_array(value, name)
         return name
 
     def op(self, kind, *args, **kw):
         out = f"{kind}_{len(self.nodes)}"
+        if self.quant is not None and kind in ("ReduceMax", "ReduceMean", "ReduceSum") and "axes" in kw:
+            axes = np.array(kw.pop("axes"), dtype=np.int64)
+            args = (*args, axes)
         self.nodes.append(
             h.make_node(kind, [self.c(x) for x in args], [out], name=out, **kw)
         )
         return out
 
+    def qdq(self, x, rmin, rmax, dtype_act="uint16", tag="q"):
+        scale, zp = compute_act_qparams_from_range(rmin, rmax, dtype_act=dtype_act)
+        idx = len(self.nodes)
+        sn = self.c(np.array(scale, dtype=np.float32), f"{tag}_s_{idx}")
+        zn = self.c(np.array(zp, dtype=np.asarray(zp).dtype), f"{tag}_z_{idx}")
+        domain = "com.microsoft" if dtype_act == "uint16" else ""
+        q = f"{tag}_q_{idx}"
+        dq = f"{tag}_dq_{idx}"
+        self.nodes.append(h.make_node("QuantizeLinear", [x, sn, zn], [q], name=q, domain=domain))
+        self.nodes.append(h.make_node("DequantizeLinear", [q, sn, zn], [dq], name=dq, domain=domain))
+        return dq
+
     def get(self, name):
         t = self.weights[self.prefix + name]
         return gguf.dequantize(t.data, t.tensor_type).astype(np.float32, copy=False)
 
+    def _quant_linear(self, x, w_nk, key, bias=None):
+        """Emit native Hexagon HTP W4A16 / W8A16 / W8A8 quantized MatMul."""
+        # Keep tiny projections (e.g. GDN in_proj_a/b [16, 2048]) in FP16 for precision.
+        n_out, k_in = w_nk.shape
+        if self.quant is None or k_in < 128 or n_out < 128 or (self.quant == "w4a16" and k_in % 32 != 0):
+            y = self.op("MatMul", x, self.c(w_nk.T, key + ".weight"))
+            if bias is not None:
+                y = self.op("Add", y, bias)
+            return y
+
+        dtype_act = "uint8" if self.quant == "w8a8" else "uint16"
+        in_lo, in_hi = self.calib.get(key + ".in", (-16.0, 16.0))
+        out_lo, out_hi = self.calib.get(key + ".out", (-32.0, 32.0))
+        x_dq = self.qdq(x, in_lo, in_hi, dtype_act=dtype_act, tag=f"qin_{len(self.nodes)}")
+
+        wn = key + ".w_q"
+        ws = key + ".w_s"
+        wz = key + ".w_z"
+        wdq = f"wdq_{len(self.nodes)}"
+        if self.quant == "w4a16":
+            if wn not in self.params:
+                w_q, w_s, w_z = quantize_weight_int4_block32(w_nk, block_size=32)
+                self.params[wn] = make_int4_initializer(wn, w_q)
+                self.params[ws] = numpy_helper.from_array(w_s, ws)
+                self.params[wz] = make_int4_initializer(wz, w_z)
+            self.nodes.append(
+                h.make_node("DequantizeLinear", [wn, ws, wz], [wdq], name=wdq, axis=0, block_size=32)
+            )
+        else:
+            if wn not in self.params:
+                w_q, w_s, w_z = quantize_weight_per_channel(w_nk, bits=8)
+                self.params[wn] = numpy_helper.from_array(w_q, wn)
+                self.params[ws] = numpy_helper.from_array(w_s, ws)
+                self.params[wz] = numpy_helper.from_array(w_z, wz)
+            self.nodes.append(
+                h.make_node("DequantizeLinear", [wn, ws, wz], [wdq], name=wdq, axis=1)
+            )
+        y = self.op("MatMul", x_dq, wdq)
+        if bias is not None:
+            y = self.op("Add", y, bias)
+        return self.qdq(y, out_lo, out_hi, dtype_act=dtype_act, tag=f"qout_{len(self.nodes)}")
+
     def project(self, x, name):
+        key = self.prefix + name
         w = self.get(name + ".weight")
-        y = self.op("MatMul", x, self.c(w.T, self.prefix + name + ".weight"))
-        if self.prefix + name + ".bias" in self.weights:
-            y = self.op("Add", y, self.get(name + ".bias"))
+        bias = self.get(name + ".bias") if (key + ".bias") in self.weights else None
+        if self.record_io:
+            self.recorded[key + ".in"] = x
+        y = self._quant_linear(x, w, key, bias=bias)
+        if self.record_io:
+            self.recorded[key + ".out"] = y
         return y
 
     def norm(self, x, weight=None, plus=True, gain=1.0):
@@ -156,27 +247,45 @@ class Graph:
             q0 = op("Gather", q0, np.arange(n)[::-1], axis=1)
         return out, q0
 
-    def recurrence(self, q, k, v, b, rate, heads=16):
-        """Return the normalized-query delta recurrence, with zero initial state."""
-        op, n = self.op, self.n
-        lower = np.tril(np.ones((n, n), dtype=np.float32))
-        sums = self.transpose(op("MatMul", lower, rate), 1, 0)
-        sums = op("Reshape", sums, [heads, n, 1])
-        diff = op("Sub", sums, self.transpose(sums, 0, 2, 1))
-        decay = op("Mul", op("Exp", op("Max", op("Min", diff, 0.0), -14.0)), lower)
+    def delta_block(self, q, k, v, b, rate, state, m, heads=16):
+        """Exact causal delta recurrence over a chunk of length m <= chunk_size."""
+        op = self.op
+        if m == 1:
+            decay = op("Reshape", op("Exp", op("Max", op("Min", rate, 0.0), -14.0)), [heads, 1, 1])
+            if state is None:
+                diff = op("Mul", b, v)
+                new = op("Mul", self.transpose(k, 0, 2, 1), diff)
+            else:
+                old = op("Mul", state, decay)
+                diff = op("Mul", b, op("Sub", v, op("MatMul", k, old)))
+                new = op("Add", old, op("Mul", self.transpose(k, 0, 2, 1), diff))
+            return op("Mul", op("MatMul", q, new), float(128**-0.5)), new
+
+        lower = np.tril(np.ones((m, m), dtype=np.float32))
+        prefix = self.transpose(op("MatMul", lower, rate), 1, 0)
+        prefix = op("Reshape", prefix, [heads, m, 1])
+
+        def exp(x):
+            return op("Exp", op("Max", op("Min", x, 0.0), -14.0))
+
+        damping = exp(prefix)
+        gaps = exp(op("Sub", prefix, self.transpose(prefix, 0, 2, 1)))
+        weights = op("Mul", gaps, lower)
         kt = self.transpose(k, 0, 2, 1)
-        coeff = op("Mul", op("Mul", op("MatMul", k, kt), decay), -np.tril(lower, -1))
+        if state is None:
+            rhs = op("Mul", b, v)
+        else:
+            rhs = op("Mul", b, op("Sub", v, op("Mul", damping, op("MatMul", k, state))))
+
+        coeff = op("Mul", op("Mul", op("MatMul", k, kt), gaps), -np.tril(lower, -1))
         coeff = op("Mul", coeff, b)
-        # Solve the causal recurrence by joining adjacent solved intervals.
-        # A single global Neumann series has huge intermediate powers for
-        # nearly aligned keys. Off-diagonal block substitution avoids these.
-        rows, cols = np.indices((n, n))
+        rows, cols = np.indices((m, m))
         inverse = op(
             "Add",
             op("Mul", coeff, np.tril(lower, -1) * (rows // 2 == cols // 2)),
-            np.eye(n, dtype=np.float32),
+            np.eye(m, dtype=np.float32),
         )
-        for level in range(1, (n - 1).bit_length()):
+        for level in range(1, (m - 1).bit_length()):
             half = 2**level
             cross = (rows // (2 * half) == cols // (2 * half)) & (
                 rows // half > cols // half
@@ -187,10 +296,46 @@ class Graph:
                 inverse,
                 op("MatMul", op("MatMul", inverse, cross_coeff), inverse),
             )
-        rhs = op("MatMul", inverse, op("Mul", b, v))
-        out = op("MatMul", op("Mul", op("MatMul", q, kt), decay), rhs)
-        out = op("Mul", out, float(128**-0.5))
-        return out
+        updates = op("MatMul", inverse, rhs)
+        att = op("Mul", op("MatMul", q, kt), weights)
+        if state is None:
+            out = op("MatMul", att, updates)
+        else:
+            out = op("Add", op("Mul", damping, op("MatMul", q, state)), op("MatMul", att, updates))
+        last = self.cut(weights, 1, m - 1, m)
+        if state is None:
+            final = op("MatMul", op("Mul", kt, last), updates)
+        else:
+            final = op(
+                "Add",
+                op("Mul", state, self.cut(damping, 1, m - 1, m)),
+                op("MatMul", op("Mul", kt, last), updates),
+            )
+        return op("Mul", out, float(128**-0.5)), final
+
+    def recurrence(self, q, k, v, b, rate, heads=16):
+        """Chunked WY Gated DeltaNet: O(N * C^2 + N * d^2) with VTCM-resident state."""
+        n, cs = self.n, self.chunk_size
+        if n <= cs:
+            out, _ = self.delta_block(q, k, v, b, rate, None, n, heads=heads)
+            return out
+        chunks = []
+        state = None
+        for start in range(0, n, cs):
+            end = min(start + cs, n)
+            m = end - start
+            out_c, state = self.delta_block(
+                self.cut(q, 1, start, end),
+                self.cut(k, 1, start, end),
+                self.cut(v, 1, start, end),
+                self.cut(b, 1, start, end),
+                self.cut(rate, 0, start, end),
+                state,
+                m,
+                heads=heads,
+            )
+            chunks.append(out_c)
+        return self.op("Concat", *chunks, axis=1)
 
     def attend(self, q, k, v, d, causal=False):
         logits = self.op(
@@ -289,17 +434,24 @@ class Graph:
         return self.op("Add", x, self.project(hidden, "mlp.down_proj"))
 
     def save(self, src, dst, input_shape, output_shape, path):
+        outputs = [h.make_tensor_value_info(dst, TensorProto.FLOAT, output_shape)]
+        if self.record_io:
+            for key, tname in self.recorded.items():
+                outputs.append(h.make_tensor_value_info(tname, TensorProto.FLOAT, None))
         graph = h.make_graph(
             self.nodes,
             path.stem,
             [h.make_tensor_value_info(src, TensorProto.FLOAT, input_shape)],
-            [h.make_tensor_value_info(dst, TensorProto.FLOAT, output_shape)],
+            outputs,
             list(self.params.values()),
         )
-        model = h.make_model(
-            graph, opset_imports=[h.make_opsetid("", 17)], ir_version=10
-        )
-        onnx.checker.check_model(model, full_check=True)
+        if self.quant is not None:
+            opsets = [h.make_opsetid("", 21), h.make_opsetid("com.microsoft", 1)]
+        else:
+            opsets = [h.make_opsetid("", 17)]
+        model = h.make_model(graph, opset_imports=opsets, ir_version=10)
+        if not self.record_io:
+            onnx.checker.check_model(model, full_check=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         onnx.save(model, path)
 
@@ -313,8 +465,11 @@ def main():
     parser.add_argument("end", type=int)
     parser.add_argument("output", type=Path)
     parser.add_argument("--frames", type=int, default=128)
+    parser.add_argument("--quant", choices=["w4a16", "w8a16", "w8a8"], default=None)
+    parser.add_argument("--calib", type=Path, default=None)
     args = parser.parse_args()
-    g = Graph(tensors(args.weights), args.tower, args.n, args.frames)
+    calib = json.loads(args.calib.read_text()) if args.calib else None
+    g = Graph(tensors(args.weights), args.tower, args.n, args.frames, quant=args.quant, calib=calib)
     x = "x"
     for i in range(args.start, args.end):
         x = g.layer(x, i)

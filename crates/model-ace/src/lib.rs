@@ -18,6 +18,10 @@ struct Spec {
     source_sha256: String,
     inputs: BTreeMap<String, Vec<u32>>,
     outputs: BTreeMap<String, Vec<u32>>,
+    #[serde(default)]
+    pf_inputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)]
+    pf_outputs: Option<BTreeMap<String, Vec<u32>>>,
 }
 type Catalog = BTreeMap<String, Spec>;
 struct Shape {
@@ -55,6 +59,7 @@ impl Shape {
 struct Graph {
     input: Shape,
     output: Shape,
+    pf: Option<(Shape, Shape)>,
     handle: Arc<dyn CompiledSubgraph>,
 }
 type Graphs = BTreeMap<String, Graph>;
@@ -78,7 +83,7 @@ impl Flash {
         );
         let mut catalog = Catalog::new();
         for &id in ids {
-            if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.')
+            if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_')
                 || id.contains("..")
                 || id.is_empty()
             {
@@ -114,10 +119,17 @@ impl Flash {
             .as_ref()
             .and_then(|m| m.get(id))
             .ok_or_else(|| invalid("graph not active"))?;
-        let (i, o) = (&g.input, &g.output);
-        if x.len() != i.len {
+        let (i, o) = if x.len() == g.input.len {
+            (&g.input, &g.output)
+        } else if let Some((pi, po)) = &g.pf {
+            if x.len() == pi.len {
+                (pi, po)
+            } else {
+                return Err(invalid("input length"));
+            }
+        } else {
             return Err(invalid("input length"));
-        }
+        };
         if offset > y.len() {
             return Err(invalid("bad output offset"));
         }
@@ -127,11 +139,16 @@ impl Flash {
                 .ok_or_else(|| invalid("output size overflow"))?,
             0.,
         );
+        let perf = match std::env::var("ACE_PERF_HINT").as_deref() {
+            Ok("burst") => PerfHint::Burst,
+            Ok("balanced") => PerfHint::Balanced,
+            _ => PerfHint::Sustained,
+        };
         g.handle.run_guarded(
             id,
             &[TensorIn::new(&i.name, x, i.rank, i.dims)],
             &mut [TensorOut::new(&o.name, &mut y[offset..], o.rank, o.dims)],
-            &AccelRunParams::new(1, PerfHint::Sustained.to_abi()),
+            &AccelRunParams::new(1, perf.to_abi()),
             cancel,
         )?;
         Ok(())
@@ -180,14 +197,25 @@ impl LoadedModel for Flash {
             }
             let input = Shape::parse(&s.inputs)?;
             let output = Shape::parse(&s.outputs)?;
+            let pf = match (&s.pf_inputs, &s.pf_outputs) {
+                (Some(pi), Some(po)) => Some((Shape::parse(pi)?, Shape::parse(po)?)),
+                (None, None) => None,
+                _ => return Err(invalid("incomplete pf spec")),
+            };
+            let perf_open = match std::env::var("ACE_PERF_HINT").as_deref() {
+                Ok("burst") => PerfHint::Burst,
+                Ok("balanced") => PerfHint::Balanced,
+                _ => PerfHint::Sustained,
+            };
             let handle =
                 self.backend
-                    .open_subgraph(name, &self.root.join(name), fp, PerfHint::Sustained)?;
+                    .open_subgraph(name, &self.root.join(name), fp, perf_open)?;
             graphs.insert(
                 name.clone(),
                 Graph {
                     input,
                     output,
+                    pf,
                     handle,
                 },
             );

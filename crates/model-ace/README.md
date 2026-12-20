@@ -6,13 +6,17 @@
 
 - 每组在注册时处于 Parked，持有租约期间打开图。成功或返回错误后均卸载。每个图从自己的目录读取静态描述和编译清单。仅在受控的本地试验目录使用，audit.json 和权重需来自可信导出，未实现正式的签名分发。
 - 每份上下文从 audit.json 获取单个 FP32 输入和输出的名称、维度。由通用插件反射核对，张量不匹配、缺图或产生非有限值即失败。MemoryFootprint 的默认值表示本原型尚未统计内存，不能作为零内存使用的证据。
-- 音乐语言模型使用 6 个单步分片、循环写入、注入和输出头。8 个逻辑槽各持有单独的 KV、卷积历史与循环状态。分片使用无状态的图接口，历史显式输入并写回，Rust 交换工作区。插件内仍有复制。前缀逐行处理，与旧版的 8 行预填充有差异。
-- 其余模型分别为提示词和歌词编码器、DiT 和立体声解码器。CPU 处理嵌入查表、随机采样、AB3 步进和文件操作。手机上另用原实验的 pcm 工具做逆变换及 WAV 写入。
-- `probe` 和 `replay` 检查固定输入，`song` 使用独立采样器，依次运行 `text`、`music`、`flow`、`decode`。不能用两次自主采样的波形差异衡量推理误差。模型加载与跨进程时间使用外部时间戳，Rust 的 Instant 只报告活动时间。
+- 音乐语言模型使用 6 个 4 层分片（`music0..music5`，V79 零 VTCM spill）、循环写入和输出头，支持 `.pf16` 权重共享 16 行预填充与 CPU FP32 正交注入（同时向后兼容原单步 FP16 图布局）。8 个逻辑槽各持有单独的 KV、卷积历史与循环状态。
+- 其余模型分别为提示词和歌词编码器（2×12L W4A16）、DiT（3×8L W4A16 + 分块 WY Gated DeltaNet `chunk_size=64`）和拆左右声道解码器（`dec_pre` + `dec_side` `B=1` `mixed_w8`）。CPU 处理嵌入查表、随机采样、AB3 步进和文件操作。手机上另用原实验的 pcm 工具做逆变换及 WAV 写入。
+- 通用 QNN 插件侧补齐了 ARMv8 Crypto 硬件 SHA-256（含便携标量回退）、NEON `all_finite`、`run_stateless` 零拷贝直绑调用方缓冲区，以及无状态图的 `.pf16.ctx.onnx` 权重共享自动分派；ABI v3 与 `crates/voice-contract/` 保持零改动。
+- 运行时环境变量：`ACE_PERF_HINT=burst|sustained|balanced`（默认 `sustained`，真机压测推荐 `burst`）、`ACE_LOOP_DEPTH=2|1`（默认 `2`，完整 32 层或单循环 24 层）、`ACE_PF_CHUNK=16`、`ACE_DIT_STEPS=15|8|6`（默认 `15`）。
+- `probe` 和 `replay` 检查固定输入，`song` 使用独立采样器，依次运行 `text`、`music`、`flow`、`decode`。不能用两次自主采样的波形差异衡量推理误差。
 
 ## 复现
 
-使用 Linux x86_64、Rust 的 aarch64-linux-android 目标、NDK r29、Python 3.11 和 uv。准备 [ACE Music Flash Q4_0](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF)，遵守原权重许可。示例提供原创歌词“末班车开过长街 / 车窗里亮起了月亮”和曲式计划的预分词输入，不含音频、生成的音乐 token 或模型权重。参考 [audio.cpp 模型实现](https://github.com/0xShug0/audio.cpp/tree/87edf55514c36b79e1fcf6e6c378134c718413d9/src/models/ace_music)。从 GGUF 还原浮点 ONNX 图，HTP 使用 FP16。
+使用 Linux x86_64、Rust 的 aarch64-linux-android 目标、NDK r29、Python 3.11 和 uv。准备 [ACE Music Flash Q4_0](https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF)，遵守原权重许可。示例提供原创歌词“末班车开过长街 / 车窗里亮起了月亮”和曲式计划的预分词输入，不含音频、生成的音乐 token 或模型权重。参考 [audio.cpp 模型实现](https://github.com/0xShug0/audio.cpp/tree/87edf55514c36b79e1fcf6e6c378134c718413d9/src/models/ace_music)。
+
+优化后的 19 图 V79 产物（约 2.54 GB，对比原 FP16 基线 8.33 GB）可通过 `calibrate_flash.py` 采集真实激活范围后，用 `build_fast_bundle.py` 并行导出与离线编译（`--opt-mode 3`）；原 FP16 流程仍保留在 `bellbird.sh` 中。
 
 从仓库根目录执行。prepare 只准备输入和编译图，预留数十 GiB 空间。请使用新的输出目录。本实验使用独立的 QNN EP 2.4.0 环境，与主线 VoxCPM2 的工具链分开。
 

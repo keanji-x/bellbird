@@ -1,15 +1,17 @@
 //! Model-owned recurrent buffers: each pass through a shared layer gets its own slot.
-use super::{load, save, Result, Trial};
+use super::{load, save, wall_ms, Result, Trial};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
 const WIDTH: usize = 2048;
 const PREFIX: usize = 200;
 const TOKENS: usize = 128;
 const CAP: usize = PREFIX + TOKENS;
 const VOCAB: usize = 32768;
-const STATE: usize = 3 * (3 * 6144 + 16 * 128 * 128) + 2 * CAP * 512;
+const STATE_4L: usize = 3 * (3 * 6144 + 16 * 128 * 128) + 2 * CAP * 512;
 const CTRL: usize = 512;
-const VISITS: [usize; 8] = [0, 1, 2, 3, 2, 3, 4, 5];
-const IDS: [&str; 9] = [
+const VISITS_4L: [usize; 8] = [0, 1, 2, 3, 2, 3, 4, 5];
+const IDS_4L: [&str; 9] = [
     "music0", "music1", "music2", "music3", "music4", "music5", "write", "inject", "head",
 ];
 
@@ -24,16 +26,64 @@ pub fn read_ids(path: &str) -> Result<Vec<usize>> {
     }
     Ok(ids)
 }
-fn control(pos: usize) -> [f32; CTRL] {
-    let mut row = [0.; CTRL];
-    for j in 0..32 {
-        let theta = pos as f64 * 1e7_f64.powf(-(j as f64) / 32.);
-        row[j] = theta.cos() as f32;
-        row[j + 32] = theta.sin() as f32;
+
+fn control_rows(start: usize, n: usize) -> Vec<f32> {
+    let mut buf = vec![0.; n * CTRL];
+    for i in 0..n {
+        let pos = start + i;
+        let row = &mut buf[i * CTRL..(i + 1) * CTRL];
+        for j in 0..32 {
+            let theta = pos as f64 * 1e7_f64.powf(-(j as f64) / 32.);
+            row[j] = theta.cos() as f32;
+            row[j + 32] = theta.sin() as f32;
+        }
+        // Right-aligned causal mask matching cache_graph.controls(start, n, CAP).
+        let valid_lo = CAP - n - start;
+        let valid_hi = CAP - n + i;
+        for j in 0..CAP {
+            if j < valid_lo || j > valid_hi {
+                row[64 + j] = -10000.;
+            }
+        }
     }
-    row[64..64 + CAP - 1 - pos].fill(-10000.);
-    row
+    buf
 }
+
+fn control(pos: usize) -> [f32; CTRL] {
+    let v = control_rows(pos, 1);
+    v.try_into().expect("control length")
+}
+
+/// Exact FP32 orthogonal loop injection on CPU (~2 us/row, avoids 2 FastRPC roundtrips/token).
+fn ortho_inject_cpu(state: &mut [f32], update: &[f32], decay: &[f32], rows: usize) {
+    for r in 0..rows {
+        let s = &mut state[r * WIDTH..(r + 1) * WIDTH];
+        let u = &update[r * WIDTH..(r + 1) * WIDTH];
+        let mut max_abs = 0.01f32;
+        for i in 0..WIDTH {
+            s[i] *= decay[i];
+            let a = u[i].abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let inv_scale = 1.0 / max_abs;
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for i in 0..WIDTH {
+            let sc = (u[i] * inv_scale) as f64;
+            num += (s[i] as f64) * sc;
+            den += sc * sc;
+        }
+        let eps = (0.001 * inv_scale) as f64;
+        let factor = (num / (den + eps * eps)) as f32;
+        for i in 0..WIDTH {
+            let sc = u[i] * inv_scale;
+            s[i] = (s[i] - sc * factor) + u[i];
+        }
+    }
+}
+
 fn choose(mut scores: Vec<f32>, history: &[usize], seed: &mut u64) -> usize {
     for &i in history.iter().rev().take(50) {
         scores[i] = if scores[i] < 0. {
@@ -73,7 +123,131 @@ fn choose(mut scores: Vec<f32>, history: &[usize], seed: &mut u64) -> usize {
     }
     order[0]
 }
+
+fn generate_4l_fast(trial: &Trial, replay: bool) -> Result<()> {
+    let prefix = load("lm.prefix", PREFIX * WIDTH)?;
+    let initial = load("loop_initial", CAP * WIDTH)?;
+    let decay = load("loop_decay", WIDTH)?;
+    let mut table = std::fs::File::open("music_emb")?;
+    let fixed = if replay {
+        Some(read_ids("reference.ids")?)
+    } else {
+        None
+    };
+    let loop_depth: usize = std::env::var("ACE_LOOP_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let visits: Vec<usize> = match loop_depth {
+        1 => vec![0, 1, 2, 3, 4, 5],
+        2 => vec![0, 1, 2, 3, 2, 3, 4, 5],
+        _ => return Err("unsupported ACE_LOOP_DEPTH (expected 1 or 2)".into()),
+    };
+    let pf_chunk: usize = std::env::var("ACE_PF_CHUNK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let ids = ["music0", "music1", "music2", "music3", "music4", "music5", "write", "head"];
+    let max_header = pf_chunk.max(1) * (WIDTH + CTRL);
+    let buf_len = max_header + STATE_4L;
+
+    let mut seed = 43;
+    let mut history = Vec::new();
+    let mut output = std::fs::File::create(if replay { "replay.ids" } else { "sample.ids" })?;
+    let mut states: Vec<_> = (0..visits.len()).map(|_| vec![0.; buf_len]).collect();
+    let mut scratch = vec![0.; buf_len];
+
+    let t_open = wall_ms();
+    trial.group(&ids, |model| {
+        let t_loaded = wall_ms();
+        let mut x = vec![0.; pf_chunk.max(1) * WIDTH];
+        let mut write = Vec::new();
+
+        let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<()> {
+            let ctrl = control_rows(pos, n);
+            let in_len = n * (WIDTH + CTRL) + STATE_4L;
+            let out_len = n * WIDTH + STATE_4L;
+            let in_off = buf_len - in_len;
+            let out_off = buf_len - out_len;
+            for (slot, &shard_idx) in visits.iter().enumerate() {
+                if shard_idx == 2 {
+                    if slot == 2 {
+                        write = model.run("write", hidden, &trial.cancel)?;
+                        hidden.copy_from_slice(&initial[pos * WIDTH..(pos + n) * WIDTH]);
+                    }
+                    ortho_inject_cpu(hidden, &write, &decay, n);
+                }
+                let state = &mut states[slot];
+                state[in_off..in_off + n * WIDTH].copy_from_slice(hidden);
+                state[in_off + n * WIDTH..in_off + n * (WIDTH + CTRL)].copy_from_slice(&ctrl);
+                model.run_into(ids[shard_idx], &state[in_off..], &mut scratch, out_off, &trial.cancel)?;
+                hidden.copy_from_slice(&scratch[out_off..out_off + n * WIDTH]);
+                std::mem::swap(state, &mut scratch);
+            }
+            Ok(())
+        };
+
+        let mut pos = 0usize;
+        let mut last_hidden = vec![0.; WIDTH];
+        while pos < PREFIX {
+            let n = if pf_chunk > 1 && pos + pf_chunk <= PREFIX {
+                pf_chunk
+            } else {
+                1
+            };
+            x.resize(n * WIDTH, 0.);
+            x.copy_from_slice(&prefix[pos * WIDTH..(pos + n) * WIDTH]);
+            advance(&mut x, pos, n)?;
+            if pos + n == PREFIX {
+                last_hidden.copy_from_slice(&x[(n - 1) * WIDTH..n * WIDTH]);
+            }
+            pos += n;
+        }
+        let t_prefill = wall_ms();
+
+        let mut step_x = last_hidden;
+        for step in 0..TOKENS {
+            let logits = model.run("head", &step_x, &trial.cancel)?;
+            if logits.len() != VOCAB {
+                return Err("bad logit length".into());
+            }
+            let id = if let Some(ref fixed) = fixed {
+                save(&format!("scores{step}.f32"), &logits)?;
+                fixed[step]
+            } else {
+                choose(logits, &history, &mut seed)
+            };
+            history.push(id);
+            writeln!(output, "{id}")?;
+            if step + 1 == TOKENS {
+                break;
+            }
+            table.seek(SeekFrom::Start((id * WIDTH * 4) as u64))?;
+            let mut buf = [0; WIDTH * 4];
+            table.read_exact(&mut buf)?;
+            for (a, b) in step_x.iter_mut().zip(buf.as_chunks::<4>().0.iter()) {
+                *a = f32::from_le_bytes(*b);
+            }
+            advance(&mut step_x, PREFIX + step, 1)?;
+        }
+        let t_done = wall_ms();
+        let decode_ms = t_done - t_prefill;
+        println!(
+            "music_4l depth={loop_depth} pf={pf_chunk} load_ms={:.1} prefill_ms={:.1} decode_ms={:.1} ms_per_tok={:.2} decode_rtf={:.3}",
+            t_loaded - t_open,
+            t_prefill - t_loaded,
+            decode_ms,
+            decode_ms / (TOKENS as f64),
+            (decode_ms / 1000.0) / 5.12,
+        );
+        Ok(())
+    })
+}
+
 pub(super) fn generate(trial: &Trial, replay: bool) -> Result<()> {
+    if Path::new("music0/music0.pf16.ctx.onnx").is_file() && Path::new("loop_decay").is_file() {
+        return generate_4l_fast(trial, replay);
+    }
     let prefix = load("lm.prefix", PREFIX * WIDTH)?;
     let initial = load("loop_initial", CAP * WIDTH)?;
     let mut table = std::fs::File::open("music_emb")?;
@@ -85,9 +259,9 @@ pub(super) fn generate(trial: &Trial, replay: bool) -> Result<()> {
     let mut seed = 43;
     let mut history = Vec::new();
     let mut output = std::fs::File::create(if replay { "replay.ids" } else { "sample.ids" })?;
-    let mut states: Vec<_> = (0..8).map(|_| vec![0.; WIDTH + CTRL + STATE]).collect();
-    let mut scratch = vec![0.; WIDTH + CTRL + STATE];
-    trial.group(&IDS, |model| {
+    let mut states: Vec<_> = (0..8).map(|_| vec![0.; WIDTH + CTRL + STATE_4L]).collect();
+    let mut scratch = vec![0.; WIDTH + CTRL + STATE_4L];
+    trial.group(&IDS_4L, |model| {
         let mut x = vec![0.; WIDTH];
         let mut write = Vec::new();
         for pos in 0..CAP - 1 {
@@ -95,7 +269,7 @@ pub(super) fn generate(trial: &Trial, replay: bool) -> Result<()> {
                 x.copy_from_slice(&prefix[pos * WIDTH..(pos + 1) * WIDTH]);
             }
             let ctrl = control(pos);
-            for (slot, &i) in VISITS.iter().enumerate() {
+            for (slot, &i) in VISITS_4L.iter().enumerate() {
                 if i == 2 {
                     if slot == 2 {
                         write = model.run("write", &x, &trial.cancel)?;
@@ -107,8 +281,8 @@ pub(super) fn generate(trial: &Trial, replay: bool) -> Result<()> {
                 let state = &mut states[slot];
                 state[..WIDTH].copy_from_slice(&x);
                 state[WIDTH..WIDTH + CTRL].copy_from_slice(&ctrl);
-                model.run_into(IDS[i], state, &mut scratch, CTRL, &trial.cancel)?;
-                if scratch.len() != WIDTH + CTRL + STATE {
+                model.run_into(IDS_4L[i], state, &mut scratch, CTRL, &trial.cancel)?;
+                if scratch.len() != WIDTH + CTRL + STATE_4L {
                     return Err("cache shape mismatch".into());
                 }
                 x.copy_from_slice(&scratch[CTRL..CTRL + WIDTH]);
@@ -163,5 +337,17 @@ mod tests {
         let mut values = vec![-100.; VOCAB];
         values[50] = 100.;
         assert_eq!(choose(values, &[], &mut 43), 50);
+    }
+    #[test]
+    fn ortho_inject_removes_parallel_component() {
+        let mut state = vec![0.; WIDTH];
+        let mut update = vec![0.; WIDTH];
+        let decay = vec![1.; WIDTH];
+        state[0] = 3.0;
+        state[1] = 4.0;
+        update[0] = 2.0;
+        ortho_inject_cpu(&mut state, &update, &decay, 1);
+        assert!((state[0] - 2.0).abs() < 1e-3);
+        assert!((state[1] - 4.0).abs() < 1e-3);
     }
 }

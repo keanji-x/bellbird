@@ -7,7 +7,7 @@ from onnx import helper as h
 from tower import Graph
 
 
-@pytest.mark.parametrize("n", [1, 7, 27, 64, 279, 328])
+@pytest.mark.parametrize("n", [1, 7, 27, 64, 65, 279, 328, 863])
 def test_recurrence(n):
     heads, d = 2, 128
     random = np.random.default_rng(7)

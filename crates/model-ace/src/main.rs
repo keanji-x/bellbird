@@ -2,11 +2,19 @@
 mod bench;
 mod music;
 use model_ace::Flash;
-use std::{fs, sync::Arc, time::Instant};
+use std::{fs, path::Path, sync::Arc, time::{Instant, SystemTime, UNIX_EPOCH}};
 use voice_contract::CancelToken;
 use voice_hal::DeviceProfile;
 use voice_runtime::EngineRuntime;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) fn wall_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
 fn load(name: &str, len: usize) -> Result<Vec<f32>> {
     let data = fs::read(name)?;
     if data.len() != len * 4 {
@@ -46,22 +54,37 @@ impl Trial {
         runtime.unload(handle)?;
         result
     }
-    fn chain(&self, ids: &[&str], mut x: Vec<f32>) -> Result<Vec<f32>> {
-        self.group(ids, |model| {
-            for id in ids {
-                x = model.run(id, &x, &self.cancel)?;
-            }
-            Ok(x)
-        })
-    }
     fn encode(&self) -> Result<()> {
-        for (name, n, ids) in [
-            ("lyrics", 27, ["lyrics0", "lyrics1", "words2"]),
-            ("prompt", 122, ["prompt0", "prompt1", "prompt2"]),
-        ] {
-            let output = self.chain(&ids, load(&format!("{name}.emb"), n * 1024)?)?;
+        let lyrics_ids: Vec<&str> = if Path::new("words2/audit.json").is_file() {
+            vec!["lyrics0", "lyrics1", "words2"]
+        } else {
+            vec!["lyrics0", "lyrics1"]
+        };
+        let prompt_ids: Vec<&str> = if Path::new("prompt2/audit.json").is_file() {
+            vec!["prompt0", "prompt1", "prompt2"]
+        } else {
+            vec!["prompt0", "prompt1"]
+        };
+        let t0 = wall_ms();
+        for (name, n, ids) in [("lyrics", 27, lyrics_ids), ("prompt", 122, prompt_ids)] {
+            let t_s = wall_ms();
+            let mut load_ms = 0.0;
+            let mut infer_ms = 0.0;
+            let input = load(&format!("{name}.emb"), n * 1024)?;
+            let output = self.group(&ids, |model| {
+                let t_l = wall_ms();
+                load_ms = t_l - t_s;
+                let mut x = input;
+                for id in &ids {
+                    x = model.run(id, &x, &self.cancel)?;
+                }
+                infer_ms = wall_ms() - t_l;
+                Ok(x)
+            })?;
+            println!("text_{name} load_ms={load_ms:.1} infer_ms={infer_ms:.1}");
             save(&format!("{name}.encoded"), &output)?;
         }
+        println!("text_total wall_ms={:.1}", wall_ms() - t0);
         Ok(())
     }
     fn flow(&self) -> Result<()> {
@@ -83,11 +106,21 @@ impl Trial {
                 packed[start + i * 512 + j] = f32::from_le_bytes(*b);
             }
         }
-        let graphs = [
-            "front", "flow0", "flow1", "flow2", "flow3", "flow4", "flow5", "tail",
-        ];
+        let graphs: Vec<&str> = if Path::new("dit0/audit.json").is_file() {
+            vec!["front", "dit0", "dit1", "dit2", "tail"]
+        } else {
+            vec![
+                "front", "flow0", "flow1", "flow2", "flow3", "flow4", "flow5", "tail",
+            ]
+        };
+        let steps: usize = std::env::var("ACE_DIT_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15);
         let state = packed[..SIZE].to_vec();
+        let t_open = wall_ms();
         self.group(&graphs, |model| {
+            let t_loaded = wall_ms();
             let mut predict = |state: &[f32], t: f32| -> Result<Vec<f32>> {
                 packed[..SIZE].copy_from_slice(state);
                 for i in 0..128 {
@@ -105,25 +138,77 @@ impl Trial {
                 Ok(x)
             };
 
-            let result = ab3(state, &mut predict)?;
+            let result = ab3_steps(state, steps, &mut predict)?;
+            let t_done = wall_ms();
+            let infer_ms = t_done - t_loaded;
+            println!(
+                "flow steps={steps} nfe={} load_ms={:.1} infer_ms={infer_ms:.1} ms_per_nfe={:.1} flow_rtf={:.3}",
+                steps + 1,
+                t_loaded - t_open,
+                infer_ms / ((steps + 1) as f64),
+                (infer_ms / 1000.0) / 5.12,
+            );
             save("latent.out", &result)
         })
     }
+    fn decode_stage(&self, input_name: &str, output_name: &str) -> Result<()> {
+        let latent = load(input_name, 128 * 128)?;
+        if Path::new("dec_pre/audit.json").is_file() && Path::new("dec_side/audit.json").is_file() {
+            let t_open = wall_ms();
+            let spectrum = self.group(&["dec_pre", "dec_side"], |model| {
+                let t_loaded = wall_ms();
+                let pre = model.run("dec_pre", &latent, &self.cancel)?;
+                let half = pre.len() / 2;
+                let left = model.run("dec_side", &pre[..half], &self.cancel)?;
+                let right = model.run("dec_side", &pre[half..], &self.cancel)?;
+                let t_done = wall_ms();
+                let infer_ms = t_done - t_loaded;
+                println!(
+                    "decode_split load_ms={:.1} infer_ms={infer_ms:.1} decode_rtf_128f={:.3} decode_rtf_stride96={:.3}",
+                    t_loaded - t_open,
+                    (infer_ms / 1000.0) / 5.12,
+                    (infer_ms / 1000.0) / 3.84,
+                );
+                let mut out = Vec::with_capacity(left.len() + right.len());
+                out.extend_from_slice(&left);
+                out.extend_from_slice(&right);
+                Ok(out)
+            })?;
+            save(output_name, &spectrum)
+        } else {
+            let t_open = wall_ms();
+            let spectrum = self.group(&["ace.decoder"], |model| {
+                let t_loaded = wall_ms();
+                let out = model.run("ace.decoder", &latent, &self.cancel)?;
+                let t_done = wall_ms();
+                let infer_ms = t_done - t_loaded;
+                println!(
+                    "decode_full load_ms={:.1} infer_ms={infer_ms:.1} decode_rtf_128f={:.3}",
+                    t_loaded - t_open,
+                    (infer_ms / 1000.0) / 5.12,
+                );
+                Ok(out)
+            })?;
+            save(output_name, &spectrum)
+        }
+    }
 }
-fn ab3(
+fn ab3_steps(
     mut x: Vec<f32>,
+    steps: usize,
     predict: &mut impl FnMut(&[f32], f32) -> Result<Vec<f32>>,
 ) -> Result<Vec<f32>> {
     let mut last = Vec::new();
     let mut older = Vec::new();
-    for step in 0..15 {
-        let t = 1. - step as f32 / 15.;
+    let dt = 1.0 / (steps as f32);
+    for step in 0..steps {
+        let t = 1. - (step as f32) * dt;
         let v = predict(&x, t)?;
         if step == 0 {
-            let mid: Vec<_> = x.iter().zip(&v).map(|(x, v)| x - v / 30.).collect();
-            let slope = predict(&mid, t - 1. / 30.)?;
+            let mid: Vec<_> = x.iter().zip(&v).map(|(x, v)| x - v * (dt * 0.5)).collect();
+            let slope = predict(&mid, t - dt * 0.5)?;
             for (x, s) in x.iter_mut().zip(slope) {
-                *x -= s / 15.;
+                *x -= s * dt;
             }
         } else {
             for j in 0..x.len() {
@@ -132,13 +217,20 @@ fn ab3(
                 } else {
                     (23. * v[j] - 16. * last[j] + 5. * older[j]) / 12.
                 };
-                x[j] -= s / 15.;
+                x[j] -= s * dt;
             }
         }
         older = last;
         last = v;
     }
     Ok(x)
+}
+#[cfg(test)]
+fn ab3(
+    x: Vec<f32>,
+    predict: &mut impl FnMut(&[f32], f32) -> Result<Vec<f32>>,
+) -> Result<Vec<f32>> {
+    ab3_steps(x, 15, predict)
 }
 fn main() -> Result<()> {
     let device = DeviceProfile::probe();
@@ -164,6 +256,7 @@ fn main() -> Result<()> {
     };
     for mode in modes {
         let start = Instant::now();
+        let wall0 = wall_ms();
         match mode {
             "probe" | "decode" => {
                 let (input, output) = if mode == "probe" {
@@ -171,10 +264,7 @@ fn main() -> Result<()> {
                 } else {
                     ("latent.out", "song.spectrum.f32")
                 };
-                save(
-                    output,
-                    &trial.chain(&["ace.decoder"], load(input, 128 * 128)?)?,
-                )?;
+                trial.decode_stage(input, output)?;
             }
             "text" => trial.encode()?,
             "music" | "replay" => music::generate(&trial, mode == "replay")?,
@@ -184,7 +274,11 @@ fn main() -> Result<()> {
         if trial.runtime.npu_owner().is_some() || !trial.runtime.list_models().is_empty() {
             return Err("unreleased model".into());
         }
-        println!("{mode} released, active elapsed {:?}", start.elapsed());
+        println!(
+            "{mode} released, active elapsed {:?}, wall_ms={:.1}",
+            start.elapsed(),
+            wall_ms() - wall0
+        );
     }
     Ok(())
 }

@@ -10,8 +10,8 @@ N = 328
 FIRST = 248077
 
 
-def export(weights, tag, path, rows=N):
-    g = Graph(weights, "lm", rows)
+def export(weights, tag, path, rows=N, quant=None, calib=None):
+    g = Graph(weights, "lm", rows, quant=quant, calib=calib)
     src = x = "x"
     op = g.op
     dims = [rows, 2048]
@@ -40,8 +40,8 @@ def export(weights, tag, path, rows=N):
         dims = [1, 2048]
         out_shape = [1, 32768]
         x = g.norm(x, "norm")
-        rows = weights[g.prefix + "embed_tokens.weight"].data[FIRST : FIRST + 32768]
-        x = op("MatMul", x, rows.astype(np.float32).T)
+        rows_w = weights[g.prefix + "embed_tokens.weight"].data[FIRST : FIRST + 32768].astype(np.float32)
+        x = g._quant_linear(x, rows_w, g.prefix + "head")
     else:
         raise ValueError(tag)
     g.save(src, x, dims, out_shape, path)
@@ -59,6 +59,7 @@ def tables(weights, ref):
     ).tofile(ref / "dit_emb")
     g = Graph(weights, "lm", N)
     g.get("loop/initial_state")[:N].astype("<f4").tofile(ref / "loop_initial")
+    g.get("loop/decay").astype("<f4").tofile(ref / "loop_decay")
 
 
 if __name__ == "__main__":

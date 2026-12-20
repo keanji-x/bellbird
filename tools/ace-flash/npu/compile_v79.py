@@ -23,6 +23,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("graph", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
+    parser.add_argument("--pair-pf16", type=Path, default=None,
+                        help="Optional prefill sibling ONNX (e.g. lm0.pf16.onnx) to weight-share")
     args = parser.parse_args()
     if version("onnxruntime-qnn") != "2.4.0":
         parser.error("Use the Flash experiment pin onnxruntime-qnn==2.4.0")
@@ -35,22 +38,35 @@ def main():
     # '0' leaves that optional constraint unset. Keep the SoC model explicit.
     target = replace(htp.HEXAGON_TARGETS["v79"], htp_arch="0")
     print(
-        f"Target {target.example_socs}, soc_model={target.soc_model}, HTP FP16",
+        f"Target {target.example_socs}, soc_model={target.soc_model}, opt_mode={args.opt_mode}",
         flush=True,
     )
-    jobs = htp.plan_compile_jobs(graph.parent, dst, target, [graph.stem])
     sha = digest(graph)
+    if args.pair_pf16 is not None:
+        pf = args.pair_pf16.resolve(strict=True)
+        # Compile the larger prefill graph FIRST in weight-sharing so QNN HTP lays out
+        # shared W4A16 weights cleanly without spilling the n=1 decode graph.
+        out_main = dst / f"{graph.stem}.ctx.onnx"
+        out_pf = dst / f"{graph.stem}.pf16.ctx.onnx"
+        jobs = [htp.CompileJob(graph.stem, "lm_weight_shared", False, (pf, graph), (out_pf, out_main))]
+    else:
+        jobs = htp.plan_compile_jobs(graph.parent, dst, target, [graph.stem])
     htp.execute_jobs(
         jobs,
         target,
         graph.parent,
         dst,
-        opt_mode="1",
+        opt_mode=args.opt_mode,
         intra_threads=2,
         ir_version=10,
         model_fp=sha[:32],
     )
-    ctx = jobs[0].outputs[0]
+    if args.pair_pf16 is not None:
+        ctx = dst / f"{graph.stem}.ctx.onnx"
+        pf_ctx = dst / f"{graph.stem}.pf16.ctx.onnx"
+    else:
+        ctx = jobs[0].outputs[0]
+        pf_ctx = None
     model = onnx.load(ctx, load_external_data=False)
     if not model.graph.node or any(n.op_type != "EPContext" for n in model.graph.node):
         raise ValueError(
@@ -59,9 +75,10 @@ def main():
     result = {
         "source_sha256": sha,
         "context_sha256": digest(ctx),
-        "bytes": ctx.stat().st_size,
+        "bytes": sum(p.stat().st_size for p in dst.iterdir() if p.is_file() and (p.name.endswith(".ctx.onnx") or p.name.endswith(".bin"))),
         "ep_context_nodes": len(model.graph.node),
         "soc_model": target.soc_model,
+        "opt_mode": args.opt_mode,
         "onnxruntime": version("onnxruntime"),
         "onnxruntime-qnn": version("onnxruntime-qnn"),
     }
@@ -72,6 +89,15 @@ def main():
         result[name] = {
             v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in values
         }
+    if pf_ctx is not None:
+        pf_model = onnx.load(pf_ctx, load_external_data=False)
+        for name, values in (
+            ("pf_inputs", pf_model.graph.input),
+            ("pf_outputs", pf_model.graph.output),
+        ):
+            result[name] = {
+                v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in values
+            }
     print(json.dumps(result, indent=2))
     (dst / "audit.json").write_text(json.dumps(result, indent=2) + "\n")
 

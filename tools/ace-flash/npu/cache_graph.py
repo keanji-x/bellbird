@@ -1,6 +1,7 @@
 """Stateful HTP shards for eight-row prefill and single-token ACE Flash decoding."""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -8,20 +9,23 @@ from lm_graphs import export
 from tower import Graph, tensors
 
 CAPACITY = 328
-# Row width 128. Three conv/GDN states followed by one grouped KV pair.
+# Row width 128. Three conv/GDN states followed by one grouped KV pair per 4 layers.
 STATE_ROWS = 3 * (3 * 48 + 16 * 128) + 2 * CAPACITY * 4
 WIDTH = 128
 
 
-def layout(capacity):
+def layout(capacity, layers=4):
     if not 8 <= capacity <= 24576:
         raise ValueError("Unsupported LM capacity")
-    return (capacity + 64 + 127) // 128 * 128, 3 * (3 * 48 + 16 * 128) + 8 * capacity
+    if layers % 4 != 0 or layers <= 0:
+        raise ValueError("layers must be a positive multiple of 4")
+    groups = layers // 4
+    return (capacity + 64 + 127) // 128 * 128, groups * (3 * (3 * 48 + 16 * 128) + 8 * capacity)
 
 
 def controls(start, n, capacity=CAPACITY):
     """Rotary factors, then right-aligned causal bias for each incoming row."""
-    if n not in (1, 8) or start < 0 or start + n > capacity:
+    if n not in (1, 8, 16) or start < 0 or start + n > capacity:
         raise ValueError("Invalid attention span")
     result = np.zeros((n, layout(capacity)[0]), np.float32)
     angles = np.outer(start + np.arange(n), 1e7 ** (-np.arange(32) / 32))
@@ -35,10 +39,11 @@ def controls(start, n, capacity=CAPACITY):
 
 
 class CachedGraph(Graph):
-    def __init__(self, weights, n, capacity=CAPACITY):
-        super().__init__(weights, "lm", n)
+    def __init__(self, weights, n, capacity=CAPACITY, layers=4, quant=None, calib=None):
+        super().__init__(weights, "lm", n, quant=quant, calib=calib)
         self.capacity = capacity
-        control_width, self.state_rows = layout(capacity)
+        self.shard_layers = layers
+        control_width, self.state_rows = layout(capacity, layers=layers)
         self.header_rows = n * (16 + control_width // WIDTH)
         self.cursor = self.header_rows
         self.updates = []
@@ -69,59 +74,7 @@ class CachedGraph(Graph):
         return y
 
     def delta(self, q, k, v, b, rate, state, heads):
-        # S has shape [head, key, value]. A row sees the decayed prior and
-        # this row's rank-one correction. Keep the old state until both uses.
-        op, n = self.op, self.n
-        if n == 1:
-            decay = op("Reshape", op("Exp", op("Max", rate, -14.0)), [heads, 1, 1])
-            old = op("Mul", state, decay)
-            diff = op("Mul", b, op("Sub", v, op("MatMul", k, old)))
-            new = op("Add", old, op("Mul", self.transpose(k, 0, 2, 1), diff))
-            return op("Mul", op("MatMul", q, new), 128**-0.5), new
-
-        lower = np.tril(np.ones((n, n), np.float32))
-        prefix = self.transpose(op("MatMul", lower, rate), 1, 0)
-        prefix = op("Reshape", prefix, [heads, n, 1])
-
-        def exp(x):
-            return op("Exp", op("Max", op("Min", x, 0.0), -14.0))
-
-        damping = exp(prefix)
-        gaps = exp(op("Sub", prefix, self.transpose(prefix, 0, 2, 1)))
-        weights = op("Mul", gaps, lower)
-        kt = self.transpose(k, 0, 2, 1)
-        rhs = op("Mul", b, op("Sub", v, op("Mul", damping, op("MatMul", k, state))))
-        # Eight positions, solve strictly causal corrections by block substitution.
-        coeff = op("Mul", op("Mul", op("MatMul", k, kt), gaps), -np.tril(lower, -1))
-        coeff = op("Mul", coeff, b)
-        rows, cols = np.indices((n, n))
-        inverse = op(
-            "Add",
-            op("Mul", coeff, np.tril(lower, -1) * (rows // 2 == cols // 2)),
-            np.eye(n, dtype=np.float32),
-        )
-        for half in (2, 4):
-            mask = (rows // (2 * half) == cols // (2 * half)) & (
-                rows // half > cols // half
-            )
-            cross = op("Mul", coeff, mask.astype(np.float32))
-            inverse = op(
-                "Add", inverse, op("MatMul", op("MatMul", inverse, cross), inverse)
-            )
-        updates = op("MatMul", inverse, rhs)
-        att = op("Mul", op("MatMul", q, kt), weights)
-        out = op(
-            "Add",
-            op("Mul", damping, op("MatMul", q, state)),
-            op("MatMul", att, updates),
-        )
-        last = self.cut(weights, 1, n - 1, n)
-        final = op(
-            "Add",
-            op("Mul", state, self.cut(damping, 1, n - 1, n)),
-            op("MatMul", op("Mul", kt, last), updates),
-        )
-        return op("Mul", out, 128**-0.5), final
+        return self.delta_block(q, k, v, b, rate, state, self.n, heads=heads)
 
     def rotary_factors(self):
         return self.cut(self.control, 1, 0, 32), self.cut(self.control, 1, 32, 64)
@@ -150,10 +103,12 @@ class CachedGraph(Graph):
 
     def shard(self, index, path):
         n = self.n
+        L = self.shard_layers
         x = self.op("Reshape", self.cut("x", 0, 0, n * 16), [n, 2048])
-        for i in range(4 * index, 4 * index + 4):
+        for i in range(L * index, L * index + L):
             x = self.layer(x, i)
-        if self.cursor != self.state_rows + self.header_rows or len(self.updates) != 8:
+        expected_updates = 2 * L
+        if self.cursor != self.state_rows + self.header_rows or len(self.updates) != expected_updates:
             raise ValueError("Invalid cache layout")
         y = self.op(
             "Concat", self.op("Reshape", x, [16 * n, WIDTH]), *self.updates, axis=0
@@ -161,14 +116,14 @@ class CachedGraph(Graph):
         self.save("x", y, [self.cursor, WIDTH], [16 * n + self.state_rows, WIDTH], path)
 
 
-def build(weights, name, path, n, capacity=CAPACITY):
+def build(weights, name, path, n, capacity=CAPACITY, layers=4, quant=None, calib=None):
     if name in ("write", "inject"):
-        export(weights, name, path, rows=n)
+        export(weights, name, path, rows=n, quant=quant, calib=calib)
     else:
-        index = int(name.removeprefix("music"))
-        if index not in range(6):
+        index = int(name.removeprefix("music").removeprefix("lm"))
+        if index not in range(24 // layers):
             raise ValueError("Invalid shard")
-        CachedGraph(weights, n, capacity).shard(index, path)
+        CachedGraph(weights, n, capacity, layers=layers, quant=quant, calib=calib).shard(index, path)
 
 
 if __name__ == "__main__":
@@ -177,13 +132,21 @@ if __name__ == "__main__":
     parser.add_argument("name")
     parser.add_argument("output", type=Path)
     parser.add_argument("--capacity", type=int, default=CAPACITY)
+    parser.add_argument("--layers", type=int, default=4, choices=[4, 8])
+    parser.add_argument("--prefill", type=int, default=8, choices=[8, 16])
+    parser.add_argument("--quant", choices=["w4a16", "w8a16", "w8a8"], default=None)
+    parser.add_argument("--calib", type=Path, default=None)
     args = parser.parse_args()
     weights = tensors(args.model)
-    for n, suffix in [(1, ""), (8, ".pf8")]:
+    calib = json.loads(args.calib.read_text()) if args.calib else None
+    for n, suffix in [(1, ""), (args.prefill, f".pf{args.prefill}")]:
         build(
             weights,
             args.name,
             args.output / (args.name + suffix + ".onnx"),
             n,
             args.capacity,
+            layers=args.layers,
+            quant=args.quant,
+            calib=calib,
         )
