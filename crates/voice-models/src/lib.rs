@@ -3,10 +3,11 @@
 //! - `mock`: Zero-weight mock pipeline for host/integration testing without quantized weights.
 //! - `voxcpm15`: VoxCPM 1.5 / VoxCPM2 end-to-end streaming neural TTS pipeline.
 
+pub mod factory;
+pub mod ming;
 pub mod mock;
 pub mod ref_audio;
 pub mod style;
-pub mod factory;
 pub mod text_frontend;
 pub mod voice_store;
 pub mod voxcpm15;
