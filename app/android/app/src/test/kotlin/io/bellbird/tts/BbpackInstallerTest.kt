@@ -1,0 +1,815 @@
+package io.bellbird.tts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class BbpackInstallerTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    companion object {
+        private const val TEST_PUB_HEX =
+            "45e75ae2824b100b5dad308bfa1eecd58762dd9720078b76ea8479cf0b9651c7"
+        private const val FP_HEX = "0123456789abcdef0123456789abcdef"
+        private const val ACCEL_MANIFEST_JSON =
+            """{"backend_id":"qnn","files":{"graph.bin":"94378cdf12c85037b85066cc402f0a0889ea7479da0caad07c06ad008aa7c7a8"},"schema_version":1}"""
+        private const val M1_JSON =
+            """{"accelBackend":"qnn","files":{"accel/qnn/accel_bundle_manifest.json":"d62bbac362a02fb5262144a5aec444e67a5305a16cba204c02f2e7463e687811","accel/qnn/graph.bin":"94378cdf12c85037b85066cc402f0a0889ea7479da0caad07c06ad008aa7c7a8","model.qtts":"4e1dd8e74605191ef96a5d078bb97a8b93f422da0c0e6d94fde2a99b72ecdc78"},"minAppVersionCode":10,"modelFile":"model.qtts","modelFp":"0123456789abcdef0123456789abcdef","modelId":"voxcpm2","packId":"voxcpm2-v4-v79","packSchemaVersion":1,"packVersion":"model-v4","qnnSdkVersion":"2.48.40","targetArch":"v79"}"""
+        private const val SIG1_HEX =
+            "c0e1dc1549734b41f84ac70d3b37e31d8aad8244da3a18d5f2bdc5ebedd4826223ee8f75ec090a5cca5ea33265cf313f20824c0c16a6b276e89a3fb300570407"
+        private const val M2_JSON =
+            """{"accelBackend":"qnn","files":{"accel/qnn/accel_bundle_manifest.json":"d62bbac362a02fb5262144a5aec444e67a5305a16cba204c02f2e7463e687811","accel/qnn/graph.bin":"94378cdf12c85037b85066cc402f0a0889ea7479da0caad07c06ad008aa7c7a8","model.qtts":"4e1dd8e74605191ef96a5d078bb97a8b93f422da0c0e6d94fde2a99b72ecdc78"},"minAppVersionCode":10,"modelFile":"model.qtts","modelFp":"0123456789abcdef0123456789abcdef","modelId":"voxcpm2","packId":"voxcpm2-v4-v79","packSchemaVersion":1,"packVersion":"model-v5","qnnSdkVersion":"2.48.40","targetArch":"v79"}"""
+        private const val SIG2_HEX =
+            "43e8f442cbd9e39a5b7aafe785b0cbc2bbe6b64331f4d2cebbdbc4bd38f18bd35fdd4565a8da6fca11c6ac1f362b82c7e911ac9aca25678003599da8b1504d00"
+        private const val M81_JSON =
+            """{"accelBackend":"qnn","files":{"accel/qnn/accel_bundle_manifest.json":"d62bbac362a02fb5262144a5aec444e67a5305a16cba204c02f2e7463e687811","accel/qnn/graph.bin":"94378cdf12c85037b85066cc402f0a0889ea7479da0caad07c06ad008aa7c7a8","model.qtts":"4e1dd8e74605191ef96a5d078bb97a8b93f422da0c0e6d94fde2a99b72ecdc78"},"minAppVersionCode":10,"modelFile":"model.qtts","modelFp":"0123456789abcdef0123456789abcdef","modelId":"voxcpm2","packId":"voxcpm2-v4-v81","packSchemaVersion":1,"packVersion":"model-v4","qnnSdkVersion":"2.48.40","targetArch":"v81"}"""
+        private const val SIG81_HEX =
+            "1dc32659c088a371b07992791924501fee9f81e1b06e67ab8bb9bdce642fdfe5e04fa1842133650defb8fa7d8bb70839d6b4b7944475cc4d4d75576fa121ec05"
+
+        private val TRUSTED_KEYS = Ed25519Verifier.parseTrustedPublicKeys(TEST_PUB_HEX)
+    }
+
+    private fun qttsBytes(fpHex: String = FP_HEX, body: ByteArray = "qtts-test-payload".toByteArray(StandardCharsets.UTF_8)): ByteArray {
+        val hdr = ByteArray(128)
+        "QTTS0001".toByteArray(StandardCharsets.US_ASCII).copyInto(hdr, 0)
+        hdr[8] = 1
+        Ed25519Verifier.hexToBytes(fpHex).copyInto(hdr, 16)
+        return hdr + body
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun writeZip(target: File, entries: List<Pair<String, ByteArray>>): File {
+        ZipOutputStream(FileOutputStream(target)).use { zos ->
+            for ((name, bytes) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return target
+    }
+
+    private fun validSignedNpuZip(
+        target: File,
+        manifestJson: String = M1_JSON,
+        sigHex: String? = SIG1_HEX,
+        graphBytes: ByteArray = "qnn-graph-data-v1".toByteArray(StandardCharsets.UTF_8),
+        extraEntries: List<Pair<String, ByteArray>> = emptyList(),
+    ): File {
+        val entries = mutableListOf(
+            "pack_manifest.json" to manifestJson.toByteArray(StandardCharsets.UTF_8),
+            "model.qtts" to qttsBytes(),
+            "accel/qnn/graph.bin" to graphBytes,
+            "accel/qnn/accel_bundle_manifest.json" to ACCEL_MANIFEST_JSON.toByteArray(StandardCharsets.UTF_8),
+        )
+        if (sigHex != null) {
+            entries.add("pack_manifest.sig" to sigHex.toByteArray(StandardCharsets.US_ASCII))
+        }
+        entries.addAll(extraEntries)
+        return writeZip(target, entries)
+    }
+
+    private fun unsignedCpuZip(target: File, packId: String = "voxcpm2-cpu"): File {
+        val model = qttsBytes(body = "cpu-only-payload".toByteArray(StandardCharsets.UTF_8))
+        val modelSha = sha256Hex(model)
+        val manifest =
+            """{"accelBackend":"none","files":{"model.qtts":"$modelSha"},"minAppVersionCode":1,"modelFile":"model.qtts","modelFp":"$FP_HEX","modelId":"voxcpm2","packId":"$packId","packSchemaVersion":1,"packVersion":"cpu-v1","qnnSdkVersion":"","targetArch":"cpu"}"""
+        return writeZip(
+            target,
+            listOf(
+                "pack_manifest.json" to manifest.toByteArray(StandardCharsets.UTF_8),
+                "model.qtts" to model,
+            ),
+        )
+    }
+
+    @Test
+    fun signedNpuPackInstallsVerifiesAndEnablesAccel() {
+        val base = tempFolder.newFolder("signed_ok")
+        val modelsDir = File(base, "models")
+        val zip = validSignedNpuZip(File(base, "v4.bbpack"))
+
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertTrue(res.ok)
+        assertEquals("OK", res.code)
+        assertEquals("voxcpm2-v4-v79", res.packId)
+        assertEquals("model.qtts", res.modelFile)
+        assertTrue(res.hasAccel)
+
+        val verified = BbpackInstaller.verifyInstalledPackDir(
+            packDir = File(modelsDir, "voxcpm2-v4-v79"),
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertNotNull(verified)
+        assertTrue(verified!!.signatureVerified)
+        assertTrue(verified.allowsSourceAccel)
+        assertTrue(verified.compatible)
+        assertTrue(verified.sourceKey.startsWith("bbpack:voxcpm2-v4-v79:"))
+
+        val listed = BbpackInstaller.listInstalledPacks(
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertEquals(1, listed.size)
+        assertEquals("bbpack", listed[0].toLocalModelMap()["format"])
+        assertEquals(true, listed[0].toLocalModelMap()["hasAccel"])
+    }
+
+    @Test
+    fun unsignedNpuPackRejectedWhileUnsignedCpuPackAllowedWithoutAccel() {
+        val base = tempFolder.newFolder("unsigned_check")
+        val modelsDir = File(base, "models")
+        val unsignedNpu = validSignedNpuZip(File(base, "npu_unsigned.bbpack"), sigHex = null)
+
+        val npuRes = BbpackInstaller.installFromZip(
+            zipFile = unsignedNpu,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertFalse(npuRes.ok)
+        assertEquals("UNTRUSTED_SIGNATURE", npuRes.code)
+        assertFalse(File(modelsDir, "voxcpm2-v4-v79").exists())
+
+        val cpuZip = unsignedCpuZip(File(base, "cpu.bbpack"))
+        val cpuRes = BbpackInstaller.installFromZip(
+            zipFile = cpuZip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertTrue(cpuRes.ok)
+        assertFalse(cpuRes.hasAccel)
+
+        val verifiedCpu = BbpackInstaller.verifyInstalledPackDir(
+            packDir = File(modelsDir, "voxcpm2-cpu"),
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertNotNull(verifiedCpu)
+        assertFalse(verifiedCpu!!.allowsSourceAccel)
+        assertTrue(verifiedCpu.compatible)
+    }
+
+    @Test
+    fun rejectsTamperedFileStrayEntryAndZipSlip() {
+        val base = tempFolder.newFolder("bad_zips")
+        val modelsDir = File(base, "models")
+
+        val tampered = validSignedNpuZip(
+            File(base, "tampered.bbpack"),
+            graphBytes = "tampered-graph-vX".toByteArray(StandardCharsets.UTF_8),
+        )
+        assertEquals(
+            "SHA256_MISMATCH",
+            BbpackInstaller.installFromZip(tampered, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+        )
+
+        val stray = validSignedNpuZip(
+            File(base, "stray.bbpack"),
+            extraEntries = listOf("voices/extra.wav" to "extra".toByteArray(StandardCharsets.UTF_8)),
+        )
+        assertEquals(
+            "MANIFEST_FILE_MISMATCH",
+            BbpackInstaller.installFromZip(stray, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+        )
+
+        val zipSlip = validSignedNpuZip(
+            File(base, "slip.bbpack"),
+            extraEntries = listOf("../evil.txt" to "boom".toByteArray(StandardCharsets.UTF_8)),
+        )
+        assertEquals(
+            "PATH_TRAVERSAL",
+            BbpackInstaller.installFromZip(zipSlip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+        )
+        assertFalse(File(base, "evil.txt").exists())
+    }
+
+    @Test
+    fun enforcesMinAppVersionCodeAndTargetArchCompatibility() {
+        val base = tempFolder.newFolder("compat_check")
+        val modelsDir = File(base, "models")
+
+        val v79Zip = validSignedNpuZip(File(base, "v79.bbpack"))
+        assertEquals(
+            "APP_UPDATE_REQUIRED",
+            BbpackInstaller.installFromZip(v79Zip, modelsDir, base, TRUSTED_KEYS, 9L, "v79").code,
+        )
+
+        val v81Zip = validSignedNpuZip(File(base, "v81.bbpack"), manifestJson = M81_JSON, sigHex = SIG81_HEX)
+        assertEquals(
+            "ARCH_INCOMPATIBLE",
+            BbpackInstaller.installFromZip(v81Zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+        )
+    }
+
+    @Test
+    fun atomicReplaceUpgradesCleanlyAndKeepsOldPackOnFailedUpgrade() {
+        val base = tempFolder.newFolder("atomic_upgrade")
+        val modelsDir = File(base, "models")
+
+        val v1 = validSignedNpuZip(File(base, "v1.bbpack"), manifestJson = M1_JSON, sigHex = SIG1_HEX)
+        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertEquals(
+            "model-v4",
+            BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
+        )
+
+        // Bad upgrade (tampered) must fail and preserve model-v4 intact.
+        val badV2 = validSignedNpuZip(
+            File(base, "v2_bad.bbpack"),
+            manifestJson = M2_JSON,
+            sigHex = SIG2_HEX,
+            graphBytes = "corrupted".toByteArray(StandardCharsets.UTF_8),
+        )
+        assertFalse(BbpackInstaller.installFromZip(badV2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertEquals(
+            "model-v4",
+            BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
+        )
+
+        // Valid upgrade atomically replaces model-v4 with model-v5.
+        val v2 = validSignedNpuZip(File(base, "v2.bbpack"), manifestJson = M2_JSON, sigHex = SIG2_HEX)
+        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertEquals(
+            "model-v5",
+            BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
+        )
+    }
+
+    @Test
+    fun loadTimeVerificationDisablesAccelWhenDiskFileTamperedOrSignatureRemoved() {
+        val base = tempFolder.newFolder("load_verify")
+        val modelsDir = File(base, "models")
+        val zip = validSignedNpuZip(File(base, "v4.bbpack"))
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+
+        val packDir = File(modelsDir, "voxcpm2-v4-v79")
+        val graph = File(packDir, "accel/qnn/graph.bin")
+        val original = graph.readBytes()
+        graph.writeBytes("tampered!".toByteArray(StandardCharsets.UTF_8))
+        val afterTamper = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")
+        assertNotNull(afterTamper)
+        assertFalse(afterTamper!!.allowsSourceAccel)
+
+        graph.writeBytes(original)
+        val sigFile = File(packDir, "pack_manifest.sig")
+        assertTrue(sigFile.delete())
+        val afterNoSig = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")
+        assertNotNull(afterNoSig)
+        assertFalse(afterNoSig!!.signatureVerified)
+        assertFalse(afterNoSig.allowsSourceAccel)
+    }
+
+    @Test
+    fun deleteInstalledPackRejectsTraversalAndSymlinks() {
+        val base = tempFolder.newFolder("delete_check")
+        val modelsDir = File(base, "models")
+        val outside = File(base, "outside").apply { mkdirs() }
+        File(outside, "keep.txt").writeText("safe")
+
+        assertFalse(BbpackInstaller.deleteInstalledPack(modelsDir, "../outside", base))
+        assertTrue(File(outside, "keep.txt").exists())
+
+        val zip = unsignedCpuZip(File(base, "cpu.bbpack"))
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        val symLink = File(modelsDir, "sym-pack")
+        Files.createSymbolicLink(symLink.toPath(), outside.toPath())
+        assertFalse(BbpackInstaller.deleteInstalledPack(modelsDir, "sym-pack", base))
+        assertTrue(File(outside, "keep.txt").exists())
+
+        assertTrue(BbpackInstaller.deleteInstalledPack(modelsDir, "voxcpm2-cpu", base))
+        assertFalse(File(modelsDir, "voxcpm2-cpu").exists())
+        assertNull(BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-cpu"), base, TRUSTED_KEYS, 10L, "v79"))
+    }
+
+    @Test
+    fun insufficientStorageGuardRejectsInstall() {
+        val base = tempFolder.newFolder("space_check")
+        val modelsDir = File(base, "models")
+        val zip = unsignedCpuZip(File(base, "cpu.bbpack"))
+
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+            freeSpaceProvider = { 1024L },
+        )
+        assertFalse(res.ok)
+        assertEquals("INSUFFICIENT_STORAGE", res.code)
+        assertFalse(BbpackInstaller.hasSufficientFreeSpace(modelsDir, 1_000_000_000L) { 2_000_000_000L })
+        assertTrue(BbpackInstaller.hasSufficientFreeSpace(modelsDir, 1_000_000_000L) { 2_300_000_000L })
+    }
+
+    @Test
+    fun downloadModelInstallsSignedBbpackAndDeletesTempArchive() {
+        val base = tempFolder.newFolder("dl_bbpack")
+        val modelsDir = File(base, "models")
+        val zipBytes = validSignedNpuZip(File(base, "src.bbpack")).readBytes()
+        val sha = sha256Hex(zipBytes)
+        val url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/voxcpm2-v4-v79.bbpack"
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { u ->
+                object : HttpURLConnection(u) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy(): Boolean = false
+                    override fun getResponseCode(): Int = HTTP_OK
+                    override fun getContentLengthLong(): Long = zipBytes.size.toLong()
+                    override fun getInputStream() = ByteArrayInputStream(zipBytes)
+                }
+            },
+        )
+        val res = manager.downloadModel(
+            url = url,
+            fileName = "voxcpm2-v4-v79.bbpack",
+            expectedSha256 = sha,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        ) {}
+        assertEquals(true, res["ok"])
+        assertEquals("voxcpm2-v4-v79", res["packId"])
+        assertEquals(true, res["hasAccel"])
+        assertEquals("bbpack", res["format"])
+        assertTrue(File(modelsDir, "voxcpm2-v4-v79/model.qtts").isFile)
+        // Temp archive must be deleted after install.
+        val leftover = modelsDir.listFiles().orEmpty().filter { it.name.endsWith(".part") || it.name.endsWith(".bbpack") }
+        assertTrue("Expected no leftover temp archives, got $leftover", leftover.isEmpty())
+    }
+
+    @Test
+    fun signedAccelPlanRejectsExtraOrTamperedAccelManifestAndExtraFile() {
+        val base = tempFolder.newFolder("b1_accel_toctou")
+        val modelsDir = File(base, "models")
+        val zip = validSignedNpuZip(File(base, "v4.bbpack"))
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+
+        val packDir = File(modelsDir, "voxcpm2-v4-v79")
+        val verified = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertTrue(verified.allowsSourceAccel)
+        assertEquals(
+            setOf("graph.bin", "accel_bundle_manifest.json"),
+            verified.signedAccelFiles.keys,
+        )
+
+        // Valid signed accel manifest passes resolveSignedBbpackAccelPlan.
+        val validPlan = BbpackInstaller.resolveSignedBbpackAccelPlan(
+            accelBackend = "qnn",
+            signedAccelFiles = verified.signedAccelFiles,
+            readManifestBytes = { ACCEL_MANIFEST_JSON.toByteArray(StandardCharsets.UTF_8) },
+            fallbackStamp = "fb",
+        )
+        assertNotNull(validPlan)
+
+        // Tampered accel_bundle_manifest.json fails closed.
+        assertNull(
+            BbpackInstaller.resolveSignedBbpackAccelPlan(
+                accelBackend = "qnn",
+                signedAccelFiles = verified.signedAccelFiles,
+                readManifestBytes = {
+                    """{"backend_id":"qnn","files":{"graph.bin":"${"0".repeat(64)}"},"schema_version":1}"""
+                        .toByteArray(StandardCharsets.UTF_8)
+                },
+                fallbackStamp = "fb",
+            ),
+        )
+
+        // Extra rogue file placed inside accel/qnn/ causes verifyInstalledPackDir to fail closed.
+        val rogue = File(packDir, "accel/qnn/evil.bin")
+        rogue.writeText("rogue")
+        val afterExtra = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(afterExtra.allowsSourceAccel)
+        assertTrue(afterExtra.signedAccelFiles.isEmpty())
+    }
+
+    @Test
+    fun packIdRejectsExtensionsAndDotsAndDetectsFileConflict() {
+        assertFalse(BbpackInstaller.isSafePackId("foo.qtts"))
+        assertFalse(BbpackInstaller.isSafePackId("foo.bbpack"))
+        assertFalse(BbpackInstaller.isSafePackId("foo.bar"))
+        assertTrue(BbpackInstaller.isSafePackId("voxcpm2-v4-v79"))
+
+        val base = tempFolder.newFolder("b2_conflict")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        // Place a regular file with the same name as packId.
+        File(modelsDir, "voxcpm2-cpu").writeBytes(qttsBytes())
+        val zip = unsignedCpuZip(File(base, "cpu.bbpack"), packId = "voxcpm2-cpu")
+        val res = BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79")
+        assertFalse(res.ok)
+        assertEquals("CONFLICT_WITH_FILE", res.code)
+        assertTrue(File(modelsDir, "voxcpm2-cpu").isFile)
+    }
+
+    @Test
+    fun installRespectsCancelCallbackAndDoesNotHoldCommitLockDuringExtraction() {
+        val base = tempFolder.newFolder("b3_cancel")
+        val modelsDir = File(base, "models")
+        val zip = unsignedCpuZip(File(base, "cpu.bbpack"))
+        var checks = 0
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+            isCancelled = {
+                checks += 1
+                checks >= 2
+            },
+            commitLock = Any(),
+        )
+        assertFalse(res.ok)
+        assertEquals("CANCELLED", res.code)
+        assertFalse(File(modelsDir, "voxcpm2-cpu").exists())
+    }
+
+    @Test
+    fun prioritizeExplicitLocalModelSeparatesBareQttsFromBbpack() {
+        val bbpackSource = ModelSourceBundle(
+            tier = ModelSourceTier.PRIVATE_FILES_DIR,
+            sourceLabel = "bbpack voxcpm2-v4-v79",
+            modelNames = listOf("model.qtts"),
+            allowsSourceAccel = true,
+            payload = "bbpack",
+            sourceKey = "bbpack:voxcpm2-v4-v79:abcdef012345",
+        )
+        val bareQttsSource = ModelSourceBundle(
+            tier = ModelSourceTier.PRIVATE_FILES_DIR,
+            sourceLabel = "local file",
+            modelNames = listOf("model.qtts"),
+            allowsSourceAccel = false,
+            payload = "bare",
+            sourceKey = "private_files",
+        )
+        val ordered = listOf(bbpackSource, bareQttsSource)
+
+        // Selecting bare "model.qtts" must promote bareQttsSource, NOT bbpackSource.
+        assertEquals(
+            "private_files",
+            prioritizeExplicitLocalModel(ordered, "model.qtts").first().sourceKey,
+        )
+        // Selecting packId promotes bbpackSource.
+        assertEquals(
+            bbpackSource.sourceKey,
+            prioritizeExplicitLocalModel(listOf(bareQttsSource, bbpackSource), "voxcpm2-v4-v79").first().sourceKey,
+        )
+    }
+
+    @Test
+    fun recoverInterruptedSwapsRestoresBackupAndDeletesStaleBackup() {
+        val base = tempFolder.newFolder("b6_recover")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+
+        // Case 1: target missing, backup exists -> restored.
+        val bak1 = File(modelsDir, ".bbpack_backup_pack-a").apply { mkdirs() }
+        File(bak1, "marker.txt").writeText("restored")
+        BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+        assertFalse(bak1.exists())
+        assertEquals("restored", File(modelsDir, "pack-a/marker.txt").readText())
+
+        // Case 2: both target and backup exist -> stale backup removed.
+        val bak2 = File(modelsDir, ".bbpack_backup_pack-a").apply { mkdirs() }
+        File(bak2, "old.txt").writeText("stale")
+        BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+        assertFalse(bak2.exists())
+        assertEquals("restored", File(modelsDir, "pack-a/marker.txt").readText())
+    }
+
+    @Test
+    fun extractionSpaceVsPreDownloadSpaceAndSafImportLimits() {
+        val base = tempFolder.newFolder("b7_limits")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+
+        // Pre-download requires ~2.2x; post-download extraction requires only ~1.2x.
+        assertFalse(BbpackInstaller.hasSufficientFreeSpace(modelsDir, 1_000_000_000L) { 1_300_000_000L })
+        assertTrue(BbpackInstaller.hasSufficientExtractionSpace(modelsDir, 1_000_000_000L) { 1_300_000_000L })
+        assertFalse(BbpackInstaller.hasSufficientExtractionSpace(modelsDir, 1_000_000_000L) { 1_100_000_000L })
+
+        val zipBytes = unsignedCpuZip(File(base, "cpu.bbpack")).readBytes()
+        val tooLarge = LocalModelImporter.importBbpackStream(
+            input = ByteArrayInputStream(zipBytes),
+            rawFileName = "cpu.bbpack",
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            maxArchiveBytes = 64L,
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+        )
+        assertEquals(false, tooLarge["ok"])
+        assertEquals("FILE_TOO_LARGE", tooLarge["errorCode"])
+
+        val noSpace = LocalModelImporter.importBbpackStream(
+            input = ByteArrayInputStream(zipBytes),
+            rawFileName = "cpu.bbpack",
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            freeSpaceProvider = { 1024L },
+        )
+        assertEquals(false, noSpace["ok"])
+        assertEquals("INSUFFICIENT_STORAGE", noSpace["errorCode"])
+    }
+
+    @Test
+    fun unknownDeviceArchAndCpuTargetArchWithQnnAreRejected() {
+        assertFalse(BbpackInstaller.isCompatibleArch("v79", "qnn", ""))
+        assertFalse(BbpackInstaller.isCompatibleArch("cpu", "qnn", "v79"))
+        assertTrue(BbpackInstaller.isCompatibleArch("v79", "qnn", "v79"))
+        assertTrue(BbpackInstaller.isCompatibleArch("cpu", "none", ""))
+
+        val base = tempFolder.newFolder("b8_unknown_arch")
+        val modelsDir = File(base, "models")
+        val zip = validSignedNpuZip(File(base, "v4.bbpack"))
+        assertEquals(
+            "ARCH_INCOMPATIBLE",
+            BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "").code,
+        )
+    }
+
+    @Test
+    fun centralDirectoryRejectsUnixSymlinkExternalAttr() {
+        val base = tempFolder.newFolder("nit10_symlink_cd")
+        val modelsDir = File(base, "models")
+        val zip = unsignedCpuZip(File(base, "sym.bbpack"))
+        val raw = zip.readBytes()
+
+        // Find the first Central Directory header signature (0x02014b50) and set Unix symlink mode 0xA1FF.
+        var found = false
+        for (i in 0 until raw.size - 46) {
+            if (raw[i] == 0x50.toByte() &&
+                raw[i + 1] == 0x4B.toByte() &&
+                raw[i + 2] == 0x01.toByte() &&
+                raw[i + 3] == 0x02.toByte()
+            ) {
+                raw[i + 40] = 0xFF.toByte()
+                raw[i + 41] = 0xA1.toByte()
+                found = true
+                break
+            }
+        }
+        assertTrue(found)
+        zip.writeBytes(raw)
+        assertTrue(BbpackInstaller.hasSymlinkOrSpecialUnixEntry(zip))
+        assertEquals(
+            "SYMLINK_REJECTED",
+            BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+        )
+    }
+
+    @Test
+    fun validateCentralDirectoryEnforcesEntryAndSizeCapsAndRejectsZip64OrMultiDisk() {
+        val base = tempFolder.newFolder("cd_bounds")
+        val zip = unsignedCpuZip(File(base, "ok.bbpack"))
+        assertNull(BbpackInstaller.validateCentralDirectory(zip))
+        assertEquals("TOO_MANY_ENTRIES", BbpackInstaller.validateCentralDirectory(zip, maxEntries = 1))
+        assertEquals("INVALID_ARCHIVE", BbpackInstaller.validateCentralDirectory(zip, maxCdBytes = 10L))
+
+        // Multi-disk marker in EOCD must be rejected.
+        val multiDisk = File(base, "multi.bbpack")
+        val mdBytes = zip.readBytes()
+        val eocdIdx = mdBytes.size - 22
+        mdBytes[eocdIdx + 4] = 1
+        multiDisk.writeBytes(mdBytes)
+        assertEquals("INVALID_ARCHIVE", BbpackInstaller.validateCentralDirectory(multiDisk))
+
+        // ZIP64 EOCD sentinel (0xFFFF entries) must be rejected cleanly.
+        val zip64 = File(base, "zip64.bbpack")
+        val z64Bytes = zip.readBytes()
+        z64Bytes[eocdIdx + 10] = 0xFF.toByte()
+        z64Bytes[eocdIdx + 11] = 0xFF.toByte()
+        zip64.writeBytes(z64Bytes)
+        assertEquals("INVALID_ARCHIVE", BbpackInstaller.validateCentralDirectory(zip64))
+    }
+
+    @Test
+    fun recoverInterruptedSwapsCleansTrashAndSymlinkAncestorCheckFailsClosed() {
+        val base = tempFolder.newFolder("trash_and_symlink_ancestor")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val trash = File(modelsDir, ".bbpack_trash_old-uuid").apply { mkdirs() }
+        File(trash, "junk.bin").writeText("junk")
+        val orphanStage = File(modelsDir, ".bbpack_stage_crashed-uuid").apply { mkdirs() }
+        File(orphanStage, "partial.bin").writeText("partial")
+        BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+        assertFalse(trash.exists())
+        assertFalse(orphanStage.exists())
+
+        val packDir = File(modelsDir, "voxcpm2-v4-v79").apply { mkdirs() }
+        val outside = File(base, "outside").apply { mkdirs() }
+        Files.createSymbolicLink(File(packDir, "accel").toPath(), outside.toPath())
+        assertTrue(BbpackInstaller.hasSymlinkInRelativeChain(packDir, "accel/qnn/graph.bin"))
+    }
+
+    @Test
+    fun validateCentralDirectoryAcceptsWellFormedZip64Eocd() {
+        val base = tempFolder.newFolder("valid_zip64")
+        val stdZip = unsignedCpuZip(File(base, "std.bbpack"))
+        val raw = stdZip.readBytes()
+        val eocdPos = raw.size - 22
+        val totalEntries = ((raw[eocdPos + 10].toInt() and 0xFF) or ((raw[eocdPos + 11].toInt() and 0xFF) shl 8)).toLong()
+        val cdSize = (0 until 4).fold(0L) { acc, i -> acc or ((raw[eocdPos + 12 + i].toLong() and 0xFFL) shl (8 * i)) }
+        val cdOffset = (0 until 4).fold(0L) { acc, i -> acc or ((raw[eocdPos + 16 + i].toLong() and 0xFFL) shl (8 * i)) }
+
+        // Build a well-formed ZIP64 EOCD (56B) + ZIP64 Locator (20B) + EOCD (22B) with sentinels.
+        val out = java.io.ByteArrayOutputStream()
+        out.write(raw, 0, eocdPos)
+        val z64EocdOffset = eocdPos.toLong()
+        val z64Eocd = java.nio.ByteBuffer.allocate(56).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x06064b50)
+            .putLong(44L)
+            .putShort(45)
+            .putShort(45)
+            .putInt(0)
+            .putInt(0)
+            .putLong(totalEntries)
+            .putLong(totalEntries)
+            .putLong(cdSize)
+            .putLong(cdOffset)
+            .array()
+        out.write(z64Eocd)
+        val z64Loc = java.nio.ByteBuffer.allocate(20).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x07064b50)
+            .putInt(0)
+            .putLong(z64EocdOffset)
+            .putInt(1)
+            .array()
+        out.write(z64Loc)
+        val eocd = java.nio.ByteBuffer.allocate(22).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x06054b50)
+            .putShort(0)
+            .putShort(0)
+            .putShort(0xFFFF.toShort())
+            .putShort(0xFFFF.toShort())
+            .putInt(0xFFFFFFFF.toInt())
+            .putInt(0xFFFFFFFF.toInt())
+            .putShort(0)
+            .array()
+        out.write(eocd)
+
+        val zip64File = File(base, "valid_zip64.bbpack")
+        zip64File.writeBytes(out.toByteArray())
+        assertNull(BbpackInstaller.validateCentralDirectory(zip64File))
+        assertEquals("TOO_MANY_ENTRIES", BbpackInstaller.validateCentralDirectory(zip64File, maxEntries = 1))
+    }
+
+    @Test
+    fun installWaitingOnPackReadLockDoesNotHoldCommitLockDuringCancel() {
+        val base = tempFolder.newFolder("lock_order")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val zip = unsignedCpuZip(File(base, "cpu.bbpack"))
+        val commitLock = Any()
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val installerStarted = java.util.concurrent.CountDownLatch(1)
+        val installResult = java.util.concurrent.atomic.AtomicReference<BbpackInstallResult>()
+
+        // Hold packStoreLock.readLock() simulating a long EngineBridge model load.
+        BbpackInstaller.packStoreLock.readLock().lock()
+        val worker = Thread {
+            installerStarted.countDown()
+            installResult.set(
+                BbpackInstaller.installFromZip(
+                    zipFile = zip,
+                    modelsDir = modelsDir,
+                    boundaryDir = base,
+                    trustedPublicKeys = TRUSTED_KEYS,
+                    currentAppVersionCode = 10L,
+                    deviceHexagonArch = "v79",
+                    isCancelled = cancelled::get,
+                    commitLock = commitLock,
+                ),
+            )
+        }
+        try {
+            worker.start()
+            assertTrue(installerStarted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Give installer time to finish extraction and block on packStoreLock.writeLock().
+            Thread.sleep(150)
+            // Main thread cancel acquires commitLock immediately (MUST NOT deadlock or block on readLock!).
+            synchronized(commitLock) {
+                cancelled.set(true)
+            }
+        } finally {
+            BbpackInstaller.packStoreLock.readLock().unlock()
+        }
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        assertEquals("CANCELLED", installResult.get()?.code)
+        assertFalse(File(modelsDir, "voxcpm2-cpu").exists())
+    }
+
+    @Test
+    fun verifyInstalledPackDirLockedDoesNotSelfDeadlockUnderReadLock() {
+        val base = tempFolder.newFolder("read_lock_reverify")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val zip = validSignedNpuZip(File(base, "npu.bbpack"))
+        val installed = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertTrue(installed.ok)
+        val packDir = File(modelsDir, installed.packId)
+        val verifiedRef = java.util.concurrent.atomic.AtomicReference<InstalledBbpack?>()
+        val worker = Thread {
+            BbpackInstaller.packStoreLock.readLock().lock()
+            try {
+                verifiedRef.set(
+                    BbpackInstaller.verifyInstalledPackDirLocked(
+                        packDir = packDir,
+                        boundaryDir = base,
+                        trustedPublicKeys = TRUSTED_KEYS,
+                        currentAppVersionCode = 10L,
+                        deviceHexagonArch = "v79",
+                    ),
+                )
+            } finally {
+                BbpackInstaller.packStoreLock.readLock().unlock()
+            }
+        }
+        worker.start()
+        worker.join(3_000)
+        assertFalse("verifyInstalledPackDirLocked must never deadlock under readLock", worker.isAlive)
+        assertNotNull(verifiedRef.get())
+        assertTrue(verifiedRef.get()!!.allowsSourceAccel)
+    }
+
+    @Test
+    fun downloadModelRejectsUnknownLengthOversizedStreamAndDeletesPartFile() {
+        val base = tempFolder.newFolder("dl_cap")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val payload = ByteArray(1024).also { bytes ->
+            "QTTS0001".toByteArray(StandardCharsets.US_ASCII).copyInto(bytes, 0)
+        }
+        val url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/big.qtts"
+        val manager = ModelDownloadManager(
+            connectionOpener = { u ->
+                object : HttpURLConnection(u) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy(): Boolean = false
+                    override fun getResponseCode(): Int = HTTP_OK
+                    override fun getContentLengthLong(): Long = -1L
+                    override fun getInputStream() = ByteArrayInputStream(payload)
+                }
+            },
+        )
+        val res = manager.downloadModel(
+            url = url,
+            fileName = "big.qtts",
+            expectedSha256 = sha256Hex(payload),
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            maxDownloadBytes = 256L,
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+        ) {}
+        assertEquals(false, res["ok"])
+        assertEquals("FILE_TOO_LARGE", res["code"])
+        assertTrue(modelsDir.listFiles().orEmpty().isEmpty())
+    }
+}

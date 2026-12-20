@@ -169,6 +169,7 @@ internal fun <P> buildOrderedModelSources(
     trustedPacks: List<ModelSourceBundle<P>>,
     privateFilesDir: ModelSourceBundle<P>?,
     externalFilesDir: ModelSourceBundle<P>?,
+    privateBbpacks: List<ModelSourceBundle<P>> = emptyList(),
 ): List<ModelSourceBundle<P>> = buildList {
     if (localApk != null && localApk.modelNames.isNotEmpty()) {
         add(localApk)
@@ -176,6 +177,11 @@ internal fun <P> buildOrderedModelSources(
     for (pack in trustedPacks) {
         if (pack.modelNames.isNotEmpty()) {
             add(pack)
+        }
+    }
+    for (bbpack in privateBbpacks) {
+        if (bbpack.modelNames.isNotEmpty()) {
+            add(bbpack)
         }
     }
     if (privateFilesDir != null && privateFilesDir.modelNames.isNotEmpty()) {
@@ -231,8 +237,31 @@ internal fun <P> prioritizeExplicitLocalModel(
 ): List<ModelSourceBundle<P>> {
     val wanted = preferredLocalModel?.trim().orEmpty()
     if (wanted.isEmpty() || sources.size <= 1) return sources
-    val idx = sources.indexOfFirst {
-        it.tier == ModelSourceTier.PRIVATE_FILES_DIR && it.modelNames.contains(wanted)
+    val idx = when {
+        '/' in wanted -> {
+            val wantedPackId = wanted.substringBefore('/')
+            val wantedModelFile = wanted.substringAfter('/')
+            sources.indexOfFirst { source ->
+                source.tier == ModelSourceTier.PRIVATE_FILES_DIR &&
+                    source.sourceKey.startsWith("bbpack:$wantedPackId:") &&
+                    source.modelNames.contains(wantedModelFile)
+            }
+        }
+        isQttsFilename(wanted) -> {
+            // Bare local `.qtts` preference MUST match only bare file sources, never a `.bbpack`
+            // whose internal `modelFile` happens to share the same filename.
+            sources.indexOfFirst { source ->
+                source.tier == ModelSourceTier.PRIVATE_FILES_DIR &&
+                    !source.sourceKey.startsWith("bbpack:") &&
+                    source.modelNames.contains(wanted)
+            }
+        }
+        else -> {
+            sources.indexOfFirst { source ->
+                source.tier == ModelSourceTier.PRIVATE_FILES_DIR &&
+                    source.sourceKey.startsWith("bbpack:$wanted:")
+            }
+        }
     }
     if (idx <= 0) return sources
     val reordered = ArrayList<ModelSourceBundle<P>>(sources.size)
@@ -263,6 +292,7 @@ internal fun <P> tryInitializeOrderedModelSources(
     openModel: (source: ModelSourceBundle<P>, modelName: String, cacheDir: String) -> String?,
     onFirstError: (String) -> Unit = {},
     onModelOpened: (source: ModelSourceBundle<P>, modelName: String) -> Unit = { _, _ -> },
+    wrapSource: (source: ModelSourceBundle<P>, block: () -> ModelInitOutcome<P>?) -> ModelInitOutcome<P>? = { _, block -> block() },
 ): ModelInitOutcome<P>? {
     var hasRecordedError = false
     fun recordError(err: String) {
@@ -274,19 +304,26 @@ internal fun <P> tryInitializeOrderedModelSources(
 
     for (source in sources) {
         if (source.modelNames.isEmpty()) continue
-        val cacheDir = prepareSource(source)
-        if (cacheDir == null) {
-            recordError("加速插件缓存目录校验失败，已安全中止初始化，请清理应用缓存后重试")
-            return null
-        }
-        for (modelName in source.modelNames) {
-            val err = openModel(source, modelName, cacheDir)
-            if (err == null) {
-                onModelOpened(source, modelName)
-                return ModelInitOutcome(source, modelName)
+        var abortFailClosed = false
+        val outcome = wrapSource(source) {
+            val cacheDir = prepareSource(source)
+            if (cacheDir == null) {
+                recordError("加速插件缓存目录校验失败，已安全中止初始化，请清理应用缓存后重试")
+                abortFailClosed = true
+                return@wrapSource null
             }
-            recordError(err)
+            for (modelName in source.modelNames) {
+                val err = openModel(source, modelName, cacheDir)
+                if (err == null) {
+                    onModelOpened(source, modelName)
+                    return@wrapSource ModelInitOutcome(source, modelName)
+                }
+                recordError(err)
+            }
+            null
         }
+        if (abortFailClosed) return null
+        if (outcome != null) return outcome
     }
     return null
 }

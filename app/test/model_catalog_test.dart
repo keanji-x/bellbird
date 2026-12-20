@@ -256,4 +256,47 @@ void main() {
     expect(utf8.encode(oversizedUtf8Json).length, greaterThan(262144));
     expect(ModelCatalog.tryParseJson(oversizedUtf8Json), isNull);
   });
+
+  test('validates minAppVersionCode and isDirectDownload', () {
+    final map = jsonDecode(jsonEncode(_validCatalogMap())) as Map<String, dynamic>;
+    final target =
+        ((map['models'] as List).first['targets'] as Map)['v79']
+            as Map<String, dynamic>;
+    expect(
+      ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.minAppVersionCode,
+      0,
+    );
+    expect(
+      ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.isDirectDownload,
+      isFalse,
+    );
+
+    target['fileName'] = 'voxcpm2-v4-v79.bbpack';
+    target['minAppVersionCode'] = 400;
+    final parsedBbpack =
+        ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!;
+    expect(parsedBbpack.minAppVersionCode, 400);
+    expect(parsedBbpack.isDirectDownload, isTrue);
+
+    target['fileName'] = 'voxcpm2.qtts';
+    expect(
+      ModelCatalog.tryParseJson(jsonEncode(map))!.models.first.targets['v79']!.isDirectDownload,
+      isTrue,
+    );
+
+    for (final badMinCode in [-1, 1.5, '10', true, null]) {
+      target['minAppVersionCode'] = badMinCode;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'minAppVersionCode=$badMinCode',
+      );
+    }
+    expect(
+      ModelCatalog.tryParseJson(
+        jsonEncode(map).replaceFirst('"minAppVersionCode":null', '"minAppVersionCode":1.0'),
+      ),
+      isNull,
+    );
+  });
 }

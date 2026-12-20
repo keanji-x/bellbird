@@ -57,6 +57,9 @@ internal class ModelDownloadManager(
 
     companion object {
         const val MAX_CATALOG_BYTES = 262_144 // 256 KiB UTF-8
+        const val MAX_DOWNLOAD_BYTES = 4L * 1024 * 1024 * 1024 // 4 GiB hard streamed cap
+        const val MIN_DOWNLOAD_HEADROOM_BYTES = 256L * 1024 * 1024 // 256 MiB
+        const val SPACE_CHECK_INTERVAL_BYTES = 16L * 1024 * 1024 // 16 MiB
         const val MAX_REDIRECT_HOPS = 5
         const val CONNECT_TIMEOUT_MS = 8_000
         const val READ_TIMEOUT_MS = 12_000
@@ -219,6 +222,32 @@ internal class ModelDownloadManager(
         preAcquiredToken: CancelToken? = null,
         beforeCommitHook: ((CancelToken) -> Unit)? = null,
         onProgress: (Map<String, Any?>) -> Unit,
+    ): Map<String, Any?> = downloadModel(
+        url = url,
+        fileName = fileName,
+        expectedSha256 = expectedSha256,
+        modelsDir = modelsDir,
+        boundaryDir = boundaryDir,
+        preAcquiredToken = preAcquiredToken,
+        beforeCommitHook = beforeCommitHook,
+        onProgress = onProgress,
+    )
+
+    fun downloadModel(
+        url: String,
+        fileName: String,
+        expectedSha256: String,
+        modelsDir: File,
+        boundaryDir: File? = null,
+        expectedBytes: Long = 0L,
+        maxDownloadBytes: Long = MAX_DOWNLOAD_BYTES,
+        freeSpaceProvider: (File) -> Long = BbpackInstaller::usableSpaceFor,
+        trustedPublicKeys: List<ByteArray> = emptyList(),
+        currentAppVersionCode: Long = 0L,
+        deviceHexagonArch: String = "",
+        preAcquiredToken: CancelToken? = null,
+        beforeCommitHook: ((CancelToken) -> Unit)? = null,
+        onProgress: (Map<String, Any?>) -> Unit,
     ): Map<String, Any?> {
         if (!isAllowedBellbirdWebUrl(url)) {
             if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
@@ -228,7 +257,9 @@ internal class ModelDownloadManager(
             if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "INVALID_FILENAME", "fileName" to fileName)
         }
-        if (!fileName.endsWith(".qtts", ignoreCase = true)) {
+        val isBbpack = isBbpackFilename(fileName)
+        val isQtts = isQttsFilename(fileName)
+        if (!isQtts && !isBbpack) {
             if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "UNSUPPORTED_FORMAT", "fileName" to fileName)
         }
@@ -275,6 +306,12 @@ internal class ModelDownloadManager(
                 !LocalModelImporter.isSafeTargetFile(modelsDir, fileName, boundaryDir)
             ) {
                 return mapOf("ok" to false, "code" to "SYMLINK_REJECTED", "fileName" to fileName)
+            }
+            if (isBbpack && expectedBytes > 0L && !BbpackInstaller.hasSufficientFreeSpace(modelsDir, expectedBytes, freeSpaceProvider)) {
+                return mapOf("ok" to false, "code" to "INSUFFICIENT_STORAGE", "fileName" to fileName)
+            }
+            if (expectedBytes > maxDownloadBytes) {
+                return mapOf("ok" to false, "code" to "FILE_TOO_LARGE", "fileName" to fileName)
             }
 
             val createdPart = File.createTempFile("${fileName}.", PART_SUFFIX, modelsDir)
@@ -340,13 +377,21 @@ internal class ModelDownloadManager(
             val conn = openedConn
                 ?: return mapOf("ok" to false, "code" to "TOO_MANY_REDIRECTS", "fileName" to fileName)
             totalBytes = conn.contentLengthLong.takeIf { it > 0L } ?: -1L
+            if (totalBytes > maxDownloadBytes) {
+                return mapOf("ok" to false, "code" to "FILE_TOO_LARGE", "fileName" to fileName)
+            }
+            if (isBbpack && totalBytes > 0L && !BbpackInstaller.hasSufficientFreeSpace(modelsDir, totalBytes, freeSpaceProvider)) {
+                return mapOf("ok" to false, "code" to "INSUFFICIENT_STORAGE", "fileName" to fileName)
+            }
             emit("downloading", 0.0)
 
             val digest = MessageDigest.getInstance("SHA-256")
-            val magicBuf = ByteArray(MAGIC_LEN)
+            val magicLen = if (isBbpack) 4 else MAGIC_LEN
+            val magicBuf = ByteArray(magicLen)
             var magicRead = 0
             var magicVerified = false
             var lastEmitMs = clockMs()
+            var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
 
             conn.inputStream.use { input ->
                 FileOutputStream(createdPart).use { out ->
@@ -358,13 +403,28 @@ internal class ModelDownloadManager(
                         val read = input.read(buf)
                         if (read <= 0) break
 
+                        if (downloadedBytes + read > maxDownloadBytes) {
+                            return mapOf("ok" to false, "code" to "FILE_TOO_LARGE", "fileName" to fileName)
+                        }
+                        if (downloadedBytes + read >= nextSpaceCheckAt) {
+                            if (freeSpaceProvider(modelsDir) < MIN_DOWNLOAD_HEADROOM_BYTES) {
+                                return mapOf("ok" to false, "code" to "INSUFFICIENT_STORAGE", "fileName" to fileName)
+                            }
+                            nextSpaceCheckAt = downloadedBytes + read + SPACE_CHECK_INTERVAL_BYTES
+                        }
+
                         if (!magicVerified) {
-                            val needed = MAGIC_LEN - magicRead
+                            val needed = magicLen - magicRead
                             val copyLen = minOf(needed, read)
                             System.arraycopy(buf, 0, magicBuf, magicRead, copyLen)
                             magicRead += copyLen
-                            if (magicRead == MAGIC_LEN) {
-                                if (!LocalModelImporter.hasQttsMagic(magicBuf, MAGIC_LEN)) {
+                            if (magicRead == magicLen) {
+                                val okMagic = if (isBbpack) {
+                                    BbpackInstaller.hasZipMagic(magicBuf, magicLen)
+                                } else {
+                                    LocalModelImporter.hasQttsMagic(magicBuf, magicLen)
+                                }
+                                if (!okMagic) {
                                     return mapOf("ok" to false, "code" to "BAD_MAGIC", "fileName" to fileName)
                                 }
                                 magicVerified = true
@@ -400,26 +460,63 @@ internal class ModelDownloadManager(
 
             beforeCommitHook?.invoke(token)
 
-            val moveError = synchronized(commitLock) {
-                when {
-                    token.isCancelled() -> "CANCELLED"
-                    LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir) ||
-                        Files.isSymbolicLink(targetFile.toPath()) -> "SYMLINK_REJECTED"
-                    !LocalModelImporter.atomicReplace(createdPart, targetFile) -> "ATOMIC_MOVE_FAILED"
-                    else -> {
-                        committed = true
-                        null
+            if (isBbpack) {
+                // Run full ZIP extraction/verification OUTSIDE commitLock so main-thread cancel()
+                // never blocks; commitLock is acquired ONLY around the microsecond final swap.
+                val installRes = if (token.isCancelled()) {
+                    BbpackInstallResult(false, "CANCELLED")
+                } else {
+                    BbpackInstaller.installFromZip(
+                        zipFile = createdPart,
+                        modelsDir = modelsDir,
+                        boundaryDir = boundaryDir,
+                        trustedPublicKeys = trustedPublicKeys,
+                        currentAppVersionCode = currentAppVersionCode,
+                        deviceHexagonArch = deviceHexagonArch,
+                        alreadyDownloaded = true,
+                        isCancelled = token::isCancelled,
+                        commitLock = commitLock,
+                        freeSpaceProvider = freeSpaceProvider,
+                    )
+                }
+                if (!installRes.ok) {
+                    return mapOf("ok" to false, "code" to installRes.code, "fileName" to fileName)
+                }
+                committed = true
+                totalBytes = downloadedBytes
+                emit("completed", 1.0)
+                terminalEmitted = true
+                mapOf(
+                    "ok" to true,
+                    "code" to "OK",
+                    "fileName" to fileName,
+                    "packId" to installRes.packId,
+                    "modelFile" to installRes.modelFile,
+                    "hasAccel" to installRes.hasAccel,
+                    "format" to "bbpack",
+                )
+            } else {
+                val moveError = synchronized(commitLock) {
+                    when {
+                        token.isCancelled() -> "CANCELLED"
+                        LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir) ||
+                            Files.isSymbolicLink(targetFile.toPath()) -> "SYMLINK_REJECTED"
+                        !LocalModelImporter.atomicReplace(createdPart, targetFile) -> "ATOMIC_MOVE_FAILED"
+                        else -> {
+                            committed = true
+                            null
+                        }
                     }
                 }
-            }
-            if (moveError != null) {
-                return mapOf("ok" to false, "code" to moveError, "fileName" to fileName)
-            }
+                if (moveError != null) {
+                    return mapOf("ok" to false, "code" to moveError, "fileName" to fileName)
+                }
 
-            totalBytes = downloadedBytes
-            emit("completed", 1.0)
-            terminalEmitted = true
-            mapOf("ok" to true, "code" to "OK", "fileName" to fileName)
+                totalBytes = downloadedBytes
+                emit("completed", 1.0)
+                terminalEmitted = true
+                mapOf("ok" to true, "code" to "OK", "fileName" to fileName)
+            }
         } catch (_: IOException) {
             val code = if (token.isCancelled()) "CANCELLED" else "NETWORK_ERROR"
             mapOf("ok" to false, "code" to code, "fileName" to fileName)
@@ -429,7 +526,9 @@ internal class ModelDownloadManager(
         } finally {
             token.detachAndDisconnect()
             val pf = partFile
-            if (!committed && pf != null && !LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir)) {
+            // Always clean up temp `.bbpack` archive on both success and failure;
+            // for `.qtts` only clean up when not committed (atomic move consumed it).
+            if ((isBbpack || !committed) && pf != null && !LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir)) {
                 LocalModelImporter.safeDeleteIfNotSymlink(pf, modelsDir, boundaryDir)
             }
             if (!committed && !terminalEmitted) {

@@ -15,6 +15,7 @@ class DeviceModelGuideInfo {
     this.downloadUrl = defaultDownloadUrl,
     this.installedPackCount = 0,
     this.engineReady = false,
+    this.appVersionCode = 0,
   });
 
   static const String defaultDownloadUrl =
@@ -34,6 +35,7 @@ class DeviceModelGuideInfo {
   final String downloadUrl;
   final int installedPackCount;
   final bool engineReady;
+  final int appVersionCode;
 
   /// True when this device maps to a verified or compat NPU Model Pack target.
   bool get isNpuPackRecommended =>
@@ -83,6 +85,10 @@ class DeviceModelGuideInfo {
       downloadUrl: url.isEmpty ? defaultDownloadUrl : url,
       installedPackCount: (map['installedPackCount'] as num?)?.toInt() ?? 0,
       engineReady: map['engineReady'] == true,
+      appVersionCode: switch (map['appVersionCode']) {
+        final int v when v >= 0 => v,
+        _ => 0,
+      },
     );
   }
 }

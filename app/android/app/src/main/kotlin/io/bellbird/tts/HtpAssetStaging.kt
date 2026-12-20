@@ -176,7 +176,7 @@ private fun extractManifestFileDigests(
  *   `Boolean`, `null`, `Map`, `List`) so `"1"` is never confused with integer `1`.
  * - Rejects unescaped control characters, non-RFC whitespace, trailing commas, and trailing tokens.
  */
-private class StrictManifestJsonParser(private val text: String) {
+internal class StrictManifestJsonParser(private val text: String) {
     private var pos = 0
 
     fun parseRootObject(): Map<String, Any?> {

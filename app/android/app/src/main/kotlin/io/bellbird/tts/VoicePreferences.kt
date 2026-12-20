@@ -785,14 +785,15 @@ object VoicePreferences {
     fun getPreferredLocalModel(context: Context): String? =
         prefs(context).getString(KEY_PREFERRED_LOCAL_MODEL, null)
             ?.trim()
-            ?.takeIf { isSafeModelFilename(it) && it.endsWith(".qtts", ignoreCase = true) }
+            ?.takeIf { BbpackInstaller.isSafePreferredLocalModel(it) }
 
     fun setPreferredLocalModel(context: Context, fileName: String?) {
         val editor = prefs(context).edit()
-        if (fileName == null || !isSafeModelFilename(fileName) || !fileName.endsWith(".qtts", ignoreCase = true)) {
+        val trimmed = fileName?.trim()
+        if (trimmed == null || !BbpackInstaller.isSafePreferredLocalModel(trimmed)) {
             editor.remove(KEY_PREFERRED_LOCAL_MODEL)
         } else {
-            editor.putString(KEY_PREFERRED_LOCAL_MODEL, fileName)
+            editor.putString(KEY_PREFERRED_LOCAL_MODEL, trimmed)
         }
         editor.apply()
     }

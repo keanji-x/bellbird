@@ -221,11 +221,123 @@ internal object LocalModelImporter {
             }
     }
 
+    fun importBbpackStream(
+        input: InputStream,
+        rawFileName: String,
+        modelsDir: File,
+        boundaryDir: File? = null,
+        trustedPublicKeys: List<ByteArray> = BbpackInstaller.defaultTrustedPublicKeys(),
+        currentAppVersionCode: Long = 0L,
+        deviceHexagonArch: String = "",
+        maxArchiveBytes: Long = BbpackInstaller.MAX_ARCHIVE_BYTES,
+        freeSpaceProvider: (File) -> Long = BbpackInstaller::usableSpaceFor,
+    ): Map<String, Any?> {
+        if (!isBbpackFilename(rawFileName)) {
+            return mapOf("ok" to false, "errorCode" to "INVALID_FILENAME")
+        }
+        if (!importInProgress.compareAndSet(false, true)) {
+            return mapOf("ok" to false, "errorCode" to "BUSY")
+        }
+
+        var tmp: File? = null
+        return try {
+            if (hasSymlinkInChain(modelsDir, boundaryDir)) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            if (!modelsDir.exists() && !modelsDir.mkdirs()) {
+                return mapOf("ok" to false, "errorCode" to "IO_ERROR")
+            }
+            if (!modelsDir.isDirectory || hasSymlinkInChain(modelsDir, boundaryDir)) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            if (freeSpaceProvider(modelsDir) < BbpackInstaller.MIN_EXTRACT_HEADROOM_BYTES) {
+                return mapOf("ok" to false, "errorCode" to "INSUFFICIENT_STORAGE")
+            }
+            val header = ByteArray(4)
+            var headerRead = 0
+            while (headerRead < 4) {
+                val n = input.read(header, headerRead, 4 - headerRead)
+                if (n <= 0) break
+                headerRead += n
+            }
+            if (!BbpackInstaller.hasZipMagic(header, headerRead)) {
+                return mapOf("ok" to false, "errorCode" to "BAD_MAGIC")
+            }
+
+            val createdTmp = File.createTempFile("${rawFileName}.", IMPORT_TMP_SUFFIX, modelsDir)
+            tmp = createdTmp
+            if (Files.isSymbolicLink(createdTmp.toPath()) ||
+                createdTmp.canonicalFile.parentFile != modelsDir.canonicalFile
+            ) {
+                return mapOf("ok" to false, "errorCode" to "SYMLINK_REJECTED")
+            }
+            var totalWritten = headerRead.toLong()
+            var nextSpaceCheckAt = BbpackInstaller.SPACE_CHECK_INTERVAL_BYTES
+            FileOutputStream(createdTmp).use { out ->
+                out.write(header, 0, headerRead)
+                val buf = ByteArray(BUFFER_BYTES)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    totalWritten += read
+                    if (totalWritten > maxArchiveBytes) {
+                        return mapOf("ok" to false, "errorCode" to "FILE_TOO_LARGE")
+                    }
+                    if (totalWritten >= nextSpaceCheckAt) {
+                        if (freeSpaceProvider(modelsDir) < BbpackInstaller.MIN_EXTRACT_HEADROOM_BYTES) {
+                            return mapOf("ok" to false, "errorCode" to "INSUFFICIENT_STORAGE")
+                        }
+                        nextSpaceCheckAt = totalWritten + BbpackInstaller.SPACE_CHECK_INTERVAL_BYTES
+                    }
+                    out.write(buf, 0, read)
+                }
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+
+            val installRes = BbpackInstaller.installFromZip(
+                zipFile = createdTmp,
+                modelsDir = modelsDir,
+                boundaryDir = boundaryDir,
+                trustedPublicKeys = trustedPublicKeys,
+                currentAppVersionCode = currentAppVersionCode,
+                deviceHexagonArch = deviceHexagonArch,
+                alreadyDownloaded = true,
+                freeSpaceProvider = freeSpaceProvider,
+            )
+            if (!installRes.ok) {
+                mapOf("ok" to false, "errorCode" to installRes.code)
+            } else {
+                mapOf(
+                    "ok" to true,
+                    "fileName" to (installRes.packId ?: rawFileName),
+                    "packId" to installRes.packId,
+                    "hasAccel" to installRes.hasAccel,
+                    "format" to "bbpack",
+                    "errorCode" to null,
+                )
+            }
+        } catch (_: IOException) {
+            mapOf("ok" to false, "errorCode" to "IO_ERROR")
+        } catch (_: SecurityException) {
+            mapOf("ok" to false, "errorCode" to "IO_ERROR")
+        } finally {
+            val activeTmp = tmp
+            if (activeTmp != null) {
+                safeDeleteIfNotSymlink(activeTmp, modelsDir, boundaryDir)
+            }
+            importInProgress.set(false)
+        }
+    }
+
     fun importFromTreeUri(
         resolver: ContentResolver,
         treeUri: Uri,
         modelsDir: File,
         boundaryDir: File? = null,
+        trustedPublicKeys: List<ByteArray> = BbpackInstaller.defaultTrustedPublicKeys(),
+        currentAppVersionCode: Long = 0L,
+        deviceHexagonArch: String = "",
     ): Map<String, Any?> {
         val importedFiles = mutableListOf<String>()
         var lastError: String? = null
@@ -263,9 +375,9 @@ internal object LocalModelImporter {
                     val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
                     val displayName = if (nameIdx >= 0) c.getString(nameIdx) else null
-                    if (displayName == null || !displayName.endsWith(".qtts", ignoreCase = true)) {
-                        continue
-                    }
+                    val isQtts = displayName != null && displayName.endsWith(".qtts", ignoreCase = true)
+                    val isBbpack = displayName != null && displayName.endsWith(".bbpack", ignoreCase = true)
+                    if (!isQtts && !isBbpack) continue
                     val docId = if (idIdx >= 0) c.getString(idIdx) else null
                     if (docId.isNullOrEmpty()) continue
 
@@ -276,10 +388,22 @@ internal object LocalModelImporter {
                         continue
                     }
                     val res = stream.use { input ->
-                        importStream(input, displayName, modelsDir, boundaryDir = boundaryDir)
+                        if (isBbpack) {
+                            importBbpackStream(
+                                input = input,
+                                rawFileName = displayName,
+                                modelsDir = modelsDir,
+                                boundaryDir = boundaryDir,
+                                trustedPublicKeys = trustedPublicKeys,
+                                currentAppVersionCode = currentAppVersionCode,
+                                deviceHexagonArch = deviceHexagonArch,
+                            )
+                        } else {
+                            importStream(input, displayName, modelsDir, boundaryDir = boundaryDir)
+                        }
                     }
                     if (res["ok"] == true) {
-                        importedFiles.add(displayName)
+                        importedFiles.add((res["fileName"] as? String) ?: displayName)
                     } else {
                         lastError = res["errorCode"] as? String ?: "IO_ERROR"
                     }
