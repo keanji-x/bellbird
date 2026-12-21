@@ -323,71 +323,81 @@ internal class ModelsChannelHandler(
                         completeReply(pending, cancelPayload, synchronous = true)
                     },
                 ) {
-                    val emitUiProgress: (Map<String, Any?>) -> Unit = { progress ->
-                        activity.runOnUiThread {
-                            if (!activityDestroyed.get()) emitDownloadEvent(progress)
-                        }
-                    }
-                    fun stageEvent(state: String, progress: Double): Map<String, Any?> =
-                        HashMap<String, Any?>(7).apply {
-                            put("state", state)
-                            put("fileName", fileName)
-                            put("downloadedBytes", 0L)
-                            put("totalBytes", 0L)
-                            put("progress", progress)
-                            put("bytesPerSecond", 0L)
-                            if (requestId != null) {
-                                put("requestId", requestId)
+                    val fgsToken = ModelDownloadService.start(appContext, fileName)
+                    try {
+                        val emitUiProgress: (Map<String, Any?>) -> Unit = { progress ->
+                            val state = (progress["state"] as? String).orEmpty().ifEmpty { "downloading" }
+                            val ratio = (progress["progress"] as? Number)?.toDouble() ?: 0.0
+                            if (state == "downloading" || state == "verifying" || state == "extracting" || state == "initializing") {
+                                ModelDownloadService.updateProgress(appContext, fgsToken, fileName, ratio, state)
+                            }
+                            activity.runOnUiThread {
+                                if (!activityDestroyed.get()) emitDownloadEvent(progress)
                             }
                         }
-                    val transfer = try {
-                        downloader.downloadModel(
-                            url = url,
-                            fileName = fileName,
-                            expectedSha256 = expectedSha256,
-                            modelsDir = modelsDir(),
-                            boundaryDir = appContext.filesDir,
-                            expectedBytes = expectedBytes,
-                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
-                            preAcquiredToken = token,
-                            emitCompletedOnFinish = false,
-                            requestId = requestId,
-                            onProgress = emitUiProgress,
-                        )
-                    } finally {
-                        ownedDownloadToken.compareAndSet(token, null)
-                    }
-                    var initialized = EngineBridge.isInitialized()
-                    if (transfer["ok"] == true) {
-                        val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
-                        val savedName = (transfer["fileName"] as? String).orEmpty().trim()
-                        if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
-                            VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
-                        } else if (isQttsFilename(savedName)) {
-                            VoicePreferences.removeModelBenchmarks(
-                                appContext,
-                                modelSourceKey = "private_files",
-                                modelName = savedName,
+                        fun stageEvent(state: String, progress: Double): Map<String, Any?> =
+                            HashMap<String, Any?>(7).apply {
+                                put("state", state)
+                                put("fileName", fileName)
+                                put("downloadedBytes", 0L)
+                                put("totalBytes", 0L)
+                                put("progress", progress)
+                                put("bytesPerSecond", 0L)
+                                if (requestId != null) {
+                                    put("requestId", requestId)
+                                }
+                            }
+                        val transfer = try {
+                            downloader.downloadModel(
+                                url = url,
+                                fileName = fileName,
+                                expectedSha256 = expectedSha256,
+                                modelsDir = modelsDir(),
+                                boundaryDir = appContext.filesDir,
+                                expectedBytes = expectedBytes,
+                                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                                currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                                deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                                preAcquiredToken = token,
+                                emitCompletedOnFinish = false,
+                                requestId = requestId,
+                                onProgress = emitUiProgress,
                             )
-                        } else if (BbpackInstaller.isSafePackId(savedName)) {
-                            VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
+                        } finally {
+                            ownedDownloadToken.compareAndSet(token, null)
                         }
-                        if (!initialized) {
-                            emitUiProgress(stageEvent("initializing", 1.0))
-                            initialized = runCatching {
-                                EngineBridge.ensureInitialized(appContext)
-                            }.getOrDefault(EngineBridge.isInitialized())
+                        var initialized = EngineBridge.isInitialized()
+                        if (transfer["ok"] == true) {
+                            val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
+                            val savedName = (transfer["fileName"] as? String).orEmpty().trim()
+                            if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
+                                VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
+                            } else if (isQttsFilename(savedName)) {
+                                VoicePreferences.removeModelBenchmarks(
+                                    appContext,
+                                    modelSourceKey = "private_files",
+                                    modelName = savedName,
+                                )
+                            } else if (BbpackInstaller.isSafePackId(savedName)) {
+                                VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
+                            }
+                            if (!initialized) {
+                                emitUiProgress(stageEvent("initializing", 1.0))
+                                initialized = runCatching {
+                                    EngineBridge.ensureInitialized(appContext)
+                                }.getOrDefault(EngineBridge.isInitialized())
+                            }
+                            emitUiProgress(
+                                stageEvent(if (initialized) "completed" else "failed", 1.0),
+                            )
                         }
-                        emitUiProgress(
-                            stageEvent(if (initialized) "completed" else "failed", 1.0),
-                        )
+                        val response = HashMap<String, Any?>(transfer).apply {
+                            put("initialized", initialized)
+                        }
+                        completeReply(pending, response)
+                    } finally {
+                        ModelDownloadService.stop(appContext, fgsToken)
                     }
-                    val response = HashMap<String, Any?>(transfer).apply {
-                        put("initialized", initialized)
-                    }
-                    completeReply(pending, response)
                 }
             }
             "cancelModelDownload" -> {

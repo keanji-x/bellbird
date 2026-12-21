@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Model catalog & download only; TTS inference is 100% offline with zero telemetry -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Keep large model pack downloads alive across background switches on Android 14+/HyperOS -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Standard audio playback CPU wake lock to prevent screen-off Doze throttling -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Optional microphone capture requested dynamically only when the user records a custom voice character -->
@@ -103,6 +106,12 @@
                 <action android:name="io.bellbird.tts.action.ENGINE_SERVICE" />
             </intent-filter>
         </service>
+
+        <!-- Foreground dataSync service keeping active model downloads alive in the background -->
+        <service
+            android:name=".ModelDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Android System TTS Settings voice-data & sample-text protocol helpers -->
         <activity

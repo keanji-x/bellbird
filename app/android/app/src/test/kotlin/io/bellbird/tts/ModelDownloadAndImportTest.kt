@@ -41,8 +41,16 @@ class ModelDownloadAndImportTest {
         private val customStream: InputStream? = null,
         private val declaredLength: Long = body.size.toLong(),
         private val onDisconnect: () -> Unit = {},
+        val capturedRequestHeaders: MutableMap<String, String> = mutableMapOf(),
     ) : HttpURLConnection(url) {
         var disconnected = false
+
+        override fun setRequestProperty(key: String?, value: String?) {
+            if (key != null && value != null) {
+                capturedRequestHeaders[key] = value
+            }
+            super.setRequestProperty(key, value)
+        }
 
         override fun connect() {}
 
@@ -295,7 +303,7 @@ class ModelDownloadAndImportTest {
         assertEquals(true, okRes["ok"])
         assertEquals("OK", okRes["code"])
         assertArrayEquals(bytes, File(modelsDir, "voxcpm2.qtts").readBytes())
-        assertFalse(File(modelsDir, "voxcpm2.qtts.part").exists())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
         assertEquals("completed", events.last()["state"])
 
         val mismatchRes = manager.downloadQtts(
@@ -307,7 +315,7 @@ class ModelDownloadAndImportTest {
         assertEquals(false, mismatchRes["ok"])
         assertEquals("SHA256_MISMATCH", mismatchRes["code"])
         assertFalse(File(modelsDir, "badhash.qtts").exists())
-        assertFalse(File(modelsDir, "badhash.qtts.part").exists())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
     }
 
     @Test
@@ -380,7 +388,7 @@ class ModelDownloadAndImportTest {
             assertEquals("CANCELLED", cancelRes["code"])
             assertFalse(manager.isDownloading())
             assertFalse(File(modelsDir, "cancel.qtts").exists())
-            assertFalse(File(modelsDir, "cancel.qtts.part").exists())
+            assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
         } finally {
             allowFinish.countDown()
             exec.shutdownNow()
@@ -704,5 +712,1025 @@ class ModelDownloadAndImportTest {
         assertEquals(true, res["ok"])
         assertTrue(events.isNotEmpty())
         assertTrue(events.all { it["requestId"] == 42 })
+    }
+
+    @Test
+    fun downloadAutomaticallyResumesViaHttpRangeWithoutSpeedSpike() {
+        val modelsDir = tempFolder.newFolder("dl_auto_resume")
+        val bytes = validQttsBytes("R".repeat(100_000))
+        val expectedSha = sha256Hex(bytes)
+        val split = 80_000
+        val tail = bytes.copyOfRange(split, bytes.size)
+        val tailChunk = 10_000
+        val capturedPerCall = mutableListOf<MutableMap<String, String>>()
+        val events = mutableListOf<Map<String, Any?>>()
+        var callCount = 0
+        var timeMs = 0L
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                callCount++
+                val reqHeaders = mutableMapOf<String, String>()
+                capturedPerCall.add(reqHeaders)
+                if (callCount == 1) {
+                    val failStream = object : InputStream() {
+                        private var pos = 0
+                        override fun read(): Int {
+                            if (pos < split) return bytes[pos++].toInt() and 0xFF
+                            throw java.io.IOException("simulated drop")
+                        }
+
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (pos < split) {
+                                val n = minOf(len, split - pos)
+                                System.arraycopy(bytes, pos, b, off, n)
+                                pos += n
+                                return n
+                            }
+                            throw java.io.IOException("simulated drop")
+                        }
+                    }
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 200,
+                        body = bytes,
+                        customStream = failStream,
+                        declaredLength = bytes.size.toLong(),
+                        capturedRequestHeaders = reqHeaders,
+                    )
+                } else {
+                    val chunkedTail = object : InputStream() {
+                        private var pos = 0
+                        override fun read(): Int =
+                            if (pos < tail.size) tail[pos++].toInt() and 0xFF else -1
+
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (pos >= tail.size) return -1
+                            val n = minOf(len, tailChunk, tail.size - pos)
+                            System.arraycopy(tail, pos, b, off, n)
+                            pos += n
+                            return n
+                        }
+                    }
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = tail,
+                        headers = mapOf("Content-Range" to "bytes $split-${bytes.size - 1}/${bytes.size}"),
+                        customStream = chunkedTail,
+                        declaredLength = tail.size.toLong(),
+                        capturedRequestHeaders = reqHeaders,
+                    )
+                }
+            },
+            clockMs = { timeMs.also { timeMs += 200L } },
+            sleepMs = {},
+            logWarn = {},
+        )
+
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/model.qtts",
+            fileName = "resume.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+            requestId = 7,
+        ) { events.add(it) }
+
+        assertEquals(true, res["ok"])
+        assertEquals("OK", res["code"])
+        assertEquals(2, callCount)
+        assertEquals("identity", capturedPerCall[0]["Accept-Encoding"])
+        assertEquals("close", capturedPerCall[0]["Connection"])
+        assertNull(capturedPerCall[0]["Range"])
+        assertEquals("identity", capturedPerCall[1]["Accept-Encoding"])
+        assertEquals("close", capturedPerCall[1]["Connection"])
+        assertEquals("bytes=$split-", capturedPerCall[1]["Range"])
+        assertArrayEquals(bytes, File(modelsDir, "resume.qtts").readBytes())
+        assertFalse(
+            File(modelsDir, ModelDownloadManager.resumablePartFileName("resume.qtts", expectedSha)).exists(),
+        )
+
+        // Ensure first resumed speed sample measures ONLY bytes downloaded after resumeOffset
+        // (10_000 B / 0.2 s = 50_000 B/s), NOT 90_000 B / 0.2 s = 450_000 B/s.
+        val resumedProgress = events.filter {
+            it["state"] == "downloading" &&
+                (it["downloadedBytes"] as Long) > split.toLong() &&
+                (it["bytesPerSecond"] as Long) > 0L
+        }
+        assertTrue("Expected resumed downloading speed events", resumedProgress.isNotEmpty())
+        val firstResumedBps = resumedProgress.first()["bytesPerSecond"] as Long
+        assertTrue(
+            "Expected no EWMA speed spike after resume, got $firstResumedBps B/s",
+            firstResumedBps in 1L..100_000L,
+        )
+
+        val verifyingIdx = events.indexOfFirst { it["state"] == "verifying" }
+        assertTrue("Expected verifying event after resumed download", verifyingIdx >= 0)
+        assertEquals(0.0, events[verifyingIdx]["progress"] as Double, 1e-9)
+        assertEquals(0L, events[verifyingIdx]["bytesPerSecond"] as Long)
+        assertEquals("completed", events.last()["state"])
+        assertTrue(events.all { it["requestId"] == 7 })
+    }
+
+    @Test
+    fun downloadRetainsPartAcrossExhaustedNetworkFailuresAndResumesOnNextCall() {
+        val modelsDir = tempFolder.newFolder("dl_cross_call_resume")
+        val bytes = validQttsBytes("cross-call-resume-bytes-xyz")
+        val expectedSha = sha256Hex(bytes)
+        val split = 12
+        var failNetwork = true
+        var rangeHeaderSeen: String? = null
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("x.qtts", expectedSha))
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                if (failNetwork) {
+                    val partStream = object : InputStream() {
+                        private var sent = false
+                        override fun read(): Int = throw java.io.IOException("offline")
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (!sent && partFile.length() == 0L) {
+                                sent = true
+                                val n = minOf(len, split)
+                                System.arraycopy(bytes, 0, b, off, n)
+                                return n
+                            }
+                            throw java.io.IOException("offline")
+                        }
+                    }
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 200,
+                        body = bytes,
+                        customStream = partStream,
+                        declaredLength = bytes.size.toLong(),
+                    )
+                } else {
+                    val tail = bytes.copyOfRange(split, bytes.size)
+                    val headers = mutableMapOf<String, String>()
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = tail,
+                        headers = mapOf("Content-Range" to "bytes $split-${bytes.size - 1}/${bytes.size}"),
+                        declaredLength = tail.size.toLong(),
+                        capturedRequestHeaders = headers,
+                    ).also {
+                        // Record after request properties are set by reading map reference at verify time
+                        rangeHeaderSeen = null
+                    }
+                }
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+
+        val firstRes = manager.downloadQtts(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/x.qtts",
+            fileName = "x.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+        ) {}
+        assertEquals(false, firstRes["ok"])
+        assertEquals("NETWORK_ERROR", firstRes["code"])
+        assertTrue(partFile.isFile)
+        assertEquals(split.toLong(), partFile.length())
+
+        failNetwork = false
+        val secondHeaders = mutableMapOf<String, String>()
+        val secondManager = ModelDownloadManager(
+            connectionOpener = { url ->
+                val tail = bytes.copyOfRange(split, bytes.size)
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    body = tail,
+                    headers = mapOf("Content-Range" to "bytes $split-${bytes.size - 1}/${bytes.size}"),
+                    declaredLength = tail.size.toLong(),
+                    capturedRequestHeaders = secondHeaders,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val secondRes = secondManager.downloadQtts(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/x.qtts",
+            fileName = "x.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+        ) {}
+        rangeHeaderSeen = secondHeaders["Range"]
+        assertEquals(true, secondRes["ok"])
+        assertEquals("bytes=$split-", rangeHeaderSeen)
+        assertArrayEquals(bytes, File(modelsDir, "x.qtts").readBytes())
+        assertFalse(partFile.exists())
+    }
+
+    @Test
+    fun downloadCancelDuringBackoffAndShaMismatchDeleteResumablePartAndStaleParts() {
+        val modelsDir = tempFolder.newFolder("dl_clean_part")
+        val bytes = validQttsBytes("cleanup-check-payload")
+        val expectedSha = sha256Hex(bytes)
+        val stalePart = File(modelsDir, ModelDownloadManager.resumablePartFileName("c.qtts", "f".repeat(64)))
+        stalePart.writeBytes(validQttsBytes("old"))
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("c.qtts", expectedSha))
+
+        // Cancel during sleepMs backoff must abort and delete both stale and active .part files.
+        val cancelManagerRef = arrayOfNulls<ModelDownloadManager>(1)
+        val cancelTokenRef = arrayOfNulls<ModelDownloadManager.CancelToken>(1)
+        val cancelManager = ModelDownloadManager(
+            connectionOpener = { url ->
+                val partialStream = object : InputStream() {
+                    private var sent = false
+                    override fun read(): Int = throw java.io.IOException("drop")
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (!sent) {
+                            sent = true
+                            val n = minOf(len, 12)
+                            System.arraycopy(bytes, 0, b, off, n)
+                            return n
+                        }
+                        throw java.io.IOException("drop")
+                    }
+                }
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = bytes,
+                    customStream = partialStream,
+                    declaredLength = bytes.size.toLong(),
+                )
+            },
+            sleepMs = {
+                cancelManagerRef[0]?.cancel(cancelTokenRef[0])
+            },
+            logWarn = {},
+        )
+        cancelManagerRef[0] = cancelManager
+        val token = cancelManager.acquireDownloadToken()!!
+        cancelTokenRef[0] = token
+
+        val cancelRes = cancelManager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/c.qtts",
+            fileName = "c.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            preAcquiredToken = token,
+        ) {}
+        assertEquals(false, cancelRes["ok"])
+        assertEquals("CANCELLED", cancelRes["code"])
+        assertFalse(stalePart.exists())
+        assertFalse(partFile.exists())
+
+        // SHA-256 mismatch after resuming from an existing .part file must delete the .part file.
+        val split = 12
+        partFile.writeBytes(bytes.copyOfRange(0, split))
+        val badTail = ByteArray(bytes.size - split) { 0x42 }
+        val mismatchManager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    body = badTail,
+                    headers = mapOf("Content-Range" to "bytes $split-${bytes.size - 1}/${bytes.size}"),
+                    declaredLength = badTail.size.toLong(),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val mismatchRes = mismatchManager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/c.qtts",
+            fileName = "c.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) {}
+        assertEquals(false, mismatchRes["ok"])
+        assertEquals("SHA256_MISMATCH", mismatchRes["code"])
+        assertFalse(partFile.exists())
+        assertFalse(File(modelsDir, "c.qtts").exists())
+    }
+
+    @Test
+    fun downloadFallsBackToFullBodyWhenServerReturns200IgnoringRange() {
+        val modelsDir = tempFolder.newFolder("dl_200_fallback")
+        val bytes = validQttsBytes("full-body-fallback-data")
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("fb.qtts", expectedSha))
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+        val reqHeaders = mutableMapOf<String, String>()
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = bytes,
+                    declaredLength = bytes.size.toLong(),
+                    capturedRequestHeaders = reqHeaders,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/fb.qtts",
+            fileName = "fb.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+        ) {}
+        assertEquals(true, res["ok"])
+        assertEquals("bytes=10-", reqHeaders["Range"])
+        assertArrayEquals(bytes, File(modelsDir, "fb.qtts").readBytes())
+        assertFalse(partFile.exists())
+    }
+
+    @Test
+    fun downloadHandles416CompleteHitAnd416MismatchReset() {
+        // Case A: 416 with intact full .part file (expectedBytes = 0 so 0-byte fast-path is skipped).
+        val dirA = tempFolder.newFolder("dl_416_ok")
+        val bytes = validQttsBytes("already-complete-on-disk")
+        val expectedSha = sha256Hex(bytes)
+        val partA = File(dirA, ModelDownloadManager.resumablePartFileName("full.qtts", expectedSha))
+        partA.writeBytes(bytes)
+        val eventsA = mutableListOf<Map<String, Any?>>()
+        var callsA = 0
+
+        val mgrA = ModelDownloadManager(
+            connectionOpener = { url ->
+                callsA++
+                FakeHttpURLConnection(url = url, code = 416)
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val resA = mgrA.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/full.qtts",
+            fileName = "full.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = dirA,
+            expectedBytes = 0L,
+            requestId = 19,
+        ) { eventsA.add(it) }
+        assertEquals(true, resA["ok"])
+        assertEquals(1, callsA)
+        assertArrayEquals(bytes, File(dirA, "full.qtts").readBytes())
+        assertFalse(partA.exists())
+        val verifyingEvent = eventsA.firstOrNull { it["state"] == "verifying" }
+        assertNotNull(verifyingEvent)
+        assertEquals(0.0, verifyingEvent!!["progress"] as Double, 1e-9)
+        assertEquals(0L, verifyingEvent["bytesPerSecond"] as Long)
+        assertEquals(19, verifyingEvent["requestId"])
+        assertEquals("completed", eventsA.last()["state"])
+
+        // Case B: 416 with corrupted .part resets once and re-downloads via 200 OK.
+        val dirB = tempFolder.newFolder("dl_416_reset")
+        val partB = File(dirB, ModelDownloadManager.resumablePartFileName("reset.qtts", expectedSha))
+        partB.writeBytes(validQttsBytes("corrupt-content-mismatch"))
+        var callsB = 0
+        val mgrB = ModelDownloadManager(
+            connectionOpener = { url ->
+                callsB++
+                if (callsB == 1) {
+                    FakeHttpURLConnection(url = url, code = 416)
+                } else {
+                    FakeHttpURLConnection(url = url, code = 200, body = bytes)
+                }
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val resB = mgrB.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/reset.qtts",
+            fileName = "reset.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = dirB,
+            expectedBytes = 0L,
+        ) {}
+        assertEquals(true, resB["ok"])
+        assertEquals(2, callsB)
+        assertArrayEquals(bytes, File(dirB, "reset.qtts").readBytes())
+        assertFalse(partB.exists())
+    }
+
+    @Test
+    fun downloadZeroByteFastPathSkipsNetworkAndEmitsVerifying() {
+        val modelsDir = tempFolder.newFolder("dl_fast_path")
+        val bytes = validQttsBytes("zero-http-fast-path-payload")
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("fast.qtts", expectedSha))
+        partFile.writeBytes(bytes)
+        var httpCalls = 0
+        val events = mutableListOf<Map<String, Any?>>()
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                httpCalls++
+                FakeHttpURLConnection(url = url, code = 200, body = bytes)
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/fast.qtts",
+            fileName = "fast.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+            requestId = 88,
+        ) { events.add(it) }
+
+        assertEquals(true, res["ok"])
+        assertEquals(0, httpCalls)
+        assertArrayEquals(bytes, File(modelsDir, "fast.qtts").readBytes())
+        assertFalse(partFile.exists())
+        assertEquals("verifying", events.first()["state"])
+        assertEquals(0.0, events.first()["progress"] as Double, 1e-9)
+        assertEquals(0L, events.first()["bytesPerSecond"] as Long)
+        assertEquals(88, events.first()["requestId"])
+        assertEquals("completed", events.last()["state"])
+    }
+
+    @Test
+    fun download206ValidatesContentRangeTotalAndMaxSizeAndRemainingSpace() {
+        val modelsDir = tempFolder.newFolder("dl_206_bounds")
+        val bytes = validQttsBytes("range-bounds-payload-123456")
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("b.qtts", expectedSha))
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+
+        // Conflicting total vs expectedBytes across reset fails closed with INVALID_RANGE and deletes .part.
+        val conflictMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    body = bytes.copyOfRange(10, bytes.size),
+                    headers = mapOf("Content-Range" to "bytes 10-${bytes.size + 4}/${bytes.size + 5}"),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val conflictRes = conflictMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/b.qtts",
+            fileName = "b.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) {}
+        assertEquals(false, conflictRes["ok"])
+        assertEquals("INVALID_RANGE", conflictRes["code"])
+        assertFalse(partFile.exists())
+
+        // Oversized Content-Range total fails with FILE_TOO_LARGE and deletes .part.
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+        val oversizeMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    body = bytes.copyOfRange(10, bytes.size),
+                    headers = mapOf("Content-Range" to "bytes 10-999/1000"),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val oversizeRes = oversizeMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/b.qtts",
+            fileName = "b.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            maxDownloadBytes = 500L,
+        ) {}
+        assertEquals(false, oversizeRes["ok"])
+        assertEquals("FILE_TOO_LARGE", oversizeRes["code"])
+        assertFalse(partFile.exists())
+
+        // Insufficient remaining space on 206 for .bbpack fails with INSUFFICIENT_STORAGE and deletes .part.
+        val zipHeader = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0, 0, 0, 0, 0, 0)
+        val bbpackSha = "a".repeat(64)
+        val bbpackPart = File(modelsDir, ModelDownloadManager.resumablePartFileName("p.bbpack", bbpackSha))
+        bbpackPart.writeBytes(zipHeader)
+        val spaceMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    body = ByteArray(10),
+                    headers = mapOf("Content-Range" to "bytes 10-100000/100001"),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val spaceRes = spaceMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/p.bbpack",
+            fileName = "p.bbpack",
+            expectedSha256 = bbpackSha,
+            modelsDir = modelsDir,
+            freeSpaceProvider = { 1024L },
+        ) {}
+        assertEquals(false, spaceRes["ok"])
+        assertEquals("INSUFFICIENT_STORAGE", spaceRes["code"])
+        assertFalse(bbpackPart.exists())
+    }
+
+    @Test
+    fun parseContentRangeValidatesFormatAndBounds() {
+        val ok = ModelDownloadManager.parseContentRange("bytes 100-199/500")
+        assertNotNull(ok)
+        assertEquals(100L, ok!!.start)
+        assertEquals(199L, ok.end)
+        assertEquals(500L, ok.total)
+
+        val okUpper = ModelDownloadManager.parseContentRange("  BYTES 0-0/1  ")
+        assertNotNull(okUpper)
+        assertEquals(0L, okUpper!!.start)
+        assertEquals(0L, okUpper.end)
+        assertEquals(1L, okUpper.total)
+
+        val unknownTotal = ModelDownloadManager.parseContentRange("bytes 0-9/*")
+        assertNotNull(unknownTotal)
+        assertNull(unknownTotal!!.total)
+
+        assertNull(ModelDownloadManager.parseContentRange("bytes 200-100/500"))
+        assertNull(ModelDownloadManager.parseContentRange("bytes 0-500/500"))
+        assertNull(ModelDownloadManager.parseContentRange("bytes -1-10/20"))
+        assertNull(ModelDownloadManager.parseContentRange("items 0-10/20"))
+        assertNull(ModelDownloadManager.parseContentRange(""))
+        assertNull(ModelDownloadManager.parseContentRange(null))
+    }
+
+    @Test
+    fun cancelDuringDefaultBackoffWakesImmediatelyAndDeletesPart() {
+        val modelsDir = tempFolder.newFolder("dl_wake_backoff")
+        val bytes = validQttsBytes("wake-backoff-payload")
+        val expectedSha = sha256Hex(bytes)
+        val firstAttemptFailed = CountDownLatch(1)
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                val partialStream = object : InputStream() {
+                    private var sent = false
+                    override fun read(): Int = throw java.io.IOException("drop")
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        if (!sent) {
+                            sent = true
+                            val n = minOf(len, 12)
+                            System.arraycopy(bytes, 0, b, off, n)
+                            return n
+                        }
+                        firstAttemptFailed.countDown()
+                        throw java.io.IOException("drop")
+                    }
+                }
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = bytes,
+                    customStream = partialStream,
+                    declaredLength = bytes.size.toLong(),
+                )
+            },
+            logWarn = {},
+        )
+        val exec = Executors.newSingleThreadExecutor()
+        try {
+            val future = exec.submit<Map<String, Any?>> {
+                manager.downloadModel(
+                    url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/w.qtts",
+                    fileName = "w.qtts",
+                    expectedSha256 = expectedSha,
+                    modelsDir = modelsDir,
+                ) {}
+            }
+            assertTrue(firstAttemptFailed.await(5, TimeUnit.SECONDS))
+            Thread.sleep(30L)
+            val startMs = System.nanoTime()
+            assertTrue(manager.cancel())
+            val res = future.get(2, TimeUnit.SECONDS)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startMs)
+            assertEquals(false, res["ok"])
+            assertEquals("CANCELLED", res["code"])
+            assertTrue("Expected wakeable backoff cancel < 500ms, took ${elapsedMs}ms", elapsedMs < 500L)
+            assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun cancelDuringResumeFastPathHashAbortsAndDeletesPart() {
+        val modelsDir = tempFolder.newFolder("dl_hash_cancel")
+        val bytes = validQttsBytes("H".repeat(200_000))
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("h.qtts", expectedSha))
+        partFile.writeBytes(bytes)
+        val managerRef = arrayOfNulls<ModelDownloadManager>(1)
+        val manager = ModelDownloadManager(
+            connectionOpener = { throw AssertionError("Fast-path must not open HTTP") },
+            logWarn = {},
+        )
+        managerRef[0] = manager
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/h.qtts",
+            fileName = "h.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) { ev ->
+            if (ev["state"] == "verifying") {
+                managerRef[0]?.cancel()
+            }
+        }
+        assertEquals(false, res["ok"])
+        assertEquals("CANCELLED", res["code"])
+        assertFalse(partFile.exists())
+        assertFalse(File(modelsDir, "h.qtts").exists())
+    }
+
+    @Test
+    fun shortHeaderPartResetsCleanlyWithoutFalseBadMagic() {
+        // 3-byte QTTS partial file (< 8-byte QTTS magic) must be deleted and downloaded from 0.
+        val qttsDir = tempFolder.newFolder("dl_short_qtts")
+        val qttsBytes = validQttsBytes("short-header-reset-ok")
+        val qttsSha = sha256Hex(qttsBytes)
+        val qttsPart = File(qttsDir, ModelDownloadManager.resumablePartFileName("s.qtts", qttsSha))
+        qttsPart.writeBytes(qttsBytes.copyOfRange(0, 3))
+        val qttsHeaders = mutableMapOf<String, String>()
+        val qttsMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = qttsBytes,
+                    capturedRequestHeaders = qttsHeaders,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val qttsRes = qttsMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/s.qtts",
+            fileName = "s.qtts",
+            expectedSha256 = qttsSha,
+            modelsDir = qttsDir,
+            expectedBytes = qttsBytes.size.toLong(),
+        ) {}
+        assertEquals(true, qttsRes["ok"])
+        assertNull(qttsHeaders["Range"])
+        assertArrayEquals(qttsBytes, File(qttsDir, "s.qtts").readBytes())
+
+        // 2-byte ZIP partial file (< 4-byte ZIP magic) must also reset cleanly from byte 0.
+        val zipDir = tempFolder.newFolder("dl_short_zip")
+        val zipPart = File(zipDir, ModelDownloadManager.resumablePartFileName("s.bbpack", "a".repeat(64)))
+        zipPart.writeBytes(byteArrayOf(0x50, 0x4B))
+        val zipHeaders = mutableMapOf<String, String>()
+        val zipMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4),
+                    capturedRequestHeaders = zipHeaders,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val zipRes = zipMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/s.bbpack",
+            fileName = "s.bbpack",
+            expectedSha256 = "a".repeat(64),
+            modelsDir = zipDir,
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+        ) {}
+        assertNull(zipHeaders["Range"])
+        assertEquals("SHA256_MISMATCH", zipRes["code"])
+        assertFalse(zipPart.exists())
+    }
+
+    @Test
+    fun downloadRetriesOn429And503AndTruncatedEof() {
+        val modelsDir = tempFolder.newFolder("dl_transient_http")
+        val bytes = validQttsBytes("retry-429-503-truncated-payload")
+        val expectedSha = sha256Hex(bytes)
+        val split = 12
+        var call = 0
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                call++
+                when (call) {
+                    1 -> FakeHttpURLConnection(url, code = 429)
+                    2 -> FakeHttpURLConnection(url, code = 503)
+                    3 -> FakeHttpURLConnection(
+                        url = url,
+                        code = 200,
+                        body = bytes.copyOfRange(0, split),
+                        declaredLength = bytes.size.toLong(),
+                    )
+                    else -> FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = bytes.copyOfRange(split, bytes.size),
+                        headers = mapOf("Content-Range" to "bytes $split-${bytes.size - 1}/${bytes.size}"),
+                    )
+                }
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/t.qtts",
+            fileName = "t.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+        ) {}
+        assertEquals(true, res["ok"])
+        assertEquals(4, call)
+        assertArrayEquals(bytes, File(modelsDir, "t.qtts").readBytes())
+    }
+
+    @Test
+    fun download200WithoutContentLengthPreservesExpectedBytes() {
+        val modelsDir = tempFolder.newFolder("dl_200_unknown_len")
+        val bytes = validQttsBytes("chunked-transfer-payload")
+        val expectedSha = sha256Hex(bytes)
+        val events = mutableListOf<Map<String, Any?>>()
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = bytes,
+                    declaredLength = -1L,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/u.qtts",
+            fileName = "u.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) { events.add(it) }
+        assertEquals(true, res["ok"])
+        val downloading = events.first { it["state"] == "downloading" }
+        assertEquals(bytes.size.toLong(), downloading["totalBytes"])
+    }
+
+    @Test
+    fun download206UnknownTotalPreservesKnownTotalAndContinuesSegments() {
+        val modelsDir = tempFolder.newFolder("dl_206_star")
+        val bytes = validQttsBytes("segment-star-total-payload-0123456789")
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("star.qtts", expectedSha))
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+        val events = mutableListOf<Map<String, Any?>>()
+        var call = 0
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                call++
+                if (call == 1) {
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = bytes.copyOfRange(10, 20),
+                        headers = mapOf("Content-Range" to "bytes 10-19/*"),
+                    )
+                } else {
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = bytes.copyOfRange(20, bytes.size),
+                        headers = mapOf("Content-Range" to "bytes 20-${bytes.size - 1}/*"),
+                    )
+                }
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/star.qtts",
+            fileName = "star.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) { events.add(it) }
+        assertEquals(true, res["ok"])
+        assertEquals(2, call)
+        assertArrayEquals(bytes, File(modelsDir, "star.qtts").readBytes())
+        assertTrue(
+            events.filter { it["state"] == "downloading" }.all { it["totalBytes"] == bytes.size.toLong() },
+        )
+
+        // Overflow boundary: end == Long.MAX_VALUE must fail cleanly with FILE_TOO_LARGE.
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+        val overflowMgr = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 206,
+                    headers = mapOf("Content-Range" to "bytes 10-${Long.MAX_VALUE}/*"),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val overflowRes = overflowMgr.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/star.qtts",
+            fileName = "star.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            maxDownloadBytes = 1000L,
+        ) {}
+        assertEquals(false, overflowRes["ok"])
+        assertEquals("FILE_TOO_LARGE", overflowRes["code"])
+        assertFalse(partFile.exists())
+    }
+
+    @Test
+    fun download200FallbackCountsReclaimablePartSpace() {
+        val modelsDir = tempFolder.newFolder("dl_200_reclaim")
+        val headerAndBody = ByteArray(1024).also {
+            byteArrayOf(0x50, 0x4B, 0x03, 0x04).copyInto(it, 0)
+        }
+        val expectedSha = sha256Hex(headerAndBody)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("rec.bbpack", expectedSha))
+        partFile.writeBytes(headerAndBody.copyOfRange(0, 512))
+        // Required for 1024 B bbpack: 1024 + 256 MiB. Report free = 256 MiB + 700 B:
+        // without reclaiming 512 B, 200 fallback would fail; with reclaim (256 MiB + 1212 B) it passes!
+        val freeBytes = (256L * 1024 * 1024) + 700L
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = headerAndBody,
+                    declaredLength = headerAndBody.size.toLong(),
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/rec.bbpack",
+            fileName = "rec.bbpack",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = headerAndBody.size.toLong(),
+            freeSpaceProvider = { freeBytes },
+        ) {}
+        // Space check passed (reclaimed .part), failing later only because payload is not a valid signed zip.
+        assertNotNull(res["code"])
+        assertTrue("Expected space check to pass, got ${res["code"]}", res["code"] != "INSUFFICIENT_STORAGE")
+    }
+
+    @Test
+    fun stalePartCleanupDoesNotDeleteDifferentModelSharingPrefix() {
+        val modelsDir = tempFolder.newFolder("dl_stale_regex")
+        val bytes = validQttsBytes("prefix-isolation-payload")
+        val expectedSha = sha256Hex(bytes)
+        val otherModelPart = File(
+            modelsDir,
+            ModelDownloadManager.resumablePartFileName("a.qtts.v2.qtts", "b".repeat(64)),
+        )
+        otherModelPart.writeBytes(validQttsBytes("keep-me"))
+        val oldSameModelPart = File(
+            modelsDir,
+            ModelDownloadManager.resumablePartFileName("a.qtts", "c".repeat(64)),
+        )
+        oldSameModelPart.writeBytes(validQttsBytes("delete-me"))
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(url = url, code = 200, body = bytes)
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/a.qtts",
+            fileName = "a.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+        ) {}
+        assertEquals(true, res["ok"])
+        assertFalse(oldSameModelPart.exists())
+        assertTrue(otherModelPart.exists())
+    }
+
+    @Test
+    fun repeatedShort200WithoutContentLengthExhaustsRetriesAndTerminates() {
+        val modelsDir = tempFolder.newFolder("dl_short_200_bound")
+        val bytes = validQttsBytes("expected-full-payload-much-longer-than-short-200")
+        val expectedSha = sha256Hex(bytes)
+        var calls = 0
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                calls++
+                FakeHttpURLConnection(
+                    url = url,
+                    code = 200,
+                    body = bytes.copyOfRange(0, 12),
+                    declaredLength = -1L,
+                )
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/short200.qtts",
+            fileName = "short200.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = bytes.size.toLong(),
+        ) {}
+        assertEquals(false, res["ok"])
+        assertEquals("NETWORK_ERROR", res["code"])
+        assertEquals(1 + ModelDownloadManager.MAX_RESUME_RETRIES, calls)
+        assertTrue(
+            File(modelsDir, ModelDownloadManager.resumablePartFileName("short200.qtts", expectedSha)).isFile,
+        )
+    }
+
+    @Test
+    fun download206UnknownTotalWithoutExpectedBytesFallsBackTo200() {
+        val modelsDir = tempFolder.newFolder("dl_206_star_no_expected")
+        val bytes = validQttsBytes("star-fallback-full-body-payload")
+        val expectedSha = sha256Hex(bytes)
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName("fbstar.qtts", expectedSha))
+        partFile.writeBytes(bytes.copyOfRange(0, 10))
+        var calls = 0
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                calls++
+                if (calls == 1) {
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 206,
+                        body = bytes.copyOfRange(10, 20),
+                        headers = mapOf("Content-Range" to "bytes 10-19/*"),
+                    )
+                } else {
+                    FakeHttpURLConnection(
+                        url = url,
+                        code = 200,
+                        body = bytes,
+                        declaredLength = bytes.size.toLong(),
+                    )
+                }
+            },
+            sleepMs = {},
+            logWarn = {},
+        )
+        val res = manager.downloadModel(
+            url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/releases/fbstar.qtts",
+            fileName = "fbstar.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            expectedBytes = 0L,
+        ) {}
+        assertEquals(true, res["ok"])
+        assertEquals(2, calls)
+        assertArrayEquals(bytes, File(modelsDir, "fbstar.qtts").readBytes())
+        assertFalse(partFile.exists())
+    }
+
+    @Test
+    fun hashExistingFileCancelsMidReadAfterFirstChunk() {
+        val file = tempFolder.newFile("large_hash.qtts")
+        val payload = validQttsBytes("X".repeat(200_000)) // > 128 KiB (multiple 64 KiB chunks)
+        file.writeBytes(payload)
+        var cancelled = false
+        var chunksSeen = 0
+        var lastBytesRead = 0L
+
+        val hashed = ModelDownloadManager.hashExistingFile(
+            file = file,
+            digest = MessageDigest.getInstance("SHA-256"),
+            isCancelled = { cancelled },
+            onChunkHashed = { total ->
+                chunksSeen++
+                lastBytesRead = total
+                if (chunksSeen == 1) {
+                    cancelled = true
+                }
+            },
+        )
+        assertNull("Expected mid-hash cancel to return null", hashed)
+        assertEquals(1, chunksSeen)
+        assertTrue("Expected partial read (< full file), got $lastBytesRead", lastBytesRead in 1L until payload.size.toLong())
     }
 }

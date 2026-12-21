@@ -964,4 +964,84 @@ class BbpackInstallerTest {
         assertTrue(token.isCommitted())
         assertFalse(token.isCancelled())
     }
+
+    @Test
+    fun downloadModelBbpackZeroHttpFastPathAnd416HitEmitVerifyingAndExtracting() {
+        val base = tempFolder.newFolder("dl_bbpack_resume_stages")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val zipBytes = validSignedNpuZip(File(base, "src.bbpack")).readBytes()
+        val sha = sha256Hex(zipBytes)
+        val fileName = "voxcpm2-v4-v79.bbpack"
+        val partFile = File(modelsDir, ModelDownloadManager.resumablePartFileName(fileName, sha))
+        val url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/$fileName"
+
+        // Case 1: 0-HTTP fast-path hits intact full .part on disk and emits verifying + extracting.
+        partFile.writeBytes(zipBytes)
+        var fastPathCalls = 0
+        val fastPathEvents = mutableListOf<Map<String, Any?>>()
+        var t1 = 0L
+        val fastPathMgr = ModelDownloadManager(
+            connectionOpener = {
+                fastPathCalls++
+                throw AssertionError("0-byte fast-path must not open HTTP")
+            },
+            clockMs = { t1.also { t1 += 200L } },
+            logWarn = {},
+        )
+        val resFast = fastPathMgr.downloadModel(
+            url = url,
+            fileName = fileName,
+            expectedSha256 = sha,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            expectedBytes = zipBytes.size.toLong(),
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        ) { fastPathEvents.add(it) }
+        assertEquals(true, resFast["ok"])
+        assertEquals(0, fastPathCalls)
+        assertFalse(partFile.exists())
+        val fastStates = fastPathEvents.map { it["state"] as String }
+        assertTrue(fastStates.contains("verifying"))
+        assertTrue(fastStates.contains("extracting"))
+        assertEquals("completed", fastStates.last())
+
+        // Case 2: 416 complete hit (expectedBytes = 0) verifies intact .part and emits verifying + extracting.
+        partFile.writeBytes(zipBytes)
+        var calls416 = 0
+        val events416 = mutableListOf<Map<String, Any?>>()
+        var t2 = 0L
+        val mgr416 = ModelDownloadManager(
+            connectionOpener = { u ->
+                calls416++
+                object : HttpURLConnection(u) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy(): Boolean = false
+                    override fun getResponseCode(): Int = 416
+                }
+            },
+            clockMs = { t2.also { t2 += 200L } },
+            logWarn = {},
+        )
+        val res416 = mgr416.downloadModel(
+            url = url,
+            fileName = fileName,
+            expectedSha256 = sha,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            expectedBytes = 0L,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        ) { events416.add(it) }
+        assertEquals(true, res416["ok"])
+        assertEquals(1, calls416)
+        assertFalse(partFile.exists())
+        val states416 = events416.map { it["state"] as String }
+        assertTrue(states416.contains("verifying"))
+        assertTrue(states416.contains("extracting"))
+        assertEquals("completed", states416.last())
+    }
 }
