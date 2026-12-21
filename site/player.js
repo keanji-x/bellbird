@@ -1015,7 +1015,7 @@ if (en) {
   $("#after").textContent = "Listen to your own books ↗";
   $("#install").textContent = "Device support";
   $("#download p").textContent =
-    "Android · ARM64 · Qualcomm Snapdragon NPU (W4A16: v73 / v75 / v79 / v81)";
+    "Android · ARM64 · Qualcomm Snapdragon NPU (W4A16: v73 / v75 / v79 / v81 / v85)";
   $("#download ol").replaceChildren(
     ...[
       "Download and install 1 Bellbird Core APK.",

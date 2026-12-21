@@ -1,7 +1,7 @@
 # VoxCPM2 QNN HTP Export & Multi-SoC Offline Compilation
 
 This directory contains the reproducible offline toolchain for exporting and compiling
-`VoxCPM2` static subgraphs for Qualcomm Hexagon HTP buckets (`v69` / `v73` / `v75` / `v79` / `v81`).
+`VoxCPM2` static subgraphs for Qualcomm Hexagon HTP buckets (`v69` / `v73` / `v75` / `v79` / `v81` / `v85`).
 
 ## Architecture-Bucket Policy (Zero Per-Phone Hacks)
 
@@ -10,7 +10,7 @@ Do **not** maintain per-phone model folders. Compile once per Hexagon architectu
 
 | Bucket | Example SoCs | Native W4A16 | Recommended Offload |
 | :--- | :--- | :---: | :--- |
-| `v73` / `v75` / `v79` / `v81` | Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite / 8 Elite Gen 5 | Yes | Full-NPU: `base_lm.{p0,p1}` + `res_lm` (1x weight-shared `m=1`/`m=16`) + `locdit.b1` + `locenc.b1` |
+| `v73` / `v75` / `v79` / `v81` / `v85` | Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite / 8 Elite Gen 5 / 8 Elite Gen 6 | Yes | Full-NPU: `base_lm.{p0,p1}` + `res_lm` (1x weight-shared `m=1`/`m=16`) + `locdit.b1` + `locenc.b1` |
 | `v69` | Snapdragon 8+ Gen 1 | No | Hybrid W8A16: `locdit.b1` + `locenc.b1` only (CPU fallback for LM) |
 | Non-Qualcomm / older ARM64 | Dimensity / Exynos / older Snapdragon | — | Built-in pure CPU KleidiAI (`i8mm` / `SME2`) — zero vendor NPU SDK required |
 

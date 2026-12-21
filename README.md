@@ -19,13 +19,14 @@ Bellbird is an open-source text-to-speech engine for Android with 100% offline i
 ## Download and install
 
 <!-- support:start -->
-Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
+Supports Qualcomm Snapdragon flagships with native W4A16 (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
 1. **Install 1 Qualcomm multi-arch Core APK (`v0.4.0` coming soon).** [View GitHub Releases ↗](https://github.com/keanji-x/bellbird/releases)
 2. **Open Bellbird and download `.bbpack` in-app.** Choose [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird), [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird), or Local Folder.
 
 | Chipset | Arch | Device history | Model status |
 |---|---|---|---|
+| Snapdragon 8 Elite Gen 6 / Snapdragon 8 Elite Extreme Gen 6 | `v85` |  | .bbpack coming soon |
 | Snapdragon 8 Elite Gen 5 | `v81` |  | .bbpack coming soon |
 | Snapdragon 8 Elite | `v79` | 🟢 Xiaomi 15 | .bbpack coming soon |
 | Snapdragon 8 Gen 3 | `v75` | 🟡 Lenovo TB710FU | .bbpack coming soon |
@@ -50,7 +51,7 @@ For playback or loading problems, include your device model, Android version, Co
 
 [Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md)
 
-Supported hardware covers Qualcomm Snapdragon flagships with native `W4A16`: **`v81`** (8 Elite Gen 5), **`v79`** (8 Elite), **`v75`** (8 Gen 3), and **`v73`** (8 Gen 2; Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` pending real-device `soc_id` verification). **`v69`** (Snapdragon 8+/8 Gen 1 and earlier, lacking native `W4A16`) and pure-CPU generic builds are not supported. On MediaTek Dimensity (e.g. 9400+), the NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
+Supported hardware covers Qualcomm Snapdragon flagships with native `W4A16`: **`v85`** (8 Elite Gen 6), **`v81`** (8 Elite Gen 5), **`v79`** (8 Elite), **`v75`** (8 Gen 3), and **`v73`** (8 Gen 2; Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` pending real-device `soc_id` verification). **`v69`** (Snapdragon 8+/8 Gen 1 and earlier, lacking native `W4A16`) and pure-CPU generic builds are not supported. On MediaTek Dimensity (e.g. 9400+), the NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
 
 ## Development and license
 

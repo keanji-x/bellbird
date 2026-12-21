@@ -191,7 +191,18 @@ def test_export_shard_set_isolates_verify_outputs(tmp_path):
 
 @pytest.mark.parametrize(
     ("target_name", "ort_ver", "expected_arch"),
-    [("v73", "2.4.0", "73"), ("v75", "2.4.0", "75"), ("v79", "2.4.0", "0"), ("v79", "2.5.0", "79"), ("v81", "2.4.0", "0"), ("v81", "2.5.0", "81")],
+    [
+        ("v73", "2.4.0", "73"),
+        ("v75", "2.4.0", "75"),
+        ("v79", "2.4.0", "0"),
+        ("v79", "2.5.0", "79"),
+        ("v81", "2.4.0", "0"),
+        ("v81", "2.5.0", "81"),
+        ("v81", "2.9.0", "81"),
+        ("v85", "2.4.0", "0"),
+        ("v85", "2.9.0", "0"),
+        ("v85", "2.10.0", "85"),
+    ],
 )
 def test_compile_htp_resolve_target(target_name, ort_ver, expected_arch):
     target = compile_htp.resolve_target(target_name, ort_ver)

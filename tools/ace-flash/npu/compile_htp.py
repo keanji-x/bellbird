@@ -27,11 +27,12 @@ def resolve_target(target_name: str, ort_qnn_version: str) -> htp.HexagonTarget:
             f"Unknown Hexagon target {target_name!r}; expected one of {sorted(htp.HEXAGON_TARGETS)}"
         )
     target = htp.HEXAGON_TARGETS[target_name]
-    if ort_qnn_version == "2.4.0" and int(target.htp_arch) >= 79:
-        # ORT QNN EP 2.4.0 cannot parse htp_arch >= 79 as a minimum architecture.
-        # Setting it to "0" leaves that optional constraint unset while keeping soc_model explicit.
+    resolved_arch = htp.resolve_ort_htp_arch(target.htp_arch, ort_qnn_version)
+    if resolved_arch is None:
+        # Leave optional htp_arch constraint unset ("0") while keeping soc_model explicit
+        # (e.g. v79/v81 on ORT QNN EP <= 2.4.x, v85 on ORT QNN EP <= 2.9.x).
         return replace(target, htp_arch="0")
-    return target
+    return replace(target, htp_arch=resolved_arch) if resolved_arch != target.htp_arch else target
 
 
 def plan_ace_compile_jobs(

@@ -1004,6 +1004,34 @@ def map_ort_qnn_to_sdk_version(ort_qnn_pkg_version: Optional[str]) -> Optional[s
     return None
 
 
+def resolve_ort_htp_arch(
+    target_htp_arch: str,
+    ort_qnn_pkg_version: Optional[str],
+) -> Optional[str]:
+    """Return the `htp_arch` EP option to pass, or `None` to omit it and rely on `soc_model`.
+
+    - ORT QNN EP <= 2.4.x cannot parse `htp_arch >= 79` (fails/warns).
+    - ORT QNN EP <= 2.9.x `ParseHtpArchitecture()` only parses up to `"81"`; passing `"85"` emits
+      a warning and ignores it, whereas omitting `htp_arch` compiles cleanly via `soc_model`.
+    - Unknown/unparseable versions omit `htp_arch` conservatively for `>= 85` while preserving
+      explicit `htp_arch` for `<= 81` and future `> 2.9.x` releases.
+    """
+    try:
+        arch = int(target_htp_arch)
+    except (TypeError, ValueError):
+        return target_htp_arch
+    mm = _parse_major_minor(ort_qnn_pkg_version) if ort_qnn_pkg_version else None
+    if mm is not None:
+        if mm <= (2, 4) and arch >= 79:
+            return None
+        if mm <= (2, 9) and arch >= 85:
+            return None
+        return str(arch)
+    if arch >= 85:
+        return None
+    return str(arch)
+
+
 def _detect_qnn_versions() -> Tuple[str, Optional[str]]:
     """Detect installed `onnxruntime-qnn` wheel version and mapped QNN SDK version."""
     try:
@@ -1135,13 +1163,13 @@ def execute_jobs(
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
-                "htp_arch": target.htp_arch,
                 "htp_graph_finalization_optimization_mode": opt_mode,
                 "enable_htp_fp16_precision": "1",
                 "enable_htp_weight_sharing": "1",
             }
-            if job.kind == "full_npu_b4" and not job.is_lm:
-                del qnn_opts["htp_arch"]  # acoustic v3 uses soc_model alone
+            resolved_htp_arch = resolve_ort_htp_arch(target.htp_arch, ort_qnn_pkg_ver)
+            if resolved_htp_arch is not None and not (job.kind == "full_npu_b4" and not job.is_lm):
+                qnn_opts["htp_arch"] = resolved_htp_arch
             with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
                 inputs = job.inputs
                 if job.kind == "full_npu_b4" and job.is_lm:
@@ -1254,7 +1282,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--arch",
         default=None,
         choices=sorted(HEXAGON_TARGETS.keys()),
-        help="Target Hexagon architecture bucket (e.g. v75, v79, v81).",
+        help="Target Hexagon architecture bucket (e.g. v75, v79, v81, v85).",
     )
     p.add_argument("--profile", help="Optional registered SoC profile, e.g. voxcpm2-npu-sm8750")
     p.add_argument(

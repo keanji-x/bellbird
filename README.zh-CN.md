@@ -19,13 +19,14 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 ## 下载与安装
 
 <!-- support:start -->
-支持具备原生 W4A16 的高通骁龙旗舰芯片（v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
+支持具备原生 W4A16 的高通骁龙旗舰芯片（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
 1. **安装 1 个高通多架构主程序 APK（`v0.4.0` 即将发布）。** [查看 GitHub Releases ↗](https://github.com/keanji-x/bellbird/releases)
 2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** 支持 [国内站 ModelScope](https://modelscope.cn/models/KeanjiX/bellbird)、[国际站 Hugging Face](https://huggingface.co/xiejiann/bellbird) 或本地文件夹导入。
 
 | 芯片 | 架构 | 机型记录 | 模型状态 |
 |---|---|---|---|
+| 骁龙 8 Elite Gen 6 / 骁龙 8 Elite Extreme Gen 6 | `v85` |  | 即将发布 .bbpack |
 | 骁龙 8 Elite Gen 5 | `v81` |  | 即将发布 .bbpack |
 | 骁龙 8 至尊版 | `v79` | 🟢 小米 15 | 即将发布 .bbpack |
 | 骁龙 8 Gen 3 | `v75` | 🟡 联想 TB710FU | 即将发布 .bbpack |
@@ -50,7 +51,7 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 
 [反馈问题](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml)　·　[提交设备记录](https://github.com/keanji-x/bellbird/blob/main/docs/AI_ONBOARDING.zh-CN.md)
 
-当前支持具备原生 `W4A16` 的高通骁龙旗舰芯片：**`v81`**（骁龙 8 Elite Gen 5）、**`v79`**（骁龙 8 至尊版）、**`v75`**（骁龙 8 Gen 3）与 **`v73`**（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 仍为 `detect_only`，待实机验证 `soc_id`）。明确不支持 **`v69`**（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。联发科天玑（如 9400+）因 NeuroPilot SDK 闭源（需 NDA）且实测设备上未向第三方应用开放 `libneuron*_adapter*.so`，规划后续独立走 Vulkan Compute GPU 路线。
+当前支持具备原生 `W4A16` 的高通骁龙旗舰芯片：**`v85`**（骁龙 8 Elite Gen 6）、**`v81`**（骁龙 8 Elite Gen 5）、**`v79`**（骁龙 8 至尊版）、**`v75`**（骁龙 8 Gen 3）与 **`v73`**（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 仍为 `detect_only`，待实机验证 `soc_id`）。明确不支持 **`v69`**（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。联发科天玑（如 9400+）因 NeuroPilot SDK 闭源（需 NDA）且实测设备上未向第三方应用开放 `libneuron*_adapter*.so`，规划后续独立走 Vulkan Compute GPU 路线。
 
 ## 开发与许可
 

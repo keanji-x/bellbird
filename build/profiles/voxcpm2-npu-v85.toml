@@ -1,0 +1,17 @@
+# Bellbird APK Build Profile — Snapdragon 8 Elite Gen 6 / Extreme Gen 6 (SM8950/SM8975 / Hexagon v85) Full-NPU 2.0B
+extends = "_voxcpm2_qnn_full"
+
+[profile]
+id = "voxcpm2-npu-v85"
+name = "VoxCPM2 2.0B Full-NPU (Hexagon v85 · Snapdragon 8 Elite Gen 6)"
+description = "Full 5-subgraph Hexagon v85 W4A16 NPU offload (8 MB VTCM target for SM8950/SM8975) with zero-shot voice cloning."
+version_suffix = "voxcpm2-fullnpu-v85"
+artifact_stem = "VoxCPM2-FullNPU-v85"
+release_chip_slug = "sd8eliteg6-v85"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[accel]
+hexagon_arch = "v85"
+graph_dirs = ["target/htp/v85"]
+runtime_libs_dir = "target/qnn-runtime/v85"

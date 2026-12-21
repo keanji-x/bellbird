@@ -153,7 +153,7 @@ pub struct CpuCluster {
 pub enum NpuVendor {
     #[default]
     None,
-    /// Qualcomm Hexagon HTP architecture generation (e.g. 69=SM8475, 73=SM8550, 75=SM8650, 79=SM8750, 81=SM8850).
+    /// Qualcomm Hexagon HTP architecture generation (e.g. 69=SM8475, 73=SM8550, 75=SM8650, 79=SM8750, 81=SM8850, 85=SM8950/SM8975).
     QualcommHexagon { arch: u16 },
 }
 
@@ -1358,7 +1358,7 @@ mod tests {
         assert!(!v69.native_w4a16);
         assert_eq!(v69.preferred_weight_bits, 8);
 
-        for arch in [73u16, 75, 79, 81] {
+        for arch in [73u16, 75, 79, 81, 85] {
             let cap = NpuCapability::qualcomm(arch, true)
                 .hexagon_capabilities()
                 .unwrap();

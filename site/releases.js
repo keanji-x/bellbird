@@ -71,6 +71,25 @@ const RELEASES = {
       },
       "communityReport": true
     },
+    "v85": {
+      "name": "Snapdragon 8 Elite Gen 6 / Snapdragon 8 Elite Extreme Gen 6",
+      "nameZh": "骁龙 8 Elite Gen 6 / 骁龙 8 Elite Extreme Gen 6",
+      "models": [
+        "SM8950",
+        "SM8975"
+      ],
+      "core": "core_qcom",
+      "supported": true,
+      "modelPublished": false,
+      "unsupported": false,
+      "unsupportedReason": "",
+      "verifiedDevice": false,
+      "record": {
+        "zh": "",
+        "en": ""
+      },
+      "communityReport": false
+    },
     "v81": {
       "name": "Snapdragon 8 Elite Gen 5",
       "nameZh": "骁龙 8 Elite Gen 5",
@@ -146,8 +165,8 @@ const RELEASES = {
     }
   },
   "scope": {
-    "zh": "支持具备原生 W4A16 的高通骁龙旗舰芯片（v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。",
-    "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
+    "zh": "支持具备原生 W4A16 的高通骁龙旗舰芯片（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。",
+    "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
   },
   "coreReady": false,
   "minCoreVersion": "v0.4.0",

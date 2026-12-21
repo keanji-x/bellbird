@@ -151,6 +151,7 @@ class DiagnosticsTest {
             }
         }
         assertEquals(Target.V75, Target.fromTag("qnn:v75"))
+        assertEquals(Target.V85, Target.fromTag("qnn:v85"))
         assertEquals(Target.UNKNOWN, Target.fromTag("qnn:v75 "))
         assertEquals(Target.LITERT_NPU, Target.fromTag("litert:npu"))
         assertEquals(Target.LITERT_GPU, Target.fromTag("litert:gpu"))
