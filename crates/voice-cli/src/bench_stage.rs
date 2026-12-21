@@ -409,7 +409,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                     report["accel_policy"] = json!(opts.accel.policy.to_string());
                     report["htp_perf"] = json!(opts.accel.initial_perf_hint.to_string());
                     report["cpu_loc_dit_loaded"] = json!(engine.has_cpu_loc_dit());
-                    report["peak_rss_mb"] = json!(super::read_peak_rss_mb());
+                    report["peak_rss_mb"] = json!(crate::sys_metrics::read_peak_rss_mb());
                     Ok(report)
                 }
                 ("audiovae", ModelArch::VoxCpm15) => {

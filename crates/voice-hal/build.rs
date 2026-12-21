@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=soc_registry.toml");
     println!("cargo:rerun-if-changed=csrc/kleidiai_bridge.h");
+    println!("cargo:rerun-if-changed=csrc/kleidiai_internal.h");
     println!("cargo:rerun-if-changed=csrc/kleidiai_bridge.c");
+    println!("cargo:rerun-if-changed=csrc/q8_portable.c");
+    println!("cargo:rerun-if-changed=csrc/sgemm_f32_f16.c");
+    println!("cargo:rerun-if-changed=csrc/snake_beta.c");
     println!("cargo:rerun-if-changed=csrc/q8_i8mm_kernel.c");
     println!("cargo:rerun-if-changed=csrc/q8_dotprod.c");
     println!("cargo:rerun-if-changed=csrc/sgemm_fp16.c");
@@ -31,6 +35,9 @@ fn main() {
             .opt_level(3)
             .flag("-march=armv8-a")
             .file(csrc_dir.join("kleidiai_bridge.c"))
+            .file(csrc_dir.join("q8_portable.c"))
+            .file(csrc_dir.join("sgemm_f32_f16.c"))
+            .file(csrc_dir.join("snake_beta.c"))
             .file(kai_root.join("kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f32.c"))
             .file(kai_root.join("kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0.c"))
             .file(kai_root.join(
@@ -105,6 +112,9 @@ fn main() {
             .include(&csrc_dir)
             .opt_level(3)
             .file(csrc_dir.join("kleidiai_bridge.c"))
+            .file(csrc_dir.join("q8_portable.c"))
+            .file(csrc_dir.join("sgemm_f32_f16.c"))
+            .file(csrc_dir.join("snake_beta.c"))
             .file(csrc_dir.join("q8_i8mm_kernel.c"));
         portable.compile("voice_hal_kleidiai_portable");
     }

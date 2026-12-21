@@ -15,7 +15,6 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
         prompt_text: id.into(),
         prompt_patches: vec![vec![1.0]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     std::thread::scope(|scope| {
         let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
@@ -915,7 +914,6 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
         prompt_text: String::new(),
         prompt_patches: vec![vec![val; 8]; 12],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     shared
         .publish_prompt("voxcpm_default", make_prompt(0.25))

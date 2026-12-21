@@ -382,7 +382,6 @@ impl VoxCpm15Pipeline {
                         prompt_text: String::new(),
                         prompt_patches: ref_patches,
                         cached_feat_embeds: Some(cached_embeds),
-                        encoder_normalized: true,
                     };
                     let Some((ver, mut winning, inserted)) =
                         shared.publish_prompt_inserted(&voice.voice_id, vp)
@@ -449,7 +448,6 @@ impl VoxCpm15Pipeline {
             },
             prompt_patches: ref_patches,
             cached_feat_embeds: Some(cached_embeds),
-            encoder_normalized,
         };
         let Some((ver, mut winning_prompt, inserted)) =
             shared.publish_prompt_inserted(&voice.voice_id, vp)

@@ -235,7 +235,6 @@ fn custom_voice_snapshot_rejects_missing_prompt_and_disallows_ghost_publish() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.25f32; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     assert!(shared
         .publish_prompt("voxcpm_default", candidate.clone())
@@ -327,7 +326,6 @@ fn replacing_same_id_custom_voice_rejects_stale_prompt_embeds() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.1f32; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     shared.set_prompt(custom_id, prompt_v1.clone());
     let (_, snap_opt1) = snapshot_voice_prompt(
@@ -348,7 +346,6 @@ fn replacing_same_id_custom_voice_rejects_stale_prompt_embeds() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.9f32; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     shared.set_prompt(custom_id, prompt_v2.clone());
 
@@ -456,7 +453,6 @@ fn preview_audio_and_prompt_evict_atomically_and_remove_by_version() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.5]],
         cached_feat_embeds: Some(vec![0.25]),
-        encoder_normalized: true,
     };
     shared
         .publish_anchor(&keys[0], prompt.clone(), Some((vec![7], true)))
@@ -653,7 +649,6 @@ fn style_prompt_cache_keys_isolate_text_only_roles_and_evict_bounded() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![val; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
 
     // Enroll custom voice and publish base neutral voice anchor.
@@ -906,7 +901,6 @@ fn batch4_voice_snapshot_supports_custom_voices_concurrent_delete_and_same_id_re
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.42f32; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     shared.set_prompt(custom_id, prompt_v1.clone());
     let (key_b4, snap_b4) = snapshot_voice_prompt(
@@ -928,7 +922,6 @@ fn batch4_voice_snapshot_supports_custom_voices_concurrent_delete_and_same_id_re
         prompt_text: String::new(),
         prompt_patches: vec![vec![0.84f32; 8]],
         cached_feat_embeds: None,
-        encoder_normalized: false,
     };
     shared.set_prompt(custom_id, prompt_v2.clone());
     assert!(!shared.set_prompt_embeds_if_present(&key_b4, ver1, vec![1.0f32; 4]));
@@ -1118,14 +1111,12 @@ fn publish_prompt_inserted_first_writer_wins_and_preserves_version() {
         prompt_text: String::new(),
         prompt_patches: vec![vec![1.0f32; 4]],
         cached_feat_embeds: Some(vec![10.0f32; 4]),
-        encoder_normalized: false,
     };
     let second = VoxCpmVoicePrompt {
         origin: Default::default(),
         prompt_text: String::new(),
         prompt_patches: vec![vec![2.0f32; 4]],
         cached_feat_embeds: Some(vec![20.0f32; 4]),
-        encoder_normalized: false,
     };
 
     let (v1, p1, inserted1) = shared

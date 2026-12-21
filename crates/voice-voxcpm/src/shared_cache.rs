@@ -20,15 +20,6 @@ pub struct VoxCpmVoicePrompt {
     /// Optional cached `feat_encoder` embeddings `[P_ref * hidden_size]` so subsequent sentences
     /// skip redundant `LocEnc` forward passes completely!
     pub cached_feat_embeds: Option<Vec<f32>>,
-    /// True iff `prompt_patches` are directly verified in-memory to be `AudioVaeEncoder` output
-    /// (cloned audio from `create_voice_from_pcm`, or in-memory re-encoded Voice Design
-    /// preview/anchor), so downstream callers can skip a redundant
-    /// `AudioVAE -> preprocess -> AudioVaeEncoder` round-trip.
-    ///
-    /// Disk-reloaded `.bbvoice` records always use `false` because `.bbvoice` does not encode
-    /// encoder-normalization provenance.
-    #[allow(dead_code)]
-    pub(crate) encoder_normalized: bool,
 }
 
 impl VoxCpmVoicePrompt {
@@ -43,7 +34,6 @@ impl VoxCpmVoicePrompt {
             prompt_text,
             prompt_patches,
             cached_feat_embeds,
-            encoder_normalized: false,
         }
     }
 }

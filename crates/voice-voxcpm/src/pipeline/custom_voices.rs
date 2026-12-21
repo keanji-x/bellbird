@@ -169,7 +169,6 @@ pub(super) fn resolve_custom_voice_prompt(
         prompt_text: String::new(),
         prompt_patches: patches,
         cached_feat_embeds: Some(embeds),
-        encoder_normalized: true,
     };
     // Hold `custom_digests` read lock across cancel/digest check + L1 publish so concurrent
     // `delete_custom_voice` or `set_voices_dir` (which holds `custom_digests` write lock while
@@ -362,7 +361,6 @@ where
             prompt_text: String::new(),
             prompt_patches: patches,
             cached_feat_embeds,
-            encoder_normalized: true,
         },
     );
     custom_digests
@@ -427,7 +425,6 @@ pub(super) fn load_builtin_anchors_into_cache(
                     prompt_text: String::new(),
                     prompt_patches: patches,
                     cached_feat_embeds: None,
-                    encoder_normalized: true,
                 },
             );
         }
@@ -479,7 +476,6 @@ pub(super) fn load_custom_voices_into_cache(
                     prompt_text: String::new(),
                     prompt_patches: patches,
                     cached_feat_embeds: None,
-                    encoder_normalized: true,
                 },
             );
         }
@@ -652,7 +648,6 @@ impl VoxCpm15Pipeline {
                 prompt_text: String::new(),
                 prompt_patches: patches,
                 cached_feat_embeds: None,
-                encoder_normalized: true,
             },
         );
         customs.push(meta.clone());

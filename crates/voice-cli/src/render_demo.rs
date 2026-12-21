@@ -5,8 +5,6 @@
 //! outputting 24 kHz WAV audio plus ground-truth per-line timestamps, waveform peaks,
 //! and actual `ProsodyDecision` logs for `site/player.js`.
 
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -15,7 +13,7 @@ use serde_json::{json, Value};
 use voice_contract::{
     CancelToken, ModelSource, ProsodyControlIntent, ProsodyDecision, ProsodyDecisionSource,
     ProsodyIntensity, ProsodyMode, ProsodyRequest, ProsodyResolver, SynthesisRequest, ThermalLevel,
-    AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+    AUDIO_SAMPLE_RATE,
 };
 use voice_engine::prosody as svc_prosody;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
@@ -156,30 +154,6 @@ fn compute_peaks_126(pcm: &[i16]) -> Vec<u32> {
             (10.0 + norm * 75.0).round().clamp(10.0, 85.0) as u32
         })
         .collect()
-}
-
-fn write_wav_i16(path: &Path, pcm: &[i16], sample_rate: u32) -> std::io::Result<()> {
-    let data_bytes = (pcm.len() * AUDIO_BYTES_PER_SAMPLE) as u32;
-    let mut f = File::create(path)?;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data_bytes).to_le_bytes())?;
-    f.write_all(b"WAVE")?;
-    f.write_all(b"fmt ")?;
-    f.write_all(&16u32.to_le_bytes())?;
-    f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&1u16.to_le_bytes())?; // mono
-    f.write_all(&sample_rate.to_le_bytes())?;
-    f.write_all(&(sample_rate * 2).to_le_bytes())?;
-    f.write_all(&2u16.to_le_bytes())?;
-    f.write_all(&16u16.to_le_bytes())?;
-    f.write_all(b"data")?;
-    f.write_all(&data_bytes.to_le_bytes())?;
-    let mut raw = Vec::with_capacity(pcm.len() * 2);
-    for &s in pcm {
-        raw.extend_from_slice(&s.to_le_bytes());
-    }
-    f.write_all(&raw)?;
-    Ok(())
 }
 
 fn source_label(src: ProsodyDecisionSource) -> &'static str {
@@ -544,7 +518,7 @@ fn run_native_48k(
         let peaks = compute_peaks_126(&track_i16);
 
         let wav_path = out_dir.join(format!("{}.wav", track.id));
-        write_wav_i16(&wav_path, &track_i16, sr).expect("write 48k wav");
+        crate::wav::write_wav_i16(&wav_path, sr, &track_i16).expect("write 48k wav");
         let meta = json!({
             "id": track.id,
             "sample_rate": sr,
@@ -789,7 +763,7 @@ pub fn run(args: &[String]) {
         let peaks = compute_peaks_126(&track_pcm);
 
         let wav_path = out_dir.join(format!("{}.wav", track.id));
-        write_wav_i16(&wav_path, &track_pcm, AUDIO_SAMPLE_RATE).expect("write wav");
+        crate::wav::write_wav_i16(&wav_path, AUDIO_SAMPLE_RATE, &track_pcm).expect("write wav");
         let meta = json!({
             "id": track.id,
             "duration_sec": duration_sec,
