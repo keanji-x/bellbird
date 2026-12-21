@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../controllers/home_playback_controller.dart';
 import '../l10n/app_strings.dart';
 import '../models/model_capabilities.dart';
+import '../models/model_catalog.dart';
 import '../models/model_guide_info.dart';
 import '../models/reading_setup.dart';
 import '../models/voice_models.dart';
@@ -51,6 +52,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ModelCatalog.activeNotifier.addListener(_onCatalogChanged);
+    unawaited(ModelCatalog.ensureBundledLoaded());
     _bridge = widget.bridge ?? AndroidVoicePlatformBridge();
     _ctrl = HomePlaybackController(
       bridge: _bridge,
@@ -96,6 +99,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (mounted) setState(() {});
   }
 
+  void _onCatalogChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _onLanguageChanged() {
     if (!mounted) return;
     setState(() {
@@ -110,6 +117,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ModelCatalog.activeNotifier.removeListener(_onCatalogChanged);
     _languageController?.removeListener(_onLanguageChanged);
     _ownedLanguageController?.dispose();
     _ctrl.removeListener(_onControllerChanged);
@@ -562,11 +570,18 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     bool compact,
     ModelCapabilities capabilities,
   ) {
+    final s = AppStrings.of(context);
     final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
         _ctrl.initProgress?.stage == EngineInitStage.failed;
+    final modelLabel = _ctrl.engineStatus.ready
+        ? safeModelDisplayLabel(_ctrl.engineStatus, s)
+        : null;
     return VoiceHeader(
       palette: pal,
       voice: _ctrl.currentVoice,
+      modelLabel: modelLabel,
+      isMusic: capabilities.modality == ModelModality.music,
+      onSwitchModel: _openModelSelectionPage,
       htpActive: _ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null,
       showLoadingBadge: _ctrl.loading && _ctrl.showLoadingHint && !initTerminal,
       compact: compact,

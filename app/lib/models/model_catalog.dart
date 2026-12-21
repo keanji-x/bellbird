@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
 enum ModelCapability {
   tts,
   voiceClone,
@@ -237,6 +240,11 @@ class ModelCatalogEntry {
   final ModelCatalogStatus status;
   final Map<String, ModelTargetArtifact> targets;
 
+  /// True for coming-soon music placeholders localized by capability rather than ID.
+  bool get isComingSoonMusicPlaceholder =>
+      status == ModelCatalogStatus.comingSoon &&
+      capabilities.contains(ModelCapability.musicGeneration);
+
   static ModelCatalogEntry? tryFromMap(Object? raw) {
     if (raw is! Map) return null;
     final id = raw['id'];
@@ -288,6 +296,77 @@ class ModelCatalog {
   });
 
   static const int supportedSchemaVersion = 1;
+
+  /// Empty initial catalog used before `assets/models.json` is loaded.
+  static const ModelCatalog empty = ModelCatalog(
+    schemaVersion: supportedSchemaVersion,
+    updatedAt: '',
+    models: [],
+  );
+
+  /// Shared runtime catalog holder updated from `assets/models.json` and any
+  /// valid remote catalog parsed by [ModelSelectionPage].
+  static final ValueNotifier<ModelCatalog> activeNotifier =
+      ValueNotifier<ModelCatalog>(empty);
+
+  static bool _hasRemoteActive = false;
+  static ModelCatalog? _bundledCatalog;
+  static Future<ModelCatalog>? _bundledLoadFuture;
+
+  /// Current active catalog snapshot for synchronous display-label lookup.
+  static ModelCatalog get active => activeNotifier.value;
+
+  /// Last successfully parsed `assets/models.json` snapshot (never polluted by
+  /// remote catalogs).
+  static ModelCatalog get bundled => _bundledCatalog ?? empty;
+
+  /// Updates [active]. A bundled load never overwrites a newer remote catalog.
+  static void updateActive(ModelCatalog catalog, {bool isRemote = false}) {
+    if (isRemote) {
+      _hasRemoteActive = true;
+      activeNotifier.value = catalog;
+      return;
+    }
+    if (!_hasRemoteActive) {
+      activeNotifier.value = catalog;
+    }
+  }
+
+  /// Loads and parses `assets/models.json` once, populates [active] when no
+  /// remote catalog is active, and always returns the bundled asset catalog.
+  static Future<ModelCatalog> ensureBundledLoaded() {
+    final cached = _bundledCatalog;
+    if (cached != null) return Future<ModelCatalog>.value(cached);
+    final existing = _bundledLoadFuture;
+    if (existing != null) return existing;
+    final future = () async {
+      try {
+        final raw = await rootBundle.loadString('assets/models.json');
+        final parsed = tryParseJson(raw);
+        if (parsed != null) {
+          _bundledCatalog = parsed;
+          updateActive(parsed);
+          return parsed;
+        }
+        _bundledLoadFuture = null;
+      } catch (_) {
+        _bundledLoadFuture = null;
+      }
+      return empty;
+    }();
+    _bundledLoadFuture = future;
+    return future;
+  }
+
+  /// Resets the shared runtime catalog state for unit/widget test isolation.
+  @visibleForTesting
+  static void resetActiveForTest() {
+    _hasRemoteActive = false;
+    _bundledCatalog = null;
+    _bundledLoadFuture = null;
+    rootBundle.evict('assets/models.json');
+    activeNotifier.value = empty;
+  }
 
   final int schemaVersion;
   final String updatedAt;

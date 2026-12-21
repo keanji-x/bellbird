@@ -123,12 +123,14 @@ void main() {
         engineStatus: EngineStatus.fromMap({'ready': true, 'htpActive': true}),
       );
       await _mount(tester, fake);
+      expect(find.byKey(const Key('header_backend_badge')), findsNothing);
       expect(find.text('CPU'), findsNothing);
       expect(find.text('NPU'), findsNothing);
       ready.complete();
       await tester.pumpAndSettle();
-      expect(find.text('NPU'), findsOneWidget);
-      await tester.tap(find.text('NPU'));
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
+      await tester.longPress(find.byKey(const Key('header_backend_badge')));
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('当前引擎使用 NPU 加速'), findsOneWidget);
       await _toggle(tester);
@@ -145,13 +147,15 @@ void main() {
 
       report(fake.lastRequest - 1, false);
       await tester.pump();
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
       report(fake.lastRequest, false);
       await tester.pump();
-      expect(find.text('CPU'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const Key('header_backend_cpu_icon')), findsOneWidget);
+      expect(find.text('CPU'), findsNothing);
       report(fake.lastRequest, false, failed: true);
       await tester.pumpAndSettle();
-      expect(find.text('CPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_cpu_icon')), findsOneWidget);
       expect(find.text('重试'), findsOneWidget);
     },
   );
@@ -163,6 +167,7 @@ void main() {
         engineStatus: const EngineStatus(ready: true),
       );
       await _mount(tester, fake);
+      expect(find.byKey(const Key('header_backend_badge')), findsNothing);
       expect(find.text('CPU'), findsNothing);
       expect(find.text('NPU'), findsNothing);
       Future<void> refresh(EngineStatus status) async {
@@ -175,9 +180,10 @@ void main() {
       }
 
       await refresh(EngineStatus.fromMap({'ready': true, 'htpActive': false}));
-      expect(find.text('CPU'), findsOneWidget);
-      await refresh(const EngineStatus(ready: false, htpActive: false));
+      expect(find.byKey(const Key('header_backend_cpu_icon')), findsOneWidget);
       expect(find.text('CPU'), findsNothing);
+      await refresh(const EngineStatus(ready: false, htpActive: false));
+      expect(find.byKey(const Key('header_backend_badge')), findsNothing);
     },
   );
 

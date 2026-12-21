@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/model_capabilities.dart';
+import '../models/model_catalog.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'player_symbol.dart';
@@ -14,16 +15,45 @@ const Set<String> _officialBundledModelNames = {
   'voxcpm_1.5.qtts',
 };
 
+String _stemOf(String raw, String extension) {
+  final normalized = raw.trim().replaceAll('\\', '/');
+  final slash = normalized.lastIndexOf('/');
+  var base = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+  final lowerExt = extension.toLowerCase();
+  if (base.toLowerCase().endsWith(lowerExt)) {
+    base = base.substring(0, base.length - lowerExt.length);
+  }
+  return base.trim().toLowerCase();
+}
+
+String _catalogDisplayName(ModelCatalogEntry entry, AppStrings s) =>
+    entry.isComingSoonMusicPlaceholder ? s.modelCapMusicGen : entry.name;
+
 /// Returns a privacy-safe display label for the active model.
 ///
-/// User-imported filenames (`private_files`, `external_files`, or unknown
-/// sources) are never surfaced because they may contain personal information.
+/// Official packs resolve against [ModelCatalog.active] for friendly display
+/// names. User-imported filenames (`private_files`, `external_files`, or
+/// unknown sources) are never surfaced because they may contain personal
+/// information.
 String safeModelDisplayLabel(EngineStatus status, AppStrings s) {
   final source = status.modelSourceKey.trim();
   if (source.startsWith('bbpack:')) {
     final parts = source.split(':');
     if (parts.length == 3 && _safePackIdPattern.hasMatch(parts[1])) {
-      return parts[1];
+      final packId = parts[1];
+      final packIdLower = packId.toLowerCase();
+      for (final entry in ModelCatalog.active.models) {
+        if (entry.id.trim().toLowerCase() == packIdLower) {
+          return _catalogDisplayName(entry, s);
+        }
+        for (final target in entry.targets.values) {
+          final targetStem = _stemOf(target.fileName, '.bbpack');
+          if (targetStem.isNotEmpty && targetStem == packIdLower) {
+            return _catalogDisplayName(entry, s);
+          }
+        }
+      }
+      return packId;
     }
     return s.modelInfoLocalModelFallback;
   }
@@ -34,7 +64,16 @@ String safeModelDisplayLabel(EngineStatus status, AppStrings s) {
     final cut = lastSlash > lastBackslash ? lastSlash : lastBackslash;
     final base = (cut >= 0 ? raw.substring(cut + 1) : raw).trim();
     if (_officialBundledModelNames.contains(base)) {
-      return base.endsWith('.qtts') ? base.substring(0, base.length - 5) : base;
+      final stem = base.endsWith('.qtts')
+          ? base.substring(0, base.length - 5)
+          : base;
+      final stemLower = stem.toLowerCase();
+      for (final entry in ModelCatalog.active.models) {
+        if (entry.id.trim().toLowerCase() == stemLower) {
+          return _catalogDisplayName(entry, s);
+        }
+      }
+      return stem;
     }
     return s.modelInfoLocalModelFallback;
   }

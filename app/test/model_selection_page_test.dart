@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:bellbird/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/models/model_benchmark.dart';
+import 'package:bellbird/models/model_catalog.dart';
 import 'package:bellbird/models/model_guide_info.dart';
 import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/model_selection_page.dart';
@@ -18,7 +19,7 @@ import 'package:material_ui/material_ui.dart';
 import 'fake_voice_platform_bridge.dart';
 
 void main() {
-  setUp(() => rootBundle.evict('assets/models.json'));
+  setUp(() => ModelCatalog.resetActiveForTest());
 
   testWidgets(
     'Missing model launches full-screen v4 onboarding without header, dead controls, recommendation badges, or sample rates',
@@ -1043,8 +1044,12 @@ void main() {
         findsNothing,
       );
       expect(
-        find.descendant(of: v2Row, matching: find.textContaining('未跑分')),
+        find.descendant(of: v2Row, matching: find.text('跑分 ›')),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(of: v2Row, matching: find.textContaining('未跑分')),
+        findsNothing,
       );
     },
   );
@@ -1143,9 +1148,16 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const Key('installed_model_row_custom.qtts')),
-          matching: find.textContaining('未跑分'),
+          matching: find.text('跑分 ›'),
         ),
         findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_custom.qtts')),
+          matching: find.textContaining('未跑分'),
+        ),
+        findsNothing,
       );
     },
   );
@@ -2926,6 +2938,281 @@ void main() {
       expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
       expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    '2-tier long-name layout has zero overflow in EN/ZH/ES at 320dp @ 1.35x and deduplicates RTF action',
+    (tester) async {
+      const longName = 'ACE-Step Flash Music Generator 2.0B Turbo';
+      final guide = const DeviceModelGuideInfo(
+        displaySocCode: 'SM8750',
+        hexagonArch: 'v79',
+        supportTier: 'verified',
+        appVersionCode: 400,
+      );
+      const mingSourceKey = 'bbpack:bellbird-ming-v79:sig_ming';
+      const customSourceKey = 'bbpack:ace-step-turbo-v79:sig_ace';
+      const remoteJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[
+  {"id":"ming_dense","name":"Ming 3.0 TTS 0.5B","sizeBytes":1844597714,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1844597714,"sha256":"","minAppVersionCode":7,"cnPath":"","intlUrl":""}}},
+  {"id":"ace_turbo","name":"$longName","sizeBytes":2415919104,"capabilities":["music_generation"],"status":"available","targets":{"v79":{"version":"v1","fileName":"ace-step-turbo-v79.bbpack","sizeBytes":2415919104,"sha256":"","minAppVersionCode":7,"cnPath":"","intlUrl":""}}},
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts","voice_clone"],"status":"available","targets":{"v79":{"version":"v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"","minAppVersionCode":1,"cnPath":"","intlUrl":""}}}
+]}
+''';
+
+      for (final (locale, lang, expectedBench) in const [
+        (Locale('en', 'US'), AppLanguage.en, 'Benchmark ›'),
+        (Locale('zh', 'CN'), AppLanguage.zh, '跑分 ›'),
+        (Locale('es', 'ES'), AppLanguage.es, 'Probar ›'),
+      ]) {
+        tester.platformDispatcher.localesTestValue = [locale];
+        tester.platformDispatcher.localeTestValue = locale;
+        tester.view.physicalSize = const Size(640, 1280);
+        tester.view.devicePixelRatio = 2.0;
+
+        final bridge = FakeVoicePlatformBridge(
+          engineStatus: const EngineStatus(
+            ready: true,
+            modelName: 'model.qtts',
+            modelSourceKey: mingSourceKey,
+            htpActive: true,
+          ),
+          deviceModelGuideInfo: guide,
+        )
+          ..remoteCatalogJson = remoteJson
+          ..installedLocalModels = const [
+            InstalledLocalModel(
+              fileName: 'bellbird-ming-v79',
+              sizeBytes: 1844597714,
+              sourceKey: mingSourceKey,
+              packId: 'bellbird-ming-v79',
+              modelId: 'ming_dense',
+              modelFile: 'model.qtts',
+              compatible: true,
+              format: 'bbpack',
+            ),
+            InstalledLocalModel(
+              fileName: 'ace-step-turbo-v79',
+              sizeBytes: 2415919104,
+              sourceKey: customSourceKey,
+              packId: 'ace-step-turbo-v79',
+              modelId: 'ace_turbo',
+              modelFile: 'model.qtts',
+              compatible: true,
+              format: 'bbpack',
+            ),
+          ]
+          ..modelBenchmarks = {
+            ModelBenchmarkRecord.recordKey(mingSourceKey, 'model.qtts'):
+                ModelBenchmarkRecord(
+                  modelKey: ModelBenchmarkRecord.recordKey(
+                    mingSourceKey,
+                    'model.qtts',
+                  ),
+                  modelName: 'model.qtts',
+                  modelSourceKey: mingSourceKey,
+                  rtf: 0.312,
+                  firstPcmMs: 280,
+                  htpActive: true,
+                  chipCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  testedAtMs: 1734750000000,
+                ),
+          };
+
+        await tester.pumpWidget(
+          MediaQuery(
+            key: ValueKey('long_name_manage_${locale.languageCode}'),
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              padding: EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MaterialApp(
+              home: AppLanguageScope(
+                controller: AppLanguageController(lang),
+                child: ModelSelectionPage(
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: guide,
+                  engineStatus: bridge.engineStatus,
+                  onboarding: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final mingRow = find.byKey(
+          const Key('installed_model_row_bellbird-ming-v79'),
+        );
+        expect(
+          find.descendant(of: mingRow, matching: find.text('Ming 3.0 TTS 0.5B')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: mingRow, matching: find.text('RTF 0.312 ›')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: mingRow, matching: find.text(expectedBench)),
+          findsNothing,
+        );
+        expect(
+          find.descendant(of: mingRow, matching: find.textContaining('1.72 GB')),
+          findsOneWidget,
+        );
+
+        final aceRow = find.byKey(
+          const Key('installed_model_row_ace-step-turbo-v79'),
+        );
+        expect(
+          find.descendant(of: aceRow, matching: find.text(longName)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aceRow, matching: find.text(expectedBench)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: aceRow, matching: find.textContaining('2.25 GB')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+
+        // Also check Onboarding mode with 42-char catalog row and preserved size key.
+        final onboardingBridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+          deviceModelGuideInfo: guide,
+        )..remoteCatalogJson = remoteJson;
+        await tester.pumpWidget(
+          MediaQuery(
+            key: ValueKey('long_name_onboarding_${locale.languageCode}'),
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              padding: EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MaterialApp(
+              home: AppLanguageScope(
+                controller: AppLanguageController(lang),
+                child: Scaffold(
+                  body: ModelSelectionPage(
+                    bridge: onboardingBridge,
+                    palette: MorandiPalette.slateMist,
+                    guide: guide,
+                    engineStatus: const EngineStatus(ready: false),
+                    onboarding: true,
+                    onRecheck: () async {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('model_size_ace_turbo')), findsOneWidget);
+        expect(find.text(longName), findsOneWidget);
+        expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      tester.platformDispatcher.clearLocalesTestValue();
+      tester.platformDispatcher.clearLocaleTestValue();
+      tester.view.reset();
+    },
+  );
+
+  testWidgets(
+    'Fast remote catalog for CN never pollutes bundled fallback when switching to failing Global source',
+    (tester) async {
+      addTearDown(ModelCatalog.resetActiveForTest);
+      ModelCatalog.resetActiveForTest();
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      const guide = DeviceModelGuideInfo(
+        socModel: 'SM8750',
+        hardware: 'qcom',
+        board: 'sun',
+        displaySocCode: 'SM8750',
+        chipNameZh: '骁龙 8 Elite',
+        chipNameEn: 'Snapdragon 8 Elite',
+        targetTag: 'qnn:v79',
+        hexagonArch: 'v79',
+        supportTier: 'verified',
+        recommendedPackFilename: 'bellbird-voxcpm2-v79.bbpack',
+        downloadUrl: '',
+        appVersionCode: 100,
+      );
+      const cnOnlyJson = '''
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-25",
+  "models": [
+    {
+      "id": "cn_only_model",
+      "name": "CN Only Remote Model",
+      "sizeBytes": 1200000000,
+      "capabilities": ["tts"],
+      "status": "available",
+      "targets": {
+        "v79": {
+          "version": "v1",
+          "fileName": "cn-only-v79.bbpack",
+          "sizeBytes": 1200000000,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "minAppVersionCode": 1,
+          "cnPath": "bellbird/cn-only-v79.bbpack",
+          "intlUrl": ""
+        }
+      }
+    }
+  ]
+}
+''';
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+        deviceModelGuideInfo: guide,
+      )..onFetchModelCatalog = (source) async =>
+          source == 'cn' ? cnOnlyJson : null;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: guide,
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+                onRecheck: () async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // CN source loaded its remote-only catalog.
+      expect(find.text('CN Only Remote Model'), findsOneWidget);
+
+      // Switch to Global (intl), whose remote fetch fails (returns null).
+      // Must fall back strictly to bundled assets/models.json, NOT CN remote!
+      await tester.tap(find.byKey(const Key('model_source_intl')));
+      await tester.pumpAndSettle();
+      expect(find.text('CN Only Remote Model'), findsNothing);
+      expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
+      expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
     },
   );
 }

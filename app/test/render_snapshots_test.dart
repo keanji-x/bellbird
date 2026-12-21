@@ -449,7 +449,13 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(find.text(active ? 'NPU' : 'CPU'), findsOneWidget);
+      expect(
+        find.byKey(
+          Key(active ? 'header_backend_npu_icon' : 'header_backend_cpu_icon'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(active ? 'NPU' : 'CPU'), findsNothing);
       await snap(active ? 'backend-npu' : 'backend-cpu');
     }
     expect(find.text('夜航'), findsOneWidget);
@@ -1058,7 +1064,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
-    expect(find.text('RTF 0.312 · 流畅'), findsOneWidget);
+    expect(find.text('RTF 0.312 ›'), findsOneWidget);
     expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
     expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
     expect(find.text('音色克隆'), findsOneWidget);

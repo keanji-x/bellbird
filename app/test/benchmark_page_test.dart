@@ -239,7 +239,7 @@ void main() {
     );
 
     testWidgets(
-      'ModelSelectionPage manage mode shows 未跑分 then refreshes to RTF 0.625 · 流畅 after benchmark',
+      'ModelSelectionPage manage mode shows 跑分 › then refreshes to RTF 0.625 › after benchmark',
       (tester) async {
         final bridge = FakeVoicePlatformBridge(
           engineStatus: const EngineStatus(
@@ -277,7 +277,8 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('未跑分'), findsOneWidget);
+        expect(find.text('跑分 ›'), findsOneWidget);
+        expect(find.textContaining('未跑分'), findsNothing);
         expect(find.byKey(const Key('model_bench_trigger')), findsOneWidget);
 
         await tester.tap(find.byKey(const Key('model_bench_trigger')));
@@ -293,7 +294,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
-        expect(find.textContaining('RTF 0.625 · 流畅'), findsOneWidget);
+        expect(find.text('RTF 0.625 ›'), findsOneWidget);
       },
     );
 
@@ -390,17 +391,17 @@ void main() {
         await tester.pumpAndSettle();
 
         // Companion active row shows companion benchmark; same-named private_files
-        // row must NOT inherit companion_pack's benchmark (shows 未跑分).
+        // row must NOT inherit companion_pack's benchmark (shows 跑分 ›).
         final activeRow = find.byKey(const Key('installed_active_pack_row'));
         expect(
-          find.descendant(of: activeRow, matching: find.textContaining('0.610')),
+          find.descendant(of: activeRow, matching: find.text('RTF 0.610 ›')),
           findsOneWidget,
         );
         final sameNameLocalRow = find.byKey(
           const Key('installed_model_row_voxcpm2.qtts'),
         );
         expect(
-          find.descendant(of: sameNameLocalRow, matching: find.textContaining('未跑分')),
+          find.descendant(of: sameNameLocalRow, matching: find.text('跑分 ›')),
           findsOneWidget,
         );
         expect(
@@ -411,7 +412,7 @@ void main() {
         // Inactive local row with saved benchmark shows its own RTF and has a unique trigger.
         final altRow = find.byKey(const Key('installed_model_row_alt.qtts'));
         expect(
-          find.descendant(of: altRow, matching: find.textContaining('0.910')),
+          find.descendant(of: altRow, matching: find.text('RTF 0.910 ›')),
           findsOneWidget,
         );
         final altTrigger = find.byKey(const Key('model_bench_trigger_alt.qtts'));
