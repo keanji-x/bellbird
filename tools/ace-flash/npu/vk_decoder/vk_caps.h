@@ -160,6 +160,18 @@ inline bool parse_toc_memory(
         mx = std::max(mx, nb);
         entries.push_back({std::move(name), off, nb});
     }
+    if (pos > UINT64_MAX - (kAcedecAlign - 1ull)) return fail("TOC size alignment overflow");
+    const uint64_t data_start = (pos + (kAcedecAlign - 1ull)) & ~(kAcedecAlign - 1ull);
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    spans.reserve(entries.size());
+    for (const auto& e : entries) {
+        if (e.offset < data_start) return fail("tensor payload overlaps ACEDEC01 header/TOC: " + e.name);
+        spans.emplace_back(e.offset, e.offset + e.bytes);
+    }
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i - 1].second > spans[i].first) return fail("overlapping ACEDEC01 tensor payload ranges");
+    }
     if (out) *out = std::move(entries);
     if (max_b) *max_b = mx;
     if (err) err->clear();

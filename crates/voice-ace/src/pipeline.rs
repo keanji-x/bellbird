@@ -1,6 +1,6 @@
 //! End-to-end staged ACE Music Flash pipeline (TextEnc -> LM -> Multi-Window DiT -> Streaming iSTFT).
 
-use std::{cell::RefCell, path::{Path, PathBuf}, sync::Arc};
+use std::{cell::RefCell, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use voice_contract::{CancelToken, TtsError};
 use voice_runtime::{AccelBackend, LoadedModel};
 use crate::{
@@ -49,6 +49,7 @@ pub struct AceMusicPipeline {
     bundle_dir: PathBuf,
     decoder: Arc<dyn LatentDecoder>,
     backend_override: Option<Arc<dyn AccelBackend>>,
+    in_flight: Mutex<()>,
 }
 
 impl AceMusicPipeline {
@@ -58,10 +59,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, in_flight: Mutex::new(()) }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), in_flight: Mutex::new(()) }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -75,7 +76,8 @@ impl AceMusicPipeline {
         Ok(cfg)
     }
 
-    fn with_group<T>(&self, cfg: &AceConfig, ids: &[&str], f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+    fn with_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let flash = match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
@@ -83,6 +85,7 @@ impl AceMusicPipeline {
             }
             None => Flash::open_with_dirs(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets)?,
         };
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         flash.activate_npu()?;
         let res = f(&flash);
         let _ = flash.park_npu();
@@ -94,46 +97,58 @@ impl AceMusicPipeline {
         &self, req: &MusicRequest, cancel: &CancelToken,
         on_progress: &mut dyn FnMut(MusicProgress), on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<GeneratedSongInfo, TtsError> {
+        let _in_flight = self.in_flight.try_lock()
+            .map_err(|_| TtsError::Internal("AceMusicPipeline generation already in progress".into()))?;
         let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
+        let exp_l = cfg.lyrics_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("lyrics_max * DIT_HIDDEN_DIM overflow"))?;
+        let keep_l = l_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("l_len * DIT_HIDDEN_DIM overflow"))?;
+        let exp_p = cfg.prompt_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("prompt_max * DIT_HIDDEN_DIM overflow"))?;
+        let keep_p = p_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("p_len * DIT_HIDDEN_DIM overflow"))?;
 
         // Stage 1: EncodingText (lyrics0/1 then prompt0/1, never both resident).
         let t_text = wall_ms();
         let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
-        let mut lyrics_proj = self.with_group(&cfg, &["lyrics0", "lyrics1"], |m| {
+        let mut lyrics_proj = self.with_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
             let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
         })?;
-        if lyrics_proj.len() != cfg.lyrics_max * DIT_HIDDEN_DIM { return Err(invalid("lyrics1 output length mismatch")); }
-        lyrics_proj.truncate(l_len * DIT_HIDDEN_DIM);
+        if lyrics_proj.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
+        lyrics_proj.truncate(keep_l);
         on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 1, total: 2 });
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
-        let mut prompt_proj = self.with_group(&cfg, &["prompt0", "prompt1"], |m| {
+        let mut prompt_proj = self.with_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
             let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
         })?;
-        if prompt_proj.len() != cfg.prompt_max * DIT_HIDDEN_DIM { return Err(invalid("prompt1 output length mismatch")); }
-        prompt_proj.truncate(p_len * DIT_HIDDEN_DIM);
+        if prompt_proj.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
+        prompt_proj.truncate(keep_p);
         on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
         let text_ms = wall_ms() - t_text;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         // Stage 2: ComposingLm (music0..5 + write + head).
         let t_lm = wall_ms();
-        let music_tokens = self.with_group(&cfg, music::shard_ids(), |m| {
+        let music_tokens = self.with_group(&cfg, music::shard_ids(), cancel, |m| {
             let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
             music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
         })?;
         let lm_ms = wall_ms() - t_lm;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
         // Stage 3: RenderingFlow + incremental DecodingAudio (48 kHz Stereo iSTFT).
         let (t_flow_wall, mut decode_ms) = (wall_ms(), 0.0f64);
         let mut stream_dec = StreamingLatentDecoder::new(self.decoder.clone());
-        let target_samples = music_tokens.len() * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
-        let latents = self.with_group(&cfg, &FLOW_SHARDS, |m| {
+        let target_samples = music_tokens.len()
+            .checked_mul(ACE_SAMPLES_PER_LATENT)
+            .and_then(|n| n.checked_mul(ACE_CHANNELS))
+            .ok_or_else(|| invalid("target_samples overflow"))?;
+        let latents = self.with_group(&cfg, &FLOW_SHARDS, cancel, |m| {
             let prog_cell = RefCell::new(&mut *on_progress);
             let mut flow_prog = |cur, tot| (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
             let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
@@ -189,14 +204,15 @@ mod tests {
             Ok(())
         }
     }
-    struct MockBe(Arc<AccelBackendHealth>);
+    struct MockBe { health: Arc<AccelBackendHealth>, opened: Arc<Mutex<Vec<String>>> }
     impl AccelBackend for MockBe {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
-        fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened.lock().unwrap().push(id.to_string());
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
-            Ok(Arc::new(MockSg { id: id.to_string(), health: self.0.clone(), info }))
+            Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info }))
         }
     }
     struct MockDec(Arc<std::sync::atomic::AtomicUsize>);
@@ -215,7 +231,8 @@ mod tests {
         let (cw, f, ds, pmax, lmax) = (cfg.ctrl_width().unwrap(), cfg.frames, cfg.dit_seq, cfg.prompt_max, cfg.lyrics_max);
         let put = |id: &str, body: String| std::fs::write(dir.join(format!("{id}.audit.json")), body).unwrap();
         for (id, mx) in [("lyrics0", lmax), ("lyrics1", lmax), ("prompt0", pmax), ("prompt1", pmax)] {
-            put(id, format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{mx},{}]}},"outputs":{{"y":[{mx},{DIT_HIDDEN_DIM}]}}}}"#, if id.ends_with('0') { TEXT_DIM } else { DIT_HIDDEN_DIM }));
+            let out_dim = if id.ends_with('0') { TEXT_DIM } else { DIT_HIDDEN_DIM };
+            put(id, format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{mx},{TEXT_DIM}]}},"outputs":{{"y":[{mx},{out_dim}]}}}}"#));
         }
         for i in 0..6 {
             put(&format!("music{i}"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[8,128],"k_in":[4,{},128],"v_in":[4,{},128]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}]}}}}"#, cfg.capacity, cfg.capacity));
@@ -243,8 +260,8 @@ mod tests {
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         };
         write_audits(&tmp.0, &cfg);
-        let dec_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let pipe = AceMusicPipeline::with_backend_and_decoder(assets, tmp.0.clone(), cfg, Arc::new(MockBe(Arc::new(AccelBackendHealth::new()))), Arc::new(MockDec(dec_calls.clone())));
+        let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(assets, tmp.0.clone(), cfg.clone(), Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }), Arc::new(MockDec(dec_calls.clone())));
         let req = MusicRequest {
             prompt: SongPrompt { caption: "ambient lofi beat".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
             seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -260,5 +277,29 @@ mod tests {
         assert!(pipe.generate_song(&bad, &CancelToken::new(), &mut |_| {}).is_err());
         let tok = CancelToken::new(); tok.cancel();
         assert!(matches!(pipe.generate_song(&req, &tok, &mut |_| {}), Err(TtsError::Cancelled)));
+
+        // Regression: stage-transition cancel prevents loading ComposingLm shards.
+        opened.lock().unwrap().clear();
+        let mid_tok = CancelToken::new();
+        assert!(matches!(
+            pipe.generate_song(&req, &mid_tok, &mut |p| { if p.stage == MusicStage::EncodingText && p.current == 2 { mid_tok.cancel(); } }),
+            Err(TtsError::Cancelled)
+        ));
+        assert!(!opened.lock().unwrap().iter().any(|s| s == "music0"));
+
+        // Regression: reentrant call fails fast via in_flight Mutex.
+        let mut reenter_err = String::new();
+        let _ = pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::EncodingText && p.current == 1 && reenter_err.is_empty() {
+                reenter_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
+            }
+        });
+        assert!(reenter_err.contains("already in progress"), "got: {reenter_err}");
+
+        // Regression: oversized prompt_max / lyrics_max rejected by AceConfig::validate().
+        let mut huge_p = cfg.clone(); huge_p.prompt_max = 10_000;
+        assert!(huge_p.validate().is_err());
+        let mut huge_l = cfg; huge_l.lyrics_max = usize::MAX / 2;
+        assert!(huge_l.validate().is_err());
     }
 }

@@ -228,6 +228,18 @@ int check_c(VkAceDecoderHandle* h, const uint8_t* b, const float* l, float* s) {
         bad_oob.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
     (tmp_path / "oob_toc.bin").write_bytes(bad_oob)
 
+    bad_hdr_overlap = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        o = 256 if idx == 0 else off
+        bad_hdr_overlap.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
+    (tmp_path / "hdr_overlap_toc.bin").write_bytes(bad_hdr_overlap)
+
+    bad_overlap = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        o = toc_entries[0][1] if idx == 1 else off
+        bad_overlap.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
+    (tmp_path / "overlap_toc.bin").write_bytes(bad_overlap)
+
     cpp_src.write_text(
         f"""#include <cassert>
 #include <cmath>
@@ -300,6 +312,14 @@ int main() {{
     {{
         SparseMmap oob("{tmp_path / 'oob_toc.bin'}", {total_fake}ull);
         assert(!parse_toc_memory(oob.data(), oob.len, &entries, &mx, &err) && err.find("bounds") != std::string::npos);
+    }}
+    {{
+        SparseMmap hov("{tmp_path / 'hdr_overlap_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(hov.data(), hov.len, &entries, &mx, &err) && err.find("header/TOC") != std::string::npos);
+    }}
+    {{
+        SparseMmap ov("{tmp_path / 'overlap_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(ov.data(), ov.len, &entries, &mx, &err) && err.find("overlapping") != std::string::npos);
     }}
 
     assert(f32_to_f16(0.0f) == 0x0000u);

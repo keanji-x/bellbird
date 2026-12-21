@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <time.h>
@@ -55,32 +56,30 @@ static int run_decoder(const std::string& bin_path, const std::string& lat_path,
 
     char err[512] = {};
     const double t0 = now_ms();
-    VkAceDecoderHandle* handle = vk_ace_decoder_open_memory(blob.data(), blob.size(), mode, err, sizeof(err));
+    std::unique_ptr<VkAceDecoderHandle, decltype(&vk_ace_decoder_close)> handle(
+        vk_ace_decoder_open_memory(blob.data(), blob.size(), mode, err, sizeof(err)),
+        &vk_ace_decoder_close
+    );
     if (!handle) {
         throw std::runtime_error(std::string("vk_ace_decoder_open_memory failed: ") + err);
     }
     const double load_ms = now_ms() - t0;
 
     std::vector<float> spectrum(VK_ACE_DECODER_SPEC_FLOATS);
-    try {
-        for (int rep = 0; rep < repeats; ++rep) {
-            const double ts = now_ms();
-            const int32_t rc = vk_ace_decoder_decode_128(
-                handle, latent.data(), latent.size(), spectrum.data(), spectrum.size(), err, sizeof(err)
-            );
-            if (rc != VK_ACE_OK) {
-                throw std::runtime_error(std::string("vk_ace_decoder_decode_128 failed (") + std::to_string(rc) + "): " + err);
-            }
-            const double infer_ms = now_ms() - ts;
-            std::printf("vk_decoder mode=%d run=%d load_ms=%.1f infer_ms=%.1f rtf_128f=%.3f rtf_stride96=%.3f\n",
-                        mode, rep, load_ms, infer_ms, (infer_ms / 1000.0) / 5.12, (infer_ms / 1000.0) / 3.84);
-            std::fflush(stdout);
+    for (int rep = 0; rep < repeats; ++rep) {
+        const double ts = now_ms();
+        const int32_t rc = vk_ace_decoder_decode_128(
+            handle.get(), latent.data(), latent.size(), spectrum.data(), spectrum.size(), err, sizeof(err)
+        );
+        if (rc != VK_ACE_OK) {
+            throw std::runtime_error(std::string("vk_ace_decoder_decode_128 failed (") + std::to_string(rc) + "): " + err);
         }
-    } catch (...) {
-        vk_ace_decoder_close(handle);
-        throw;
+        const double infer_ms = now_ms() - ts;
+        std::printf("vk_decoder mode=%d run=%d load_ms=%.1f infer_ms=%.1f rtf_128f=%.3f rtf_stride96=%.3f\n",
+                    mode, rep, load_ms, infer_ms, (infer_ms / 1000.0) / 5.12, (infer_ms / 1000.0) / 3.84);
+        std::fflush(stdout);
     }
-    vk_ace_decoder_close(handle);
+    handle.reset();
 
     std::ofstream out(out_path, std::ios::binary);
     if (!out || !out.write(reinterpret_cast<const char*>(spectrum.data()), static_cast<std::streamsize>(spectrum.size() * sizeof(float)))) {

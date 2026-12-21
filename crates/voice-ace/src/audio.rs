@@ -116,6 +116,7 @@ pub struct StreamingLatentDecoder {
     blend_weights: Vec<f32>,
     prev_blend: Vec<f32>,
     next_start: usize,
+    last_seen_frames: usize,
     emitted_samples: usize,
     finished: bool,
 }
@@ -129,7 +130,7 @@ impl StreamingLatentDecoder {
             decoder, istft: StereoIstft::new(), spectrum_buf: vec![0.0f32; DECODER_SPEC_FLOATS],
             chunk_pcm: vec![0.0f32; DECODER_CHUNK_INTERLEAVED_FLOATS],
             chunk_latents: vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM],
-            blend_weights, prev_blend: Vec::new(), next_start: 0, emitted_samples: 0, finished: false,
+            blend_weights, prev_blend: Vec::new(), next_start: 0, last_seen_frames: 0, emitted_samples: 0, finished: false,
         }
     }
     pub fn emitted_samples(&self) -> usize { self.emitted_samples }
@@ -145,7 +146,11 @@ impl StreamingLatentDecoder {
             return Err(invalid("finalized latents must be finite and aligned to LATENT_DIM"));
         }
         let total_frames = all_finalized_latents.len() / LATENT_DIM;
+        if total_frames < self.last_seen_frames || total_frames < self.next_start {
+            return Err(invalid(format!("non-monotonic finalized latents: {total_frames} < seen {} / next_start {}", self.last_seen_frames, self.next_start)));
+        }
         if is_final && total_frames == 0 { return Err(invalid("cannot finalize audio decode with 0 latent frames")); }
+        self.last_seen_frames = total_frames;
         let (halo, blend_end) = (DECODER_HALO_FRAMES, DECODER_HALO_FRAMES + DECODER_BLEND_FRAMES);
         let (stride_end, save_end) = (DECODER_STRIDE_FRAMES + halo, DECODER_STRIDE_FRAMES + halo + DECODER_BLEND_FRAMES);
         while self.next_start < total_frames {
@@ -160,7 +165,9 @@ impl StreamingLatentDecoder {
                 silence_fn(self.next_start + f, &mut self.chunk_latents[f * LATENT_DIM..(f + 1) * LATENT_DIM])?;
             }
             self.decoder.decode_128(&self.chunk_latents, &mut self.spectrum_buf)?;
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             self.istft.decode_into(&self.spectrum_buf, &mut self.chunk_pcm)?;
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             let emit_start_f = if self.prev_blend.is_empty() { 0 } else {
                 let b_start = halo * SAMPLES_PER_LATENT_F32;
                 for (i, &w) in self.blend_weights.iter().enumerate() {
@@ -304,6 +311,27 @@ mod tests {
         assert!(matches!(sdec_c.push_finalized_latents(&vec![0.0; 128 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &tok, &mut |_| {}), Err(TtsError::Cancelled)));
         let mut bad_lat = vec![0.0f32; 128 * LATENT_DIM]; bad_lat[5] = f32::INFINITY;
         assert!(sdec_c.push_finalized_latents(&bad_lat, true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |_| {}).is_err());
+
+        // Regression: mid-decode cancellation emits zero PCM and returns Cancelled.
+        struct CancelDuringDecode(CancelToken);
+        impl LatentDecoder for CancelDuringDecode {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                out.fill(0.0); self.0.cancel(); Ok(())
+            }
+        }
+        let mid_tok = CancelToken::new();
+        let (mut sdec_mid, mut emitted_mid) = (StreamingLatentDecoder::new(Arc::new(CancelDuringDecode(mid_tok.clone()))), 0usize);
+        assert!(matches!(
+            sdec_mid.push_finalized_latents(&vec![0.0; 64 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &mid_tok, &mut |c| emitted_mid += c.len()),
+            Err(TtsError::Cancelled)
+        ));
+        assert_eq!((emitted_mid, sdec_mid.emitted_samples()), (0, 0));
+
+        // Regression: non-monotonic prefix shrink fails fast instead of panicking.
+        let mut sdec_mono = StreamingLatentDecoder::new(Arc::new(ConstDec { dc_l: 0.0, dc_r: 0.0 }));
+        let lat_full = vec![0.0f32; 128 * LATENT_DIM];
+        sdec_mono.push_finalized_latents(&lat_full, false, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(sdec_mono.push_finalized_latents(&lat_full[..64 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |_| {}).is_err());
     }
 
     #[test]

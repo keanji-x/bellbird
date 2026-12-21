@@ -65,17 +65,23 @@ for binary in (so_path, cli_path):
     if not loads:
         raise SystemExit(f"ERROR: no PT_LOAD segments in {binary}")
     for l in loads:
-        if int((tok := l.strip().split()[-1]), 16) < 0x4000:
-            raise SystemExit(f"ERROR: PT_LOAD align {tok} < 0x4000 in: {l}")
-    print(f"Verified ELF {binary}: DT_NEEDED={needed}, PT_LOAD={len(loads)} (all >= 0x4000)")
+        parts = l.strip().split()
+        p_off, p_vaddr, p_align = int(parts[1], 16), int(parts[2], 16), int(parts[-1], 16)
+        if p_align < 0x4000:
+            raise SystemExit(f"ERROR: PT_LOAD align {parts[-1]} < 0x4000 in: {l}")
+        if (p_off % 0x4000) != (p_vaddr % 0x4000):
+            raise SystemExit(f"ERROR: PT_LOAD offset/vaddr not 16KB congruent in: {l}")
+    print(f"Verified ELF {binary}: DT_NEEDED={needed}, PT_LOAD={len(loads)} (all >= 0x4000 and 16KB congruent)")
 
 dynsyms = subprocess.check_output([readelf, "--dyn-syms", "-W", so_path], text=True)
 defined = set()
 for line in dynsyms.splitlines():
     parts = line.split()
     if len(parts) >= 8 and parts[6] != "UND" and parts[4] in ("GLOBAL", "WEAK"):
+        if parts[3] != "FUNC":
+            raise SystemExit(f"ERROR: exported dynamic symbol is not FUNC in {so_path}: {line}")
         defined.add(parts[7].split("@")[0])
 if defined != expected_exports:
     raise SystemExit(f"ERROR: unexpected exported symbols in {so_path}: got={sorted(defined)} expected={sorted(expected_exports)}")
-print(f"Verified exports in {so_path}: {sorted(defined)}")
+print(f"Verified FUNC exports in {so_path}: {sorted(defined)}")
 PY

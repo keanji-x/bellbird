@@ -25,10 +25,11 @@ struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
 struct BufSlice { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = 0; };
 struct Pipe { VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkPipeline pipe = VK_NULL_HANDLE; };
 
-void set_err(char* buf, size_t cap, const std::string& msg) noexcept {
+void set_err(char* buf, size_t cap, const char* msg) noexcept {
     if (!buf || cap == 0) return;
-    const size_t n = std::min(cap - 1, msg.size());
-    if (n > 0) std::memcpy(buf, msg.data(), n);
+    const char* s = msg ? msg : "";
+    const size_t n = std::min(cap - 1, std::strlen(s));
+    if (n > 0) std::memcpy(buf, s, n);
     buf[n] = '\0';
 }
 void ck(VkResult r, const char* what) {
@@ -131,6 +132,7 @@ struct VkCtx {
     }
 
     Buf create_buf(VkDeviceSize size, bool host_vis) {
+        bufs.reserve(bufs.size() + 1); // ensure push_back cannot throw after vkCreateBuffer
         Buf b; b.size = size;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bci.size = size; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -150,6 +152,7 @@ struct VkCtx {
     }
 
     Pipe create_pipe(const uint32_t* spv, size_t spv_bytes, uint32_t n_bind, uint32_t pc_bytes) {
+        pipes.reserve(pipes.size() + 1); // ensure push_back cannot throw after vkCreateDescriptorSetLayout
         Pipe p; std::vector<VkDescriptorSetLayoutBinding> binds(n_bind);
         for (uint32_t i = 0; i < n_bind; ++i) binds[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; dslci.bindingCount = n_bind; dslci.pBindings = binds.data();
@@ -189,6 +192,7 @@ struct VkCtx {
 
 struct VkAceDecoderHandle {
     std::mutex mu;
+    bool poisoned = false;
     VkCtx vk;
     std::unordered_map<std::string, BufSlice> W;
     Pipe p_snake_lin{}, p_conv_fp32{}, p_conv_main{}, p_snake{}, p_ps{}, p_out7{}, p_util{};
@@ -254,6 +258,14 @@ struct VkAceDecoderHandle {
         ck(vkResetDescriptorPool(vk.dev, vk.desc_pool, 0), "ResetDP"); ck(vkResetCommandBuffer(cb, 0), "ResetCB");
     }
 
+    void recover_after_failure() noexcept {
+        if (vk.dev == VK_NULL_HANDLE || vk.queue == VK_NULL_HANDLE || cb == VK_NULL_HANDLE) { poisoned = true; return; }
+        VkResult r_idle = vkQueueWaitIdle(vk.queue);
+        VkResult r_dp = vkResetDescriptorPool(vk.dev, vk.desc_pool, 0);
+        VkResult r_cb = vkResetCommandBuffer(cb, 0);
+        if (r_idle != VK_SUCCESS || r_dp != VK_SUCCESS || r_cb != VK_SUCCESS) poisoned = true;
+    }
+
     void decode(const float* latents, float* spectrum_out) {
         std::memcpy(b_lat_f32.mapped, latents, VK_ACE_DECODER_LATENT_FLOATS * sizeof(float));
         uint16_t* lf16 = reinterpret_cast<uint16_t*>(b_lat_f16.mapped);
@@ -304,7 +316,7 @@ extern "C" uint32_t vk_ace_decoder_abi_version(void) { return VK_ACE_DECODER_ABI
 extern "C" VkAceDecoderHandle* vk_ace_decoder_open_memory(const uint8_t* blob, size_t blob_bytes, int32_t mode, char* err_buf, size_t err_cap) {
     try {
         if (!blob || blob_bytes == 0) { set_err(err_buf, err_cap, "blob pointer is null or empty"); return nullptr; }
-        if (mode < VK_ACE_MODE_FP32 || mode > VK_ACE_MODE_FP16) { set_err(err_buf, err_cap, "invalid decoder mode: " + std::to_string(mode)); return nullptr; }
+        if (mode < VK_ACE_MODE_FP32 || mode > VK_ACE_MODE_FP16) { set_err(err_buf, err_cap, "invalid decoder mode"); return nullptr; }
         auto* handle = new VkAceDecoderHandle();
         try { handle->init(blob, blob_bytes, mode); } catch (...) { delete handle; throw; }
         set_err(err_buf, err_cap, ""); return handle;
@@ -320,7 +332,13 @@ extern "C" int32_t vk_ace_decoder_decode_128(VkAceDecoderHandle* handle, const f
         for (size_t i = 0; i < latent_floats; ++i)
             if (!std::isfinite(latents[i])) { set_err(err_buf, err_cap, "non-finite value in latents input"); return VK_ACE_ERR_INVALID; }
         std::lock_guard<std::mutex> lock(handle->mu);
-        handle->decode(latents, spectrum_out);
+        if (handle->poisoned) { set_err(err_buf, err_cap, "decoder handle is poisoned after prior Vulkan failure"); return VK_ACE_ERR_RUNTIME; }
+        try {
+            handle->decode(latents, spectrum_out);
+        } catch (...) {
+            handle->recover_after_failure();
+            throw;
+        }
         set_err(err_buf, err_cap, ""); return VK_ACE_OK;
     } catch (const std::exception& e) { set_err(err_buf, err_cap, e.what()); return VK_ACE_ERR_RUNTIME; }
     catch (...) { set_err(err_buf, err_cap, "unknown exception in vk_ace_decoder_decode_128"); return VK_ACE_ERR_RUNTIME; }
