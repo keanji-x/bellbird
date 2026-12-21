@@ -1,0 +1,321 @@
+"""Export and parallel-compile a parameterized ACE Music Flash Hexagon HTP bundle."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from cache_graph import DEFAULT_CAPACITY, DSPARK_SHARD_TAP_LAYER, TRACE_VERIFY_SIZES, export_shard_set, layout
+from condition import TEXT_ROW_BYTES, export as export_cond
+from lm_graphs import export as export_lm_aux
+from tower import Graph, tensors
+
+PY, HERE = sys.executable, Path(__file__).resolve().parent
+_EXPORT_DIR = str(HERE.parents[1] / "qnn-locdit-export")
+if _EXPORT_DIR not in sys.path:
+    sys.path.insert(0, _EXPORT_DIR)
+import compile_htp_offline as htp
+
+
+@dataclass(frozen=True)
+class BundleCompileJob:
+    tag: str
+    graph: Path
+    pairs: tuple[tuple[str, Path], ...] = ()
+
+
+def _infer_text_len(ref_dir: Path, name: str, explicit: int | None) -> int:
+    path = ref_dir / f"{name}.f32"
+    if not path.is_file():
+        raise ValueError(f"Missing {path}; cannot validate {name}_len")
+    size = path.stat().st_size
+    if size <= 0 or size % TEXT_ROW_BYTES != 0:
+        raise ValueError(f"{path.name} must be a non-empty multiple of {TEXT_ROW_BYTES} bytes, got {size}")
+    actual = size // TEXT_ROW_BYTES
+    if explicit is not None and (explicit <= 0 or explicit != actual):
+        raise ValueError(f"{name}_len ({explicit}) does not match {path.name} ({actual} tokens)")
+    return actual
+
+
+def resolve_bundle_dims(
+    ref_dir: Path, *, frames: int, capacity: int, prefill: int,
+    prompt_len: int | None = None, lyrics_len: int | None = None, verify_n: int | None = None,
+) -> tuple[int, int, int]:
+    """Validate bundle dimensions and compute dynamic `(prompt_len, lyrics_len, dit_seq)`."""
+    if frames <= 0:
+        raise ValueError(f"frames must be > 0, got {frames}")
+    layout(capacity)
+    if not (1 <= prefill <= capacity):
+        raise ValueError(f"prefill ({prefill}) must satisfy 1 <= prefill <= capacity ({capacity})")
+    if verify_n is not None and (verify_n not in TRACE_VERIFY_SIZES or verify_n > capacity):
+        raise ValueError(f"verify_n ({verify_n}) must be in {TRACE_VERIFY_SIZES} and <= capacity ({capacity})")
+    p_len = _infer_text_len(ref_dir, "prompt", prompt_len)
+    l_len = _infer_text_len(ref_dir, "lyrics", lyrics_len)
+    return p_len, l_len, 2 + p_len + l_len + frames
+
+
+def _validate_target_and_opt(target: str, opt_mode: str) -> None:
+    if target not in htp.HEXAGON_TARGETS:
+        raise ValueError(f"Unknown Hexagon target {target!r}; expected one of {sorted(htp.HEXAGON_TARGETS)}")
+    if str(opt_mode) not in ("1", "2", "3"):
+        raise ValueError(f"Invalid opt_mode {opt_mode!r}; expected '1', '2', or '3'")
+
+
+def plan_bundle_compile_jobs(
+    onnx_dir: Path, *, prefill: int = 16, verify_n: int | None = None,
+    include_decoder: bool = False, only: Sequence[str] | None = None,
+) -> list[BundleCompileJob]:
+    """Plan standalone and weight-shared compile jobs with sibling-first ordering."""
+    if prefill not in (8, 16):
+        raise ValueError(f"prefill must be 8 or 16, got {prefill}")
+    if verify_n is not None and verify_n not in TRACE_VERIFY_SIZES:
+        raise ValueError(f"verify_n must be in {TRACE_VERIFY_SIZES}, got {verify_n}")
+
+    def lm_pairs(stem: str) -> tuple[tuple[str, Path], ...]:
+        pairs = [(f"pf{prefill}", onnx_dir / f"{stem}.pf{prefill}.onnx")]
+        if verify_n is not None:
+            pairs.append((f"v{verify_n}", onnx_dir / f"{stem}.v{verify_n}.onnx"))
+        return tuple(pairs)
+
+    jobs = [BundleCompileJob(t, onnx_dir / f"{t}.onnx") for t in ("lyrics0", "lyrics1", "prompt0", "prompt1")]
+    jobs += [BundleCompileJob(f"music{i}", onnx_dir / f"music{i}.onnx", lm_pairs(f"music{i}")) for i in range(6)]
+    jobs += [BundleCompileJob("write", onnx_dir / "write.onnx", lm_pairs("write")), BundleCompileJob("head", onnx_dir / "head.onnx")]
+    if verify_n is not None:
+        jobs.append(BundleCompileJob("head_raw", onnx_dir / "head_raw.onnx", ((f"v{verify_n}", onnx_dir / f"head_raw.v{verify_n}.onnx"),)))
+    jobs += [BundleCompileJob(t, onnx_dir / f"{t}.onnx") for t in ("front", "dit0", "dit1", "dit2", "tail")]
+    if include_decoder:
+        jobs += [BundleCompileJob(t, onnx_dir / f"{t}.onnx") for t in ("dec_pre", "dec_side")]
+    if only is not None:
+        if not only:
+            raise ValueError("--only must specify at least one graph tag")
+        known = {j.tag for j in jobs}
+        unknown = sorted(set(only) - known)
+        if unknown:
+            raise ValueError(f"Unknown --only graph tag(s): {unknown}; valid tags: {sorted(known)}")
+        jobs = [j for j in jobs if j.tag in set(only)]
+    return jobs
+
+
+def build_compile_cmd(job: BundleCompileJob, out_dir: Path, target: str, opt_mode: str) -> list[str]:
+    """Build the `compile_htp.py` invocation for a single bundle job."""
+    _validate_target_and_opt(target, opt_mode)
+    cmd = [PY, str(HERE / "compile_htp.py"), str(job.graph), str(out_dir / job.tag), "--target", target, "--opt-mode", str(opt_mode)]
+    for sib_tag, sib_path in job.pairs:
+        cmd += ["--pair", f"{sib_tag}={sib_path}"]
+    return cmd
+
+
+def build_bundle_manifest(
+    *, target: str, capacity: int, frames: int, prefill: int, prompt_len: int, lyrics_len: int,
+    dit_seq: int, lm_quant: str, dit_quant: str, opt_mode: str, verify_n: int | None,
+    jobs: Sequence[BundleCompileJob], include_decoder: bool = False,
+) -> dict:
+    """Build the portable `bundle_manifest.json` payload consumed by `voice-ace`."""
+    _validate_target_and_opt(target, opt_mode)
+    expected_seq = 2 + prompt_len + lyrics_len + frames
+    if dit_seq != expected_seq:
+        raise ValueError(f"dit_seq ({dit_seq}) != 2 + prompt_len + lyrics_len + frames ({expected_seq})")
+    return {
+        "target": target, "capacity": capacity, "frames": frames, "prefill": prefill,
+        "prompt_len": prompt_len, "lyrics_len": lyrics_len, "dit_seq": dit_seq,
+        "lm_quant": lm_quant, "dit_quant": dit_quant, "opt_mode": str(opt_mode),
+        "verify_n": verify_n,
+        "gdn_trace": bool(verify_n in TRACE_VERIFY_SIZES) if verify_n is not None else False,
+        "decoder_backend": "qnn" if include_decoder else "vulkan",
+        "graphs": {
+            j.tag: {
+                "context": f"compiled/{j.tag}/{j.tag}.ctx.onnx",
+                "audit": f"compiled/{j.tag}/audit.json",
+                "pairs": {t: f"compiled/{j.tag}/{j.tag}.{t}.ctx.onnx" for t, _ in j.pairs},
+            }
+            for j in jobs
+        },
+    }
+
+
+def _atomic_replace_dir(staging: Path, target: Path) -> None:
+    backup = target.with_name(target.name + ".old")
+    if backup.exists():
+        shutil.rmtree(backup)
+    if target.exists():
+        target.rename(backup)
+    try:
+        staging.rename(target)
+    except BaseException:
+        if backup.exists() and not target.exists():
+            backup.rename(target)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup)
+
+
+def export_all_onnx(
+    gguf_path: Path, ref_dir: Path, calib_path: Path, onnx_dir: Path, *,
+    capacity: int, frames: int, prefill: int, prompt_len: int, lyrics_len: int, dit_seq: int,
+    lm_quant: str, dit_quant: str, dec_quant: str, verify_n: int | None = None,
+    decoder_npz: Path | None = None, out_ref: Path | None = None,
+) -> None:
+    """Freshly export all ONNX graphs into a staging dir and atomically replace `onnx_dir`."""
+    staging = onnx_dir.with_name(onnx_dir.name + ".staging")
+    ref_out = out_ref or ref_dir
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    ref_out.mkdir(parents=True, exist_ok=True)
+    try:
+        calib, weights = json.loads(calib_path.read_text()), tensors(gguf_path)
+        Graph(weights, "lm", 1).get("loop/decay").astype("<f4").tofile(ref_out / "loop_decay")
+
+        for tower, n in (("lyrics", lyrics_len), ("prompt", prompt_len)):
+            for idx, (s, e) in enumerate(((0, 12), (12, 24))):
+                g = Graph(weights, tower, n, quant=None)
+                x = "x"
+                for i in range(s, e):
+                    x = g.layer(x, i)
+                if e == 24:
+                    g.prefix = f"dit/{tower}_encoder."
+                    x = g.norm(x, "norm", gain=1 / 32.0 if tower == "lyrics" else 1.0)
+                g.save("x", x, [n, 1024], [n, 1024], staging / f"{tower}{idx}.onnx")
+
+        emit_trace = verify_n in TRACE_VERIFY_SIZES if verify_n is not None else False
+        for idx in range(6):
+            export_shard_set(
+                weights, f"music{idx}", staging, capacity=capacity, layers=4, prefill=prefill, quant=lm_quant,
+                calib=calib, verify_n=verify_n,
+                tap_layer=DSPARK_SHARD_TAP_LAYER[idx] if verify_n is not None else None,
+                emit_gdn_trace=emit_trace,
+            )
+
+        write_variants = [(1, ""), (prefill, f".pf{prefill}")] + ([(verify_n, f".v{verify_n}")] if verify_n is not None else [])
+        for n, suf in write_variants:
+            export_lm_aux(weights, "write", staging / f"write{suf}.onnx", rows=n, quant=lm_quant, calib=calib)
+        export_lm_aux(weights, "head", staging / "head.onnx", rows=1, quant="w8a16", calib=calib)
+        if verify_n is not None:
+            for n, suf in ((1, ""), (verify_n, f".v{verify_n}")):
+                export_lm_aux(weights, "head_raw", staging / f"head_raw{suf}.onnx", rows=n, quant="w8a16", calib=calib)
+
+        # Always re-run condition.export so changed inputs or invalid IDs fail fast.
+        export_cond(gguf_path, ref_dir, staging, frames=frames, out_ref=ref_out)
+        for idx, (s, e) in enumerate(((0, 8), (8, 16), (16, 24))):
+            g = Graph(weights, "dit", dit_seq, frames=frames, quant=dit_quant, calib=calib, chunk_size=64)
+            x = "x"
+            for i in range(s, e):
+                x = g.layer(x, i)
+            g.save("x", x, [dit_seq, 2048], [dit_seq, 2048], staging / f"dit{idx}.onnx")
+
+        if decoder_npz is not None:
+            if not decoder_npz.is_file():
+                raise FileNotFoundError(f"Decoder weights not found: {decoder_npz}")
+            try:
+                from export_decoder import DecoderGraph
+            except ImportError as exc:
+                raise RuntimeError("export_decoder module is not available yet (PR 4). Omit --decoder-npz to use the default Vulkan decoder path.") from exc
+            import numpy as np
+            import onnx
+
+            with np.load(decoder_npz, allow_pickle=False) as dw:
+                for part, fname in (("pre", "dec_pre.onnx"), ("side", "dec_side.onnx")):
+                    dg = DecoderGraph(dw, quant=dec_quant, calib=calib)
+                    onnx.save(dg.build_pre(frames) if part == "pre" else dg.build_side(frames), staging / fname)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    _atomic_replace_dir(staging, onnx_dir)
+
+
+def compile_one(job: BundleCompileJob, out_dir: Path, target: str, opt_mode: str, env: dict):
+    dst = out_dir / job.tag
+    if dst.exists():
+        shutil.rmtree(dst)
+    t0, log_path = time.time(), out_dir / f"{job.tag}.compile.log"
+    with log_path.open("w") as lf:
+        p = subprocess.run(build_compile_cmd(job, out_dir, target, opt_mode), env=env, stdout=lf, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        raise RuntimeError(f"Compile failed for {job.tag} (rc={p.returncode}):\n{log_path.read_text(errors='ignore')[-1500:]}")
+    return job.tag, time.time() - t0, f"{json.loads((dst / 'audit.json').read_text())['bytes']/1e6:.1f} MB"
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("gguf", type=Path)
+    p.add_argument("ref_dir", type=Path)
+    p.add_argument("calib", type=Path)
+    p.add_argument("out_root", type=Path)
+    p.add_argument("--target", default="v79", choices=sorted(htp.HEXAGON_TARGETS))
+    p.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    p.add_argument("--frames", type=int, default=128)
+    p.add_argument("--prefill", type=int, default=16, choices=[8, 16])
+    p.add_argument("--prompt-len", type=int, default=None)
+    p.add_argument("--lyrics-len", type=int, default=None)
+    p.add_argument("--verify-n", type=int, default=None)
+    p.add_argument("--lm-quant", choices=["w4a16", "w8a16", "w8a8"], default="w4a16")
+    p.add_argument("--dit-quant", choices=["w4a16", "w8a16", "w8a8"], default="w4a16")
+    p.add_argument("--dec-quant", choices=["w8a8", "w8a16", "mixed_w8", "mixed_b7u16"], default="mixed_b7u16")
+    p.add_argument("--decoder-npz", type=Path, default=None, help="Optional QNN decoder weights (default: Vulkan decoder)")
+    p.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--only", nargs="+", default=None, help="Compile selected tags into out_root/partial without touching main bundle")
+    a = p.parse_args()
+
+    prompt_len, lyrics_len, dit_seq = resolve_bundle_dims(
+        a.ref_dir, frames=a.frames, capacity=a.capacity, prefill=a.prefill,
+        prompt_len=a.prompt_len, lyrics_len=a.lyrics_len, verify_n=a.verify_n,
+    )
+    work_root = a.out_root / "partial" if a.only is not None else a.out_root
+    out_ref = work_root / "ref" if a.only is not None else None
+    onnx_dir, compiled_dir = work_root / "onnx", work_root / "compiled"
+    work_root.mkdir(parents=True, exist_ok=True)
+    include_decoder = a.decoder_npz is not None
+    jobs = plan_bundle_compile_jobs(onnx_dir, prefill=a.prefill, verify_n=a.verify_n, include_decoder=include_decoder, only=a.only)
+    export_all_onnx(
+        a.gguf, a.ref_dir, a.calib, onnx_dir, capacity=a.capacity, frames=a.frames, prefill=a.prefill,
+        prompt_len=prompt_len, lyrics_len=lyrics_len, dit_seq=dit_seq, lm_quant=a.lm_quant,
+        dit_quant=a.dit_quant, dec_quant=a.dec_quant, verify_n=a.verify_n, decoder_npz=a.decoder_npz,
+        out_ref=out_ref,
+    )
+
+    import onnxruntime_qnn as oq
+
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{Path(oq.__file__).resolve().parent}:{env.get('LD_LIBRARY_PATH', '')}"
+    compiled_staging = compiled_dir.with_name(compiled_dir.name + ".staging")
+    if compiled_staging.exists():
+        shutil.rmtree(compiled_staging)
+    compiled_staging.mkdir(parents=True, exist_ok=True)
+    t_all = time.time()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
+            for fut in concurrent.futures.as_completed([pool.submit(compile_one, j, compiled_staging, a.target, a.opt_mode, env) for j in jobs]):
+                tag, dt, info = fut.result()
+                print(f"[compile] {tag:10s} OK in {dt:5.1f}s ({info})", flush=True)
+        _atomic_replace_dir(compiled_staging, compiled_dir)
+    except BaseException:
+        shutil.rmtree(compiled_staging, ignore_errors=True)
+        raise
+    if a.only is not None:
+        print(f"[done] Partial --only build ({len(jobs)} graphs) in {time.time() - t_all:.1f}s -> {work_root}", flush=True)
+        return
+    manifest = build_bundle_manifest(
+        target=a.target, capacity=a.capacity, frames=a.frames, prefill=a.prefill,
+        prompt_len=prompt_len, lyrics_len=lyrics_len, dit_seq=dit_seq, lm_quant=a.lm_quant,
+        dit_quant=a.dit_quant, opt_mode=a.opt_mode, verify_n=a.verify_n, jobs=jobs, include_decoder=include_decoder,
+    )
+    manifest_path = a.out_root / "bundle_manifest.json"
+    tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
+    tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+    os.replace(tmp_manifest, manifest_path)
+    print(f"[done] All {len(jobs)} graphs compiled in {time.time() - t_all:.1f}s -> {manifest_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
