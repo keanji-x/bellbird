@@ -905,6 +905,63 @@ class AppStrings {
     es: 'Preparando voz',
     zh: '正在准备声音',
   );
+  String get engineLoadingBadge => _pick(
+    en: 'Loading',
+    es: 'Cargando',
+    zh: '装载中',
+  );
+  String get engineStepVerify => _pick(
+    en: 'Verify',
+    es: 'Verificar',
+    zh: '校验模型',
+  );
+  String get engineStepLoad => _pick(
+    en: 'Load',
+    es: 'Cargar',
+    zh: '装载引擎',
+  );
+  String get engineStepReady => _pick(
+    en: 'Ready',
+    es: 'Listo',
+    zh: '就绪',
+  );
+  String get engineStatusDiscovering => _pick(
+    en: 'Scanning local models…',
+    es: 'Buscando modelos locales…',
+    zh: '正在扫描本地模型…',
+  );
+  String engineStatusVerifying(String modelName) => modelName.isEmpty
+      ? _pick(
+          en: 'Verifying model…',
+          es: 'Verificando modelo…',
+          zh: '正在校验模型…',
+        )
+      : _pick(
+          en: 'Verifying model… ($modelName)',
+          es: 'Verificando modelo… ($modelName)',
+          zh: '正在校验模型…（$modelName）',
+        );
+  String engineStatusLoadingEngine(String modelName) => modelName.isEmpty
+      ? _pick(
+          en: 'Loading model engine…',
+          es: 'Cargando motor del modelo…',
+          zh: '正在装载模型引擎…',
+        )
+      : _pick(
+          en: 'Loading model engine… ($modelName)',
+          es: 'Cargando motor del modelo… ($modelName)',
+          zh: '正在装载模型引擎…（$modelName）',
+        );
+  String get engineStatusReady => _pick(
+    en: 'Engine ready',
+    es: 'Motor listo',
+    zh: '引擎已就绪',
+  );
+  String get queuedPlaybackHint => _pick(
+    en: 'Will start playing once engine is ready…',
+    es: 'Se reproducirá en cuanto el motor esté listo…',
+    zh: '引擎就绪后将自动开始朗读…',
+  );
   String get playbackFailed => _pick(
     en: 'Playback failed',
     es: 'Error de reproducción',

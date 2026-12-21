@@ -119,6 +119,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int importModelFolderCalls = 0;
   final StreamController<ModelDownloadProgress> downloadProgressController =
       StreamController<ModelDownloadProgress>.broadcast();
+  final StreamController<EngineInitProgress> engineInitController =
+      StreamController<EngineInitProgress>.broadcast();
   int engineStatusCalls = 0;
   int listVoicesCalls = 0;
   int diagnosticCalls = 0;
@@ -323,6 +325,16 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Stream<ModelDownloadProgress> get modelDownloadEvents =>
       downloadProgressController.stream;
+
+  void emitEngineInitProgress(EngineInitStage stage, {String modelName = ''}) {
+    engineInitController.add(
+      EngineInitProgress(stage: stage, modelName: modelName),
+    );
+  }
+
+  @override
+  Stream<EngineInitProgress> get engineInitEvents =>
+      engineInitController.stream;
 
   @override
   Future<bool> openExternalUrl(String url) async {

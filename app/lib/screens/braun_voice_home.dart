@@ -517,7 +517,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           if (_ctrl.voicesUnavailable)
             Expanded(child: _voiceLoadError(pal))
           else ...[
-            Expanded(child: _buildReader(pal)),
+            Expanded(
+              child: AnimatedOpacity(
+                opacity: _ctrl.loading && _ctrl.showLoadingHint ? 0.45 : 1.0,
+                duration: const Duration(milliseconds: 240),
+                child: _buildReader(pal),
+              ),
+            ),
             _buildControls(
               pal,
               compact,
@@ -532,10 +538,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Widget _buildHeader(MorandiPalette pal, bool compact) {
+    final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
+        _ctrl.initProgress?.stage == EngineInitStage.failed;
     return VoiceHeader(
       palette: pal,
       voice: _ctrl.currentVoice,
       htpActive: _ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null,
+      showLoadingBadge: _ctrl.loading && _ctrl.showLoadingHint && !initTerminal,
       compact: compact,
       playing: _ctrl.phase == PreviewPhase.playing,
       amplitude: _ctrl.amplitude,
@@ -558,6 +567,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       singleVoice: _ctrl.voices.length <= 1,
       roleMode: _ctrl.catalog != null,
       showWaitHint: _ctrl.showWaitHint,
+      initProgress: _ctrl.initProgress,
+      showLoadingHint: _ctrl.showLoadingHint,
       engineStatus: _ctrl.engineStatus,
       prompt: _ctrl.reading.prompt,
       hideMissingModelNotice: hideMissingModelNotice,

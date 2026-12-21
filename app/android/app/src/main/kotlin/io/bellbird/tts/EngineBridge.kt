@@ -62,6 +62,44 @@ object EngineBridge {
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
     private val initGate = EngineInitGate(cachedVoices)
+    private val initProgressBus = EngineInitProgressBus()
+
+    val latestInitProgress: EngineInitProgress?
+        get() = initProgressBus.latest
+
+    fun addInitProgressListener(listener: (EngineInitProgress) -> Unit): () -> Unit =
+        initProgressBus.addListener(listener)
+
+    fun addOrderedInitProgressListener(
+        listener: (Long, EngineInitProgress) -> Unit,
+    ): () -> Unit = initProgressBus.addOrderedListener(listener)
+
+    private fun emitInitProgress(stage: String, modelName: String = "") {
+        initProgressBus.emit(
+            EngineInitProgress(
+                stage = stage,
+                modelName = cleanModelDisplayLabel(modelName),
+            ),
+        )
+    }
+
+    private fun displayModelLabel(
+        source: ModelSourceBundle<ModelSourcePayload>,
+        modelName: String? = null,
+    ): String = when (val payload = source.payload) {
+        is ModelSourcePayload.BbpackPayload ->
+            resolveSafeInitModelLabel(
+                bbpackId = payload.installed.manifest.packId,
+                bbpackModelId = payload.installed.manifest.modelId,
+            )
+        is ModelSourcePayload.AssetPayload ->
+            resolveSafeInitModelLabel(
+                assetModelName = modelName ?: source.modelNames.firstOrNull(),
+                allowedAssetNames = PREFERRED_MODEL_NAMES,
+            )
+        // Never emit user-imported local `.qtts` filenames in progress events (PII risk).
+        is ModelSourcePayload.DirectoryPayload -> ""
+    }
 
     @Volatile
     private var cachedBuiltinStylePresets: List<StylePresetEntry>? = null
@@ -643,6 +681,7 @@ object EngineBridge {
         val appCtx = context.applicationContext
         installBreadcrumb(appCtx)
         Diagnostics.engine = EngineFacts(init = InitState.LOADING)
+        emitInitProgress(EngineInitProgress.STAGE_DISCOVERING)
         val bundledBackends = resolveBundledAccelBackends(appCtx)
         Diagnostics.engine = Diagnostics.engine.copy(
             qnnPlugin = "qnn" in bundledBackends,
@@ -750,6 +789,7 @@ object EngineBridge {
             activeModelSourceKey = ""
             activeLocalFileStamp = ""
             lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+            emitInitProgress(EngineInitProgress.STAGE_MISSING)
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return@ensureInitialized false
         }
@@ -794,6 +834,10 @@ object EngineBridge {
                 }
             },
             prepareSource = { source ->
+                emitInitProgress(
+                    EngineInitProgress.STAGE_VERIFYING,
+                    displayModelLabel(source),
+                )
                 val bbPack = (source.payload as? ModelSourcePayload.BbpackPayload)?.installed
                 val packCode = bbPack?.manifest?.minAppVersionCode?.takeIf { it > 0L }
                 Diagnostics.engine = Diagnostics.engine.preparing(
@@ -849,6 +893,10 @@ object EngineBridge {
             },
             openModel = { source, modelName, cacheDir ->
                 Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
+                emitInitProgress(
+                    EngineInitProgress.STAGE_LOADING_ENGINE,
+                    displayModelLabel(source, modelName),
+                )
                 when (val payload = source.payload) {
                     is ModelSourcePayload.AssetPayload -> {
                         tryInitFromAssetManager(
@@ -951,7 +999,13 @@ object EngineBridge {
             },
         )
 
-        if (outcome != null) return@ensureInitialized true
+        if (outcome != null) {
+            emitInitProgress(
+                EngineInitProgress.STAGE_READY,
+                displayModelLabel(outcome.source, outcome.modelName),
+            )
+            return@ensureInitialized true
+        }
 
         if (Diagnostics.engine.init == InitState.LOADING) {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
@@ -960,6 +1014,7 @@ object EngineBridge {
         activeModelSourceKey = ""
         activeLocalFileStamp = ""
         lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+        emitInitProgress(EngineInitProgress.STAGE_FAILED)
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
         false
     }

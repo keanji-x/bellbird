@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
+import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import 'braun_play_button.dart';
 import 'player_symbol.dart';
@@ -25,6 +26,8 @@ class PlayerControls extends StatelessWidget {
     required this.onPlay,
     required this.onVoices,
     this.hideMissingModelNotice = false,
+    this.initProgress,
+    this.showLoadingHint = false,
   });
 
   final MorandiPalette palette;
@@ -43,6 +46,8 @@ class PlayerControls extends StatelessWidget {
   final VoidCallback onPlay;
   final VoidCallback onVoices;
   final bool hideMissingModelNotice;
+  final EngineInitProgress? initProgress;
+  final bool showLoadingHint;
 
   @override
   Widget build(BuildContext context) {
@@ -95,7 +100,32 @@ class PlayerControls extends StatelessWidget {
   }
 
   Widget _previewStatus(AppStrings s) {
-    if (_busy) {
+    if (phase == PreviewPhase.queued) {
+      return Semantics(
+        liveRegion: true,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            s.queuedPlaybackHint,
+            key: const Key('queued_playback_hint'),
+            style: TextStyle(
+              fontSize: 13,
+              color: palette.inkSecondary,
+              letterSpacing: 0.4,
+            ),
+          ),
+        ),
+      );
+    }
+    if (phase == PreviewPhase.loading) {
+      if (!showLoadingHint) return const SizedBox.shrink();
+      if (initProgress?.stage == EngineInitStage.missing ||
+          initProgress?.stage == EngineInitStage.failed) {
+        return const SizedBox.shrink();
+      }
+      return _engineLoadingStepper(s);
+    }
+    if (phase == PreviewPhase.generating) {
       if (!showWaitHint) return const SizedBox.shrink();
       return Semantics(
         liveRegion: true,
@@ -136,6 +166,105 @@ class PlayerControls extends StatelessWidget {
       );
     }
     return const SizedBox.shrink();
+  }
+
+  Widget _engineLoadingStepper(AppStrings s) {
+    final stage = initProgress?.stage;
+    final modelName = initProgress?.modelName ?? '';
+    final (activeStep, caption) = switch (stage) {
+      EngineInitStage.verifying => (0, s.engineStatusVerifying(modelName)),
+      EngineInitStage.loadingEngine => (
+        1,
+        s.engineStatusLoadingEngine(modelName),
+      ),
+      EngineInitStage.ready => (2, s.engineStatusReady),
+      _ => (0, s.engineStatusDiscovering),
+    };
+    final steps = [
+      s.engineStepVerify,
+      s.engineStepLoad,
+      s.engineStepReady,
+    ];
+    return Semantics(
+      key: const Key('engine_loading_stepper'),
+      liveRegion: true,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < steps.length; i++) ...[
+                  if (i > 0)
+                    Container(
+                      width: 14,
+                      height: 1,
+                      margin: const EdgeInsets.symmetric(horizontal: 5),
+                      color: i <= activeStep
+                          ? palette.accent.withValues(alpha: 0.72)
+                          : palette.inkSecondary.withValues(alpha: 0.25),
+                    ),
+                  _stepperNode(
+                    label: steps[i],
+                    done: i < activeStep,
+                    active: i == activeStep,
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              caption,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: palette.inkSecondary,
+                letterSpacing: 0.3,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _stepperNode({
+    required String label,
+    required bool done,
+    required bool active,
+  }) {
+    final color = done || active
+        ? (active ? palette.accent : palette.ink.withValues(alpha: 0.78))
+        : palette.inkSecondary.withValues(alpha: 0.45);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 6,
+          height: 6,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: done || active ? color : Colors.transparent,
+            border: Border.all(
+              color: color,
+              width: done || active ? 0 : 1,
+            ),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            color: active ? palette.ink.withValues(alpha: 0.92) : color,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _setupPrompt(AppStrings s) {

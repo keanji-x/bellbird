@@ -19,6 +19,7 @@ class VoiceHeader extends StatelessWidget {
     required this.onSelect,
     required this.onSettings,
     this.onCreate,
+    this.showLoadingBadge = false,
   });
 
   final MorandiPalette palette;
@@ -30,22 +31,28 @@ class VoiceHeader extends StatelessWidget {
   final VoidCallback? onSelect;
   final VoidCallback onSettings;
   final VoidCallback? onCreate;
+  final bool showLoadingBadge;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final showSettings = onSelect != null;
     final showCreate = onCreate != null;
+    final showLoading = htpActive == null && showLoadingBadge;
     const leftInset = 22.0;
     const rightInset = 10.0;
     const actionWidth = 48.0;
     const backendWidth = 44.0;
+    const loadingBadgeWidth = 64.0;
     const backendGap = 4.0;
+    final statusBadgeWidth = htpActive != null
+        ? backendWidth
+        : (showLoading ? loadingBadgeWidth : 0.0);
     final trailingWidth = rightInset +
         (showSettings ? actionWidth : 0.0) +
         (showCreate ? actionWidth : 0.0) +
-        (htpActive != null
-            ? backendWidth + (showSettings || showCreate ? backendGap : 0.0)
+        (statusBadgeWidth > 0
+            ? statusBadgeWidth + (showSettings || showCreate ? backendGap : 0.0)
             : 0.0);
     final height = compact ? 106.0 : 134.0;
     final settingsTop = (height - 48) * 0.595;
@@ -59,7 +66,7 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
-              controlBounds: showSettings || showCreate || htpActive != null
+              controlBounds: showSettings || showCreate || statusBadgeWidth > 0
                   ? Rect.fromLTRB(
                       rightInset + 12,
                       settingsTop,
@@ -77,12 +84,66 @@ class VoiceHeader extends StatelessWidget {
             child: Row(
               children: [
                 Expanded(child: _title(s)),
-                if (htpActive != null || showCreate || showSettings)
+                if (statusBadgeWidth > 0 || showCreate || showSettings)
                   const SizedBox(width: 6),
                 AnimatedSwitcher(
                   duration: const Duration(milliseconds: 200),
                   child: htpActive == null
-                      ? const SizedBox.shrink(key: ValueKey('backend_unknown'))
+                      ? (showLoading
+                            ? Padding(
+                                key: const ValueKey('backend_loading'),
+                                padding: EdgeInsets.only(
+                                  right: showCreate || showSettings
+                                      ? backendGap
+                                      : 0,
+                                ),
+                                child: SizedBox(
+                                  key: const Key('header_loading_badge'),
+                                  width: loadingBadgeWidth,
+                                  height: 48,
+                                  child: Align(
+                                    alignment: Alignment.centerRight,
+                                    child: DecoratedBox(
+                                      decoration: ShapeDecoration(
+                                        color: palette.ink.withValues(
+                                          alpha: 0.08,
+                                        ),
+                                        shape: StadiumBorder(
+                                          side: BorderSide(
+                                            color: palette.ink.withValues(
+                                              alpha: 0.16,
+                                            ),
+                                            width: 0.8,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 3,
+                                        ),
+                                        child: FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          child: Text(
+                                            s.engineLoadingBadge,
+                                            maxLines: 1,
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w500,
+                                              letterSpacing: 0.2,
+                                              color: palette.inkSecondary
+                                                  .withValues(alpha: 0.92),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(
+                                key: ValueKey('backend_unknown'),
+                              ))
                       : Padding(
                           key: ValueKey('backend_${htpActive!}'),
                           padding: EdgeInsets.only(

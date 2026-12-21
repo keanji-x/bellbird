@@ -1,6 +1,8 @@
 package io.bellbird.tts
 
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -41,11 +43,15 @@ class MainActivity : FlutterActivity() {
         private const val EVENT_CHANNEL = "io.bellbird.tts/preview_events"
         private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
         private const val MODEL_DOWNLOAD_EVENT_CHANNEL = "io.bellbird.tts/model_download_events"
+        private const val ENGINE_INIT_EVENT_CHANNEL = "io.bellbird.tts/engine_init_events"
     }
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
     private var modelDownloadEventSink: EventChannel.EventSink? = null
+    private var engineInitEventSink: EventChannel.EventSink? = null
+    private var initProgressUnsubscribe: (() -> Unit)? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var roleMedia: RoleMedia
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
@@ -144,6 +150,37 @@ class MainActivity : FlutterActivity() {
                 }
             })
 
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, ENGINE_INIT_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    initProgressUnsubscribe?.invoke()
+                    initProgressUnsubscribe = null
+                    val targetSink = events
+                    engineInitEventSink = targetSink
+                    if (targetSink == null) return
+                    val sequenceGate = MonotonicInitEventGate()
+                    val listener: (Long, EngineInitProgress) -> Unit = { seq, progress ->
+                        if (!activityDestroyed.get()) {
+                            mainHandler.post {
+                                if (!activityDestroyed.get() &&
+                                    engineInitEventSink === targetSink &&
+                                    sequenceGate.shouldDeliver(seq)
+                                ) {
+                                    targetSink.success(progress.toMap())
+                                }
+                            }
+                        }
+                    }
+                    initProgressUnsubscribe = EngineBridge.addOrderedInitProgressListener(listener)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    initProgressUnsubscribe?.invoke()
+                    initProgressUnsubscribe = null
+                    engineInitEventSink = null
+                }
+            })
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 for (handler in methodHandlers) {
@@ -190,6 +227,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         activityDestroyed.set(true)
+        initProgressUnsubscribe?.invoke()
+        initProgressUnsubscribe = null
+        engineInitEventSink = null
         for (handler in methodHandlers) {
             handler.onDestroy()
         }

@@ -197,10 +197,14 @@ void main() {
       expect(fake.starts, 0);
       await _toggle(tester);
       expect(fake.starts, 0);
+      expect(find.byKey(const Key('queued_playback_hint')), findsOneWidget);
+      expect(find.text('引擎就绪后将自动开始朗读…'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('正在准备声音'), findsNothing);
+      expect(find.byKey(const Key('queued_playback_hint')), findsOneWidget);
       ready.complete();
       await tester.pump();
+      expect(find.byKey(const Key('queued_playback_hint')), findsNothing);
       expect(fake.starts, 1);
       expect(fake.lastPreviewVoiceId, 'speaker_calm');
       expect(fake.lastPreviewRate, 1.0);
