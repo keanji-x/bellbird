@@ -8,6 +8,8 @@ use voice_runtime::accel::read_bundle_manifest_subgraphs;
 // region in the CPU backbone and pass only its K/V to the accelerator.
 const P: usize = 40;
 const S: usize = 128;
+pub(super) const PREFIX_LEN: usize = P;
+pub(super) const WINDOW_LEN: usize = S;
 const GROUPS: usize = 6;
 const WIDTH: usize = 896;
 
@@ -78,6 +80,22 @@ impl Prefill {
             graphs,
             prefixes: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(super) fn has_cached_prefix(&self, voice_id: &str) -> bool {
+        self.prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(voice_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_prefix_for_test(&self, voice_id: &str, rows: Vec<f32>) {
+        assert_eq!(rows.len(), GROUPS * 16 * P * 64);
+        self.prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(voice_id.to_string(), Arc::new(rows));
     }
 
     pub fn cached_prefix_bytes(&self) -> u64 {

@@ -10,8 +10,14 @@ use voice_tokenizer::ByteLevelBpeTokenizer;
 
 const WIDTH: usize = 896;
 const FF: usize = 4864;
-const CONTEXT: usize = 1024;
+pub(super) const CONTEXT: usize = 1024;
 const LAYERS: usize = 24;
+
+fn reserve_to<T>(vec: &mut Vec<T>, target: usize) {
+    if vec.capacity() < target {
+        vec.reserve(target - vec.len());
+    }
+}
 
 fn finite_vec(name: &str, v: Vec<f32>) -> Result<Vec<f32>, TtsError> {
     if v.iter().all(|x| x.is_finite()) {
@@ -144,6 +150,26 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.cache.reset();
         self.decode.reset();
+    }
+
+    pub(super) fn reserve_batch(&mut self, m: usize) {
+        if m <= 1 {
+            return;
+        }
+        reserve_to(&mut self.batch.x, m * WIDTH);
+        reserve_to(&mut self.batch.h, m * WIDTH);
+        reserve_to(&mut self.batch.qkv, m * 1152);
+        reserve_to(&mut self.batch.attn, m * WIDTH);
+        reserve_to(&mut self.batch.gu, m * 2 * FF);
+        reserve_to(&mut self.batch.act, m * FF);
+    }
+
+    pub(super) fn reserve_prefill(&mut self, p: usize, n: usize) {
+        let win = super::prefill::WINDOW_LEN;
+        reserve_to(&mut self.prefill.x, win);
+        reserve_to(&mut self.prefill.y, win);
+        reserve_to(&mut self.prefill.kv, 16 * win * 64);
+        self.cache.ensure_capacity(p + n);
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
@@ -542,10 +568,91 @@ impl<'a> Backbone<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use voice_hal::{ClusterRole, ClusterThreadPool};
     use voice_nn::PoolCpuBackend;
+
+    pub(crate) fn make_zero_row_q8_payloads() -> [Vec<u8>; 4] {
+        let make = |n: usize, k: usize| {
+            let mut bytes = vec![0u8; n * 4 + n * k];
+            for i in 0..n {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&0.001_f32.to_le_bytes());
+            }
+            bytes
+        };
+        [
+            make(1152, WIDTH),
+            make(WIDTH, WIDTH),
+            make(FF * 2, WIDTH),
+            make(WIDTH, FF),
+        ]
+    }
+
+    pub(crate) fn make_synthetic_backbone_shared<'a>(
+        n_layers: usize,
+        payloads: &'a [Vec<u8>; 4],
+        embed_bytes: &'a [u8],
+        voice_id: &str,
+        prefix_len: usize,
+        suffix_len: usize,
+        stop_bias: [f32; 2],
+    ) -> Backbone<'a> {
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            layers.push(Layer {
+                input: vec![1.0; WIDTH],
+                post: vec![1.0; WIDTH],
+                bias: vec![0.0; 1152],
+                qkv: RowQ8::from_payload(1152, WIDTH, &payloads[0]).unwrap(),
+                out: RowQ8::from_payload(WIDTH, WIDTH, &payloads[1]).unwrap(),
+                gate_up: RowQ8::from_payload(FF * 2, WIDTH, &payloads[2]).unwrap(),
+                down: RowQ8::from_payload(WIDTH, FF, &payloads[3]).unwrap(),
+            });
+        }
+        let mut vocab = serde_json::Map::new();
+        let mut n = 0u32;
+        for b in 0u32..=255 {
+            let ch = if (33..=126).contains(&b)
+                || (161..=172).contains(&b)
+                || (174..=255).contains(&b)
+            {
+                char::from_u32(b).unwrap()
+            } else {
+                let c = char::from_u32(256 + n).unwrap();
+                n += 1;
+                c
+            };
+            vocab.insert(ch.to_string(), serde_json::Value::from(b));
+        }
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": { "vocab": vocab, "merges": [] }
+        }))
+        .unwrap();
+        let mut prompts = HashMap::new();
+        prompts.insert(
+            voice_id.to_string(),
+            Prompt {
+                prefix: vec![0; prefix_len],
+                suffix: vec![0; suffix_len],
+                speaker_pad: 0,
+            },
+        );
+        let vocab_rows = embed_bytes.len() / (WIDTH * 2);
+        Backbone {
+            layers,
+            rope: RopeTable::new(64, CONTEXT, 1e6),
+            norm: vec![1.0; WIDTH],
+            stop: vec![0.0; 2 * WIDTH],
+            bias: stop_bias.to_vec(),
+            tokenizer: ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&tok_json).unwrap(),
+            table: EmbeddingTable::from_bf16_bytes("embeddings", vocab_rows, WIDTH, embed_bytes)
+                .unwrap(),
+            prompts,
+            default_voice: voice_id.to_string(),
+            default_seed: DEFAULT_RNG_SEED,
+        }
+    }
 
     fn make_row_q8_payload(n: usize, k: usize, seed: u64) -> Vec<u8> {
         let mut s = seed;
