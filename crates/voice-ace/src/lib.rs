@@ -276,6 +276,7 @@ impl Flash {
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
         Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
     }
+    pub fn is_flat_layout(&self) -> bool { self.flat_layout || self.bound_fp.is_some() }
     /// Verify `assets` and `cfg` match the exact `.qtts` fingerprint and dims bound to this handle.
     pub fn verify_bound_assets(&self, cfg: &AceConfig, assets: &assets::AceAssets) -> Result<(), TtsError> {
         cfg.verify_against_assets(assets)?;
@@ -517,6 +518,9 @@ mod tests {
         };
         assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
         assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());
+        let nested_cfg = AceConfig { flat_layout: false, ..cfg.clone() };
+        let req = music::LmRequest { cfg: &nested_cfg, data_dir: &bundle_tmp.0.join("missing"), out_dir: &bundle_tmp.0, seed: 1, replay_ids: None, sample_params: music::SampleParams::default() };
+        assert!(music::generate_stateful(&f_ok, &req, &CancelToken::new()).unwrap_err().to_string().contains("flat/bound"));
         assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
     }
 

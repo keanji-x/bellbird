@@ -292,6 +292,9 @@ pub fn generate_stateful(
     req: &LmRequest<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
+    if model.is_flat_layout() || req.cfg.flat_layout {
+        return Err(invalid("flat/bound Flash handles must use generate_stateful_in_memory"));
+    }
     req.cfg.validate()?;
     req.sample_params.validate()?;
     let cfg = req.cfg;

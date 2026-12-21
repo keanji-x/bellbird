@@ -60,7 +60,8 @@ pub fn build_valid_mask(dit_seq: usize, pad_left: usize, pad_right: usize) -> Re
     Ok(mask)
 }
 
-pub fn fill_time_embed(dst: &mut [f32], t: f32) {
+fn fill_time_embed(dst: &mut [f32], t: f32) {
+    debug_assert_eq!(dst.len(), TIME_ROWS * LATENT_DIM);
     let base = -(10000.0_f32.ln()) / (LATENT_DIM as f32);
     for i in 0..LATENT_DIM {
         let theta = t * (base * i as f32).exp();
@@ -69,13 +70,14 @@ pub fn fill_time_embed(dst: &mut [f32], t: f32) {
 }
 
 /// Pack varlen audio-only conditioning tensor `[window_frames * 37, 128]` matching `condition.py`.
-pub fn pack_varlen_audio_cond(assets: &AceAssets, codes: &[usize], source_latents: &[f32], valid_frames: usize, window_frames: usize) -> Result<Vec<f32>, TtsError> {
-    if codes.len() != window_frames || source_latents.len() != window_frames * LATENT_DIM || valid_frames > window_frames {
+fn pack_varlen_audio_cond(assets: &AceAssets, codes: &[usize], source_latents: &[f32], valid_frames: usize, window_frames: usize) -> Result<Vec<f32>, TtsError> {
+    let src_len = checked_buf(window_frames, LATENT_DIM)?;
+    if codes.len() != window_frames || source_latents.len() != src_len || valid_frames > window_frames {
         return Err(invalid("invalid pack_varlen_audio_cond dimensions"));
     }
-    let (src_len, mask_off, mark_off, mus_off) = (
-        checked_buf(window_frames, LATENT_DIM)?, checked_buf(window_frames, LATENT_DIM)?,
-        checked_buf(window_frames, LATENT_DIM + DIT_HIDDEN_DIM)?, checked_buf(window_frames, LATENT_DIM + 2 * DIT_HIDDEN_DIM)?,
+    let (mask_off, mark_off, mus_off) = (
+        src_len, checked_buf(window_frames, LATENT_DIM + DIT_HIDDEN_DIM)?,
+        checked_buf(window_frames, LATENT_DIM + 2 * DIT_HIDDEN_DIM)?,
     );
     let mut out = vec![0.0f32; checked_buf(window_frames, VARLEN_AUDIO_ROW_MULT * LATENT_DIM)?];
     out[..src_len].copy_from_slice(source_latents);
@@ -117,7 +119,7 @@ pub fn pack_varlen_dit_in(
 }
 
 /// 2-point Gauss-Legendre Adams-Bashforth weights matching upstream `render.cpp:adams_weights`.
-pub fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
+fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
     let (mid, off) = ((start as f64 + end as f64) * 0.5, (start as f64 - end as f64) * 0.5 / 3.0_f64.sqrt());
     (0..nodes.len()).map(|i| {
         let sum: f64 = [mid - off, mid + off].into_iter().map(|pt| {
