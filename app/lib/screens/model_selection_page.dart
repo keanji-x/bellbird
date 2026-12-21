@@ -1447,7 +1447,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               key: const Key('model_selection_back_btn'),
               tooltip: s.backTooltip,
               onPressed: () => Navigator.of(context).pop(),
-              icon: Icon(Icons.arrow_back_ios_new_rounded, color: pal.ink, size: 18),
+              icon: PlayerIcon(PlayerSymbol.back, color: pal.ink, size: 18),
             )
           else
             Padding(
@@ -1673,8 +1673,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
                         onPressed: onDeleteTap,
-                        icon: Icon(
-                          Icons.delete_outline_rounded,
+                        icon: PlayerIcon(
+                          PlayerSymbol.trash,
                           size: 18,
                           color: pal.inkSecondary.withValues(alpha: 0.72),
                         ),
@@ -2176,22 +2176,26 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ),
             ),
           ] else ...[
-            OutlinedButton(
+            Divider(height: 1, thickness: 0.8, color: hairline),
+            TextButton(
               key: const Key('model_manage_import_btn'),
               onPressed: _importing ? null : _importFromFolder,
-              style: OutlinedButton.styleFrom(
-                foregroundColor: pal.ink,
-                side: BorderSide(color: hairline, width: 1.0),
-                minimumSize: const Size(double.infinity, 48),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
+              style: TextButton.styleFrom(
+                foregroundColor: pal.inkSecondary,
+                disabledForegroundColor: pal.inkSecondary.withValues(alpha: 0.45),
+                minimumSize: const Size(double.infinity, 44),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: Text(
-                _importing ? s.modelImportingLabel : s.modelImportFolderBtn,
+                _importing
+                    ? s.modelImportingLabel
+                    : '${s.modelImportFolderBtn} ›',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w400,
                 ),
               ),
             ),

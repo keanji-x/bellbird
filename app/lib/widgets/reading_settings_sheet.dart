@@ -3,7 +3,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/reading_setup.dart';
+import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
+import 'model_info_sheet.dart';
+import 'player_symbol.dart';
 import 'sheet_container.dart';
 
 const String kBellbirdDisplayVersion = String.fromEnvironment(
@@ -20,6 +23,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
   required Future<bool> Function() openBattery,
   required Future<bool> Function() openAutoStart,
   bool systemTtsEligible = true,
+  EngineStatus? engineStatus,
   AppLanguageController? languageController,
   ValueChanged<AppLanguage>? onSelectLanguage,
 }) {
@@ -46,175 +50,92 @@ Future<ReadingSettingsAction?> showReadingSettings({
         }
 
         final accent = palette.accent;
+        final hairline = sheetInk.withValues(alpha: 0.09);
+        final modelsSubtitle = (engineStatus != null && engineStatus.ready)
+            ? safeModelDisplayLabel(engineStatus, s)
+            : s.settingsModelsSubtitle;
+
+        Widget hairlineDivider() =>
+            Divider(height: 1, thickness: 0.8, color: hairline);
+
         return SheetContainer(
           tint: palette.surfaceFlat,
           title: s.voiceSettingsTitle,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // 1. Engine & Compute
+              _SectionLabel(s.settingsEngineSectionTitle),
+              hairlineDivider(),
+              _SettingsRow(
+                key: const Key('settings_models_row'),
+                symbol: PlayerSymbol.layers,
+                title: s.settingsModelsTitle,
+                subtitle: modelsSubtitle,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.models),
+              ),
+              hairlineDivider(),
+              _SettingsRow(
+                key: const Key('settings_benchmark_row'),
+                symbol: PlayerSymbol.gauge,
+                title: s.settingsBenchmarkTitle,
+                subtitle: s.settingsBenchmarkSubtitle,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.benchmark),
+              ),
+              hairlineDivider(),
+              // 2. System Reading (TTS-eligible engines only)
+              if (systemTtsEligible) ...[
+                const SizedBox(height: 20),
+                _SectionLabel(s.settingsSystemReadingSectionTitle),
+                hairlineDivider(),
+                _SystemTtsRow(
+                  setup: setup,
+                  accent: accent,
+                  onTap: () =>
+                      Navigator.pop(sheetCtx, ReadingSettingsAction.system),
+                  onOpenGuide: () =>
+                      Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
+                ),
+                hairlineDivider(),
+                _SettingsRow(
+                  symbol: PlayerSymbol.battery,
+                  title: s.batterySettingsTitle,
+                  subtitle: s.batterySettingsSubtitle,
+                  onTap: () => openHelp(openBattery),
+                ),
+                hairlineDivider(),
+                if (setup.autoStart) ...[
+                  _SettingsRow(
+                    symbol: PlayerSymbol.power,
+                    title: s.autoStartTitle,
+                    subtitle: s.autoStartSubtitle,
+                    onTap: () => openHelp(openAutoStart),
+                  ),
+                  hairlineDivider(),
+                ],
+              ],
+              // 3. General & Support
+              const SizedBox(height: 20),
+              _SectionLabel(s.settingsGeneralSectionTitle),
+              hairlineDivider(),
+              _SettingsRow(
+                symbol: PlayerSymbol.diagnostics,
+                title: s.diagnostics,
+                subtitle: s.diagnosticsHint,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.diagnostics),
+              ),
+              hairlineDivider(),
               if (onSelectLanguage != null) ...[
+                const SizedBox(height: 14),
                 _LanguageSwitcherBar(
                   selected: activeLang,
                   accent: accent,
                   onSelect: onSelectLanguage,
                 ),
-                const SizedBox(height: 14),
               ],
-              if (systemTtsEligible) ...[
-                Material(
-                  color: accent.withValues(alpha: 0.10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(18),
-                    side: BorderSide(
-                      color: accent.withValues(alpha: 0.16),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(18),
-                    onTap: () =>
-                        Navigator.pop(sheetCtx, ReadingSettingsAction.system),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 16,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  s.systemTtsEngineTitle,
-                                  style: TextStyle(
-                                    color: palette.ink,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              if (setup.enabled == true) ...[
-                                Icon(
-                                  Icons.check_rounded,
-                                  size: 17,
-                                  color: accent,
-                                ),
-                                const SizedBox(width: 4),
-                              ],
-                              Text(
-                                switch (setup.enabled) {
-                                  true => s.systemTtsEnabledShort,
-                                  false => s.systemTtsSelectAction,
-                                  null => s.systemTtsRecheckAction,
-                                },
-                                style: TextStyle(
-                                  color: accent,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(width: 3),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                size: 18,
-                                color: accent,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            switch (setup.enabled) {
-                              true => s.systemTtsSubtitleEnabled,
-                              false => s.systemTtsSubtitleDisabled,
-                              null => s.systemTtsSubtitleUnknown,
-                            },
-                            style: TextStyle(
-                              color: palette.inkSecondary,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () =>
-                        Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
-                    style: TextButton.styleFrom(
-                      foregroundColor: accent,
-                      padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
-                      minimumSize: const Size(48, 38),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    icon: const Icon(Icons.help_outline_rounded, size: 16),
-                    label: Text(s.viewSetupSteps),
-                  ),
-                ),
-                Divider(
-                  height: 24,
-                  thickness: 0.8,
-                  color: sheetInk.withValues(alpha: 0.09),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(left: 2, bottom: 10),
-                  child: Text(
-                    s.lockScreenSectionTitle,
-                    style: const TextStyle(color: sheetMuted, fontSize: 13),
-                  ),
-                ),
-                _SettingsRow(
-                  icon: Icons.battery_charging_full_rounded,
-                  title: s.batterySettingsTitle,
-                  subtitle: s.batterySettingsSubtitle,
-                  accent: accent,
-                  onTap: () => openHelp(openBattery),
-                ),
-                if (setup.autoStart) ...[
-                  const SizedBox(height: 10),
-                  _SettingsRow(
-                    icon: Icons.power_settings_new_rounded,
-                    title: s.autoStartTitle,
-                    subtitle: s.autoStartSubtitle,
-                    accent: accent,
-                    onTap: () => openHelp(openAutoStart),
-                  ),
-                ],
-                const SizedBox(height: 10),
-              ],
-              _SettingsRow(
-                key: const Key('settings_models_row'),
-                icon: Icons.layers_outlined,
-                title: s.settingsModelsTitle,
-                subtitle: s.settingsModelsSubtitle,
-                accent: accent,
-                onTap: () =>
-                    Navigator.pop(sheetCtx, ReadingSettingsAction.models),
-              ),
-              const SizedBox(height: 10),
-              _SettingsRow(
-                key: const Key('settings_benchmark_row'),
-                icon: Icons.speed_rounded,
-                title: s.settingsBenchmarkTitle,
-                subtitle: s.settingsBenchmarkSubtitle,
-                accent: accent,
-                onTap: () =>
-                    Navigator.pop(sheetCtx, ReadingSettingsAction.benchmark),
-              ),
-              const SizedBox(height: 10),
-              _SettingsRow(
-                icon: Icons.monitor_heart_outlined,
-                title: s.diagnostics,
-                subtitle: s.diagnosticsHint,
-                accent: accent,
-                onTap: () =>
-                    Navigator.pop(sheetCtx, ReadingSettingsAction.diagnostics),
-              ),
               const SizedBox(height: 18),
               Center(
                 child: Text(
@@ -411,23 +332,26 @@ class _LanguageSwitcherBar extends StatelessWidget {
               }
               onSelect(lang);
             },
-            child: Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: compact ? 4 : 6,
-                vertical: 8,
-              ),
-              child: Center(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    style: TextStyle(
-                      color: isSelected ? accent : sheetMuted,
-                      fontSize: compact ? 12.5 : 13,
-                      fontWeight: isSelected
-                          ? FontWeight.w600
-                          : FontWeight.w400,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 4 : 6,
+                  vertical: 6,
+                ),
+                child: Center(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      style: TextStyle(
+                        color: isSelected ? accent : sheetMuted,
+                        fontSize: compact ? 12.5 : 13,
+                        fontWeight: isSelected
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                      ),
                     ),
                   ),
                 ),
@@ -462,10 +386,10 @@ class _LanguageSwitcherBar extends StatelessWidget {
             key: const Key('language_switcher'),
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
-              color: sheetInk.withValues(alpha: 0.055),
+              color: Colors.transparent,
               borderRadius: BorderRadius.circular(14),
               border: Border.all(
-                color: sheetInk.withValues(alpha: 0.08),
+                color: sheetInk.withValues(alpha: 0.11),
                 width: 0.8,
               ),
             ),
@@ -475,8 +399,8 @@ class _LanguageSwitcherBar extends StatelessWidget {
                   message: s.languageSectionTitle,
                   child: Padding(
                     padding: const EdgeInsets.only(left: 8, right: 7),
-                    child: Icon(
-                      Icons.translate_rounded,
+                    child: PlayerIcon(
+                      PlayerSymbol.globe,
                       size: 16,
                       color: sheetMuted.withValues(alpha: 0.88),
                     ),
@@ -484,9 +408,9 @@ class _LanguageSwitcherBar extends StatelessWidget {
                 ),
                 Container(
                   width: 0.8,
-                  height: useTwoRows ? 44 : 16,
+                  height: useTwoRows ? 64 : 20,
                   margin: const EdgeInsets.only(right: 4),
-                  color: sheetInk.withValues(alpha: 0.12),
+                  color: sheetInk.withValues(alpha: 0.11),
                 ),
                 if (!useTwoRows)
                   for (final (lang, label, keyName) in options)
@@ -543,49 +467,221 @@ class _LanguageSwitcherBar extends StatelessWidget {
   }
 }
 
+class _SectionLabel extends StatelessWidget {
+  const _SectionLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 2, bottom: 7),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: sheetMuted.withValues(alpha: 0.82),
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          letterSpacing: 0.25,
+        ),
+      ),
+    );
+  }
+}
+
+class _SystemTtsRow extends StatelessWidget {
+  const _SystemTtsRow({
+    required this.setup,
+    required this.accent,
+    required this.onTap,
+    required this.onOpenGuide,
+  });
+
+  final ReadingSetup setup;
+  final Color accent;
+  final VoidCallback onTap;
+  final VoidCallback onOpenGuide;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+    final actionLabel = switch (setup.enabled) {
+      true => s.systemTtsEnabledShort,
+      false => s.systemTtsSelectAction,
+      null => s.systemTtsRecheckAction,
+    };
+    final subtitle = switch (setup.enabled) {
+      true => s.systemTtsSubtitleEnabled,
+      false => s.systemTtsSubtitleDisabled,
+      null => s.systemTtsSubtitleUnknown,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(2, 13, 2, 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: SizedBox(
+                      width: 22,
+                      child: Center(
+                        child: PlayerIcon(
+                          PlayerSymbol.broadcast,
+                          size: 20,
+                          color: setup.enabled == true
+                              ? accent
+                              : sheetInk.withValues(alpha: 0.84),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                s.systemTtsEngineTitle,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: sheetInk,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              flex: 0,
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 108,
+                                ),
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (setup.enabled == true) ...[
+                                        Icon(
+                                          Icons.check_rounded,
+                                          size: 15,
+                                          color: accent,
+                                        ),
+                                        const SizedBox(width: 3),
+                                      ],
+                                      Text(
+                                        actionLabel,
+                                        maxLines: 1,
+                                        style: TextStyle(
+                                          color: accent,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      Icon(
+                                        Icons.chevron_right_rounded,
+                                        size: 17,
+                                        color: accent,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          subtitle,
+                          style: const TextStyle(
+                            color: sheetMuted,
+                            fontSize: 12.5,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.only(left: 34, bottom: 2),
+            child: TextButton.icon(
+              onPressed: onOpenGuide,
+              style: TextButton.styleFrom(
+                foregroundColor: accent,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                minimumSize: const Size(48, 44),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: const Icon(Icons.help_outline_rounded, size: 15),
+              label: Text(
+                s.viewSetupSteps,
+                style: const TextStyle(fontSize: 12.5),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _SettingsRow extends StatelessWidget {
   const _SettingsRow({
     super.key,
-    required this.icon,
+    required this.symbol,
     required this.title,
     required this.subtitle,
-    required this.accent,
     required this.onTap,
   });
 
-  final IconData icon;
+  final PlayerSymbol symbol;
   final String title;
   final String subtitle;
-  final Color accent;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: sheetCardBg,
-      borderRadius: BorderRadius.circular(15),
+      color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(15),
         onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(15),
-            border: Border.all(color: sheetInk.withValues(alpha: 0.07)),
-          ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 13),
           child: Row(
             children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
+              SizedBox(
+                width: 22,
+                child: Center(
+                  child: PlayerIcon(
+                    symbol,
+                    color: sheetInk.withValues(alpha: 0.84),
+                    size: 20,
+                  ),
                 ),
-                alignment: Alignment.center,
-                child: Icon(icon, color: accent, size: 20),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -594,22 +690,29 @@ class _SettingsRow extends StatelessWidget {
                       title,
                       style: const TextStyle(
                         color: sheetInk,
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       subtitle,
-                      style: const TextStyle(color: sheetMuted, fontSize: 12),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: sheetMuted,
+                        fontSize: 12.5,
+                        height: 1.32,
+                      ),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(width: 8),
               Icon(
                 Icons.chevron_right_rounded,
-                size: 20,
-                color: sheetMuted.withValues(alpha: 0.75),
+                size: 19,
+                color: sheetMuted.withValues(alpha: 0.65),
               ),
             ],
           ),

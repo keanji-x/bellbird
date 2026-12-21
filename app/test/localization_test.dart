@@ -10,6 +10,7 @@ import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/services/role_api.dart';
 import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/widgets/player_symbol.dart';
 import 'package:bellbird/widgets/reading_settings_sheet.dart';
 
 import 'fake_roles.dart';
@@ -216,13 +217,19 @@ void main() {
     expect(find.text('Natural'), findsOneWidget);
     expect(find.text('Set as system TTS'), findsOneWidget);
 
-    // Open Voice Settings: compact language switcher sits immediately at the top,
-    // Expressive Prosody is hidden, and troubleshooting stays at the bottom.
+    // Open Voice Settings: v4 cardless groups lead with Engine & Compute,
+    // Expressive Prosody is hidden, and Language sits at the bottom.
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();
     expect(find.text('Voice Settings'), findsOneWidget);
     expect(find.byKey(const Key('language_switcher')), findsOneWidget);
-    expect(find.byIcon(Icons.translate_rounded), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (w) => w is PlayerIcon && w.symbol == PlayerSymbol.globe,
+      ),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.translate_rounded), findsNothing);
     expect(find.text('System'), findsOneWidget);
     expect(find.text('English'), findsOneWidget);
     expect(find.text('Español'), findsOneWidget);
@@ -230,15 +237,21 @@ void main() {
     expect(find.text('Expressive Prosody'), findsNothing);
     expect(find.text('智能情感朗读'), findsNothing);
     expect(
-      tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+      tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
       lessThan(tester.getTopLeft(find.text('System TTS Engine')).dy),
     );
     expect(
       tester.getTopLeft(find.text('System TTS Engine')).dy,
       lessThan(tester.getTopLeft(find.text('Battery settings')).dy),
     );
+    expect(
+      tester.getTopLeft(find.text('Diagnostics')).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy),
+    );
 
     final zhOption = find.byKey(const Key('language_option_zh'));
+    await tester.ensureVisible(zhOption);
+    await tester.pumpAndSettle();
     await tester.tap(zhOption);
     await tester.pumpAndSettle();
 
@@ -248,8 +261,12 @@ void main() {
     expect(find.text('跟随系统'), findsOneWidget);
     expect(find.text('智能情感朗读'), findsNothing);
     expect(
-      tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+      tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
       lessThan(tester.getTopLeft(find.text('手机朗读引擎')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('诊断报告')).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy),
     );
 
     // Dismiss settings and verify Home updated to Chinese including default passage.
@@ -276,6 +293,7 @@ void main() {
     await tester.pumpAndSettle();
     final sysOption = find.byKey(const Key('language_option_system'));
     await tester.ensureVisible(sysOption);
+    await tester.pumpAndSettle();
     await tester.tap(sysOption);
     await tester.pumpAndSettle();
     expect(bridge.appLanguage, 'system');
@@ -413,7 +431,7 @@ void main() {
       Navigator.of(tester.element(find.text("Couldn't open settings"))).pop();
       await tester.pumpAndSettle();
 
-      // 3. Voice Settings Sheet (top compact Language switcher, TTS engine, Battery, AutoStart; no Prosody).
+      // 3. Voice Settings Sheet (Engine & Compute first, System TTS, Diagnostics & Language at bottom; no Prosody).
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
       expect(find.text('Voice Settings'), findsOneWidget);
@@ -421,19 +439,29 @@ void main() {
       expect(find.text('Expressive Prosody'), findsNothing);
       expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
       expect(
-        tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+        tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
         lessThan(tester.getTopLeft(find.text('System TTS Engine')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('Diagnostics')).dy,
+        lessThan(tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy),
       );
       expect(tester.takeException(), isNull);
 
       // Switch to Chinese inside narrow 320dp @ 1.35x sheet and verify zero overflow too.
-      await tester.tap(find.byKey(const Key('language_option_zh')));
+      final narrowZhOption = find.byKey(const Key('language_option_zh'));
+      await tester.ensureVisible(narrowZhOption);
+      await tester.pumpAndSettle();
+      await tester.tap(narrowZhOption);
       await tester.pumpAndSettle();
       expect(find.text('语音设置'), findsOneWidget);
       expect(find.text('智能情感朗读'), findsNothing);
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.byKey(const Key('language_option_system')));
+      final narrowSysOption = find.byKey(const Key('language_option_system'));
+      await tester.ensureVisible(narrowSysOption);
+      await tester.pumpAndSettle();
+      await tester.tap(narrowSysOption);
       await tester.pumpAndSettle();
       expect(find.text('Voice Settings'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -666,7 +694,10 @@ void main() {
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('language_option_es')));
+      final esOption = find.byKey(const Key('language_option_es'));
+      await tester.ensureVisible(esOption);
+      await tester.pumpAndSettle();
+      await tester.tap(esOption);
       await tester.pumpAndSettle();
 
       expect(bridge.appLanguage, 'es');
@@ -676,8 +707,12 @@ void main() {
       expect(find.text('Español'), findsOneWidget);
       expect(find.text('简体中文'), findsOneWidget);
       expect(
-        tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+        tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
         lessThan(tester.getTopLeft(find.text('Motor TTS del sistema')).dy),
+      );
+      expect(
+        tester.getTopLeft(find.text('Diagnóstico')).dy,
+        lessThan(tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy),
       );
 
       // Dismiss settings and verify Home updated to Spanish including default passage.

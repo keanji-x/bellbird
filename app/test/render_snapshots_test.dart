@@ -722,6 +722,8 @@ void main() {
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();
 
+    await tester.ensureVisible(find.byKey(const Key('language_option_zh')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('language_option_zh')));
     await tester.pumpAndSettle();
     expect(find.text('智能情感朗读'), findsNothing);
