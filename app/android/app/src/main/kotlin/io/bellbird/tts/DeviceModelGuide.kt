@@ -17,7 +17,6 @@ const val UNSUPPORTED_REASON_V69_NO_W4A16 = "v69_no_w4a16"
 const val UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED = "mediatek_npu_closed"
 const val UNSUPPORTED_REASON_NON_QUALCOMM_NPU = "non_qualcomm_npu"
 
-private val W4A16_HEXAGON_ARCHES = setOf("v73", "v75", "v79", "v81", "v85")
 private val LEGACY_PRE_V73_QCOM_CODES = setOf("SM8350", "SM8250", "SM8150")
 
 /**
@@ -84,209 +83,58 @@ internal data class SocGuideSpec(
 }
 
 /**
- * Mirrors `crates/voice-hal/soc_registry.toml` so Core APK chip self-identification stays aligned
- * with the Rust HAL & Bellbird-Detect without touching the frozen C-ABI contract.
+ * Local Chinese marketing-name overrides keyed by canonical SoC code.
+ * Unlisted entries automatically fall back to [SocRegistrySeed.marketingName].
  */
-internal val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
-    SocGuideSpec(
-        canonicalCode = "SM8975",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8975"),
-        socIds = mapOf(707 to "SM8975"),
-        chipNameZh = "骁龙 8 至尊版 Extreme Gen 6",
-        chipNameEn = "Snapdragon 8 Elite Extreme Gen 6",
-        targetTag = "qnn:v85",
-        hexagonArch = "v85",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v85",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8950",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8950"),
-        socIds = mapOf(735 to "SM8950"),
-        chipNameZh = "骁龙 8 至尊版 Gen 6",
-        chipNameEn = "Snapdragon 8 Elite Gen 6",
-        targetTag = "qnn:v85",
-        hexagonArch = "v85",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v85",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8850",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8850"),
-        socIds = mapOf(660 to "SM8850"),
-        chipNameZh = "骁龙 8 至尊版 Gen 5",
-        chipNameEn = "Snapdragon 8 Elite Gen 5",
-        targetTag = "qnn:v81",
-        hexagonArch = "v81",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v81",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8750",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8750"),
-        socIds = mapOf(618 to "SM8750", 639 to "SM8750P"),
-        chipNameZh = "骁龙 8 至尊版",
-        chipNameEn = "Snapdragon 8 Elite",
-        targetTag = "qnn:v79",
-        hexagonArch = "v79",
-        supportTier = "verified",
-        recommendedPackFilename = "",
-        chipQueryParam = "v79",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8650",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8650Q", "SM8650"),
-        socIds = mapOf(557 to "SM8650", 696 to "SM8650Q"),
-        chipNameZh = "骁龙 8 Gen 3",
-        chipNameEn = "Snapdragon 8 Gen 3",
-        targetTag = "qnn:v75",
-        hexagonArch = "v75",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v75",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8550",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8550"),
-        socIds = mapOf(519 to "SM8550"),
-        chipNameZh = "骁龙 8 Gen 2",
-        chipNameEn = "Snapdragon 8 Gen 2",
-        targetTag = "qnn:v73",
-        hexagonArch = "v73",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v73",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8475",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8475"),
-        socIds = mapOf(530 to "SM8475", 531 to "SM8475P"),
-        chipNameZh = "骁龙 8+ Gen 1",
-        chipNameEn = "Snapdragon 8+ Gen 1",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "verified",
-        recommendedPackFilename = "",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8450",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8450"),
-        socIds = mapOf(457 to "SM8450", 482 to "SM8450"),
-        chipNameZh = "骁龙 8 Gen 1",
-        chipNameEn = "Snapdragon 8 Gen 1",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8635",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8635"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 8s Gen 3",
-        chipNameEn = "Snapdragon 8s Gen 3",
-        targetTag = "qnn:v73",
-        hexagonArch = "v73",
-        supportTier = "detect_only",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM8735",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM8735"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 8s Gen 4",
-        chipNameEn = "Snapdragon 8s Gen 4",
-        targetTag = "qnn:v73",
-        hexagonArch = "v73",
-        supportTier = "detect_only",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM7675",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM7675"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 7+ Gen 3",
-        chipNameEn = "Snapdragon 7+ Gen 3",
-        targetTag = "qnn:v73",
-        hexagonArch = "v73",
-        supportTier = "detect_only",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM7475",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM7475"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 7+ Gen 2",
-        chipNameEn = "Snapdragon 7+ Gen 2",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "detect_only",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM7550",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM7550"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 7 Gen 3",
-        chipNameEn = "Snapdragon 7 Gen 3",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "detect_only",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM7635",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM7635"),
-        socIds = mapOf(636 to "SM7635"),
-        chipNameZh = "骁龙 7s Gen 3",
-        chipNameEn = "Snapdragon 7s Gen 3",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "detect_only",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "SM7450",
-        vendor = "qualcomm",
-        modelPrefixes = listOf("SM7450"),
-        socIds = emptyMap(),
-        chipNameZh = "骁龙 7 Gen 1",
-        chipNameEn = "Snapdragon 7 Gen 1",
-        targetTag = "qnn:v69",
-        hexagonArch = "v69",
-        supportTier = "detect_only",
-        chipQueryParam = "v69",
-    ),
-    SocGuideSpec(
-        canonicalCode = "MT6991",
-        vendor = "mediatek",
-        modelPrefixes = listOf("MT6991"),
-        socIds = emptyMap(),
-        chipNameZh = "天玑 9400+",
-        chipNameEn = "Dimensity 9400+",
-        targetTag = "litert:npu",
-        hexagonArch = "",
-        supportTier = "compat",
-        recommendedPackFilename = "",
-        chipQueryParam = "mt6991",
-    ),
+private val SOC_CHIP_NAME_ZH_OVERRIDES: Map<String, String> = mapOf(
+    "SM8975" to "骁龙 8 至尊版 Extreme Gen 6",
+    "SM8950" to "骁龙 8 至尊版 Gen 6",
+    "SM8850" to "骁龙 8 至尊版 Gen 5",
+    "SM8750" to "骁龙 8 至尊版",
+    "SM8650" to "骁龙 8 Gen 3",
+    "SM8550" to "骁龙 8 Gen 2",
+    "SM8475" to "骁龙 8+ Gen 1",
+    "SM8450" to "骁龙 8 Gen 1",
+    "SM8635" to "骁龙 8s Gen 3",
+    "SM8735" to "骁龙 8s Gen 4",
+    "SM7675" to "骁龙 7+ Gen 3",
+    "SM7475" to "骁龙 7+ Gen 2",
+    "SM7550" to "骁龙 7 Gen 3",
+    "SM7635" to "骁龙 7s Gen 3",
+    "SM7450" to "骁龙 7 Gen 1",
+    "MT6991" to "天玑 9400+",
 )
+
+/**
+ * Display labels for specific numeric `soc_id` variants whose marketing code differs
+ * from [SocRegistrySeed.canonicalCode]. Unlisted IDs fall back to `canonicalCode`.
+ */
+private val SOC_VARIANT_ID_LABELS: Map<Int, String> = mapOf(
+    639 to "SM8750P",
+    696 to "SM8650Q",
+    531 to "SM8475P",
+)
+
+/**
+ * Derived from auto-generated [SOC_REGISTRY_SEEDS] (`crates/voice-hal/soc_registry.toml`)
+ * so Core APK chip self-identification stays aligned with Rust HAL & Bellbird-Detect
+ * without touching the frozen C-ABI contract.
+ */
+internal val SOC_GUIDE_SPECS: List<SocGuideSpec> = SOC_REGISTRY_SEEDS.map { seed ->
+    SocGuideSpec(
+        canonicalCode = seed.canonicalCode,
+        vendor = seed.vendor,
+        modelPrefixes = seed.modelPrefixes,
+        socIds = seed.socIds.associateWith { sid -> SOC_VARIANT_ID_LABELS[sid] ?: seed.canonicalCode },
+        chipNameZh = SOC_CHIP_NAME_ZH_OVERRIDES[seed.canonicalCode] ?: seed.marketingName,
+        chipNameEn = seed.marketingName,
+        targetTag = seed.targetTag,
+        hexagonArch = seed.hexagonArch,
+        supportTier = seed.supportTier,
+        recommendedPackFilename = "",
+        chipQueryParam = seed.chipQueryParam,
+    )
+}
 
 private val QCOM_SM_TOKEN_REGEX = Regex("(?<![A-Z0-9])(SM\\d{4}[A-Z]?)(?![A-Z0-9])")
 private val REGISTERED_NON_SM_TOKENS: List<Pair<SocGuideSpec, String>> = SOC_GUIDE_SPECS

@@ -84,6 +84,34 @@ void main() {
       expect(sanitizeRolePrompt('()（）<>| \t\n '), isEmpty);
     });
 
+    test('truncates to 64 Unicode code points without splitting surrogates', () {
+      final longAscii = 'a' * (RoleLimits.maxPromptChars + 10);
+      expect(sanitizeRolePrompt(longAscii), 'a' * RoleLimits.maxPromptChars);
+
+      final longCjk = '一' * (RoleLimits.maxPromptChars + 5);
+      final cappedCjk = sanitizeRolePrompt(longCjk);
+      expect(cappedCjk.runes.length, RoleLimits.maxPromptChars);
+      expect(cappedCjk, '一' * RoleLimits.maxPromptChars);
+
+      // Space landing on the 64th code-point boundary must be trimmed off.
+      final spaceAtBoundary = '${'a' * (RoleLimits.maxPromptChars - 1)} b';
+      expect(
+        sanitizeRolePrompt(spaceAtBoundary),
+        'a' * (RoleLimits.maxPromptChars - 1),
+      );
+
+      // Surrogate pair (😀 is 2 UTF-16 code units, 1 rune) at code-point 64
+      // must be preserved intact rather than split into a lone high surrogate.
+      final emojiAt64 = '${'a' * (RoleLimits.maxPromptChars - 1)}😀尾';
+      final cappedEmoji = sanitizeRolePrompt(emojiAt64);
+      expect(cappedEmoji.runes.length, RoleLimits.maxPromptChars);
+      expect(cappedEmoji, '${'a' * (RoleLimits.maxPromptChars - 1)}😀');
+
+      // Surrogate pair starting at code-point 65 must be excluded cleanly.
+      final emojiAt65 = '${'a' * RoleLimits.maxPromptChars}😀';
+      expect(sanitizeRolePrompt(emojiAt65), 'a' * RoleLimits.maxPromptChars);
+    });
+
     test('BuiltinDefaultBacking invariants', () {
       final backing = RoleBacking.fromRaw(
         source: '   ',

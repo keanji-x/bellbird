@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Generate or verify `crates/voice-hal/include/voice_soc_arches.h` from `soc_registry.toml`.
+"""Generate or verify SoC registry outputs from `crates/voice-hal/soc_registry.toml`.
+
+Outputs:
+    - `crates/voice-hal/include/voice_soc_arches.h`
+    - `app/android/app/src/main/kotlin/io/bellbird/tts/SocGuideSpecsGen.kt`
+    - `app/lib/models/soc_arches_gen.dart`
 
 Usage:
     python3 scripts/gen_soc_arches_header.py --write
@@ -11,6 +16,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _TOOLS_DIR = str(REPO_ROOT / "tools")
@@ -19,6 +25,97 @@ if _TOOLS_DIR not in sys.path:
 from bellbird_tools.soc_registry import SOC_REGISTRY_PATH as REGISTRY_PATH, load_soc_registry  # noqa: E402
 
 HEADER_PATH = REPO_ROOT / "crates" / "voice-hal" / "include" / "voice_soc_arches.h"
+KOTLIN_GEN_PATH = (
+    REPO_ROOT
+    / "app"
+    / "android"
+    / "app"
+    / "src"
+    / "main"
+    / "kotlin"
+    / "io"
+    / "bellbird"
+    / "tts"
+    / "SocGuideSpecsGen.kt"
+)
+DART_GEN_PATH = REPO_ROOT / "app" / "lib" / "models" / "soc_arches_gen.dart"
+
+
+def _kt_string(value: str) -> str:
+    """Return a safely escaped Kotlin double-quoted string literal."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string for Kotlin literal, got {type(value).__name__}")
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "$":
+            out.append("\\$")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _dart_string(value: str) -> str:
+    """Return a safely escaped Dart single-quoted string literal."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string for Dart literal, got {type(value).__name__}")
+    out: list[str] = ["'"]
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "'":
+            out.append("\\'")
+        elif ch == "$":
+            out.append("\\$")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append("'")
+    return "".join(out)
+
+
+def _chip_query_param(entry: dict[str, Any]) -> str:
+    vendor = entry["vendor"]
+    status = entry["status"]
+    hex_arch = entry["hexagon_arch"]
+    arch_str = f"v{hex_arch}" if hex_arch > 0 else ""
+    if vendor == "mediatek":
+        return entry["id"].lower()
+    if vendor == "qualcomm" and (status in {"verified", "compat"} or hex_arch == 69):
+        return arch_str
+    return "other"
+
+
+def _sorted_w4a16_arches(data: dict[str, Any]) -> list[tuple[int, str]]:
+    return sorted(
+        (
+            (item["arch"], item["target_tag"])
+            for item in data["hexagon_arch"]
+            if item["native_w4a16"]
+        ),
+        key=lambda e: e[0],
+    )
 
 
 def render_header(registry_path: Path) -> str:
@@ -78,35 +175,173 @@ static inline bool voice_qnn_arch_supports_native_w4a16(uint16_t arch) {{
 """
 
 
+def _render_kotlin_from_data(data: dict[str, Any]) -> str:
+    w4_arches = _sorted_w4a16_arches(data)
+    w4_set_items = ", ".join(_kt_string(f"v{arch}") for arch, _ in w4_arches)
+
+    seed_blocks: list[str] = []
+    for entry in data["soc"]:
+        soc_id = entry.get("id")
+        vendor = entry.get("vendor")
+        marketing_name = entry.get("marketing_name")
+        model_tokens = entry.get("model_tokens")
+        soc_ids = entry.get("soc_ids")
+        target_tag = entry.get("target_tag")
+        hexagon_arch = entry.get("hexagon_arch")
+        status = entry.get("status")
+
+        if not isinstance(soc_id, str) or not soc_id:
+            raise ValueError(f"Invalid soc.id: {soc_id!r}")
+        if not isinstance(vendor, str) or not vendor:
+            raise ValueError(f"Invalid soc.vendor for {soc_id}: {vendor!r}")
+        if not isinstance(marketing_name, str) or not marketing_name:
+            raise ValueError(f"Invalid soc.marketing_name for {soc_id}: {marketing_name!r}")
+        if not isinstance(model_tokens, list) or not all(isinstance(t, str) and t for t in model_tokens):
+            raise ValueError(f"Invalid soc.model_tokens for {soc_id}: {model_tokens!r}")
+        if not isinstance(soc_ids, list) or not all(type(n) is int and n > 0 for n in soc_ids):
+            raise ValueError(f"Invalid soc.soc_ids for {soc_id}: {soc_ids!r}")
+        if not isinstance(target_tag, str) or not target_tag:
+            raise ValueError(f"Invalid soc.target_tag for {soc_id}: {target_tag!r}")
+        if type(hexagon_arch) is not int or hexagon_arch < 0:
+            raise ValueError(f"Invalid soc.hexagon_arch for {soc_id}: {hexagon_arch!r}")
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"Invalid soc.status for {soc_id}: {status!r}")
+
+        prefixes_expr = (
+            "listOf(" + ", ".join(_kt_string(tok) for tok in model_tokens) + ")"
+            if model_tokens
+            else "emptyList()"
+        )
+        soc_ids_expr = (
+            "listOf(" + ", ".join(str(n) for n in soc_ids) + ")"
+            if soc_ids
+            else "emptyList()"
+        )
+        arch_str = f"v{hexagon_arch}" if hexagon_arch > 0 else ""
+        chip_query_param = _chip_query_param(entry)
+
+        seed_blocks.append(
+            "\n".join(
+                [
+                    "    SocRegistrySeed(",
+                    f"        canonicalCode = {_kt_string(soc_id.upper())},",
+                    f"        vendor = {_kt_string(vendor)},",
+                    f"        modelPrefixes = {prefixes_expr},",
+                    f"        socIds = {soc_ids_expr},",
+                    f"        marketingName = {_kt_string(marketing_name)},",
+                    f"        targetTag = {_kt_string(target_tag)},",
+                    f"        hexagonArch = {_kt_string(arch_str)},",
+                    f"        supportTier = {_kt_string(status)},",
+                    f"        chipQueryParam = {_kt_string(chip_query_param)},",
+                    "    ),",
+                ]
+            )
+        )
+
+    seeds_body = "\n".join(seed_blocks)
+    return "\n".join(
+        [
+            "// AUTO-GENERATED from crates/voice-hal/soc_registry.toml. DO NOT EDIT BY HAND.",
+            "// Regenerate with: python3 scripts/gen_soc_arches_header.py --write",
+            "// Verify sync with: python3 scripts/gen_soc_arches_header.py --check",
+            "package io.bellbird.tts",
+            "",
+            f"internal val W4A16_HEXAGON_ARCHES: Set<String> = setOf({w4_set_items})",
+            "",
+            "internal data class SocRegistrySeed(",
+            "    val canonicalCode: String,",
+            "    val vendor: String,",
+            "    val modelPrefixes: List<String>,",
+            "    val socIds: List<Int>,",
+            "    val marketingName: String,",
+            "    val targetTag: String,",
+            "    val hexagonArch: String,",
+            "    val supportTier: String,",
+            "    val chipQueryParam: String,",
+            ")",
+            "",
+            "internal val SOC_REGISTRY_SEEDS: List<SocRegistrySeed> = listOf(",
+            seeds_body,
+            ")",
+            "",
+        ]
+    )
+
+
+def render_kotlin(registry_path: Path = REGISTRY_PATH) -> str:
+    return _render_kotlin_from_data(load_soc_registry(registry_path))
+
+
+def _render_dart_from_data(data: dict[str, Any]) -> str:
+    w4_arches = _sorted_w4a16_arches(data)
+    arch_items = ", ".join(_dart_string(f"v{arch}") for arch, _ in w4_arches)
+    tag_lines = "\n".join(f"  {_dart_string(tag)}," for _, tag in w4_arches)
+
+    return "\n".join(
+        [
+            "// AUTO-GENERATED from crates/voice-hal/soc_registry.toml. DO NOT EDIT BY HAND.",
+            "// Regenerate with: python3 scripts/gen_soc_arches_header.py --write",
+            "// Verify sync with: python3 scripts/gen_soc_arches_header.py --check",
+            "",
+            f"const Set<String> kW4a16HexagonArches = {{{arch_items}}};",
+            "",
+            "const Set<String> kW4a16TargetTags = {",
+            tag_lines,
+            "};",
+            "",
+        ]
+    )
+
+
+def render_dart(registry_path: Path = REGISTRY_PATH) -> str:
+    return _render_dart_from_data(load_soc_registry(registry_path))
+
+
+def rendered_outputs(registry_path: Path = REGISTRY_PATH) -> dict[Path, str]:
+    data = load_soc_registry(registry_path)
+    return {
+        HEADER_PATH: render_header(registry_path),
+        KOTLIN_GEN_PATH: _render_kotlin_from_data(data),
+        DART_GEN_PATH: _render_dart_from_data(data),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate/check voice_soc_arches.h from soc_registry.toml")
+    parser = argparse.ArgumentParser(
+        description="Generate/check C, Kotlin, and Dart SoC registry files from soc_registry.toml"
+    )
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--write", action="store_true", help="Write generated header to disk")
-    group.add_argument("--check", action="store_true", help="Verify header matches soc_registry.toml")
+    group.add_argument("--write", action="store_true", help="Write generated files to disk")
+    group.add_argument("--check", action="store_true", help="Verify generated files match soc_registry.toml")
     args = parser.parse_args(argv)
 
-    rendered = render_header(REGISTRY_PATH)
+    outputs = rendered_outputs(REGISTRY_PATH)
     if args.write:
-        HEADER_PATH.parent.mkdir(parents=True, exist_ok=True)
-        HEADER_PATH.write_text(rendered, encoding="utf-8")
-        print(f"[ok] wrote {HEADER_PATH.relative_to(REPO_ROOT)}")
+        for path, rendered in outputs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(rendered, encoding="utf-8")
+            print(f"[ok] wrote {path.relative_to(REPO_ROOT)}")
         return 0
 
-    if not HEADER_PATH.is_file():
-        print(f"[fail] missing {HEADER_PATH.relative_to(REPO_ROOT)}; run --write", file=sys.stderr)
-        return 1
+    stale = False
+    for path, rendered in outputs.items():
+        rel = path.relative_to(REPO_ROOT)
+        if not path.is_file():
+            print(f"[fail] missing {rel}; run --write", file=sys.stderr)
+            stale = True
+            continue
+        actual = path.read_text(encoding="utf-8")
+        if actual != rendered:
+            print(
+                f"[fail] {rel} is out of sync with {REGISTRY_PATH.relative_to(REPO_ROOT)}; "
+                "run: python3 scripts/gen_soc_arches_header.py --write",
+                file=sys.stderr,
+            )
+            stale = True
+            continue
+        print(f"[ok] {rel} is in sync with soc_registry.toml")
 
-    actual = HEADER_PATH.read_text(encoding="utf-8")
-    if actual != rendered:
-        print(
-            f"[fail] {HEADER_PATH.relative_to(REPO_ROOT)} is out of sync with "
-            f"{REGISTRY_PATH.relative_to(REPO_ROOT)}; run: python3 scripts/gen_soc_arches_header.py --write",
-            file=sys.stderr,
-        )
-        return 1
-
-    print(f"[ok] {HEADER_PATH.relative_to(REPO_ROOT)} is in sync with soc_registry.toml")
-    return 0
+    return 1 if stale else 0
 
 
 if __name__ == "__main__":

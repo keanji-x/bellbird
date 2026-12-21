@@ -7,11 +7,21 @@ abstract final class RoleLimits {
   static const int maxCustomRoles = 24;
 }
 
-/// Normalizes a role prompt by stripping delimiter/control characters and
-/// collapsing runs of whitespace to single spaces.
-String sanitizeRolePrompt(String raw) => raw
-    .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
-    .trim();
+/// Normalizes a role prompt by stripping delimiter/control characters,
+/// collapsing runs of whitespace to single spaces, and truncating to
+/// [RoleLimits.maxPromptChars] Unicode code points (matching Rust
+/// `sanitize_control_prompt` and Kotlin `sanitizeControlPrompt`).
+String sanitizeRolePrompt(String raw) {
+  final normalized = raw
+      .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
+      .trim();
+  if (normalized.length <= RoleLimits.maxPromptChars) {
+    return normalized;
+  }
+  return String.fromCharCodes(
+    normalized.runes.take(RoleLimits.maxPromptChars),
+  ).trimRight();
+}
 
 /// Closed domain model representing the acoustic backing of a saved or built-in
 /// role (1:1 conceptual mirror of Kotlin `RoleBacking` in `RoleModels.kt`).
