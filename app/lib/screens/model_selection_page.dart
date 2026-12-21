@@ -83,6 +83,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     if (!identical(widget.bridge, oldWidget.bridge)) {
       _controller.updateBridge(widget.bridge);
     }
+    if (widget.onboarding != oldWidget.onboarding) {
+      _controller.updateWidgetConfig(onboarding: widget.onboarding);
+    }
     _controller.updateOnModelReady(widget.onModelReady);
     if (widget.guide != oldWidget.guide) {
       _controller.updateGuide(widget.guide);

@@ -58,14 +58,14 @@ enum BenchmarkSwitchOutcome {
 /// execution.
 class BenchmarkController extends ChangeNotifier {
   BenchmarkController({
-    required this.bridge,
-    required this.guide,
+    required this._bridge,
+    required this._guide,
     required this._engineStatus,
     this.initialModelName,
     this.initialModelSourceKey,
     this.initialRecord,
     this.initialTargetLocalFileStamp,
-    this.onModelChanged,
+    this._onModelChanged,
   }) : _record = initialRecord {
     _selectedModelName = (initialModelName ??
             initialRecord?.modelName ??
@@ -91,13 +91,17 @@ class BenchmarkController extends ChangeNotifier {
     _options = _buildOptions(const []);
   }
 
-  final VoicePlatformBridge bridge;
-  final DeviceModelGuideInfo guide;
+  VoicePlatformBridge _bridge;
+  DeviceModelGuideInfo _guide;
   final String? initialModelName;
   final String? initialModelSourceKey;
   final ModelBenchmarkRecord? initialRecord;
   final String? initialTargetLocalFileStamp;
-  final Future<void> Function()? onModelChanged;
+  Future<void> Function()? _onModelChanged;
+
+  VoicePlatformBridge get bridge => _bridge;
+  DeviceModelGuideInfo get guide => _guide;
+  Future<void> Function()? get onModelChanged => _onModelChanged;
 
   EngineStatus _engineStatus;
   ModelBenchmarkRecord? _record;
@@ -110,7 +114,28 @@ class BenchmarkController extends ChangeNotifier {
   bool _running = false;
   bool _switching = false;
   String? _errorCode;
+  int _hydrateGen = 0;
   bool _disposed = false;
+
+  /// Syncs updated widget parameters (`bridge`, `guide`, `onModelChanged`) from
+  /// `didUpdateWidget` so reused page states never keep stale instances.
+  void updateWidgetConfig({
+    required VoicePlatformBridge bridge,
+    required DeviceModelGuideInfo guide,
+    required Future<void> Function()? onModelChanged,
+  }) {
+    final bridgeChanged = !identical(bridge, _bridge);
+    final guideChanged = guide != _guide;
+    _bridge = bridge;
+    _guide = guide;
+    _onModelChanged = onModelChanged;
+    if (bridgeChanged) {
+      unawaited(hydrateModelsAndBenchmarks());
+    }
+    if (bridgeChanged || guideChanged) {
+      _notify();
+    }
+  }
 
   EngineStatus get engineStatus => _engineStatus;
   ModelBenchmarkRecord? get record => _record;
@@ -289,18 +314,9 @@ class BenchmarkController extends ChangeNotifier {
       extraCandidateIds: matchingIds,
     );
     for (final entry in catalog.models) {
-      if (!entry.capabilities.contains(ModelCapability.musicGeneration)) {
-        continue;
-      }
-      final targetFileNames = entry.targets.values.map((t) => t.fileName);
-      for (final candidate in candidateIds) {
-        if (matchesCatalogEntryIdOrTarget(
-          candidateId: candidate,
-          entryId: entry.id,
-          targetFileNames: targetFileNames,
-        )) {
-          return true;
-        }
+      if (candidateIds.contains(entry.id) &&
+          entry.capabilities.contains(ModelCapability.musicGeneration)) {
+        return true;
       }
     }
     return false;
@@ -355,11 +371,12 @@ class BenchmarkController extends ChangeNotifier {
   }
 
   Future<void> hydrateModelsAndBenchmarks() async {
+    final gen = ++_hydrateGen;
     final (local, saved) = await (
       bridge.listInstalledLocalModels(),
       bridge.getModelBenchmarks(),
     ).wait;
-    if (_disposed) return;
+    if (_disposed || gen != _hydrateGen) return;
     final merged = <String, ModelBenchmarkRecord>{
       ...saved,
       ..._savedBenchmarks,

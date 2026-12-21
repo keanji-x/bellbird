@@ -76,7 +76,7 @@ class ModelSelectionController extends ChangeNotifier {
     required this._bridge,
     required this._guide,
     required this._engineStatus,
-    required this.onboarding,
+    required this._onboarding,
     this._onModelReady,
     this.onFeedback,
   }) {
@@ -123,22 +123,40 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   VoicePlatformBridge _bridge;
-  final bool onboarding;
+  bool _onboarding;
   Future<void> Function()? _onModelReady;
   final void Function(ModelFeedback feedback)? onFeedback;
 
   VoicePlatformBridge get bridge => _bridge;
+  bool get onboarding => _onboarding;
   Future<void> Function()? get onModelReady => _onModelReady;
 
   /// Updates the active platform bridge when the parent widget rebuilds with a
-  /// new instance (mirroring `widget.bridge` access in `State`).
+  /// new instance, isolating any in-flight download session and sequence
+  /// numbers from the previous bridge.
   void updateBridge(VoicePlatformBridge nextBridge) {
     if (identical(nextBridge, _bridge)) return;
+    final wasSubscribed = _downloadSub != null;
     _bridge = nextBridge;
-    if (_downloadSub != null && !_disposed) {
-      _downloadSub?.cancel();
+    _downloadSessionGen++;
+    _lastSeenDownloadSeq = 0;
+    _clearDownloadUiState();
+    _downloadSub?.cancel();
+    _downloadSub = null;
+    if (wasSubscribed && !_disposed) {
       _downloadSub = _bridge.modelDownloadEvents.listen(_onDownloadEvent);
+      unawaited(_syncActiveDownload());
     }
+    _notify();
+  }
+
+  /// Syncs `widget.onboarding` from `didUpdateWidget` so reused page states
+  /// keep catalog filtering and acquire controls consistent.
+  void updateWidgetConfig({required bool onboarding}) {
+    if (onboarding == _onboarding) return;
+    _onboarding = onboarding;
+    _syncSelectionWithVisibleCatalog();
+    _notify();
   }
 
   /// Updates the `onModelReady` callback when the parent widget rebuilds.

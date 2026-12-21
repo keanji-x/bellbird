@@ -64,6 +64,20 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
   }
 
   @override
+  void didUpdateWidget(covariant BenchmarkPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.bridge, oldWidget.bridge) ||
+        widget.guide != oldWidget.guide ||
+        widget.onModelChanged != oldWidget.onModelChanged) {
+      _controller.updateWidgetConfig(
+        bridge: widget.bridge,
+        guide: widget.guide,
+        onModelChanged: widget.onModelChanged,
+      );
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();
