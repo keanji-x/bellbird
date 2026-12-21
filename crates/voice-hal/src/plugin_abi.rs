@@ -876,11 +876,12 @@ impl AccelSubgraphHandle {
         inputs: &[TensorIn<'_>],
         outputs: &mut [TensorOut<'_>],
     ) -> Result<(), String> {
-        let (raw_in, raw_out) = build_checked_raw_descriptors(params, inputs, outputs)?;
-        // Safety: `raw_in` and `raw_out` borrow exclusively from `inputs` and `outputs`, whose
-        // NUL-terminated `CStr` names and exact-length slices remain live and non-aliasing for
-        // the entire synchronous `voice_accel_run_v3` call.
-        unsafe { self.run_raw(params, &raw_in, &raw_out) }
+        with_checked_raw_descriptors(params, inputs, outputs, |raw_in, raw_out| {
+            // Safety: `raw_in` and `raw_out` were validated by `with_checked_raw_descriptors`
+            // and borrow exclusively from `inputs` and `outputs`, whose NUL-terminated `CStr`
+            // names and exact-length slices remain live and non-aliasing for this synchronous call.
+            unsafe { self.run_checked_raw(params, raw_in, raw_out) }
+        })
     }
 
     /// Execute the static subgraph synchronously with raw C-ABI tensor descriptors.
@@ -898,6 +899,15 @@ impl AccelSubgraphHandle {
         outputs: &[AccelTensorOut],
     ) -> Result<(), String> {
         validate_run_descriptors(params, inputs, outputs)?;
+        self.run_checked_raw(params, inputs, outputs)
+    }
+
+    unsafe fn run_checked_raw(
+        &self,
+        params: &AccelRunParams,
+        inputs: &[AccelTensorIn],
+        outputs: &[AccelTensorOut],
+    ) -> Result<(), String> {
         let _guard = self
             .run_lock
             .lock()
@@ -949,11 +959,72 @@ fn validate_run_params(params: &AccelRunParams) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn build_checked_raw_descriptors(
+const MAX_STACK_TENSORS: usize = 16;
+
+const EMPTY_RAW_IN: AccelTensorIn = AccelTensorIn {
+    name: std::ptr::null(),
+    data: std::ptr::null(),
+    rank: 0,
+    dims: [0; 4],
+};
+
+const EMPTY_RAW_OUT: AccelTensorOut = AccelTensorOut {
+    name: std::ptr::null(),
+    data: std::ptr::null_mut(),
+    rank: 0,
+    dims: [0; 4],
+};
+
+fn check_tensor_in(idx: usize, t: &TensorIn<'_>) -> Result<AccelTensorIn, String> {
+    if t.name.to_bytes().is_empty() {
+        return Err(format!("input tensor [{idx}] has empty name"));
+    }
+    if t.rank == 0 || t.rank > 4 {
+        return Err(format!("input tensor [{idx}] has invalid rank {}", t.rank));
+    }
+    let elems = checked_tensor_elems(t.rank, &t.dims)?;
+    if t.data.len() != elems {
+        return Err(format!(
+            "input tensor [{idx}] slice len {} != shape product {elems}",
+            t.data.len()
+        ));
+    }
+    Ok(AccelTensorIn {
+        name: t.name.as_ptr(),
+        data: t.data.as_ptr(),
+        rank: t.rank,
+        dims: t.dims,
+    })
+}
+
+fn check_tensor_out(idx: usize, t: &mut TensorOut<'_>) -> Result<AccelTensorOut, String> {
+    if t.name.to_bytes().is_empty() {
+        return Err(format!("output tensor [{idx}] has empty name"));
+    }
+    if t.rank == 0 || t.rank > 4 {
+        return Err(format!("output tensor [{idx}] has invalid rank {}", t.rank));
+    }
+    let elems = checked_tensor_elems(t.rank, &t.dims)?;
+    if t.data.len() != elems {
+        return Err(format!(
+            "output tensor [{idx}] slice len {} != shape product {elems}",
+            t.data.len()
+        ));
+    }
+    Ok(AccelTensorOut {
+        name: t.name.as_ptr(),
+        data: t.data.as_mut_ptr(),
+        rank: t.rank,
+        dims: t.dims,
+    })
+}
+
+pub(crate) fn with_checked_raw_descriptors<R>(
     params: &AccelRunParams,
     inputs: &[TensorIn<'_>],
     outputs: &mut [TensorOut<'_>],
-) -> Result<(Vec<AccelTensorIn>, Vec<AccelTensorOut>), String> {
+    f: impl FnOnce(&[AccelTensorIn], &[AccelTensorOut]) -> Result<R, String>,
+) -> Result<R, String> {
     validate_run_params(params)?;
     if inputs.is_empty() {
         return Err("voice_accel_run_v3 requires at least one input tensor".to_string());
@@ -961,67 +1032,63 @@ pub(crate) fn build_checked_raw_descriptors(
     if outputs.is_empty() {
         return Err("voice_accel_run_v3 requires at least one output tensor".to_string());
     }
+    if inputs.len() <= MAX_STACK_TENSORS && outputs.len() <= MAX_STACK_TENSORS {
+        let mut raw_in = [EMPTY_RAW_IN; MAX_STACK_TENSORS];
+        let mut in_names: [&[u8]; MAX_STACK_TENSORS] = [&[]; MAX_STACK_TENSORS];
+        for (idx, t) in inputs.iter().enumerate() {
+            let desc = check_tensor_in(idx, t)?;
+            let name_bytes = t.name.to_bytes();
+            if in_names[..idx].contains(&name_bytes) {
+                return Err(format!(
+                    "duplicate input tensor name `{}`",
+                    t.name.to_string_lossy()
+                ));
+            }
+            in_names[idx] = name_bytes;
+            raw_in[idx] = desc;
+        }
+        let mut raw_out = [EMPTY_RAW_OUT; MAX_STACK_TENSORS];
+        let mut out_names: [&[u8]; MAX_STACK_TENSORS] = [&[]; MAX_STACK_TENSORS];
+        for (idx, t) in outputs.iter_mut().enumerate() {
+            let desc = check_tensor_out(idx, t)?;
+            let name_bytes = t.name.to_bytes();
+            if out_names[..idx].contains(&name_bytes) {
+                return Err(format!(
+                    "duplicate output tensor name `{}`",
+                    t.name.to_string_lossy()
+                ));
+            }
+            out_names[idx] = name_bytes;
+            raw_out[idx] = desc;
+        }
+        return f(&raw_in[..inputs.len()], &raw_out[..outputs.len()]);
+    }
+
     let mut in_names = HashSet::with_capacity(inputs.len());
     let mut raw_in = Vec::with_capacity(inputs.len());
     for (idx, t) in inputs.iter().enumerate() {
-        let name_bytes = t.name.to_bytes();
-        if name_bytes.is_empty() {
-            return Err(format!("input tensor [{idx}] has empty name"));
-        }
-        if !in_names.insert(name_bytes) {
+        let desc = check_tensor_in(idx, t)?;
+        if !in_names.insert(t.name.to_bytes()) {
             return Err(format!(
                 "duplicate input tensor name `{}`",
                 t.name.to_string_lossy()
             ));
         }
-        if t.rank == 0 || t.rank > 4 {
-            return Err(format!("input tensor [{idx}] has invalid rank {}", t.rank));
-        }
-        let elems = checked_tensor_elems(t.rank, &t.dims)?;
-        if t.data.len() != elems {
-            return Err(format!(
-                "input tensor [{idx}] slice len {} != shape product {elems}",
-                t.data.len()
-            ));
-        }
-        raw_in.push(AccelTensorIn {
-            name: t.name.as_ptr(),
-            data: t.data.as_ptr(),
-            rank: t.rank,
-            dims: t.dims,
-        });
+        raw_in.push(desc);
     }
     let mut out_names = HashSet::with_capacity(outputs.len());
     let mut raw_out = Vec::with_capacity(outputs.len());
     for (idx, t) in outputs.iter_mut().enumerate() {
-        let name_bytes = t.name.to_bytes();
-        if name_bytes.is_empty() {
-            return Err(format!("output tensor [{idx}] has empty name"));
-        }
-        if !out_names.insert(name_bytes) {
+        let desc = check_tensor_out(idx, t)?;
+        if !out_names.insert(t.name.to_bytes()) {
             return Err(format!(
                 "duplicate output tensor name `{}`",
                 t.name.to_string_lossy()
             ));
         }
-        if t.rank == 0 || t.rank > 4 {
-            return Err(format!("output tensor [{idx}] has invalid rank {}", t.rank));
-        }
-        let elems = checked_tensor_elems(t.rank, &t.dims)?;
-        if t.data.len() != elems {
-            return Err(format!(
-                "output tensor [{idx}] slice len {} != shape product {elems}",
-                t.data.len()
-            ));
-        }
-        raw_out.push(AccelTensorOut {
-            name: t.name.as_ptr(),
-            data: t.data.as_mut_ptr(),
-            rank: t.rank,
-            dims: t.dims,
-        });
+        raw_out.push(desc);
     }
-    Ok((raw_in, raw_out))
+    f(&raw_in, &raw_out)
 }
 
 pub(crate) fn validate_run_descriptors(
@@ -1445,13 +1512,14 @@ mod tests {
         // Duplicate input tensor name rejected in safe wrapper
         let in_data = [1.0f32; 4];
         let mut out_data = [0.0f32; 4];
-        let dup_err = build_checked_raw_descriptors(
+        let dup_err = with_checked_raw_descriptors(
             &good_params,
             &[
                 TensorIn::new(&cname, &in_data, 2, [1, 4, 0, 0]),
                 TensorIn::new(&cname, &in_data, 2, [1, 4, 0, 0]),
             ],
             &mut [TensorOut::new(&cname, &mut out_data, 2, [1, 4, 0, 0])],
+            |_, _| Ok(()),
         )
         .unwrap_err();
         assert!(dup_err.contains("duplicate input tensor name"));
@@ -1552,31 +1620,142 @@ mod tests {
         let in_data = [1.0f32; 4];
         let mut out_data = [0.0f32; 4];
 
-        let ok = build_checked_raw_descriptors(
+        let ok = with_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
             &mut [TensorOut::new(&name_out, &mut out_data, 2, [1, 4, 0, 0])],
+            |ri, ro| Ok((ri.len(), ro.len())),
         );
-        assert!(ok.is_ok());
+        assert_eq!(ok.unwrap(), (1, 1));
 
-        let bad_in = build_checked_raw_descriptors(
+        let bad_in = with_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data[..3], 2, [1, 4, 0, 0])],
             &mut [TensorOut::new(&name_out, &mut out_data, 2, [1, 4, 0, 0])],
+            |_, _| Ok(()),
         );
         assert!(bad_in
             .unwrap_err()
             .contains("slice len 3 != shape product 4"));
 
         let mut short_out = [0.0f32; 2];
-        let bad_out = build_checked_raw_descriptors(
+        let bad_out = with_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
             &mut [TensorOut::new(&name_out, &mut short_out, 2, [1, 4, 0, 0])],
+            |_, _| Ok(()),
         );
         assert!(bad_out
             .unwrap_err()
             .contains("slice len 2 != shape product 4"));
+    }
+
+    #[test]
+    fn checked_descriptors_handle_stack_and_heap_paths_and_reject_dups() {
+        let params = AccelRunParams::new(1, AccelPerfHint::Balanced);
+        let in_buf = [1.0f32; 2];
+        let in_names: Vec<CString> = (0..17)
+            .map(|i| CString::new(format!("in_{i}")).unwrap())
+            .collect();
+        let out_names: Vec<CString> = (0..17)
+            .map(|i| CString::new(format!("out_{i}")).unwrap())
+            .collect();
+        let mut out_bufs: Vec<[f32; 2]> = vec![[0.0f32; 2]; 17];
+
+        // Boundary 16 inputs / 16 outputs executes on the stack path.
+        let ins16: Vec<TensorIn<'_>> = in_names[..16]
+            .iter()
+            .map(|n| TensorIn::new(n, &in_buf, 1, [2, 0, 0, 0]))
+            .collect();
+        let mut outs16: Vec<TensorOut<'_>> = out_names[..16]
+            .iter()
+            .zip(out_bufs[..16].iter_mut())
+            .map(|(n, b)| TensorOut::new(n, b, 1, [2, 0, 0, 0]))
+            .collect();
+        let (in_len, out_len) = with_checked_raw_descriptors(
+            &params,
+            &ins16,
+            &mut outs16,
+            |ri, ro| {
+                assert_eq!(ri[0].data, in_buf.as_ptr());
+                assert_eq!(ri[15].name, in_names[15].as_ptr());
+                assert_eq!(ro[15].name, out_names[15].as_ptr());
+                Ok((ri.len(), ro.len()))
+            },
+        )
+        .unwrap();
+        assert_eq!((in_len, out_len), (16, 16));
+
+        // Duplicate output name on stack path is rejected.
+        let mut dup_outs16: Vec<TensorOut<'_>> = out_bufs[..2]
+            .iter_mut()
+            .map(|b| TensorOut::new(&out_names[0], b, 1, [2, 0, 0, 0]))
+            .collect();
+        let err = with_checked_raw_descriptors(
+            &params,
+            &ins16[..1],
+            &mut dup_outs16,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate output tensor name"), "got: {err}");
+
+        // 17 inputs falls back to heap path.
+        let ins17: Vec<TensorIn<'_>> = in_names
+            .iter()
+            .map(|n| TensorIn::new(n, &in_buf, 1, [2, 0, 0, 0]))
+            .collect();
+        let mut outs1: Vec<TensorOut<'_>> = out_bufs[..1]
+            .iter_mut()
+            .map(|b| TensorOut::new(&out_names[0], b, 1, [2, 0, 0, 0]))
+            .collect();
+        let res = with_checked_raw_descriptors(&params, &ins17, &mut outs1, |ri, ro| {
+            Ok((ri.len(), ro.len()))
+        })
+        .unwrap();
+        assert_eq!(res, (17, 1));
+
+        // 17 outputs falls back to heap path.
+        let mut outs17: Vec<TensorOut<'_>> = out_names
+            .iter()
+            .zip(out_bufs.iter_mut())
+            .map(|(n, b)| TensorOut::new(n, b, 1, [2, 0, 0, 0]))
+            .collect();
+        let res = with_checked_raw_descriptors(&params, &ins16[..1], &mut outs17, |ri, ro| {
+            Ok((ri.len(), ro.len()))
+        })
+        .unwrap();
+        assert_eq!(res, (1, 17));
+
+        // Duplicate input and output names on heap path are rejected.
+        let mut dup_ins17 = ins17.clone();
+        dup_ins17[16] = TensorIn::new(&in_names[0], &in_buf, 1, [2, 0, 0, 0]);
+        let err = with_checked_raw_descriptors(
+            &params,
+            &dup_ins17,
+            &mut outs17[..1],
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate input tensor name"), "got: {err}");
+
+        let mut dup_outs17: Vec<TensorOut<'_>> = out_names
+            .iter()
+            .enumerate()
+            .zip(out_bufs.iter_mut())
+            .map(|((i, n), b)| {
+                let name = if i == 16 { &out_names[0] } else { n };
+                TensorOut::new(name, b, 1, [2, 0, 0, 0])
+            })
+            .collect();
+        let err = with_checked_raw_descriptors(
+            &params,
+            &ins16[..1],
+            &mut dup_outs17,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate output tensor name"), "got: {err}");
     }
 
     #[test]

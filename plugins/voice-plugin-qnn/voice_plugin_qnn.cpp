@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -1194,6 +1195,11 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
         !valid(in[1], "positions", 4) || !valid(out[0], "x_out", 4 * H) ||
         (h->kv.has_rope && (!valid(in[2], "cos_t", 4 * D) || !valid(in[3], "sin_t", 4 * D))))
         return VOICE_ACCEL_ERR_INVALID;
+    if (!all_finite(in[0].data, 4 * H))
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 non-finite x_in");
+    if (h->kv.has_rope &&
+        (!all_finite(in[2].data, 4 * D) || !all_finite(in[3].data, 4 * D)))
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 non-finite RoPE cos_t/sin_t");
     for (size_t i = 0; i < 4; ++i) {
         const float pos = in[1].data[i];
         if (pos != -1 && (pos != b.positions[i] || b.positions[i] >= S || b.positions[i] == 0))
@@ -1209,13 +1215,23 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
         std::copy_n(in[2].data, 4 * D, b.lm_cos_buf.data());
         std::copy_n(in[3].data, 4 * D, b.lm_sin_buf.data());
     }
-    const Ort::RunOptions& run_opts =
-        select_run_opts(h, b.last_perf_hint, params->perf_hint);
-    b.session->Run(run_opts, b.lm_in_names.data(),
-                   b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
-                   b.lm_out_tensors.data(), b.lm_out_names.size());
-    b.last_perf_hint = params->perf_hint;
-    if (!all_finite(b.lm_x_out_buf.data(), 4 * H)) return VOICE_ACCEL_ERR_RUNTIME;
+    try {
+        const Ort::RunOptions& run_opts =
+            select_run_opts(h, b.last_perf_hint, params->perf_hint);
+        b.session->Run(run_opts, b.lm_in_names.data(),
+                       b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
+                       b.lm_out_tensors.data(), b.lm_out_names.size());
+        b.last_perf_hint = params->perf_hint;
+    } catch (const std::exception& e) {
+        b.positions.fill(0);
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
+    } catch (...) {
+        b.positions.fill(0);
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LM B4 exception");
+    }
+    if (!all_finite(b.lm_x_out_buf.data(), 4 * H))
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "LM B4 non-finite x_out");
     for (size_t i = 0; i < 4; ++i) {
         if (in[1].data[i] == -1) continue;
         const size_t pos = b.positions[i]++;
@@ -1573,7 +1589,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache_v3(
         }
 
         const uint32_t clamped_opt = (opt_level == 0u) ? 3u : std::min<uint32_t>(opt_level, 3u);
-        tmp_path = dst + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".onnx";
+        static std::atomic<uint64_t> s_prepare_tmp_seq{0};
+        const uint64_t tmp_seq = s_prepare_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        tmp_path = dst + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
+                   std::to_string(tmp_seq) + ".onnx";
         ::unlink(tmp_path.c_str());
 
         Ort::SessionOptions opts;

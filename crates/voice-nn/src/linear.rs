@@ -17,7 +17,7 @@ impl<'a> LinearWeight<'a> {
     #[inline]
     pub fn n(&self) -> usize {
         match self {
-            Self::Q4(v) => v.n,
+            Self::Q4(v) => v.n(),
             Self::Q8(v) => v.n,
         }
     }
@@ -25,7 +25,7 @@ impl<'a> LinearWeight<'a> {
     #[inline]
     pub fn k(&self) -> usize {
         match self {
-            Self::Q4(v) => v.k,
+            Self::Q4(v) => v.k(),
             Self::Q8(v) => v.k,
         }
     }

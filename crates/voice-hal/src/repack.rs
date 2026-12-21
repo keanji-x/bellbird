@@ -3,14 +3,13 @@
 //! Architecture:
 //! - `.qtts` ships ONE canonical device-independent weight layout (`Q4_0_G32`).
 //! - On first launch on a device (e.g. Xiaomi 15 SM8750 `arm_i8mm` or SM8850 `arm_sme2`),
-//!   `RepackCache::open_or_build` checks `<cache_dir>/<fingerprint>_<isa>_v2.repack`.
+//!   `RepackCache::open_or_build` checks `<cache_dir>/<fingerprint>_<isa>_v3.repack`.
 //! - Cache hit: checks the source content, runtime layout and portable headers before reuse.
 //! - Cache miss: repacks all `Q4_0_G32` tensors using the device's optimal KleidiAI packer
 //!   into a unique temporary file, syncs, validates and atomically renames it.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hasher};
 #[cfg(not(unix))]
 use std::io::Write;
 #[cfg(unix)]
@@ -25,13 +24,13 @@ use std::sync::Mutex;
 use memmap2::Mmap;
 
 use crate::kleidiai::{
-    query_q4_layout, repack_q4_g32_into, validate_q4_data, KaiLayoutInfo, RepackedQ4View,
+    query_q4_layout, repack_q4_g32_into, KaiLayoutInfo, RepackedQ4View,
 };
 use crate::quant::CanonicalQ4G32;
 use crate::topology::IsaTier;
 
-pub const REPACK_MAGIC: &[u8; 8] = b"QRPK0002";
-pub const REPACK_SCHEMA_VERSION: u32 = 2;
+pub const REPACK_MAGIC: &[u8; 8] = b"QRPK0003";
+pub const REPACK_SCHEMA_VERSION: u32 = 3;
 const REPACK_HEADER_BYTES: usize = 64;
 
 /// Descriptor of a canonical `Q4_0_G32` tensor to be repacked into `.repack`.
@@ -120,14 +119,11 @@ impl RepackCache {
     pub fn get(&self, name: &str) -> Option<RepackedQ4View<'_>> {
         let e = self.entries.get(name)?;
         let slice = self.mmap.get(e.data_offset..e.data_offset + e.data_len)?;
-        Some(RepackedQ4View {
-            isa: self.isa,
-            n: e.n,
-            k: e.k,
-            bl: e.bl,
-            layout: e.layout,
-            data: slice,
-        })
+        // Safety invariant: every entry's layout, offset, alignment, and portable header were
+        // validated when `self.mmap` was opened.
+        Some(RepackedQ4View::from_validated_parts(
+            self.isa, e.n, e.k, e.bl, e.layout, slice,
+        ))
     }
 
     fn build_and_open<'a>(
@@ -199,11 +195,11 @@ impl RepackCache {
             index_buf.extend_from_slice(&(*data_len as u64).to_le_bytes());
             // Legacy QTTS fingerprints covered only metadata. Include a bounded O(1)-per-tensor
             // content sample (full payload when <= 12 KiB; head+mid+tail 4 KiB windows otherwise)
-            // plus optional bias so warm cache hits stay < 2ms on 610 MB models while rejecting
-            // swapped legacy weights!
-            let mut digest = DefaultHasher::new();
+            // plus optional bias using deterministic FNV-1a-64 so warm cache hits stay < 2ms on
+            // 610 MB models across rustc upgrades while rejecting swapped legacy weights.
+            let mut digest = Fnv1a64::new();
             let payload = src.canonical_payload;
-            digest.write_usize(payload.len());
+            digest.write_u64_le(payload.len() as u64);
             const SAMPLE_WIN: usize = 4096;
             if payload.len() <= SAMPLE_WIN * 3 {
                 digest.write(payload);
@@ -216,7 +212,7 @@ impl RepackCache {
             digest.write_u8(src.bias_opt.is_some() as u8);
             if let Some(bias) = src.bias_opt {
                 for b in bias {
-                    digest.write_u32(b.to_bits());
+                    digest.write_u32_le(b.to_bits());
                 }
             }
             index_buf.extend_from_slice(&digest.finish().to_le_bytes());
@@ -254,15 +250,13 @@ impl RepackCache {
                 return Err("repack header or index mismatch".into());
             }
             for &(src, layout, offset, len) in &entries_meta {
-                validate_q4_data(
-                    RepackedQ4View {
-                        isa,
-                        n: src.n,
-                        k: src.k,
-                        bl: src.group_size,
-                        layout,
-                        data: &mmap[offset..offset + len],
-                    },
+                RepackedQ4View::try_from_layout(
+                    isa,
+                    src.n,
+                    src.k,
+                    src.group_size,
+                    layout,
+                    &mmap[offset..offset + len],
                     Some(src.bias_opt.is_some()),
                 )?;
             }
@@ -526,13 +520,44 @@ fn create_temp(path: &Path) -> Result<(TempPath, File), String> {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
     }
-    h
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write(&[v]);
+    }
+
+    fn write_u32_le(&mut self, v: u32) {
+        self.write(&v.to_le_bytes());
+    }
+
+    fn write_u64_le(&mut self, v: u64) {
+        self.write(&v.to_le_bytes());
+    }
+
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write(bytes);
+    h.finish()
 }
 
 fn hex_16(bytes: &[u8; 16]) -> String {
@@ -672,7 +697,7 @@ mod tests {
         for (name, n, k) in &specs {
             let v1 = cache1.get(name).expect("tensor in cache1");
             let v2 = cache2.get(name).expect("tensor in cache2");
-            assert_eq!(v1.data, v2.data);
+            assert_eq!(v1.data(), v2.data());
             let lhs = vec![0.15f32; *k];
             let mut out = vec![0.0f32; *n];
             backend.matmul_q4_g32(&pool, &arena, 1, &lhs, v1, &mut out);
@@ -730,7 +755,7 @@ mod tests {
         changed[64] ^= 1;
         let second = open(&changed);
         assert!(!second.was_cache_hit());
-        assert_ne!(first.get("q").unwrap().data, second.get("q").unwrap().data);
+        assert_ne!(first.get("q").unwrap().data(), second.get("q").unwrap().data());
         assert!(
             RepackCache::open_or_build(&dir, [7; 16], IsaTier::Scalar, &[source(&[])]).is_err()
         );
@@ -762,7 +787,7 @@ mod tests {
                         &[source(&[0; 96])],
                     )
                     .unwrap();
-                    assert_eq!(cache.get("q").unwrap().n, 2);
+                    assert_eq!(cache.get("q").unwrap().n(), 2);
                     if !cache.was_cache_hit() {
                         builds.fetch_add(1, Ordering::Relaxed);
                     }
@@ -773,6 +798,86 @@ mod tests {
         assert!(!fs::read_dir(&dir)
             .unwrap()
             .any(|e| e.unwrap().path().extension().unwrap() == "tmp"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn index_entry_digest_is_deterministic_fnv1a64_and_rebuilds_from_v2() {
+        let dir =
+            std::env::temp_dir().join(format!("voice_repack_v3_digest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fp = [0x42u8; 16];
+        let payload = CanonicalQ4G32::quantize_from_f32(&[0.5; 64], 2, 32, 32).to_payload_bytes();
+        let bias = [0.25f32, -0.75f32];
+        let src = CanonicalQ4Source {
+            name: "w",
+            n: 2,
+            k: 32,
+            group_size: 32,
+            canonical_payload: &payload,
+            bias_opt: Some(&bias),
+        };
+
+        // Build v3 cache and verify the trailing 8-byte entry digest matches direct FNV-1a-64.
+        let built = RepackCache::open_or_build(&dir, fp, IsaTier::Scalar, &[src]).unwrap();
+        assert!(!built.was_cache_hit());
+        assert!(built.path().ends_with(format!(
+            "{}_scalar_v3.repack",
+            hex_16(&fp)
+        )));
+
+        let cache_path = built.path().to_owned();
+        let bytes = fs::read(&cache_path).unwrap();
+        assert_eq!(&bytes[0..8], REPACK_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            REPACK_SCHEMA_VERSION
+        );
+        let idx_off = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        let idx_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let recorded_digest =
+            u64::from_le_bytes(bytes[idx_off + idx_len - 8..idx_off + idx_len].try_into().unwrap());
+
+        let mut expected_input = Vec::new();
+        expected_input.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        expected_input.extend_from_slice(&payload);
+        expected_input.push(1u8);
+        for b in bias {
+            expected_input.extend_from_slice(&b.to_bits().to_le_bytes());
+        }
+        assert_eq!(recorded_digest, fnv1a_64(&expected_input));
+
+        // Reopen hits cleanly; drop active mmaps before rewriting the underlying file.
+        let hit = RepackCache::open_or_build(&dir, fp, IsaTier::Scalar, &[CanonicalQ4Source {
+            name: "w",
+            n: 2,
+            k: 32,
+            group_size: 32,
+            canonical_payload: &payload,
+            bias_opt: Some(&bias),
+        }])
+        .unwrap();
+        assert!(hit.was_cache_hit());
+        drop(hit);
+        drop(built);
+
+        let mut stale_v2 = bytes;
+        stale_v2[0..8].copy_from_slice(b"QRPK0002");
+        stale_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&cache_path, stale_v2).unwrap();
+
+        let rebuilt = RepackCache::open_or_build(&dir, fp, IsaTier::Scalar, &[CanonicalQ4Source {
+            name: "w",
+            n: 2,
+            k: 32,
+            group_size: 32,
+            canonical_payload: &payload,
+            bias_opt: Some(&bias),
+        }])
+        .unwrap();
+        assert!(!rebuilt.was_cache_hit());
+        assert_eq!(&fs::read(rebuilt.path()).unwrap()[0..8], REPACK_MAGIC);
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1134,9 +1134,9 @@ pub fn probe_isa_features() -> IsaFeatures {
     ))]
     {
         IsaFeatures {
-            arm_fp16: cfg!(target_feature = "fp16"),
-            arm_dotprod: cfg!(target_feature = "dotprod"),
-            arm_i8mm: cfg!(target_feature = "i8mm"),
+            arm_fp16: std::arch::is_aarch64_feature_detected!("fp16"),
+            arm_dotprod: std::arch::is_aarch64_feature_detected!("dotprod"),
+            arm_i8mm: std::arch::is_aarch64_feature_detected!("i8mm"),
             ..Default::default()
         }
     }

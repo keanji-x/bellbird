@@ -569,7 +569,7 @@ impl WeightPackage {
                         "missing repacked Q4 tensor in RepackCache: {name}"
                     ))
                 })?;
-                if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
+                if entry.ndim != 2 || entry.shape[..2] != [view.n() as u64, view.k() as u64] {
                     return Err(TtsError::InvalidModel(format!(
                         "repacked dimensions differ for {name}"
                     )));

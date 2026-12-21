@@ -16,8 +16,8 @@ pub mod tensor;
 pub use attention::{axpy_128_bf16, axpy_128_f32, dot_128_bf16, dot_128_f32, gqa_attend_single};
 pub use backend::{ComputeBackend, CpuBackend};
 pub use conv::{
-    causal_conv1d, extract_trans_conv1d_tap_f16, snake_activation_inplace,
-    snake_beta_inplace_time_major, snake_beta_time_major, DepthwiseCausalConv1d, Snake1dParams,
+    extract_trans_conv1d_tap_f16, snake_beta_inplace_time_major, snake_beta_time_major,
+    DepthwiseCausalConv1d, Snake1dParams,
 };
 pub use embedding::EmbeddingTable;
 pub use kv_cache::{HeadMajorBf16Kv, KvCache};
