@@ -839,6 +839,17 @@ class StereoCrossfadeAudioTest {
         fun simulatePrebuffer(destroyed: Boolean, state: String, segmentId: String, submitOk: Boolean = true): Boolean {
             return when (evaluatePrebufferAdmission(destroyed, state, thermalAllowed = true)) {
                 PrebufferAdmissionResult.REJECT_DESTROYED -> false
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "stopped",
+                        ),
+                    )
+                    false
+                }
                 PrebufferAdmissionResult.REJECT_ERROR -> {
                     emitted.add(
                         linkedMapOf(
@@ -945,5 +956,79 @@ class StereoCrossfadeAudioTest {
         assertFalse(shouldDispatchSnapshot(5L, 6L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
         assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = true, onlyIfGenerating = false, currentState = "playing"))
         assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = false, currentState = "playing"))
+    }
+
+    @Test
+    fun r4RegressionExplicitStopRejectsLatePrebufferWhileNaturalEofAllowsIt() {
+        assertFalse(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = true))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = false))
+        assertEquals(
+            PrebufferAdmissionResult.REJECT_STOPPED,
+            evaluatePrebufferAdmission(
+                destroyed = false,
+                state = "idle",
+                thermalAllowed = true,
+                explicitlyStopped = true,
+            ),
+        )
+        assertEquals(
+            PrebufferAdmissionResult.ACCEPT,
+            evaluatePrebufferAdmission(
+                destroyed = false,
+                state = "idle",
+                thermalAllowed = true,
+                explicitlyStopped = false,
+            ),
+        )
+
+        var state = "playing"
+        var explicitlyStopped = false
+        var npuCalls = 0
+        var fgsSyncCalls = 0
+        val emitted = mutableListOf<Map<String, Any?>>()
+
+        fun prebuffer(segmentId: String): Boolean {
+            return when (evaluatePrebufferAdmission(false, state, thermalAllowed = true, explicitlyStopped = explicitlyStopped)) {
+                PrebufferAdmissionResult.REJECT_DESTROYED -> false
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "stopped",
+                        ),
+                    )
+                    if (!explicitlyStopped) fgsSyncCalls++
+                    false
+                }
+                PrebufferAdmissionResult.REJECT_ERROR -> false
+                PrebufferAdmissionResult.REJECT_THERMAL -> false
+                PrebufferAdmissionResult.ACCEPT -> {
+                    npuCalls++
+                    true
+                }
+            }
+        }
+
+        // 1. Explicit stop() -> idle with explicitlyStopped=true rejects late prebufferNext()
+        //    with zero NPU invocation and zero FGS start/sync.
+        state = "idle"
+        explicitlyStopped = true
+        assertFalse(prebuffer("late_after_stop"))
+        assertEquals(0, npuCalls)
+        assertEquals(0, fgsSyncCalls)
+        assertEquals(1, emitted.size)
+        assertEquals(true, emitted[0]["prebufferCancelled"])
+        assertEquals("late_after_stop", emitted[0]["prebufferSegmentId"])
+        assertEquals(false, emitted[0]["bufferedNext"])
+        assertEquals("stopped", emitted[0]["reason"])
+
+        // 2. Starting new playback clears explicitlyStopped -> natural EOF idle (explicitlyStopped=false)
+        //    still accepts prebufferNext() for thermal recovery / late retry.
+        explicitlyStopped = false
+        state = "idle"
+        assertTrue(prebuffer("natural_eof_retry"))
+        assertEquals(1, npuCalls)
     }
 }

@@ -49,14 +49,19 @@ internal fun canTransitionCrossfadeToPlaying(
     currentState: String,
 ): Boolean = isPlaybackCurrent && isSameTrack && !isDestroyed && !isPaused && currentState != "paused"
 
-/** R3 P1: Reject prebuffers only when destroyed or in terminal error state; allow playing/paused/idle recovery. */
-internal fun canAcceptPrebuffer(destroyed: Boolean, state: String): Boolean =
-    !destroyed && state != "error"
+/** R4 P1: Reject prebuffers when destroyed, explicitly stopped, or in terminal error state;
+ *  allow playing, paused, and natural-EOF/thermal-recovery idle. */
+internal fun canAcceptPrebuffer(
+    destroyed: Boolean,
+    state: String,
+    explicitlyStopped: Boolean = false,
+): Boolean = !destroyed && !explicitlyStopped && state != "error"
 
-/** R3 P1: Prebuffer admission decision separating destroyed, error, thermal-critical, and accept cases. */
+/** R3 P1 / R4 P1: Prebuffer admission decision separating destroyed, stopped, error, thermal-critical, and accept cases. */
 internal enum class PrebufferAdmissionResult {
     ACCEPT,
     REJECT_DESTROYED,
+    REJECT_STOPPED,
     REJECT_ERROR,
     REJECT_THERMAL,
 }
@@ -65,8 +70,10 @@ internal fun evaluatePrebufferAdmission(
     destroyed: Boolean,
     state: String,
     thermalAllowed: Boolean,
+    explicitlyStopped: Boolean = false,
 ): PrebufferAdmissionResult = when {
     destroyed -> PrebufferAdmissionResult.REJECT_DESTROYED
+    explicitlyStopped -> PrebufferAdmissionResult.REJECT_STOPPED
     state == "error" -> PrebufferAdmissionResult.REJECT_ERROR
     !thermalAllowed -> PrebufferAdmissionResult.REJECT_THERMAL
     else -> PrebufferAdmissionResult.ACCEPT
@@ -600,6 +607,7 @@ internal class StereoMusicPlayer(
     @Volatile private var lastError: String? = null
     @Volatile private var currentTrack: AudioTrack? = null
     @Volatile private var activeStreamingSeg: StreamingMusicSegment? = null
+    private var explicitlyStopped: Boolean = false
     private var playLoopExiting: Boolean = false
 
     /** P1-6 / R2 P1-4: Abort foreground producer, invalidate genGuard, wake paused playLoop, and cancel prebuffer on fatal error. */
@@ -686,7 +694,7 @@ internal class StereoMusicPlayer(
                 bufferedNext = null
                 bufferingPaused = false
             }
-            !destroyed.get() && state == "idle"
+            !destroyed.get() && state == "idle" && !explicitlyStopped
         }
         if (!destroyed.get()) {
             pushState(
@@ -752,10 +760,12 @@ internal class StereoMusicPlayer(
                 launchingBufferedNext = launchingBufferedNext,
             )
             val now = System.currentTimeMillis()
-            val shouldSyncService = forceServiceSync ||
-                mediaSnap.state != lastServiceState ||
-                activeSegmentId != lastServiceSegment ||
-                (state == "playing" && now - lastServiceSyncMs >= 2_000L)
+            val shouldSyncService = !explicitlyStopped && (
+                forceServiceSync ||
+                    mediaSnap.state != lastServiceState ||
+                    activeSegmentId != lastServiceSegment ||
+                    (state == "playing" && now - lastServiceSyncMs >= 2_000L)
+                )
             if (shouldSyncService) {
                 lastServiceSyncMs = now
                 lastServiceState = mediaSnap.state
@@ -914,6 +924,7 @@ internal class StereoMusicPlayer(
         val myPlayGen: Long
         synchronized(stateLock) {
             if (destroyed.get()) return
+            explicitlyStopped = false
             myPlayGen = genGuard.nextPlayback()
             pauseSignal.reset()
             thermalGate.wakeAll()
@@ -1017,8 +1028,26 @@ internal class StereoMusicPlayer(
         var rejectedImmediately: PrebufferTaskState? = null
         var rejectedReason = "error"
         val triple = synchronized(stateLock) {
-            when (evaluatePrebufferAdmission(destroyed.get(), state, thermalGate.canStartPrebuffer())) {
+            when (
+                evaluatePrebufferAdmission(
+                    destroyed = destroyed.get(),
+                    state = state,
+                    thermalAllowed = thermalGate.canStartPrebuffer(),
+                    explicitlyStopped = explicitlyStopped,
+                )
+            ) {
                 PrebufferAdmissionResult.REJECT_DESTROYED -> return
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    val t = PrebufferTaskState(genGuard.currentPlayback(), genGuard.nextPrebuffer().second, segmentId)
+                    activePrebufferTask = null
+                    bufferedNext = null
+                    prebufferInFlight = false
+                    activePrebufferSegmentId = ""
+                    bufferingPaused = false
+                    rejectedImmediately = t
+                    rejectedReason = "stopped"
+                    return@synchronized null
+                }
                 PrebufferAdmissionResult.REJECT_ERROR -> {
                     val t = PrebufferTaskState(genGuard.currentPlayback(), genGuard.nextPrebuffer().second, segmentId)
                     activePrebufferTask = null
@@ -1223,6 +1252,7 @@ internal class StereoMusicPlayer(
 
     fun stop(emitIdle: Boolean = true) {
         synchronized(stateLock) {
+            explicitlyStopped = true
             genGuard.invalidateAll()
             pauseSignal.reset()
             thermalGate.wakeAll()
@@ -1270,6 +1300,7 @@ internal class StereoMusicPlayer(
     /** Reserve a fresh playback generation synchronously before reading a favorite WAV off disk. */
     fun reservePlaybackGeneration(): Long = synchronized(stateLock) {
         if (destroyed.get()) return@synchronized -1L
+        explicitlyStopped = false
         val myPlayGen = genGuard.nextPlayback()
         pauseSignal.reset()
         activeToken.cancel()
@@ -1317,6 +1348,7 @@ internal class StereoMusicPlayer(
             if (destroyed.get() || !genGuard.isPlaybackCurrent(reservedGen)) {
                 false
             } else {
+                explicitlyStopped = false
                 submitIfNotDestroyed(destroyed, playExecutor) { playLoop(seg, reservedGen) }
             }
         }
@@ -1332,6 +1364,7 @@ internal class StereoMusicPlayer(
     fun destroy() {
         synchronized(stateLock) {
             if (destroyed.getAndSet(true)) return
+            explicitlyStopped = true
             genGuard.invalidateAll()
             pauseSignal.reset()
             thermalGate.wakeAll()
