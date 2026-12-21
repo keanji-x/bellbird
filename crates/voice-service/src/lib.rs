@@ -6,7 +6,10 @@ mod source_key;
 use source_key::ModelSourceKey;
 
 pub mod ffi;
+pub mod music;
 pub mod prosody;
+
+use music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MUSIC_SAMPLE_RATE};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -80,6 +83,15 @@ pub struct BatchStreamHandle {
     _lease: Option<NpuLeaseGuard>,
 }
 
+/// Active primary model modality loaded into the service singleton.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelModality {
+    Unknown = 0,
+    Tts = 1,
+    Music = 2,
+}
+
 struct DefaultTtsBinding {
     protected: ProtectedHandle,
     output: OutputMode,
@@ -87,6 +99,14 @@ struct DefaultTtsBinding {
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
     active_streams: Arc<AtomicUsize>,
+}
+
+struct DefaultMusicBinding {
+    protected: ProtectedHandle,
+    model: Arc<dyn LoadedModel>,
+    runner: Arc<dyn MusicRunner>,
+    thermal: Arc<AtomicU8>,
+    source: ModelSourceKey,
 }
 
 #[derive(Clone)]
@@ -98,6 +118,7 @@ struct DefaultTtsView {
 
 static GLOBAL_RUNTIME: OnceLock<EngineRuntime> = OnceLock::new();
 static DEFAULT_TTS_SLOT: RwLock<Option<DefaultTtsBinding>> = RwLock::new(None);
+static DEFAULT_MUSIC_SLOT: RwLock<Option<DefaultMusicBinding>> = RwLock::new(None);
 /// Persisted `voices_dir` configured before or after `init_engine`.
 static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Serializes applying `GLOBAL_VOICES_DIR` with `DEFAULT_TTS_SLOT` publication.
@@ -241,16 +262,14 @@ pub fn load_model(
 /// NOT the default TTS binding (such as the active prosody proxy handle) remain protected and
 /// are rejected without their [`ProtectedHandle`] token.
 pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
-    let taken_default = {
+    let taken_default_tts = {
         let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let is_default = DEFAULT_TTS_SLOT
+        let is_tts = DEFAULT_TTS_SLOT
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|b| b.protected.handle() == handle);
-        if !is_default {
-            None
-        } else {
+        if is_tts {
             let binding = DEFAULT_TTS_SLOT
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -273,9 +292,42 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                 },
                 None => None,
             }
+        } else {
+            let is_music = DEFAULT_MUSIC_SLOT
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|b| b.protected.handle() == handle);
+            if is_music {
+                let binding = DEFAULT_MUSIC_SLOT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(b) = binding {
+                    match runtime().unload_protected_take(b.protected) {
+                        Ok(removed) => {
+                            drop(_init_guard);
+                            drop((b.model, b.runner, b.thermal, b.source, removed));
+                            return Ok(());
+                        }
+                        Err((tok, err)) => {
+                            let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
+                            *slot = Some(DefaultMusicBinding {
+                                protected: tok,
+                                model: b.model,
+                                runner: b.runner,
+                                thermal: b.thermal,
+                                source: b.source,
+                            });
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            None
         }
     };
-    if let Some(removed_default) = taken_default {
+    if let Some(removed_default) = taken_default_tts {
         drop(removed_default);
         return Ok(());
     }
@@ -293,27 +345,48 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
 /// cause concurrent `set_voices_dir()` calls to miss the active store. Drops the removed pipeline
 /// strictly outside all service/runtime locks.
 pub fn reset_default_engine() -> Result<(), TtsError> {
-    let taken = {
+    #[allow(dead_code)]
+    enum ResetTaken {
+        Tts {
+            pipeline: Arc<dyn VoicePipeline>,
+            thermal: Arc<AtomicU8>,
+            source: ModelSourceKey,
+            removed: Arc<dyn LoadedModel>,
+        },
+        Music {
+            model: Arc<dyn LoadedModel>,
+            runner: Arc<dyn MusicRunner>,
+            thermal: Arc<AtomicU8>,
+            source: ModelSourceKey,
+            removed: Arc<dyn LoadedModel>,
+        },
+    }
+    let taken: Option<ResetTaken> = {
         let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _apply_guard = VOICES_DIR_APPLY_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let binding = {
             let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
-            let Some(b) = slot.as_ref() else {
-                return Ok(());
-            };
-            if b.active_streams.load(Ordering::Acquire) > 0 {
-                return Err(TtsError::Internal(
-                    "cannot reset engine while synthesis stream is active".into(),
-                ));
+            if let Some(b) = slot.as_ref() {
+                if b.active_streams.load(Ordering::Acquire) > 0 {
+                    return Err(TtsError::Internal(
+                        "cannot reset engine while synthesis stream is active".into(),
+                    ));
+                }
+                slot.take()
+            } else {
+                None
             }
-            slot.take()
         };
-        match binding {
-            None => None,
-            Some(b) => match runtime().unload_protected_take(b.protected) {
-                Ok(removed) => Some((b.pipeline, b.thermal, b.source, removed)),
+        if let Some(b) = binding {
+            match runtime().unload_protected_take(b.protected) {
+                Ok(removed) => Some(ResetTaken::Tts {
+                    pipeline: b.pipeline,
+                    thermal: b.thermal,
+                    source: b.source,
+                    removed,
+                }),
                 Err((tok, err)) => {
                     let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
                     *slot = Some(DefaultTtsBinding {
@@ -326,7 +399,39 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                     });
                     return Err(err);
                 }
-            },
+            }
+        } else {
+            let music_binding = {
+                let mut slot = DEFAULT_MUSIC_SLOT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                slot.take()
+            };
+            match music_binding {
+                None => None,
+                Some(b) => match runtime().unload_protected_take(b.protected) {
+                    Ok(removed) => Some(ResetTaken::Music {
+                        model: b.model,
+                        runner: b.runner,
+                        thermal: b.thermal,
+                        source: b.source,
+                        removed,
+                    }),
+                    Err((tok, err)) => {
+                        let mut slot = DEFAULT_MUSIC_SLOT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(DefaultMusicBinding {
+                            protected: tok,
+                            model: b.model,
+                            runner: b.runner,
+                            thermal: b.thermal,
+                            source: b.source,
+                        });
+                        return Err(err);
+                    }
+                },
+            }
         }
     };
     drop(taken);
@@ -360,6 +465,28 @@ fn check_source(
     }
 }
 
+fn check_existing_init(key: &ModelSourceKey, output: OutputMode) -> Option<Result<(), TtsError>> {
+    if let Some(binding) = DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Some(check_source(binding, key, output));
+    }
+    if let Some(binding) = DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Some(if binding.source == *key {
+            Ok(())
+        } else {
+            Err(TtsError::AlreadyInitialized)
+        });
+    }
+    None
+}
+
 /// API #1: Serialize cold initialization via `INIT_MUTEX` so concurrent first-time callers
 /// never duplicate 1.5 GB model loads, while sharing the runtime's persistent thermal atomic
 /// that captures OS thermal notifications even before/during initialization.
@@ -373,22 +500,14 @@ fn init_with_output(
     output: OutputMode,
 ) -> Result<(), TtsError> {
     let key = ModelSourceKey::from_source(&source)?;
-    if let Some(binding) = DEFAULT_TTS_SLOT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        return check_source(binding, &key, output);
+    if let Some(res) = check_existing_init(&key, output) {
+        return res;
     }
     let _init_guard = INIT_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(binding) = DEFAULT_TTS_SLOT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        return check_source(binding, &key, output);
+    if let Some(res) = check_existing_init(&key, output) {
+        return res;
     }
 
     let rt = runtime();
@@ -412,6 +531,52 @@ fn init_with_output(
         }
         Ok::<_, TtsError>((pipeline, apply_guard))
     };
+
+    #[cfg(feature = "ace")]
+    {
+        let cache_path = Path::new(&cache_dir);
+        if let Ok(container) = QttsContainer::open(&source) {
+            if container.arch_str() == voice_ace::assets::ACE_ARCH {
+                let container = Arc::new(container);
+                let req = ModelLoadRequest {
+                    source: &source,
+                    package: Some(container),
+                    cache_dir: cache_path,
+                    device: rt.device_profile(),
+                    thermal: thermal.clone(),
+                    config: ModelLoadConfig::default(),
+                };
+                let factory: Arc<dyn voice_runtime::ModelFactory> =
+                    Arc::new(voice_ace::AceModelFactory);
+                let (protected, (model, runner)) =
+                    rt.load_with_factory_protected_then(&factory, &req, |loaded| {
+                        let ace = loaded
+                            .as_any()
+                            .downcast_ref::<voice_ace::AceLoadedModel>()
+                            .ok_or_else(|| {
+                                TtsError::InvalidModel(
+                                    "loaded ace_music model type mismatch".into(),
+                                )
+                            })?;
+                        let runner: Arc<dyn MusicRunner> = Arc::new(music::AceRunnerAdapter(
+                            Arc::clone(ace.pipeline()) as Arc<dyn voice_ace::AceMusicRunner>,
+                        ));
+                        Ok((Arc::clone(loaded), runner))
+                    })?;
+                let mut slot = DEFAULT_MUSIC_SLOT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = Some(DefaultMusicBinding {
+                    protected,
+                    model,
+                    runner,
+                    thermal,
+                    source: key,
+                });
+                return Ok(());
+            }
+        }
+    }
 
     let (protected, (pipeline, apply_guard)) = load_tts_with_runtime(
         rt,
@@ -437,8 +602,70 @@ fn init_with_output(
     Ok(())
 }
 
+/// Return the currently loaded primary model modality.
+pub fn active_modality() -> ModelModality {
+    if DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        ModelModality::Music
+    } else if DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        ModelModality::Tts
+    } else {
+        ModelModality::Unknown
+    }
+}
+
+/// Output PCM sample rate of the active model (`48_000` for music, pipeline rate for TTS, `0` if uninitialized).
+pub fn output_sample_rate() -> u32 {
+    if DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return MUSIC_SAMPLE_RATE;
+    }
+    current_engine().map_or(0, |e| e.pipeline.output_sample_rate())
+}
+
+/// Open a pull-mode 48 kHz stereo music generation stream holding an exclusive NPU lease.
+pub fn open_music_stream(
+    params: MusicRequestParams,
+    cancel: CancelToken,
+) -> Result<MusicStreamHandle, TtsError> {
+    params.validate()?;
+    // Acquire and drop DEFAULT_MUSIC_SLOT read lock BEFORE checking DEFAULT_TTS_SLOT
+    // so we never recursively lock the same RwLock when a writer is waiting.
+    let music_entry = DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|b| (b.protected.handle(), Arc::clone(&b.runner)));
+    let (handle, runner) = match music_entry {
+        Some(pair) => pair,
+        None => {
+            let is_tts = DEFAULT_TTS_SLOT
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            return Err(if is_tts {
+                TtsError::InvalidModel("active model is tts, not music".into())
+            } else {
+                TtsError::NotInitialized
+            });
+        }
+    };
+    let lease = runtime().acquire_npu_lease(handle)?;
+    MusicStreamHandle::spawn(runner, params, cancel, Some(lease))
+}
+
 fn current_engine() -> Result<DefaultTtsView, TtsError> {
-    DEFAULT_TTS_SLOT
+    if let Some(view) = DEFAULT_TTS_SLOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -447,7 +674,19 @@ fn current_engine() -> Result<DefaultTtsView, TtsError> {
             pipeline: Arc::clone(&b.pipeline),
             thermal: Arc::clone(&b.thermal),
         })
-        .ok_or(TtsError::NotInitialized)
+    {
+        return Ok(view);
+    }
+    if DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return Err(TtsError::InvalidModel(
+            "active model is music, not tts".into(),
+        ));
+    }
+    Err(TtsError::NotInitialized)
 }
 
 pub(crate) fn current_engine_with_stream_guard(
@@ -612,6 +851,13 @@ pub fn export_anchor_wav(voice_id: &str, include_transcript: bool) -> Result<Vec
 
 /// Whether the currently initialized pipeline has an active, non-poisoned HTP accelerator backend.
 pub fn is_htp_active() -> bool {
+    if let Some(b) = DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return b.model.is_healthy();
+    }
     current_engine().is_ok_and(|eng| {
         eng.pipeline
             .diagnostics()

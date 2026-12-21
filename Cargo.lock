@@ -375,6 +375,7 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "voice-ace",
  "voice-align",
  "voice-contract",
  "voice-hal",

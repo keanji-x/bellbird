@@ -166,6 +166,13 @@ object EngineBridge {
     const val STATUS_ERR_CANCELLED = 5
     const val STATUS_ERR_INTERNAL = 99
 
+    const val MODALITY_UNKNOWN = 0
+    const val MODALITY_TTS = 1
+    const val MODALITY_MUSIC = 2
+    const val MUSIC_SAMPLE_RATE = 48_000
+    const val MUSIC_CHANNELS = 2
+    const val MUSIC_FRAME_BYTES = 4
+
     @Volatile
     private var thermalRegistered = false
 
@@ -436,6 +443,50 @@ object EngineBridge {
 
     @JvmStatic
     external fun nativeNotifyThermalStatus(level: Int)
+
+    @JvmStatic
+    external fun nativeModelModality(): Int
+
+    @JvmStatic
+    external fun nativeMusicOpenStream(
+        requestJson: String,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): Long
+
+    @JvmStatic
+    external fun nativeMusicOpenSelfCheck(
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): Long
+
+    @JvmStatic
+    external fun nativeMusicReadPcmInto(
+        streamPtr: Long,
+        directBuffer: ByteBuffer,
+        outMeta: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeMusicGetProgress(
+        streamPtr: Long,
+        outProgress: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeMusicStreamFree(streamPtr: Long)
+
+    fun isMusicModalityActive(): Boolean =
+        initGate.initialized && nativeModelModality() == MODALITY_MUSIC
+
+    fun activeModalityString(): String {
+        if (!initGate.initialized) return "unknown"
+        return when (nativeModelModality()) {
+            MODALITY_MUSIC -> "music"
+            MODALITY_TTS -> "tts"
+            else -> "unknown"
+        }
+    }
 
     private fun sortModelCandidates(names: List<String>): List<String> {
         val sorted = names.sorted()
@@ -1121,38 +1172,42 @@ object EngineBridge {
             },
             onFirstError = { err -> firstFailure = err },
             onModelOpened = { source, modelName ->
-                // Sync bundled built-in voice anchors from the winning source (updating changed seeds
-                // and withdrawing stale seeds when switching packs or to a local seedless model),
-                // then reload native voicesDir so L1/L2 state stays consistent.
-                when (val payload = source.payload) {
-                    is ModelSourcePayload.AssetPayload -> {
-                        seedBundledBuiltinAnchorsFromSource(
-                            assets = payload.assets,
-                            voicesDir = voicesDir,
-                            sourceLabel = source.sourceLabel,
-                        )
+                // Sync bundled built-in voice anchors only for TTS models; music models skip
+                // speaker-anchor seeding and voicesDir reload so empty voices never warn or fail.
+                val isMusic = nativeModelModality() == MODALITY_MUSIC
+                if (!isMusic) {
+                    when (val payload = source.payload) {
+                        is ModelSourcePayload.AssetPayload -> {
+                            seedBundledBuiltinAnchorsFromSource(
+                                assets = payload.assets,
+                                voicesDir = voicesDir,
+                                sourceLabel = source.sourceLabel,
+                            )
+                        }
+                        is ModelSourcePayload.BbpackPayload -> {
+                            seedBundledBuiltinAnchorsFromDir(
+                                sourceVoicesDir = File(payload.installed.packDir, "voices"),
+                                voicesDir = voicesDir,
+                                sourceLabel = source.sourceLabel,
+                            )
+                        }
+                        is ModelSourcePayload.DirectoryPayload -> {
+                            seedBundledBuiltinAnchors(
+                                voicesDir = voicesDir,
+                                assetNames = emptyList(),
+                                openAsset = { throw IOException("no bundled assets for local model") },
+                                logInfo = { Log.i(TAG, "[${source.sourceLabel}] $it") },
+                                logWarn = { Log.w(TAG, "[${source.sourceLabel}] $it") },
+                            )
+                        }
                     }
-                    is ModelSourcePayload.BbpackPayload -> {
-                        seedBundledBuiltinAnchorsFromDir(
-                            sourceVoicesDir = File(payload.installed.packDir, "voices"),
-                            voicesDir = voicesDir,
-                            sourceLabel = source.sourceLabel,
-                        )
+                    val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+                    Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
+                    if (reloadStatus != STATUS_OK) {
+                        Log.w(TAG, "Failed to reload custom voices dir after anchor sync: status=$reloadStatus")
                     }
-                    is ModelSourcePayload.DirectoryPayload -> {
-                        seedBundledBuiltinAnchors(
-                            voicesDir = voicesDir,
-                            assetNames = emptyList(),
-                            openAsset = { throw IOException("no bundled assets for local model") },
-                            logInfo = { Log.i(TAG, "[${source.sourceLabel}] $it") },
-                            logWarn = { Log.w(TAG, "[${source.sourceLabel}] $it") },
-                        )
-                    }
-                }
-                val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
-                Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
-                if (reloadStatus != STATUS_OK) {
-                    Log.w(TAG, "Failed to reload custom voices dir after anchor sync: status=$reloadStatus")
+                } else {
+                    Diagnostics.engine = Diagnostics.engine.copy(anchorReload = null)
                 }
                 // Finalize atomic engine snapshot before EngineInitGate refreshes cachedVoices and releases initialized=true.
                 val loadedOutputHz = nativeOutputSampleRate().takeIf { it > 0 } ?: 0
@@ -1283,17 +1338,19 @@ object EngineBridge {
     fun getCachedEngineStatus(): Map<String, Any?> {
         val snap = activeSnapshot
         val ready = initGate.initialized && snap != null
+        val isMusic = ready && nativeModelModality() == MODALITY_MUSIC
         return hashMapOf(
             "ready" to ready,
+            "modality" to activeModalityString(),
             "engineGeneration" to (snap?.generation ?: 0L),
             "modelName" to snap?.modelName.orEmpty(),
             "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
             "localFileStamp" to snap?.localFileStamp.orEmpty(),
             "error" to lastInitError,
             "htpActive" to (ready && snap.htpActive),
-            "supportsBatch4" to (ready && snap.supportsBatch4),
-            "supportsStyleControl" to (ready && snap.supportsStyleControl),
-            "supportsVoiceCloning" to (ready && snap.supportsVoiceCloning),
+            "supportsBatch4" to (ready && !isMusic && snap.supportsBatch4),
+            "supportsStyleControl" to (ready && !isMusic && snap.supportsStyleControl),
+            "supportsVoiceCloning" to (ready && !isMusic && snap.supportsVoiceCloning),
         )
     }
 
@@ -1375,15 +1432,17 @@ object EngineBridge {
         ensureInitialized(context)
         val snap = refreshRuntimeCapabilities() ?: activeSnapshot
         val ready = initGate.initialized && snap != null
+        val isMusic = ready && nativeModelModality() == MODALITY_MUSIC
         return hashMapOf(
             "ready" to ready,
+            "modality" to activeModalityString(),
             "engineGeneration" to (snap?.generation ?: 0L),
             "modelName" to snap?.modelName.orEmpty(),
             "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
             "localFileStamp" to snap?.localFileStamp.orEmpty(),
             "error" to lastInitError,
-            "supportsStyleControl" to (ready && snap.supportsStyleControl),
-            "supportsVoiceCloning" to (ready && snap.supportsVoiceCloning),
+            "supportsStyleControl" to (ready && !isMusic && snap.supportsStyleControl),
+            "supportsVoiceCloning" to (ready && !isMusic && snap.supportsVoiceCloning),
             "htpActive" to (ready && snap.htpActive),
         )
     }

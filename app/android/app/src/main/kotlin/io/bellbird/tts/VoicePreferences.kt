@@ -296,7 +296,7 @@ object VoicePreferences {
         return sb.toString()
     }
 
-    private fun appendJsonString(sb: StringBuilder, value: String) {
+    internal fun appendJsonString(sb: StringBuilder, value: String) {
         sb.append('"')
         for (ch in value) {
             when (ch) {

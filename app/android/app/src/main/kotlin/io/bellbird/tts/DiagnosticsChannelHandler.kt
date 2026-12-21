@@ -328,19 +328,31 @@ internal class DiagnosticsChannelHandler(
         ) {
             var payload: Map<String, Any?> = mapOf("ok" to false, "code" to "FAILED")
             try {
-                val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
-                val check = Diagnostics.selfCheck
-                val snap = clip?.snapshot
+                val initOk = runCatching { EngineBridge.ensureInitialized(appContext) }.getOrDefault(false)
+                val isMusic = initOk && runCatching { EngineBridge.isMusicModalityActive() }.getOrDefault(false)
+                val musicResult = if (initOk && isMusic) runCatching { PublicSelfCheck.runMusic(appContext) }.getOrNull() else null
+                val clip = if (initOk && !isMusic) runCatching { PublicSelfCheck.run(appContext) }.getOrNull() else null
+                val check = if (!isMusic) Diagnostics.selfCheck else null
+                val snap = clip?.snapshot ?: EngineBridge.currentSnapshot()
                 val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()
-                val rtf = computeRealTimeFactor(check?.elapsedMs, check?.audioMs ?: 0.0)
+                val rtf = if (isMusic) musicResult?.rtf else computeRealTimeFactor(check?.elapsedMs, check?.audioMs ?: 0.0)
+                val firstPcmMs = if (isMusic) musicResult?.firstPcmMs else check?.firstPcmMs
                 val modelName = snap?.modelName.orEmpty().trim()
                 val modelSourceKey = snap?.modelSourceKey.orEmpty().trim()
+                val htpActive = if (isMusic) {
+                    runCatching { EngineBridge.isHtpActiveIfInitialized() }.getOrDefault(false)
+                } else {
+                    clip?.htpActive == true
+                }
+                val passed = if (isMusic) {
+                    musicResult != null && rtf != null && modelName.isNotEmpty()
+                } else {
+                    clip != null && check?.outcome == Outcome.DONE && rtf != null && modelName.isNotEmpty()
+                }
                 payload = when {
                     snap == null -> mapOf("ok" to false, "code" to if (EngineBridge.isInitialized()) "FAILED" else "ENGINE_NOT_READY")
-                    check?.outcome != Outcome.DONE || rtf == null || modelName.isEmpty() ->
-                        mapOf("ok" to false, "code" to "FAILED")
+                    !passed || rtf == null -> mapOf("ok" to false, "code" to "FAILED")
                     else -> {
-                        val htpActive = clip.htpActive
                         val chipCode = guide?.displaySocCode.orEmpty()
                         val hexagonArch = guide?.hexagonArch.orEmpty()
                         val testedAtMs = System.currentTimeMillis()
@@ -365,26 +377,31 @@ internal class DiagnosticsChannelHandler(
                                     modelSourceKey = modelSourceKey,
                                     modelName = modelName,
                                     rtf = rtf,
-                                    firstPcmMs = check.firstPcmMs,
+                                    firstPcmMs = firstPcmMs,
                                     htpActive = htpActive,
                                     chipCode = chipCode,
                                     hexagonArch = hexagonArch,
                                     testedAtMs = testedAtMs,
                                 )
                             }
-                            mapOf(
-                                "ok" to true,
-                                "code" to "OK",
-                                "modelKey" to VoicePreferences.benchmarkRecordKey(modelSourceKey, modelName),
-                                "modelName" to modelName,
-                                "modelSourceKey" to modelSourceKey,
-                                "rtf" to rtf,
-                                "firstPcmMs" to check.firstPcmMs,
-                                "htpActive" to htpActive,
-                                "chipCode" to chipCode,
-                                "hexagonArch" to hexagonArch,
-                                "testedAtMs" to testedAtMs,
-                            )
+                            buildMap {
+                                put("ok", true)
+                                put("code", "OK")
+                                put("modelKey", VoicePreferences.benchmarkRecordKey(modelSourceKey, modelName))
+                                put("modelName", modelName)
+                                put("modelSourceKey", modelSourceKey)
+                                put("rtf", rtf)
+                                put("firstPcmMs", firstPcmMs)
+                                put("htpActive", htpActive)
+                                put("chipCode", chipCode)
+                                put("hexagonArch", hexagonArch)
+                                put("testedAtMs", testedAtMs)
+                                if (isMusic) {
+                                    put("modality", "music")
+                                    put("benchmarkKind", "music_rtf")
+                                    put("audioMs", musicResult?.audioMs)
+                                }
+                            }
                         }
                     }
                 }
