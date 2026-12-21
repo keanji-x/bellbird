@@ -36,6 +36,7 @@ fn audiobook_adapter_checks_handle_and_propagates_stream_rejection() {
     let mut stream = StreamHandle {
         inner: Box::new(Started),
         alignment: Default::default(),
+        _active_stream: None,
         _lease: None,
     };
     unsafe {
@@ -93,6 +94,7 @@ fn ffi_propagates_stream_failure_and_clears_metadata() {
     let mut handle = StreamHandle {
         inner: Box::new(Failed),
         alignment: Default::default(),
+        _active_stream: None,
         _lease: None,
     };
     let mut meta = VoiceChunkMeta {
@@ -660,6 +662,407 @@ fn ffi_init_identity_unknown_voice_and_cancel() {
         bellbird_batch_stream_free(bh_cancel);
         voice_cancel_token_free(btok);
         bellbird_batch_stream_free(ptr::null_mut());
+
+        // Hot-reload reset unloads the active default engine and permits re-initializing
+        // a different model path in the same process.
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(bellbird_output_sample_rate(), 0);
+        // Resetting when already idle is a safe idempotent no-op.
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(
+            voice_init_from_path(c"/mock/reloaded.qtts".as_ptr(), cache),
+            VoiceStatus::Ok
+        );
+        assert!(bellbird_output_sample_rate() > 0);
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(bellbird_output_sample_rate(), 0);
+    }
+}
+
+#[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+#[test]
+fn bellbird_reset_engine_rejects_active_npu_lease_and_preserves_engine() {
+    use std::sync::Arc;
+    use voice_models::factory::OutputMode;
+    use voice_models::mock::MockPipeline;
+    use voice_models::VoicePipeline;
+    use voice_runtime::{LoadedModel, NpuPolicy};
+
+    let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = {
+        let _init = crate::INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+
+    let exclusive_mock = Arc::new(
+        MockPipeline::new()
+            .with_model_id("ffi_exclusive_hot_reload_mock")
+            .with_npu_policy(NpuPolicy::ExclusiveNpu),
+    );
+    let protected = crate::runtime()
+        .register_protected(Arc::clone(&exclusive_mock) as Arc<dyn LoadedModel>)
+        .expect("register protected exclusive mock");
+    {
+        let mut slot = crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(crate::DefaultTtsBinding {
+            protected,
+            output: OutputMode::Contract,
+            pipeline: Arc::clone(&exclusive_mock) as Arc<dyn VoicePipeline>,
+            thermal: crate::runtime().thermal().clone(),
+            source: crate::source_key::ModelSourceKey::Path("exclusive_hot_reload.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+    }
+
+    unsafe {
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            voice_synthesize_stream(
+                c"active stream holds lease".as_ptr(),
+                c"zh_story_warm".as_ptr(),
+                1.0,
+                ptr::null(),
+                &mut handle
+            ),
+            VoiceStatus::Ok
+        );
+        assert!(!handle.is_null());
+
+        // Busy reset must fail cleanly and leave the original engine bound and usable.
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::ErrInternal);
+        assert_eq!(
+            bellbird_output_sample_rate(),
+            voice_contract::AUDIO_SAMPLE_RATE
+        );
+
+        voice_stream_free(handle);
+
+        // Engine remains usable immediately after the rejected reset.
+        let mut handle2 = ptr::null_mut();
+        assert_eq!(
+            voice_synthesize_stream(
+                c"engine still healthy".as_ptr(),
+                c"zh_story_warm".as_ptr(),
+                1.0,
+                ptr::null(),
+                &mut handle2
+            ),
+            VoiceStatus::Ok
+        );
+        voice_stream_free(handle2);
+
+        // Once no stream holds the lease, reset unloads cleanly and stays idempotent.
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(bellbird_output_sample_rate(), 0);
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+    }
+
+    if let Some(binding) = prev {
+        let mut slot = crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(binding);
+    }
+}
+
+#[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+#[test]
+fn bellbird_reset_engine_rejects_default_non_exclusive_mock_stream_and_preserves_voices_dir() {
+    let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let cache = c".".as_ptr();
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(
+            voice_init_from_path(c"mock_non_exclusive.qtts".as_ptr(), cache),
+            VoiceStatus::Ok
+        );
+        assert_eq!(bellbird_set_voices_dir(c".".as_ptr()), VoiceStatus::Ok);
+
+        let mut handle = ptr::null_mut();
+        assert_eq!(
+            voice_synthesize_stream(
+                c"default mock stream".as_ptr(),
+                c"zh_story_warm".as_ptr(),
+                1.0,
+                ptr::null(),
+                &mut handle
+            ),
+            VoiceStatus::Ok
+        );
+        assert!(!handle.is_null());
+
+        // Even without ExclusiveNpu, active_streams rejects reset without clearing the slot.
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::ErrInternal);
+        assert_eq!(
+            bellbird_output_sample_rate(),
+            voice_contract::AUDIO_SAMPLE_RATE
+        );
+        assert_eq!(bellbird_set_voices_dir(c".".as_ptr()), VoiceStatus::Ok);
+
+        // Batch stream also pins the engine.
+        voice_stream_free(handle);
+        let s_arr = [c"批处理一句。".as_ptr()];
+        let mut bh = ptr::null_mut();
+        assert_eq!(
+            bellbird_synthesize_batch_stream(
+                s_arr.as_ptr(),
+                s_arr.len(),
+                c"zh_story_warm".as_ptr(),
+                1.0,
+                ptr::null(),
+                ptr::null(),
+                &mut bh
+            ),
+            VoiceStatus::Ok
+        );
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::ErrInternal);
+        assert_eq!(
+            bellbird_output_sample_rate(),
+            voice_contract::AUDIO_SAMPLE_RATE
+        );
+        bellbird_batch_stream_free(bh);
+
+        assert_eq!(bellbird_reset_engine(), VoiceStatus::Ok);
+        assert_eq!(bellbird_output_sample_rate(), 0);
+    }
+}
+
+#[test]
+fn format_init_error_log_omits_freeform_paths_and_filenames() {
+    let cases = [
+        (
+            TtsError::InvalidModel("/data/user/0/secret dir/my voice.qtts bad header".into()),
+            "bellbird_init_native failed: kind=InvalidModel status=3",
+        ),
+        (
+            TtsError::InvalidArgument("C:\\Users\\Alice\\private model.qtts".into()),
+            "bellbird_init_native failed: kind=InvalidArgument status=2",
+        ),
+        (
+            TtsError::Internal("io error reading /sdcard/my secret.qtts".into()),
+            "bellbird_init_native failed: kind=Internal status=99",
+        ),
+        (
+            TtsError::UnknownVoice("custom_secret_voice".into()),
+            "bellbird_init_native failed: kind=UnknownVoice status=4",
+        ),
+        (
+            TtsError::NotInitialized,
+            "bellbird_init_native failed: kind=NotInitialized status=1",
+        ),
+        (
+            TtsError::AlreadyInitialized,
+            "bellbird_init_native failed: kind=AlreadyInitialized status=3",
+        ),
+        (
+            TtsError::Cancelled,
+            "bellbird_init_native failed: kind=Cancelled status=5",
+        ),
+    ];
+    for (err, expected) in cases {
+        let formatted = super::format_init_error_log(&err);
+        assert_eq!(formatted, expected);
+        assert!(!formatted.contains("secret"));
+        assert!(!formatted.contains(".qtts"));
+        assert!(!formatted.contains('/'));
+        assert!(!formatted.contains('\\'));
+    }
+}
+
+#[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+#[test]
+fn reset_default_engine_rejected_during_active_custom_voice_operation() {
+    use std::path::Path;
+    use std::sync::{Arc, Barrier};
+    use voice_contract::{CancelToken, SynthesisRequest, ThermalLevel, VoiceInfo};
+    use voice_models::factory::OutputMode;
+    use voice_models::mock::MockPipeline;
+    use voice_models::voice_store::StoredVoiceMeta;
+    use voice_models::{VoiceAnchorStore, VoicePipeline};
+    use voice_runtime::stream::PcmStream;
+    use voice_runtime::{LoadedModel, MemoryFootprint, NpuPolicy, ResidencyState};
+
+    struct BlockingStore {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl VoiceAnchorStore for BlockingStore {
+        fn supports_voice_cloning(&self) -> bool {
+            true
+        }
+        fn set_voices_dir(&self, _dir: &Path) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn list_custom_voices(&self) -> Vec<StoredVoiceMeta> {
+            Vec::new()
+        }
+        fn create_voice_from_pcm(
+            &self,
+            _: &str,
+            _: &[i16],
+            _: u32,
+            _: Option<&str>,
+            _: &CancelToken,
+        ) -> Result<StoredVoiceMeta, TtsError> {
+            Err(TtsError::Internal("unused".into()))
+        }
+        fn create_voice_from_style(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &CancelToken,
+        ) -> Result<StoredVoiceMeta, TtsError> {
+            Err(TtsError::Internal("unused".into()))
+        }
+        fn delete_custom_voice(&self, _voice_id: &str) -> Result<bool, TtsError> {
+            self.entered.wait();
+            self.release.wait();
+            Ok(true)
+        }
+        fn rename_custom_voice(&self, _: &str, _: &str) -> Result<StoredVoiceMeta, TtsError> {
+            Err(TtsError::Internal("unused".into()))
+        }
+        fn import_anchor_wav(
+            &self,
+            _: &[u8],
+            _: Option<&str>,
+            _: &CancelToken,
+        ) -> Result<StoredVoiceMeta, TtsError> {
+            Err(TtsError::Internal("unused".into()))
+        }
+        fn export_anchor_wav(&self, _: &str, _: bool) -> Result<Vec<u8>, TtsError> {
+            Err(TtsError::Internal("unused".into()))
+        }
+    }
+
+    struct PipelineWithBlockingStore {
+        inner: MockPipeline,
+        store: BlockingStore,
+    }
+
+    impl LoadedModel for PipelineWithBlockingStore {
+        fn model_id(&self) -> &str {
+            "blocking_voice_store_mock"
+        }
+        fn arch(&self) -> &str {
+            "mock"
+        }
+        fn npu_policy(&self) -> NpuPolicy {
+            NpuPolicy::CoResident
+        }
+        fn residency(&self) -> ResidencyState {
+            ResidencyState::Active
+        }
+        fn memory_footprint(&self) -> MemoryFootprint {
+            MemoryFootprint::default()
+        }
+        fn park_npu(&self) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn activate_npu(&self) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    impl VoicePipeline for PipelineWithBlockingStore {
+        fn pipeline_name(&self) -> &'static str {
+            "blocking_voice_store_mock"
+        }
+        fn output_sample_rate(&self) -> u32 {
+            self.inner.output_sample_rate()
+        }
+        fn list_voices(&self) -> Vec<VoiceInfo> {
+            self.inner.list_voices()
+        }
+        fn synthesize_stream(
+            &self,
+            req: SynthesisRequest,
+            cancel: CancelToken,
+            thermal: ThermalLevel,
+        ) -> Result<Box<dyn PcmStream>, TtsError> {
+            self.inner.synthesize_stream(req, cancel, thermal)
+        }
+        fn voice_store(&self) -> Option<&dyn VoiceAnchorStore> {
+            Some(&self.store)
+        }
+    }
+
+    let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = {
+        let _init = crate::INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    };
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let model = Arc::new(PipelineWithBlockingStore {
+        inner: MockPipeline::new().with_npu_policy(NpuPolicy::CoResident),
+        store: BlockingStore {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+    });
+    let protected = crate::runtime()
+        .register_protected(Arc::clone(&model) as Arc<dyn LoadedModel>)
+        .expect("register blocking voice store mock");
+    {
+        let mut slot = crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(crate::DefaultTtsBinding {
+            protected,
+            output: OutputMode::Contract,
+            pipeline: Arc::clone(&model) as Arc<dyn VoicePipeline>,
+            thermal: crate::runtime().thermal().clone(),
+            source: crate::source_key::ModelSourceKey::Path("blocking_store.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+    }
+
+    let worker = std::thread::spawn(|| crate::delete_custom_voice("custom_1"));
+    entered.wait();
+    // While delete_custom_voice holds ActiveStreamGuard, reset_default_engine must reject.
+    assert!(matches!(
+        crate::reset_default_engine(),
+        Err(TtsError::Internal(_))
+    ));
+    assert_eq!(
+        bellbird_output_sample_rate(),
+        voice_contract::AUDIO_SAMPLE_RATE
+    );
+    release.wait();
+    assert!(worker.join().unwrap().unwrap());
+
+    assert!(crate::reset_default_engine().is_ok());
+    assert_eq!(bellbird_output_sample_rate(), 0);
+
+    if let Some(binding) = prev {
+        let mut slot = crate::DEFAULT_TTS_SLOT
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(binding);
     }
 }
 

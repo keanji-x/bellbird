@@ -148,6 +148,45 @@ pub unsafe extern "C" fn voice_init_from_fd(
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn init_error_kind(err: &TtsError) -> &'static str {
+    match err {
+        TtsError::NotInitialized => "NotInitialized",
+        TtsError::AlreadyInitialized => "AlreadyInitialized",
+        TtsError::InvalidModel(_) => "InvalidModel",
+        TtsError::UnknownVoice(_) => "UnknownVoice",
+        TtsError::InvalidArgument(_) => "InvalidArgument",
+        TtsError::Cancelled => "Cancelled",
+        TtsError::Internal(_) => "Internal",
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn format_init_error_log(err: &TtsError) -> String {
+    let status = map_err(err.clone()) as i32;
+    format!(
+        "bellbird_init_native failed: kind={} status={status}",
+        init_error_kind(err)
+    )
+}
+
+#[cfg(target_os = "android")]
+fn log_android_init_error(err: &TtsError) {
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const c_char, text: *const c_char) -> i32;
+    }
+    const ANDROID_LOG_ERROR: i32 = 6;
+    if let Ok(msg) = CString::new(format_init_error_log(err)) {
+        unsafe {
+            __android_log_write(ANDROID_LOG_ERROR, c"BellbirdNative".as_ptr(), msg.as_ptr());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn log_android_init_error(_err: &TtsError) {}
+
 /// Private Android entry point. A null path selects the descriptor slice.
 ///
 /// # Safety
@@ -175,13 +214,26 @@ pub unsafe extern "C" fn bellbird_init_native(
     };
     match crate::init_with_output(source, cache, crate::OutputMode::Native) {
         Ok(()) => VoiceStatus::Ok,
-        Err(e) => map_err(e),
+        Err(e) => {
+            log_android_init_error(&e);
+            map_err(e)
+        }
     }
 }
 
 #[no_mangle]
 pub extern "C" fn bellbird_output_sample_rate() -> u32 {
     crate::current_engine().map_or(0, |e| e.pipeline.output_sample_rate())
+}
+
+/// Private Android entry point to unload the active default TTS engine for in-process hot-reload.
+/// Returns `VoiceStatus::Ok` when unloaded (or already idle), or an error status if a stream is active.
+#[no_mangle]
+pub extern "C" fn bellbird_reset_engine() -> VoiceStatus {
+    match crate::reset_default_engine() {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
 }
 
 #[no_mangle]

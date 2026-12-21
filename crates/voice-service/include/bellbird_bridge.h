@@ -38,6 +38,7 @@ VoiceStatus bellbird_init_native(
     const char* cache
 );
 uint32_t bellbird_output_sample_rate(void);
+VoiceStatus bellbird_reset_engine(void);
 
 /* Streaming, batch synthesis, alignment & audiobook buffering (ffi/stream.rs) */
 VoiceStatus bellbird_synthesize_stream_with_control(

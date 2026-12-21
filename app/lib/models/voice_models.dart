@@ -603,8 +603,10 @@ class PreviewPlaybackEvent {
 class EngineStatus {
   const EngineStatus({
     required this.ready,
+    this.engineGeneration = 0,
     this.modelName = '',
     this.modelSourceKey = '',
+    this.localFileStamp = '',
     this.error,
     this.htpActive,
     this.supportsStyleControl = false,
@@ -613,8 +615,10 @@ class EngineStatus {
   });
 
   final bool ready;
+  final int engineGeneration;
   final String modelName;
   final String modelSourceKey;
+  final String localFileStamp;
   final String? error;
 
   // Unknown must never be presented as CPU.
@@ -635,8 +639,10 @@ class EngineStatus {
     if (!ready || active == null || active == htpActive) return this;
     return EngineStatus(
       ready: ready,
+      engineGeneration: engineGeneration,
       modelName: modelName,
       modelSourceKey: modelSourceKey,
+      localFileStamp: localFileStamp,
       error: error,
       htpActive: active,
       supportsStyleControl: supportsStyleControl,
@@ -648,9 +654,11 @@ class EngineStatus {
   factory EngineStatus.fromMap(Map<dynamic, dynamic> map) {
     return EngineStatus(
       ready: map['ready'] == true,
+      engineGeneration: (map['engineGeneration'] as num?)?.toInt() ?? 0,
       htpActive: map['htpActive'] as bool?,
       modelName: (map['modelName'] as String?) ?? '',
       modelSourceKey: (map['modelSourceKey'] as String?) ?? '',
+      localFileStamp: (map['localFileStamp'] as String?)?.trim() ?? '',
       error: map['error'] as String?,
       supportsStyleControl: map['supportsStyleControl'] == true,
       supportsVoiceCloning: map['supportsVoiceCloning'] == true,

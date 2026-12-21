@@ -21,7 +21,7 @@ pub extern "C" fn bellbird_supports_batch4() -> u8 {
 /// The only input source for the public WAV. No user text, style, voice or settings.
 #[no_mangle]
 pub extern "C" fn bellbird_open_self_check() -> *mut StreamHandle {
-    let Ok(engine) = crate::current_engine() else {
+    let Ok((engine, active_stream)) = crate::current_engine_with_stream_guard() else {
         return ptr::null_mut();
     };
     let Some(diag) = engine.pipeline.diagnostics() else {
@@ -37,6 +37,7 @@ pub extern "C" fn bellbird_open_self_check() -> *mut StreamHandle {
     Box::into_raw(Box::new(StreamHandle {
         inner,
         alignment: Default::default(),
+        _active_stream: Some(active_stream),
         _lease: Some(lease),
     }))
 }

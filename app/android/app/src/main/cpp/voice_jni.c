@@ -1308,3 +1308,10 @@ Java_io_bellbird_tts_EngineBridge_nativeOutputSampleRate(JNIEnv* env, jclass cla
     (void)clazz;
     return (jint)bellbird_output_sample_rate();
 }
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeResetEngine(JNIEnv* env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_reset_engine();
+}

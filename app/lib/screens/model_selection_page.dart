@@ -81,6 +81,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   ModelCatalog _catalog = ModelCatalog.bundled;
   final Map<_ModelSource, ModelCatalog> _remoteCatalogBySource = {};
   late DeviceModelGuideInfo _guide = widget.guide;
+  late EngineStatus _engineStatus = widget.engineStatus;
   List<InstalledLocalModel> _installedLocal = const [];
   Map<String, ModelBenchmarkRecord> _benchmarks = const {};
   String _selectedModelId = '';
@@ -94,6 +95,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   bool _downloading = false;
   bool _cancelling = false;
   int _downloadGen = 0;
+  int _selectGen = 0;
+  int _engineStatusGen = 0;
   bool _manageShowAcquire = false;
   double _downloadProgress = 0.0;
   ModelDownloadStage _downloadStage = ModelDownloadStage.downloading;
@@ -107,13 +110,13 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   @override
   void initState() {
     super.initState();
-    final active = widget.engineStatus.modelName.trim();
-    final activeSource = widget.engineStatus.modelSourceKey.trim();
-    if (widget.engineStatus.ready &&
+    final active = _engineStatus.modelName.trim();
+    final activeSource = _engineStatus.modelSourceKey.trim();
+    if (_engineStatus.ready &&
         activeSource == 'private_files' &&
         active.isNotEmpty) {
       _selectedLocalFileName = active;
-    } else if (widget.engineStatus.ready && activeSource.startsWith('bbpack:')) {
+    } else if (_engineStatus.ready && activeSource.startsWith('bbpack:')) {
       final parts = activeSource.split(':');
       if (parts.length >= 2 && parts[1].isNotEmpty) {
         _selectedLocalFileName = parts[1];
@@ -136,6 +139,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       }
     }
     if (widget.engineStatus != oldWidget.engineStatus) {
+      _engineStatus = widget.engineStatus;
       _syncSelectionWithVisibleCatalog();
     }
   }
@@ -261,16 +265,23 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     required String modelName,
     required String modelSourceKey,
     ModelBenchmarkRecord? initialRecord,
+    String? initialTargetLocalFileStamp,
   }) async {
     final langController = AppLanguageScope.maybeOf(context);
+    final onModelReady = widget.onModelReady;
     final page = BenchmarkPage(
       bridge: widget.bridge,
       palette: widget.palette,
-      engineStatus: widget.engineStatus,
+      engineStatus: _engineStatus,
       guide: _guide,
       initialModelName: modelName,
       initialModelSourceKey: modelSourceKey,
       initialRecord: initialRecord,
+      initialTargetLocalFileStamp: initialTargetLocalFileStamp,
+      onModelChanged: () async {
+        await onModelReady?.call();
+        if (mounted) await _refreshEngineStatus();
+      },
     );
     await Navigator.of(context).push<ModelBenchmarkRecord?>(
       MaterialPageRoute(
@@ -280,7 +291,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       ),
     );
     if (!mounted) return;
-    await _refreshBenchmarks();
+    await Future.wait([_refreshBenchmarks(), _refreshEngineStatus()]);
   }
 
   Future<void> _refreshGuide() async {
@@ -339,6 +350,28 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     });
   }
 
+  Future<void> _refreshEngineStatus() async {
+    final gen = ++_engineStatusGen;
+    final latest = await widget.bridge.getEngineStatus();
+    if (!mounted || gen != _engineStatusGen) return;
+    setState(() {
+      _engineStatus = latest;
+      if (latest.ready) {
+        final active = latest.modelName.trim();
+        final activeSource = latest.modelSourceKey.trim();
+        if (activeSource == 'private_files' && active.isNotEmpty) {
+          _selectedLocalFileName = active;
+        } else if (activeSource.startsWith('bbpack:')) {
+          final parts = activeSource.split(':');
+          if (parts.length >= 2 && parts[1].isNotEmpty) {
+            _selectedLocalFileName = parts[1];
+          }
+        }
+      }
+      _syncSelectionWithVisibleCatalog();
+    });
+  }
+
   void _applyCatalog(ModelCatalog next) {
     setState(() {
       _catalog = next;
@@ -347,9 +380,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   bool get _hasExternalActiveRow {
-    final activeName = widget.engineStatus.modelName.trim();
-    final activeSource = widget.engineStatus.modelSourceKey.trim();
-    if (!widget.engineStatus.ready || activeName.isEmpty) return false;
+    final activeName = _engineStatus.modelName.trim();
+    final activeSource = _engineStatus.modelSourceKey.trim();
+    if (!_engineStatus.ready || activeName.isEmpty) return false;
     // `private_files` and `bbpack:*` live strictly inside `filesDir/models/`,
     // which `_installedLocal` authoritatively enumerates. Once deleted, a
     // stale `engineStatus` snapshot must never resurrect a ghost active row
@@ -358,7 +391,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       return false;
     }
     return !_installedLocal.any(
-      (item) => item.matchesActiveEngine(widget.engineStatus),
+      (item) => item.matchesActiveEngine(_engineStatus),
     );
   }
 
@@ -367,9 +400,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   /// Keeps the running version visibly separate without resurrecting deleted
   /// packs or masking catalog availability.
   bool get _hasSupersededActiveBbpackRow {
-    final activeName = widget.engineStatus.modelName.trim();
-    final activeSource = widget.engineStatus.modelSourceKey.trim();
-    if (!widget.engineStatus.ready ||
+    final activeName = _engineStatus.modelName.trim();
+    final activeSource = _engineStatus.modelSourceKey.trim();
+    if (!_engineStatus.ready ||
         activeName.isEmpty ||
         !activeSource.startsWith('bbpack:')) {
       return false;
@@ -378,7 +411,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     if (parts.length < 2 || parts[1].isEmpty) return false;
     final activePackId = parts[1];
     if (_installedLocal.any(
-      (item) => item.matchesActiveEngine(widget.engineStatus),
+      (item) => item.matchesActiveEngine(_engineStatus),
     )) {
       return false;
     }
@@ -449,7 +482,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       }
     }
     if (_hasExternalActiveRow) {
-      final activeStem = _stemOf(widget.engineStatus.modelName, '.qtts');
+      final activeStem = _stemOf(_engineStatus.modelName, '.qtts');
       final entryId = entry.id.trim().toLowerCase();
       if (activeStem.isNotEmpty && activeStem == entryId) {
         return true;
@@ -547,11 +580,18 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   Future<void> _selectInstalledModel(String fileName) async {
     if (_downloading || _importing) return;
+    final gen = ++_selectGen;
+    final onModelReady = widget.onModelReady;
     HapticFeedback.selectionClick();
     final res = await widget.bridge.selectLocalModel(fileName: fileName);
+    // Always sync parent/local UI to the actual engine state (covers fallback, unload, and pop-in-flight).
+    await onModelReady?.call();
     if (!mounted) return;
+    await _refreshEngineStatus();
+    if (!mounted || gen != _selectGen) return;
     final s = AppStrings.of(context);
     if (!res.ok) {
+      if (res.code == 'CANCELLED') return;
       _showSnack(
         res.code == 'APP_UPDATE_REQUIRED' ||
                 res.code == 'ARCH_INCOMPATIBLE' ||
@@ -568,7 +608,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       _showSnack(s.modelSelectedRestartSnack);
     } else if (res.initialized) {
       _showSnack(s.modelSelectedActiveSnack);
-      await widget.onModelReady?.call();
     } else {
       _showSnack(s.modelSavedNeedsRestartSnack);
     }
@@ -686,6 +725,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     int? expectedBytes,
   }) async {
     final gen = ++_downloadGen;
+    final onModelReady = widget.onModelReady;
     setState(() {
       _downloading = true;
       _cancelling = false;
@@ -705,6 +745,13 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         expectedBytes: expectedBytes,
         requestId: gen,
       );
+      if (gen != _downloadGen ||
+          _guide.chipSupportState != ChipSupportState.supported) {
+        return;
+      }
+      if (res.ok) {
+        await onModelReady?.call();
+      }
       if (!mounted ||
           gen != _downloadGen ||
           _guide.chipSupportState != ChipSupportState.supported) {
@@ -723,7 +770,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             _manageShowAcquire = false;
           }
         });
-        await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
+        await Future.wait([
+          _refreshInstalledLocal(),
+          _refreshBenchmarks(),
+          _refreshEngineStatus(),
+        ]);
         if (!mounted ||
             gen != _downloadGen ||
             _guide.chipSupportState != ChipSupportState.supported) {
@@ -731,9 +782,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         }
         if (res.initialized) {
           _showSnack(s.modelDownloadSuccessSnack);
-          await widget.onModelReady?.call();
         } else {
-          _showSnack(s.modelSavedNeedsRestartSnack);
+          _showSnack(
+            res.requiresRestart
+                ? s.modelSelectedRestartSnack
+                : s.modelSavedNeedsRestartSnack,
+          );
         }
         return;
       }
@@ -757,9 +811,13 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   Future<void> _importFromFolder() async {
+    final onModelReady = widget.onModelReady;
     setState(() => _importing = true);
     try {
       final res = await widget.bridge.importModelFolder();
+      if (res.ok && res.initialized) {
+        await onModelReady?.call();
+      }
       if (!mounted) return;
       final s = AppStrings.of(context);
       if (res.ok) {
@@ -767,7 +825,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         if (!mounted) return;
         if (res.initialized) {
           _showSnack(s.modelImportSuccessSnack(res.importedFiles.length));
-          await widget.onModelReady?.call();
+          await _refreshEngineStatus();
         } else {
           _showSnack(s.modelSavedNeedsRestartSnack);
         }
@@ -994,8 +1052,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   bool _isMusicInstalledItem(InstalledLocalModel item) {
     final match = _catalogEntryForInstalledItem(item);
     if (match != null) return _isMusicEntry(match);
-    if (item.matchesActiveEngine(widget.engineStatus)) {
-      return ModelModality.fromRaw(widget.engineStatus.modality) ==
+    if (item.matchesActiveEngine(_engineStatus)) {
+      return ModelModality.fromRaw(_engineStatus.modality) ==
           ModelModality.music;
     }
     return false;
@@ -1530,17 +1588,17 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     Color hairline,
   ) {
     final rows = <Widget>[];
-    final activeName = widget.engineStatus.modelName.trim();
+    final activeName = _engineStatus.modelName.trim();
     final selectedLocal = _selectedLocalFileName;
     final showExternalActiveRow =
         _hasExternalActiveRow || _hasSupersededActiveBbpackRow;
     if (showExternalActiveRow) {
       final bench = _benchmarkForModel(
-        sourceKey: widget.engineStatus.modelSourceKey,
+        sourceKey: _engineStatus.modelSourceKey,
         modelName: activeName,
       );
       final activeIsMusic =
-          ModelModality.fromRaw(widget.engineStatus.modality) ==
+          ModelModality.fromRaw(_engineStatus.modality) ==
           ModelModality.music;
       rows.add(
         _buildInstalledRow(
@@ -1556,7 +1614,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           benchmarkActionLabel: _benchmarkActionLabel(bench, s),
           onBenchmarkTap: () => _openBenchmark(
             modelName: activeName,
-            modelSourceKey: widget.engineStatus.modelSourceKey,
+            modelSourceKey: _engineStatus.modelSourceKey,
             initialRecord: bench,
           ),
         ),
@@ -1564,7 +1622,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
     }
     for (final item in _installedLocal) {
-      final isActive = item.matchesActiveEngine(widget.engineStatus);
+      final isActive = item.matchesActiveEngine(_engineStatus);
       final isSelected = selectedLocal != null
           ? item.fileName == selectedLocal
           : isActive;
@@ -1576,7 +1634,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           ? s.modelIncompatibleTag(item.incompatibleReason)
           : isActive
               ? s.modelActiveTag
-              : (isSelected && widget.engineStatus.ready
+              : (isSelected && _engineStatus.ready
                     ? s.modelPendingRestartTag
                     : s.modelInstalledTag);
       rows.add(
@@ -1604,6 +1662,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     modelName: item.effectiveModelName,
                     modelSourceKey: benchSourceKey,
                     initialRecord: bench,
+                    initialTargetLocalFileStamp: item.localFileStamp,
                   )
               : null,
           deleteTooltip: s.modelDeleteTooltip,

@@ -76,13 +76,28 @@ class PreviewPlayer(
         var baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
 
         previews.submit({ generation.get() == myGen }) {
-            val cancelToken = try {
-                if (EngineBridge.ensureInitialized(context)) EngineBridge.nativeCancelTokenNew() else 0L
+            val snapshot = try {
+                if (EngineBridge.ensureInitialized(context)) {
+                    EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
+                } else {
+                    null
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Preview initialization failed", e)
+                null
+            }
+            val cancelToken = if (snapshot != null) {
+                try {
+                    EngineBridge.nativeCancelTokenNew()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Preview cancel token allocation failed", e)
+                    0L
+                }
+            } else {
                 0L
             }
-            if (cancelToken == 0L) {
+            if (snapshot == null || cancelToken == 0L) {
+                if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
                 emitState(myGen, requestId, playing = false, progress = clampedStart,
                     elapsedMs = baseElapsedMs, totalMs = estimatedTotalMs, completed = false, failed = true)
                 return@submit
@@ -96,10 +111,10 @@ class PreviewPlayer(
                 activeCancelToken = cancelToken
             }
 
+            val sampleRate = snapshot.outputHz
+            val chunkBytes = snapshot.chunkBytes
             val statusBuf = IntArray(1)
             val metaBuf = IntArray(2)
-            val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
-            val pcmBytes = ByteArray(EngineBridge.chunkBytes)
 
             var streamHandle = 0L
             var track: AudioTrack? = null
@@ -116,8 +131,10 @@ class PreviewPlayer(
             }
 
             var admitted = false
-            val measurement = Diagnostics.streams.begin(Route.PREVIEW, EngineBridge.outputHz)
+            val measurement = Diagnostics.streams.begin(Route.PREVIEW, sampleRate)
             try {
+                val directBuf = ByteBuffer.allocateDirect(chunkBytes)
+                val pcmBytes = ByteArray(chunkBytes)
                 if (EngineBridge.isHtpActiveIfInitialized()) {
                     admitted = PlaybackAdmission.npu.enter { generation.get() != myGen }
                     if (!admitted || generation.get() != myGen) {
@@ -147,7 +164,7 @@ class PreviewPlayer(
                         isExplicitOverride -> EngineBridge.INTENT_MANUAL_OVERRIDE
                         else -> EngineBridge.INTENT_FOLLOW_SETTINGS
                     }
-                    EngineBridge.nativeSynthesizeStreamWithIntent(
+                    EngineBridge.openSynthesizeStreamWithIntent(
                         sliceText,
                         voiceId,
                         effectiveRate,
@@ -155,14 +172,16 @@ class PreviewPlayer(
                         effectivePrompt,
                         cancelToken,
                         statusBuf,
+                        expectedGeneration = snapshot.generation,
                     )
                 } else {
-                    EngineBridge.nativeSynthesizeStream(
+                    EngineBridge.openSynthesizeStream(
                         sliceText,
                         voiceId,
                         rate,
                         cancelToken,
                         statusBuf,
+                        expectedGeneration = snapshot.generation,
                     )
                 }
                 if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
@@ -176,12 +195,12 @@ class PreviewPlayer(
 
                 measurement.outcome = Outcome.PLAYBACK_FAILED
                 val minBufSize = AudioTrack.getMinBufferSize(
-                    EngineBridge.outputHz,
+                    sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(EngineBridge.chunkBytes)
+                ).coerceAtLeast(chunkBytes)
 
-                val trackBufferBytes = maxOf(minBufSize * 4, EngineBridge.chunkBytes * 4)
+                val trackBufferBytes = maxOf(minBufSize * 4, chunkBytes * 4)
                 track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -191,7 +210,7 @@ class PreviewPlayer(
                     )
                     .setAudioFormat(
                         AudioFormat.Builder()
-                            .setSampleRate(EngineBridge.outputHz)
+                            .setSampleRate(sampleRate)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
@@ -209,7 +228,7 @@ class PreviewPlayer(
 
                 var started = false
                 // Rust gates the first pull. Only prime the small hardware buffer here.
-                val prefillBytes = EngineBridge.chunkBytes * 2L
+                val prefillBytes = chunkBytes * 2L
                 var totalWrittenBytes = 0L
                 var lastAmplitude = 0.0
 
@@ -252,7 +271,7 @@ class PreviewPlayer(
                         if (!started) break
                     }
                     if (started && generation.get() == myGen) {
-                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / EngineBridge.outputHz
+                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / sampleRate
                         val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
                         val amp = computeRmsAmplitude(pcmBytes, bytesWritten)
                         lastAmplitude = amp
@@ -283,7 +302,7 @@ class PreviewPlayer(
                                 minBufSize = minBufSize,
                             )
                             if (padBytes > 0L) {
-                                val silenceChunk = ByteArray(EngineBridge.outputHz * 2 / 20) // 50 ms
+                                val silenceChunk = ByteArray(sampleRate * 2 / 20) // 50 ms
                                 var padRemaining = padBytes
                                 while (padRemaining > 0L && generation.get() == myGen) {
                                     val toWrite = minOf(padRemaining, silenceChunk.size.toLong()).toInt()
@@ -297,7 +316,7 @@ class PreviewPlayer(
                             if (generation.get() == myGen) {
                                 val drained = drainAudioTrackPlayback(
                                     totalFrames = totalWrittenFrames,
-                                    sampleRate = EngineBridge.outputHz,
+                                    sampleRate = sampleRate,
                                     bufferFrames = bufferFrames,
                                     cancelled = { generation.get() != myGen },
                                     headPosition = {
@@ -309,7 +328,7 @@ class PreviewPlayer(
                                     },
                                     onProgress = { headFrames ->
                                         if (generation.get() == myGen) {
-                                            val playedMs = headFrames * 1000L / EngineBridge.outputHz
+                                            val playedMs = headFrames * 1000L / sampleRate
                                             val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
                                             val remainingFrac = ((totalWrittenFrames - headFrames).toDouble() /
                                                 bufferFrames.coerceAtLeast(1)).coerceIn(0.0, 1.0)

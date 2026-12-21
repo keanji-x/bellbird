@@ -55,6 +55,7 @@ class InstalledLocalModel {
     required this.fileName,
     required this.sizeBytes,
     this.sourceKey,
+    this.localFileStamp,
     this.packId,
     this.modelId,
     this.modelFile,
@@ -70,6 +71,7 @@ class InstalledLocalModel {
   final String fileName;
   final int sizeBytes;
   final String? sourceKey;
+  final String? localFileStamp;
   final String? packId;
   final String? modelId;
   final String? modelFile;
@@ -100,17 +102,29 @@ class InstalledLocalModel {
           activeSource == exactSource &&
           activeName == effectiveModelName;
     }
-    return activeSource == 'private_files' && activeName == fileName;
+    if (activeSource != 'private_files' || activeName != fileName) {
+      return false;
+    }
+    final itemStamp = localFileStamp?.trim() ?? '';
+    final statusStamp = status.localFileStamp.trim();
+    if (itemStamp.isNotEmpty && statusStamp.isNotEmpty) {
+      return itemStamp == statusStamp;
+    }
+    return true;
   }
 
   factory InstalledLocalModel.fromMap(Map<dynamic, dynamic> map) {
     final rawFormat = (map['format'] as String?)?.trim();
     final rawSourceKey = (map['sourceKey'] as String?)?.trim();
+    final rawStamp = (map['localFileStamp'] as String?)?.trim();
     return InstalledLocalModel(
       fileName: (map['fileName'] as String?) ?? '',
       sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
       sourceKey: (rawSourceKey != null && rawSourceKey.isNotEmpty)
           ? rawSourceKey
+          : null,
+      localFileStamp: (rawStamp != null && rawStamp.isNotEmpty)
+          ? rawStamp
           : null,
       packId: (map['packId'] as String?)?.trim(),
       modelId: (map['modelId'] as String?)?.trim(),
@@ -147,12 +161,14 @@ class ModelTransferResult {
     this.code,
     this.fileName,
     this.initialized = false,
+    this.requiresRestart = false,
   });
 
   final bool ok;
   final String? code;
   final String? fileName;
   final bool initialized;
+  final bool requiresRestart;
 
   factory ModelTransferResult.fromMap(Map<dynamic, dynamic> map) =>
       ModelTransferResult(
@@ -160,6 +176,7 @@ class ModelTransferResult {
         code: map['code'] as String?,
         fileName: map['fileName'] as String?,
         initialized: map['initialized'] == true,
+        requiresRestart: map['requiresRestart'] == true,
       );
 }
 

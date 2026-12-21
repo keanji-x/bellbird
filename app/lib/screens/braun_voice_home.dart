@@ -391,6 +391,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         ),
       ),
     );
+    if (mounted) {
+      await _ctrl.recheckModelPack();
+    }
   }
 
   Future<void> _openModelInfoSheet() async {
@@ -436,10 +439,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
               palette: _ctrl.currentVoice.palette,
               engineStatus: _ctrl.engineStatus,
               guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
+              onModelChanged: _ctrl.recheckModelPack,
             ),
           ),
         ),
       );
+      if (mounted) {
+        await _ctrl.recheckModelPack();
+      }
       return null;
     }
     if (action == ReadingSettingsAction.diagnostics) {

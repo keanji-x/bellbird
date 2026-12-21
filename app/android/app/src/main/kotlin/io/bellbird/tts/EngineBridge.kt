@@ -11,7 +11,32 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
 import kotlin.concurrent.withLock
+import kotlin.concurrent.write
+
+/**
+ * Immutable metadata snapshot for the currently loaded native engine instance.
+ * [generation] increments monotonically on every successful load/reload so concurrent
+ * stream callers and Flutter UI can detect even same-name/in-place replacements reliably.
+ */
+internal data class EngineSnapshot(
+    val generation: Long,
+    val outputHz: Int,
+    val modelName: String,
+    val modelSourceKey: String,
+    val localFileStamp: String,
+    val htpActive: Boolean = false,
+    val supportsBatch4: Boolean = false,
+    val supportsStyleControl: Boolean = false,
+    val supportsVoiceCloning: Boolean = false,
+    val voices: List<VoiceEntry> = emptyList(),
+    val voiceRevision: Long = 0L,
+) {
+    val chunkBytes: Int get() = outputHz / 5 * 2 // 200 ms mono PCM16
+}
 
 /**
  * Singleton JNI bridge to the frozen 6-API Rust C-ABI (`libvoice_engine.so` via `libvoice_jni.so`).
@@ -26,14 +51,112 @@ object EngineBridge {
         "voxcpm_1.5.qtts",
     )
 
-    // Rust binds one immutable output format per engine process. Read only after init.
-    val outputHz: Int by lazy {
-        nativeOutputSampleRate().also { check(it > 0) { "PCM format unavailable" } }
-    }
+    private val generationSeq = AtomicLong(0L)
+    private val voiceRevisionSeq = AtomicLong(0L)
+    private val streamResetLock = ReentrantReadWriteLock()
+    private val snapshotLock = Any()
+
+    // Atomic immutable snapshot of the currently loaded engine instance.
+    @Volatile
+    private var activeSnapshot: EngineSnapshot? = null
+
+    internal fun currentSnapshot(): EngineSnapshot? = activeSnapshot
+
+    val outputHz: Int
+        get() {
+            val cached = activeSnapshot?.outputHz ?: 0
+            if (cached > 0) return cached
+            val rate = nativeOutputSampleRate()
+            check(rate > 0) { "PCM format unavailable" }
+            return rate
+        }
     const val CHANNELS = 1
     val chunkBytes: Int get() = outputHz / 5 * 2 // 200 ms mono PCM16
 
     @JvmStatic private external fun nativeOutputSampleRate(): Int
+    @JvmStatic external fun nativeResetEngine(): Int
+
+    /**
+     * Opens a synthesis stream while holding [streamResetLock]'s read lock so hot-reload reset
+     * cannot interleave with stream creation. Returns `0L` with [STATUS_ERR_NOT_INIT] if
+     * [expectedGeneration] no longer matches the active engine snapshot.
+     */
+    fun openSynthesizeStream(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+        expectedGeneration: Long = 0L,
+    ): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            if (outStatus.isNotEmpty()) outStatus[0] = STATUS_ERR_NOT_INIT
+            return@read 0L
+        }
+        nativeSynthesizeStream(text, voiceId, speechRate, cancelTokenPtr, outStatus)
+    }
+
+    fun openSynthesizeStreamWithControl(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+        expectedGeneration: Long = 0L,
+    ): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            if (outStatus.isNotEmpty()) outStatus[0] = STATUS_ERR_NOT_INIT
+            return@read 0L
+        }
+        nativeSynthesizeStreamWithControl(
+            text, voiceId, speechRate, controlPrompt, cancelTokenPtr, outStatus,
+        )
+    }
+
+    fun openSynthesizeStreamWithIntent(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        intentMode: Int,
+        controlPrompt: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+        expectedGeneration: Long = 0L,
+    ): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            if (outStatus.isNotEmpty()) outStatus[0] = STATUS_ERR_NOT_INIT
+            return@read 0L
+        }
+        nativeSynthesizeStreamWithIntent(
+            text, voiceId, speechRate, intentMode, controlPrompt, cancelTokenPtr, outStatus,
+        )
+    }
+
+    fun openSynthesizeBatchStream(
+        sentences: Array<String>,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+        expectedGeneration: Long = 0L,
+    ): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            if (outStatus.isNotEmpty()) outStatus[0] = STATUS_ERR_NOT_INIT
+            return@read 0L
+        }
+        nativeSynthesizeBatchStream(
+            sentences, voiceId, speechRate, controlPrompt, cancelTokenPtr, outStatus,
+        )
+    }
+
+    fun openSelfCheckStream(expectedGeneration: Long = 0L): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            return@read 0L
+        }
+        nativeOpenSelfCheck()
+    }
 
     const val STATUS_OK = 0
     const val STATUS_ERR_NOT_INIT = 1
@@ -46,16 +169,7 @@ object EngineBridge {
     @Volatile
     private var thermalRegistered = false
 
-    @Volatile
-    private var activeModelName: String = ""
-
-    @Volatile
-    private var activeModelSourceKey: String = ""
-
-    @Volatile
-    private var activeLocalFileStamp: String = ""
-
-    internal fun activeLocalFileStamp(): String = activeLocalFileStamp
+    internal fun activeLocalFileStamp(): String = activeSnapshot?.localFileStamp.orEmpty()
 
     @Volatile
     private var lastInitError: String? = null
@@ -555,6 +669,9 @@ object EngineBridge {
             null
         }
         val manifestMismatch = shouldStage && verifiedPlan == null
+        if (manifestMismatch) {
+            Log.w(TAG, "[$sourceLabel] accel_bundle_manifest.json mismatch (signed=${signedAccelFiles.size} files); failing closed")
+        }
         val backendAssets: Map<String, List<String>> = if (verifiedPlan != null) {
             // Stage strictly the Ed25519-signed filenames — NEVER re-enumerate on-disk directory.
             linkedMapOf(accelBackend to signedAccelFiles.keys.sorted())
@@ -678,7 +795,42 @@ object EngineBridge {
         }
 
     fun ensureInitialized(context: Context): Boolean = initGate.ensureInitialized {
+        initializeLocked(context.applicationContext)
+    }
+
+    /**
+     * Unloads the active native engine (when idle) and initializes the newly preferred model
+     * without requiring a process restart. Returns `false` cleanly if a synthesis stream is
+     * currently active (preserving the existing loaded model).
+     */
+    fun reloadModel(context: Context): Boolean {
         val appCtx = context.applicationContext
+        return initGate.reload(
+            resetLocked = { clearState ->
+                streamResetLock.write {
+                    val status = nativeResetEngine()
+                    if (status != STATUS_OK) {
+                        Log.w(TAG, "Unable to reset active native engine for hot-reload (status=$status)")
+                        false
+                    } else {
+                        // Clear snapshot, presets, initialized flag, and voice catalog atomically
+                        // BEFORE releasing streamResetLock.writeLock().
+                        synchronized(snapshotLock) {
+                            activeSnapshot = null
+                        }
+                        synchronized(presetCacheLock) {
+                            cachedBuiltinStylePresets = null
+                        }
+                        clearState()
+                        true
+                    }
+                }
+            },
+            initializeLocked = { initializeLocked(appCtx) },
+        )
+    }
+
+    private fun initializeLocked(appCtx: Context): Boolean {
         installBreadcrumb(appCtx)
         Diagnostics.engine = EngineFacts(init = InitState.LOADING)
         emitInitProgress(EngineInitProgress.STAGE_DISCOVERING)
@@ -786,16 +938,15 @@ object EngineBridge {
                 sourceLabel = "empty",
             )
             Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
-            activeModelName = ""
-            activeModelSourceKey = ""
-            activeLocalFileStamp = ""
+            activeSnapshot = null
             lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
             emitInitProgress(EngineInitProgress.STAGE_MISSING)
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
-            return@ensureInitialized false
+            return false
         }
 
         var firstFailure: String? = null
+        var lastOpenedLocalStamp = ""
         val outcome = tryInitializeOrderedModelSources(
             sources = orderedSources,
             wrapSource = { source, block ->
@@ -935,13 +1086,23 @@ object EngineBridge {
                         if (modelFile == null) {
                             "本地模型文件缺失（$modelName）"
                         } else {
+                            val stampBefore = BbpackInstaller.computeLocalQttsStamp(modelFile).orEmpty()
                             val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
                             if (status == STATUS_ERR_INVALID_MODEL) {
                                 Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
                             }
                             if (status == STATUS_OK) {
-                                Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
-                                null
+                                val stampAfter = BbpackInstaller.computeLocalQttsStamp(modelFile).orEmpty()
+                                if (stampBefore.isEmpty() || stampAfter != stampBefore) {
+                                    nativeResetEngine()
+                                    val err = "本地模型在加载期间已变更（${modelFile.name}）"
+                                    Log.w(TAG, err)
+                                    err
+                                } else {
+                                    lastOpenedLocalStamp = stampBefore
+                                    Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
+                                    null
+                                }
                             } else {
                                 val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
                                 Log.e(TAG, err)
@@ -993,13 +1154,35 @@ object EngineBridge {
                 if (reloadStatus != STATUS_OK) {
                     Log.w(TAG, "Failed to reload custom voices dir after anchor sync: status=$reloadStatus")
                 }
-                // Finalize engine metadata before EngineInitGate refreshes cachedVoices and releases initialized=true.
-                activeModelName = modelName
-                activeModelSourceKey = source.sourceKey
-                activeLocalFileStamp = when (val payload = source.payload) {
-                    is ModelSourcePayload.DirectoryPayload ->
-                        payload.filesByName[modelName]?.let(BbpackInstaller::computeLocalQttsStamp).orEmpty()
+                // Finalize atomic engine snapshot before EngineInitGate refreshes cachedVoices and releases initialized=true.
+                val loadedOutputHz = nativeOutputSampleRate().takeIf { it > 0 } ?: 0
+                val localStamp = when (source.payload) {
+                    is ModelSourcePayload.DirectoryPayload -> lastOpenedLocalStamp
                     else -> ""
+                }
+                val loadedHtpActive = nativeIsHtpActive()
+                val loadedBatch4 = nativeSupportsBatch4()
+                val loadedStyleControl = nativeSupportsStyleControl()
+                val loadedVoiceCloning = nativeSupportsVoiceCloning()
+                val loadedVoices = cachedVoices.refresh()
+                val loadedVoiceRev = voiceRevisionSeq.incrementAndGet()
+                synchronized(presetCacheLock) {
+                    cachedBuiltinStylePresets = null
+                }
+                synchronized(snapshotLock) {
+                    activeSnapshot = EngineSnapshot(
+                        generation = generationSeq.incrementAndGet(),
+                        outputHz = loadedOutputHz,
+                        modelName = modelName,
+                        modelSourceKey = source.sourceKey,
+                        localFileStamp = localStamp,
+                        htpActive = loadedHtpActive,
+                        supportsBatch4 = loadedBatch4,
+                        supportsStyleControl = loadedStyleControl,
+                        supportsVoiceCloning = loadedVoiceCloning,
+                        voices = loadedVoices,
+                        voiceRevision = loadedVoiceRev,
+                    )
                 }
                 lastInitError = null
                 registerThermalObserver(appCtx)
@@ -1016,19 +1199,17 @@ object EngineBridge {
                 EngineInitProgress.STAGE_READY,
                 displayModelLabel(outcome.source, outcome.modelName),
             )
-            return@ensureInitialized true
+            return true
         }
 
         if (Diagnostics.engine.init == InitState.LOADING) {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
         }
-        activeModelName = ""
-        activeModelSourceKey = ""
-        activeLocalFileStamp = ""
+        activeSnapshot = null
         lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
         emitInitProgress(EngineInitProgress.STAGE_FAILED)
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
-        false
+        return false
     }
 
     private fun seedBundledBuiltinAnchorsFromDir(
@@ -1100,15 +1281,19 @@ object EngineBridge {
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
     fun getCachedEngineStatus(): Map<String, Any?> {
-        val ready = initGate.initialized
+        val snap = activeSnapshot
+        val ready = initGate.initialized && snap != null
         return hashMapOf(
             "ready" to ready,
-            "modelName" to activeModelName,
-            "modelSourceKey" to activeModelSourceKey,
+            "engineGeneration" to (snap?.generation ?: 0L),
+            "modelName" to snap?.modelName.orEmpty(),
+            "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
+            "localFileStamp" to snap?.localFileStamp.orEmpty(),
             "error" to lastInitError,
-            "htpActive" to (ready && nativeIsHtpActive()),
-            "supportsBatch4" to (ready && nativeSupportsBatch4()),
-            "supportsStyleControl" to (ready && nativeSupportsStyleControl()),
+            "htpActive" to (ready && snap.htpActive),
+            "supportsBatch4" to (ready && snap.supportsBatch4),
+            "supportsStyleControl" to (ready && snap.supportsStyleControl),
+            "supportsVoiceCloning" to (ready && snap.supportsVoiceCloning),
         )
     }
 
@@ -1134,23 +1319,72 @@ object EngineBridge {
         return initGate.readCachedVoicesOrTriggerInit { ensureInitialized(appCtx) }
     }
 
+    /**
+     * Refreshes runtime accelerator capabilities (`htpActive`, `supportsBatch4`) for the active
+     * snapshot under `streamResetLock.read` -> `snapshotLock` so fallback from NPU to CPU is
+     * reflected atomically without racing hot-reload reset.
+     */
+    internal fun refreshRuntimeCapabilities(expectedGeneration: Long = 0L): EngineSnapshot? =
+        streamResetLock.read {
+            val snap = activeSnapshot ?: return@read null
+            val gen = snap.generation
+            if (expectedGeneration > 0L && gen != expectedGeneration) return@read null
+            if (!initGate.initialized) return@read null
+            val liveHtp = nativeIsHtpActive()
+            val liveBatch4 = nativeSupportsBatch4()
+            synchronized(snapshotLock) {
+                val cur = activeSnapshot ?: return@read null
+                if (cur.generation != gen) return@read null
+                if (cur.htpActive == liveHtp && cur.supportsBatch4 == liveBatch4) {
+                    cur
+                } else {
+                    cur.copy(htpActive = liveHtp, supportsBatch4 = liveBatch4).also {
+                        activeSnapshot = it
+                    }
+                }
+            }
+        }
+
+    /**
+     * Refreshes the voice catalog under `streamResetLock.read` -> `snapshotLock`, updating the
+     * active snapshot only if the generation still matches and the revision is monotonically newer.
+     */
+    internal fun refreshVoicesInSnapshot(): List<VoiceEntry> = streamResetLock.read {
+        val snap = activeSnapshot ?: return@read emptyList()
+        val gen = snap.generation
+        val rev = voiceRevisionSeq.incrementAndGet()
+        val refreshed = cachedVoices.refresh()
+        synchronized(snapshotLock) {
+            val cur = activeSnapshot ?: return@read refreshed
+            if (cur.generation == gen && rev > cur.voiceRevision) {
+                activeSnapshot = cur.copy(voices = refreshed, voiceRevision = rev)
+            }
+        }
+        refreshed
+    }
+
     /** Non-blocking HTP active check reflecting actual runtime execution profile & poison state. */
-    fun isHtpActiveIfInitialized(): Boolean = initGate.initialized && nativeIsHtpActive()
+    fun isHtpActiveIfInitialized(): Boolean =
+        if (!initGate.initialized) false else refreshRuntimeCapabilities()?.htpActive == true
 
     /** Non-blocking Batch=4 capability check. */
-    fun supportsBatch4IfInitialized(): Boolean = initGate.initialized && nativeSupportsBatch4()
+    fun supportsBatch4IfInitialized(): Boolean =
+        if (!initGate.initialized) false else refreshRuntimeCapabilities()?.supportsBatch4 == true
 
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
-        val ready = initGate.initialized
+        val snap = refreshRuntimeCapabilities() ?: activeSnapshot
+        val ready = initGate.initialized && snap != null
         return hashMapOf(
             "ready" to ready,
-            "modelName" to activeModelName,
-            "modelSourceKey" to activeModelSourceKey,
+            "engineGeneration" to (snap?.generation ?: 0L),
+            "modelName" to snap?.modelName.orEmpty(),
+            "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
+            "localFileStamp" to snap?.localFileStamp.orEmpty(),
             "error" to lastInitError,
-            "supportsStyleControl" to (ready && nativeSupportsStyleControl()),
-            "supportsVoiceCloning" to (ready && nativeSupportsVoiceCloning()),
-            "htpActive" to isHtpActiveIfInitialized(),
+            "supportsStyleControl" to (ready && snap.supportsStyleControl),
+            "supportsVoiceCloning" to (ready && snap.supportsVoiceCloning),
+            "htpActive" to (ready && snap.htpActive),
         )
     }
 
@@ -1162,7 +1396,8 @@ object EngineBridge {
     internal fun currentInitError(): String? = lastInitError
 
     internal fun afterVoiceMutation(status: Int) {
-        cachedVoices.afterMutation(status)
+        if (status != STATUS_OK) return
+        refreshVoicesInSnapshot()
     }
 
     fun listCustomVoicesJson(context: Context): String =

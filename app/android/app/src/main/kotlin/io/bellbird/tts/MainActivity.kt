@@ -104,6 +104,7 @@ class MainActivity : FlutterActivity() {
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
             emitDownloadEvent = { payload -> modelDownloadEventSink?.success(payload) },
+            stopPreview = { previewPlayer.stop(emitIdle = true) },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler)
 

@@ -82,6 +82,7 @@ class HomePlaybackController extends ChangeNotifier {
   EngineStatus _engineStatus = const EngineStatus(ready: false);
   DeviceModelGuideInfo? _modelGuideInfo;
   bool _recheckingModel = false;
+  bool _recheckPending = false;
 
   late PassageTimeline _timeline;
   double? _scrubProgress;
@@ -439,9 +440,20 @@ class HomePlaybackController extends ChangeNotifier {
     if (_disposed || revision != _refreshRevision) return;
     final guide = status.ready ? null : await bridge.getDeviceModelGuideInfo();
     if (_disposed || revision != _refreshRevision) return;
+    final prevStatus = _engineStatus;
     _engineStatus = status;
     _modelGuideInfo = status.ready ? null : guide;
     reading.refresh(setup, modelReady: status.ready);
+    final hasModelIdentity =
+        status.modelName.isNotEmpty || status.modelSourceKey.isNotEmpty;
+    final generationChanged = status.engineGeneration > 0 &&
+        prevStatus.engineGeneration != status.engineGeneration;
+    final modelChanged = prevStatus.ready &&
+        status.ready &&
+        (generationChanged ||
+            (hasModelIdentity &&
+                (prevStatus.modelName != status.modelName ||
+                    prevStatus.modelSourceKey != status.modelSourceKey)));
     if (!status.ready) {
       _catalog = null;
       _voices = const [];
@@ -463,18 +475,26 @@ class HomePlaybackController extends ChangeNotifier {
         }
       });
     }
-    if (voicesUnavailable) await reloadVoices();
+    if (voicesUnavailable || modelChanged) await reloadVoices();
   }
 
   /// Rechecks model availability. Returns `true` when engine is ready after check.
+  /// Coalesces concurrent callers so an in-flight activation callback is never dropped.
   Future<bool> recheckModelPack() async {
-    if (_recheckingModel) return _engineStatus.ready;
+    if (_recheckingModel) {
+      _recheckPending = true;
+      return _engineStatus.ready;
+    }
     _recheckingModel = true;
     _notify();
     try {
-      await refreshSystemTtsStatus();
+      do {
+        _recheckPending = false;
+        await refreshSystemTtsStatus();
+      } while (_recheckPending && !_disposed);
       return _engineStatus.ready;
     } finally {
+      _recheckPending = false;
       if (!_disposed) {
         _recheckingModel = false;
         _notify();
