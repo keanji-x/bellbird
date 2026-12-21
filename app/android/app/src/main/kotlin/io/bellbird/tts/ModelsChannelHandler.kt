@@ -35,6 +35,7 @@ internal fun runDownloadWithOrderedFinalization(
     stopService: () -> Unit,
     releaseToken: () -> Unit,
     completeReply: (Map<String, Any?>) -> Unit,
+    buildFallbackReply: ((code: String, initialized: Boolean) -> Map<String, Any?>)? = null,
     block: () -> DownloadTerminalOutcome,
 ) {
     val outcome = try {
@@ -46,7 +47,7 @@ internal fun runDownloadWithOrderedFinalization(
         val initializedNow = runCatching(isEngineInitialized).getOrDefault(false)
         DownloadTerminalOutcome(
             terminalEvent = buildFallbackEvent(fallbackState, fallbackCode, initializedNow),
-            replyPayload = mapOf(
+            replyPayload = buildFallbackReply?.invoke(fallbackCode, initializedNow) ?: mapOf(
                 "ok" to false,
                 "code" to fallbackCode,
                 "fileName" to fileName,
@@ -70,6 +71,259 @@ internal fun runDownloadWithOrderedFinalization(
     completeReply(outcome.replyPayload)
 }
 
+/**
+ * Picks the target to activate after a local folder or single-file import:
+ * prefers the first compatible `.bbpack` pack directory, falling back to the first imported `.qtts`.
+ */
+internal fun pickLocalImportActivationTarget(
+    imported: List<String>,
+    modelsDir: File,
+    boundaryDir: File,
+    trustedPublicKeys: List<ByteArray>,
+    currentAppVersionCode: Long,
+    deviceHexagonArch: String,
+): Pair<String, String?>? {
+    for (name in imported) {
+        if (!BbpackInstaller.isSafePackId(name)) continue
+        val packDir = File(modelsDir, name)
+        if (!packDir.isDirectory) continue
+        val verified = BbpackInstaller.verifyInstalledPackDir(
+            packDir = packDir,
+            boundaryDir = boundaryDir,
+            trustedPublicKeys = trustedPublicKeys,
+            currentAppVersionCode = currentAppVersionCode,
+            deviceHexagonArch = deviceHexagonArch,
+        )
+        if (verified != null && verified.compatible) {
+            return name to name
+        }
+    }
+    for (name in imported) {
+        if (isQttsFilename(name) && File(modelsDir, name).isFile) {
+            return name to null
+        }
+    }
+    return null
+}
+
+/**
+ * Pure-JVM testable single-flight coordinator helper for local import execution:
+ * acquires a shared [ModelDownloadManager.CancelToken] (mutually exclusive with online downloads),
+ * registers the `local_import` / `copying` snapshot in [ActiveDownloadTracker], runs [importWork]
+ * and optional [activate] under [runDownloadWithOrderedFinalization], and guarantees stop-FGS ->
+ * prepare-terminal -> release-token -> dispatch-event -> reply ordering on every exit path.
+ */
+internal fun runUnifiedLocalImport(
+    downloader: ModelDownloadManager,
+    tracker: ActiveDownloadTracker,
+    ownedTokenRef: AtomicReference<ModelDownloadManager.CancelToken?>,
+    sessionId: String,
+    requestId: Int?,
+    allocateSwitchSeq: () -> Long = { 0L },
+    startService: () -> Long,
+    updateService: (fgsToken: Long, progress: Double, stage: String) -> Unit,
+    stopService: (fgsToken: Long) -> Unit,
+    isEngineInitialized: () -> Boolean,
+    dispatchReply: (Map<String, Any?>) -> Unit,
+    onRejectedSubmit: (block: () -> Unit) -> Boolean = { it(); true },
+    cleanupImportedBenchmarks: ((imported: List<String>) -> Unit)? = null,
+    activate: ((imported: List<String>, switchSeq: Long, emitInitializing: () -> Unit) -> Pair<Boolean, Boolean>)? = null,
+    importWork: (
+        token: ModelDownloadManager.CancelToken,
+        emitProgress: (stage: String, progress: Double, currentFileIndex: Int, totalFiles: Int) -> Unit,
+    ) -> Map<String, Any?>,
+): Boolean {
+    val token = downloader.acquireDownloadToken() ?: run {
+        dispatchReply(
+            mapOf(
+                "ok" to false,
+                "code" to "BUSY",
+                "importedFiles" to emptyList<String>(),
+                "initialized" to isEngineInitialized(),
+                "requiresRestart" to false,
+            ),
+        )
+        return false
+    }
+    ownedTokenRef.set(token)
+    val switchSeq = allocateSwitchSeq()
+    tracker.begin(
+        token = token,
+        fileName = "",
+        expectedBytes = -1L,
+        requestId = requestId,
+        source = "local_import",
+        initialState = "copying",
+        sessionId = sessionId,
+        currentFileIndex = 1,
+        totalFiles = 1,
+    )
+    val accepted = onRejectedSubmit {
+        var fgsToken = 0L
+        val lastProgress = AtomicReference(0.0)
+        val lastFileIndex = AtomicReference(1)
+        val lastTotalFiles = AtomicReference(1)
+        runDownloadWithOrderedFinalization(
+            token = token,
+            tracker = tracker,
+            isCancelled = token::isCancelled,
+            isEngineInitialized = isEngineInitialized,
+            buildFallbackEvent = { state, code, initializedNow ->
+                LocalModelImporter.buildLocalImportProgressEvent(
+                    sessionId = sessionId,
+                    stage = state,
+                    progress = lastProgress.get(),
+                    currentFileIndex = lastFileIndex.get(),
+                    totalFiles = lastTotalFiles.get(),
+                    requestId = requestId,
+                    code = code,
+                    initialized = initializedNow,
+                    requiresRestart = false,
+                )
+            },
+            buildFallbackReply = { code, initializedNow ->
+                mapOf(
+                    "ok" to false,
+                    "code" to code,
+                    "importedFiles" to emptyList<String>(),
+                    "initialized" to initializedNow,
+                    "requiresRestart" to false,
+                )
+            },
+            fileName = "",
+            stopService = {
+                if (fgsToken != 0L) stopService(fgsToken)
+            },
+            releaseToken = {
+                ownedTokenRef.compareAndSet(token, null)
+                downloader.releaseDownloadToken(token)
+            },
+            completeReply = dispatchReply,
+        ) {
+            fgsToken = startService()
+            val emitUiProgress: (String, Double, Int, Int) -> Unit =
+                { stage, progress, currentFileIndex, totalFiles ->
+                    if (!ActiveDownloadTracker.isTerminalState(stage)) {
+                        lastProgress.set(progress)
+                        lastFileIndex.set(currentFileIndex.coerceAtLeast(1))
+                        lastTotalFiles.set(totalFiles.coerceAtLeast(1))
+                        if (stage == "copying" ||
+                            stage == "verifying" ||
+                            stage == "extracting" ||
+                            stage == "initializing"
+                        ) {
+                            updateService(fgsToken, progress, stage)
+                        }
+                        val event = LocalModelImporter.buildLocalImportProgressEvent(
+                            sessionId = sessionId,
+                            stage = stage,
+                            progress = progress,
+                            currentFileIndex = currentFileIndex,
+                            totalFiles = totalFiles,
+                            requestId = requestId,
+                        )
+                        tracker.update(token, event)
+                    }
+                }
+            val outcome = importWork(token, emitUiProgress)
+            val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
+                ?: emptyList()
+            if (imported.isNotEmpty()) {
+                runCatching { cleanupImportedBenchmarks?.invoke(imported) }
+            }
+            var importOk = outcome["ok"] == true
+            var errorCode = (outcome["errorCode"] as? String).orEmpty()
+            var initialized = false
+            var requiresRestart = false
+            if (importOk) {
+                if (!downloader.sealCommittedIfNotCancelled(token)) {
+                    importOk = false
+                    errorCode = "CANCELLED"
+                } else {
+                    val activationOutcome = activate?.invoke(imported, switchSeq) {
+                        emitUiProgress("initializing", 1.0, lastFileIndex.get(), lastTotalFiles.get())
+                    }
+                    if (activationOutcome != null) {
+                        initialized = activationOutcome.first
+                        requiresRestart = activationOutcome.second
+                    }
+                }
+            }
+            val terminalState = when {
+                importOk && initialized -> "completed"
+                errorCode == "CANCELLED" -> "cancelled"
+                else -> "failed"
+            }
+            val terminalCode = if (importOk) {
+                "OK"
+            } else {
+                errorCode.ifEmpty { "FAILED" }
+            }
+            val terminalEvent = LocalModelImporter.buildLocalImportProgressEvent(
+                sessionId = sessionId,
+                stage = terminalState,
+                progress = if (importOk) 1.0 else lastProgress.get(),
+                currentFileIndex = lastFileIndex.get(),
+                totalFiles = lastTotalFiles.get(),
+                requestId = requestId,
+                code = terminalCode,
+                initialized = initialized,
+                requiresRestart = requiresRestart,
+                importedCount = imported.size,
+            )
+            val response = mapOf(
+                "ok" to importOk,
+                "code" to (if (importOk) null else errorCode.ifEmpty { null }),
+                "importedFiles" to imported,
+                "initialized" to initialized,
+                "requiresRestart" to requiresRestart,
+            )
+            DownloadTerminalOutcome(
+                terminalEvent = terminalEvent,
+                replyPayload = response,
+            )
+        }
+    }
+    if (!accepted) {
+        val initNow = runCatching(isEngineInitialized).getOrDefault(false)
+        val prepared = try {
+            runCatching {
+                tracker.clearAndPrepareTerminal(
+                    token,
+                    LocalModelImporter.buildLocalImportProgressEvent(
+                        sessionId = sessionId,
+                        stage = "cancelled",
+                        progress = 0.0,
+                        currentFileIndex = 1,
+                        totalFiles = 1,
+                        requestId = requestId,
+                        code = "CANCELLED",
+                        initialized = initNow,
+                        requiresRestart = false,
+                        importedCount = 0,
+                    ),
+                )
+            }.getOrNull()
+        } finally {
+            ownedTokenRef.compareAndSet(token, null)
+            downloader.releaseDownloadToken(token)
+        }
+        if (prepared != null) {
+            tracker.dispatchEvent(prepared.first, prepared.second)
+        }
+        dispatchReply(
+            mapOf(
+                "ok" to false,
+                "code" to "CANCELLED",
+                "importedFiles" to emptyList<String>(),
+                "initialized" to initNow,
+                "requiresRestart" to false,
+            ),
+        )
+    }
+    return accepted
+}
+
 internal class ModelsChannelHandler(
     private val activity: Activity,
     private val appContext: Context,
@@ -78,10 +332,10 @@ internal class ModelsChannelHandler(
     private val stopPreview: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
     private val activeDownloadTracker: ActiveDownloadTracker = ActiveDownloadTracker.shared,
-    private val emitLocalImportEvent: (Map<String, Any?>) -> Unit = {},
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_IMPORT_MODEL_FOLDER = 4105
+        internal const val REQ_IMPORT_MODEL_FILE = 4106
         private val modelSwitchCoordinator = ModelSwitchCoordinator()
         private val importSessionSeq = AtomicLong(0L)
     }
@@ -89,6 +343,7 @@ internal class ModelsChannelHandler(
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingImportRef = AtomicReference<PendingReply?>(null)
     private val pendingImportSessionIdRef = AtomicReference<String?>(null)
+    private val pendingImportRequestIdRef = AtomicReference<Int?>(null)
     private val ownedDownloadToken = AtomicReference<ModelDownloadManager.CancelToken?>(null)
 
     private fun modelsDir(): File = File(appContext.filesDir, "models")
@@ -98,7 +353,114 @@ internal class ModelsChannelHandler(
         "code" to "CANCELLED",
         "importedFiles" to emptyList<String>(),
         "initialized" to initialized,
+        "requiresRestart" to false,
     )
+
+    private fun removeBenchmarksForTarget(target: String) {
+        if (target.isEmpty()) return
+        if (isQttsFilename(target)) {
+            VoicePreferences.removeModelBenchmarks(
+                appContext,
+                modelSourceKey = "private_files",
+                modelName = target,
+            )
+        } else if (BbpackInstaller.isSafePackId(target)) {
+            VoicePreferences.removeModelBenchmarks(
+                appContext,
+                packId = target,
+            )
+        }
+    }
+
+    private fun activateInstalledTarget(
+        savedPackId: String,
+        savedName: String,
+        switchSeq: Long,
+        removeBenchmarks: Boolean = true,
+        emitInitializing: () -> Unit,
+    ): Pair<Boolean, Boolean> {
+        val preferredTarget = when {
+            savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
+            isQttsFilename(savedName) -> savedName
+            BbpackInstaller.isSafePackId(savedName) -> savedName
+            else -> null
+        }
+        if (preferredTarget == null) {
+            return false to false
+        }
+        if (removeBenchmarks) {
+            if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
+                VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
+            } else {
+                removeBenchmarksForTarget(savedName)
+            }
+        }
+        emitInitializing()
+        return modelSwitchCoordinator.runIfLatest(
+            requestSeq = switchSeq,
+            onSuperseded = { false to false },
+        ) {
+            VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
+            val wasInitialized = EngineBridge.isInitialized()
+            val loadOk = if (!wasInitialized) {
+                runCatching {
+                    EngineBridge.ensureInitialized(appContext)
+                }.getOrDefault(false)
+            } else {
+                runCatching { stopPreview() }
+                runCatching {
+                    EngineBridge.reloadModel(appContext)
+                }.getOrDefault(false)
+            }
+            val status = EngineBridge.getCachedEngineStatus()
+            val engineReady = status["ready"] == true
+            val activeName = status["modelName"] as? String
+            val activeSourceKey = status["modelSourceKey"] as? String
+            val activeStamp = status["localFileStamp"] as? String
+            val dir = modelsDir()
+            val active = when {
+                savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
+                    val verified = BbpackInstaller.verifyInstalledPackDir(
+                        packDir = File(dir, savedPackId),
+                        boundaryDir = appContext.filesDir,
+                        trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                        currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                        deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                    )
+                    engineReady &&
+                        verified != null &&
+                        activeSourceKey == verified.sourceKey &&
+                        activeName == verified.manifest.modelFile
+                }
+                isQttsFilename(savedName) -> {
+                    val expectedStamp = BbpackInstaller.computeLocalQttsStamp(File(dir, savedName)).orEmpty()
+                    isLocalQttsTargetActive(
+                        ready = engineReady,
+                        activeSourceKey = activeSourceKey,
+                        activeModelName = activeName,
+                        activeLocalFileStamp = activeStamp,
+                        targetFileName = savedName,
+                        expectedStamp = expectedStamp,
+                    )
+                }
+                BbpackInstaller.isSafePackId(savedName) -> {
+                    val verified = BbpackInstaller.verifyInstalledPackDir(
+                        packDir = File(dir, savedName),
+                        boundaryDir = appContext.filesDir,
+                        trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                        currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                        deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                    )
+                    engineReady &&
+                        verified != null &&
+                        activeSourceKey == verified.sourceKey &&
+                        activeName == verified.manifest.modelFile
+                }
+                else -> loadOk && engineReady
+            }
+            active to (engineReady && !active)
+        }
+    }
 
     private fun registerReply(result: MethodChannel.Result, cancelPayload: Any?): PendingReply {
         val pending = PendingReply(result, cancelPayload)
@@ -431,22 +793,31 @@ internal class ModelsChannelHandler(
                 executor.submitOrCancel(
                     isDestroyed = activityDestroyed::get,
                     onRejected = {
-                        ownedDownloadToken.compareAndSet(token, null)
-                        activeDownloadTracker.clear(
-                            token,
-                            ActiveDownloadTracker.buildEvent(
-                                state = "cancelled",
-                                fileName = fileName,
-                                downloadedBytes = 0L,
-                                totalBytes = expectedBytes.takeIf { it > 0L } ?: -1L,
-                                progress = 0.0,
-                                requestId = requestId,
-                                code = "CANCELLED",
-                                initialized = EngineBridge.isInitialized(),
-                                requiresRestart = false,
-                            ),
-                        )
-                        downloader.releaseDownloadToken(token)
+                        val initNow = EngineBridge.isInitialized()
+                        val prepared = try {
+                            runCatching {
+                                activeDownloadTracker.clearAndPrepareTerminal(
+                                    token,
+                                    ActiveDownloadTracker.buildEvent(
+                                        state = "cancelled",
+                                        fileName = fileName,
+                                        downloadedBytes = 0L,
+                                        totalBytes = expectedBytes.takeIf { it > 0L } ?: -1L,
+                                        progress = 0.0,
+                                        requestId = requestId,
+                                        code = "CANCELLED",
+                                        initialized = initNow,
+                                        requiresRestart = false,
+                                    ),
+                                )
+                            }.getOrNull()
+                        } finally {
+                            ownedDownloadToken.compareAndSet(token, null)
+                            downloader.releaseDownloadToken(token)
+                        }
+                        if (prepared != null) {
+                            activeDownloadTracker.dispatchEvent(prepared.first, prepared.second)
+                        }
                         completeReply(pending, cancelPayload, synchronous = true)
                     },
                 ) {
@@ -539,90 +910,14 @@ internal class ModelsChannelHandler(
                         if (transfer["ok"] == true) {
                             val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
                             val savedName = (transfer["fileName"] as? String).orEmpty().trim()
-                            val preferredTarget = when {
-                                savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
-                                isQttsFilename(savedName) -> savedName
-                                BbpackInstaller.isSafePackId(savedName) -> savedName
-                                else -> null
-                            }
-                            if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
-                                VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
-                            } else if (isQttsFilename(savedName)) {
-                                VoicePreferences.removeModelBenchmarks(
-                                    appContext,
-                                    modelSourceKey = "private_files",
-                                    modelName = savedName,
-                                )
-                            } else if (BbpackInstaller.isSafePackId(savedName)) {
-                                VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
-                            }
-                            emitUiProgress(stageEvent("initializing", 1.0))
-                            val switchOutcome = modelSwitchCoordinator.runIfLatest(
-                                requestSeq = downloadSwitchSeq,
-                                onSuperseded = { false to false },
-                            ) {
-                                if (preferredTarget != null) {
-                                    VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
-                                }
-                                val wasInitialized = EngineBridge.isInitialized()
-                                val loadOk = if (!wasInitialized) {
-                                    runCatching {
-                                        EngineBridge.ensureInitialized(appContext)
-                                    }.getOrDefault(false)
-                                } else {
-                                    runCatching { stopPreview() }
-                                    runCatching {
-                                        EngineBridge.reloadModel(appContext)
-                                    }.getOrDefault(false)
-                                }
-                                val status = EngineBridge.getCachedEngineStatus()
-                                val engineReady = status["ready"] == true
-                                val activeName = status["modelName"] as? String
-                                val activeSourceKey = status["modelSourceKey"] as? String
-                                val activeStamp = status["localFileStamp"] as? String
-                                val dir = modelsDir()
-                                val active = when {
-                                    savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
-                                        val verified = BbpackInstaller.verifyInstalledPackDir(
-                                            packDir = File(dir, savedPackId),
-                                            boundaryDir = appContext.filesDir,
-                                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
-                                        )
-                                        engineReady &&
-                                            verified != null &&
-                                            activeSourceKey == verified.sourceKey &&
-                                            activeName == verified.manifest.modelFile
-                                    }
-                                    isQttsFilename(savedName) -> {
-                                        val expectedStamp = BbpackInstaller.computeLocalQttsStamp(File(dir, savedName)).orEmpty()
-                                        isLocalQttsTargetActive(
-                                            ready = engineReady,
-                                            activeSourceKey = activeSourceKey,
-                                            activeModelName = activeName,
-                                            activeLocalFileStamp = activeStamp,
-                                            targetFileName = savedName,
-                                            expectedStamp = expectedStamp,
-                                        )
-                                    }
-                                    BbpackInstaller.isSafePackId(savedName) -> {
-                                        val verified = BbpackInstaller.verifyInstalledPackDir(
-                                            packDir = File(dir, savedName),
-                                            boundaryDir = appContext.filesDir,
-                                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
-                                        )
-                                        engineReady &&
-                                            verified != null &&
-                                            activeSourceKey == verified.sourceKey &&
-                                            activeName == verified.manifest.modelFile
-                                    }
-                                    else -> loadOk && engineReady
-                                }
-                                active to (engineReady && !active)
-                            }
+                            val switchOutcome = activateInstalledTarget(
+                                savedPackId = savedPackId,
+                                savedName = savedName,
+                                switchSeq = downloadSwitchSeq,
+                                emitInitializing = {
+                                    emitUiProgress(stageEvent("initializing", 1.0))
+                                },
+                            )
                             initialized = switchOutcome.first
                             requiresRestart = switchOutcome.second
                         }
@@ -655,18 +950,28 @@ internal class ModelsChannelHandler(
                 ownedDownloadToken.get()?.let { downloader.cancel(it) }
                 result.success(null)
             }
-            "importModelFolder" -> launchImportFolder(
+            "importModelFolder" -> launchImportPicker(
                 result = result,
+                isSingleFile = false,
                 requestedSessionId = call.argument<String>("sessionId"),
+                requestId = (call.argument<Number>("requestId"))?.toInt(),
+            )
+            "importModelFile" -> launchImportPicker(
+                result = result,
+                isSingleFile = true,
+                requestedSessionId = call.argument<String>("sessionId"),
+                requestId = (call.argument<Number>("requestId"))?.toInt(),
             )
             else -> return false
         }
         return true
     }
 
-    private fun launchImportFolder(
+    private fun launchImportPicker(
         result: MethodChannel.Result,
+        isSingleFile: Boolean,
         requestedSessionId: String? = null,
+        requestId: Int? = null,
     ) {
         val pending = registerReply(result, cancelPayload = cancelledImportPayload(initialized = false))
         if (!pendingImportRef.compareAndSet(null, pending)) {
@@ -677,6 +982,7 @@ internal class ModelsChannelHandler(
                     "code" to "BUSY",
                     "importedFiles" to emptyList<String>(),
                     "initialized" to EngineBridge.isInitialized(),
+                    "requiresRestart" to false,
                 ),
                 synchronous = true,
             )
@@ -685,17 +991,26 @@ internal class ModelsChannelHandler(
         val cleanSid = requestedSessionId?.trim()?.takeIf(LocalModelImporter::isSafeSessionId)
             ?: "imp_${importSessionSeq.incrementAndGet()}"
         pendingImportSessionIdRef.set(cleanSid)
+        pendingImportRequestIdRef.set(requestId)
+        val intent = if (isSingleFile) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        val reqCode = if (isSingleFile) REQ_IMPORT_MODEL_FILE else REQ_IMPORT_MODEL_FOLDER
         try {
             @Suppress("DEPRECATION")
-            activity.startActivityForResult(
-                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                },
-                REQ_IMPORT_MODEL_FOLDER,
-            )
+            activity.startActivityForResult(intent, reqCode)
         } catch (_: Exception) {
             if (pendingImportRef.compareAndSet(pending, null)) {
                 pendingImportSessionIdRef.set(null)
+                pendingImportRequestIdRef.set(null)
                 completeReply(
                     pending,
                     mapOf(
@@ -703,6 +1018,7 @@ internal class ModelsChannelHandler(
                         "code" to "PICKER_FAILED",
                         "importedFiles" to emptyList<String>(),
                         "initialized" to EngineBridge.isInitialized(),
+                        "requiresRestart" to false,
                     ),
                     synchronous = true,
                 )
@@ -711,89 +1027,141 @@ internal class ModelsChannelHandler(
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQ_IMPORT_MODEL_FOLDER) return false
+        if (requestCode != REQ_IMPORT_MODEL_FOLDER && requestCode != REQ_IMPORT_MODEL_FILE) return false
         if (pendingImportRef.get() == null) return true
-        val treeUri = data?.data
-        if (resultCode != Activity.RESULT_OK || treeUri == null) {
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) {
             pendingImportSessionIdRef.set(null)
+            pendingImportRequestIdRef.set(null)
             replyPendingImportOnce(
                 mapOf(
                     "ok" to false,
                     "code" to if (resultCode == Activity.RESULT_CANCELED) "CANCELLED" else "INVALID_URI",
                     "importedFiles" to emptyList<String>(),
                     "initialized" to EngineBridge.isInitialized(),
+                    "requiresRestart" to false,
                 ),
                 synchronous = true,
             )
             return true
         }
+        val isSingleFile = requestCode == REQ_IMPORT_MODEL_FILE
         val sessionId = pendingImportSessionIdRef.getAndSet(null)
             ?: "imp_${importSessionSeq.incrementAndGet()}"
-        executor.submitOrCancel(
-            isDestroyed = activityDestroyed::get,
-            onRejected = {
-                replyPendingImportOnce(
-                    cancelledImportPayload(initialized = EngineBridge.isInitialized()),
-                    synchronous = true,
-                )
+        val requestId = pendingImportRequestIdRef.getAndSet(null)
+        val trustedKeys = BbpackInstaller.defaultTrustedPublicKeys()
+        val appVersionCode = DeviceModelGuide.appVersionCode(appContext)
+        val hexagonArch = DeviceModelGuide.hardware().hexagonArch
+        val dir = modelsDir()
+        runUnifiedLocalImport(
+            downloader = downloader,
+            tracker = activeDownloadTracker,
+            ownedTokenRef = ownedDownloadToken,
+            sessionId = sessionId,
+            requestId = requestId,
+            allocateSwitchSeq = modelSwitchCoordinator::allocateSeq,
+            startService = {
+                ModelDownloadService.start(appContext, "", initialState = "copying")
             },
-        ) {
-            val outcome = LocalModelImporter.importFromTreeUri(
-                resolver = activity.contentResolver,
-                treeUri = treeUri,
-                modelsDir = modelsDir(),
-                boundaryDir = appContext.filesDir,
-                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
-                onProgress = { stage, progress, currentFileIndex, totalFiles ->
-                    val event = LocalModelImporter.buildLocalImportProgressEvent(
-                        sessionId = sessionId,
-                        stage = stage,
-                        progress = progress,
-                        currentFileIndex = currentFileIndex,
-                        totalFiles = totalFiles,
+            updateService = { fgsToken, progress, stage ->
+                ModelDownloadService.updateProgress(appContext, fgsToken, "", progress, stage)
+            },
+            stopService = { fgsToken ->
+                ModelDownloadService.stop(appContext, fgsToken)
+            },
+            isEngineInitialized = { EngineBridge.isInitialized() },
+            dispatchReply = { payload ->
+                replyPendingImportOnce(payload, synchronous = false)
+            },
+            onRejectedSubmit = { work ->
+                var rejected = false
+                executor.submitOrCancel(
+                    isDestroyed = activityDestroyed::get,
+                    onRejected = { rejected = true },
+                ) {
+                    work()
+                }
+                !rejected
+            },
+            cleanupImportedBenchmarks = { imported ->
+                for (name in imported) {
+                    removeBenchmarksForTarget(name)
+                }
+            },
+            activate = { imported, switchSeq, emitInitializing ->
+                val target = pickLocalImportActivationTarget(
+                    imported = imported,
+                    modelsDir = dir,
+                    boundaryDir = appContext.filesDir,
+                    trustedPublicKeys = trustedKeys,
+                    currentAppVersionCode = appVersionCode,
+                    deviceHexagonArch = hexagonArch,
+                )
+                if (target != null) {
+                    activateInstalledTarget(
+                        savedPackId = target.second.orEmpty(),
+                        savedName = target.first,
+                        switchSeq = switchSeq,
+                        removeBenchmarks = false,
+                        emitInitializing = emitInitializing,
                     )
-                    activity.runOnUiThread {
-                        if (!activityDestroyed.get()) emitLocalImportEvent(event)
-                    }
-                },
-            )
-            val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
-                ?: emptyList()
-            for (name in imported) {
-                if (isQttsFilename(name)) {
-                    VoicePreferences.removeModelBenchmarks(
-                        appContext,
-                        modelSourceKey = "private_files",
-                        modelName = name,
+                } else {
+                    false to false
+                }
+            },
+            importWork = { token, emitProgress ->
+                if (isSingleFile) {
+                    LocalModelImporter.importFromDocumentUri(
+                        resolver = activity.contentResolver,
+                        docUri = uri,
+                        modelsDir = dir,
+                        boundaryDir = appContext.filesDir,
+                        trustedPublicKeys = trustedKeys,
+                        currentAppVersionCode = appVersionCode,
+                        deviceHexagonArch = hexagonArch,
+                        isCancelled = token::isCancelled,
+                        commitLock = downloader.commitLock,
+                        onCommitted = token::markCommitted,
+                        attachCloseable = token::attachCloseable,
+                        detachCloseable = token::detachCloseable,
+                        attachCancelHook = token::attachCancelHook,
+                        detachCancelHook = token::detachCancelHook,
+                        onProgress = { stage, _, _, progress, currentFileIndex, totalFiles ->
+                            emitProgress(stage, progress, currentFileIndex, totalFiles)
+                        },
                     )
-                } else if (BbpackInstaller.isSafePackId(name)) {
-                    VoicePreferences.removeModelBenchmarks(
-                        appContext,
-                        packId = name,
+                } else {
+                    LocalModelImporter.importFromTreeUri(
+                        resolver = activity.contentResolver,
+                        treeUri = uri,
+                        modelsDir = dir,
+                        boundaryDir = appContext.filesDir,
+                        trustedPublicKeys = trustedKeys,
+                        currentAppVersionCode = appVersionCode,
+                        deviceHexagonArch = hexagonArch,
+                        isCancelled = token::isCancelled,
+                        commitLock = downloader.commitLock,
+                        // Only single-file import seals the token after commit; multi-file folder
+                        // import must remain cancellable between files.
+                        onCommitted = null,
+                        attachCloseable = token::attachCloseable,
+                        detachCloseable = token::detachCloseable,
+                        attachCancelHook = token::attachCancelHook,
+                        detachCancelHook = token::detachCancelHook,
+                        onProgress = { stage, progress, currentFileIndex, totalFiles ->
+                            emitProgress(stage, progress, currentFileIndex, totalFiles)
+                        },
                     )
                 }
-            }
-            var initialized = EngineBridge.isInitialized()
-            if (outcome["ok"] == true && !initialized) {
-                initialized = runCatching {
-                    EngineBridge.ensureInitialized(appContext)
-                }.getOrDefault(EngineBridge.isInitialized())
-            }
-            val response = mapOf(
-                "ok" to (outcome["ok"] == true),
-                "code" to (outcome["errorCode"] as? String),
-                "importedFiles" to imported,
-                "initialized" to initialized,
-            )
-            replyPendingImportOnce(response, synchronous = false)
-        }
+            },
+        )
         return true
     }
 
     override fun onDestroy() {
         ownedDownloadToken.getAndSet(null)?.let { downloader.cancel(it) }
+        pendingImportSessionIdRef.set(null)
+        pendingImportRequestIdRef.set(null)
         replyPendingImportOnce(cancelledImportPayload(initialized = false), synchronous = true)
         for (pending in pendingReplies.toList()) {
             completeReply(pending, pending.cancelPayload, synchronous = true)

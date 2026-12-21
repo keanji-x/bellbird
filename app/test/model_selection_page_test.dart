@@ -3681,41 +3681,213 @@ void main() {
         expect(tester.takeException(), isNull);
       }
 
-      // Online download UI MUST ignore stray local_import events when idle.
-      final idleBridge = FakeVoicePlatformBridge(
+      // Re-entering page while a local_import is active reattaches strictly to
+      // _importing (never _downloading), shows copying/verifying/extracting/initializing
+      // labels accurately, and clears busy state + invokes deduplicated onModelReady on terminal.
+      final strings = AppStrings.fromPreference(AppLanguage.en);
+      int reattachedReadyCalls = 0;
+      final reattachBridge = FakeVoicePlatformBridge(
         voices: const [],
         engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
-      );
+      )..activeModelDownload = const ModelDownloadProgress(
+          state: 'copying',
+          progress: 0.30,
+          source: 'local_import',
+          sessionId: 'imp_reattach_50',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 20,
+        );
       await tester.pumpWidget(
         MaterialApp(
           home: AppLanguageScope(
             controller: AppLanguageController(AppLanguage.en),
             child: Scaffold(
               body: ModelSelectionPage(
-                key: const Key('msp_idle_isolation'),
-                bridge: idleBridge,
+                key: const Key('msp_reattach_local_import'),
+                bridge: reattachBridge,
                 palette: MorandiPalette.slateMist,
-                guide: idleBridge.deviceModelGuideInfo,
+                guide: reattachBridge.deviceModelGuideInfo,
                 engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
                 onboarding: false,
+                onModelReady: () async {
+                  reattachedReadyCalls++;
+                },
               ),
             ),
           ),
         ),
       );
       await tester.pumpAndSettle();
-      idleBridge.downloadProgressController.add(
+      expect(find.byKey(const Key('model_download_progress')), findsNothing);
+      expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+      expect(find.text(strings.modelImportCopyingLabel), findsOneWidget);
+      expect(find.text('30%'), findsOneWidget);
+
+      reattachBridge.downloadProgressController.add(
         const ModelDownloadProgress(
-          state: 'verifying',
-          progress: 0.50,
+          state: 'extracting',
+          progress: 0.65,
           source: 'local_import',
-          sessionId: 'imp_50',
+          sessionId: 'imp_reattach_50',
           currentFileIndex: 1,
           totalFiles: 1,
+          seq: 21,
         ),
       );
       await tester.pump();
+      await tester.pump();
       expect(find.byKey(const Key('model_download_progress')), findsNothing);
+      expect(find.text(strings.modelImportInstallingLabel), findsOneWidget);
+      expect(find.text('65%'), findsOneWidget);
+
+      reattachBridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'initializing',
+          progress: 1.0,
+          source: 'local_import',
+          sessionId: 'imp_reattach_50',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 22,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('model_download_progress')), findsNothing);
+      expect(find.text(strings.modelImportInitializingLabel), findsOneWidget);
+
+      reattachBridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'completed',
+          progress: 1.0,
+          source: 'local_import',
+          sessionId: 'imp_reattach_50',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 23,
+          code: 'OK',
+          initialized: true,
+        ),
+      );
+      // Duplicate terminal with same sessionId must NOT double-invoke onModelReady.
+      reattachBridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'completed',
+          progress: 1.0,
+          source: 'local_import',
+          sessionId: 'imp_reattach_50',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 24,
+          code: 'OK',
+          initialized: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_download_progress')), findsNothing);
+      expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
+      expect(reattachedReadyCalls, 1);
+
+      // Cross-page dedup & importedCount: Page A starts import, is disposed, Page B
+      // reattaches and receives terminal with importedCount=2 (out of totalFiles=3),
+      // then Page A's delayed Future completes — onModelReady fires exactly once and
+      // snack uses importedCount (2), not totalFiles (3).
+      ModelSelectionPage.resetDownloadTrackingForTest();
+      final crossCompleter = Completer<ModelImportResult>();
+      final crossBridge = _CompleterImportBridge(crossCompleter);
+      int crossReadyCalls = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          key: const ValueKey('cross_page_a_app'),
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.en),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                key: const Key('msp_cross_page_a'),
+                bridge: crossBridge,
+                palette: MorandiPalette.slateMist,
+                guide: crossBridge.deviceModelGuideInfo,
+                engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+                onboarding: false,
+                onModelReady: () async {
+                  crossReadyCalls++;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('model_manage_import_btn')));
+      await tester.pump();
+      final crossSid = crossBridge.lastImportSessionId;
+      expect(crossSid, isNotNull);
+
+      crossBridge.activeModelDownload = ModelDownloadProgress(
+        state: 'copying',
+        progress: 0.4,
+        source: 'local_import',
+        sessionId: crossSid,
+        currentFileIndex: 2,
+        totalFiles: 3,
+        seq: 30,
+      );
+
+      // Replace Page A with Page B (simulating navigation/lifecycle recreation).
+      await tester.pumpWidget(
+        MaterialApp(
+          key: const ValueKey('cross_page_b_app'),
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.en),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                key: const Key('msp_cross_page_b'),
+                bridge: crossBridge,
+                palette: MorandiPalette.slateMist,
+                guide: crossBridge.deviceModelGuideInfo,
+                engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+                onboarding: false,
+                onModelReady: () async {
+                  crossReadyCalls++;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+
+      crossBridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'completed',
+          progress: 1.0,
+          source: 'local_import',
+          sessionId: crossSid,
+          currentFileIndex: 3,
+          totalFiles: 3,
+          importedCount: 2,
+          seq: 31,
+          code: 'OK',
+          initialized: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(strings.modelImportSuccessSnack(2)), findsOneWidget);
+
+      // Page A's delayed Future now resolves for the same sessionId.
+      crossCompleter.complete(
+        const ModelImportResult(
+          ok: true,
+          code: 'OK',
+          importedFiles: ['m1.qtts', 'm2.qtts'],
+          initialized: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(crossReadyCalls, 1);
       expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
     },
   );

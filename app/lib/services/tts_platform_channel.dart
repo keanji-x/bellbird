@@ -181,19 +181,21 @@ class ModelTransferResult {
       );
 }
 
-/// Result of a SAF `ACTION_OPEN_DOCUMENT_TREE` local folder import.
+/// Result of a SAF local folder or single-file model import.
 class ModelImportResult {
   const ModelImportResult({
     required this.ok,
     this.code,
     this.importedFiles = const [],
     this.initialized = false,
+    this.requiresRestart = false,
   });
 
   final bool ok;
   final String? code;
   final List<String> importedFiles;
   final bool initialized;
+  final bool requiresRestart;
 
   factory ModelImportResult.fromMap(Map<dynamic, dynamic> map) {
     final rawFiles = map['importedFiles'];
@@ -205,6 +207,7 @@ class ModelImportResult {
       code: map['code'] as String?,
       importedFiles: files,
       initialized: map['initialized'] == true,
+      requiresRestart: map['requiresRestart'] == true,
     );
   }
 }
@@ -235,9 +238,10 @@ class ModelSelectResult {
       );
 }
 
-/// High-level stage reported during model download, verification, extraction, and engine init.
+/// High-level stage reported during model download, copy, verification, extraction, and engine init.
 enum ModelDownloadStage {
   downloading,
+  copying,
   verifying,
   extracting,
   installing,
@@ -248,6 +252,7 @@ enum ModelDownloadStage {
 
   static ModelDownloadStage fromWire(String? raw) => switch (raw?.trim()) {
     'downloading' => ModelDownloadStage.downloading,
+    'copying' => ModelDownloadStage.copying,
     'verifying' => ModelDownloadStage.verifying,
     'extracting' => ModelDownloadStage.extracting,
     'installing' => ModelDownloadStage.installing,
@@ -277,6 +282,7 @@ class ModelDownloadProgress {
     this.sessionId,
     this.currentFileIndex,
     this.totalFiles,
+    this.importedCount,
   });
 
   final String state;
@@ -294,6 +300,7 @@ class ModelDownloadProgress {
   final String? sessionId;
   final int? currentFileIndex;
   final int? totalFiles;
+  final int? importedCount;
 
   bool get isLocalImport => source == 'local_import';
 
@@ -331,6 +338,7 @@ class ModelDownloadProgress {
       sessionId: (rawSid != null && rawSid.isNotEmpty) ? rawSid : null,
       currentFileIndex: (map['currentFileIndex'] as num?)?.toInt(),
       totalFiles: (map['totalFiles'] as num?)?.toInt(),
+      importedCount: (map['importedCount'] as num?)?.toInt(),
     );
   }
 }
@@ -405,6 +413,10 @@ abstract class VoicePlatformBridge {
   Future<ModelDownloadProgress?> getActiveModelDownload();
   Future<void> cancelModelDownload();
   Future<ModelImportResult> importModelFolder({String? sessionId});
+  Future<ModelImportResult> importModelFile({
+    String? sessionId,
+    int? requestId,
+  });
   Stream<ModelDownloadProgress> get modelDownloadEvents;
   Stream<EngineInitProgress> get engineInitEvents;
   Future<bool> openExternalUrl(String url);
@@ -740,6 +752,29 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'importModelFolder',
         sessionId == null ? null : {'sessionId': sessionId},
+      );
+      if (raw == null) {
+        return const ModelImportResult(ok: false, code: 'NO_RESULT');
+      }
+      return ModelImportResult.fromMap(raw);
+    } on Exception {
+      return const ModelImportResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<ModelImportResult> importModelFile({
+    String? sessionId,
+    int? requestId,
+  }) async {
+    try {
+      final args = <String, dynamic>{
+        'sessionId': ?sessionId,
+        'requestId': ?requestId,
+      };
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'importModelFile',
+        args.isEmpty ? null : args,
       );
       if (raw == null) {
         return const ModelImportResult(ok: false, code: 'NO_RESULT');

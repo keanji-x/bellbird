@@ -120,6 +120,13 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     code: 'CANCELLED',
   );
   int importModelFolderCalls = 0;
+  ModelImportResult importModelFileResult = const ModelImportResult(
+    ok: false,
+    code: 'CANCELLED',
+  );
+  int importModelFileCalls = 0;
+  String? lastImportFileSessionId;
+  int? lastImportFileRequestId;
   final StreamController<ModelDownloadProgress> downloadProgressController =
       StreamController<ModelDownloadProgress>.broadcast();
   final StreamController<EngineInitProgress> engineInitController =
@@ -332,6 +339,17 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     importModelFolderCalls++;
     lastImportSessionId = sessionId;
     return importModelFolderResult;
+  }
+
+  @override
+  Future<ModelImportResult> importModelFile({
+    String? sessionId,
+    int? requestId,
+  }) async {
+    importModelFileCalls++;
+    lastImportFileSessionId = sessionId;
+    lastImportFileRequestId = requestId;
+    return importModelFileResult;
   }
 
   @override

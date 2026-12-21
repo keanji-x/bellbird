@@ -19,7 +19,11 @@ class _ControlledActiveBridge extends FakeVoicePlatformBridge {
 
   Completer<ModelDownloadProgress?>? activeCompleter;
   Completer<List<InstalledLocalModel>>? listCompleter;
+  Completer<Map<String, ModelBenchmarkRecord>>? benchmarksCompleter;
+  Completer<EngineStatus>? engineStatusCompleter;
+  Completer<ModelImportResult>? importCompleter;
   int activeCalls = 0;
+  int listCalls = 0;
 
   @override
   Future<ModelDownloadProgress?> getActiveModelDownload() async {
@@ -31,9 +35,33 @@ class _ControlledActiveBridge extends FakeVoicePlatformBridge {
 
   @override
   Future<List<InstalledLocalModel>> listInstalledLocalModels() async {
+    listCalls++;
     final pending = listCompleter;
     if (pending != null) return pending.future;
     return super.listInstalledLocalModels();
+  }
+
+  @override
+  Future<Map<String, ModelBenchmarkRecord>> getModelBenchmarks() async {
+    final pending = benchmarksCompleter;
+    if (pending != null) return pending.future;
+    return super.getModelBenchmarks();
+  }
+
+  @override
+  Future<EngineStatus> getEngineStatus() async {
+    final pending = engineStatusCompleter;
+    if (pending != null) return pending.future;
+    return super.getEngineStatus();
+  }
+
+  @override
+  Future<ModelImportResult> importModelFolder({String? sessionId}) async {
+    importModelFolderCalls++;
+    lastImportSessionId = sessionId;
+    final pending = importCompleter;
+    if (pending != null) return pending.future;
+    return super.importModelFolder(sessionId: sessionId);
   }
 }
 
@@ -586,6 +614,327 @@ void main() {
       await controller.switchToSelectedModel();
       expect(oldCallbackCalled, 0);
       expect(newCallbackCalled, 1);
+
+      controller.dispose();
+    });
+
+    test('updateBridge clears reattached local_import and accepts new session on Bridge B', () async {
+      final bridgeA = _ControlledActiveBridge()
+        ..activeModelDownload = const ModelDownloadProgress(
+          state: 'copying',
+          progress: 0.45,
+          source: 'local_import',
+          sessionId: 'imp_a',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 10,
+        );
+      final bridgeB = _ControlledActiveBridge();
+
+      final controller = ModelSelectionController(
+        bridge: bridgeA,
+        guide: const DeviceModelGuideInfo(
+          displaySocCode: 'SM8750',
+          hexagonArch: 'v79',
+          supportTier: 'verified',
+          appVersionCode: 400,
+        ),
+        engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+        onboarding: false,
+      )..start();
+      await pumpEventQueue();
+
+      expect(controller.importing, isTrue);
+      expect(controller.importStage, ModelDownloadStage.copying);
+      expect(controller.importProgress, 0.45);
+
+      controller.updateBridge(bridgeB);
+      expect(controller.importing, isFalse);
+      expect(controller.importStage, isNull);
+      expect(controller.importProgress, isNull);
+
+      // Late event from bridgeA must be ignored.
+      bridgeA.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'extracting',
+          progress: 0.90,
+          source: 'local_import',
+          sessionId: 'imp_a',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 11,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.importing, isFalse);
+      expect(controller.importStage, isNull);
+
+      // New local_import event on bridgeB with lower seq and different sessionId is accepted.
+      bridgeB.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'verifying',
+          progress: 0.25,
+          source: 'local_import',
+          sessionId: 'imp_b',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.importing, isTrue);
+      expect(controller.importStage, ModelDownloadStage.verifying);
+      expect(controller.importProgress, 0.25);
+
+      controller.dispose();
+    });
+
+    test('updateBridge isolates in-flight importFromFolder future from Bridge B', () async {
+      final importACompleter = Completer<ModelImportResult>();
+      final bridgeA = _ControlledActiveBridge()
+        ..importCompleter = importACompleter;
+      final bridgeB = _ControlledActiveBridge();
+
+      var readyCalls = 0;
+      final feedbacks = <ModelFeedback>[];
+      final controller = ModelSelectionController(
+        bridge: bridgeA,
+        guide: const DeviceModelGuideInfo(
+          displaySocCode: 'SM8750',
+          hexagonArch: 'v79',
+          supportTier: 'verified',
+          appVersionCode: 400,
+        ),
+        engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+        onboarding: false,
+        onModelReady: () async => readyCalls++,
+        onFeedback: feedbacks.add,
+      )..start();
+      await pumpEventQueue();
+
+      final futureA = controller.importFromFolder();
+      expect(controller.importing, isTrue);
+      final bridgeBListCallsBefore = bridgeB.listCalls;
+
+      // Switch to Bridge B and start a new local_import there.
+      controller.updateBridge(bridgeB);
+      expect(controller.importing, isFalse);
+      bridgeB.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'copying',
+          progress: 0.35,
+          source: 'local_import',
+          sessionId: 'imp_b_active',
+          currentFileIndex: 1,
+          totalFiles: 1,
+          seq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(controller.importing, isTrue);
+      expect(controller.importStage, ModelDownloadStage.copying);
+      expect(controller.importProgress, 0.35);
+
+      // Bridge A's delayed future completes after the switch.
+      importACompleter.complete(
+        const ModelImportResult(
+          ok: true,
+          code: 'OK',
+          importedFiles: ['stale.qtts'],
+          initialized: true,
+        ),
+      );
+      await futureA;
+      await pumpEventQueue();
+
+      expect(controller.importing, isTrue);
+      expect(controller.importStage, ModelDownloadStage.copying);
+      expect(controller.importProgress, 0.35);
+      expect(readyCalls, 0);
+      expect(feedbacks, isEmpty);
+      expect(bridgeB.listCalls, bridgeBListCallsBefore);
+
+      controller.dispose();
+    });
+
+    test('reattached local_import code=OK initialized=false maps requiresRestart feedback and clears busy', () async {
+      for (final requiresRestart in [true, false]) {
+        ModelSelectionController.resetDownloadTrackingForTest();
+        final sid = 'imp_ok_not_init_${requiresRestart ? 'restart' : 'saved'}';
+        final bridge = _ControlledActiveBridge()
+          ..activeModelDownload = ModelDownloadProgress(
+            state: 'initializing',
+            progress: 1.0,
+            source: 'local_import',
+            sessionId: sid,
+            currentFileIndex: 1,
+            totalFiles: 1,
+            seq: 1,
+          );
+        var readyCalls = 0;
+        final feedbacks = <ModelFeedback>[];
+        final controller = ModelSelectionController(
+          bridge: bridge,
+          guide: const DeviceModelGuideInfo(
+            displaySocCode: 'SM8750',
+            hexagonArch: 'v79',
+            supportTier: 'verified',
+            appVersionCode: 400,
+          ),
+          engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+          onboarding: false,
+          onModelReady: () async => readyCalls++,
+          onFeedback: feedbacks.add,
+        )..start();
+        await pumpEventQueue();
+        expect(controller.importing, isTrue);
+        expect(controller.importStage, ModelDownloadStage.initializing);
+        expect(controller.importProgress, isNull);
+
+        bridge.downloadProgressController.add(
+          ModelDownloadProgress(
+            state: 'failed',
+            progress: 1.0,
+            source: 'local_import',
+            sessionId: sid,
+            currentFileIndex: 1,
+            totalFiles: 1,
+            seq: 2,
+            code: 'OK',
+            initialized: false,
+            requiresRestart: requiresRestart,
+          ),
+        );
+        await pumpEventQueue();
+
+        expect(controller.importing, isFalse);
+        expect(controller.importStage, isNull);
+        expect(controller.importProgress, isNull);
+        expect(readyCalls, 1);
+        expect(
+          feedbacks.map((f) => f.kind),
+          [
+            requiresRestart
+                ? ModelFeedbackKind.selectedRestart
+                : ModelFeedbackKind.savedNeedsRestart,
+          ],
+        );
+
+        controller.dispose();
+      }
+    });
+
+    test('updateBridge drops late refresh responses from Bridge A after Bridge B refreshes', () async {
+      final listACompleter = Completer<List<InstalledLocalModel>>();
+      final benchACompleter = Completer<Map<String, ModelBenchmarkRecord>>();
+      final engineACompleter = Completer<EngineStatus>();
+      final bridgeA = _ControlledActiveBridge(
+        engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+      )
+        ..listCompleter = listACompleter
+        ..benchmarksCompleter = benchACompleter
+        ..engineStatusCompleter = engineACompleter;
+
+      final bBench = const ModelBenchmarkRecord(
+        modelKey: 'private_files:b.qtts',
+        modelName: 'b.qtts',
+        modelSourceKey: 'private_files',
+        rtf: 0.42,
+        testedAtMs: 2000,
+      );
+      final bridgeB = _ControlledActiveBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'b.qtts',
+          modelSourceKey: 'private_files',
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'b.qtts',
+            sizeBytes: 2048,
+            compatible: true,
+          ),
+        ]
+        ..modelBenchmarks = {
+          ModelBenchmarkRecord.recordKey('private_files', 'b.qtts'): bBench,
+        };
+
+      final controller = ModelSelectionController(
+        bridge: bridgeA,
+        guide: const DeviceModelGuideInfo(
+          displaySocCode: 'SM8750',
+          hexagonArch: 'v79',
+          supportTier: 'verified',
+          appVersionCode: 400,
+        ),
+        engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+        onboarding: false,
+      )..start();
+
+      // Bridge A starts all three refreshes (hanging on completers).
+      final pendingA = Future.wait([
+        controller.refreshInstalledLocal(),
+        controller.refreshBenchmarks(),
+        controller.refreshEngineStatus(),
+      ]);
+
+      // Switch to Bridge B and complete Bridge B's refreshes first.
+      controller.updateBridge(bridgeB);
+      await Future.wait([
+        controller.refreshInstalledLocal(),
+        controller.refreshBenchmarks(),
+        controller.refreshEngineStatus(),
+      ]);
+
+      expect(controller.installedLocal.map((m) => m.fileName), ['b.qtts']);
+      expect(
+        controller.benchmarkForModel(
+          sourceKey: 'private_files',
+          modelName: 'b.qtts',
+        )?.rtf,
+        0.42,
+      );
+      expect(controller.engineStatus.modelName, 'b.qtts');
+
+      // Release Bridge A's stale responses — none may overwrite Bridge B state.
+      listACompleter.complete(const [
+        InstalledLocalModel(
+          fileName: 'stale_a.qtts',
+          sizeBytes: 512,
+          compatible: true,
+        ),
+      ]);
+      benchACompleter.complete({
+        ModelBenchmarkRecord.recordKey('private_files', 'stale_a.qtts'):
+            const ModelBenchmarkRecord(
+          modelKey: 'private_files:stale_a.qtts',
+          modelName: 'stale_a.qtts',
+          modelSourceKey: 'private_files',
+          rtf: 9.99,
+          testedAtMs: 1000,
+        ),
+      });
+      engineACompleter.complete(
+        const EngineStatus(
+          ready: true,
+          modelName: 'stale_a.qtts',
+          modelSourceKey: 'private_files',
+        ),
+      );
+      await pendingA;
+      await pumpEventQueue();
+
+      expect(controller.installedLocal.map((m) => m.fileName), ['b.qtts']);
+      expect(controller.benchmarks.length, 1);
+      expect(
+        controller.benchmarkForModel(
+          sourceKey: 'private_files',
+          modelName: 'b.qtts',
+        )?.rtf,
+        0.42,
+      );
+      expect(controller.engineStatus.modelName, 'b.qtts');
 
       controller.dispose();
     });

@@ -30,8 +30,33 @@ class ModelDownloadAndImportTest {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun validQttsBytes(payload: String = "sample-payload"): ByteArray =
-        ("QTTS0001$payload").toByteArray(Charsets.US_ASCII)
+    private fun validQttsBytes(payload: String = "sample-payload"): ByteArray {
+        val rawPayload = payload.toByteArray(Charsets.US_ASCII)
+        val body = if (rawPayload.size >= 2) {
+            rawPayload.clone()
+        } else {
+            ByteArray(2).also { rawPayload.copyInto(it, 0) }
+        }
+        // Place valid minimal JSON object "{}" at meta_offset=128 while preserving caller payload uniqueness.
+        if (body.size == 2) {
+            body[0] = '{'.code.toByte()
+            body[1] = '}'.code.toByte()
+        }
+        val fileBytes = ByteArray(BbpackInstaller.QTTS_HEADER_BYTES + body.size)
+        val hdr = java.nio.ByteBuffer.wrap(fileBytes, 0, BbpackInstaller.QTTS_HEADER_BYTES)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        "QTTS0001".toByteArray(Charsets.US_ASCII).copyInto(fileBytes, 0)
+        hdr.putInt(8, 1) // version = 1
+        hdr.putInt(12, 0) // flags = 0
+        for (i in 16 until 32) fileBytes[i] = 0x2A.toByte() // deterministic fingerprint
+        hdr.putLong(32, BbpackInstaller.QTTS_HEADER_BYTES.toLong()) // meta_offset = 128
+        hdr.putLong(40, body.size.toLong()) // meta_size >= 2
+        val crc = java.util.zip.CRC32()
+        crc.update(fileBytes, 0, 100)
+        hdr.putInt(100, crc.value.toInt())
+        body.copyInto(fileBytes, BbpackInstaller.QTTS_HEADER_BYTES)
+        return fileBytes
+    }
 
     private class FakeHttpURLConnection(
         url: URL,
@@ -1734,17 +1759,19 @@ class ModelDownloadAndImportTest {
         assertTrue("Expected partial read (< full file), got $lastBytesRead", lastBytesRead in 1L until payload.size.toLong())
     }
 
-    @Test
-    fun importBbpackStreamReportsVerifyingAndInstallingProgressMonotonically() {
-        val modelsDir = tempFolder.newFolder("models_bbpack_prog")
+    private fun buildTestCpuBbpackBytes(
+        packId: String = "prog_cpu_pack",
+        modelFile: String = "demo.qtts",
+        payloadBytes: Int = 64 * 1024,
+    ): ByteArray {
         val qttsHeader = ByteArray(128).apply {
             "QTTS0001".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
             for (i in 16 until 32) this[i] = 0x2A.toByte()
         }
-        val modelBytes = qttsHeader + ByteArray(64 * 1024) { (it % 127).toByte() }
+        val modelBytes = qttsHeader + ByteArray(payloadBytes) { (it % 127).toByte() }
         val modelSha = sha256Hex(modelBytes)
         val modelFp = qttsHeader.copyOfRange(16, 32).joinToString("") { "%02x".format(it) }
-        val manifest = """{"packSchemaVersion":1,"packId":"prog_cpu_pack","modelId":"demo_tts","packVersion":"1.0","targetArch":"cpu","accelBackend":"none","qnnSdkVersion":"","minAppVersionCode":0,"modelFile":"demo.qtts","modelFp":"$modelFp","files":{"demo.qtts":"$modelSha"}}"""
+        val manifest = """{"packSchemaVersion":1,"packId":"$packId","modelId":"demo_tts","packVersion":"1.0","targetArch":"cpu","accelBackend":"none","qnnSdkVersion":"","minAppVersionCode":0,"modelFile":"$modelFile","modelFp":"$modelFp","files":{"$modelFile":"$modelSha"}}"""
             .toByteArray(Charsets.UTF_8)
 
         val zipBuf = java.io.ByteArrayOutputStream()
@@ -1752,11 +1779,17 @@ class ModelDownloadAndImportTest {
             zos.putNextEntry(java.util.zip.ZipEntry(BbpackInstaller.MANIFEST_NAME))
             zos.write(manifest)
             zos.closeEntry()
-            zos.putNextEntry(java.util.zip.ZipEntry("demo.qtts"))
+            zos.putNextEntry(java.util.zip.ZipEntry(modelFile))
             zos.write(modelBytes)
             zos.closeEntry()
         }
-        val archiveBytes = zipBuf.toByteArray()
+        return zipBuf.toByteArray()
+    }
+
+    @Test
+    fun importBbpackStreamReportsCopyingVerifyingAndExtractingStagesSeparately() {
+        val modelsDir = tempFolder.newFolder("models_bbpack_prog")
+        val archiveBytes = buildTestCpuBbpackBytes(packId = "prog_cpu_pack")
 
         var tick = 0L
         val events = mutableListOf<Pair<String, Double>>()
@@ -1772,16 +1805,438 @@ class ModelDownloadAndImportTest {
             },
         )
         assertEquals(true, res["ok"])
-        assertTrue("expected verifying stage, got $events", events.any { it.first == "verifying" })
-        assertTrue("expected installing stage, got $events", events.any { it.first == "installing" })
+        val copyEvents = events.filter { it.first == "copying" }
+        val verifyEvents = events.filter { it.first == "verifying" }
+        val extractEvents = events.filter { it.first == "extracting" }
+        assertTrue("expected copying stage, got $events", copyEvents.isNotEmpty())
+        assertTrue("expected verifying stage, got $events", verifyEvents.isNotEmpty())
+        assertTrue("expected extracting stage, got $events", extractEvents.isNotEmpty())
         assertTrue("progress must stay within 0..1", events.all { it.second in 0.0..1.0 })
-        for (i in 1 until events.size) {
-            assertTrue(
-                "progress must be monotonic: ${events[i - 1]} -> ${events[i]}",
-                events[i].second + 1e-9 >= events[i - 1].second,
-            )
+        // Stage order: copying -> verifying -> extracting.
+        assertTrue(events.indexOfFirst { it.first == "copying" } < events.indexOfFirst { it.first == "verifying" })
+        assertTrue(events.indexOfFirst { it.first == "verifying" } < events.indexOfFirst { it.first == "extracting" })
+        // Within copying and extracting, progress is monotonic and ends at 1.0.
+        for (stageList in listOf(copyEvents, extractEvents)) {
+            for (i in 1 until stageList.size) {
+                assertTrue(
+                    "progress must be monotonic within stage: ${stageList[i - 1]} -> ${stageList[i]}",
+                    stageList[i].second + 1e-9 >= stageList[i - 1].second,
+                )
+            }
+            assertEquals(1.0, stageList.last().second, 1e-6)
         }
-        assertEquals(1.0, events.last().second, 1e-6)
+    }
+
+    @Test
+    fun importStreamAndBbpackStreamSupportMidCopyAndMidExtractCancelWithCleanup() {
+        val modelsDir = tempFolder.newFolder("models_cancel_import")
+
+        // 1. Mid-copy cancellation for bare .qtts cleans up .import.tmp.
+        val qttsBytes = validQttsBytes("A".repeat(200_000))
+        val qttsCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        var qttsReadCalls = 0
+        val qttsInput = object : ByteArrayInputStream(qttsBytes) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                qttsReadCalls++
+                if (qttsReadCalls >= 3) qttsCancelFlag.set(true)
+                return super.read(b, off, len)
+            }
+        }
+        val qttsRes = LocalModelImporter.importStream(
+            input = qttsInput,
+            rawFileName = "cancel_me.qtts",
+            modelsDir = modelsDir,
+            totalBytesHint = qttsBytes.size.toLong(),
+            isCancelled = qttsCancelFlag::get,
+        )
+        assertEquals(false, qttsRes["ok"])
+        assertEquals("CANCELLED", qttsRes["errorCode"])
+        assertFalse(File(modelsDir, "cancel_me.qtts").exists())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+
+        // 2. Mid-copy cancellation for .bbpack cleans up .import.tmp.
+        val bbpackBytes = buildTestCpuBbpackBytes(packId = "cancel_copy_pack", payloadBytes = 200_000)
+        val bbCopyCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        var bbReadCalls = 0
+        val bbInput = object : ByteArrayInputStream(bbpackBytes) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                bbReadCalls++
+                if (bbReadCalls >= 3) bbCopyCancelFlag.set(true)
+                return super.read(b, off, len)
+            }
+        }
+        val bbCopyRes = LocalModelImporter.importBbpackStream(
+            input = bbInput,
+            rawFileName = "cancel_copy_pack.bbpack",
+            modelsDir = modelsDir,
+            totalBytesHint = bbpackBytes.size.toLong(),
+            isCancelled = bbCopyCancelFlag::get,
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+        )
+        assertEquals(false, bbCopyRes["ok"])
+        assertEquals("CANCELLED", bbCopyRes["errorCode"])
+        assertFalse(File(modelsDir, "cancel_copy_pack").exists())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+
+        // 3. Mid-extract cancellation for .bbpack cleans up .import.tmp and staging dir.
+        val bbExtractBytes = buildTestCpuBbpackBytes(packId = "cancel_ext_pack", payloadBytes = 200_000)
+        val bbExtractCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val bbExtractRes = LocalModelImporter.importBbpackStream(
+            input = ByteArrayInputStream(bbExtractBytes),
+            rawFileName = "cancel_ext_pack.bbpack",
+            modelsDir = modelsDir,
+            totalBytesHint = bbExtractBytes.size.toLong(),
+            isCancelled = bbExtractCancelFlag::get,
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+            onProgress = { stage, _, _, _ ->
+                if (stage == "extracting") bbExtractCancelFlag.set(true)
+            },
+        )
+        assertEquals(false, bbExtractRes["ok"])
+        assertEquals("CANCELLED", bbExtractRes["errorCode"])
+        assertFalse(File(modelsDir, "cancel_ext_pack").exists())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.startsWith(".bbpack_stage_") })
+    }
+
+    @Test
+    fun importFromDocumentHandlesBbpackQttsAndRejectsBadNamesAndExtensions() {
+        val modelsDir = tempFolder.newFolder("models_doc_import")
+
+        // Valid .bbpack document import reports copying -> verifying -> extracting with file index 1/1.
+        val bbpackBytes = buildTestCpuBbpackBytes(packId = "doc_cpu_pack")
+        val bbStages = mutableListOf<String>()
+        var bbTick = 0L
+        val bbRes = LocalModelImporter.importFromDocument(
+            queryMeta = { LocalModelImporter.DocumentMeta("doc_cpu_pack.bbpack", bbpackBytes.size.toLong()) },
+            openStream = { ByteArrayInputStream(bbpackBytes) },
+            modelsDir = modelsDir,
+            clockMs = { bbTick += 200L; bbTick },
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+            onProgress = { stage, _, _, _, idx, total ->
+                assertEquals(1, idx)
+                assertEquals(1, total)
+                bbStages.add(stage)
+            },
+        )
+        assertEquals(true, bbRes["ok"])
+        assertEquals(listOf("doc_cpu_pack"), bbRes["importedFiles"])
+        assertTrue(bbStages.contains("copying"))
+        assertTrue(bbStages.contains("verifying"))
+        assertTrue(bbStages.contains("extracting"))
+
+        // Valid .qtts document import succeeds with copying progress.
+        val qttsBytes = validQttsBytes("doc-qtts-body")
+        val qttsStages = mutableListOf<String>()
+        val qttsRes = LocalModelImporter.importFromDocument(
+            queryMeta = { LocalModelImporter.DocumentMeta("doc_model.qtts", qttsBytes.size.toLong()) },
+            openStream = { ByteArrayInputStream(qttsBytes) },
+            modelsDir = modelsDir,
+            onProgress = { stage, _, _, _, idx, total ->
+                assertEquals(1, idx)
+                assertEquals(1, total)
+                qttsStages.add(stage)
+            },
+        )
+        assertEquals(true, qttsRes["ok"])
+        assertEquals(listOf("doc_model.qtts"), qttsRes["importedFiles"])
+        assertTrue(qttsStages.contains("copying"))
+        assertTrue(File(modelsDir, "doc_model.qtts").isFile)
+
+        // Unsupported extension is rejected with UNSUPPORTED_FORMAT.
+        val badExtRes = LocalModelImporter.importFromDocument(
+            queryMeta = { LocalModelImporter.DocumentMeta("notes.txt", 12L) },
+            openStream = { ByteArrayInputStream("hello world!".toByteArray()) },
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, badExtRes["ok"])
+        assertEquals("UNSUPPORTED_FORMAT", badExtRes["errorCode"])
+
+        // Unsafe path traversal filename is rejected with INVALID_FILENAME.
+        val badNameRes = LocalModelImporter.importFromDocument(
+            queryMeta = { LocalModelImporter.DocumentMeta("../evil.qtts", 12L) },
+            openStream = { ByteArrayInputStream(qttsBytes) },
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, badNameRes["ok"])
+        assertEquals("INVALID_FILENAME", badNameRes["errorCode"])
+
+        // Activation target preference: compatible .bbpack wins over .qtts.
+        val preferred = pickLocalImportActivationTarget(
+            imported = listOf("doc_model.qtts", "doc_cpu_pack"),
+            modelsDir = modelsDir,
+            boundaryDir = modelsDir,
+            trustedPublicKeys = emptyList(),
+            currentAppVersionCode = 0L,
+            deviceHexagonArch = "",
+        )
+        assertEquals("doc_cpu_pack" to "doc_cpu_pack", preferred)
+
+        // Fallback to .qtts when no compatible .bbpack is present.
+        val fallback = pickLocalImportActivationTarget(
+            imported = listOf("doc_model.qtts", "nonexistent_pack"),
+            modelsDir = modelsDir,
+            boundaryDir = modelsDir,
+            trustedPublicKeys = emptyList(),
+            currentAppVersionCode = 0L,
+            deviceHexagonArch = "",
+        )
+        assertEquals("doc_model.qtts" to null, fallback)
+    }
+
+    @Test
+    fun importStreamRejectsTruncatedHeaderShortStreamOversizedAndLowSpacePreservingExisting() {
+        val modelsDir = tempFolder.newFolder("models_qtts_hardened")
+        val existing = File(modelsDir, "model.qtts")
+        val existingBytes = validQttsBytes("original-good-model")
+        existing.writeBytes(existingBytes)
+
+        // 1. Magic-only / < 128 byte truncated header rejected with BAD_MAGIC.
+        val magicOnly = "QTTS0001short".toByteArray(Charsets.US_ASCII)
+        val shortHdrRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(magicOnly),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, shortHdrRes["ok"])
+        assertEquals("BAD_MAGIC", shortHdrRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+
+        // 2. Stream shorter than totalBytesHint rejected with IO_ERROR.
+        val valid = validQttsBytes("new-content")
+        val truncatedRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(valid),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+            totalBytesHint = valid.size + 512L,
+        )
+        assertEquals(false, truncatedRes["ok"])
+        assertEquals("IO_ERROR", truncatedRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+
+        // 3. Oversized totalBytesHint and oversized stream rejected with FILE_TOO_LARGE.
+        val bigHintRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(valid),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+            totalBytesHint = 1024L,
+            maxModelBytes = 512L,
+        )
+        assertEquals(false, bigHintRes["ok"])
+        assertEquals("FILE_TOO_LARGE", bigHintRes["errorCode"])
+        val bigStreamRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(validQttsBytes("B".repeat(1024))),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+            maxModelBytes = 256L,
+        )
+        assertEquals(false, bigStreamRes["ok"])
+        assertEquals("FILE_TOO_LARGE", bigStreamRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+
+        // 4. Low free space rejected with INSUFFICIENT_STORAGE.
+        val lowSpaceRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(valid),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+            freeSpaceProvider = { ModelDownloadManager.MIN_DOWNLOAD_HEADROOM_BYTES - 1L },
+        )
+        assertEquals(false, lowSpaceRes["ok"])
+        assertEquals("INSUFFICIENT_STORAGE", lowSpaceRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+
+        // 5. Full QTTS0001 header checks: bad version, bad CRC32, out-of-bounds section offset.
+        fun mutateHeaderAndComputeCrc(base: ByteArray, recomputeCrc: Boolean, mutate: (java.nio.ByteBuffer) -> Unit): ByteArray {
+            val copy = base.clone()
+            val bb = java.nio.ByteBuffer.wrap(copy, 0, BbpackInstaller.QTTS_HEADER_BYTES)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            mutate(bb)
+            if (recomputeCrc) {
+                val crc = java.util.zip.CRC32()
+                crc.update(copy, 0, 100)
+                bb.putInt(100, crc.value.toInt())
+            }
+            return copy
+        }
+
+        val badVersion = mutateHeaderAndComputeCrc(valid, recomputeCrc = true) { it.putInt(8, 2) }
+        val badVersionRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(badVersion),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, badVersionRes["ok"])
+        assertEquals("BAD_MAGIC", badVersionRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+
+        val badCrc = mutateHeaderAndComputeCrc(valid, recomputeCrc = false) { it.putInt(100, it.getInt(100) xor 0x1) }
+        val badCrcRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(badCrc),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, badCrcRes["ok"])
+        assertEquals("BAD_MAGIC", badCrcRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+
+        val oobSection = mutateHeaderAndComputeCrc(valid, recomputeCrc = true) {
+            it.putLong(40, valid.size.toLong()) // meta_size exceeds file_size - 128
+        }
+        val oobRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(oobSection),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, oobRes["ok"])
+        assertEquals("BAD_MAGIC", oobRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+
+        val unaligned = mutateHeaderAndComputeCrc(valid, recomputeCrc = true) {
+            it.putLong(32, 130L)
+            it.putLong(40, 2L)
+        }
+        val unalignedRes = LocalModelImporter.importStream(
+            input = ByteArrayInputStream(unaligned),
+            rawFileName = "model.qtts",
+            modelsDir = modelsDir,
+        )
+        assertEquals(false, unalignedRes["ok"])
+        assertEquals("BAD_MAGIC", unalignedRes["errorCode"])
+        assertArrayEquals(existingBytes, existing.readBytes())
+        assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+    }
+
+    @Test
+    fun singleFileCommitSealsTokenAndCancelRunsCloseAndHookOutsideCommitLock() {
+        val modelsDir = tempFolder.newFolder("models_commit_seal_and_offlock")
+        val manager = ModelDownloadManager()
+        val token = manager.acquireDownloadToken()!!
+        val valid = validQttsBytes("sealed-single-file")
+        val committedRes = LocalModelImporter.importFromDocument(
+            queryMeta = { LocalModelImporter.DocumentMeta("sealed.qtts", valid.size.toLong()) },
+            openStream = { ByteArrayInputStream(valid) },
+            modelsDir = modelsDir,
+            isCancelled = token::isCancelled,
+            commitLock = manager.commitLock,
+            onCommitted = token::markCommitted,
+            attachCloseable = token::attachCloseable,
+            detachCloseable = token::detachCloseable,
+        )
+        assertEquals(true, committedRes["ok"])
+        assertFalse("Cancel after single-file commit must return false", manager.cancel(token))
+        manager.releaseDownloadToken(token)
+
+        // Verify close() and cancelHook() run strictly OUTSIDE commitLock.
+        val token2 = manager.acquireDownloadToken()!!
+        val handlesDone = CountDownLatch(2)
+        var closeHeldLock: Boolean? = null
+        var hookHeldLock: Boolean? = null
+        token2.attachCloseable(
+            AutoCloseable {
+                closeHeldLock = Thread.holdsLock(manager.commitLock)
+                handlesDone.countDown()
+            },
+        )
+        token2.attachCancelHook {
+            hookHeldLock = Thread.holdsLock(manager.commitLock)
+            handlesDone.countDown()
+        }
+        assertTrue(manager.cancel(token2))
+        assertTrue(handlesDone.await(5, TimeUnit.SECONDS))
+        assertEquals(false, closeHeldLock)
+        assertEquals(false, hookHeldLock)
+        manager.releaseDownloadToken(token2)
+
+        // Verify slow blocking close() does NOT block ModelDownloadManager.cancel() from returning.
+        val token3 = manager.acquireDownloadToken()!!
+        val closeEntered = CountDownLatch(1)
+        val allowCloseExit = CountDownLatch(1)
+        val closeFinished = CountDownLatch(1)
+        token3.attachCloseable(
+            AutoCloseable {
+                closeEntered.countDown()
+                allowCloseExit.await(5, TimeUnit.SECONDS)
+                closeFinished.countDown()
+            },
+        )
+        val t0 = System.nanoTime()
+        assertTrue(manager.cancel(token3))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        assertTrue("cancel() must return immediately without blocking on slow close(), took ${elapsedMs}ms", elapsedMs < 500L)
+        assertTrue(closeEntered.await(5, TimeUnit.SECONDS))
+        allowCloseExit.countDown()
+        assertTrue(closeFinished.await(5, TimeUnit.SECONDS))
+        manager.releaseDownloadToken(token3)
+    }
+
+    @Test
+    fun cancelTokenClosesBlockingDocumentStreamImmediatelyAndCleansTempFile() {
+        val modelsDir = tempFolder.newFolder("models_blocking_cancel")
+        val existing = File(modelsDir, "blocking.qtts")
+        val existingBytes = validQttsBytes("keep-existing")
+        existing.writeBytes(existingBytes)
+
+        val valid = validQttsBytes("X".repeat(1024))
+        val enteredBlock = CountDownLatch(1)
+        val closedLatch = CountDownLatch(1)
+        val blockingStream = object : InputStream() {
+            private var pos = 0
+
+            override fun read(): Int {
+                if (closedLatch.count == 0L) throw java.io.IOException("stream closed")
+                return if (pos < valid.size) valid[pos++].toInt() and 0xFF else -1
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos == 0) {
+                    val n = minOf(len, 16)
+                    valid.copyInto(b, off, 0, n)
+                    pos += n
+                    return n
+                }
+                enteredBlock.countDown()
+                if (closedLatch.await(5, TimeUnit.SECONDS)) {
+                    throw java.io.IOException("closed by cancel")
+                }
+                return -1
+            }
+
+            override fun close() {
+                closedLatch.countDown()
+            }
+        }
+
+        val manager = ModelDownloadManager()
+        val token = manager.acquireDownloadToken()!!
+        val exec = Executors.newSingleThreadExecutor()
+        try {
+            val future = exec.submit<Map<String, Any?>> {
+                LocalModelImporter.importFromDocument(
+                    queryMeta = { LocalModelImporter.DocumentMeta("blocking.qtts", valid.size.toLong()) },
+                    openStream = { blockingStream },
+                    modelsDir = modelsDir,
+                    isCancelled = token::isCancelled,
+                    commitLock = manager.commitLock,
+                    onCommitted = token::markCommitted,
+                    attachCloseable = token::attachCloseable,
+                    detachCloseable = token::detachCloseable,
+                )
+            }
+            assertTrue(enteredBlock.await(5, TimeUnit.SECONDS))
+            assertTrue(manager.cancel(token))
+            assertTrue(closedLatch.await(5, TimeUnit.SECONDS))
+            val res = future.get(5, TimeUnit.SECONDS)
+            assertEquals(false, res["ok"])
+            assertEquals("CANCELLED", res["errorCode"])
+            assertArrayEquals(existingBytes, existing.readBytes())
+            assertTrue(modelsDir.listFiles().orEmpty().none { it.name.endsWith(".import.tmp") })
+        } finally {
+            manager.releaseDownloadToken(token)
+            exec.shutdownNow()
+        }
     }
 
     @Test

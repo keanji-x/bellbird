@@ -93,12 +93,14 @@ class ModelSelectionController extends ChangeNotifier {
   static int _nextImportSessionSeq = 1;
   static const int _maxTrackedDownloadIds = 64;
   static final Set<int> _notifiedReadyRequestIds = <int>{};
+  static final Set<String> _notifiedReadyImportSessionIds = <String>{};
   static final Set<int> _abortedRequestIds = <int>{};
 
   /// Resets cross-instance download tracking caches for isolated widget tests.
   @visibleForTesting
   static void resetDownloadTrackingForTest() {
     _notifiedReadyRequestIds.clear();
+    _notifiedReadyImportSessionIds.clear();
     _abortedRequestIds.clear();
   }
 
@@ -111,6 +113,20 @@ class ModelSelectionController extends ChangeNotifier {
     _notifiedReadyRequestIds.add(requestId);
     while (_notifiedReadyRequestIds.length > _maxTrackedDownloadIds) {
       _notifiedReadyRequestIds.remove(_notifiedReadyRequestIds.first);
+    }
+    return true;
+  }
+
+  static bool _claimImportReadyNotification(int? requestId, String? sessionId) {
+    if (!_claimReadyNotification(requestId)) return false;
+    final sid = sessionId?.trim();
+    if (sid == null || sid.isEmpty) return true;
+    if (_notifiedReadyImportSessionIds.contains(sid)) return false;
+    _notifiedReadyImportSessionIds.add(sid);
+    while (_notifiedReadyImportSessionIds.length > _maxTrackedDownloadIds) {
+      _notifiedReadyImportSessionIds.remove(
+        _notifiedReadyImportSessionIds.first,
+      );
     }
     return true;
   }
@@ -132,15 +148,20 @@ class ModelSelectionController extends ChangeNotifier {
   Future<void> Function()? get onModelReady => _onModelReady;
 
   /// Updates the active platform bridge when the parent widget rebuilds with a
-  /// new instance, isolating any in-flight download session and sequence
-  /// numbers from the previous bridge.
+  /// new instance, isolating any in-flight download or local import session and
+  /// sequence numbers from the previous bridge.
   void updateBridge(VoicePlatformBridge nextBridge) {
     if (identical(nextBridge, _bridge)) return;
     final wasSubscribed = _downloadSub != null;
     _bridge = nextBridge;
+    _bridgeGen++;
     _downloadSessionGen++;
+    _engineStatusGen++;
+    _guideReqGen++;
+    _catalogReqGen++;
     _lastSeenDownloadSeq = 0;
     _clearDownloadUiState();
+    _clearImportUiState();
     _downloadSub?.cancel();
     _downloadSub = null;
     if (wasSubscribed && !_disposed) {
@@ -179,12 +200,14 @@ class ModelSelectionController extends ChangeNotifier {
   int _catalogReqGen = 0;
   int _guideReqGen = 0;
   bool _importing = false;
+  bool _ownsActiveImportFuture = false;
   ModelDownloadStage? _importStage;
   double? _importProgress;
   String? _activeImportSessionId;
   bool _downloading = false;
   bool _ownsActiveDownloadFuture = false;
   bool _cancelling = false;
+  int _bridgeGen = 0;
   int _downloadSessionGen = 0;
   int? _activeDownloadRequestId;
   int _lastSeenDownloadSeq = 0;
@@ -344,6 +367,14 @@ class ModelSelectionController extends ChangeNotifier {
     _activeDownloadFileName = null;
   }
 
+  void _clearImportUiState() {
+    _importing = false;
+    _ownsActiveImportFuture = false;
+    _importStage = null;
+    _importProgress = null;
+    _activeImportSessionId = null;
+  }
+
   bool _isReattachedToRequest(ModelDownloadProgress event) =>
       _downloading &&
       !_ownsActiveDownloadFuture &&
@@ -364,7 +395,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   int _stepForActiveStage(ModelDownloadStage stage) => switch (stage) {
-    ModelDownloadStage.downloading => 0,
+    ModelDownloadStage.downloading || ModelDownloadStage.copying => 0,
     ModelDownloadStage.verifying ||
     ModelDownloadStage.extracting ||
     ModelDownloadStage.installing => 1,
@@ -399,8 +430,88 @@ class ModelSelectionController extends ChangeNotifier {
     _bytesPerSecond = snapshot.bytesPerSecond;
   }
 
+  void _applyActiveLocalImport(
+    ModelDownloadProgress snapshot, {
+    required bool reattach,
+  }) {
+    if (snapshot.seq != null && snapshot.seq! > _lastSeenDownloadSeq) {
+      _lastSeenDownloadSeq = snapshot.seq!;
+    }
+    if (reattach) {
+      _importing = true;
+      _ownsActiveImportFuture = false;
+      _activeImportSessionId = snapshot.sessionId;
+    }
+    _importStage = snapshot.stage;
+    _importProgress = snapshot.stage == ModelDownloadStage.initializing
+        ? null
+        : (snapshot.progress > 0 ? snapshot.progress.clamp(0.0, 1.0) : null);
+  }
+
+  Future<void> _finalizeReattachedLocalImportTerminal(
+    ModelDownloadProgress event, {
+    required int sessionGen,
+    required Future<void> Function()? onModelReady,
+    bool showResultSnack = true,
+  }) async {
+    final stage = event.stage;
+    final installSucceededNotActive =
+        stage == ModelDownloadStage.failed &&
+        event.code == 'OK' &&
+        event.initialized == false;
+    if (stage == ModelDownloadStage.completed || installSucceededNotActive) {
+      if (_claimImportReadyNotification(event.requestId, event.sessionId)) {
+        await onModelReady?.call();
+      }
+      if (_disposed || sessionGen != _downloadSessionGen) return;
+      await Future.wait([
+        refreshInstalledLocal(),
+        refreshBenchmarks(),
+        refreshEngineStatus(),
+      ]);
+      if (_disposed || sessionGen != _downloadSessionGen || !showResultSnack) {
+        return;
+      }
+      if (stage == ModelDownloadStage.completed) {
+        _emitFeedback(
+          ModelFeedback(
+            ModelFeedbackKind.importSuccess,
+            count: event.importedCount ?? event.totalFiles ?? 1,
+          ),
+        );
+      } else {
+        _emitFeedback(
+          ModelFeedback(
+            event.requiresRestart == true
+                ? ModelFeedbackKind.selectedRestart
+                : ModelFeedbackKind.savedNeedsRestart,
+          ),
+        );
+      }
+      return;
+    }
+    if (_disposed || sessionGen != _downloadSessionGen) return;
+    await Future.wait([
+      refreshInstalledLocal(),
+      refreshBenchmarks(),
+      refreshEngineStatus(),
+    ]);
+    if (_disposed || sessionGen != _downloadSessionGen || !showResultSnack) {
+      return;
+    }
+    if (stage == ModelDownloadStage.failed) {
+      _emitFeedback(
+        ModelFeedback(
+          ModelFeedbackKind.errorMessage,
+          code: event.code,
+          isImport: true,
+        ),
+      );
+    }
+  }
+
   Future<void> _syncActiveDownload() async {
-    if (!isChipSupported || _ownsActiveDownloadFuture) return;
+    if (_ownsActiveDownloadFuture || _ownsActiveImportFuture) return;
     final sessionGen = _downloadSessionGen;
     final snapshot = await bridge.getActiveModelDownload();
     if (_disposed ||
@@ -408,11 +519,18 @@ class ModelSelectionController extends ChangeNotifier {
         snapshot.isTerminal ||
         sessionGen != _downloadSessionGen ||
         _ownsActiveDownloadFuture ||
-        !isChipSupported) {
+        _ownsActiveImportFuture) {
       return;
     }
     final seq = snapshot.seq;
     if (seq != null && seq <= _lastSeenDownloadSeq) return;
+    if (snapshot.isLocalImport) {
+      if (_importing && seq == null) return;
+      _applyActiveLocalImport(snapshot, reattach: true);
+      notifyListeners();
+      return;
+    }
+    if (!isChipSupported) return;
     if (snapshot.requestId != null &&
         _abortedRequestIds.contains(snapshot.requestId)) {
       if (_isReattachedToRequest(snapshot)) {
@@ -439,7 +557,7 @@ class ModelSelectionController extends ChangeNotifier {
         event.code == 'OK' &&
         event.initialized == false;
     if (stage == ModelDownloadStage.completed || installSucceededNotActive) {
-      if (_claimReadyNotification(event.requestId)) {
+      if (_claimImportReadyNotification(event.requestId, event.sessionId)) {
         await onModelReady?.call();
       }
       if (_disposed || sessionGen != _downloadSessionGen) {
@@ -488,18 +606,91 @@ class ModelSelectionController extends ChangeNotifier {
   void _onDownloadEvent(ModelDownloadProgress event) {
     if (_disposed) return;
     if (event.isLocalImport) {
-      if (!_importing) return;
+      final seq = event.seq;
+      if (seq != null && seq <= _lastSeenDownloadSeq) return;
       final sid = event.sessionId;
-      if (sid == null || sid != _activeImportSessionId) return;
-      if (event.stage != ModelDownloadStage.verifying &&
-          event.stage != ModelDownloadStage.installing &&
-          event.stage != ModelDownloadStage.extracting) {
+      if (!_importing) {
+        if (event.isTerminal) {
+          if (seq != null) _lastSeenDownloadSeq = seq;
+          final sessionGen = _downloadSessionGen;
+          final callback = onModelReady;
+          final stage = event.stage;
+          final installSucceededNotActive =
+              stage == ModelDownloadStage.failed &&
+              event.code == 'OK' &&
+              event.initialized == false;
+          if (!onboarding &&
+              (stage == ModelDownloadStage.completed ||
+                  installSucceededNotActive)) {
+            _manageShowAcquire = false;
+            notifyListeners();
+          }
+          unawaited(
+            _finalizeReattachedLocalImportTerminal(
+              event,
+              sessionGen: sessionGen,
+              onModelReady: callback,
+            ),
+          );
+          return;
+        }
+        if (event.stage != ModelDownloadStage.copying &&
+            event.stage != ModelDownloadStage.verifying &&
+            event.stage != ModelDownloadStage.installing &&
+            event.stage != ModelDownloadStage.extracting &&
+            event.stage != ModelDownloadStage.initializing) {
+          return;
+        }
+        _applyActiveLocalImport(event, reattach: true);
+        notifyListeners();
         return;
       }
-      _importStage = event.stage;
-      _importProgress = event.progress > 0
-          ? event.progress.clamp(0.0, 1.0)
-          : null;
+      if (sid == null || sid != _activeImportSessionId) return;
+      if (_ownsActiveImportFuture) {
+        if (event.stage != ModelDownloadStage.copying &&
+            event.stage != ModelDownloadStage.verifying &&
+            event.stage != ModelDownloadStage.installing &&
+            event.stage != ModelDownloadStage.extracting &&
+            event.stage != ModelDownloadStage.initializing) {
+          return;
+        }
+        _applyActiveLocalImport(event, reattach: false);
+        notifyListeners();
+        return;
+      }
+      if (event.isTerminal) {
+        if (seq != null) _lastSeenDownloadSeq = seq;
+        final sessionGen = _downloadSessionGen;
+        final callback = onModelReady;
+        final stage = event.stage;
+        final installSucceededNotActive =
+            stage == ModelDownloadStage.failed &&
+            event.code == 'OK' &&
+            event.initialized == false;
+        _clearImportUiState();
+        if (!onboarding &&
+            (stage == ModelDownloadStage.completed ||
+                installSucceededNotActive)) {
+          _manageShowAcquire = false;
+        }
+        notifyListeners();
+        unawaited(
+          _finalizeReattachedLocalImportTerminal(
+            event,
+            sessionGen: sessionGen,
+            onModelReady: callback,
+          ),
+        );
+        return;
+      }
+      if (event.stage != ModelDownloadStage.copying &&
+          event.stage != ModelDownloadStage.verifying &&
+          event.stage != ModelDownloadStage.installing &&
+          event.stage != ModelDownloadStage.extracting &&
+          event.stage != ModelDownloadStage.initializing) {
+        return;
+      }
+      _applyActiveLocalImport(event, reattach: false);
       notifyListeners();
       return;
     }
@@ -617,8 +808,9 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> refreshBenchmarks() async {
+    final bridgeGen = _bridgeGen;
     final records = await bridge.getModelBenchmarks();
-    if (_disposed) return;
+    if (_disposed || bridgeGen != _bridgeGen) return;
     _benchmarks = records;
     notifyListeners();
   }
@@ -647,10 +839,11 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> refreshGuide() async {
+    final bridgeGen = _bridgeGen;
     final gen = ++_guideReqGen;
     final wasSupported = isChipSupported;
     final info = await bridge.getDeviceModelGuideInfo();
-    if (_disposed || gen != _guideReqGen) return;
+    if (_disposed || bridgeGen != _bridgeGen || gen != _guideReqGen) return;
     _guide = info;
     if (_guide.chipSupportState != ChipSupportState.supported && _downloading) {
       _abortDownloadForUnsupportedChip();
@@ -675,11 +868,12 @@ class ModelSelectionController extends ChangeNotifier {
       _catalogReqGen++;
       return;
     }
+    final bridgeGen = _bridgeGen;
     final targetSource = _source;
     final gen = ++_catalogReqGen;
     final sourceKey = targetSource == ModelSource.cn ? 'cn' : 'intl';
     final raw = await bridge.fetchModelCatalog(source: sourceKey);
-    if (_disposed || gen != _catalogReqGen) return;
+    if (_disposed || bridgeGen != _bridgeGen || gen != _catalogReqGen) return;
     if (raw == null) {
       // Never bleed a previous source's remote catalog into a failed source.
       _applyCatalog(_remoteCatalogBySource[targetSource] ?? _bundledCatalog);
@@ -696,17 +890,19 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> refreshInstalledLocal() async {
+    final bridgeGen = _bridgeGen;
     final items = await bridge.listInstalledLocalModels();
-    if (_disposed) return;
+    if (_disposed || bridgeGen != _bridgeGen) return;
     _installedLocal = items;
     _syncSelectionWithVisibleCatalog();
     notifyListeners();
   }
 
   Future<void> refreshEngineStatus() async {
+    final bridgeGen = _bridgeGen;
     final gen = ++_engineStatusGen;
     final latest = await bridge.getEngineStatus();
-    if (_disposed || gen != _engineStatusGen) return;
+    if (_disposed || bridgeGen != _bridgeGen || gen != _engineStatusGen) return;
     _engineStatus = latest;
     final resolvedLocal = selectedLocalFileNameFromEngine(
       engineReady: latest.ready,
@@ -1039,21 +1235,26 @@ class ModelSelectionController extends ChangeNotifier {
 
   Future<void> importFromFolder() async {
     final callback = onModelReady;
+    final bridgeGen = _bridgeGen;
     final sessionId = 'imp_${_nextImportSessionSeq++}';
     _importing = true;
+    _ownsActiveImportFuture = true;
     _importStage = null;
     _importProgress = null;
     _activeImportSessionId = sessionId;
     _notify();
     try {
       final res = await bridge.importModelFolder(sessionId: sessionId);
-      if (res.ok && res.initialized) {
+      if (bridgeGen != _bridgeGen) return;
+      if (res.ok &&
+          res.initialized &&
+          _claimImportReadyNotification(null, sessionId)) {
         await callback?.call();
       }
-      if (_disposed) return;
+      if (_disposed || bridgeGen != _bridgeGen) return;
       if (res.ok) {
         await Future.wait([refreshInstalledLocal(), refreshBenchmarks()]);
-        if (_disposed) return;
+        if (_disposed || bridgeGen != _bridgeGen) return;
         if (res.initialized) {
           _emitFeedback(
             ModelFeedback(
@@ -1064,14 +1265,18 @@ class ModelSelectionController extends ChangeNotifier {
           await refreshEngineStatus();
         } else {
           _emitFeedback(
-            const ModelFeedback(ModelFeedbackKind.savedNeedsRestart),
+            ModelFeedback(
+              res.requiresRestart
+                  ? ModelFeedbackKind.selectedRestart
+                  : ModelFeedbackKind.savedNeedsRestart,
+            ),
           );
         }
         return;
       }
       if (res.importedFiles.isNotEmpty) {
         await Future.wait([refreshInstalledLocal(), refreshBenchmarks()]);
-        if (_disposed) return;
+        if (_disposed || bridgeGen != _bridgeGen) return;
       }
       if (res.code == 'CANCELLED') return;
       _emitFeedback(
@@ -1082,11 +1287,10 @@ class ModelSelectionController extends ChangeNotifier {
         ),
       );
     } finally {
-      if (!_disposed) {
-        _importing = false;
-        _importStage = null;
-        _importProgress = null;
-        _activeImportSessionId = null;
+      if (!_disposed &&
+          bridgeGen == _bridgeGen &&
+          _ownsActiveImportFuture) {
+        _clearImportUiState();
         notifyListeners();
       }
     }
