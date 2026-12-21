@@ -28,34 +28,23 @@ impl AceSpecialTokens {
     fn ids(&self) -> [(&'static str, u32); 5] {
         [("eos", self.eos), ("im_start", self.im_start), ("im_end", self.im_end), ("think_start", self.think_start), ("think_end", self.think_end)]
     }
-
     pub fn validate(&self) -> Result<(), TtsError> {
         if self.music_first as usize != LM_MUSIC_FIRST || self.music_count as usize != LM_VOCAB {
             return Err(invalid(format!("music range [{}, +{}) != [{LM_MUSIC_FIRST}, +{LM_VOCAB})", self.music_first, self.music_count)));
         }
         self.validate_distinct_and_disjoint(None)
     }
-
     fn validate_distinct_and_disjoint(&self, vocab_json: Option<&[u8]>) -> Result<(), TtsError> {
         let ids = self.ids();
         for (i, &(name, id)) in ids.iter().enumerate() {
-            if id >= self.music_first {
-                return Err(invalid(format!("special token {name}={id} overlaps music range")));
-            }
-            if ids[i + 1..].iter().any(|&(_, other)| other == id) {
-                return Err(invalid(format!("duplicate special token id {id} ({name})")));
-            }
+            if id >= self.music_first { return Err(invalid(format!("special token {name}={id} overlaps music range"))); }
+            if ids[i + 1..].iter().any(|&(_, other)| other == id) { return Err(invalid(format!("duplicate special token id {id} ({name})"))); }
         }
         if let Some(tok_bytes) = vocab_json {
-            let v: serde_json::Value = serde_json::from_slice(tok_bytes)
-                .map_err(|e| invalid(format!("parse tokenizer.json: {e}")))?;
+            let v: serde_json::Value = serde_json::from_slice(tok_bytes).map_err(|e| invalid(format!("parse tokenizer.json: {e}")))?;
             if let Some(map) = v.pointer("/model/vocab").and_then(serde_json::Value::as_object) {
-                for val in map.values() {
-                    if let Some(vid) = val.as_u64().and_then(|x| u32::try_from(x).ok()) {
-                        if let Some(&(name, _)) = ids.iter().find(|&&(_, sid)| sid == vid) {
-                            return Err(invalid(format!("special token {name}={vid} collides with ordinary BPE vocab")));
-                        }
-                    }
+                for vid in map.values().filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok())) {
+                    if let Some(&(name, _)) = ids.iter().find(|&&(_, sid)| sid == vid) { return Err(invalid(format!("special token {name}={vid} collides with ordinary BPE vocab"))); }
                 }
             }
         }
@@ -142,37 +131,32 @@ impl AceAssets {
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(tok_bytes)?;
         tokenizer.validate_vocab_bounds(s.lm_text_rows)?;
 
-        let q8_or_f16 = [QuantDType::Q8_0G32, QuantDType::F16];
-        let f16_only = [QuantDType::F16];
-        let f32_only = [QuantDType::F32];
+        let (q8, f16, f32d) = ([QuantDType::Q8_0G32, QuantDType::F16], [QuantDType::F16], [QuantDType::F32]);
         for (name, dims, dtypes) in [
-            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8_or_f16.as_slice()),
-            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8_or_f16.as_slice()),
-            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64], q8_or_f16.as_slice()),
-            ("ace.lm.music_embed_tokens", [s.music_rows as u64, LM_WIDTH as u64], f16_only.as_slice()),
-            ("ace.lm.loop_initial", [s.capacity as u64, LM_WIDTH as u64], f16_only.as_slice()),
-            ("ace.dit.music_token_embed", [s.music_rows as u64, MUSIC_EMB_DIM as u64], f16_only.as_slice()),
-            ("ace.dit.mask_embed", [MASK_EMB_ROWS as u64, DIT_HIDDEN_DIM as u64], f32_only.as_slice()),
-            ("ace.dit.time_embed", [s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16_only.as_slice()),
-            ("ace.dit.silence_latents", [s.silence_rows as u64, LATENT_DIM as u64], f32_only.as_slice()),
-        ] {
-            let _ = require_tensor(&container, name, &dims, dtypes)?;
-        }
+            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8.as_slice()),
+            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8.as_slice()),
+            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64], q8.as_slice()),
+            ("ace.lm.music_embed_tokens", [s.music_rows as u64, LM_WIDTH as u64], f16.as_slice()),
+            ("ace.lm.loop_initial", [s.capacity as u64, LM_WIDTH as u64], f16.as_slice()),
+            ("ace.dit.music_token_embed", [s.music_rows as u64, MUSIC_EMB_DIM as u64], f16.as_slice()),
+            ("ace.dit.mask_embed", [MASK_EMB_ROWS as u64, DIT_HIDDEN_DIM as u64], f32d.as_slice()),
+            ("ace.dit.time_embed", [s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16.as_slice()),
+            ("ace.dit.silence_latents", [s.silence_rows as u64, LATENT_DIM as u64], f32d.as_slice()),
+        ] { let _ = require_tensor(&container, name, &dims, dtypes)?; }
         for name in ["ace.prompt.embed_tokens", "ace.lyrics.embed_tokens", "ace.lm.text_embed_tokens", "ace.lm.music_embed_tokens", "ace.lm.loop_initial", "ace.dit.music_token_embed", "ace.dit.time_embed"] {
             let _ = container.load_embedding(name)?;
         }
         let lm_norm_w = require_f32_vec(&container, "ace.lm.norm.weight", LM_WIDTH)?;
         let loop_decay = require_f32_vec(&container, "ace.lm.loop_decay", LM_WIDTH)?;
         let dit_null_token = require_f32_vec(&container, "ace.dit.null_token", DIT_HIDDEN_DIM)?;
-        let (vk_e, vk_bytes) = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
-        if vk_e.ndim != 1 || vk_e.dtype != QuantDType::F16 || vk_e.shape[0] == 0 || vk_e.shape[0] as usize * 2 != vk_bytes.len() {
-            return Err(invalid(format!("ace.decoder.vk_blob must be non-empty 1D F16, got ndim={} dtype={:?}", vk_e.ndim, vk_e.dtype)));
-        }
-        verify_vk_blob(vk_bytes)?;
+        let vk = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
+        if vk.0.ndim != 1 || vk.0.dtype != QuantDType::F16 || vk.0.shape[0] == 0 || vk.0.shape[0] as usize * 2 != vk.1.len() { return Err(invalid("ace.decoder.vk_blob must be non-empty 1D F16")); }
+        verify_vk_blob(vk.1)?;
         Ok(Self { container, tokenizer, qtts_cfg, lm_norm_w, loop_decay, dit_null_token })
     }
 
     pub fn config(&self) -> &AceQttsConfig { &self.qtts_cfg }
+    pub fn dims_tuple(&self) -> (usize, usize, usize, usize, usize) { let c = &self.qtts_cfg; (c.capacity, c.frames, c.prompt_max, c.lyrics_max, c.text_budget) }
     pub fn special_tokens(&self) -> AceSpecialTokens { self.qtts_cfg.special_tokens }
     pub fn tokenizer(&self) -> &ByteLevelBpeTokenizer { &self.tokenizer }
     pub fn model_fp(&self) -> [u8; 16] { self.container.model_fingerprint }

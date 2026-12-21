@@ -265,12 +265,8 @@ impl AceConfig {
         if (self.flat_layout || self.model_fp.is_some()) && self.model_fp != Some(assets.model_fp()) {
             return Err(invalid("bundle model_fp missing or does not match .qtts container"));
         }
-        let ac = assets.config();
-        let cfg_dims = (self.capacity, self.frames, self.prompt_max, self.lyrics_max, self.text_budget);
-        let q_dims = (ac.capacity, ac.frames, ac.prompt_max, ac.lyrics_max, ac.text_budget);
-        if cfg_dims != q_dims {
-            return Err(invalid(format!("bundle varlen dims {cfg_dims:?} != .qtts dims {q_dims:?}")));
-        }
+        let (cfg_dims, q_dims) = ((self.capacity, self.frames, self.prompt_max, self.lyrics_max, self.text_budget), assets.dims_tuple());
+        if cfg_dims != q_dims { return Err(invalid(format!("bundle varlen dims {cfg_dims:?} != .qtts dims {q_dims:?}"))); }
         Ok(())
     }
 

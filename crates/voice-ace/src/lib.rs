@@ -244,12 +244,15 @@ pub fn perf_hint_from_env() -> PerfHint {
     }
 }
 
+type AssetBinding = ([u8; 16], (usize, usize, usize, usize, usize));
+
 /// Model-owned handle wrapping a group of compiled ACE subgraphs on an ABI v3 plugin.
 pub struct Flash {
     backend: Arc<dyn AccelBackend>,
     bundle_dir: PathBuf,
     flat_layout: bool,
     cfg_model_fp: Option<[u8; 16]>,
+    bound_fp: Option<[u8; 16]>, bound_dims: Option<(usize, usize, usize, usize, usize)>,
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: PerfHint,
@@ -259,69 +262,45 @@ pub struct Flash {
 impl Flash {
     pub fn open(root: &Path, ids: &[&str], arch: u16) -> Result<Self, TtsError> {
         let flat = ids.first().is_some_and(|id| root.join(format!("{id}.audit.json")).is_file());
-        Self::open_inner(root, root, ids, arch, perf_hint_from_env(), None, flat, None)
+        Self::open_inner(root, root, ids, arch, perf_hint_from_env(), None, flat, None, None)
     }
-
     pub fn open_with_config(root: &Path, ids: &[&str], cfg: &AceConfig) -> Result<Self, TtsError> {
         cfg.validate()?;
-        let expected = ExpectedRecurrent {
-            capacity: cfg.capacity, hidden: config::LM_WIDTH,
-            ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill,
-        };
-        Self::open_inner(root, root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
+        if cfg.flat_layout { return Err(invalid("flat bundles require Flash::open_with_dirs with bound AceAssets")); }
+        let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
+        Self::open_inner(root, root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), false, cfg.model_fp, None)
     }
-
-    /// Open using separate plugin (`runtime_dir`) and graph bundle (`bundle_dir`) directories,
-    /// verifying bundle fingerprint and dimensions against `assets`.
-    pub fn open_with_dirs(
-        runtime_dir: &Path,
-        bundle_dir: &Path,
-        ids: &[&str],
-        cfg: &AceConfig,
-        assets: &assets::AceAssets,
-    ) -> Result<Self, TtsError> {
+    /// Open using separate plugin (`runtime_dir`) and graph bundle (`bundle_dir`) dirs bound to `assets`.
+    pub fn open_with_dirs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets) -> Result<Self, TtsError> {
         cfg.verify_against_assets(assets)?;
-        let expected = ExpectedRecurrent {
-            capacity: cfg.capacity, hidden: config::LM_WIDTH,
-            ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill,
-        };
-        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
+        let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
+        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
     }
-
+    /// Verify `assets` and `cfg` match the exact `.qtts` fingerprint and dims bound to this handle.
+    pub fn verify_bound_assets(&self, cfg: &AceConfig, assets: &assets::AceAssets) -> Result<(), TtsError> {
+        cfg.verify_against_assets(assets)?;
+        if self.bound_fp != Some(assets.model_fp()) || self.bound_dims != Some(assets.dims_tuple()) {
+            return Err(invalid("Flash handle is not bound to the supplied .qtts assets"));
+        }
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)]
-    fn open_inner(
-        runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint,
-        expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>,
-    ) -> Result<Self, TtsError> {
+    fn open_inner(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
         let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
-        let target = AccelTarget::from_tag(&format!("qnn:v{arch}"))
-            .ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
+        let target = AccelTarget::from_tag(&format!("qnn:v{arch}")).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
         let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
-        Self::from_backend(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp)
+        Self::from_backend(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound)
     }
-
-    fn from_backend(
-        backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint,
-        expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>,
-    ) -> Result<Self, TtsError> {
+    #[allow(clippy::too_many_arguments)]
+    fn from_backend(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
-            let audit_path = if flat_layout {
-                bundle_dir.join(format!("{id}.audit.json"))
-            } else {
-                bundle_dir.join(id).join("audit.json")
-            };
-            let bytes = std::fs::read(&audit_path)
-                .map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
-            let spec: Spec = serde_json::from_slice(&bytes)
-                .map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?;
-            catalog.insert(id.to_string(), spec);
+            let audit_path = if flat_layout { bundle_dir.join(format!("{id}.audit.json")) } else { bundle_dir.join(id).join("audit.json") };
+            let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
+            catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
         }
-        Ok(Self {
-            backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp,
-            catalog, expected_recurrent, perf, graphs: Mutex::new(None),
-        })
+        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(None) })
     }
 
     /// Verify that an active recurrent shard matches the caller's `(capacity, hidden, ctrl_w)`.
@@ -520,22 +499,25 @@ mod tests {
         std::fs::write(bundle_tmp.0.join("front.audit.json"), &audit).unwrap();
 
         let no_fp = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
-        let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None).unwrap();
+        let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None, None).unwrap();
         assert!(f_no_fp.activate_npu().is_err());
 
         let be = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
-        let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16])).unwrap();
+        let assets = assets::tests::open_synth_assets(&bundle_tmp.0.join("m.qtts"), 8, 4, 16, 16, 24, [0x7E; 16]);
+        let other = assets::tests::open_synth_assets(&bundle_tmp.0.join("b.qtts"), 8, 4, 16, 16, 24, [0x5A; 16]);
+        let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16]), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
         f_ok.activate_npu().unwrap();
         assert_eq!(*be.seen.lock().unwrap(), vec![(bundle_tmp.0.clone(), [0x7E; 16])]);
 
-        let assets = assets::tests::open_synth_assets(&bundle_tmp.0.join("m.qtts"), 8, 4, 16, 16, 24, [0x7E; 16]);
         let cfg = AceConfig {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
             flat_layout: true, model_fp: Some([0x7E; 16]),
         };
-        cfg.verify_against_assets(&assets).unwrap(); assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
+        assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
+        assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());
+        assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
     }
 
     #[test]

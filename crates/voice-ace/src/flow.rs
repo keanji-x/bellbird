@@ -29,8 +29,9 @@ pub fn inverse_erf(input: f32) -> f32 {
 }
 
 /// Deterministic ACE Threefry Gaussian noise matching upstream `render.cpp:noise`.
-pub fn threefry_noise(frames: usize, seed: u64) -> Vec<f32> {
-    let (half, high, low) = (frames * LATENT_DIM / 2, (seed >> 32) as u32, seed as u32);
+pub fn threefry_noise(frames: usize, seed: u64) -> Result<Vec<f32>, TtsError> {
+    if frames == 0 { return Err(invalid("frames must be > 0")); }
+    let (half, high, low) = (checked_buf(frames, LATENT_DIM)? / 2, (seed >> 32) as u32, seed as u32);
     let keys = [high, low, high ^ low ^ THREEFRY_PARITY];
     let (upper, inv_2_32, sqrt2) = (f32::from_bits(1.0_f32.to_bits() - 1), 2.0_f32.powi(-32), std::f32::consts::SQRT_2);
     let mut out = vec![0.0f32; 2 * half];
@@ -46,13 +47,14 @@ pub fn threefry_noise(frames: usize, seed: u64) -> Vec<f32> {
             out[i + side * half] = inverse_erf(u) * sqrt2;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Build `[dit_seq]` mask: `1.0` on `[pad_left .. dit_seq - pad_right)`, `0.0` outside.
 pub fn build_valid_mask(dit_seq: usize, pad_left: usize, pad_right: usize) -> Result<Vec<f32>, TtsError> {
-    let end = dit_seq.checked_sub(pad_right).ok_or_else(|| invalid("pad_right > dit_seq"))?;
-    if pad_left > end { return Err(invalid(format!("pad_left ({pad_left}) + pad_right ({pad_right}) > dit_seq ({dit_seq})"))); }
+    if dit_seq == 0 || dit_seq > MAX_TENSOR_LEN { return Err(invalid("dit_seq out of bounds")); }
+    let pads = pad_left.checked_add(pad_right).ok_or_else(|| invalid("padding overflow"))?;
+    let end = dit_seq.checked_sub(pad_right).filter(|_| pads <= dit_seq).ok_or_else(|| invalid("padding exceeds dit_seq"))?;
     let mut mask = vec![0.0f32; dit_seq];
     mask[pad_left..end].fill(1.0);
     Ok(mask)
@@ -98,21 +100,20 @@ pub fn pack_varlen_dit_in(
     let prefix = dit_seq.checked_sub(window_frames).ok_or_else(|| invalid("dit_seq < window_frames"))?;
     let (dit_len, win_len) = (checked_buf(dit_seq, h)?, checked_buf(window_frames, h)?);
     if dst.len() != dit_len || !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h)
-        || pad_left + prompt_proj.len() / h + lyrics_proj.len() / h + 2 != prefix
         || null_token.len() != h || t_row.len() != h || audio_base.len() != win_len || audio_dx.len() != win_len || valid_frames > window_frames
-    {
-        return Err(invalid("pack_varlen_dit_in dimension mismatch"));
-    }
-    let (p_off, l_off) = (pad_left * h, pad_left * h + prompt_proj.len());
-    let (n_off, t_off, a_off) = (l_off + lyrics_proj.len(), l_off + lyrics_proj.len() + h, prefix * h);
-    dst[..p_off].fill(0.0);
-    dst[p_off..l_off].copy_from_slice(prompt_proj);
-    dst[l_off..n_off].copy_from_slice(lyrics_proj);
-    dst[n_off..t_off].copy_from_slice(null_token);
-    dst[t_off..a_off].copy_from_slice(t_row);
-    for (d, (&b, &dx)) in dst[a_off..a_off + valid_frames * h].iter_mut().zip(audio_base.iter().zip(audio_dx)) { *d = b + dx; }
-    dst[a_off + valid_frames * h..].fill(0.0);
-    Ok(())
+    { return Err(invalid("pack_varlen_dit_in dimension mismatch")); }
+    let used = pad_left.checked_add(prompt_proj.len() / h).and_then(|v| v.checked_add(lyrics_proj.len() / h)).and_then(|v| v.checked_add(2));
+    if used != Some(prefix) { return Err(invalid("pack_varlen_dit_in prefix mismatch")); }
+    let p_off = checked_buf(pad_left, h)?;
+    let l_off = p_off.checked_add(prompt_proj.len()).ok_or_else(|| invalid("l_off overflow"))?;
+    let n_off = l_off.checked_add(lyrics_proj.len()).ok_or_else(|| invalid("n_off overflow"))?;
+    let t_off = n_off.checked_add(h).ok_or_else(|| invalid("t_off overflow"))?;
+    let a_off = checked_buf(prefix, h)?;
+    let a_end = a_off.checked_add(checked_buf(valid_frames, h)?).filter(|&e| e <= dit_len).ok_or_else(|| invalid("audio span overflow"))?;
+    dst[..p_off].fill(0.0); dst[p_off..l_off].copy_from_slice(prompt_proj); dst[l_off..n_off].copy_from_slice(lyrics_proj);
+    dst[n_off..t_off].copy_from_slice(null_token); dst[t_off..a_off].copy_from_slice(t_row);
+    for (d, (&b, &dx)) in dst[a_off..a_end].iter_mut().zip(audio_base.iter().zip(audio_dx)) { *d = b + dx; }
+    dst[a_end..].fill(0.0); Ok(())
 }
 
 /// 2-point Gauss-Legendre Adams-Bashforth weights matching upstream `render.cpp:adams_weights`.
@@ -132,8 +133,11 @@ pub fn solve_window_ab3(
     random: &[f32], source: &[f32], reference: &[f32], valid_frames: usize, window_frames: usize,
     redo: usize, steps: usize, cache_mode: u32, mut predict: impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
-    let (n, ref_frames) = (window_frames * LATENT_DIM, reference.len() / LATENT_DIM);
-    if random.len() != n || source.len() != n || !reference.len().is_multiple_of(LATENT_DIM) || redo > ref_frames || ref_frames >= valid_frames || valid_frames > window_frames || steps == 0 {
+    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames || steps == 0 {
+        return Err(invalid("invalid solve_window_ab3 frame/step bounds"));
+    }
+    let (n, ref_frames) = (checked_buf(window_frames, LATENT_DIM)?, reference.len() / LATENT_DIM);
+    if random.len() != n || source.len() != n || !reference.len().is_multiple_of(LATENT_DIM) || redo > ref_frames || ref_frames > valid_frames {
         return Err(invalid("invalid solve_window_ab3 arguments"));
     }
     let (locked, valid_elems) = ((ref_frames - redo) * LATENT_DIM, valid_frames * LATENT_DIM);
@@ -189,12 +193,12 @@ pub fn render_multi_window_latents(
     model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
     music_tokens: &[usize], seed: u64, mut on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
-    cfg.validate()?;
+    model.verify_bound_assets(cfg, assets)?;
     if !cfg.varlen { return Err(invalid("render_multi_window_latents requires varlen AceConfig")); }
     let (frames, dit_seq, h, total_frames) = (cfg.frames, cfg.dit_seq, DIT_HIDDEN_DIM, music_tokens.len());
     if total_frames < 2 || frames < 4 { return Err(invalid("need >= 2 music tokens and window frames >= 4")); }
     let (p_len, l_len) = (prompt_proj.len() / h, lyrics_proj.len() / h);
-    if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len + l_len > cfg.text_budget {
+    if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len.checked_add(l_len).is_none_or(|s| s > cfg.text_budget) {
         return Err(invalid("projected prompt/lyrics exceed text_budget or misaligned"));
     }
     let (pad_left, max_overlap, null_tok) = (cfg.text_budget - (p_len + l_len), (frames / 2).min(256), assets.dit_null_token());
@@ -213,7 +217,7 @@ pub fn render_multi_window_latents(
         codes.resize(frames, *codes.last().unwrap_or(&0));
         let audio_base = model.run("front_cond", &pack_varlen_audio_cond(assets, &codes, &source, audio_len, frames)?, cancel)?;
         if audio_base.len() != frames * h { return Err(invalid("front_cond output size mismatch")); }
-        let mut random = threefry_noise(frames, seed);
+        let mut random = threefry_noise(frames, seed)?;
         if audio_len < frames { random[audio_len * LATENT_DIM..].copy_from_slice(&source[audio_len * LATENT_DIM..]); }
         let mut cached_mid: Option<Vec<f32>> = None;
         let win_latents = solve_window_ab3(&random, &source, &retained[start * LATENT_DIM..], audio_len, frames, redo, cfg.dit_steps, cfg.dit_cache, |x_cur, t, allow_cache| {
@@ -253,13 +257,13 @@ mod tests {
 
     #[test]
     fn threefry_noise_is_deterministic_and_gaussian() {
-        let (a, b, c) = (threefry_noise(16, 42), threefry_noise(16, 42), threefry_noise(16, 43));
+        let (a, b, c) = (threefry_noise(16, 42).unwrap(), threefry_noise(16, 42).unwrap(), threefry_noise(16, 43).unwrap());
         assert!(a == b && a != c && a.iter().all(|v| v.is_finite()));
         let mean = a.iter().map(|&v| v as f64).sum::<f64>() / a.len() as f64;
         let var = a.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / a.len() as f64;
         assert!(mean.abs() < 0.1 && (var - 1.0).abs() < 0.15, "mean={mean} var={var}");
-        let ref_n = threefry_noise(768, 42);
-        assert!((ref_n[64822] - (-5.035_406_f32)).abs() < 1e-5, "got {}", ref_n[64822]);
+        assert!((threefry_noise(768, 42).unwrap()[64822] - (-5.035_406_f32)).abs() < 1e-5);
+        for bad in [0, usize::MAX, 1usize << 57] { assert!(threefry_noise(bad, 42).is_err()); }
     }
 
     #[test]
@@ -276,6 +280,9 @@ mod tests {
             calls += 1;
             Ok(vec![0.0; if calls == 2 { LATENT_DIM } else { 4 * LATENT_DIM }])
         }).is_err());
+        assert!(build_valid_mask(0, 0, 0).is_err() && build_valid_mask(MAX_TENSOR_LEN + 1, 0, 0).is_err() && build_valid_mask(10, usize::MAX, 1).is_err());
+        assert!(pack_varlen_dit_in(&mut dst, 10, usize::MAX, &[], &[], &vec![0.0; h], &vec![0.0; h], &vec![0.0; 4 * h], &vec![0.0; 4 * h], 3, 4).is_err());
+        for (vf, wf) in [(0, 0), (1, 1usize << 57), (1, usize::MAX)] { assert!(solve_window_ab3(&[], &[], &[], vf, wf, 0, 1, 0, |_, _, _| Ok(vec![])).is_err()); }
     }
 
     #[test]

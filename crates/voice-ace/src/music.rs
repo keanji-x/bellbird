@@ -205,7 +205,7 @@ pub fn generate_stateful_in_memory(
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
-    cfg.validate()?;
+    model.verify_bound_assets(cfg, assets)?;
     params.validate()?;
     let prefix_len = lm_prefix_ids.len();
     if prefix_len == 0 || max_tokens < 2 {
