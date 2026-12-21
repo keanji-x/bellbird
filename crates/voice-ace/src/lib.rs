@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod audio;
 pub mod config;
+pub mod factory;
 pub mod flow;
 pub mod frontend;
 pub mod music;
@@ -10,6 +11,7 @@ pub mod pipeline;
 pub mod vk_decoder;
 
 pub use config::AceConfig;
+pub use factory::{AceLoadedModel, AceModelFactory, AceMusicRunner};
 pub use pipeline::{AceMusicPipeline, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings};
 
 use std::{any::Any, collections::BTreeMap, ffi::CString, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};

@@ -34,6 +34,25 @@ internal class SelfCheckGate {
     }
 }
 
+/** Result of the fixed 10 s stereo instrumental music self-check benchmark. */
+internal data class MusicSelfCheckResult(
+    val totalBytes: Long,
+    val audioMs: Double,
+    val elapsedMs: Double,
+    val firstPcmMs: Long?,
+    val rtf: Double?,
+)
+
+internal fun computeMusicAudioMs(
+    totalBytes: Long,
+    sampleRate: Int = EngineBridge.MUSIC_SAMPLE_RATE,
+    channels: Int = EngineBridge.MUSIC_CHANNELS,
+): Double {
+    if (totalBytes <= 0L || sampleRate <= 0 || channels <= 0) return 0.0
+    val bytesPerSec = sampleRate.toDouble() * channels.toDouble() * 2.0
+    return totalBytes.toDouble() / bytesPerSec * 1000.0
+}
+
 /** Only the fixed native entry point can produce an exportable recording. */
 internal class PublicSelfCheck private constructor(
     private val pcm: ByteArray,
@@ -56,6 +75,48 @@ internal class PublicSelfCheck private constructor(
                 .put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray())
                 .putInt(16).putShort(1).putShort(1).putInt(rate).putInt(rate * 2)
                 .putShort(2).putShort(16).put("data".toByteArray()).putInt(size).array()
+        }
+
+        fun runMusic(context: Context): MusicSelfCheckResult? {
+            val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
+            if (!ready || !EngineBridge.isMusicModalityActive()) return null
+            val statusOut = IntArray(1)
+            val startNs = System.nanoTime()
+            val handle = EngineBridge.nativeMusicOpenSelfCheck(0L, statusOut)
+            if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return null
+            try {
+                val chunkBytes = EngineBridge.MUSIC_SAMPLE_RATE / 5 * EngineBridge.MUSIC_FRAME_BYTES
+                val buffer = ByteBuffer.allocateDirect(chunkBytes)
+                val meta = IntArray(2)
+                var totalBytes = 0L
+                var firstPcmMs: Long? = null
+                while (true) {
+                    val status = EngineBridge.nativeMusicReadPcmInto(handle, buffer, meta)
+                    if (status != EngineBridge.STATUS_OK) return null
+                    val count = meta[0]
+                    val isFinal = meta[1] != 0
+                    if (count < 0 || count > chunkBytes || count % EngineBridge.MUSIC_FRAME_BYTES != 0) {
+                        return null
+                    }
+                    if (count > 0) {
+                        if (firstPcmMs == null) firstPcmMs = (System.nanoTime() - startNs) / 1_000_000L
+                        totalBytes += count.toLong()
+                    }
+                    if (isFinal) break
+                }
+                if (totalBytes <= 0L) return null
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                val audioMs = computeMusicAudioMs(totalBytes)
+                return MusicSelfCheckResult(
+                    totalBytes = totalBytes,
+                    audioMs = audioMs,
+                    elapsedMs = elapsedMs,
+                    firstPcmMs = firstPcmMs,
+                    rtf = computeRealTimeFactor(elapsedMs, audioMs),
+                )
+            } finally {
+                EngineBridge.nativeMusicStreamFree(handle)
+            }
         }
 
         fun run(context: Context): PublicSelfCheck? {

@@ -44,17 +44,20 @@ class MainActivity : FlutterActivity() {
         private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
         private const val MODEL_DOWNLOAD_EVENT_CHANNEL = "io.bellbird.tts/model_download_events"
         private const val ENGINE_INIT_EVENT_CHANNEL = "io.bellbird.tts/engine_init_events"
+        private const val MUSIC_EVENT_CHANNEL = "io.bellbird.tts/music_events"
     }
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
     private var modelDownloadEventSink: EventChannel.EventSink? = null
     private var engineInitEventSink: EventChannel.EventSink? = null
+    private var musicEventSink: EventChannel.EventSink? = null
     private var initProgressUnsubscribe: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var roleMedia: RoleMedia
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
+    private lateinit var musicPlayer: StereoMusicPlayer
     private val activityDestroyed = AtomicBoolean(false)
     private val workerSeq = AtomicInteger(1)
     private val workerExecutor: ExecutorService = Executors.newCachedThreadPool { task ->
@@ -79,6 +82,15 @@ class MainActivity : FlutterActivity() {
         voiceRecorder = VoiceRecorder { payload ->
             recordingEventSink?.success(payload)
         }
+        musicPlayer = StereoMusicPlayer(applicationContext) { payload ->
+            musicEventSink?.success(payload)
+        }
+        val musicHandler = MusicChannelHandler(
+            activity = this,
+            executor = workerExecutor,
+            activityDestroyed = activityDestroyed,
+            musicPlayer = musicPlayer,
+        )
         val diagnosticsHandler = DiagnosticsChannelHandler(
             activity = this,
             appContext = applicationContext,
@@ -106,7 +118,7 @@ class MainActivity : FlutterActivity() {
             emitDownloadEvent = { payload -> modelDownloadEventSink?.success(payload) },
             stopPreview = { previewPlayer.stop(emitIdle = true) },
         )
-        methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler)
+        methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler, musicHandler)
 
         roleMedia = RoleMedia(
             activity = this,
@@ -137,6 +149,18 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     recordingEventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, MUSIC_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    musicEventSink = events
+                    events?.success(musicPlayer.getState())
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    musicEventSink = null
                 }
             })
 
@@ -230,6 +254,7 @@ class MainActivity : FlutterActivity() {
         activityDestroyed.set(true)
         initProgressUnsubscribe?.invoke()
         initProgressUnsubscribe = null
+        musicEventSink = null
         engineInitEventSink = null
         for (handler in methodHandlers) {
             handler.onDestroy()

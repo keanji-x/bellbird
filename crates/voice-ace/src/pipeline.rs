@@ -66,6 +66,9 @@ impl AceMusicPipeline {
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
+    pub fn is_healthy(&self) -> bool {
+        !self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned())
+    }
 
     fn effective_config(&self, req: &MusicRequest) -> Result<AceConfig, TtsError> {
         let mut cfg = self.cfg.clone();

@@ -1315,3 +1315,167 @@ Java_io_bellbird_tts_EngineBridge_nativeResetEngine(JNIEnv* env, jclass clazz) {
     (void)clazz;
     return (jint)bellbird_reset_engine();
 }
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeModelModality(JNIEnv* env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_model_modality();
+}
+
+static int is_buffer_readonly(JNIEnv* env, jobject buf) {
+    jclass buf_cls = (*env)->FindClass(env, "java/nio/Buffer");
+    if (!buf_cls || (*env)->ExceptionCheck(env)) {
+        return 1;
+    }
+    jmethodID mid = (*env)->GetMethodID(env, buf_cls, "isReadOnly", "()Z");
+    if (!mid || (*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, buf_cls);
+        return 1;
+    }
+    jboolean ro = (*env)->CallBooleanMethod(env, buf, mid);
+    (*env)->DeleteLocalRef(env, buf_cls);
+    if ((*env)->ExceptionCheck(env)) {
+        return 1;
+    }
+    return ro == JNI_TRUE;
+}
+
+static int validate_int_array_len(JNIEnv* env, jintArray arr, jsize min_len) {
+    if (!arr || (*env)->ExceptionCheck(env)) return 0;
+    jsize len = (*env)->GetArrayLength(env, arr);
+    return !(*env)->ExceptionCheck(env) && len >= min_len;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicOpenStream(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_request_json,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!validate_int_array_len(env, j_out_status, 1)) {
+        return 0;
+    }
+    write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+    if (!j_request_json || (*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    char* req_json = jstring_to_utf8(env, j_request_json);
+    if (!req_json || (*env)->ExceptionCheck(env)) {
+        free(req_json);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return 0;
+    }
+    BellbirdMusicStreamHandle* handle = NULL;
+    VoiceStatus status = bellbird_music_open_stream(
+        req_json,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &handle
+    );
+    free(req_json);
+    write_status(env, j_out_status, status);
+    return (status == VOICE_OK) ? (jlong)(uintptr_t)handle : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicOpenSelfCheck(
+    JNIEnv* env,
+    jclass clazz,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!validate_int_array_len(env, j_out_status, 1)) {
+        return 0;
+    }
+    write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+    BellbirdMusicStreamHandle* handle = NULL;
+    VoiceStatus status = bellbird_music_open_self_check(
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &handle
+    );
+    write_status(env, j_out_status, status);
+    return (status == VOICE_OK) ? (jlong)(uintptr_t)handle : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicReadPcmInto(
+    JNIEnv* env,
+    jclass clazz,
+    jlong stream_ptr,
+    jobject direct_buffer,
+    jintArray j_out_meta
+) {
+    (void)clazz;
+    if (stream_ptr == 0 || !direct_buffer || !validate_int_array_len(env, j_out_meta, 2)) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    if (is_buffer_readonly(env, direct_buffer)) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
+    jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
+    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap < 4 || buf_cap > INT32_MAX) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    VoiceChunkMeta meta = {0, 0};
+    VoiceStatus status = bellbird_music_read_pcm_into(
+        (BellbirdMusicStreamHandle*)(uintptr_t)stream_ptr,
+        buf_ptr,
+        (size_t)buf_cap,
+        &meta
+    );
+    jint meta_arr[2] = { (jint)meta.bytes_written, (jint)meta.is_final };
+    if (!(*env)->ExceptionCheck(env)) {
+        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicGetProgress(
+    JNIEnv* env,
+    jclass clazz,
+    jlong stream_ptr,
+    jlongArray j_out_progress
+) {
+    (void)clazz;
+    if (stream_ptr == 0 || !j_out_progress || (*env)->ExceptionCheck(env)) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    jsize out_len = (*env)->GetArrayLength(env, j_out_progress);
+    if ((*env)->ExceptionCheck(env) || out_len < 4) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    BellbirdMusicProgress prog = {0};
+    VoiceStatus status = bellbird_music_get_progress(
+        (const BellbirdMusicStreamHandle*)(uintptr_t)stream_ptr,
+        &prog
+    );
+    if (status == VOICE_OK && !(*env)->ExceptionCheck(env)) {
+        jlong vals[4] = {
+            (jlong)prog.stage,
+            (jlong)prog.current,
+            (jlong)prog.total,
+            (jlong)prog.emitted_samples,
+        };
+        (*env)->SetLongArrayRegion(env, j_out_progress, 0, 4, vals);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT void JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicStreamFree(
+    JNIEnv* env,
+    jclass clazz,
+    jlong stream_ptr
+) {
+    (void)env;
+    (void)clazz;
+    if (stream_ptr != 0) {
+        bellbird_music_stream_free((BellbirdMusicStreamHandle*)(uintptr_t)stream_ptr);
+    }
+}

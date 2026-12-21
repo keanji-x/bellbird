@@ -540,6 +540,24 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 label="[2/6] Auditing libvoice_plugin_litert.so with voice-cli verify-plugin",
             )
 
+        vk_ace_decoder_so: Optional[Path] = None
+        vk_build_sh = _repo_root() / "tools" / "ace-flash" / "npu" / "vk_decoder" / "build.sh"
+        vk_ndk_dir = plan.android_ndk or (
+            Path(base_env["ANDROID_NDK_HOME"]) if base_env.get("ANDROID_NDK_HOME") else None
+        )
+        if plan.accel_backend == "qnn" and not is_bbpack and vk_ndk_dir and vk_ndk_dir.is_dir() and vk_build_sh.is_file():
+            vk_out_dir = work_dir / "vk-ace-decoder"
+            vk_env = base_env.copy()
+            vk_env["ANDROID_NDK_HOME"] = str(vk_ndk_dir)
+            _call_run(
+                [str(vk_build_sh), str(vk_out_dir)],
+                env=vk_env,
+                label="[2/6] Building 16KB Vulkan music decoder libvk_ace_decoder.so",
+            )
+            candidate_vk = vk_out_dir / "libvk_ace_decoder.so"
+            _assert_direct_regular_file(candidate_vk)
+            vk_ace_decoder_so = candidate_vk
+
         # Step 2.5: Optional Full-NPU slim .qtts pruning (All-in-One & bbpack only; Core has no .qtts)
         effective_model_qtts = None if is_core else plan.model_qtts
         if is_core:
@@ -785,6 +803,11 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                         stop_at=_repo_root(),
                     )
                 )
+
+            if vk_ace_decoder_so is not None:
+                dst_vk = jnilibs_dir / "libvk_ace_decoder.so"
+                _copy_file_exclusive_nofollow(vk_ace_decoder_so, dst_vk)
+                staged_files.append(dst_vk)
 
             if litert_plugin_so is not None and plan.with_litert_sdk is not None:
                 litert_libs_dir = plan.with_litert_sdk / "lib" / "arm64-v8a"

@@ -167,6 +167,50 @@ char* bellbird_prosody_status_json(void);
 char* bellbird_prosody_inspect_json(const char* model_path);
 char* bellbird_prosody_validate_file_json(const char* model_path);
 
+/* Music modality & streaming generation (ffi/music.rs) */
+#define BELLBIRD_MODALITY_UNKNOWN  0u
+#define BELLBIRD_MODALITY_TTS      1u
+#define BELLBIRD_MODALITY_MUSIC    2u
+
+#define BELLBIRD_MUSIC_STAGE_ENCODING_TEXT  0u
+#define BELLBIRD_MUSIC_STAGE_COMPOSING_LM   1u
+#define BELLBIRD_MUSIC_STAGE_RENDERING_FLOW 2u
+#define BELLBIRD_MUSIC_STAGE_DECODING_AUDIO 3u
+#define BELLBIRD_MUSIC_STAGE_DONE           4u
+
+typedef struct BellbirdMusicStreamHandle BellbirdMusicStreamHandle;
+
+typedef struct BellbirdMusicProgress {
+    uint8_t  stage;
+    uint8_t  _pad[3];
+    uint32_t current;
+    uint32_t total;
+    uint32_t _pad2;
+    uint64_t emitted_samples;
+} BellbirdMusicProgress;
+
+uint8_t bellbird_model_modality(void);
+VoiceStatus bellbird_music_open_stream(
+    const char* request_json,
+    const VoiceCancelToken* cancel_token,
+    BellbirdMusicStreamHandle** out_handle
+);
+VoiceStatus bellbird_music_open_self_check(
+    const VoiceCancelToken* cancel_token,
+    BellbirdMusicStreamHandle** out_handle
+);
+VoiceStatus bellbird_music_read_pcm_into(
+    BellbirdMusicStreamHandle* handle,
+    uint8_t* out_buf,
+    size_t out_buf_len,
+    VoiceChunkMeta* out_meta
+);
+VoiceStatus bellbird_music_get_progress(
+    const BellbirdMusicStreamHandle* handle,
+    BellbirdMusicProgress* out_progress
+);
+void bellbird_music_stream_free(BellbirdMusicStreamHandle* handle);
+
 #ifdef __cplusplus
 }
 #endif

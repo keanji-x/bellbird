@@ -2,6 +2,7 @@
 //! Used by Android Kotlin JNI (`DirectByteBuffer`), Flutter FFI, and future iOS Swift.
 
 mod diagnostics;
+mod music;
 mod prosody;
 mod stream;
 mod voices;
@@ -9,6 +10,7 @@ mod voices;
 mod tests;
 
 pub use diagnostics::*;
+pub use music::*;
 pub use prosody::*;
 pub use stream::*;
 pub use voices::*;
@@ -223,7 +225,7 @@ pub unsafe extern "C" fn bellbird_init_native(
 
 #[no_mangle]
 pub extern "C" fn bellbird_output_sample_rate() -> u32 {
-    crate::current_engine().map_or(0, |e| e.pipeline.output_sample_rate())
+    crate::output_sample_rate()
 }
 
 /// Private Android entry point to unload the active default TTS engine for in-process hot-reload.
