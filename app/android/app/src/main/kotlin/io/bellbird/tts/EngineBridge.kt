@@ -369,7 +369,7 @@ object EngineBridge {
         ) : ModelSourcePayload()
     }
 
-    private fun resolveBundledAccelBackends(appCtx: Context): List<String> {
+    internal fun resolveBundledAccelBackends(appCtx: Context): List<String> {
         val variantDeclaredBackends = BuildConfig.PACKAGED_ACCEL_BACKENDS
             .split(',')
             .map { it.trim() }
@@ -685,6 +685,7 @@ object EngineBridge {
         val bundledBackends = resolveBundledAccelBackends(appCtx)
         Diagnostics.engine = Diagnostics.engine.copy(
             qnnPlugin = "qnn" in bundledBackends,
+            litertPlugin = "litert" in bundledBackends,
         )
 
         // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
@@ -893,8 +894,16 @@ object EngineBridge {
             },
             openModel = { source, modelName, cacheDir ->
                 Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
+                val initStage = if (
+                    "litert" in bundledBackends &&
+                    isFirstRunLiteRtCompile(File(cacheDir))
+                ) {
+                    EngineInitProgress.STAGE_COMPILING_NPU
+                } else {
+                    EngineInitProgress.STAGE_LOADING_ENGINE
+                }
                 emitInitProgress(
-                    EngineInitProgress.STAGE_LOADING_ENGINE,
+                    initStage,
                     displayModelLabel(source, modelName),
                 )
                 when (val payload = source.payload) {
@@ -941,6 +950,9 @@ object EngineBridge {
                         }
                     }
                 }.also { error ->
+                    if (error == null && initStage == EngineInitProgress.STAGE_COMPILING_NPU) {
+                        markLiteRtCompileComplete(File(cacheDir))
+                    }
                     if (error != null && Diagnostics.engine.init == InitState.LOADING) {
                         Diagnostics.engine = Diagnostics.engine.progress(InitState.OPEN_FAILED)
                     }

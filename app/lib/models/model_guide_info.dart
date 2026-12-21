@@ -37,6 +37,7 @@ class DeviceModelGuideInfo {
     this.installedPackCount = 0,
     this.engineReady = false,
     this.appVersionCode = 0,
+    this.litertPluginBundled = false,
   }) : _explicitSupportState = chipSupportState;
 
   static const String defaultDownloadUrl =
@@ -64,11 +65,13 @@ class DeviceModelGuideInfo {
   final int installedPackCount;
   final bool engineReady;
   final int appVersionCode;
+  final bool litertPluginBundled;
 
   static const Set<String> _w4a16Arches = {'v73', 'v75', 'v79', 'v81'};
 
   /// Effective chipset support classification, falling back to derivation from
-  /// `vendor` / `hexagonArch` / `targetTag` / `supportTier` when omitted.
+  /// `vendor` / `hexagonArch` / `targetTag` / `supportTier` /
+  /// `litertPluginBundled` when omitted.
   ChipSupportState get chipSupportState =>
       _explicitSupportState ??
       _deriveChipSupportState(
@@ -77,6 +80,7 @@ class DeviceModelGuideInfo {
         targetTag: targetTag,
         supportTier: supportTier,
         unsupportedReason: unsupportedReason,
+        litertPluginBundled: litertPluginBundled,
       );
 
   static ChipSupportState _deriveChipSupportState({
@@ -85,18 +89,24 @@ class DeviceModelGuideInfo {
     required String targetTag,
     required String supportTier,
     required String unsupportedReason,
+    required bool litertPluginBundled,
   }) {
     final cleanVendor = vendor.trim().toLowerCase();
     final cleanArch = hexagonArch.trim().toLowerCase();
     final cleanTier = supportTier.trim().toLowerCase();
     final cleanTag = targetTag.trim().toLowerCase();
-    if (unsupportedReason.trim().isNotEmpty || cleanTier == 'unsupported') {
+    if (cleanArch == 'v69' || cleanTag == 'qnn:v69') {
       return ChipSupportState.unsupported;
     }
     if (cleanVendor.isNotEmpty && cleanVendor != 'qualcomm') {
+      if (litertPluginBundled &&
+          cleanArch.isEmpty &&
+          cleanTier != 'detect_only') {
+        return ChipSupportState.supported;
+      }
       return ChipSupportState.unsupported;
     }
-    if (cleanArch == 'v69' || cleanTag == 'qnn:v69') {
+    if (unsupportedReason.trim().isNotEmpty || cleanTier == 'unsupported') {
       return ChipSupportState.unsupported;
     }
     final isW4a16 =
@@ -109,6 +119,24 @@ class DeviceModelGuideInfo {
       return ChipSupportState.supported;
     }
     return ChipSupportState.needsAdaptation;
+  }
+
+  /// True when this non-Qualcomm device is eligible to match `litert_npu`
+  /// catalog targets (matching Rust HAL `Authoritative(litert)` and
+  /// `AllowSelfProbe` policies, while strictly failing closed for Qualcomm
+  /// `v69`, `detect_only`, and conflicting/unknown identities).
+  bool get isLiteRtEligible {
+    final cleanVendor = vendor.trim().toLowerCase();
+    final cleanArch = hexagonArch.trim().toLowerCase();
+    final cleanTag = targetTag.trim().toLowerCase();
+    final cleanTier = supportTier.trim().toLowerCase();
+    if (cleanArch.isNotEmpty || cleanVendor == 'qualcomm' || cleanVendor.isEmpty) {
+      return false;
+    }
+    if (cleanTag == 'litert:npu' && cleanTier != 'detect_only') {
+      return true;
+    }
+    return litertPluginBundled && cleanTier != 'detect_only';
   }
 
   /// True when this device maps to a verified or compat W4A16 NPU target.
@@ -214,6 +242,7 @@ class DeviceModelGuideInfo {
         final int v when v >= 0 => v,
         _ => 0,
       },
+      litertPluginBundled: map['litertPluginBundled'] == true,
     );
   }
 }

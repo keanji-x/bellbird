@@ -1026,13 +1026,21 @@ void main() {
         tester.view.reset();
       });
 
-      for (final (locale, badgeText, verifyingText, loadingText, queuedText)
+      for (final (
+            locale,
+            badgeText,
+            verifyingText,
+            loadingText,
+            compilingText,
+            queuedText,
+          )
           in const [
             (
               Locale('en', 'US'),
               'Loading',
               'Verifying model… (bellbird-ming-v79)',
               'Loading model engine… (bellbird-ming-v79)',
+              'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)… (bellbird-ming-litert-npu)',
               'Will start playing once engine is ready…',
             ),
             (
@@ -1040,6 +1048,7 @@ void main() {
               'Cargando',
               'Verificando modelo… (bellbird-ming-v79)',
               'Cargando motor del modelo… (bellbird-ming-v79)',
+              'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… (bellbird-ming-litert-npu)',
               'Se reproducirá en cuanto el motor esté listo…',
             ),
             (
@@ -1047,6 +1056,7 @@ void main() {
               '装载中',
               '正在校验模型…（bellbird-ming-v79）',
               '正在装载模型引擎…（bellbird-ming-v79）',
+              '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）',
               '引擎就绪后将自动开始朗读…',
             ),
           ]) {
@@ -1094,6 +1104,14 @@ void main() {
         );
         await tester.pump();
         expect(find.text(loadingText), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        bridge.emitEngineInitProgress(
+          EngineInitStage.compilingNpu,
+          modelName: 'bellbird-ming-litert-npu',
+        );
+        await tester.pump();
+        expect(find.text(compilingText), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         // Tap Play while still loading -> queued reassurance hint.

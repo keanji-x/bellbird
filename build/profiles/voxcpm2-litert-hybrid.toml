@@ -1,0 +1,50 @@
+# Bellbird APK Build Profile — Experimental VoxCPM2 LiteRT Hybrid (LocDiT + LocEnc .tflite)
+# Supports `--mode all-in-one` and `--mode bbpack`.
+#
+# Usage:
+#   python3 scripts/build-apk.py --profile voxcpm2-litert-hybrid --mode bbpack \
+#     --model <voxcpm2.qtts> --graph-dir <tflite-dir> --doctor
+extends = "_base"
+
+[profile]
+id = "voxcpm2-litert-hybrid"
+name = "VoxCPM2 LiteRT Hybrid (Experimental NPU/GPU · LocDiT + LocEnc)"
+description = "Experimental hybrid VoxCPM2 profile offloading stateless LocDiT/LocEnc .tflite subgraphs via ABI v3 LiteRT plugin."
+default_mode = "all-in-one"
+version_suffix = "voxcpm2-litert-hybrid"
+artifact_stem = "VoxCPM2-LiteRT-Hybrid"
+release_chip_slug = "litert-npu"
+default_version = "v0.2.0"
+default_build_number = 20
+
+[model]
+qtts = "target/models/voxcpm2_with_enc.qtts"
+asset_name = "voxcpm2.qtts"
+require_voice_cloning = true
+slim_npu = false
+quantize_embed_q8 = false
+
+[accel]
+backend = "litert"
+target_tag = "litert:npu"
+graph_dirs = ["target/litert/npu"]
+runtime_libs_dir = "target/litert-runtime/arm64-v8a"
+required_runtime_libs = [
+    "libLiteRt.so",
+]
+optional_arch_runtime_libs = [
+    "libLiteRtClGlAccelerator.so",
+    "libLiteRtDispatch_MediaTek.so",
+    "libLiteRtCompilerPlugin_MediaTek.so",
+    "libLiteRtDispatch_GoogleTensor.so",
+    "libLiteRtCompilerPlugin_google_tensor.so",
+]
+subgraphs = [
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
+]
+plugin_mode = "auto"
+litert_version = "2.5.0"
+
+[companion]
+prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"

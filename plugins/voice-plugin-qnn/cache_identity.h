@@ -590,14 +590,22 @@ inline bool read_regular_file_bounded(
     std::string* out,
     std::string* err_out
 ) {
+    struct ScopedFd {
+        int fd;
+        explicit ScopedFd(int f) noexcept : fd(f) {}
+        ~ScopedFd() noexcept {
+            if (fd >= 0) ::close(fd);
+        }
+        ScopedFd(const ScopedFd&) = delete;
+        ScopedFd& operator=(const ScopedFd&) = delete;
+    };
     struct stat st {};
-    int fd = open_regular_nofollow(path, &st);
-    if (fd < 0) {
+    ScopedFd fd(open_regular_nofollow(path, &st));
+    if (fd.fd < 0) {
         if (err_out) *err_out = "unreadable or symlink file: " + path;
         return false;
     }
     if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
-        ::close(fd);
         if (err_out) *err_out = "invalid file size: " + path;
         return false;
     }
@@ -605,15 +613,13 @@ inline bool read_regular_file_bounded(
     out->assign(expected, '\0');
     size_t got_total = 0;
     while (got_total < expected) {
-        const ssize_t r = ::read(fd, &(*out)[got_total], expected - got_total);
+        const ssize_t r = ::read(fd.fd, &(*out)[got_total], expected - got_total);
         if (r <= 0) {
-            ::close(fd);
             if (err_out) *err_out = "short read on file: " + path;
             return false;
         }
         got_total += static_cast<size_t>(r);
     }
-    ::close(fd);
     return true;
 }
 

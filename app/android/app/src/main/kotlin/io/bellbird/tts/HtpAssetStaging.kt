@@ -15,12 +15,12 @@ internal const val ACCEL_BUNDLE_MANIFEST_NAME = "accel_bundle_manifest.json"
 internal const val MAX_BUNDLE_MANIFEST_BYTES = 256 * 1024
 private const val CONTENT_STAMP_PREFIX = "content:"
 private const val LEGACY_HTP_MANIFEST_NAME = ".htp_staged_manifest"
-private const val ACCEL_STAGED_MANIFEST_NAME = ".accel_staged_manifest"
-private const val ACCEL_BACKEND_MANIFEST_NAME = ".accel_backend_manifest"
+internal const val ACCEL_STAGED_MANIFEST_NAME = ".accel_staged_manifest"
+internal const val ACCEL_BACKEND_MANIFEST_NAME = ".accel_backend_manifest"
 private const val ACCEL_BACKEND_MANIFEST_QUARANTINE_NAME = ".accel_backend_manifest.quarantined"
 private const val ACCEL_OWNED_GENS_NAME = ".accel_owned_gens"
 private const val ACCEL_OWNED_GENS_QUARANTINE_NAME = ".accel_owned_gens.quarantined"
-private const val ACCEL_SUBDIR_NAME = "accel"
+internal const val ACCEL_SUBDIR_NAME = "accel"
 private const val STAGE_TMP_SUFFIX = ".accel_stage.tmp"
 private const val INCOMPLETE_STAMP = "INCOMPLETE"
 private const val CPU_FALLBACK_CACHE_DIR = "cpu_fallback"
@@ -90,11 +90,12 @@ internal fun isSafeManagedAssetName(name: String): Boolean {
     }
     return name.endsWith(".onnx", ignoreCase = true) ||
         name.endsWith(".onnx.data", ignoreCase = true) ||
+        name.endsWith(".tflite", ignoreCase = true) ||
         name.endsWith(".bin", ignoreCase = true) ||
         name.endsWith(".json", ignoreCase = true)
 }
 
-private fun isSymlink(file: File): Boolean =
+internal fun isSymlink(file: File): Boolean =
     try {
         Files.isSymbolicLink(file.toPath())
     } catch (_: Exception) {
@@ -528,6 +529,12 @@ internal fun resolveAccelContentStampAndDigests(
             continue
         }
         if (ACCEL_BUNDLE_MANIFEST_NAME !in sortedFiles) {
+            if (backend == "litert") {
+                backendStatuses[backend] = BackendManifestStatus.INVALID_MANIFEST
+                invalidBackends.add(backend)
+                allBackendsValidManifest = false
+                continue
+            }
             backendStatuses[backend] = BackendManifestStatus.LEGACY_NO_MANIFEST
             allBackendsValidManifest = false
             continue
@@ -630,13 +637,13 @@ private fun sha256Hex(file: File): String? {
     }
 }
 
-private data class StagedEntry(
+internal data class StagedEntry(
     val name: String,
     val bytes: Long,
     val sha256: String,
 )
 
-private data class BackendManifest(
+internal data class BackendManifest(
     val stamp: String,
     val genDir: String,
     val entries: Map<String, StagedEntry>,
@@ -644,7 +651,7 @@ private data class BackendManifest(
     val legacyFlat: Boolean = false,
 )
 
-private fun readBackendManifest(manifestFile: File): BackendManifest {
+internal fun readBackendManifest(manifestFile: File): BackendManifest {
     if (!manifestFile.exists()) {
         return BackendManifest("", "", emptyMap(), corrupted = false)
     }

@@ -560,6 +560,11 @@ class BbpackInstallerTest {
         assertFalse(BbpackInstaller.isCompatibleArch("cpu", "qnn", "v79"))
         assertTrue(BbpackInstaller.isCompatibleArch("v79", "qnn", "v79"))
         assertTrue(BbpackInstaller.isCompatibleArch("cpu", "none", ""))
+        assertTrue(BbpackInstaller.isCompatibleArch("litert", "litert", ""))
+        assertTrue(BbpackInstaller.isCompatibleArch("litert_npu", "litert", ""))
+        assertTrue(BbpackInstaller.isCompatibleArch("litert_gpu", "litert", ""))
+        assertFalse(BbpackInstaller.isCompatibleArch("cpu", "litert", ""))
+        assertFalse(BbpackInstaller.isCompatibleArch("v79", "litert", "v79"))
 
         val base = tempFolder.newFolder("b8_unknown_arch")
         val modelsDir = File(base, "models")

@@ -107,8 +107,12 @@ impl ModelFactory for MingFactory {
                 "Ming dense expects at least one named IP voice and 44100 Hz".into(),
             ));
         }
-        let (backend, graphs) =
-            PluginAccelBackend::required(&req.device.npu, &req.config.accel, req.cache_dir, "qnn")?;
+        let (backend, graphs) = PluginAccelBackend::required_any(
+            &req.device.npu,
+            &req.config.accel,
+            req.cache_dir,
+            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+        )?;
         let pool = ClusterThreadPool::for_role(
             req.device,
             ClusterRole::PerfSteady,

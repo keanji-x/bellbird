@@ -21,6 +21,42 @@
             android:name="libsdsprpc.so"
             android:required="false" />
 
+        <!-- Align 1:1 with Bellbird main app for MediaTek NeuroPilot / OpenCL linker-namespace
+             probing on Android 12+ (API 35). -->
+        <uses-native-library
+            android:name="libneuronusdk_adapter.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_adapter_mgvi.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.10.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.9.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.8.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_adapter.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.8.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.7.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.6.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_sys_util.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true">

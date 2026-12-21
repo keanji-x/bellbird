@@ -1,0 +1,59 @@
+# Bellbird ModelPack (.bbpack) Build Profile — Ming 3.0 TTS 0.5B (Experimental LiteRT NPU)
+# Usage:
+#   python3 scripts/build-apk.py --profile ming-litert-npu --mode bbpack --doctor
+#   python3 scripts/build-apk.py --profile ming-litert-npu --mode bbpack \
+#     --model /path/to/ming.qtts --graph-dir /path/to/ming-litert-bundle \
+#     --bbpack-signing-key /path/to/bbpack_ed25519_private.pem
+extends = "_base"
+
+[profile]
+id = "ming-litert-npu"
+name = "Ming 3.0 TTS 0.5B (Experimental LiteRT NPU · 14 subgraphs)"
+description = "Hybrid Q8_ROW CPU backbone + 14 stateless LiteRT .tflite subgraphs (DiT, feedback, 6-stage AudioVAE, 6-stage causal prefill) targeting litert:npu (MediaTek Dimensity / Google Pixel Tensor)."
+default_mode = "bbpack"
+release_naming = true
+release_chip_slug = "ming-litert-npu"
+version_suffix = "ming-litert-npu"
+artifact_stem = "Ming-LiteRT-NPU"
+default_version = "v0.2.0-exp.1"
+default_build_number = 20
+
+[model]
+id = "ming_dense"
+qtts = "target/models/ming.qtts"
+asset_name = "ming.qtts"
+require_voice_cloning = false
+slim_npu = false
+quantize_embed_q8 = false
+
+[accel]
+backend = "litert"
+target_tag = "litert:npu"
+litert_version = "2.5.0"
+subgraphs = [
+    "ming.dit",
+    "ming.feedback",
+    "ming.wave0",
+    "ming.wave1",
+    "ming.wave2",
+    "ming.wave3",
+    "ming.wave4",
+    "ming.wave5",
+    "ming.prefill0",
+    "ming.prefill1",
+    "ming.prefill2",
+    "ming.prefill3",
+    "ming.prefill4",
+    "ming.prefill5",
+]
+graph_dirs = ["target/ming-litert"]
+runtime_libs_dir = "target/litert-runtime/arm64-v8a"
+required_runtime_libs = ["libLiteRt.so"]
+optional_arch_runtime_libs = [
+    "libLiteRtClGlAccelerator.so",
+    "libLiteRtDispatch_MediaTek.so",
+    "libLiteRtCompilerPlugin_MediaTek.so",
+    "libLiteRtDispatch_GoogleTensor.so",
+    "libLiteRtCompilerPlugin_google_tensor.so",
+]
+plugin_mode = "auto"

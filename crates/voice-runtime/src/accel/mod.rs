@@ -489,46 +489,141 @@ impl PluginAccelBackend {
         cache: &Path,
         id: &str,
     ) -> Result<(Self, PathBuf), TtsError> {
+        Self::required_any(npu, config, cache, &[id])
+    }
+
+    /// Resolve the first authorized mandatory plugin and graph directory from `candidates`
+    /// in priority order without silent CPU fallback.
+    ///
+    /// Explicit deployments (`config.plugin_dir = Some(dir)`) check co-located plugin binaries
+    /// in `dir` and pair them with `config.graph_dir.unwrap_or(dir)`. Android deployments
+    /// (`config.plugin_dir = None`) consult the staged manifest under `cache` and sibling
+    /// plugins next to `libvoice_engine.so`.
+    pub fn required_any(
+        npu: &NpuCapability,
+        config: &AccelOffloadConfig,
+        cache: &Path,
+        candidates: &[&str],
+    ) -> Result<(Self, PathBuf), TtsError> {
+        let (lib, plugin, graphs, target) = Self::resolve_any_with_loader(
+            npu,
+            config,
+            cache,
+            candidates,
+            |plugin_dir, id, expected| {
+                let lib = AccelPluginLibrary::load_backend(plugin_dir, id, expected)?;
+                let tag = lib.info().target_tag.clone();
+                Ok((Arc::new(lib), tag))
+            },
+        )?;
+        Ok((
+            Self::new(lib, plugin, target, Arc::new(AccelBackendHealth::new())),
+            graphs,
+        ))
+    }
+
+    fn resolve_any_with_loader<T, F>(
+        npu: &NpuCapability,
+        config: &AccelOffloadConfig,
+        cache: &Path,
+        candidates: &[&str],
+        mut load_backend: F,
+    ) -> Result<(T, PathBuf, PathBuf, AccelTarget), TtsError>
+    where
+        F: FnMut(&Path, &str, Option<&str>) -> Result<(T, String), String>,
+    {
         if config.policy == AccelPolicy::CpuOnly {
             return Err(TtsError::InvalidArgument(
                 "model requires an accelerator".into(),
             ));
         }
-        let auth = |tag| {
-            npu.auth_policy
-                .authorize_backend(id, npu.fast_rpc_accessible, tag)
-                .map_err(|e| TtsError::InvalidModel(format!("HAL denied {id}: {e}")))
+        if candidates.is_empty() {
+            return Err(TtsError::InvalidModel(
+                "no accelerator backends configured".into(),
+            ));
+        }
+        let staged_manifest = if config.plugin_dir.is_none() {
+            parse_android_staged_manifest(cache)
+        } else {
+            None
         };
-        let expected = auth(None)?;
-        let (plugin, graphs) = match &config.plugin_dir {
-            Some(dir) => (
-                dir.clone(),
-                config.graph_dir.clone().unwrap_or_else(|| dir.clone()),
-            ),
-            None => {
-                let dir = parse_android_staged_manifest(cache)
-                    .and_then(|list| list.into_iter().find(|(name, _)| name == id))
-                    .ok_or_else(|| TtsError::InvalidModel(format!("missing staged {id} graphs")))?
-                    .1;
-                let plugin = voice_hal::plugin_abi::discover_sibling_plugin_dir()
-                    .ok_or_else(|| TtsError::InvalidModel("missing sibling plugins".into()))?;
-                (plugin, dir)
+        let mut errors: Vec<String> = Vec::new();
+        for &id in candidates {
+            let expected = match npu
+                .auth_policy
+                .authorize_backend(id, npu.fast_rpc_accessible, None)
+            {
+                Ok(exp) => exp,
+                Err(e) => {
+                    errors.push(format!("HAL denied {id}: {e}"));
+                    continue;
+                }
+            };
+            let (plugin, graphs) = match &config.plugin_dir {
+                Some(dir) => {
+                    let filename = match voice_hal::plugin_abi::plugin_filename_for_backend(id) {
+                        Ok(name) => name,
+                        Err(e) => {
+                            errors.push(e);
+                            continue;
+                        }
+                    };
+                    if !dir.join(&filename).is_file() {
+                        errors.push(format!("missing {filename} in {}", dir.display()));
+                        continue;
+                    }
+                    (
+                        dir.clone(),
+                        config.graph_dir.clone().unwrap_or_else(|| dir.clone()),
+                    )
+                }
+                None => {
+                    let Some(dir) = staged_manifest
+                        .as_ref()
+                        .and_then(|list| list.iter().find(|(name, _)| name == id))
+                        .map(|(_, path)| path.clone())
+                    else {
+                        errors.push(format!("missing staged {id} graphs"));
+                        continue;
+                    };
+                    let Some(plugin) = voice_hal::plugin_abi::discover_sibling_plugin_dir() else {
+                        errors.push("missing sibling plugins".into());
+                        continue;
+                    };
+                    (plugin, dir)
+                }
+            };
+            let (lib, target_tag) = match load_backend(&plugin, id, expected) {
+                Ok(res) => res,
+                Err(e) => {
+                    errors.push(format!("failed to load {id}: {e}"));
+                    continue;
+                }
+            };
+            if let Err(e) =
+                npu.auth_policy
+                    .authorize_backend(id, npu.fast_rpc_accessible, Some(&target_tag))
+            {
+                errors.push(format!("HAL denied {id}: {e}"));
+                continue;
             }
-        };
-        let lib =
-            AccelPluginLibrary::load_backend(&plugin, id, expected).map_err(TtsError::Internal)?;
-        auth(Some(&lib.info().target_tag))?;
-        let target = AccelTarget::from_tag(&lib.info().target_tag)
-            .ok_or_else(|| TtsError::InvalidModel("invalid accelerator target".into()))?;
-        Ok((
-            Self::new(
-                Arc::new(lib),
-                plugin,
-                target,
-                Arc::new(AccelBackendHealth::new()),
-            ),
-            graphs,
-        ))
+            let Some(target) = AccelTarget::from_tag(&target_tag) else {
+                errors.push(format!("invalid accelerator target for {id}"));
+                continue;
+            };
+            if target.backend_id() != id {
+                errors.push(format!(
+                    "backend tag mismatch for {id}: reported `{target_tag}`"
+                ));
+                continue;
+            }
+            return Ok((lib, plugin, graphs, target));
+        }
+        Err(TtsError::InvalidModel(if errors.is_empty() {
+            "no authorized accelerator backend available".into()
+        } else {
+            errors.join("; ")
+        }))
     }
 
     pub fn new(
@@ -875,5 +970,129 @@ mod tests {
         );
         assert_eq!(cancelled, Err(TtsError::Cancelled));
         assert!(!backend.health().is_poisoned());
+    }
+
+    #[test]
+    fn required_any_respects_hal_auth_priority_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_required_any_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libvoice_plugin_qnn.so"), b"").unwrap();
+        std::fs::write(dir.join("libvoice_plugin_litert.so"), b"").unwrap();
+
+        let cfg = AccelOffloadConfig {
+            plugin_dir: Some(dir.clone()),
+            graph_dir: Some(dir.clone()),
+            ..AccelOffloadConfig::default()
+        };
+
+        // 1. AllowSelfProbe skips qnn before loader runs and selects litert.
+        let mut probed = Vec::new();
+        let (picked, _, _, target) = PluginAccelBackend::resolve_any_with_loader(
+            &NpuCapability::allow_self_probe("mediatek"),
+            &cfg,
+            &dir,
+            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            |_, id, expected| {
+                probed.push((id.to_string(), expected.map(str::to_string)));
+                Ok((id.to_string(), "litert:npu".to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(picked, "litert");
+        assert_eq!(target.as_str(), "litert:npu");
+        assert_eq!(probed, vec![("litert".to_string(), None)]);
+
+        // 2. Qualcomm authoritative selects qnn first and passes expected tag.
+        let mut probed = Vec::new();
+        let (picked, _, _, target) = PluginAccelBackend::resolve_any_with_loader(
+            &NpuCapability::qualcomm(79, true),
+            &cfg,
+            &dir,
+            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            |_, id, expected| {
+                probed.push((id.to_string(), expected.map(str::to_string)));
+                Ok((id.to_string(), "qnn:v79".to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(picked, "qnn");
+        assert_eq!(target.as_str(), "qnn:v79");
+        assert_eq!(
+            probed,
+            vec![("qnn".to_string(), Some("qnn:v79".to_string()))]
+        );
+
+        // 3. Qualcomm without FastRPC fails closed without invoking loader.
+        let mut called = false;
+        let err = PluginAccelBackend::resolve_any_with_loader(
+            &NpuCapability::qualcomm(79, false),
+            &cfg,
+            &dir,
+            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            |_, _, _| {
+                called = true;
+                Ok((String::new(), String::new()))
+            },
+        );
+        assert!(matches!(err, Err(TtsError::InvalidModel(_))));
+        assert!(!called);
+
+        // 4. Denied SoC fails closed without invoking loader.
+        let err = PluginAccelBackend::resolve_any_with_loader(
+            &NpuCapability::denied("soc_detect_only"),
+            &cfg,
+            &dir,
+            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            |_, _, _| {
+                called = true;
+                Ok((String::new(), String::new()))
+            },
+        );
+        assert!(matches!(err, Err(TtsError::InvalidModel(_))));
+        assert!(!called);
+
+        // 5. CpuOnly policy fails closed.
+        let cpu_cfg = AccelOffloadConfig {
+            policy: AccelPolicy::CpuOnly,
+            ..cfg.clone()
+        };
+        assert!(matches!(
+            PluginAccelBackend::resolve_any_with_loader(
+                &NpuCapability::allow_self_probe("mediatek"),
+                &cpu_cfg,
+                &dir,
+                voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+                |_, _, _| Ok((String::new(), String::new())),
+            ),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // 6. Empty candidates fails closed.
+        assert!(matches!(
+            PluginAccelBackend::resolve_any_with_loader(
+                &NpuCapability::allow_self_probe("mediatek"),
+                &cfg,
+                &dir,
+                &[],
+                |_, _, _| Ok((String::new(), String::new())),
+            ),
+            Err(TtsError::InvalidModel(_))
+        ));
+
+        // 7. Mismatched reported backend tag is rejected fail-closed.
+        let err = PluginAccelBackend::resolve_any_with_loader(
+            &NpuCapability::allow_self_probe("mediatek"),
+            &cfg,
+            &dir,
+            &["litert"],
+            |_, id, _| Ok((id.to_string(), "vulkan:mali".to_string())),
+        );
+        assert!(matches!(err, Err(TtsError::InvalidModel(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

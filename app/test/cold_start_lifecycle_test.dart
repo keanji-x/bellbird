@@ -392,6 +392,12 @@ void main() {
       EngineInitProgress.fromMap({'stage': 'loading_engine'}).stage,
       EngineInitStage.loadingEngine,
     );
+    final compiling = EngineInitProgress.fromMap({
+      'stage': 'compiling_npu',
+      'modelName': 'bellbird-ming-litert-npu',
+    });
+    expect(compiling.stage, EngineInitStage.compilingNpu);
+    expect(compiling.modelName, 'bellbird-ming-litert-npu');
     expect(
       EngineInitProgress.fromMap({'stage': 'ready'}).stage,
       EngineInitStage.ready,
@@ -512,6 +518,25 @@ void main() {
       );
       await tester.pump();
       expect(find.text('正在装载模型引擎…（bellbird-ming-v79）'), findsOneWidget);
+
+      // Advance to compiling_npu (first-run LiteRT compilation).
+      bridge.emitEngineInitProgress(
+        EngineInitStage.compilingNpu,
+        modelName: 'bellbird-ming-litert-npu',
+      );
+      await tester.pump();
+      expect(
+        find.text('正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+      final stillDimmed = tester.widget<AnimatedOpacity>(
+        find.ancestor(
+          of: find.byType(ReadingWindow),
+          matching: find.byType(AnimatedOpacity),
+        ),
+      );
+      expect(stillDimmed.opacity, 0.45);
 
       // Complete initialization and verify all loading chrome clears cleanly.
       nativeInit.complete();

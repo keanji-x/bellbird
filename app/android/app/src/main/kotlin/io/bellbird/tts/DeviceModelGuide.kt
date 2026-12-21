@@ -42,6 +42,7 @@ data class DeviceModelGuideInfo(
     val installedPackCount: Int = 0,
     val engineReady: Boolean = false,
     val appVersionCode: Long = 0L,
+    val litertPluginBundled: Boolean = false,
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "socModel" to socModel,
@@ -61,6 +62,7 @@ data class DeviceModelGuideInfo(
         "installedPackCount" to installedPackCount,
         "engineReady" to engineReady,
         "appVersionCode" to appVersionCode,
+        "litertPluginBundled" to litertPluginBundled,
     )
 }
 
@@ -252,9 +254,9 @@ internal val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         socIds = emptyMap(),
         chipNameZh = "天玑 9400+",
         chipNameEn = "Dimensity 9400+",
-        targetTag = "vulkan:compute",
+        targetTag = "litert:npu",
         hexagonArch = "",
-        supportTier = "detect_only",
+        supportTier = "compat",
         recommendedPackFilename = "",
         chipQueryParam = "mt6991",
     ),
@@ -366,6 +368,16 @@ private fun matchLegacyPreV73QcomToken(vararg sources: String): String? {
     return null
 }
 
+private fun hasAnyQualcommToken(vararg sources: String): Boolean {
+    for (source in sources) {
+        if (source.isBlank()) continue
+        if (QCOM_SM_TOKEN_REGEX.containsMatchIn(source.uppercase(Locale.ROOT))) {
+            return true
+        }
+    }
+    return false
+}
+
 private fun hasPositiveQualcommVendorEvidence(vararg sources: String): Boolean {
     for (source in sources) {
         if (source.isBlank()) continue
@@ -389,13 +401,21 @@ private fun matchNonQualcommVendorHeuristic(vararg sources: String): NonQualcomm
     return null
 }
 
-private fun classifyRegisteredSpec(spec: SocGuideSpec): Pair<String, String> = when {
+private fun classifyRegisteredSpec(
+    spec: SocGuideSpec,
+    litertPluginBundled: Boolean = false,
+): Pair<String, String> = when {
     spec.vendor == "qualcomm" &&
         spec.hexagonArch in W4A16_HEXAGON_ARCHES &&
         spec.supportTier in setOf("verified", "compat") ->
         CHIP_SUPPORT_SUPPORTED to ""
     spec.vendor == "qualcomm" && spec.hexagonArch == "v69" ->
         CHIP_SUPPORT_UNSUPPORTED to UNSUPPORTED_REASON_V69_NO_W4A16
+    spec.vendor != "qualcomm" &&
+        spec.targetTag == "litert:npu" &&
+        spec.supportTier in setOf("verified", "compat") &&
+        litertPluginBundled ->
+        CHIP_SUPPORT_SUPPORTED to ""
     spec.vendor == "mediatek" ->
         CHIP_SUPPORT_UNSUPPORTED to UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED
     spec.vendor != "qualcomm" ->
@@ -428,6 +448,7 @@ internal fun resolveDeviceModelGuideInfo(
     sysfsSocId: Int? = null,
     installedPackCount: Int = 0,
     engineReady: Boolean = false,
+    litertPluginBundled: Boolean = false,
 ): DeviceModelGuideInfo {
     val cleanSocModel = cleanDeviceProp(socModel)
     val cleanHardware = cleanDeviceProp(hardware)
@@ -436,15 +457,17 @@ internal fun resolveDeviceModelGuideInfo(
     val tokenMatch = matchSocByTokens(cleanSocModel, cleanHardware, cleanBoard)
     val hasQcomVendor = (tokenMatch != null && tokenMatch.first.vendor == "qualcomm") ||
         hasPositiveQualcommVendorEvidence(cleanSocModel, cleanHardware)
+    val hasAnyQcomSignal = hasQcomVendor || hasAnyQualcommToken(cleanSocModel, cleanHardware, cleanBoard)
     val nonQcomRuleFromPrimary = matchNonQualcommVendorHeuristic(cleanSocModel, cleanHardware)
     val nonQcomRule = nonQcomRuleFromPrimary
         ?: if (!hasQcomVendor) matchNonQualcommVendorHeuristic(cleanBoard) else null
     val isKnownNonQcom = (tokenMatch != null && tokenMatch.first.vendor != "qualcomm") ||
         nonQcomRuleFromPrimary != null
 
-    // Cross-field vendor conflict (e.g. SM8750 + hardware=mt6991): fail-closed to needs_adaptation,
-    // never authorize download when primary vendor signals contradict each other.
-    if (tokenMatch != null && tokenMatch.first.vendor == "qualcomm" && nonQcomRuleFromPrimary != null) {
+    // Bidirectional cross-field vendor conflict (e.g. SM8750 + hardware=mt6991 OR
+    // MT6991 + hardware/board=SM7635 or qcom): fail-closed to needs_adaptation,
+    // never authorize QNN or LiteRT download when vendor signals contradict each other.
+    if (hasAnyQcomSignal && isKnownNonQcom) {
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
             hardware = cleanHardware,
@@ -462,6 +485,7 @@ internal fun resolveDeviceModelGuideInfo(
             downloadUrl = MODEL_GUIDE_OTHER_URL,
             installedPackCount = installedPackCount,
             engineReady = engineReady,
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -479,7 +503,7 @@ internal fun resolveDeviceModelGuideInfo(
         tokenMatch.first.canonicalCode != sysfsMatch.first.canonicalCode
     ) {
         val (sysSpec, sysDisplayCode) = sysfsMatch
-        val (sysState, sysReason) = classifyRegisteredSpec(sysSpec)
+        val (sysState, sysReason) = classifyRegisteredSpec(sysSpec, litertPluginBundled = false)
         if (sysSpec.supportTier == "detect_only" || sysState != CHIP_SUPPORT_SUPPORTED) {
             return DeviceModelGuideInfo(
                 socModel = cleanSocModel,
@@ -502,6 +526,7 @@ internal fun resolveDeviceModelGuideInfo(
                 downloadUrl = MODEL_GUIDE_OTHER_URL,
                 installedPackCount = installedPackCount,
                 engineReady = engineReady,
+                litertPluginBundled = litertPluginBundled,
             )
         }
         return DeviceModelGuideInfo(
@@ -521,6 +546,7 @@ internal fun resolveDeviceModelGuideInfo(
             downloadUrl = MODEL_GUIDE_OTHER_URL,
             installedPackCount = installedPackCount,
             engineReady = engineReady,
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -532,7 +558,10 @@ internal fun resolveDeviceModelGuideInfo(
 
     if (resolved != null) {
         val (spec, displayCode) = resolved
-        val (supportState, unsupportedReason) = classifyRegisteredSpec(spec)
+        val (supportState, unsupportedReason) = classifyRegisteredSpec(
+            spec,
+            litertPluginBundled = litertPluginBundled,
+        )
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
             hardware = cleanHardware,
@@ -550,6 +579,7 @@ internal fun resolveDeviceModelGuideInfo(
             downloadUrl = spec.downloadUrl,
             installedPackCount = installedPackCount,
             engineReady = engineReady,
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -572,6 +602,7 @@ internal fun resolveDeviceModelGuideInfo(
             downloadUrl = "$MODEL_GUIDE_BASE_URL?chip=v69",
             installedPackCount = installedPackCount,
             engineReady = engineReady,
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -587,13 +618,18 @@ internal fun resolveDeviceModelGuideInfo(
             vendor = nonQcomRule.vendor,
             targetTag = "unknown",
             hexagonArch = "",
-            supportTier = "unsupported",
-            chipSupportState = CHIP_SUPPORT_UNSUPPORTED,
-            unsupportedReason = nonQcomRule.unsupportedReason,
+            supportTier = if (litertPluginBundled) "self_probe" else "unsupported",
+            chipSupportState = if (litertPluginBundled) {
+                CHIP_SUPPORT_SUPPORTED
+            } else {
+                CHIP_SUPPORT_UNSUPPORTED
+            },
+            unsupportedReason = if (litertPluginBundled) "" else nonQcomRule.unsupportedReason,
             recommendedPackFilename = "",
             downloadUrl = "$MODEL_GUIDE_BASE_URL?chip=$chipParam",
             installedPackCount = installedPackCount,
             engineReady = engineReady,
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -614,6 +650,7 @@ internal fun resolveDeviceModelGuideInfo(
         downloadUrl = MODEL_GUIDE_OTHER_URL,
         installedPackCount = installedPackCount,
         engineReady = engineReady,
+        litertPluginBundled = litertPluginBundled,
     )
 }
 
@@ -629,7 +666,7 @@ object DeviceModelGuide {
         null
     }
 
-    internal fun hardware(): DeviceModelGuideInfo {
+    internal fun hardware(litertPluginBundled: Boolean = false): DeviceModelGuideInfo {
         val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.SOC_MODEL
         } else {
@@ -640,6 +677,7 @@ object DeviceModelGuide {
             hardware = Build.HARDWARE,
             board = Build.BOARD,
             sysfsSocId = readSysfsSocId(),
+            litertPluginBundled = litertPluginBundled,
         )
     }
 
@@ -662,7 +700,12 @@ object DeviceModelGuide {
 
     fun collect(context: Context): DeviceModelGuideInfo {
         val appCtx = context.applicationContext
-        val hw = hardware()
+        val litertBundled = try {
+            "litert" in EngineBridge.resolveBundledAccelBackends(appCtx)
+        } catch (_: Exception) {
+            false
+        }
+        val hw = hardware(litertPluginBundled = litertBundled)
         val verCode = appVersionCode(appCtx)
         val installedPacks = try {
             BbpackInstaller.listInstalledPacks(

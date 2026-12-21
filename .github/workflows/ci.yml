@@ -50,7 +50,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx onnxruntime
+          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx onnxruntime flatbuffers ai-edge-litert
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \
@@ -62,7 +62,8 @@ jobs:
             scripts/test_device_guide_sync.py \
             scripts/test_bbpack.py \
             scripts/test_build_apk.py \
-            tools/ming-export/test_ming_export.py
+            tools/ming-export/test_ming_export.py \
+            tools/litert-export/test_export_ming_litert.py
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
