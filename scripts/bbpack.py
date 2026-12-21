@@ -17,6 +17,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -297,7 +298,7 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
     if model_file not in files:
         raise BbpackError(f"Manifest 'files' missing modelFile {model_file!r}")
-    if accel_backend in ("qnn", "litert") and f"accel/{accel_backend}/accel_bundle_manifest.json" not in files:
+    if accel_backend != "none" and f"accel/{accel_backend}/accel_bundle_manifest.json" not in files:
         raise BbpackError(
             f"accelBackend={accel_backend!r} requires accel/{accel_backend}/accel_bundle_manifest.json"
         )
@@ -315,6 +316,194 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "modelFp": model_fp,
         "files": files,
     }
+
+
+MAX_ACCEL_BUNDLE_MANIFEST_BYTES = 256 * 1024
+ACCEL_BUNDLE_MANIFEST_NAME = "accel_bundle_manifest.json"
+_SAFE_ACCEL_SUFFIXES = (".onnx", ".onnx.data", ".tflite", ".bin", ".json")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_MAX_BUNDLE_JSON_DEPTH = 16
+_no_dup_bundle_manifest_pairs_hook = _make_no_dup_hook(
+    error_cls=BbpackError,
+    context=ACCEL_BUNDLE_MANIFEST_NAME,
+)
+
+
+def _parse_bundle_int(token: str) -> int:
+    if len(token.lstrip("-")) > 19:
+        raise BbpackError(
+            f"Integer out of 64-bit signed range in {ACCEL_BUNDLE_MANIFEST_NAME}: {token}"
+        )
+    val = int(token)
+    if val < _INT64_MIN or val > _INT64_MAX:
+        raise BbpackError(
+            f"Integer out of 64-bit signed range in {ACCEL_BUNDLE_MANIFEST_NAME}: {token}"
+        )
+    return val
+
+
+def _parse_bundle_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise BbpackError(
+            f"Non-finite float in {ACCEL_BUNDLE_MANIFEST_NAME}: {token}"
+        )
+    return val
+
+
+def _check_bundle_json_depth(root: Any) -> None:
+    """Match Android StrictManifestJsonParser depth accounting exactly:
+    parseRootObject -> parseObject(0) -> parseValue(d+1) -> parseObject/parseArray(d+2);
+    any call with depth > 16 is rejected.
+    """
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_BUNDLE_JSON_DEPTH:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} JSON nesting too deep (max depth {_MAX_BUNDLE_JSON_DEPTH})"
+            )
+        if isinstance(node, dict):
+            for val in node.values():
+                val_depth = depth + 1
+                if val_depth > _MAX_BUNDLE_JSON_DEPTH:
+                    raise BbpackError(
+                        f"{ACCEL_BUNDLE_MANIFEST_NAME} JSON nesting too deep (max depth {_MAX_BUNDLE_JSON_DEPTH})"
+                    )
+                if isinstance(val, (dict, list)):
+                    stack.append((val, val_depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                item_depth = depth + 1
+                if item_depth > _MAX_BUNDLE_JSON_DEPTH:
+                    raise BbpackError(
+                        f"{ACCEL_BUNDLE_MANIFEST_NAME} JSON nesting too deep (max depth {_MAX_BUNDLE_JSON_DEPTH})"
+                    )
+                if isinstance(item, (dict, list)):
+                    stack.append((item, item_depth + 1))
+
+
+def _is_safe_accel_asset_name(name: str) -> bool:
+    if (
+        not name
+        or not name.strip()
+        or len(name) > 160
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or any(ch in name for ch in ("\n", "\r", "\t", "\x00"))
+    ):
+        return False
+    low = name.lower()
+    return any(low.endswith(s) for s in _SAFE_ACCEL_SUFFIXES)
+
+
+def _validate_accel_bundle_manifest(
+    accel_backend: str,
+    files_map: Mapping[str, str],
+    manifest_bytes: bytes,
+) -> None:
+    """Enforce exact Android BbpackInstaller.resolveSignedBbpackAccelPlan two-way parity."""
+    if accel_backend == "none":
+        return
+    if not manifest_bytes or len(manifest_bytes) > MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} empty or exceeds {MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
+        )
+    try:
+        text = manifest_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} is not valid UTF-8") from exc
+    try:
+        root = json.loads(
+            text,
+            object_pairs_hook=_no_dup_bundle_manifest_pairs_hook,
+            parse_int=_parse_bundle_int,
+            parse_float=_parse_bundle_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                BbpackError(f"Invalid JSON constant in {ACCEL_BUNDLE_MANIFEST_NAME}: {c}")
+            ),
+        )
+    except RecursionError as exc:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} JSON nesting too deep (max depth {_MAX_BUNDLE_JSON_DEPTH})"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise BbpackError(f"Malformed {ACCEL_BUNDLE_MANIFEST_NAME} JSON: {exc}") from exc
+    if not isinstance(root, dict):
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} root must be a JSON object")
+    _check_bundle_json_depth(root)
+
+    schema_ver = root.get("schema_version")
+    if type(schema_ver) is not int or schema_ver != 1:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} requires integer schema_version == 1, got {schema_ver!r}"
+        )
+    if "backend_id" in root:
+        if not isinstance(root["backend_id"], str) or root["backend_id"] != accel_backend:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} backend_id={root['backend_id']!r} != {accel_backend!r}"
+            )
+
+    declared: dict[str, str] = {}
+
+    def _collect_files(fmap: Any) -> None:
+        if not isinstance(fmap, dict) or not fmap:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} 'files' must be a non-empty object")
+        for k, v in fmap.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} file entries must be string -> string")
+            if (
+                not _is_safe_accel_asset_name(k)
+                or k == ACCEL_BUNDLE_MANIFEST_NAME
+                or not SHA256_HEX_RE.match(v)
+            ):
+                raise BbpackError(f"Invalid {ACCEL_BUNDLE_MANIFEST_NAME} file entry: {k!r}")
+            prev = declared.get(k)
+            if prev is not None and prev != v:
+                raise BbpackError(f"Conflicting SHA-256 for {k!r} in {ACCEL_BUNDLE_MANIFEST_NAME}")
+            declared[k] = v
+
+    if "subgraphs" in root:
+        sgs = root["subgraphs"]
+        if not isinstance(sgs, dict) or not sgs:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} 'subgraphs' must be a non-empty object")
+        for sg_obj in sgs.values():
+            if not isinstance(sg_obj, dict) or "files" not in sg_obj:
+                raise BbpackError(f"Invalid subgraph entry in {ACCEL_BUNDLE_MANIFEST_NAME}")
+            _collect_files(sg_obj["files"])
+    elif "files" in root:
+        _collect_files(root["files"])
+    else:
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} requires 'subgraphs' or 'files'")
+
+    prefix = f"accel/{accel_backend}/"
+    packed_accel: dict[str, str] = {}
+    for rel, digest in files_map.items():
+        if not rel.startswith(prefix):
+            continue
+        sub = rel[len(prefix) :]
+        if "/" in sub or not _is_safe_accel_asset_name(sub):
+            raise BbpackError(f"Unsupported accelerator entry path for Android staging: {rel!r}")
+        if sub == ACCEL_BUNDLE_MANIFEST_NAME:
+            continue
+        packed_accel[sub] = digest
+
+    if set(packed_accel.keys()) != set(declared.keys()):
+        extra = sorted(set(packed_accel.keys()) - set(declared.keys()))
+        missing = sorted(set(declared.keys()) - set(packed_accel.keys()))
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} two-way file mismatch "
+            f"(undeclared_extra={extra}, missing={missing})"
+        )
+    for fname, exp_sha in declared.items():
+        if packed_accel[fname] != exp_sha:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} SHA-256 mismatch for {fname!r}: "
+                f"bundle={exp_sha}, file={packed_accel[fname]}"
+            )
 
 
 def _collect_dir_files(root_dir: Path, archive_prefix: str) -> list[tuple[str, Path]]:
@@ -694,6 +883,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if arc_path in seen or arc_path in (MANIFEST_NAME, SIGNATURE_NAME):
             raise BbpackError(f"Duplicate or reserved archive entry: {arc_path!r}")
         seen.add(arc_path)
+        if accel_backend != "none" and arc_path.startswith(f"accel/{accel_backend}/"):
+            st = _assert_regular_file_no_symlink(src)
+            if st.st_size <= 0:
+                raise BbpackError(f"Empty accelerator entry rejected: {arc_path!r}")
         files_map[arc_path] = _sha256_file(src)
 
     manifest = validate_manifest(
@@ -711,6 +904,14 @@ def cmd_pack(args: argparse.Namespace) -> int:
             "files": files_map,
         }
     )
+    if accel_backend != "none":
+        bundle_manifest_arc = f"accel/{accel_backend}/{ACCEL_BUNDLE_MANIFEST_NAME}"
+        bundle_src = next((src for arc, src, _ in entries if arc == bundle_manifest_arc), None)
+        if bundle_src is None:
+            raise BbpackError(f"Missing {bundle_manifest_arc}")
+        with bundle_src.open("rb") as f:
+            bundle_manifest_bytes = f.read(MAX_ACCEL_BUNDLE_MANIFEST_BYTES + 1)
+        _validate_accel_bundle_manifest(accel_backend, files_map, bundle_manifest_bytes)
     manifest_bytes = _canonical_manifest_bytes(manifest)
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise BbpackError(f"{MANIFEST_NAME} exceeds {MAX_MANIFEST_BYTES} bytes")
@@ -869,11 +1070,19 @@ def verify_bbpack(
             )
 
         model_file = manifest["modelFile"]
+        accel_backend = manifest["accelBackend"]
+        bundle_manifest_rel = (
+            f"accel/{accel_backend}/{ACCEL_BUNDLE_MANIFEST_NAME}"
+            if accel_backend != "none"
+            else None
+        )
+        bundle_manifest_bytes: bytes | None = None
         total_bytes_read = 0
         for rel in sorted(declared_content_names):
             info = infos_by_name[rel]
             h = hashlib.sha256()
             header = bytearray()
+            bundle_buf = bytearray() if rel == bundle_manifest_rel else None
             entry_bytes_read = 0
             with zf.open(info, "r") as f:
                 while True:
@@ -889,6 +1098,12 @@ def verify_bbpack(
                     if rel == model_file and len(header) < QTTS_HEADER_BYTES:
                         need = QTTS_HEADER_BYTES - len(header)
                         header.extend(chunk[:need])
+                    if bundle_buf is not None:
+                        if len(bundle_buf) + len(chunk) > MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+                            raise BbpackError(
+                                f"{ACCEL_BUNDLE_MANIFEST_NAME} exceeds {MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
+                            )
+                        bundle_buf.extend(chunk)
                     h.update(chunk)
             actual_sha = h.hexdigest()
             expected_sha = manifest["files"][rel]
@@ -896,6 +1111,8 @@ def verify_bbpack(
                 raise BbpackError(
                     f"SHA-256 mismatch for {rel!r}: expected {expected_sha}, got {actual_sha}"
                 )
+            if accel_backend != "none" and rel.startswith(f"accel/{accel_backend}/") and entry_bytes_read <= 0:
+                raise BbpackError(f"Empty accelerator entry rejected: {rel!r}")
             if rel == model_file:
                 if entry_bytes_read != info.file_size:
                     raise BbpackError(
@@ -914,6 +1131,13 @@ def verify_bbpack(
                     raise BbpackError(
                         f"modelFp mismatch for {model_file!r}: expected {manifest['modelFp']}, got {actual_fp}"
                     )
+            if bundle_buf is not None:
+                bundle_manifest_bytes = bytes(bundle_buf)
+
+        if bundle_manifest_rel is not None:
+            if bundle_manifest_bytes is None:
+                raise BbpackError(f"Missing {bundle_manifest_rel}")
+            _validate_accel_bundle_manifest(accel_backend, manifest["files"], bundle_manifest_bytes)
 
         return {
             "ok": True,

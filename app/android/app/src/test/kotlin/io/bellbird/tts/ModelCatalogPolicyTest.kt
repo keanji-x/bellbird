@@ -82,20 +82,33 @@ class ModelCatalogPolicyTest {
         val hfXetCdnUrl = "https://us.aws.cdn.hf.co/xet-bridge-us/621ffdc0/asset.bbpack"
         val hfCasBridgeUrl = "https://cas-bridge.xethub.hf.co/xet-bridge-us/621ffdc0/asset.bbpack"
         val hfLfsUrl = "https://cdn-lfs-us-1.hf.co/repos/abc/asset.bbpack"
+        val msLfsCnUrl = "https://cdn-lfs-cn-1.modelscope.cn/prod/lfs-objects/16/2e/a3b2?filename=bellbird-voxcpm2-v79.bbpack"
+        val msLfsUrl = "https://cdn-lfs.modelscope.cn/prod/lfs-objects/16/2e/a3b2"
 
         assertTrue(isAllowedDownloadRedirectUrl(objectsUrl))
         assertTrue(isAllowedDownloadRedirectUrl(releaseAssetsUrl))
         assertTrue(isAllowedDownloadRedirectUrl(hfXetCdnUrl))
         assertTrue(isAllowedDownloadRedirectUrl(hfCasBridgeUrl))
         assertTrue(isAllowedDownloadRedirectUrl(hfLfsUrl))
+        assertTrue(isAllowedDownloadRedirectUrl(msLfsCnUrl))
+        assertTrue(isAllowedDownloadRedirectUrl(msLfsUrl))
         assertFalse(isAllowedBellbirdWebUrl(objectsUrl))
         assertFalse(isAllowedBellbirdWebUrl(releaseAssetsUrl))
         assertFalse(isAllowedBellbirdWebUrl(hfXetCdnUrl))
         assertFalse(isAllowedBellbirdWebUrl(hfCasBridgeUrl))
         assertFalse(isAllowedBellbirdWebUrl(hfLfsUrl))
+        assertFalse(isAllowedBellbirdWebUrl(msLfsCnUrl))
+        assertFalse(isAllowedBellbirdWebUrl(msLfsUrl))
         assertFalse(isAllowedDownloadRedirectUrl("https://evil.hf.co/a/b"))
         assertFalse(isAllowedDownloadRedirectUrl("https://a.b.c.cdn.hf.co/a/b"))
         assertFalse(isAllowedDownloadRedirectUrl("https://us.aws.cdn.hf.co.evil.com/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://evil.modelscope.cn/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://cdn-lfs-.modelscope.cn/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://cdn-lfs-cn-1.modelscope.cn.evil.com/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("https://cdn-lfs-a-b-c-d.modelscope.cn/a/b"))
+        assertFalse(isAllowedDownloadRedirectUrl("http://cdn-lfs-cn-1.modelscope.cn/a/b"))
+        assertTrue(isAllowedDownloadRedirectUrl("https://cdn-lfs-cn-east-1.modelscope.cn/prod/lfs-objects/ab/cd"))
+        assertTrue(isAllowedDownloadRedirectUrl("HTTPS://CDN-LFS-CN-1.MODELSCOPE.CN/prod/lfs-objects/ab/cd"))
         // Realistic pre-signed HF Xet CDN redirect URLs exceed 1024 bytes (~1018-1400 bytes).
         val longSignedHfUrl = "https://us.aws.cdn.hf.co/xet-bridge-us/repo/file.bbpack?X-Amz-Signature=" + "a".repeat(1200)
         assertTrue(isAllowedDownloadRedirectUrl(longSignedHfUrl))
