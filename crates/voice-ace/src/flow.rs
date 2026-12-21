@@ -60,13 +60,27 @@ pub fn build_valid_mask(dit_seq: usize, pad_left: usize, pad_right: usize) -> Re
     Ok(mask)
 }
 
-fn fill_time_embed(dst: &mut [f32], t: f32) {
-    debug_assert_eq!(dst.len(), TIME_ROWS * LATENT_DIM);
+/// Fill `[TIME_ROWS, LATENT_DIM]` sinusoidal timestep embedding (`[cos; sin]`) for scalar `t`.
+pub fn fill_time_embed(dst: &mut [f32], t: f32) -> Result<(), TtsError> {
+    let expected = TIME_ROWS * LATENT_DIM;
+    if dst.len() != expected {
+        return Err(invalid(format!(
+            "fill_time_embed expected {expected} floats, got {}",
+            dst.len()
+        )));
+    }
     let base = -(10000.0_f32.ln()) / (LATENT_DIM as f32);
     for i in 0..LATENT_DIM {
         let theta = t * (base * i as f32).exp();
         (dst[i], dst[LATENT_DIM + i]) = (theta.cos(), theta.sin());
     }
+    Ok(())
+}
+
+/// Whether `dit1` residual caching may be reused at solver `step` for `cache_mode`.
+pub fn should_reuse_cached_mid(cache_mode: u32, step: usize, steps: usize) -> bool {
+    (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps)
+        || (cache_mode >= 2 && step >= 2 && step + 1 < steps)
 }
 
 /// Pack varlen audio-only conditioning tensor `[window_frames * 37, 128]` matching `condition.py`.
@@ -154,7 +168,7 @@ pub fn solve_window_ab3(
     for step in 0..steps {
         let (t, next) = ((1.0 - step as f64 / steps as f64) as f32, (1.0 - (step + 1) as f64 / steps as f64) as f32);
         for i in 0..n { state[i] = (1.0 - t) * x0[i] + t * eps[i]; }
-        let allow = (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps) || (cache_mode >= 2 && step >= 2 && step + 1 < steps);
+        let allow = should_reuse_cached_mid(cache_mode, step, steps);
         let v = eval(&x0, &eps, t, allow, &mut buf)?;
         if v.len() != n { return Err(invalid("velocity length mismatch")); }
         history.insert(0, v); nodes.insert(0, t);
@@ -262,7 +276,7 @@ pub fn render_multi_window_latents_streaming(
         let win_latents = solve_window_ab3(&random, &source, &retained[start * LATENT_DIM..], audio_len, frames, redo, cfg.dit_steps, cfg.dit_cache, |x_cur, t, allow_cache| {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
-            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t);
+            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t)?;
             let delta = model.run("front_step", &step_in, cancel)?;
             if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
             pack_varlen_dit_in(&mut dit_in, dit_seq, pad_left, prompt_proj, lyrics_proj, null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames)?;
@@ -354,5 +368,21 @@ mod tests {
         assert!(out[..2 * LATENT_DIM].iter().all(|&v| v == 10.0));
         assert!(out[2 * LATENT_DIM..3 * LATENT_DIM].iter().all(|&v| v == 20.0));
         assert!(out[3 * LATENT_DIM..].iter().all(|&v| (v - 0.5).abs() < 1e-4));
+    }
+
+    #[test]
+    fn fill_time_embed_validates_length_and_populates_cos_sin() {
+        assert!(fill_time_embed(&mut [], 0.5).is_err());
+        assert!(fill_time_embed(&mut vec![0.0; TIME_ROWS * LATENT_DIM - 1], 0.5).is_err());
+        assert!(fill_time_embed(&mut vec![0.0; TIME_ROWS * LATENT_DIM + 1], 0.5).is_err());
+
+        let mut buf = vec![0.0f32; TIME_ROWS * LATENT_DIM];
+        fill_time_embed(&mut buf, 0.0).unwrap();
+        assert!(buf[..LATENT_DIM].iter().all(|&v| v == 1.0));
+        assert!(buf[LATENT_DIM..].iter().all(|&v| v == 0.0));
+
+        fill_time_embed(&mut buf, 0.75).unwrap();
+        assert!((buf[0] - 0.75_f32.cos()).abs() < 1e-6);
+        assert!((buf[LATENT_DIM] - 0.75_f32.sin()).abs() < 1e-6);
     }
 }

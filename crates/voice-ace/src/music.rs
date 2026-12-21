@@ -192,6 +192,120 @@ fn append_eos_logits(logits: &mut Vec<f32>, step: usize, eos_logit: f32, im_end_
     Ok(())
 }
 
+fn prepare_recurrent_prefill(
+    model: &Flash,
+    cfg: &AceConfig,
+    visits: &[(usize, u8)],
+    ctrl_w: usize,
+) -> Result<usize, TtsError> {
+    for &(idx, _) in visits {
+        model.verify_recurrent_shard(SHARD_IDS[idx], cfg.capacity, LM_WIDTH, ctrl_w)?;
+    }
+    visits
+        .iter()
+        .map(|&(idx, _)| SHARD_IDS[idx])
+        .chain(std::iter::once("write"))
+        .try_fold(cfg.prefill, |acc, id| {
+            model.effective_prefill_chunk(id).map(|c| acc.min(c))
+        })
+}
+
+type FillInitialFn<'a> = dyn FnMut(usize, &mut [f32]) -> Result<(), TtsError> + 'a;
+
+struct RecurrentRunner<'a> {
+    model: &'a Flash,
+    cfg: &'a AceConfig,
+    ctrl_w: usize,
+    visits: &'a [(usize, u8)],
+    decay: &'a [f32],
+    cancel: &'a CancelToken,
+    next_x: Vec<f32>,
+    write: Vec<f32>,
+}
+
+impl<'a> RecurrentRunner<'a> {
+    fn new(
+        model: &'a Flash,
+        cfg: &'a AceConfig,
+        ctrl_w: usize,
+        visits: &'a [(usize, u8)],
+        decay: &'a [f32],
+        pf_chunk: usize,
+        cancel: &'a CancelToken,
+    ) -> Self {
+        Self {
+            model,
+            cfg,
+            ctrl_w,
+            visits,
+            decay,
+            cancel,
+            next_x: vec![0.0f32; pf_chunk * LM_WIDTH],
+            write: Vec::new(),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        hidden: &mut Vec<f32>,
+        pos: usize,
+        n: usize,
+        fill_initial: &mut FillInitialFn<'_>,
+    ) -> Result<(), TtsError> {
+        let ctrl = control_rows_direct(pos, n, self.cfg.capacity, self.ctrl_w)?;
+        let span = n * LM_WIDTH;
+        self.next_x.resize(span, 0.0);
+        for (step_idx, &(shard_idx, slot_id)) in self.visits.iter().enumerate() {
+            if shard_idx == 2 {
+                if step_idx == 2 {
+                    self.write = self.model.run("write", hidden, self.cancel)?;
+                    check_write_len(self.write.len(), n)?;
+                    fill_initial(pos, hidden)?;
+                }
+                ortho_inject_cpu(hidden, &self.write, self.decay, n);
+            }
+            self.model.run_recurrent_slot(
+                SHARD_IDS[shard_idx],
+                hidden,
+                &ctrl,
+                n,
+                slot_id,
+                pos,
+                &mut self.next_x[..span],
+                self.cancel,
+            )?;
+            std::mem::swap(hidden, &mut self.next_x);
+        }
+        Ok(())
+    }
+
+    fn prefill_prefix(
+        &mut self,
+        prefix: &[f32],
+        prefix_len: usize,
+        pf_chunk: usize,
+        fill_initial: &mut FillInitialFn<'_>,
+    ) -> Result<Vec<f32>, TtsError> {
+        let mut x = vec![0.0f32; pf_chunk * LM_WIDTH];
+        let mut step_x = vec![0.0f32; LM_WIDTH];
+        let mut pos = 0usize;
+        while pos < prefix_len {
+            if self.cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
+            x.resize(n * LM_WIDTH, 0.0);
+            x.copy_from_slice(&prefix[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
+            self.advance(&mut x, pos, n, fill_initial)?;
+            if pos + n == prefix_len {
+                step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
+            }
+            pos += n;
+        }
+        Ok(step_x)
+    }
+}
+
 /// Run in-memory stateful Music LM prefill + EOS-aware generation with zero disk I/O.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_stateful_in_memory(
@@ -216,51 +330,20 @@ pub fn generate_stateful_in_memory(
     }
     let ctrl_w = cfg.ctrl_width()?;
     let visits = visit_schedule(cfg.loop_depth)?;
-    for &(idx, _) in &visits {
-        model.verify_recurrent_shard(SHARD_IDS[idx], cfg.capacity, LM_WIDTH, ctrl_w)?;
-    }
-    let pf_chunk = visits.iter().map(|&(idx, _)| SHARD_IDS[idx]).chain(std::iter::once("write"))
-        .try_fold(cfg.prefill, |acc, id| model.effective_prefill_chunk(id).map(|c| acc.min(c)))?;
+    let pf_chunk = prepare_recurrent_prefill(model, cfg, &visits, ctrl_w)?;
     let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
     let decay = assets.loop_decay();
     let norm_w = assets.lm_norm_weight();
     let (emb_eos, emb_im_end) = assets.eos_embeddings()?;
 
-    let (mut x, mut next_x, mut init_buf) = (vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH]);
-    let mut write = Vec::new();
-    let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<(), TtsError> {
-        let ctrl = control_rows_direct(pos, n, cfg.capacity, ctrl_w)?;
-        next_x.resize(n * LM_WIDTH, 0.0);
-        for (step_idx, &(shard_idx, slot_id)) in visits.iter().enumerate() {
-            if shard_idx == 2 {
-                if step_idx == 2 {
-                    write = model.run("write", hidden, cancel)?;
-                    check_write_len(write.len(), n)?;
-                    for r in 0..n {
-                        assets.loop_initial_row(pos + r, &mut init_buf[r * LM_WIDTH..(r + 1) * LM_WIDTH])?;
-                    }
-                    hidden.copy_from_slice(&init_buf[..n * LM_WIDTH]);
-                }
-                ortho_inject_cpu(hidden, &write, decay, n);
-            }
-            model.run_recurrent_slot(SHARD_IDS[shard_idx], hidden, &ctrl, n, slot_id, pos, &mut next_x[..n * LM_WIDTH], cancel)?;
-            std::mem::swap(hidden, &mut next_x);
+    let mut runner = RecurrentRunner::new(model, cfg, ctrl_w, &visits, decay, pf_chunk, cancel);
+    let mut fill_initial = |pos: usize, dst: &mut [f32]| -> Result<(), TtsError> {
+        for (r, row) in dst.as_chunks_mut::<LM_WIDTH>().0.iter_mut().enumerate() {
+            assets.loop_initial_row(pos + r, row)?;
         }
         Ok(())
     };
-
-    let (mut pos, mut step_x) = (0usize, vec![0.0f32; LM_WIDTH]);
-    while pos < prefix_len {
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
-        x.resize(n * LM_WIDTH, 0.0);
-        x.copy_from_slice(&prefix_emb[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
-        advance(&mut x, pos, n)?;
-        if pos + n == prefix_len {
-            step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
-        }
-        pos += n;
-    }
+    let mut step_x = runner.prefill_prefix(&prefix_emb, prefix_len, pf_chunk, &mut fill_initial)?;
 
     let (mut rng_seed, mut history) = (seed, Vec::with_capacity(max_tokens));
     for step in 0..max_tokens {
@@ -281,7 +364,7 @@ pub fn generate_stateful_in_memory(
         }
         if step + 1 == max_tokens { break; }
         assets.embed_lm_music(id, &mut step_x)?;
-        advance(&mut step_x, prefix_len + step, 1)?;
+        runner.advance(&mut step_x, prefix_len + step, 1, &mut fill_initial)?;
     }
     Ok(history)
 }
@@ -308,52 +391,22 @@ pub fn generate_stateful(
         .map_err(|e| invalid(format!("open music_emb: {e}")))?;
     let fixed = req.replay_ids.map(|p| read_ids(p, cfg.tokens)).transpose()?;
     let visits = visit_schedule(cfg.loop_depth)?;
-    for &(idx, _) in &visits {
-        model.verify_recurrent_shard(SHARD_IDS[idx], cfg.capacity, LM_WIDTH, ctrl_w)?;
-    }
-    let pf_chunk = visits
-        .iter()
-        .map(|&(idx, _)| SHARD_IDS[idx])
-        .chain(std::iter::once("write"))
-        .try_fold(cfg.prefill, |acc, id| model.effective_prefill_chunk(id).map(|c| acc.min(c)))?;
+    let pf_chunk = prepare_recurrent_prefill(model, cfg, &visits, ctrl_w)?;
     let out_name = if fixed.is_some() { "replay.ids" } else { "sample.ids" };
     let mut output = File::create(req.out_dir.join(out_name)).map_err(|e| invalid(format!("create {out_name}: {e}")))?;
 
     let t_start = wall_ms();
-    let (mut x, mut next_x) = (vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH]);
-    let mut write = Vec::new();
-    let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<(), TtsError> {
-        let ctrl = control_rows_direct(pos, n, cfg.capacity, ctrl_w)?;
-        next_x.resize(n * LM_WIDTH, 0.0);
-        for (step_idx, &(shard_idx, slot_id)) in visits.iter().enumerate() {
-            if shard_idx == 2 {
-                if step_idx == 2 {
-                    write = model.run("write", hidden, cancel)?;
-                    check_write_len(write.len(), n)?;
-                    hidden.copy_from_slice(&initial[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
-                }
-                ortho_inject_cpu(hidden, &write, &decay, n);
-            }
-            model.run_recurrent_slot(SHARD_IDS[shard_idx], hidden, &ctrl, n, slot_id, pos, &mut next_x[..n * LM_WIDTH], cancel)?;
-            std::mem::swap(hidden, &mut next_x);
-        }
+    let mut runner = RecurrentRunner::new(model, cfg, ctrl_w, &visits, &decay, pf_chunk, cancel);
+    let mut fill_initial = |pos: usize, dst: &mut [f32]| -> Result<(), TtsError> {
+        let start = pos * LM_WIDTH;
+        dst.copy_from_slice(&initial[start..start + dst.len()]);
         Ok(())
     };
-
-    let (mut pos, mut step_x) = (0usize, vec![0.0f32; LM_WIDTH]);
-    while pos < prefix_len {
-        let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
-        x.resize(n * LM_WIDTH, 0.0);
-        x.copy_from_slice(&prefix[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
-        advance(&mut x, pos, n)?;
-        if pos + n == prefix_len {
-            step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
-        }
-        pos += n;
-    }
+    let mut step_x = runner.prefill_prefix(&prefix, prefix_len, pf_chunk, &mut fill_initial)?;
     let t_prefill = wall_ms();
     let (mut seed, mut history, mut emb_buf) = (req.seed, Vec::with_capacity(cfg.tokens), vec![0u8; LM_WIDTH * 4]);
     for step in 0..cfg.tokens {
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let logits = model.run("head", &step_x, cancel)?;
         if logits.len() != LM_VOCAB {
             return Err(invalid(format!("bad logit len {}", logits.len())));
@@ -376,7 +429,7 @@ pub fn generate_stateful(
         for (dst, &chunk) in step_x.iter_mut().zip(emb_buf.as_chunks::<4>().0.iter()) {
             *dst = f32::from_le_bytes(chunk);
         }
-        advance(&mut step_x, prefix_len + step, 1)?;
+        runner.advance(&mut step_x, prefix_len + step, 1, &mut fill_initial)?;
     }
     let decode_ms = wall_ms() - t_prefill;
     println!(
@@ -466,5 +519,128 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn generate_stateful_honors_cancellation_before_prefill_and_decode() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        use voice_hal::plugin_abi::{AccelInfo, AccelRunParams, TensorIn, TensorOut};
+        use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, PerfHint};
+
+        struct CancelSg {
+            id: String,
+            h: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            cancel_on_id: Option<String>,
+            cancel: CancelToken,
+            head_calls: Arc<AtomicUsize>,
+            total_calls: Arc<AtomicUsize>,
+        }
+        impl CompiledSubgraph for CancelSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                self.total_calls.fetch_add(1, Ordering::Relaxed);
+                if self.id == "head" {
+                    self.head_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                for out in outs.iter_mut() {
+                    out.data.fill(0.0);
+                }
+                if self.cancel_on_id.as_deref() == Some(self.id.as_str()) {
+                    self.cancel.cancel();
+                }
+                Ok(())
+            }
+        }
+        struct CancelBackend {
+            health: Arc<AccelBackendHealth>,
+            cancel_on_id: Option<String>,
+            cancel: CancelToken,
+            head_calls: Arc<AtomicUsize>,
+            total_calls: Arc<AtomicUsize>,
+        }
+        impl AccelBackend for CancelBackend {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo {
+                    abi_version: 3, max_batch: 1, flags: 0,
+                    backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+                };
+                Ok(Arc::new(CancelSg {
+                    id: id.to_string(),
+                    h: self.health.clone(),
+                    info,
+                    cancel_on_id: self.cancel_on_id.clone(),
+                    cancel: self.cancel.clone(),
+                    head_calls: self.head_calls.clone(),
+                    total_calls: self.total_calls.clone(),
+                }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("music_cancel");
+        let data_dir = tmp.0.join("data");
+        let out_dir = tmp.0.join("out");
+        let bundle_dir = tmp.0.join("bundle");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let zero_sha = "0".repeat(64);
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 2, lyrics_len: 2,
+            dit_seq: 10, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0, tokens: 2,
+            varlen: false, prompt_max: 0, lyrics_max: 0, text_budget: 0, dit_masked: false, front_split: false,
+            flat_layout: false, model_fp: None,
+        };
+        let cw = cfg.ctrl_width().unwrap();
+        for id in shard_ids() {
+            let dir = bundle_dir.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let audit = match *id {
+                "write" => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}}}"#),
+                "head" => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}}}}"#),
+                _ => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[1,128],"k_in":[1,8,128],"v_in":[1,8,128]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}]}}}}"#),
+            };
+            std::fs::write(dir.join("audit.json"), audit).unwrap();
+        }
+        save_f32(&data_dir.join("lm.prefix"), &vec![0.0f32; LM_WIDTH]).unwrap();
+        save_f32(&data_dir.join("loop_initial"), &vec![0.0f32; cfg.capacity * LM_WIDTH]).unwrap();
+        save_f32(&data_dir.join("loop_decay"), &vec![1.0f32; LM_WIDTH]).unwrap();
+        std::fs::write(data_dir.join("music_emb"), vec![0u8; LM_WIDTH * 4]).unwrap();
+
+        let exp = crate::ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cw, prefill: cfg.prefill };
+        let req = LmRequest {
+            cfg: &cfg, data_dir: &data_dir, out_dir: &out_dir, seed: 42, replay_ids: None, sample_params: SampleParams::default(),
+        };
+
+        // 1. Pre-cancelled token exits before running any shard.
+        let pre_cancel = CancelToken::new();
+        pre_cancel.cancel();
+        let (head_pre, total_pre) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let be_pre = Arc::new(CancelBackend {
+            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: None, cancel: pre_cancel.clone(),
+            head_calls: head_pre.clone(), total_calls: total_pre.clone(),
+        });
+        let flash_pre = Flash::from_backend(be_pre, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
+        flash_pre.activate_npu().unwrap();
+        assert_eq!(generate_stateful(&flash_pre, &req, &pre_cancel).unwrap_err(), TtsError::Cancelled);
+        assert_eq!(total_pre.load(Ordering::Relaxed), 0);
+
+        // 2. Cancelled at the end of prefill ("music5") exits at the top of the token loop before "head".
+        let mid_cancel = CancelToken::new();
+        let (head_mid, total_mid) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let be_mid = Arc::new(CancelBackend {
+            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: Some("music5".into()), cancel: mid_cancel.clone(),
+            head_calls: head_mid.clone(), total_calls: total_mid.clone(),
+        });
+        let flash_mid = Flash::from_backend(be_mid, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
+        flash_mid.activate_npu().unwrap();
+        assert_eq!(generate_stateful(&flash_mid, &req, &mid_cancel).unwrap_err(), TtsError::Cancelled);
+        assert!(total_mid.load(Ordering::Relaxed) > 0);
+        assert_eq!(head_mid.load(Ordering::Relaxed), 0);
     }
 }
