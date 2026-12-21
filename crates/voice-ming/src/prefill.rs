@@ -1,4 +1,4 @@
-//! Optional fixed-size causal prompt prefill. Only real positions enter the CPU cache.
+//! Required fixed-size causal prompt prefill (`ming.prefill0..5`). Only real positions enter the CPU cache.
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
 use voice_nn::KvCache;
@@ -55,31 +55,29 @@ fn import_group(
 }
 
 impl Prefill {
+    /// Open all 6 required `ming.prefill0..5` subgraphs. Fails closed on missing manifest or shard.
     pub fn open(
         backend: &dyn AccelBackend,
         dir: &Path,
         fp: [u8; 16],
         hint: PerfHint,
-    ) -> Result<Option<Self>, TtsError> {
+    ) -> Result<Self, TtsError> {
         let names = read_bundle_manifest_subgraphs(dir, &[])
             .ok_or_else(|| TtsError::InvalidModel("missing Ming graph catalog".into()))?;
-        if !names.iter().any(|s| s.starts_with("ming.prefill")) {
-            return Ok(None);
-        }
         let mut graphs = Vec::with_capacity(GROUPS);
         for i in 0..GROUPS {
             let name = format!("ming.prefill{i}");
             if !names.contains(&name) {
                 return Err(TtsError::InvalidModel(format!(
-                    "incomplete prefill bundle: missing {name}"
+                    "incomplete Ming Full-NPU bundle: missing {name}"
                 )));
             }
             graphs.push(backend.open_subgraph(&name, dir, fp, hint)?);
         }
-        Ok(Some(Self {
+        Ok(Self {
             graphs,
             prefixes: Mutex::new(HashMap::new()),
-        }))
+        })
     }
 
     pub fn cached_prefix_bytes(&self) -> u64 {

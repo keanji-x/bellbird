@@ -393,3 +393,145 @@ class HtpGraphBuilder:
         dq_2d = f"{raw_name}_dq_2d"
         self.nodes.append(helper.make_node("Reshape", [dq_4d, shape_2d], [dq_2d]))
         return dq_2d
+
+
+def quantize_block_w8a16_qdq(
+    model: onnx.ModelProto,
+    *,
+    block_op_count: int,
+    core_node_count: int,
+    input_peaks: dict[str, float],
+    node_peaks: dict[str, float],
+    fp16_slots: Sequence[int] = (),
+    unsigned_slots: Sequence[int] = (),
+    fixed_unit_slots: Sequence[int] = (),
+    headroom: float = 1.25,
+    min_int8_dim: int = 128,
+) -> onnx.ModelProto:
+    """Rewrite a Transformer ONNX graph into block-wise W8A16 QDQ in-place.
+
+    - 2D float32 weights with ``min(shape) >= min_int8_dim`` become symmetric per-output-channel
+      INT8 (``axis=1`` standard ONNX ``DequantizeLinear``).
+    - Smaller float32 constants (norms, biases, RoPE matrices) become UINT16
+      ``com.microsoft.DequantizeLinear``.
+    - Listed continuous inputs in ``input_peaks`` and all core node outputs outside
+      ``fp16_slots`` receive UINT16 ``com.microsoft`` ``QuantizeLinear -> DequantizeLinear``.
+      Attention score/mask ops in ``fp16_slots`` stay floating-point so HTP executes them in FP16.
+    """
+    if block_op_count <= 0:
+        raise ValueError(f"block_op_count must be > 0, got {block_op_count}")
+    if core_node_count <= 0 or core_node_count > len(model.graph.node):
+        raise ValueError(
+            f"core_node_count={core_node_count} out of range for {len(model.graph.node)} nodes"
+        )
+    if core_node_count % block_op_count != 0:
+        raise ValueError(
+            f"core_node_count={core_node_count} is not divisible by block_op_count={block_op_count}"
+        )
+    if not (math.isfinite(headroom) and headroom >= 1.0):
+        raise ValueError(f"headroom must be finite and >= 1.0, got {headroom!r}")
+
+    fp16_set = set(fp16_slots)
+    unsigned_set = set(unsigned_slots)
+    unit_set = set(fixed_unit_slots)
+
+    g = model.graph
+    weights = {w.name: numpy_helper.to_array(w) for w in g.initializer}
+    core = list(g.node[:core_node_count])
+    tail = list(g.node[core_node_count:])
+    nodes: List[onnx.NodeProto] = []
+    removed: Set[str] = set()
+
+    def add_const(name: str, value: np.ndarray | np.number) -> str:
+        g.initializer.append(numpy_helper.from_array(np.asarray(value), name))
+        return name
+
+    def add_weight_dq(name: str, arr: np.ndarray) -> None:
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"non-finite float32 initializer: {name}")
+        if arr.ndim == 2 and min(arr.shape) >= min_int8_dim:
+            scale = np.maximum(np.abs(arr).max(axis=0) / 127.0, 1e-8).astype(np.float32)
+            q = np.rint(arr / scale).clip(-127, 127).astype(np.int8)
+            zero = np.zeros_like(scale, dtype=np.int8)
+            nodes.append(
+                helper.make_node(
+                    "DequantizeLinear",
+                    [
+                        add_const(name + "_q", q),
+                        add_const(name + "_s", scale),
+                        add_const(name + "_z", zero),
+                    ],
+                    [name + "_dq"],
+                    axis=1,
+                )
+            )
+        else:
+            scale = np.float32(max(float(np.abs(arr).max()), 1e-12) / 32767.0)
+            q = (np.rint(arr / scale).clip(-32767, 32767) + 32768).astype(np.uint16)
+            zero = np.uint16(32768)
+            nodes.append(
+                helper.make_node(
+                    "DequantizeLinear",
+                    [
+                        add_const(name + "_q", q),
+                        add_const(name + "_s", scale),
+                        add_const(name + "_z", zero),
+                    ],
+                    [name + "_dq"],
+                    domain="com.microsoft",
+                )
+            )
+
+    def add_act_qdq(src: str, dst: str, peak: float, unsigned: bool = False) -> None:
+        if not (math.isfinite(peak) and peak >= 0.0):
+            raise ValueError(f"invalid activation peak for {dst}: {peak!r}")
+        qmax = 65535.0 if unsigned else 32767.0
+        scale = add_const(dst + "_s", np.float32(max(peak, 1e-6) / qmax))
+        zero = add_const(dst + "_z", np.uint16(0 if unsigned else 32768))
+        nodes.append(
+            helper.make_node(
+                "QuantizeLinear", [src, scale, zero], [dst + "_q"], domain="com.microsoft"
+            )
+        )
+        nodes.append(
+            helper.make_node(
+                "DequantizeLinear", [dst + "_q", scale, zero], [dst], domain="com.microsoft"
+            )
+        )
+
+    in_remap: dict[str, str] = {}
+    for inp_name, peak in input_peaks.items():
+        dst = f"{inp_name}_dq"
+        add_act_qdq(inp_name, dst, peak, unsigned=False)
+        in_remap[inp_name] = dst
+
+    for idx, node in enumerate(core):
+        slot = idx % block_op_count
+        if slot in fp16_set:
+            nodes.append(node)
+            continue
+        for j, ref in enumerate(node.input):
+            if ref in in_remap:
+                node.input[j] = in_remap[ref]
+            elif ref in weights and weights[ref].dtype == np.float32:
+                if ref not in removed:
+                    add_weight_dq(ref, weights[ref])
+                    removed.add(ref)
+                node.input[j] = ref + "_dq"
+        out_name = node.output[0]
+        if out_name not in node_peaks and slot not in unit_set:
+            raise ValueError(f"missing activation calibration peak for node output {out_name!r}")
+        node.output[0] = out_name + "_raw"
+        nodes.append(node)
+        peak = 1.0 if slot in unit_set else float(node_peaks[out_name]) * headroom
+        add_act_qdq(out_name + "_raw", out_name, peak, unsigned=(slot in unsigned_set))
+
+    nodes.extend(tail)
+    kept = [init for init in g.initializer if init.name not in removed]
+    del g.initializer[:]
+    g.initializer.extend(kept)
+    del g.node[:]
+    g.node.extend(nodes)
+    if not any(opset.domain == "com.microsoft" for opset in model.opset_import):
+        model.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+    return model

@@ -2207,8 +2207,17 @@ def test_ming_npu_v79_profile_plan_and_bbpack_archive(tmp_path: Path):
     assert plan.require_voice_cloning is False
     assert plan.slim_npu is False
     assert plan.hexagon_arch == "v79"
-    assert len(plan.subgraphs) == 14
-    assert {"ming.dit", "ming.feedback", "ming.wave0", "ming.wave5", "ming.prefill0", "ming.prefill5"} <= set(plan.subgraphs)
+    assert len(plan.subgraphs) == 20
+    assert {
+        "ming.dit",
+        "ming.feedback",
+        "ming.wave0",
+        "ming.wave5",
+        "ming.prefill0",
+        "ming.prefill5",
+        "ming.dec0",
+        "ming.dec5",
+    } <= set(plan.subgraphs)
 
     accel_dir = tmp_path / "accel_bundle"
     accel_dir.mkdir()
@@ -2253,7 +2262,7 @@ def test_ming_npu_v79_profile_plan_and_bbpack_archive(tmp_path: Path):
     )
     assert res["signed"] is True
     assert res["model_id"] == "ming_dense"
-    assert res["file_count"] == 16
+    assert res["file_count"] == 22
     verified = bbpack_mod.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
     assert verified["ok"] is True
     assert verified["signatureVerified"] is True

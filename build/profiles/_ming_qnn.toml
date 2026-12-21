@@ -1,4 +1,4 @@
-# Internal shared template for Ming 3.0 TTS 0.5B dense (14-subgraph HTP) QNN profiles.
+# Internal shared template for Ming 3.0 TTS 0.5B dense (20-subgraph Full-NPU HTP) QNN profiles.
 # Not directly selectable via `--profile _ming_qnn`.
 extends = "_base"
 
@@ -27,6 +27,12 @@ subgraphs = [
     "ming.prefill3",
     "ming.prefill4",
     "ming.prefill5",
+    "ming.dec0",
+    "ming.dec1",
+    "ming.dec2",
+    "ming.dec3",
+    "ming.dec4",
+    "ming.dec5",
 ]
 plugin_mode = "auto"
 ort_aar_version = "1.29.0"

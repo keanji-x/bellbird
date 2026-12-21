@@ -124,3 +124,134 @@ def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     assert list(loaded.graph.node[0].input) == ["time"]
     assert list(loaded.graph.node[0].output) == ["scalar_time"]
     assert np.array_equal(loaded.graph.node[1].input, ["latent", "scalar_time"])
+
+
+def test_decode_math_and_capacity_helpers():
+    import decode as decode_mod
+
+    assert decode_mod.DEFAULT_CAPACITY == 383
+    assert len(decode_mod.EXPECTED_LAYER_OPS) == 61
+
+    cos, sin = decode_mod.rope_cos_sin(154)
+    assert cos.shape == (1, 64) and sin.shape == (1, 64)
+    assert cos.dtype == np.float32 and sin.dtype == np.float32
+    np.testing.assert_allclose(cos * cos + sin * sin, 1.0, atol=1e-6)
+    np.testing.assert_array_equal(cos[0, :32], cos[0, 32:])
+    np.testing.assert_array_equal(sin[0, :32], sin[0, 32:])
+
+    mask = decode_mod.make_decode_mask(154, capacity=383)
+    assert mask.shape == (1, 1, 1, 384)
+    assert np.all(mask[0, 0, 0, :154] == 0.0)
+    assert np.all(mask[0, 0, 0, 154:383] == -10000.0)
+    assert mask[0, 0, 0, 383] == 0.0
+
+    past = np.arange(1 * 16 * 255 * 64, dtype=np.float32).reshape(1, 16, 255, 64)
+    padded = decode_mod.pad_past_kv(past, 383)
+    assert padded.shape == (1, 16, 383, 64)
+    np.testing.assert_array_equal(padded[:, :, :255, :], past)
+    assert np.all(padded[:, :, 255:, :] == 0.0)
+
+    with pytest.raises(ValueError, match="cannot shrink"):
+        decode_mod.pad_past_kv(past, 128)
+    with pytest.raises(ValueError, match="positive integer"):
+        decode_mod.validate_capacity(0)
+    with pytest.raises(ValueError, match="positive integer"):
+        decode_mod.validate_capacity(True)
+    with pytest.raises(ValueError, match="context limit"):
+        decode_mod.validate_capacity(1025)
+    with pytest.raises(ValueError, match="out of range"):
+        decode_mod.make_decode_mask(383, capacity=383)
+
+
+def test_w8a16_block_qdq_rewrite_and_decode_resize(tmp_path: Path):
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+    import decode as decode_mod
+    import htp_ops
+
+    # 1. Shared block-wise W8A16 QDQ rewrite preserves fp16_slots and splits INT8 vs UINT16.
+    rng = np.random.default_rng(7)
+    w_big = rng.standard_normal((128, 128)).astype(np.float32) * 0.1
+    b_small = np.linspace(-0.2, 0.2, 128, dtype=np.float32)
+    nodes = [
+        helper.make_node("MatMul", ["x", "w_big"], ["n0"]),
+        helper.make_node("Add", ["n0", "b_small"], ["n1"]),
+        helper.make_node("Add", ["n1", "mask"], ["n2"]),  # slot 2 kept in FP16
+        helper.make_node("Sigmoid", ["n2"], ["y"]),  # slot 3 unsigned fixed-unit
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "mini_block",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 128]),
+            helper.make_tensor_value_info("mask", TensorProto.FLOAT, [1, 128]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 128])],
+        [
+            numpy_helper.from_array(w_big, "w_big"),
+            numpy_helper.from_array(b_small, "b_small"),
+        ],
+    )
+    import copy
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    model_bad = copy.deepcopy(model)
+    htp_ops.quantize_block_w8a16_qdq(
+        model,
+        block_op_count=4,
+        core_node_count=4,
+        input_peaks={"x": 2.0},
+        node_peaks={"n0": 3.0, "n1": 3.5},
+        fp16_slots=(2,),
+        unsigned_slots=(3,),
+        fixed_unit_slots=(3,),
+    )
+    onnx.checker.check_model(model)
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    assert inits["w_big_q"].dtype == np.int8 and inits["w_big_s"].shape == (128,)
+    assert inits["b_small_q"].dtype == np.uint16
+    assert inits["x_dq_z"] == np.uint16(32768)
+    assert inits["y_z"] == np.uint16(0)
+    assert "mask_dq_z" not in inits  # mask stays FP16
+    assert any(o.domain == "com.microsoft" for o in model.opset_import)
+
+    # Missing calibration peak fails closed.
+    with pytest.raises(ValueError, match="missing activation calibration peak"):
+        htp_ops.quantize_block_w8a16_qdq(
+            model_bad,
+            block_op_count=4,
+            core_node_count=4,
+            input_peaks={"x": 2.0},
+            node_peaks={"n0": 3.0},
+        )
+
+    # 2. Build a real 4-layer decode shard at cap=255, resize to cap=383, and verify invariants.
+    def _layer() -> dict[str, np.ndarray]:
+        return {
+            "input_layernorm.weight": np.ones(896, dtype=np.float32),
+            "post_attention_layernorm.weight": np.ones(896, dtype=np.float32),
+            "self_attn.q_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "self_attn.q_proj.bias": np.zeros(896, dtype=np.float32),
+            "self_attn.k_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.k_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.v_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.v_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.o_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "mlp.gate_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.up_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.down_proj.weight": np.zeros((896, 4864), dtype=np.float32),
+        }
+
+    # Tiny check: verify shrink rejection & full resize using lightweight synthetic shard.
+    src_255 = tmp_path / "dec0.255.onnx"
+    dst_383 = tmp_path / "dec0.383.onnx"
+    decode_mod.build_decode_shard([_layer() for _ in range(4)], src_255, capacity=255)
+    decode_mod.resize_decode_capacity(src_255, dst_383, 383)
+    resized = onnx.load(str(dst_383), load_external_data=False)
+    past_inp = next(i for i in resized.graph.input if i.name == "past")
+    mask_inp = next(i for i in resized.graph.input if i.name == "mask")
+    assert [d.dim_value for d in past_inp.type.tensor_type.shape.dim] == [1, 16, 383, 64]
+    assert [d.dim_value for d in mask_inp.type.tensor_type.shape.dim] == [1, 1, 1, 384]
+    assert [o.name for o in resized.graph.output] == ["hidden", "kv"]
+    with pytest.raises(ValueError, match="cannot shrink"):
+        decode_mod.resize_decode_capacity(dst_383, tmp_path / "bad.onnx", 255)
+

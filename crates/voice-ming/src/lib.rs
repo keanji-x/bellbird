@@ -5,6 +5,7 @@ use voice_hal::plugin_abi::{AccelRunParams, TensorIn, TensorOut};
 use voice_runtime::accel::{AccelBackend, CompiledSubgraph, PerfHint};
 
 pub mod backbone;
+mod decode;
 mod pipeline;
 mod prefill;
 mod wave;

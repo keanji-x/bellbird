@@ -26,14 +26,20 @@ use voice_runtime::{
     *,
 };
 
-/// Default Perf-cluster thread cap for the B=1 dense backbone (4 Perf cores is the empirical
-/// bandwidth/power sweet spot for the ~358 MB/frame W8 GEMV on SM8750 without driving all 6
-/// Perf cores into high-frequency voltage states).
+/// Default Perf-cluster thread cap for one-shot 40-position FP32 prefix prefill and wave/ISTFT.
 const MING_LM_MAX_THREADS: usize = 4;
-/// Park background workers immediately after each single-dispatch `run_team` (24-layer step)
-/// since it is followed directly by an ~18 ms NPU acoustic phase where post-dispatch spinning
-/// only inflates Android EAS/schedutil frequency votes.
+/// Park background workers immediately after each parallel dispatch since the next phase runs
+/// on HTP where post-dispatch spinning only inflates Android EAS/schedutil frequency votes.
 const MING_NORMAL_SPIN_ITERS: usize = 0;
+
+/// Stage 1 validated `low_balanced` (`PerfHint::Eco`) sweet spot for W8A16 HTP decode while
+/// keeping auxiliary subgraphs (`dit`, `feedback`, `prefill`, `wave`) at `base_hint` (`Balanced`).
+fn decode_perf_hint(base_hint: PerfHint) -> PerfHint {
+    match base_hint {
+        PerfHint::Burst => PerfHint::Burst,
+        PerfHint::Sustained | PerfHint::Balanced | PerfHint::Eco => PerfHint::Eco,
+    }
+}
 
 fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
     residency == ResidencyState::Active && healthy
@@ -65,11 +71,38 @@ self_cell::self_cell!(
 
 struct Resident {
     step: AcousticStep,
-    prefill: Option<prefill::Prefill>,
+    prefill: prefill::Prefill,
+    decode: decode::Decode,
     wave: Arc<Wave>,
-    /// Reusable per-stream CPU scratch/KV state so consecutive System TTS requests avoid
-    /// reallocating ~13 MB of buffers; automatically freed when `Resident` is dropped on park.
+    /// Reusable per-stream CPU/NPU scratch & KV state so consecutive System TTS requests avoid
+    /// reallocating ~22 MB of buffers; automatically freed when `Resident` is dropped on park.
     scratch: Mutex<Option<State>>,
+}
+
+impl Resident {
+    fn open(
+        pkg: &WeightPackage,
+        backend: &dyn AccelBackend,
+        graphs: &Path,
+        hint: PerfHint,
+    ) -> Result<Self, TtsError> {
+        let step = AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?;
+        let wave = Arc::new(Wave::open(pkg, backend, graphs, hint)?);
+        let prefill = prefill::Prefill::open(backend, graphs, pkg.model_fingerprint, hint)?;
+        let decode = decode::Decode::open(
+            backend,
+            graphs,
+            pkg.model_fingerprint,
+            decode_perf_hint(hint),
+        )?;
+        Ok(Self {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(None),
+        })
+    }
 }
 
 struct ScratchLease<'a> {
@@ -84,7 +117,7 @@ impl<'a> ScratchLease<'a> {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_default();
-        state.cache.reset();
+        state.reset();
         Self {
             slot,
             state: Some(state),
@@ -99,7 +132,7 @@ impl<'a> ScratchLease<'a> {
 impl Drop for ScratchLease<'_> {
     fn drop(&mut self) {
         if let Some(mut state) = self.state.take() {
-            state.cache.reset();
+            state.reset();
             *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
         }
     }
@@ -208,9 +241,7 @@ impl LoadedModel for MingPipeline {
                     .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map_or(0, State::heap_bytes);
-                r.wave.heap_bytes()
-                    + r.prefill.as_ref().map_or(0, |p| p.cached_prefix_bytes())
-                    + scratch_bytes
+                r.wave.heap_bytes() + r.prefill.cached_prefix_bytes() + scratch_bytes
             });
         MemoryFootprint {
             mmap_bytes: self.weights.borrow_owner().file_size_bytes() as u64,
@@ -233,25 +264,12 @@ impl LoadedModel for MingPipeline {
         }
         if slot.is_none() {
             let pkg = self.weights.borrow_owner();
-            let step = AcousticStep::open(
+            *slot = Some(Arc::new(Resident::open(
+                pkg,
                 &self.backend,
                 &self.graphs,
-                pkg.model_fingerprint,
                 self.hint,
-            )?;
-            let wave = Arc::new(Wave::open(pkg, &self.backend, &self.graphs, self.hint)?);
-            let prefill = prefill::Prefill::open(
-                &self.backend,
-                &self.graphs,
-                pkg.model_fingerprint,
-                self.hint,
-            )?;
-            *slot = Some(Arc::new(Resident {
-                step,
-                wave,
-                prefill,
-                scratch: Mutex::new(None),
-            }));
+            )?));
         }
         Ok(())
     }
@@ -372,6 +390,11 @@ impl VoicePipeline for MingPipeline {
                             None
                         };
                         let active_hint = if eco { PerfHint::Eco } else { base_hint };
+                        let decode_hint = if eco {
+                            PerfHint::Eco
+                        } else {
+                            decode_perf_hint(base_hint)
+                        };
                         wave_frag.reset();
                         wave_frag.set_perf_hint(active_hint);
                         wave_frag.set_early_first_window(piece_idx == 0);
@@ -389,6 +412,7 @@ impl VoicePipeline for MingPipeline {
                             &piece.spoken,
                             &mut rng,
                             active_hint,
+                            decode_hint,
                             &token,
                             &mut emit_pcm,
                         )?;
@@ -445,6 +469,34 @@ impl PipelineDiagnostics for MingPipeline {
 }
 
 impl Resident {
+    /// Advance one autoregressive token using the HTP decode shards while `pos < capacity`,
+    /// exporting KV once into `state.cache` and falling back to safe sequential CPU decode
+    /// only if an ultra-long chunk reaches `decode.capacity()`.
+    #[allow(clippy::too_many_arguments)]
+    fn step_lm(
+        &self,
+        lm: &Backbone<'_>,
+        cpu: &PoolCpuBackend<'_>,
+        state: &mut State,
+        x: Hidden,
+        on_npu: &mut bool,
+        decode_hint: PerfHint,
+        token: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        let cap = self.decode.capacity();
+        if *on_npu {
+            let pos = state.decode.len();
+            if pos < cap {
+                return self
+                    .decode
+                    .step(&mut state.decode, x, pos, decode_hint, token);
+            }
+            state.decode.export_to_cache(&mut state.cache)?;
+            *on_npu = false;
+        }
+        lm.step(cpu, state, x, token)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming(
         &self,
@@ -456,22 +508,25 @@ impl Resident {
         text: &str,
         rng: &mut SplitMix64,
         hint: PerfHint,
+        decode_hint: PerfHint,
         token: &CancelToken,
         on_pcm: &mut impl FnMut(&[f32]) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
         let prompt = lm.prompt_for(voice_id, text)?;
-        let mut hidden = if let Some(pre) = &self.prefill {
-            pre.run(voice_id, &prompt, lm, cpu, state, hint, token)?
-        } else {
-            // CPU-only prefill can retain the fixed prefix of this stream's IP voice.
-            state.cache.truncate(lm.prefix_len_for(voice_id)?);
-            [0.; 896]
-        };
-        // Prompts longer than the fixed window (or CPU-only 8-graph bundles) use batched GEMM
-        // prefill so weights are read once across the remaining tokens instead of per token.
+        let cap = self.decode.capacity();
+        let mut hidden = self
+            .prefill
+            .run(voice_id, &prompt, lm, cpu, state, hint, token)?;
         let processed = state.cache.len();
-        if processed < prompt.len() {
-            hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
+        state.decode.ensure_capacity(cap);
+        let mut on_npu = if processed <= cap {
+            state.decode.import_from_cache(&state.cache, processed)?;
+            true
+        } else {
+            false
+        };
+        for &tok in &prompt[processed..] {
+            hidden = self.step_lm(lm, cpu, state, tok, &mut on_npu, decode_hint, token)?;
         }
         let params = AccelRunParams::new(1, hint.to_abi());
         let mut prev = [0.; 64];
@@ -496,7 +551,7 @@ impl Resident {
                 .step
                 .advance_feedback_with_params(&z, &params, token)?;
             prev = z;
-            hidden = lm.step(cpu, state, next, token)?;
+            hidden = self.step_lm(lm, cpu, state, next, &mut on_npu, decode_hint, token)?;
         }
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
         if !tail_pcm.is_empty() {
@@ -556,5 +611,141 @@ mod tests {
             build_public_self_check_request(&[voice("", "空")]),
             Err(TtsError::InvalidModel(_))
         ));
+    }
+
+    #[test]
+    fn decode_perf_hint_selects_eco_for_default_modes() {
+        assert_eq!(decode_perf_hint(PerfHint::Balanced), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Sustained), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Eco), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Burst), PerfHint::Burst);
+    }
+
+    struct MockBackend {
+        health: Arc<AccelBackendHealth>,
+        opened: Mutex<Vec<(String, PerfHint)>>,
+    }
+
+    struct DummySubgraph {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+    }
+
+    impl CompiledSubgraph for DummySubgraph {
+        fn subgraph_id(&self) -> &str {
+            &self.id
+        }
+        fn backend_name(&self) -> &str {
+            "mock"
+        }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo {
+            unreachable!()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn run_raw(
+            &self,
+            _inputs: &[TensorIn],
+            _outputs: &mut [TensorOut],
+            _params: &AccelRunParams,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl AccelBackend for MockBackend {
+        fn backend_id(&self) -> &str {
+            "qnn"
+        }
+        fn target(&self) -> AccelTarget {
+            AccelTarget::from_tag("qnn:v79").unwrap()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn open_subgraph(
+            &self,
+            subgraph_id: &str,
+            _graph_dir: &Path,
+            _model_fp: [u8; 16],
+            initial_perf_hint: PerfHint,
+        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((subgraph_id.to_string(), initial_perf_hint));
+            Ok(Arc::new(DummySubgraph {
+                id: subgraph_id.to_string(),
+                health: self.health.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn canonical_20_graph_open_rejects_partial_manifests_and_tracks_scratch_bytes() {
+        let base = std::env::temp_dir().join(format!("ming-open-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_manifest = |names: &[String]| {
+            let obj = serde_json::json!({ "subgraphs": names });
+            std::fs::write(base.join("accel_bundle_manifest.json"), obj.to_string()).unwrap();
+        };
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        assert_eq!(full.len(), 20);
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+
+        // Missing prefill shard fails closed.
+        let no_prefill: Vec<String> = full
+            .iter()
+            .filter(|s| *s != "ming.prefill5")
+            .cloned()
+            .collect();
+        write_manifest(&no_prefill);
+        assert!(matches!(
+            prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced),
+            Err(TtsError::InvalidModel(msg)) if msg.contains("ming.prefill5")
+        ));
+
+        // Missing decode shard fails closed.
+        let no_decode: Vec<String> = full.iter().filter(|s| *s != "ming.dec3").cloned().collect();
+        write_manifest(&no_decode);
+        assert!(matches!(
+            decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco),
+            Err(TtsError::InvalidModel(msg)) if msg.contains("ming.dec3")
+        ));
+
+        // Full 20-graph manifest opens prefill (Balanced) and decode (Eco).
+        write_manifest(&full);
+        backend.opened.lock().unwrap().clear();
+        let _pre = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let dec =
+            decode::Decode::open(&backend, &base, [0; 16], decode_perf_hint(PerfHint::Balanced))
+                .unwrap();
+        assert_eq!(dec.capacity(), decode::CAPACITY);
+        let opened = backend.opened.lock().unwrap();
+        assert_eq!(opened.len(), 12);
+        assert!(opened[..6]
+            .iter()
+            .all(|(n, h)| n.starts_with("ming.prefill") && *h == PerfHint::Balanced));
+        assert!(opened[6..]
+            .iter()
+            .all(|(n, h)| n.starts_with("ming.dec") && *h == PerfHint::Eco));
+
+        // State::heap_bytes includes DecodeScratch past buffer (~9 MiB for cap=383).
+        let st = State::default();
+        assert!(st.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
+        assert!(st.decode.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

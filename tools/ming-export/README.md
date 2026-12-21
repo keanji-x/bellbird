@@ -71,25 +71,31 @@ with 896 LM values, 24 K/V rows of 256 values each, then the prompt
 embeddings. The diagnostic examples require their own fixtures and never
 participate in production synthesis.
 
-## Optional accelerated prompt processing
+## Build the canonical 20-graph Full-NPU bundle
 
-The original eight-graph bundle stays supported. To include prompt graphs,
-run the following after exporting the eight sources above. Use a separate
-output directory and deploy the complete resulting manifest and its files.
+Ming uses a single canonical **20-graph Full-NPU bundle** (`ming.dit`,
+`ming.feedback`, `ming.wave0..5`, `ming.prefill0..5`, and block-wise W8A16
+`ming.dec0..5` at `capacity=383`). The CPU runs only the cached 40-position
+FP32 prompt prefix (avoiding the first-token residual outlier in FP16), stop
+head, wave `fc1` / ISTFT, and an emergency sequential fallback only if a rare
+chunk exceeds `capacity=383`.
 
 ```bash
-PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python tools/ming-export/prefill.py \
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/prefill.py \
     "$WEIGHTS" "$OUT/src"
-python tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
-    --in-dir "$OUT/src" --out-dir "$OUT/with-prefill" --opt-mode 3 \
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/decode.py \
+    --weights "$WEIGHTS" \
+    --out-dir "$OUT/src" \
+    --fixture-dir "$FIXTURE" \
+    --flow-onnx "$FLOW/guided.fixed.onnx" \
+    --agg-onnx "$FLOW/agg.fixed.onnx" \
+    --capacity 383
+python3 tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
+    --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
-    --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5}
+    --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5} ming.dec{0..5}
 ```
 
-Only the first 40 fixed prompt positions run once on the CPU and their KV
-is cached for the lifetime of the resident model. This keeps the first
-token's out-of-range residual away from the FP16 graphs. Each graph
-accepts the actual prefix KV and processes up to 128 further positions.
-Only valid KV rows are committed. The CPU processes any remaining tokens.
-Partial bundles fail closed. The six additional contexts cost about 722 MB
-on SM8750. Compare loaded-model latency separately from cold startup.
+At runtime, `ming.dec0..5` execute with `low_balanced` (`PerfHint::Eco`) while
+`ming.dit`, `ming.feedback`, `ming.prefill0..5`, and `ming.wave0..5` run at
+`balanced`. Partial bundles fail closed.
