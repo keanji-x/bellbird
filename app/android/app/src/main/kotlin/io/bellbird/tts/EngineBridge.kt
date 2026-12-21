@@ -685,6 +685,7 @@ object EngineBridge {
         val bundledBackends = resolveBundledAccelBackends(appCtx)
         Diagnostics.engine = Diagnostics.engine.copy(
             qnnPlugin = "qnn" in bundledBackends,
+            litertPlugin = "litert" in bundledBackends,
         )
 
         // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before

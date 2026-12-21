@@ -152,6 +152,10 @@ class DiagnosticsTest {
         }
         assertEquals(Target.V75, Target.fromTag("qnn:v75"))
         assertEquals(Target.UNKNOWN, Target.fromTag("qnn:v75 "))
+        assertEquals(Target.LITERT_NPU, Target.fromTag("litert:npu"))
+        assertEquals(Target.LITERT_GPU, Target.fromTag("litert:gpu"))
+        assertEquals(Target.UNKNOWN, Target.fromTag("litert:npu "))
+        assertEquals(Target.UNKNOWN, Target.fromTag("litert:cpu"))
     }
 
     @Test fun snapshotTypesCannotHoldFreeTextBuffersOrExceptions() {
@@ -184,6 +188,7 @@ class DiagnosticsTest {
         val facts = EngineFacts(
             InitState.READY, PackState.VERIFIED, false, 1, ModelSourceTier.PRIVATE_FILES_DIR,
             true, Stage.VERIFIED, true, anchorBefore = false, packInit = InitState.READY,
+            litertPlugin = false,
         )
         val stream = StreamFacts(
             Route.PREVIEW, true, Outcome.DONE, 420, 0,
@@ -208,6 +213,7 @@ class DiagnosticsTest {
             stream.copy(route = Route.SYSTEM, health = null, underruns = null, outcome = Outcome.REJECTED),
         )).report
         assertTrue(missing.contains("htp_active=unknown"))
+        assertTrue(missing.contains("litert_plugin=unknown"))
         assertTrue(missing.contains("underruns=unknown\npeak_abs=unknown"))
     }
     private fun wire(extra: Boolean = false): DoubleArray {

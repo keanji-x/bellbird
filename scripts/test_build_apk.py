@@ -1010,6 +1010,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_voxcpm2_qnn_full" not in ids
     assert "_ming_qnn" not in ids
     assert set(ids) == {
+        "ming-litert-npu",
         "ming-npu-v79",
         "shell",
         "voxcpm2-core-litert",
@@ -2567,3 +2568,133 @@ def test_litert_core_and_hybrid_profiles_doctor_manifest_and_zip_audit(tmp_path:
     assert MOD.resolve_bbpack_target_arch("litert", "", "litert:other") == "litert"
     assert MOD.resolve_bbpack_target_arch("qnn", "v79", "qnn:v79") == "v79"
     assert MOD.resolve_bbpack_target_arch("none", "", "") == "cpu"
+
+
+def test_ming_litert_npu_profile_and_dual_plugin_core_apk(tmp_path: Path):
+    # 1. ming-litert-npu profile resolves cleanly as 14-subgraph LiteRT bbpack
+    args_ming = MOD.parse_args(
+        ["--profile", "ming-litert-npu", "--version", "v0.2.0-exp.1", "--no-local-config"]
+    )
+    p_ming = MOD.resolve_plan(args_ming)
+    assert p_ming.mode == "bbpack"
+    assert p_ming.accel_backend == "litert"
+    assert p_ming.target_tag == "litert:npu"
+    assert p_ming.model_id == "ming_dense"
+    assert len(p_ming.subgraphs) == 14
+    assert p_ming.subgraphs[0] == "ming.dit"
+    assert p_ming.subgraphs[-1] == "ming.prefill5"
+
+    # 2. --with-litert-sdk is rejected on non-core or non-qnn profiles
+    sdk_dir = tmp_path / "litert-sdk"
+    (sdk_dir / "include" / "litert" / "c").mkdir(parents=True)
+    (sdk_dir / "include" / "litert" / "c" / "litert_compiled_model.h").write_text("// ok\n", encoding="utf-8")
+    (sdk_dir / "lib" / "arm64-v8a").mkdir(parents=True)
+    (sdk_dir / "lib" / "arm64-v8a" / "libLiteRt.so").write_bytes(b"\x7fELF")
+    (sdk_dir / "lib" / "arm64-v8a" / "libLiteRtDispatch_MediaTek.so").write_bytes(b"\x7fELF")
+
+    with pytest.raises(ValueError, match="--with-litert-sdk"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                [
+                    "--profile", "voxcpm2-npu-v79",
+                    "--mode", "all-in-one",
+                    "--with-litert-sdk", str(sdk_dir),
+                    "--no-local-config",
+                ]
+            )
+        )
+    with pytest.raises(ValueError, match="--with-litert-sdk"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                [
+                    "--profile", "voxcpm2-core-litert",
+                    "--with-litert-sdk", str(sdk_dir),
+                    "--no-local-config",
+                ]
+            )
+        )
+
+    # 3. Default voxcpm2-core-qcom without flag stays unchanged
+    p_qcom_default = MOD.resolve_plan(
+        MOD.parse_args(["--profile", "voxcpm2-core-qcom", "--no-local-config"])
+    )
+    assert p_qcom_default.with_litert_sdk is None
+
+    # 4. voxcpm2-core-qcom --with-litert-sdk passes doctor dual_litert_sdk check
+    p_dual = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile", "voxcpm2-core-qcom",
+                "--with-litert-sdk", str(sdk_dir),
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_dual.with_litert_sdk == sdk_dir
+    _, checks, _ = MOD.run_doctor(p_dual)
+    dual_chk = next(c for c in checks if c.id == "dual_litert_sdk")
+    assert dual_chk.status == "ok"
+    assert "libLiteRt.so" in dual_chk.detail["libs"]
+    assert "libLiteRtDispatch_MediaTek.so" in dual_chk.detail["libs"]
+
+    # 5. Missing header fails dual_litert_sdk cleanly
+    empty_sdk = tmp_path / "empty-sdk"
+    empty_sdk.mkdir()
+    p_bad = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile", "voxcpm2-core-qcom",
+                "--with-litert-sdk", str(empty_sdk),
+                "--no-local-config",
+            ]
+        )
+    )
+    _, bad_checks, _ = MOD.run_doctor(p_bad)
+    assert next(c for c in bad_checks if c.id == "dual_litert_sdk").status == "fail"
+
+    # 5b. SDK with only libLiteRt.so and ZERO NPU/GPU accelerators MUST fail dual_litert_sdk
+    cpu_only_sdk = tmp_path / "cpu-only-litert-sdk"
+    (cpu_only_sdk / "include" / "litert" / "c").mkdir(parents=True)
+    (cpu_only_sdk / "include" / "litert" / "c" / "litert_compiled_model.h").write_text("// ok\n")
+    (cpu_only_sdk / "lib" / "arm64-v8a").mkdir(parents=True)
+    (cpu_only_sdk / "lib" / "arm64-v8a" / "libLiteRt.so").write_bytes(b"ELF")
+    p_no_accel = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile", "voxcpm2-core-qcom",
+                "--with-litert-sdk", str(cpu_only_sdk),
+                "--no-local-config",
+            ]
+        )
+    )
+    _, no_accel_checks, _ = MOD.run_doctor(p_no_accel)
+    no_accel_chk = next(c for c in no_accel_checks if c.id == "dual_litert_sdk")
+    assert no_accel_chk.status == "fail"
+    assert "no NPU/GPU accelerator" in no_accel_chk.summary
+
+    # 6. audit_core_apk_zip enforces BOTH plugins for dual-plugin Core APK
+    missing_litert_apk = tmp_path / "missing-litert.apk"
+    with zipfile.ZipFile(missing_litert_apk, "w") as zf:
+        zf.writestr("lib/arm64-v8a/libvoice_plugin_qnn.so", b"ok")
+        zf.writestr("lib/arm64-v8a/libonnxruntime.so", b"ok")
+        zf.writestr("lib/arm64-v8a/libLiteRt.so", b"ok")
+    with pytest.raises(RuntimeError, match="libvoice_plugin_litert.so"):
+        MOD.audit_core_apk_zip(
+            missing_litert_apk,
+            accel_backend="qnn",
+            required_runtime_libs=["libonnxruntime.so", "libLiteRt.so"],
+            extra_accel_backends=("litert",),
+        )
+
+    dual_ok_apk = tmp_path / "dual-ok.apk"
+    with zipfile.ZipFile(dual_ok_apk, "w") as zf:
+        zf.writestr("lib/arm64-v8a/libvoice_plugin_qnn.so", b"ok")
+        zf.writestr("lib/arm64-v8a/libvoice_plugin_litert.so", b"ok")
+        zf.writestr("lib/arm64-v8a/libonnxruntime.so", b"ok")
+        zf.writestr("lib/arm64-v8a/libLiteRt.so", b"ok")
+    MOD.audit_core_apk_zip(
+        dual_ok_apk,
+        accel_backend="qnn",
+        required_runtime_libs=["libonnxruntime.so", "libLiteRt.so"],
+        extra_accel_backends=("litert",),
+    )

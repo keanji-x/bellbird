@@ -11,7 +11,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if a.len() != 6 {
         return Err("usage: ming_read PLUGIN_DIR GRAPH_DIR MODEL.qtts OUT.pcm TEXT".into());
     }
-    let rt = EngineRuntime::new(DeviceProfile::probe());
+    let mut device = DeviceProfile::probe();
+    #[cfg(not(target_os = "android"))]
+    if std::env::var("VOICE_LITERT_ALLOW_CPU").as_deref() == Ok("1") {
+        device = device.with_npu(voice_hal::NpuCapability::allow_self_probe("host"));
+    }
+    let rt = EngineRuntime::new(device);
     rt.register_factory(Arc::new(MingFactory(OutputMode::Contract)));
     let mut config = ModelLoadConfig::default();
     config.accel.plugin_dir = Some(Path::new(&a[1]).canonicalize()?);

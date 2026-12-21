@@ -15,6 +15,7 @@ pack_code=1
 pack_init=READY
 source=PRIVATE_FILES_DIR
 qnn_plugin=true
+litert_plugin=false
 accel_stage=VERIFIED
 init=READY
 htp_active=true

@@ -10,12 +10,17 @@ internal enum class PackState { UNKNOWN, NONE, UNVERIFIED, VERIFIED }
 internal enum class Stage { UNKNOWN, EMPTY, FAILED, INVALID_MANIFEST, STAGED, VERIFIED }
 internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, OTHER }
 internal enum class Target {
-    V69, V73, V75, V79, V81, UNKNOWN;
+    V69, V73, V75, V79, V81, LITERT_NPU, LITERT_GPU, UNKNOWN;
 
     companion object {
-        fun fromTag(tag: String) = entries.firstOrNull {
-            it != UNKNOWN && tag == "qnn:${it.name.lowercase()}"
-        } ?: UNKNOWN
+        fun fromTag(tag: String) = when (tag) {
+            "litert:npu" -> LITERT_NPU
+            "litert:gpu" -> LITERT_GPU
+            else -> entries.firstOrNull {
+                it != UNKNOWN && it != LITERT_NPU && it != LITERT_GPU &&
+                    tag == "qnn:${it.name.lowercase()}"
+            } ?: UNKNOWN
+        }
     }
 }
 
@@ -31,6 +36,7 @@ internal data class EngineFacts(
     val anchorReload: Boolean? = null,
     val anchorBefore: Boolean? = null,
     val packInit: InitState = InitState.UNKNOWN,
+    val litertPlugin: Boolean? = null,
 ) {
     fun preparing(tier: ModelSourceTier, version: Long?, isPack: Boolean = false) = copy(
         source = tier,
@@ -170,6 +176,7 @@ internal fun diagnosticSnapshot(
         appendLine("pack_init=${engine.packInit}")
         appendLine("source=${engine.source ?: "unknown"}")
         appendLine("qnn_plugin=${engine.qnnPlugin ?: "unknown"}")
+        appendLine("litert_plugin=${engine.litertPlugin ?: "unknown"}")
         appendLine("accel_stage=${engine.accelStage}")
         appendLine("init=${engine.init}")
         appendLine("htp_active=${env.htpActive ?: "unknown"}")

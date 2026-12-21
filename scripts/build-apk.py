@@ -72,6 +72,19 @@ COMMON_QNN_RUNTIME_LIBS = (
     "libQnnHtp.so",
     "libQnnSystem.so",
 )
+LITERT_DUAL_REQUIRED_LIBS = ("libLiteRt.so",)
+LITERT_DUAL_ACCELERATOR_LIBS = (
+    "libLiteRtDispatch_MediaTek.so",
+    "libLiteRtDispatch_GoogleTensor.so",
+    "libLiteRtClGlAccelerator.so",
+)
+LITERT_DUAL_OPTIONAL_LIBS = (
+    "libLiteRtClGlAccelerator.so",
+    "libLiteRtDispatch_MediaTek.so",
+    "libLiteRtCompilerPlugin_MediaTek.so",
+    "libLiteRtDispatch_GoogleTensor.so",
+    "libLiteRtCompilerPlugin_google_tensor.so",
+)
 BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
 SAFE_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+$")
 SO_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+\.so$")
@@ -198,6 +211,7 @@ class ResolvedPlan:
     model_id: str = ""
     litert_headers_dir: Optional[Path] = None
     litert_version: str = "2.5.0"
+    with_litert_sdk: Optional[Path] = None
 
 
 def _resolve_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
@@ -1279,6 +1293,16 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         or os.environ.get("LITERT_HEADERS_DIR")
         or local_tc.get("litert_headers_dir")
     )
+    with_litert_sdk_raw = getattr(args, "with_litert_sdk", None)
+    with_litert_sdk = _resolve_lexical_path(with_litert_sdk_raw)
+    if with_litert_sdk is not None:
+        if mode != "core" or accel_backend != "qnn":
+            raise ValueError(
+                "--with-litert-sdk is only supported on QNN Core APK profiles (--mode core, accel.backend='qnn')"
+            )
+        _assert_no_symlink_in_path(
+            with_litert_sdk, stop_at=REPO_ROOT, label="with_litert_sdk"
+        )
     python_onnx_raw = (
         args.python_onnx
         or local_tc.get("python_onnx")
@@ -1388,6 +1412,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         model_id=model_id,
         litert_headers_dir=_resolve_path(litert_headers_raw),
         litert_version=str(accel.get("litert_version", "2.5.0")),
+        with_litert_sdk=with_litert_sdk,
     )
 
 
@@ -2132,6 +2157,85 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     )
                 )
 
+        # 7d. Optional dual-plugin LiteRT SDK co-packaging (QNN Core APK only)
+        if plan.with_litert_sdk is not None:
+            sdk_hdr = plan.with_litert_sdk / "include" / "litert" / "c" / "litert_compiled_model.h"
+            sdk_libs = plan.with_litert_sdk / "lib" / "arm64-v8a"
+            if not sdk_hdr.is_file():
+                checks.append(
+                    CheckItem(
+                        "dual_litert_sdk",
+                        "fail",
+                        f"Missing LiteRT header in --with-litert-sdk: {sdk_hdr}",
+                        fix="Run `scripts/fetch-litert-sdk.sh --out-dir <dir>` and pass `--with-litert-sdk <dir>`.",
+                    )
+                )
+            elif not (sdk_libs.exists() or sdk_libs.is_symlink()):
+                checks.append(
+                    CheckItem(
+                        "dual_litert_sdk",
+                        "fail",
+                        f"Missing arm64-v8a LiteRT libs dir in --with-litert-sdk: {sdk_libs}",
+                        fix="Run `scripts/fetch-litert-sdk.sh --out-dir <dir>` and pass `--with-litert-sdk <dir>`.",
+                    )
+                )
+            else:
+                try:
+                    litert_disc = discover_runtime_libs(
+                        sdk_libs,
+                        LITERT_DUAL_REQUIRED_LIBS,
+                        LITERT_DUAL_OPTIONAL_LIBS,
+                        stop_at=REPO_ROOT,
+                    )
+                except Exception as exc:
+                    checks.append(
+                        CheckItem(
+                            "dual_litert_sdk",
+                            "fail",
+                            f"Unsafe LiteRT SDK libs dir {sdk_libs}: {exc}",
+                        )
+                    )
+                else:
+                    has_accel_lib = any(
+                        lib in LITERT_DUAL_ACCELERATOR_LIBS for lib in litert_disc.optional_present
+                    )
+                    if litert_disc.required_missing:
+                        checks.append(
+                            CheckItem(
+                                "dual_litert_sdk",
+                                "fail",
+                                f"Missing required LiteRT runtime library(s): {litert_disc.required_missing}",
+                                {"dir": str(sdk_libs), "missing": litert_disc.required_missing},
+                            )
+                        )
+                    elif not has_accel_lib:
+                        checks.append(
+                            CheckItem(
+                                "dual_litert_sdk",
+                                "fail",
+                                (
+                                    "Dual-plugin LiteRT SDK has libLiteRt.so but no NPU/GPU accelerator "
+                                    f"runtime (expected at least one of {list(LITERT_DUAL_ACCELERATOR_LIBS)})"
+                                ),
+                                {"dir": str(sdk_libs), "optional_present": litert_disc.optional_present},
+                            )
+                        )
+                    else:
+                        checks.append(
+                            CheckItem(
+                                "dual_litert_sdk",
+                                "ok",
+                                (
+                                    f"Dual-plugin LiteRT SDK ready: {len(litert_disc.required_present)} required + "
+                                    f"{len(litert_disc.optional_present)} optional libs"
+                                ),
+                                {
+                                    "sdk_dir": str(plan.with_litert_sdk),
+                                    "libs": litert_disc.staged_libs,
+                                },
+                            )
+                        )
+
         # 7c. HTP graphs + IR version inspection (bbpack + All-in-One only; Core skips graphs)
         if is_core:
             checks.append(
@@ -2469,10 +2573,12 @@ def audit_core_apk_zip(
     *,
     accel_backend: str = "none",
     required_runtime_libs: Sequence[str] = (),
+    extra_accel_backends: Sequence[str] = (),
 ) -> None:
     """Audit a final signed `--mode core` APK ZIP to guarantee zero model/graph contamination and
     presence of expected lightweight accelerator `.so` runtime/plugin libraries."""
     validated_backend = validate_accel_backend_id(accel_backend)
+    validated_extras = [validate_accel_backend_id(b) for b in extra_accel_backends if b and b != "none"]
     with zipfile.ZipFile(apk_path, "r") as zf:
         entries = zf.namelist()
     contaminated: List[str] = []
@@ -2495,9 +2601,15 @@ def audit_core_apk_zip(
             f"Release gate FAILED: Core APK contains forbidden heavy model/accel assets: {contaminated}"
         )
 
+    expected_backends: List[str] = []
     if validated_backend != "none":
+        expected_backends.append(validated_backend)
+    for extra in validated_extras:
+        if extra not in expected_backends:
+            expected_backends.append(extra)
+    if expected_backends:
         entry_set = set(entries)
-        expected_libs = [f"lib/arm64-v8a/libvoice_plugin_{validated_backend}.so"] + [
+        expected_libs = [f"lib/arm64-v8a/libvoice_plugin_{b}.so" for b in expected_backends] + [
             f"lib/arm64-v8a/{lib}" for lib in required_runtime_libs
         ]
         missing_libs = [lib for lib in expected_libs if lib not in entry_set]
@@ -2845,6 +2957,35 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 label=f"[2/6] Auditing {plugin_so.name} with voice-cli verify-plugin",
             )
 
+        litert_plugin_so: Optional[Path] = None
+        if plan.with_litert_sdk is not None and is_core:
+            litert_hdrs = plan.with_litert_sdk / "include"
+            litert_libs = plan.with_litert_sdk / "lib" / "arm64-v8a"
+            if not (litert_hdrs / "litert" / "c" / "litert_compiled_model.h").is_file():
+                raise RuntimeError(
+                    f"Missing LiteRT headers in --with-litert-sdk: {litert_hdrs}"
+                )
+            litert_out_dir = work_dir / "plugins-litert" / "arm64-v8a"
+            litert_env = base_env.copy()
+            litert_env["LITERT_HEADERS_DIR"] = str(litert_hdrs)
+            litert_env["LITERT_LIBS_DIR"] = str(litert_libs)
+            litert_env["OUT_DIR"] = str(litert_out_dir)
+            _run(
+                [
+                    str(REPO_ROOT / "plugins" / "voice-plugin-litert" / "build.sh"),
+                    "--target",
+                    "android",
+                ],
+                env=litert_env,
+                label="[2/6] Building co-located ABI v3 libvoice_plugin_litert.so",
+            )
+            litert_plugin_so = litert_out_dir / "libvoice_plugin_litert.so"
+            _run(
+                ["cargo", "run", "-p", "voice-cli", "--", "verify-plugin", str(litert_plugin_so)],
+                env={**base_env, "CARGO_TARGET_DIR": str(REPO_ROOT / "target")},
+                label="[2/6] Auditing libvoice_plugin_litert.so with voice-cli verify-plugin",
+            )
+
         # Step 2.5: Optional Full-NPU slim .qtts pruning (All-in-One & bbpack only; Core has no .qtts)
         effective_model_qtts = None if is_core else plan.model_qtts
         if is_core:
@@ -3091,8 +3232,41 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     )
                 )
 
+            if litert_plugin_so is not None and plan.with_litert_sdk is not None:
+                litert_libs_dir = plan.with_litert_sdk / "lib" / "arm64-v8a"
+                litert_disc = discover_runtime_libs(
+                    litert_libs_dir,
+                    LITERT_DUAL_REQUIRED_LIBS,
+                    LITERT_DUAL_OPTIONAL_LIBS,
+                    stop_at=REPO_ROOT,
+                )
+                if not any(
+                    lib in LITERT_DUAL_ACCELERATOR_LIBS for lib in litert_disc.optional_present
+                ):
+                    raise FileNotFoundError(
+                        "Dual-plugin LiteRT SDK has no NPU/GPU accelerator library in "
+                        f"{litert_libs_dir} (expected at least one of {list(LITERT_DUAL_ACCELERATOR_LIBS)})"
+                    )
+                effective_runtime_libs = list(effective_runtime_libs) + litert_disc.staged_libs
+                staged_files.extend(
+                    stage_jni_libraries(
+                        jnilibs_dir=jnilibs_dir,
+                        plugin_so=litert_plugin_so,
+                        runtime_libs_dir=litert_libs_dir,
+                        required_runtime_libs=LITERT_DUAL_REQUIRED_LIBS,
+                        optional_arch_runtime_libs=LITERT_DUAL_OPTIONAL_LIBS,
+                        require_hexagon_arch_pair=False,
+                        stop_at=REPO_ROOT,
+                    )
+                )
+
             # Step 5: Flutter Release APK build
             assert plan.flutter_cmd is not None
+            flutter_env = base_env.copy()
+            if litert_plugin_so is not None:
+                existing_opts = flutter_env.get("GRADLE_OPTS", "").strip()
+                prop_opt = "-Dorg.gradle.project.bellbird.accelBackends=qnn,litert"
+                flutter_env["GRADLE_OPTS"] = f"{existing_opts} {prop_opt}".strip()
             _run(
                 [
                     str(plan.flutter_cmd),
@@ -3106,7 +3280,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     f"--dart-define=BELLBIRD_VERSION={plan.version_tag}",
                 ],
                 cwd=REPO_ROOT / "app",
-                env=base_env,
+                env=flutter_env,
                 label=f"[5/6] Building Release APK ({plan.build_name}, versionCode={plan.build_number})",
             )
             if not built_apk.is_file():
@@ -3125,6 +3299,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     plan.out_apk,
                     accel_backend=plan.accel_backend,
                     required_runtime_libs=effective_runtime_libs,
+                    extra_accel_backends=("litert",) if litert_plugin_so is not None else (),
                 )
             assert zipalign is not None and apksigner is not None and aapt2 is not None
             actual_cert_sha, declared_perms = _verify_apk_release_gates(
@@ -3199,6 +3374,12 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "signer_cert_sha256": actual_cert_sha,
             "permissions": declared_perms,
             "accel_backend": plan.accel_backend,
+            "bundled_accel_backends": (
+                [plan.accel_backend, "litert"]
+                if litert_plugin_so is not None
+                else ([plan.accel_backend] if plan.accel_backend != "none" else [])
+            ),
+            "with_litert_sdk": str(plan.with_litert_sdk) if plan.with_litert_sdk else None,
             "target_tag": plan.target_tag,
             "bundled_runtime_libs": effective_runtime_libs,
             "bundled_hexagon_arches": bundled_hexagon_arches,
@@ -3326,6 +3507,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--plugin-so", default=None, help="Path to prebuilt ABI v3 plugin .so (with plugin_mode=prebuilt).")
     p.add_argument("--ort-headers-dir", default=None, help="Directory containing onnxruntime_cxx_api.h.")
     p.add_argument("--litert-headers-dir", default=None, help="Directory containing litert/c/litert_compiled_model.h.")
+    p.add_argument("--with-litert-sdk", default=None, help="Optional LiteRT SDK root (include/ + lib/arm64-v8a/) to co-bundle libvoice_plugin_litert.so inside a QNN Core APK.")
     p.add_argument("--python-onnx", default=None, help="Python executable with `onnx` installed (for --auto-cap-ir).")
     p.add_argument("--prosody-model", default=None, help="Path to companion prosody .qtts model (for --with-prosody).")
     # Toolchain overrides
