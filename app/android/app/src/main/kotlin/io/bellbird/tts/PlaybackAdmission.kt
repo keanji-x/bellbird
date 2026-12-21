@@ -39,6 +39,33 @@ internal class PlaybackAdmission(private val waitMs: Long = 1500) {
 
     fun leave() = slot.release()
 
+    /**
+     * Runs [block] while holding this admission permit if [enabled] is `true`.
+     * - Returns `null` without calling [onTimeout] if [cancelled] becomes `true` before entering.
+     * - Calls [onTimeout] and returns `null` if acquiring times out while not cancelled.
+     * - Always calls [leave] in `finally` after [block] finishes or throws.
+     */
+    inline fun <T> withPermit(
+        enabled: Boolean,
+        noinline cancelled: () -> Boolean,
+        onTimeout: () -> Unit = {},
+        block: () -> T,
+    ): T? {
+        if (!enabled) {
+            return if (cancelled()) null else block()
+        }
+        if (!enter(cancelled)) {
+            if (!cancelled()) onTimeout()
+            return null
+        }
+        try {
+            if (cancelled()) return null
+            return block()
+        } finally {
+            leave()
+        }
+    }
+
     companion object {
         val npu = PlaybackAdmission()
     }

@@ -25,19 +25,6 @@ internal class ModelsChannelHandler(
         private val modelSwitchCoordinator = ModelSwitchCoordinator()
     }
 
-    private class PendingReply(
-        private val result: MethodChannel.Result,
-        val cancelPayload: Any?,
-    ) {
-        private val replied = AtomicBoolean(false)
-
-        fun complete(payload: Any?): Boolean {
-            if (!replied.compareAndSet(false, true)) return false
-            runCatching { result.success(payload) }
-            return true
-        }
-    }
-
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingImportRef = AtomicReference<PendingReply?>(null)
     private val ownedDownloadToken = AtomicReference<ModelDownloadManager.CancelToken?>(null)

@@ -21,6 +21,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Bounded remote catalog fetcher and single-flight `.qtts` / `.bbpack` downloader with
@@ -42,7 +43,8 @@ internal class ModelDownloadManager(
         private val cancelled = AtomicBoolean(false)
         private val committed = AtomicBoolean(false)
         private val sealed = AtomicBoolean(false)
-        private val waitLock = Any()
+        private val waitLock = ReentrantLock()
+        private val cancelCond = waitLock.newCondition()
 
         @Volatile
         private var connection: HttpURLConnection? = null
@@ -62,8 +64,11 @@ internal class ModelDownloadManager(
         fun cancel(): Boolean {
             if (committed.get() || sealed.get()) return false
             cancelled.set(true)
-            synchronized(waitLock) {
-                (waitLock as java.lang.Object).notifyAll()
+            waitLock.lock()
+            try {
+                cancelCond.signalAll()
+            } finally {
+                waitLock.unlock()
             }
             connection?.let { conn -> runCatching { conn.disconnect() } }
             return true
@@ -75,16 +80,16 @@ internal class ModelDownloadManager(
          */
         fun awaitBackoff(delayMs: Long): Boolean {
             if (delayMs <= 0L) return !cancelled.get()
-            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs)
-            synchronized(waitLock) {
+            var remainingNs = TimeUnit.MILLISECONDS.toNanos(delayMs)
+            waitLock.lock()
+            try {
                 while (!cancelled.get()) {
-                    val remainingNs = deadlineNs - System.nanoTime()
                     if (remainingNs <= 0L) return true
-                    val waitMillis = remainingNs / 1_000_000L
-                    val waitNanos = (remainingNs % 1_000_000L).toInt()
-                    (waitLock as java.lang.Object).wait(waitMillis, waitNanos)
+                    remainingNs = cancelCond.awaitNanos(remainingNs)
                 }
                 return false
+            } finally {
+                waitLock.unlock()
             }
         }
 

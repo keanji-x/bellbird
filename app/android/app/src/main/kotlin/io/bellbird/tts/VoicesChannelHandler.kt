@@ -1,11 +1,7 @@
 package io.bellbird.tts
 
-import android.Manifest
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.ExecutorService
@@ -17,25 +13,7 @@ internal class VoicesChannelHandler(
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
     private val previewPlayer: PreviewPlayer,
-    private val voiceRecorder: VoiceRecorder,
 ) : TtsMethodHandler {
-    companion object {
-        internal const val REQUEST_CODE_RECORD_AUDIO = 4101
-        internal const val REQUEST_CODE_PICK_AUDIO = 4102
-    }
-
-    private data class PendingAudioPick(
-        val displayName: String,
-        val languageTag: String?,
-        val setAsDefault: Boolean,
-        val result: MethodChannel.Result,
-    )
-
-    private var pendingRecordStartResult: MethodChannel.Result? = null
-    private var pendingAudioPick: PendingAudioPick? = null
-    private val enrollCancelLock = Any()
-    private val activeEnrollTokens = HashSet<Long>()
-
     override fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
             "listVoicesJson" -> {
@@ -103,12 +81,6 @@ internal class VoicesChannelHandler(
                     }
                 }
             }
-            "getDefaultStylePresetId" -> {
-                val builtins = EngineBridge.listBuiltinStylePresets()
-                result.success(
-                    VoicePreferences.getValidDefaultStylePresetId(appContext, builtins),
-                )
-            }
             "setDefaultStylePresetId" -> {
                 val presetId = call.argument<String>("presetId")?.trim().orEmpty()
                 if (presetId.isEmpty()) {
@@ -169,217 +141,9 @@ internal class VoicesChannelHandler(
                 previewPlayer.stop(emitIdle = true)
                 result.success(null)
             }
-            "listCustomVoices" -> {
-                executor.submitOrCancel(
-                    isDestroyed = activityDestroyed::get,
-                    onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
-                ) {
-                    try {
-                        val supported = EngineBridge.supportsVoiceCloning(appContext)
-                        val voices = EngineBridge.listCustomVoices(appContext)
-                        val payload = mapOf(
-                            "supported" to supported,
-                            "voices" to voices.map { it.toMap() },
-                        )
-                        activity.runOnUiThread { result.success(payload) }
-                    } catch (e: Exception) {
-                        activity.runOnUiThread {
-                            result.error("INTERNAL", e.message ?: "Failed to list custom voices", null)
-                        }
-                    }
-                }
-            }
-            "createVoiceFromAudioFile" -> {
-                val displayName = call.argument<String>("displayName")?.trim().orEmpty()
-                val filePath = call.argument<String>("filePath")?.trim().orEmpty()
-                val languageTag = call.argument<String>("languageTag")
-                val setAsDefault = call.argument<Boolean>("setAsDefault") == true
-                if (displayName.isEmpty() || filePath.isEmpty()) {
-                    result.error("INVALID_ARG", "displayName and filePath must not be empty", null)
-                } else {
-                    runVoiceEnrollAsync(setAsDefault, result) { token ->
-                        EngineBridge.createVoiceFromAudioFile(
-                            context = appContext,
-                            displayName = displayName,
-                            filePath = filePath,
-                            languageTag = languageTag,
-                            isCancelled = { activityDestroyed.get() },
-                            cancelTokenPtr = token,
-                        )
-                    }
-                }
-            }
-            "pickAndImportVoice" -> handlePickAndImportVoice(call, result)
-            "startVoiceRecording" -> {
-                if (pendingRecordStartResult != null) {
-                    result.error("BUSY", "Microphone permission request already in progress", null)
-                } else {
-                    previewPlayer.stop(emitIdle = true)
-                    if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-                    ) {
-                        startVoiceRecordingNow(result)
-                    } else {
-                        pendingRecordStartResult = result
-                        activity.requestPermissions(
-                            arrayOf(Manifest.permission.RECORD_AUDIO),
-                            REQUEST_CODE_RECORD_AUDIO,
-                        )
-                    }
-                }
-            }
-            "stopVoiceRecordingAndCreateVoice" -> {
-                val displayName = call.argument<String>("displayName")?.trim().orEmpty()
-                val languageTag = call.argument<String>("languageTag")
-                val setAsDefault = call.argument<Boolean>("setAsDefault") == true
-                if (displayName.isEmpty()) {
-                    result.error("INVALID_ARG", "displayName must not be empty", null)
-                } else {
-                    runVoiceEnrollAsync(setAsDefault, result) { token ->
-                        val recorded = voiceRecorder.stop()
-                        if (recorded == null || recorded.samples.isEmpty()) {
-                            VoiceOperationResult(
-                                status = EngineBridge.STATUS_ERR_INVALID_ARG,
-                                errorCode = "INVALID_ARG",
-                                errorMessage = "No voice recording captured",
-                            )
-                        } else {
-                            EngineBridge.createVoiceFromPcm(
-                                context = appContext,
-                                displayName = displayName,
-                                pcm = recorded.samples,
-                                sampleRate = recorded.sampleRate,
-                                languageTag = languageTag,
-                                cancelTokenPtr = token,
-                            )
-                        }
-                    }
-                }
-            }
-            "cancelVoiceRecording" -> {
-                executor.submitOrCancel(
-                    isDestroyed = activityDestroyed::get,
-                    onRejected = { result.success(true) },
-                ) {
-                    try {
-                        voiceRecorder.cancel()
-                        activity.runOnUiThread { result.success(true) }
-                    } catch (e: Throwable) {
-                        activity.runOnUiThread {
-                            result.error("INTERNAL", e.message ?: "Failed to cancel recording", null)
-                        }
-                    }
-                }
-            }
-            "deleteCustomVoice" -> {
-                val voiceId = call.argument<String>("voiceId")?.trim().orEmpty()
-                if (voiceId.isEmpty()) {
-                    result.error("INVALID_ARG", "voiceId must not be empty", null)
-                } else {
-                    executor.submitOrCancel(
-                        isDestroyed = activityDestroyed::get,
-                        onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
-                    ) {
-                        try {
-                            val status = EngineBridge.deleteCustomVoice(appContext, voiceId)
-                            activity.runOnUiThread {
-                                if (status == EngineBridge.STATUS_OK) {
-                                    result.success(true)
-                                } else {
-                                    result.error(
-                                        EngineBridge.mapStatusToErrorCode(status),
-                                        EngineBridge.mapStatusToMessage(status),
-                                        null,
-                                    )
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            activity.runOnUiThread {
-                                result.error("INTERNAL", e.message ?: "Failed to delete custom voice", null)
-                            }
-                        }
-                    }
-                }
-            }
-            "renameCustomVoice" -> {
-                val voiceId = call.argument<String>("voiceId")?.trim().orEmpty()
-                val displayName = call.argument<String>("displayName")?.trim().orEmpty()
-                if (voiceId.isEmpty() || displayName.isEmpty()) {
-                    result.error("INVALID_ARG", "voiceId and displayName must not be empty", null)
-                } else {
-                    executor.submitOrCancel(
-                        isDestroyed = activityDestroyed::get,
-                        onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
-                    ) {
-                        try {
-                            val op = EngineBridge.renameCustomVoice(
-                                context = appContext,
-                                voiceId = voiceId,
-                                displayName = displayName,
-                            )
-                            finishVoiceOperation(op, setAsDefault = false, result = result)
-                        } catch (e: Throwable) {
-                            activity.runOnUiThread {
-                                result.error("INTERNAL", e.message ?: "Failed to rename custom voice", null)
-                            }
-                        }
-                    }
-                }
-            }
             else -> return false
         }
         return true
-    }
-
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQUEST_CODE_PICK_AUDIO) return false
-        val pending = pendingAudioPick
-        pendingAudioPick = null
-        if (pending != null) {
-            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
-            if (uri == null) {
-                pending.result.error("CANCELLED", "Audio file selection cancelled", null)
-            } else {
-                runVoiceEnrollAsync(pending.setAsDefault, pending.result) { token ->
-                    EngineBridge.createVoiceFromAudioUri(
-                        context = appContext,
-                        displayName = pending.displayName,
-                        uri = uri,
-                        languageTag = pending.languageTag,
-                        isCancelled = { activityDestroyed.get() },
-                        cancelTokenPtr = token,
-                    )
-                }
-            }
-        }
-        return true
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
-        if (requestCode != REQUEST_CODE_RECORD_AUDIO) return false
-        val pending = pendingRecordStartResult
-        pendingRecordStartResult = null
-        if (pending != null) {
-            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                startVoiceRecordingNow(pending)
-            } else {
-                pending.error("PERMISSION_DENIED", "Microphone permission denied", null)
-            }
-        }
-        return true
-    }
-
-    override fun onDestroy() {
-        synchronized(enrollCancelLock) {
-            for (tok in activeEnrollTokens) {
-                EngineBridge.nativeCancel(tok)
-            }
-        }
-        pendingRecordStartResult?.error("CANCELLED", "Activity destroyed", null)
-        pendingRecordStartResult = null
-        pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
-        pendingAudioPick = null
     }
 
     private fun handleStartPreview(call: MethodCall, result: MethodChannel.Result) {
@@ -428,111 +192,6 @@ internal class VoicesChannelHandler(
                     voiceDesign = resolved.voiceDesign,
                 )
                 result.success(null)
-            }
-        }
-    }
-
-    private fun handlePickAndImportVoice(call: MethodCall, result: MethodChannel.Result) {
-        val displayName = call.argument<String>("displayName")?.trim().orEmpty()
-        val languageTag = call.argument<String>("languageTag")
-        val setAsDefault = call.argument<Boolean>("setAsDefault") == true
-        if (displayName.isEmpty()) {
-            result.error("INVALID_ARG", "displayName must not be empty", null)
-        } else if (pendingAudioPick != null) {
-            result.error("BUSY", "Another audio file picker is already active", null)
-        } else {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/*"))
-            }
-            pendingAudioPick = PendingAudioPick(
-                displayName = displayName,
-                languageTag = languageTag,
-                setAsDefault = setAsDefault,
-                result = result,
-            )
-            try {
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQUEST_CODE_PICK_AUDIO)
-            } catch (_: ActivityNotFoundException) {
-                pendingAudioPick = null
-                result.error("UNSUPPORTED", "No document picker available for audio files", null)
-            }
-        }
-    }
-
-    private fun runVoiceEnrollAsync(
-        setAsDefault: Boolean,
-        result: MethodChannel.Result,
-        block: (cancelTokenPtr: Long) -> VoiceOperationResult,
-    ) {
-        executor.submitOrCancel(
-            isDestroyed = activityDestroyed::get,
-            onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
-        ) {
-            var token = 0L
-            try {
-                token = EngineBridge.nativeCancelTokenNew()
-                synchronized(enrollCancelLock) {
-                    if (activityDestroyed.get()) {
-                        if (token != 0L) EngineBridge.nativeCancel(token)
-                    } else if (token != 0L) {
-                        activeEnrollTokens.add(token)
-                    }
-                }
-                val op = block(token)
-                finishVoiceOperation(op, setAsDefault, result)
-            } catch (e: Throwable) {
-                activity.runOnUiThread {
-                    result.error("INTERNAL", e.message ?: "Voice enrollment failed", null)
-                }
-            } finally {
-                if (token != 0L) {
-                    synchronized(enrollCancelLock) {
-                        activeEnrollTokens.remove(token)
-                        EngineBridge.nativeCancelTokenFree(token)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun startVoiceRecordingNow(result: MethodChannel.Result) {
-        val started = voiceRecorder.start()
-        if (started.isSuccess) {
-            result.success(
-                mapOf(
-                    "recording" to true,
-                    "sampleRate" to started.getOrThrow(),
-                    "maxDurationMs" to (VoiceRecorder.MAX_RECORD_SECONDS * 1_000),
-                ),
-            )
-        } else {
-            val err = started.exceptionOrNull()
-            val code = if (err is SecurityException) "PERMISSION_DENIED" else "RECORD_ERROR"
-            result.error(code, err?.message ?: "Failed to start voice recording", null)
-        }
-    }
-
-    private fun finishVoiceOperation(
-        op: VoiceOperationResult,
-        setAsDefault: Boolean,
-        result: MethodChannel.Result,
-    ) {
-        val voice = op.voice
-        if (op.isOk && voice != null) {
-            if (setAsDefault) {
-                VoicePreferences.setDefaultVoiceId(appContext, voice.voiceId)
-            }
-            activity.runOnUiThread { result.success(voice.toMap()) }
-        } else {
-            activity.runOnUiThread {
-                result.error(
-                    op.errorCode ?: EngineBridge.mapStatusToErrorCode(op.status),
-                    op.errorMessage ?: EngineBridge.mapStatusToMessage(op.status),
-                    null,
-                )
             }
         }
     }

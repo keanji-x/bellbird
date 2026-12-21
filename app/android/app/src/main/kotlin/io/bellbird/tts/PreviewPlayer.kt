@@ -130,229 +130,239 @@ class PreviewPlayer(
                 null
             }
 
-            var admitted = false
             val measurement = Diagnostics.streams.begin(Route.PREVIEW, sampleRate)
             try {
                 val directBuf = ByteBuffer.allocateDirect(chunkBytes)
                 val pcmBytes = ByteArray(chunkBytes)
-                if (EngineBridge.isHtpActiveIfInitialized()) {
-                    admitted = PlaybackAdmission.npu.enter { generation.get() != myGen }
-                    if (!admitted || generation.get() != myGen) {
-                        if (generation.get() == myGen) Log.w(TAG, "Preview waiting for system TTS timed out")
-                        return@submit
-                    }
-                }
-                val supportsStyleControl = EngineBridge.supportsStyleControl(context)
-                val effectiveRate = resolveEffectiveSpeechRate(rate, supportsStyleControl)
-                estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
-                baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
-                streamHandle = if (supportsStyleControl) {
-                    val isExplicitOverride = controlPromptOverride != null
-                    val effectivePrompt = if (isExplicitOverride) {
-                        VoicePreferences.sanitizeControlPrompt(controlPromptOverride)
-                            .takeIf { it.isNotEmpty() }
-                    } else {
-                        VoicePreferences.resolveActiveControlPrompt(
-                            context,
-                            EngineBridge.listBuiltinStylePresets(),
-                            voiceId,
-                        )
-                    }
-                    val intentMode = when {
-                        voiceDesign && effectivePrompt != null ->
-                            EngineBridge.INTENT_VOICE_DESIGN_PREVIEW
-                        isExplicitOverride -> EngineBridge.INTENT_MANUAL_OVERRIDE
-                        else -> EngineBridge.INTENT_FOLLOW_SETTINGS
-                    }
-                    EngineBridge.openSynthesizeStreamWithIntent(
-                        sliceText,
-                        voiceId,
-                        effectiveRate,
-                        intentMode,
-                        effectivePrompt,
-                        cancelToken,
-                        statusBuf,
-                        expectedGeneration = snapshot.generation,
-                    )
-                } else {
-                    EngineBridge.openSynthesizeStream(
-                        sliceText,
-                        voiceId,
-                        rate,
-                        cancelToken,
-                        statusBuf,
-                        expectedGeneration = snapshot.generation,
-                    )
-                }
-                if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
-                    Log.w(TAG, "Preview synthesize failed: status=${statusBuf[0]}")
-                    return@submit
-                }
-
-                check(EngineBridge.nativeEnableAudiobookBuffer(streamHandle) == EngineBridge.STATUS_OK) {
-                    "Cannot configure preview buffering"
-                }
-
-                measurement.outcome = Outcome.PLAYBACK_FAILED
-                val minBufSize = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                ).coerceAtLeast(chunkBytes)
-
-                val trackBufferBytes = maxOf(minBufSize * 4, chunkBytes * 4)
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setSampleRate(sampleRate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(trackBufferBytes)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-
-                synchronized(stateLock) {
-                    if (generation.get() != myGen) {
-                        return@submit
-                    }
-                    activeTrack = track
-                }
-
-                var started = false
-                // Rust gates the first pull. Only prime the small hardware buffer here.
-                val prefillBytes = chunkBytes * 2L
-                var totalWrittenBytes = 0L
-                var lastAmplitude = 0.0
-
-                while (generation.get() == myGen) {
-                    val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
-                    if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
-                        cancelled = true
-                        break
-                    }
-                    if (readStatus != EngineBridge.STATUS_OK) {
-                        measurement.outcome = Outcome.READ_FAILED
-                        break
-                    }
-
-                    val bytesWritten = metaBuf[0]
-                    val isFinal = metaBuf[1] != 0
-
-                    if (bytesWritten > 0) {
-                        directBuf.position(0)
-                        directBuf.get(pcmBytes, 0, bytesWritten)
-                        measurement.add(pcmBytes, bytesWritten)
-                        var offset = 0
-                        while (offset < bytesWritten && generation.get() == myGen) {
-                            val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
-                            if (generation.get() != myGen) return@submit
-                            check(written > 0) { "AudioTrack write failed: $written" }
-                            offset += written
-                            totalWrittenBytes += written
-                        }
-                    }
-
-                    // Prebuffering is not playback. Also start short utterances whose
-                    // final packet contains no samples.
-                    if (!started && totalWrittenBytes > 0 && (totalWrittenBytes >= prefillBytes || isFinal)) {
-                        synchronized(stateLock) {
-                            if (generation.get() != myGen) return@submit
-                            track.play()
-                            started = track.playState == AudioTrack.PLAYSTATE_PLAYING
-                        }
-                        if (!started) break
-                    }
-                    if (started && generation.get() == myGen) {
-                        val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / sampleRate
-                        val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
-                        val amp = computeRmsAmplitude(pcmBytes, bytesWritten)
-                        lastAmplitude = amp
-                        emitState(
-                            myGen, requestId,
-                            playing = true,
-                            progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
-                            elapsedMs = elapsed,
-                            totalMs = estimatedTotalMs,
-                            completed = false,
-                            amplitude = amp,
-                            htpActive = EngineBridge.isHtpActiveIfInitialized(),
-                        )
-                    }
-                    if (isFinal) {
-                        // Keep AudioTrack PLAYING while draining buffered speech tail: AOSP resets
-                        // playbackHeadPosition to 0 immediately on stop() for PCM MODE_STREAM.
-                        // Append zero-PCM silence (not counted in totalWrittenFrames) so short clips
-                        // release AudioFlinger's FS_FILLING gate and long clips flush without underrun.
-                        val totalWrittenFrames = totalWrittenBytes / 2L
-                        if (started && totalWrittenFrames > 0L && generation.get() == myGen) {
-                            val bufferFrames = runCatching { track.bufferSizeInFrames }
-                                .getOrDefault((trackBufferBytes / 2).coerceAtLeast(1))
-                            val actualBufferBytes = maxOf(trackBufferBytes, bufferFrames * 2)
-                            val padBytes = previewDrainSilencePadBytes(
-                                totalWrittenBytes = totalWrittenBytes,
-                                bufferSizeInBytes = actualBufferBytes,
-                                minBufSize = minBufSize,
+                PlaybackAdmission.npu.withPermit(
+                    enabled = EngineBridge.isHtpActiveIfInitialized(),
+                    cancelled = { generation.get() != myGen },
+                    onTimeout = { Log.w(TAG, "Preview waiting for system TTS timed out") },
+                ) {
+                    try {
+                        val supportsStyleControl = EngineBridge.supportsStyleControl(context)
+                        val effectiveRate = resolveEffectiveSpeechRate(rate, supportsStyleControl)
+                        estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
+                        baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
+                        streamHandle = if (supportsStyleControl) {
+                            val isExplicitOverride = controlPromptOverride != null
+                            val effectivePrompt = if (isExplicitOverride) {
+                                VoicePreferences.sanitizeControlPrompt(controlPromptOverride)
+                                    .takeIf { it.isNotEmpty() }
+                            } else {
+                                VoicePreferences.resolveActiveControlPrompt(
+                                    context,
+                                    EngineBridge.listBuiltinStylePresets(),
+                                    voiceId,
+                                )
+                            }
+                            val intentMode = when {
+                                voiceDesign && effectivePrompt != null ->
+                                    EngineBridge.INTENT_VOICE_DESIGN_PREVIEW
+                                isExplicitOverride -> EngineBridge.INTENT_MANUAL_OVERRIDE
+                                else -> EngineBridge.INTENT_FOLLOW_SETTINGS
+                            }
+                            EngineBridge.openSynthesizeStreamWithIntent(
+                                sliceText,
+                                voiceId,
+                                effectiveRate,
+                                intentMode,
+                                effectivePrompt,
+                                cancelToken,
+                                statusBuf,
+                                expectedGeneration = snapshot.generation,
                             )
-                            if (padBytes > 0L) {
-                                val silenceChunk = ByteArray(sampleRate * 2 / 20) // 50 ms
-                                var padRemaining = padBytes
-                                while (padRemaining > 0L && generation.get() == myGen) {
-                                    val toWrite = minOf(padRemaining, silenceChunk.size.toLong()).toInt()
-                                    val written = track.write(silenceChunk, 0, toWrite, AudioTrack.WRITE_BLOCKING)
-                                    if (generation.get() != myGen) break
-                                    check(written >= 0) { "AudioTrack silence pad write failed: $written" }
-                                    if (written == 0) break
-                                    padRemaining -= written
+                        } else {
+                            EngineBridge.openSynthesizeStream(
+                                sliceText,
+                                voiceId,
+                                rate,
+                                cancelToken,
+                                statusBuf,
+                                expectedGeneration = snapshot.generation,
+                            )
+                        }
+                        if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                            Log.w(TAG, "Preview synthesize failed: status=${statusBuf[0]}")
+                            return@submit
+                        }
+
+                        check(EngineBridge.nativeEnableAudiobookBuffer(streamHandle) == EngineBridge.STATUS_OK) {
+                            "Cannot configure preview buffering"
+                        }
+
+                        measurement.outcome = Outcome.PLAYBACK_FAILED
+                        val minBufSize = AudioTrack.getMinBufferSize(
+                            sampleRate,
+                            AudioFormat.CHANNEL_OUT_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                        ).coerceAtLeast(chunkBytes)
+
+                        val trackBufferBytes = maxOf(minBufSize * 4, chunkBytes * 4)
+                        track = AudioTrack.Builder()
+                            .setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build()
+                            )
+                            .setAudioFormat(
+                                AudioFormat.Builder()
+                                    .setSampleRate(sampleRate)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                    .build()
+                            )
+                            .setBufferSizeInBytes(trackBufferBytes)
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build()
+
+                        synchronized(stateLock) {
+                            if (generation.get() != myGen) {
+                                return@submit
+                            }
+                            activeTrack = track
+                        }
+
+                        var started = false
+                        // Rust gates the first pull. Only prime the small hardware buffer here.
+                        val prefillBytes = chunkBytes * 2L
+                        var totalWrittenBytes = 0L
+                        var lastAmplitude = 0.0
+
+                        while (generation.get() == myGen) {
+                            val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
+                            if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
+                                cancelled = true
+                                break
+                            }
+                            if (readStatus != EngineBridge.STATUS_OK) {
+                                measurement.outcome = Outcome.READ_FAILED
+                                break
+                            }
+
+                            val bytesWritten = metaBuf[0]
+                            val isFinal = metaBuf[1] != 0
+
+                            if (bytesWritten > 0) {
+                                directBuf.position(0)
+                                directBuf.get(pcmBytes, 0, bytesWritten)
+                                measurement.add(pcmBytes, bytesWritten)
+                                var offset = 0
+                                while (offset < bytesWritten && generation.get() == myGen) {
+                                    val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
+                                    if (generation.get() != myGen) return@submit
+                                    check(written > 0) { "AudioTrack write failed: $written" }
+                                    offset += written
+                                    totalWrittenBytes += written
                                 }
                             }
-                            if (generation.get() == myGen) {
-                                val drained = drainAudioTrackPlayback(
-                                    totalFrames = totalWrittenFrames,
-                                    sampleRate = sampleRate,
-                                    bufferFrames = bufferFrames,
-                                    cancelled = { generation.get() != myGen },
-                                    headPosition = {
-                                        if (generation.get() != myGen) {
-                                            0L
-                                        } else {
-                                            track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
-                                        }
-                                    },
-                                    onProgress = { headFrames ->
-                                        if (generation.get() == myGen) {
-                                            val playedMs = headFrames * 1000L / sampleRate
-                                            val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
-                                            val remainingFrac = ((totalWrittenFrames - headFrames).toDouble() /
-                                                bufferFrames.coerceAtLeast(1)).coerceIn(0.0, 1.0)
-                                            emitState(
-                                                myGen, requestId,
-                                                playing = true,
-                                                progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
-                                                elapsedMs = elapsed,
-                                                totalMs = estimatedTotalMs,
-                                                completed = false,
-                                                amplitude = lastAmplitude * remainingFrac,
-                                                htpActive = EngineBridge.isHtpActiveIfInitialized(),
-                                            )
-                                        }
-                                    },
-                                    nowMs = { SystemClock.elapsedRealtime() },
-                                )
-                                completed = drained && generation.get() == myGen
+
+                            // Prebuffering is not playback. Also start short utterances whose
+                            // final packet contains no samples.
+                            if (!started && totalWrittenBytes > 0 && (totalWrittenBytes >= prefillBytes || isFinal)) {
+                                synchronized(stateLock) {
+                                    if (generation.get() != myGen) return@submit
+                                    track.play()
+                                    started = track.playState == AudioTrack.PLAYSTATE_PLAYING
+                                }
+                                if (!started) break
                             }
-                        } else {
-                            // Clean zero-byte EOF (e.g. URL-only input stripped by Rust) is normal completion.
-                            completed = generation.get() == myGen
+                            if (started && generation.get() == myGen) {
+                                val playedMs = (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) * 1000L / sampleRate
+                                val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
+                                val amp = computeRmsAmplitude(pcmBytes, bytesWritten)
+                                lastAmplitude = amp
+                                emitState(
+                                    myGen, requestId,
+                                    playing = true,
+                                    progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
+                                    elapsedMs = elapsed,
+                                    totalMs = estimatedTotalMs,
+                                    completed = false,
+                                    amplitude = amp,
+                                    htpActive = EngineBridge.isHtpActiveIfInitialized(),
+                                )
+                            }
+                            if (isFinal) {
+                                // Keep AudioTrack PLAYING while draining buffered speech tail: AOSP resets
+                                // playbackHeadPosition to 0 immediately on stop() for PCM MODE_STREAM.
+                                // Append zero-PCM silence (not counted in totalWrittenFrames) so short clips
+                                // release AudioFlinger's FS_FILLING gate and long clips flush without underrun.
+                                val totalWrittenFrames = totalWrittenBytes / 2L
+                                if (started && totalWrittenFrames > 0L && generation.get() == myGen) {
+                                    val bufferFrames = runCatching { track.bufferSizeInFrames }
+                                        .getOrDefault((trackBufferBytes / 2).coerceAtLeast(1))
+                                    val actualBufferBytes = maxOf(trackBufferBytes, bufferFrames * 2)
+                                    val padBytes = previewDrainSilencePadBytes(
+                                        totalWrittenBytes = totalWrittenBytes,
+                                        bufferSizeInBytes = actualBufferBytes,
+                                        minBufSize = minBufSize,
+                                    )
+                                    if (padBytes > 0L) {
+                                        val silenceChunk = ByteArray(sampleRate * 2 / 20) // 50 ms
+                                        var padRemaining = padBytes
+                                        while (padRemaining > 0L && generation.get() == myGen) {
+                                            val toWrite = minOf(padRemaining, silenceChunk.size.toLong()).toInt()
+                                            val written = track.write(silenceChunk, 0, toWrite, AudioTrack.WRITE_BLOCKING)
+                                            if (generation.get() != myGen) break
+                                            check(written >= 0) { "AudioTrack silence pad write failed: $written" }
+                                            if (written == 0) break
+                                            padRemaining -= written
+                                        }
+                                    }
+                                    if (generation.get() == myGen) {
+                                        val drained = drainAudioTrackPlayback(
+                                            totalFrames = totalWrittenFrames,
+                                            sampleRate = sampleRate,
+                                            bufferFrames = bufferFrames,
+                                            cancelled = { generation.get() != myGen },
+                                            headPosition = {
+                                                if (generation.get() != myGen) {
+                                                    0L
+                                                } else {
+                                                    track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                                                }
+                                            },
+                                            onProgress = { headFrames ->
+                                                if (generation.get() == myGen) {
+                                                    val playedMs = headFrames * 1000L / sampleRate
+                                                    val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
+                                                    val remainingFrac = ((totalWrittenFrames - headFrames).toDouble() /
+                                                        bufferFrames.coerceAtLeast(1)).coerceIn(0.0, 1.0)
+                                                    emitState(
+                                                        myGen, requestId,
+                                                        playing = true,
+                                                        progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
+                                                        elapsedMs = elapsed,
+                                                        totalMs = estimatedTotalMs,
+                                                        completed = false,
+                                                        amplitude = lastAmplitude * remainingFrac,
+                                                        htpActive = EngineBridge.isHtpActiveIfInitialized(),
+                                                    )
+                                                }
+                                            },
+                                            nowMs = { SystemClock.elapsedRealtime() },
+                                        )
+                                        completed = drained && generation.get() == myGen
+                                    }
+                                } else {
+                                    // Clean zero-byte EOF (e.g. URL-only input stripped by Rust) is normal completion.
+                                    completed = generation.get() == myGen
+                                }
+                                break
+                            }
                         }
-                        break
+                    } finally {
+                        if (streamHandle != 0L) {
+                            val handle = streamHandle
+                            streamHandle = 0L
+                            try {
+                                measurement.capture(handle)
+                            } finally {
+                                EngineBridge.nativeStreamFree(handle)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -372,17 +382,6 @@ class PreviewPlayer(
                     } catch (_: Exception) {}
                 }
                 if (completed) measurement.outcome = Outcome.DONE
-                try {
-                    if (streamHandle != 0L) {
-                        try {
-                            measurement.capture(streamHandle)
-                        } finally {
-                            EngineBridge.nativeStreamFree(streamHandle)
-                        }
-                    }
-                } finally {
-                    if (admitted) PlaybackAdmission.npu.leave()
-                }
                 measurement.finish(cancelled || generation.get() != myGen, underruns)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
                 try {

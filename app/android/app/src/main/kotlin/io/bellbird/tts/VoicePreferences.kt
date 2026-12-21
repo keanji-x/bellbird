@@ -239,7 +239,13 @@ object VoicePreferences {
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
         val items = try {
-            SimpleJsonParser(raw).parseArrayOfObjects()
+            StrictJsonParser(
+                raw,
+                allowDuplicateKeys = true,
+                maxDepth = 32,
+                overflowIntToDouble = true,
+                countContainerDepthOnly = true,
+            ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyList()
         }
@@ -318,221 +324,13 @@ object VoicePreferences {
     }
 
     internal fun parseJsonObject(src: String): Map<String, Any?> =
-        SimpleJsonParser(src).parseRootObject()
-
-    private class SimpleJsonParser(private val src: String) {
-        private var pos = 0
-        private var depth = 0
-
-        fun parseRootObject(): Map<String, Any?> {
-            skipWs()
-            val obj = parseObject()
-            skipWs()
-            if (pos != src.length) throw IllegalArgumentException("trailing garbage")
-            return obj
-        }
-
-        fun parseArrayOfObjects(): List<Map<String, Any?>> {
-            skipWs()
-            expect('[')
-            skipWs()
-            val out = mutableListOf<Map<String, Any?>>()
-            if (peek() == ']') {
-                pos++
-                skipWs()
-                if (pos != src.length) throw IllegalArgumentException("trailing garbage")
-                return out
-            }
-            while (true) {
-                skipWs()
-                val elem = parseValue()
-                @Suppress("UNCHECKED_CAST")
-                if (elem is Map<*, *>) {
-                    out.add(elem as Map<String, Any?>)
-                }
-                skipWs()
-                when (peek()) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        break
-                    }
-                    else -> throw IllegalArgumentException("expected ',' or ']'")
-                }
-            }
-            skipWs()
-            if (pos != src.length) throw IllegalArgumentException("trailing garbage")
-            return out
-        }
-
-        private fun parseValue(): Any? {
-            skipWs()
-            return when (peek()) {
-                '"' -> parseString()
-                '{' -> parseObject()
-                '[' -> parseArray()
-                't' -> {
-                    expectLiteral("true")
-                    true
-                }
-                'f' -> {
-                    expectLiteral("false")
-                    false
-                }
-                'n' -> {
-                    expectLiteral("null")
-                    null
-                }
-                '-', in '0'..'9' -> parseNumber()
-                else -> throw IllegalArgumentException("unexpected char at $pos")
-            }
-        }
-
-        private fun parseObject(): Map<String, Any?> {
-            if (++depth > 32) throw IllegalArgumentException("json nesting too deep")
-            try {
-                expect('{')
-                skipWs()
-                val map = LinkedHashMap<String, Any?>()
-                if (peek() == '}') {
-                    pos++
-                    return map
-                }
-                while (true) {
-                    skipWs()
-                    val key = parseString()
-                    skipWs()
-                    expect(':')
-                    val value = parseValue()
-                    map[key] = value
-                    skipWs()
-                    when (peek()) {
-                        ',' -> pos++
-                        '}' -> {
-                            pos++
-                            return map
-                        }
-                        else -> throw IllegalArgumentException("expected ',' or '}'")
-                    }
-                }
-            } finally {
-                depth--
-            }
-        }
-
-        private fun parseArray(): List<Any?> {
-            if (++depth > 32) throw IllegalArgumentException("json nesting too deep")
-            try {
-                expect('[')
-                skipWs()
-                val list = mutableListOf<Any?>()
-                if (peek() == ']') {
-                    pos++
-                    return list
-                }
-                while (true) {
-                    list.add(parseValue())
-                    skipWs()
-                    when (peek()) {
-                        ',' -> pos++
-                        ']' -> {
-                            pos++
-                            return list
-                        }
-                        else -> throw IllegalArgumentException("expected ',' or ']'")
-                    }
-                }
-            } finally {
-                depth--
-            }
-        }
-
-        private fun parseString(): String {
-            expect('"')
-            val sb = StringBuilder()
-            while (pos < src.length) {
-                val ch = src[pos++]
-                if (ch == '"') return sb.toString()
-                if (ch == '\\') {
-                    if (pos >= src.length) throw IllegalArgumentException("unterminated escape")
-                    when (val esc = src[pos++]) {
-                        '"' -> sb.append('"')
-                        '\\' -> sb.append('\\')
-                        '/' -> sb.append('/')
-                        'b' -> sb.append('\b')
-                        'f' -> sb.append('\u000C')
-                        'n' -> sb.append('\n')
-                        'r' -> sb.append('\r')
-                        't' -> sb.append('\t')
-                        'u' -> {
-                            if (pos + 4 > src.length) throw IllegalArgumentException("bad unicode escape")
-                            val hex = src.substring(pos, pos + 4)
-                            sb.append(hex.toInt(16).toChar())
-                            pos += 4
-                        }
-                        else -> throw IllegalArgumentException("invalid escape \\$esc")
-                    }
-                } else {
-                    if (ch.code < 0x20) throw IllegalArgumentException("unescaped control char")
-                    sb.append(ch)
-                }
-            }
-            throw IllegalArgumentException("unterminated string")
-        }
-
-        private fun parseNumber(): String {
-            val start = pos
-            if (peek() == '-') pos++
-            var digits = 0
-            while (pos < src.length && src[pos] in '0'..'9') {
-                pos++
-                digits++
-            }
-            if (digits == 0) throw IllegalArgumentException("invalid number")
-            if (peek() == '.') {
-                pos++
-                var fracDigits = 0
-                while (pos < src.length && src[pos] in '0'..'9') {
-                    pos++
-                    fracDigits++
-                }
-                if (fracDigits == 0) throw IllegalArgumentException("invalid fraction")
-            }
-            if (peek() == 'e' || peek() == 'E') {
-                pos++
-                if (peek() == '+' || peek() == '-') pos++
-                var expDigits = 0
-                while (pos < src.length && src[pos] in '0'..'9') {
-                    pos++
-                    expDigits++
-                }
-                if (expDigits == 0) throw IllegalArgumentException("invalid exponent")
-            }
-            return src.substring(start, pos)
-        }
-
-        private fun expect(expected: Char) {
-            if (pos >= src.length || src[pos] != expected) {
-                throw IllegalArgumentException("expected '$expected' at $pos")
-            }
-            pos++
-        }
-
-        private fun expectLiteral(literal: String) {
-            if (!src.startsWith(literal, pos)) {
-                throw IllegalArgumentException("expected '$literal' at $pos")
-            }
-            pos += literal.length
-        }
-
-        private fun peek(): Char = if (pos < src.length) src[pos] else '\u0000'
-
-        private fun skipWs() {
-            while (pos < src.length && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) {
-                pos++
-            }
-        }
-    }
+        StrictJsonParser(
+            src,
+            allowDuplicateKeys = true,
+            maxDepth = 32,
+            overflowIntToDouble = true,
+            countContainerDepthOnly = true,
+        ).parseRootObject()
 
     private fun getCustomStylePresetsLocked(context: Context): List<StylePresetEntry> =
         parseCustomStylePresetsJson(prefs(context).getString(KEY_CUSTOM_STYLE_PRESETS_JSON, null))
@@ -819,7 +617,7 @@ object VoicePreferences {
             is Int -> raw.toLong().takeIf { it >= 0L }
             is Number -> {
                 val d = raw.toDouble()
-                if (d.isFinite() && d >= 0.0 && d <= Long.MAX_VALUE.toDouble() && d % 1.0 == 0.0) {
+                if (d.isFinite() && d >= 0.0 && d < Long.MAX_VALUE.toDouble() && d % 1.0 == 0.0) {
                     d.toLong()
                 } else {
                     null
@@ -902,7 +700,13 @@ object VoicePreferences {
     internal fun decodeBenchmarkRecordsJson(raw: String?): Map<String, Map<String, Any?>> {
         if (raw.isNullOrBlank()) return emptyMap()
         val items = try {
-            SimpleJsonParser(raw).parseArrayOfObjects()
+            StrictJsonParser(
+                raw,
+                allowDuplicateKeys = true,
+                maxDepth = 32,
+                overflowIntToDouble = true,
+                countContainerDepthOnly = true,
+            ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyMap()
         }

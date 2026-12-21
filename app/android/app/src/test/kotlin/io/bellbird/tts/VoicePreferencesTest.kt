@@ -3,6 +3,7 @@ package io.bellbird.tts
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -346,5 +347,89 @@ class VoicePreferencesTest {
         VoicePreferences.saveLastUiAppearance(prefs, "   ", "")
         assertNull(VoicePreferences.getLastUiPalette(prefs))
         assertNull(VoicePreferences.getLastUiTitle(prefs))
+    }
+
+    @Test
+    fun legacyPreferencesJson_toleratesOverflowIntsAndDepthUpTo32WhileStrictDefaultRejectsThem() {
+        val deepNested = "{\"x\":".repeat(20) + "1" + "}".repeat(20)
+        val mixedBenchmarks = """
+            [
+              {"modelName":"bad_overflow","modelSourceKey":"private_files","rtf":1.0,"testedAtMs":99999999999999999999999999999,"extra":$deepNested},
+              {"modelName":"good_model.qtts","modelSourceKey":"private_files","rtf":0.75,"testedAtMs":123456}
+            ]
+        """.trimIndent()
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(mixedBenchmarks)
+        assertEquals(1, decoded.size)
+        val good = decoded["private_files:good_model.qtts"]
+        assertNotNull(good)
+        assertEquals(123456L, good?.get("testedAtMs"))
+
+        // Strict defaults MUST reject both oversized integers (> Long.MAX_VALUE) and depth > 16.
+        var rejectedOverflow = false
+        try {
+            StrictJsonParser("""{"n":99999999999999999999999999999}""").parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedOverflow = true
+        }
+        assertTrue("StrictJsonParser default must reject integer overflow", rejectedOverflow)
+
+        var rejectedDepth = false
+        try {
+            StrictJsonParser(deepNested).parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedDepth = true
+        }
+        assertTrue("StrictJsonParser default must reject nesting deeper than 16", rejectedDepth)
+    }
+
+    @Test
+    fun benchmarkRecords_rejects2Pow63AndPreservesExactLongMaxAndDepth32ContainerCompat() {
+        val exactMax = Long.MAX_VALUE.toString() // 9223372036854775807
+        val twoPow63 = "9223372036854775808" // 2^63 (equals Long.MAX_VALUE.toDouble() in IEEE-754)
+        // Root array wrapper does not consume depth in legacy compat mode:
+        // 1 (record obj) + 31 nested objects = 32 containers + trailing scalar `1`.
+        val nested31WithScalar = "{\"x\":".repeat(31) + "1" + "}".repeat(31)
+        val json = """
+            [
+              {"modelName":"overflow_2p63.qtts","modelSourceKey":"private_files","rtf":1.0,"testedAtMs":$twoPow63},
+              {"modelName":"exact_max.qtts","modelSourceKey":"private_files","rtf":0.9,"testedAtMs":$exactMax,"extra":$nested31WithScalar}
+            ]
+        """.trimIndent()
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(json)
+        assertEquals(1, decoded.size)
+        assertNull(decoded["private_files:overflow_2p63.qtts"])
+        val exact = decoded["private_files:exact_max.qtts"]
+        assertNotNull(exact)
+        assertEquals(Long.MAX_VALUE, exact?.get("testedAtMs"))
+
+        // 33 nested containers (1 record obj + 32 nested objects) must be rejected in compat mode.
+        val nested32WithScalar = "{\"x\":".repeat(32) + "1" + "}".repeat(32)
+        val tooDeep = """[{"modelName":"too_deep.qtts","modelSourceKey":"private_files","rtf":0.9,"testedAtMs":1,"extra":$nested32WithScalar}]"""
+        assertTrue(VoicePreferences.decodeBenchmarkRecordsJson(tooDeep).isEmpty())
+    }
+
+    @Test
+    fun strictJsonParserDefaultDepthMatchesBbpackPyExactly() {
+        // 8 nested empty objects under root: root=0 -> ... -> innermost empty {}=16 (allowed).
+        val depth16Empty = "{\"a\":".repeat(8) + "{}" + "}".repeat(8)
+        StrictJsonParser(depth16Empty).parseRootObject()
+
+        // 8 nested objects with a scalar inside the innermost object: val_depth=17 > 16 (rejected).
+        var rejectedScalar17 = false
+        try {
+            StrictJsonParser("{\"a\":".repeat(8) + "{\"b\":1}" + "}".repeat(8)).parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedScalar17 = true
+        }
+        assertTrue("8 nested objects containing scalar (val_depth=17) must be rejected", rejectedScalar17)
+
+        // 9 nested empty objects under root: innermost empty {}=18 > 16 (rejected).
+        var rejectedDepth18 = false
+        try {
+            StrictJsonParser("{\"a\":".repeat(9) + "{}" + "}".repeat(9)).parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedDepth18 = true
+        }
+        assertTrue("9 nested empty objects (depth=18) must be rejected", rejectedDepth18)
     }
 }

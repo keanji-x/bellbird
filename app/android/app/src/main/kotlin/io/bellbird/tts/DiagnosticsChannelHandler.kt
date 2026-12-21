@@ -71,19 +71,6 @@ internal class DiagnosticsChannelHandler(
         private val selfCheckGate = SelfCheckGate()
     }
 
-    private class PendingReply(
-        private val result: MethodChannel.Result,
-        val cancelPayload: Any?,
-    ) {
-        private val replied = AtomicBoolean(false)
-
-        fun complete(payload: Any?): Boolean {
-            if (!replied.compareAndSet(false, true)) return false
-            runCatching { result.success(payload) }
-            return true
-        }
-    }
-
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingExportRef = AtomicReference<PendingReply?>(null)
     private var selfCheckId = 0L

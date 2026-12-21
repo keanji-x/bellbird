@@ -1066,6 +1066,23 @@ class AccelAssetStagingTest {
                 "duplicate subgraph key must be rejected",
                 resolveAccelContentStampAndDigests(assets, { dupSubgraphManifest }, fallbackStamp = "6:600").hasInvalidManifest,
             )
+            val overflowIntManifest = (
+                "{\"schema_version\":1,\"runtime_abi\":99999999999999999999999999999," +
+                    "\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$goodSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            assertTrue(
+                "oversized integer in manifest must be rejected",
+                resolveAccelContentStampAndDigests(assets, { overflowIntManifest }, fallbackStamp = "7:700").hasInvalidManifest,
+            )
+            val deepNested = "{\"x\":".repeat(20) + "1" + "}".repeat(20)
+            val deepManifest = (
+                "{\"schema_version\":1,\"backend_id\":\"qnn\",\"meta\":$deepNested," +
+                    "\"files\":{\"g.onnx\":\"$goodSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            assertTrue(
+                "nesting deeper than 16 in manifest must be rejected",
+                resolveAccelContentStampAndDigests(assets, { deepManifest }, fallbackStamp = "8:800").hasInvalidManifest,
+            )
         } finally {
             cache.deleteRecursively()
         }

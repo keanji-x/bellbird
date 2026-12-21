@@ -193,7 +193,7 @@ internal fun parseModelCatalogJson(raw: String): ParsedModelCatalog? {
     if (raw.isEmpty() || raw.length > MAX_CATALOG_JSON_BYTES) return null
     if (raw.toByteArray(StandardCharsets.UTF_8).size > MAX_CATALOG_JSON_BYTES) return null
     val root = try {
-        StrictManifestJsonParser(raw).parseRootObject()
+        StrictJsonParser(raw).parseRootObject()
     } catch (_: Exception) {
         return null
     }

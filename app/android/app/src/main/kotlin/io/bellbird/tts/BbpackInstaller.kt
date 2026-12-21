@@ -497,7 +497,7 @@ internal object BbpackInstaller {
             return null
         }
         val root = try {
-            StrictManifestJsonParser(text).parseRootObject()
+            StrictJsonParser(text).parseRootObject()
         } catch (_: Exception) {
             return null
         }
