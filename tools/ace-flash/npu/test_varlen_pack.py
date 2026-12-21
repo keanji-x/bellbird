@@ -24,6 +24,7 @@ import build_fast_bundle as bfb  # noqa: E402
 import condition as cond  # noqa: E402
 import pack_ace_qtts as paq  # noqa: E402
 from qtts_packer.format import QuantDType, inspect_qtts_container  # noqa: E402
+from qtts_packer.quant import quantize_q8_0_g32  # noqa: E402
 from tower import PREFIX, Graph  # noqa: E402
 
 
@@ -449,3 +450,68 @@ def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.Capt
     verified = bbpack.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
     assert verified["ok"] is True and verified["signatureVerified"] is True
     assert verified["modelFp"] == fp.hex()
+
+
+def test_quantize_q8_0_g32_chunked_matches_full_and_rejects_bad():
+    """Chunked Q8_0_G32 (non-divisible row_chunk and row_slice) is byte-identical and checks finiteness/shapes."""
+    rng = np.random.default_rng(314)
+    arr = rng.normal(scale=1.5, size=(13, 64)).astype(np.float32)
+    arr[0, :32] = 0.0  # zero group edge case
+    ref_full = quantize_q8_0_g32(arr, group_size=32)
+    assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "full", row_chunk=5) == ref_full
+    assert paq._quantize_q8_0_g32_chunked(_FakeTensor(arr), (13, 64), "fake", row_chunk=5) == ref_full
+
+    ref_slice = quantize_q8_0_g32(arr[2:11], group_size=32)
+    assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "slice", row_slice=(2, 11), row_chunk=5) == ref_slice
+    assert paq._quantize_q8_0_g32_chunked(_FakeTensor(arr), (13, 64), "slice_t", row_slice=(2, 11), row_chunk=5) == ref_slice
+
+    bad_arr = arr.copy()
+    bad_arr[8, 17] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        paq._quantize_q8_0_g32_chunked(bad_arr, (13, 64), "bad_nan", row_chunk=5)
+    with pytest.raises(ValueError, match="expected shape"):
+        paq._quantize_q8_0_g32_chunked(arr, (14, 64), "bad_shape", row_chunk=5)
+    with pytest.raises(ValueError, match="K%32"):
+        paq._quantize_q8_0_g32_chunked(arr[:, :60], (13, 60), "bad_k", row_chunk=5)
+    with pytest.raises(ValueError, match="out of bounds"):
+        paq._quantize_q8_0_g32_chunked(arr, (13, 64), "bad_slice", row_slice=(2, 14), row_chunk=5)
+
+    # Unused tail rows (e.g. loop/initial_state[capacity:]) must still be checked in bounded chunks.
+    tail_bad = np.zeros((13, 64), dtype=np.float32)
+    tail_bad[11, 0] = np.nan
+    paq._validate_finite_rows(tail_bad, 0, 5, "loop/initial_state", row_chunk=4)
+    with pytest.raises(ValueError, match="Non-finite"):
+        paq._validate_finite_rows(tail_bad, 5, 13, "loop/initial_state", row_chunk=4)
+
+
+def test_pack_ace_gguf_rejects_nan_in_unused_loop_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """pack_ace_gguf_to_qtts rejects a BF16 NaN in loop/initial_state at row >= capacity."""
+    import gguf as gguf_mod
+
+    cap = 2048
+    loop_f32 = np.zeros((cap + 2, 2048), dtype=np.float32)
+    loop_f32[cap, 0] = np.nan
+    loop_bf16 = gguf_mod.quants.quantize(loop_f32, gguf_mod.GGMLQuantizationType.BF16)
+
+    class _StubTensor:
+        def __init__(self, data, ttype, shape):
+            self.data, self.tensor_type, self.shape = data, ttype, shape
+
+    t_map = {
+        "dit/prompt_encoder.embed_tokens.weight": _StubTensor(np.zeros((1, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (1024, paq.TEXT_VOCAB_ROWS)),
+        "dit/lyrics_encoder.embed_tokens.weight": _StubTensor(np.zeros((1, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (1024, paq.TEXT_VOCAB_ROWS)),
+        "lm/model.language_model.embed_tokens.weight": _StubTensor(np.zeros((paq.LM_TOTAL_ROWS, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (2048, paq.LM_TOTAL_ROWS)),
+        "lm/model.language_model.norm.weight": _StubTensor(np.zeros((2048,), np.float32), gguf_mod.GGMLQuantizationType.F32, (2048,)),
+        "loop/initial_state": _StubTensor(loop_bf16, gguf_mod.GGMLQuantizationType.BF16, (2048, cap + 2)),
+    }
+
+    class _StubReader:
+        def __init__(self, _path):
+            self.fields = {"audiocpp.tensor_names": type("F", (), {"contents": lambda _s: list(t_map)})()}
+            self.tensors = list(t_map.values())
+
+    monkeypatch.setattr(paq, "extract_embedded_tokenizer", lambda _p: json.dumps({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": ["a a"]}}).encode())
+    monkeypatch.setattr(paq, "WeightsOnly", _StubReader)
+    monkeypatch.setattr(paq, "_quantize_q8_0_g32_chunked", lambda *a, **k: b"")
+    with pytest.raises(ValueError, match="Non-finite.*loop/initial_state"):
+        paq.pack_ace_gguf_to_qtts(tmp_path / "unused.gguf", tmp_path / "out.qtts", capacity=cap)
