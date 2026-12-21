@@ -1,0 +1,557 @@
+//! `Flash`-backed [`DsparkBackend`] and end-to-end lossless DSpark v8 Music LM runner.
+
+use voice_contract::{CancelToken, TtsError};
+
+use crate::{
+    assets::AceAssets,
+    config::{AceConfig, LM_VOCAB, LM_WIDTH},
+    dspark::{
+        dspark_draft_ctrl, generate_dspark_in_memory_with_override, rollback_gdn_state,
+        roundtrip_f16_vec, DsparkBackend, DsparkResult, MarkovHead, VerifyOutput,
+        VerifySingleOutput, DSPARK_BLOCK_SIZE, DSPARK_GDN_HEAD_DIM, DSPARK_GDN_LAYERS_PER_SHARD,
+        DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD,
+    },
+    invalid,
+    music::{self, control_rows_direct, ortho_inject_cpu, rms_norm_dot_pair, SampleParams},
+    Flash, RecurrentExtArgs,
+};
+
+pub const DSPARK_SHARD_IDS: [&str; 9] = [
+    "music0", "music1", "music2", "music3", "music4", "music5", "write", "head_raw", "dspark_draft",
+];
+pub const DSPARK_NUM_TAPS: usize = 5;
+pub const DSPARK_TAP_TOTAL_DIM: usize = DSPARK_NUM_TAPS * LM_WIDTH;
+const GDN_SHARD_ELEMS: usize = DSPARK_GDN_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
+const TRACE_SHARD_ELEMS: usize = DSPARK_TRACE_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
+const LM_SHARDS: [&str; 6] = ["music0", "music1", "music2", "music3", "music4", "music5"];
+
+type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool);
+
+fn last_music3_step(visits: &[(usize, u8)]) -> Result<usize, TtsError> {
+    visits
+        .iter()
+        .rposition(|&(shard_idx, _)| shard_idx == 3)
+        .ok_or_else(|| invalid("visit schedule missing music3 shard"))
+}
+
+/// Map `(shard_idx, step_idx)` to the DSpark tap slot `0..5`.
+///
+/// Exact mapping from `tools/ace-flash/npu/cache_graph.py`:
+/// - tap 0: `music0` visit 0 `tap_out`
+/// - tap 1: `music1` visit 0 `tap_out`
+/// - tap 2: `music3` LAST visit `hidden_out` (step 3 for depth=1, step 5 for depth=2)
+/// - tap 3: `music4` visit 0 `tap_out`
+/// - tap 4: `music5` visit 0 `tap_out`
+#[inline]
+fn tap_slot(shard_idx: usize, step_idx: usize, last_m3: usize) -> Option<(usize, bool)> {
+    match shard_idx {
+        0 if step_idx == 0 => Some((0, true)),
+        1 if step_idx == 1 => Some((1, true)),
+        3 if step_idx == last_m3 => Some((2, false)),
+        4 => Some((3, true)),
+        5 => Some((4, true)),
+        _ => None,
+    }
+}
+
+fn copy_tap_rows(taps: &mut [f32], src: &[f32], slot: usize, n: usize) {
+    let dst_off = slot * LM_WIDTH;
+    for r in 0..n {
+        let dst_start = r * DSPARK_TAP_TOTAL_DIM + dst_off;
+        taps[dst_start..dst_start + LM_WIDTH].copy_from_slice(&src[r * LM_WIDTH..(r + 1) * LM_WIDTH]);
+    }
+}
+
+/// Exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-6`, matching `music::rms_norm_dot_pair`).
+pub fn rms_norm_rows(src: &[f32], weight: &[f32], dst: &mut [f32]) -> Result<(), TtsError> {
+    let w = weight.len();
+    if w == 0 || !src.len().is_multiple_of(w) || dst.len() != src.len() {
+        return Err(invalid("rms_norm_rows dimension mismatch"));
+    }
+    for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
+        let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
+        for i in 0..w {
+            y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+        }
+    }
+    Ok(())
+}
+
+fn fill_loop_initial(assets: &AceAssets, pos: usize, dst: &mut [f32]) -> Result<(), TtsError> {
+    for (r, row) in dst.as_chunks_mut::<LM_WIDTH>().0.iter_mut().enumerate() {
+        assets.loop_initial_row(pos + r, row)?;
+    }
+    Ok(())
+}
+
+fn run_write(model: &Flash, hidden: &[f32], n: usize, cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+    let span = n * LM_WIDTH;
+    if n == 1 || model.supports_input_len("write", span) {
+        let out = model.run("write", hidden, cancel)?;
+        if out.len() != span {
+            return Err(invalid(format!("write output len {} != expected {span}", out.len())));
+        }
+        Ok(out)
+    } else {
+        let mut out = vec![0.0f32; span];
+        for r in 0..n {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let row = model.run("write", &hidden[r * LM_WIDTH..(r + 1) * LM_WIDTH], cancel)?;
+            if row.len() != LM_WIDTH {
+                return Err(invalid(format!("write output len {} != expected {LM_WIDTH}", row.len())));
+            }
+            out[r * LM_WIDTH..(r + 1) * LM_WIDTH].copy_from_slice(&row);
+        }
+        Ok(out)
+    }
+}
+
+/// [`DsparkBackend`] wired over an activated [`Flash`] DSpark shard group.
+pub struct FlashDsparkBackend<'a> {
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    ctrl_w: usize,
+    visits: Vec<(usize, u8)>,
+    last_m3: usize,
+    emb_eos: Vec<f32>,
+    emb_im_end: Vec<f32>,
+    mask_emb: Vec<f32>,
+    hidden_buf: Vec<f32>,
+    next_buf: Vec<f32>,
+    tap_buf: Vec<f32>,
+    norm_buf: Vec<f32>,
+    draft_in: Vec<f32>,
+    draft_out: Vec<f32>,
+}
+
+impl<'a> FlashDsparkBackend<'a> {
+    pub fn new(
+        model: &'a Flash,
+        assets: &'a AceAssets,
+        cfg: &'a AceConfig,
+    ) -> Result<Self, TtsError> {
+        model.verify_bound_assets(cfg, assets)?;
+        let ds = cfg.dspark.as_ref().ok_or_else(|| invalid("AceConfig missing dspark metadata"))?;
+        ds.validate(cfg.capacity)?;
+        let ctrl_w = cfg.ctrl_width()?;
+        let visits = music::visit_schedule(cfg.loop_depth)?;
+        let last_m3 = last_music3_step(&visits)?;
+        for &(shard_idx, _) in &visits {
+            let id = LM_SHARDS[shard_idx];
+            model.verify_recurrent_shard(id, cfg.capacity, LM_WIDTH, ctrl_w)?;
+            let vi = model
+                .recurrent_verify_info(id)?
+                .ok_or_else(|| invalid(format!("{id}: missing .v8 verify sibling for DSpark")))?;
+            if vi.verify_n != DSPARK_BLOCK_SIZE
+                || vi.gdn_shape != (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_GDN_HEAD_DIM)
+                || vi.trace_shape != Some((DSPARK_TRACE_ROWS_PER_SHARD, DSPARK_GDN_HEAD_DIM))
+            {
+                return Err(invalid(format!("{id}: incompatible .v8 verify metadata: {vi:?}")));
+            }
+            if matches!(shard_idx, 0 | 1 | 4 | 5) && vi.tap_cols != Some(LM_WIDTH) {
+                return Err(invalid(format!("{id}: missing tap_out [8, {LM_WIDTH}]")));
+            }
+        }
+        if !model.supports_input_len("head_raw", LM_WIDTH)
+            || !model.supports_input_len("head_raw", DSPARK_BLOCK_SIZE * LM_WIDTH)
+        {
+            return Err(invalid("head_raw must support both n=1 and n=8 inputs"));
+        }
+        if !model.supports_input_len("write", LM_WIDTH) {
+            return Err(invalid("write must support n=1 input"));
+        }
+        let (emb_eos, emb_im_end) = assets.eos_embeddings()?;
+        let mut mask_emb = vec![0.0f32; LM_WIDTH];
+        assets.lm_music_embed_row(0, &mut mask_emb)?;
+        let b = DSPARK_BLOCK_SIZE;
+        Ok(Self {
+            model,
+            assets,
+            cfg,
+            ctrl_w,
+            visits,
+            last_m3,
+            emb_eos,
+            emb_im_end,
+            mask_emb,
+            hidden_buf: vec![0.0f32; b * LM_WIDTH],
+            next_buf: vec![0.0f32; b * LM_WIDTH],
+            tap_buf: vec![0.0f32; b * LM_WIDTH],
+            norm_buf: vec![0.0f32; b * LM_WIDTH],
+            draft_in: vec![0.0f32; b * LM_WIDTH],
+            draft_out: vec![0.0f32; b * LM_WIDTH],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_visits(
+        &mut self,
+        pos: usize,
+        n: usize,
+        gdn_overrides: &[Option<&[f32]>],
+        mut taps_out: Option<&mut [f32]>,
+        mut gdn_outs: Option<&mut [Vec<f32>]>,
+        mut gdn_traces: Option<&mut [Vec<f32>]>,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if gdn_overrides.len() != self.visits.len() {
+            return Err(invalid("gdn_overrides count != visit schedule len"));
+        }
+        let ctrl = control_rows_direct(pos, n, self.cfg.capacity, self.ctrl_w)?;
+        let span = n * LM_WIDTH;
+        let decay = self.assets.loop_decay();
+        let mut write_buf = Vec::new();
+        for (step_idx, &(shard_idx, slot_id)) in self.visits.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            if shard_idx == 2 {
+                if step_idx == 2 {
+                    write_buf = run_write(self.model, &self.hidden_buf[..span], n, cancel)?;
+                    fill_loop_initial(self.assets, pos, &mut self.hidden_buf[..span])?;
+                }
+                ortho_inject_cpu(&mut self.hidden_buf[..span], &write_buf, decay, n);
+            }
+            let ts = if taps_out.is_some() { tap_slot(shard_idx, step_idx, self.last_m3) } else { None };
+            let ext = RecurrentExtArgs {
+                gdn_override: gdn_overrides[step_idx],
+                tap_out: if matches!(ts, Some((_, true))) { Some(&mut self.tap_buf[..span]) } else { None },
+                gdn_trace_out: gdn_traces.as_deref_mut().map(|v| v[step_idx].as_mut_slice()),
+                gdn_out: gdn_outs.as_deref_mut().map(|v| v[step_idx].as_mut_slice()),
+            };
+            self.model.run_recurrent_slot_ext(
+                LM_SHARDS[shard_idx],
+                &self.hidden_buf[..span],
+                &ctrl,
+                n,
+                slot_id,
+                pos,
+                &mut self.next_buf[..span],
+                ext,
+                cancel,
+            )?;
+            std::mem::swap(&mut self.hidden_buf, &mut self.next_buf);
+            if let (Some(taps), Some((slot, from_tap))) = (taps_out.as_deref_mut(), ts) {
+                let src = if from_tap { &self.tap_buf[..span] } else { &self.hidden_buf[..span] };
+                copy_tap_rows(taps, src, slot, n);
+            }
+        }
+        Ok(())
+    }
+
+    fn prefill_prefix(&mut self, prefix_emb: &[f32], prefix_len: usize, cancel: &CancelToken) -> Result<PrefillState, TtsError> {
+        let b = DSPARK_BLOCK_SIZE;
+        let padded = prefix_len.div_ceil(b) * b;
+        if padded > self.cfg.capacity {
+            return Err(invalid(format!("DSpark padded prefix ({padded}) > capacity ({})", self.cfg.capacity)));
+        }
+        let n_visits = self.visits.len();
+        let mut prev_gdn = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
+        let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
+        let mut gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
+        let mut taps = vec![0.0f32; b * DSPARK_TAP_TOTAL_DIM];
+        let mut last_hidden = vec![0.0f32; LM_WIDTH];
+        let mut initial_has_override = false;
+        let no_ov = vec![None; n_visits];
+
+        for pos in (0..prefix_len).step_by(b) {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let keep = (prefix_len - pos).min(b);
+            self.hidden_buf.fill(0.0);
+            self.hidden_buf[..keep * LM_WIDTH].copy_from_slice(&prefix_emb[pos * LM_WIDTH..(pos + keep) * LM_WIDTH]);
+            let is_partial = keep < b;
+            let tr_opt = if is_partial { Some(gdn_traces.as_mut_slice()) } else { None };
+            self.run_visits(pos, b, &no_ov, Some(&mut taps), Some(&mut gdn_outs), tr_opt, cancel)?;
+            last_hidden.copy_from_slice(&self.hidden_buf[(keep - 1) * LM_WIDTH..keep * LM_WIDTH]);
+            self.model.append_kv_pair_rows("dspark_draft", 0, pos, &taps[..keep * DSPARK_TAP_TOTAL_DIM], keep, cancel)?;
+            if is_partial {
+                let mut scratch = vec![0.0f32; GDN_SHARD_ELEMS];
+                for vi in 0..n_visits {
+                    rollback_gdn_state(&prev_gdn[vi], &gdn_traces[vi], keep, DSPARK_GDN_LAYERS_PER_SHARD, &mut scratch)?;
+                    roundtrip_f16_vec(&mut scratch)?;
+                    std::mem::swap(&mut prev_gdn[vi], &mut scratch);
+                }
+                initial_has_override = true;
+            } else {
+                for vi in 0..n_visits {
+                    prev_gdn[vi].copy_from_slice(&gdn_outs[vi]);
+                    roundtrip_f16_vec(&mut prev_gdn[vi])?;
+                }
+            }
+        }
+        Ok((last_hidden, prev_gdn, initial_has_override))
+    }
+}
+
+impl DsparkBackend for FlashDsparkBackend<'_> {
+    fn block_size(&self) -> usize { DSPARK_BLOCK_SIZE }
+    fn vocab_size(&self) -> usize { LM_VOCAB }
+    fn capacity(&self) -> usize { self.cfg.capacity }
+    fn gdn_layers_per_shard(&self) -> usize { DSPARK_GDN_LAYERS_PER_SHARD }
+    fn num_visits(&self) -> usize { self.visits.len() }
+
+    fn draft_logits(&mut self, pos: usize, anchor_tok: usize, cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+        let b = DSPARK_BLOCK_SIZE;
+        self.assets.lm_music_embed_row(anchor_tok, &mut self.draft_in[..LM_WIDTH])?;
+        for r in 1..b {
+            self.draft_in[r * LM_WIDTH..(r + 1) * LM_WIDTH].copy_from_slice(&self.mask_emb);
+        }
+        let ctrl = dspark_draft_ctrl(pos, self.cfg.capacity, b)?;
+        self.model.run_kv_pair_draft("dspark_draft", &self.draft_in, &ctrl, 0, pos, &mut self.draft_out, cancel)?;
+        let logits = self.model.run("head_raw", &self.draft_out, cancel)?;
+        if logits.len() != b * LM_VOCAB {
+            return Err(invalid(format!("dspark draft head_raw len {} != {}", logits.len(), b * LM_VOCAB)));
+        }
+        Ok(logits)
+    }
+
+    fn verify_block(&mut self, pos: usize, tokens: &[usize], gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifyOutput, TtsError> {
+        let b = DSPARK_BLOCK_SIZE;
+        if tokens.len() != b {
+            return Err(invalid(format!("verify_block expected {b} tokens, got {}", tokens.len())));
+        }
+        for (r, &tok) in tokens.iter().enumerate() {
+            self.assets.lm_music_embed_row(tok, &mut self.hidden_buf[r * LM_WIDTH..(r + 1) * LM_WIDTH])?;
+        }
+        let n_visits = self.visits.len();
+        let mut taps = vec![0.0f32; b * DSPARK_TAP_TOTAL_DIM];
+        let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
+        let mut gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
+        self.run_visits(pos, b, gdn_overrides, Some(&mut taps), Some(&mut gdn_outs), Some(&mut gdn_traces), cancel)?;
+        let norm_w = self.assets.lm_norm_weight();
+        rms_norm_rows(&self.hidden_buf, norm_w, &mut self.norm_buf)?;
+        let logits = self.model.run("head_raw", &self.norm_buf, cancel)?;
+        if logits.len() != b * LM_VOCAB {
+            return Err(invalid(format!("verify_block head_raw len {} != {}", logits.len(), b * LM_VOCAB)));
+        }
+        let eos_logits = self.hidden_buf.as_chunks::<LM_WIDTH>().0.iter()
+            .map(|row| rms_norm_dot_pair(row, norm_w, &self.emb_eos, &self.emb_im_end))
+            .collect();
+        Ok(VerifyOutput { logits, eos_logits, taps, gdn_outs, gdn_traces })
+    }
+
+    fn verify_single(&mut self, pos: usize, token: usize, gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+        self.assets.lm_music_embed_row(token, &mut self.hidden_buf[..LM_WIDTH])?;
+        let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; self.visits.len()];
+        self.run_visits(pos, 1, gdn_overrides, None, Some(&mut gdn_outs), None, cancel)?;
+        let norm_w = self.assets.lm_norm_weight();
+        rms_norm_rows(&self.hidden_buf[..LM_WIDTH], norm_w, &mut self.norm_buf[..LM_WIDTH])?;
+        let logits = self.model.run("head_raw", &self.norm_buf[..LM_WIDTH], cancel)?;
+        if logits.len() != LM_VOCAB {
+            return Err(invalid(format!("verify_single head_raw len {} != {LM_VOCAB}", logits.len())));
+        }
+        let eos_logit = rms_norm_dot_pair(&self.hidden_buf[..LM_WIDTH], norm_w, &self.emb_eos, &self.emb_im_end);
+        Ok(VerifySingleOutput { logits, eos_logit, gdn_outs })
+    }
+
+    fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError> {
+        self.model.append_kv_pair_rows("dspark_draft", 0, pos, taps, m, cancel)
+    }
+}
+
+/// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_dspark_flash(
+    model: &Flash,
+    assets: &AceAssets,
+    cfg: &AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    cancel: &CancelToken,
+) -> Result<DsparkResult, TtsError> {
+    params.validate()?;
+    let prefix_len = lm_prefix_ids.len();
+    if prefix_len == 0 || max_tokens == 0 {
+        return Err(invalid("lm_prefix_ids and max_tokens must be non-empty"));
+    }
+    if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cfg.capacity) {
+        return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({})", cfg.capacity)));
+    }
+    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+    let (last_hidden, prev_gdn, initial_has_override) = backend.prefill_prefix(&prefix_emb, prefix_len, cancel)?;
+
+    let mut normed = vec![0.0f32; LM_WIDTH];
+    rms_norm_rows(&last_hidden, assets.lm_norm_weight(), &mut normed)?;
+    let mut first_logits = model.run("head_raw", &normed, cancel)?;
+    if first_logits.len() != LM_VOCAB {
+        return Err(invalid(format!("initial head_raw len {} != {LM_VOCAB}", first_logits.len())));
+    }
+    if first_logits.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("non-finite initial head_raw logits"));
+    }
+    first_logits.push(f32::NEG_INFINITY);
+    first_logits.push(f32::NEG_INFINITY);
+    let mut rng_seed = seed;
+    let first_token = music::choose(first_logits, &[], &params, &mut rng_seed);
+    if first_token >= LM_VOCAB {
+        return Err(invalid("invalid initial music token"));
+    }
+    generate_dspark_in_memory_with_override(
+        &mut backend, markov, prefix_len, first_token, prev_gdn, initial_has_override,
+        max_tokens, rng_seed, params, on_progress, cancel,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DsparkMeta, DIT_HIDDEN_DIM};
+    use crate::ExpectedRecurrent;
+    use std::sync::{Arc, Mutex};
+    use voice_hal::plugin_abi::{AccelInfo, AccelRunParams, TensorIn, TensorOut};
+    use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, PerfHint};
+
+    const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[derive(Default)]
+    struct TraceState {
+        calls: Vec<(String, u32, usize, bool, bool)>, // (id, seq_pos, h_len, has_gdn_in, has_tap_out)
+        appended: Vec<(usize, Vec<f32>)>,
+        draft_first_vals: Vec<Vec<f32>>,
+        write_lens: Vec<usize>,
+        head_lens: Vec<usize>,
+    }
+
+    struct MockSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, state: Arc<Mutex<TraceState>> }
+    impl CompiledSubgraph for MockSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            let has_gdn_in = ins.iter().any(|i| i.name.to_str() == Ok("gdn_in"));
+            let has_tap = outs.iter().any(|o| o.name.to_str() == Ok("tap_out"));
+            st.calls.push((self.id.clone(), params.seq_pos, ins[0].data.len(), has_gdn_in, has_tap));
+            if self.id == "write" {
+                st.write_lens.push(ins[0].data.len() / LM_WIDTH);
+            } else if self.id == "head_raw" {
+                st.head_lens.push(ins[0].data.len() / LM_WIDTH);
+            } else if self.id == "dspark_draft" && outs.is_empty() {
+                st.appended.push(((params.seq_pos & 0x00FF_FFFF) as usize, ins[0].data.to_vec()));
+                return Ok(());
+            } else if self.id == "dspark_draft" {
+                st.draft_first_vals.push(ins[0].data.as_chunks::<LM_WIDTH>().0.iter().map(|r| r[0]).collect());
+            }
+            for o in outs {
+                o.data.fill(0.0);
+                match o.name.to_str().unwrap_or("") {
+                    "tap_out" => {
+                        let tag = match self.id.as_str() { "music0" => 10.0, "music1" => 20.0, "music4" => 40.0, "music5" => 50.0, _ => 99.0 };
+                        o.data.fill(tag);
+                    }
+                    "hidden_out" if self.id == "music3" => {
+                        let slot = params.seq_pos >> 24;
+                        o.data.fill(30.0 + slot as f32);
+                    }
+                    "y" if self.id == "head_raw" => {
+                        let rows = o.data.len() / LM_VOCAB;
+                        for r in 0..rows { o.data[r * LM_VOCAB + 2] = 10.0; }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct MockBe { health: Arc<AccelBackendHealth>, state: Arc<Mutex<TraceState>> }
+    impl AccelBackend for MockBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info, state: self.state.clone() }))
+        }
+    }
+
+    use std::path::Path;
+
+    fn write_dspark_audits(dir: &Path, cfg: &AceConfig, write_has_v8: bool) {
+        let (cap, cw, dcw) = (cfg.capacity, cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
+        let (gr, tr) = (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
+        for (i, id) in LM_SHARDS.iter().enumerate() {
+            let tap = if matches!(i, 0 | 1 | 4 | 5) { format!(r#","tap_out":[8,{LM_WIDTH}]"#) } else { String::new() };
+            let audit = format!(
+                r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256]{tap},"gdn_trace":[{tr},128]}}}}"#
+            );
+            std::fs::write(dir.join(format!("{id}.audit.json")), audit).unwrap();
+            std::fs::write(dir.join(format!("{id}.v8.ctx.onnx")), b"stub").unwrap();
+        }
+        let w_v8 = if write_has_v8 { format!(r#","v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_WIDTH}]}}"#) } else { String::new() };
+        std::fs::write(dir.join("write.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}{w_v8}}}"#)).unwrap();
+        if write_has_v8 { std::fs::write(dir.join("write.v8.ctx.onnx"), b"stub").unwrap(); }
+        std::fs::write(dir.join("head_raw.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}},"v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_VOCAB}]}}}}"#)).unwrap();
+        std::fs::write(dir.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+        std::fs::write(dir.join("dspark_draft.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{LM_WIDTH}]}},"append_inputs":{{"taps_in":[1,{DSPARK_TAP_TOTAL_DIM}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#)).unwrap();
+        std::fs::write(dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+    }
+
+    #[test]
+    fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw() {
+        for (depth, prefix_len, write_has_v8, expected_tap2) in [
+            (1usize, 11usize, false, 30.0f32), // depth=1, non-mult-of-8 prefix, write n=1 fallback
+            (2usize, 11usize, true, 31.0f32),  // depth=2, non-mult-of-8 prefix, write.v8 n=8
+        ] {
+            let tmp = crate::TempTestDir::new(&format!("dsf_d{depth}"));
+            let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x33; 16]);
+            let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
+            let cfg = AceConfig {
+                target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+                dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: depth, dit_steps: 2, dit_cache: 0,
+                tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+                dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+                dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+                short_dit: None,
+            };
+            write_dspark_audits(&tmp.0, &cfg, write_has_v8);
+            let state = Arc::new(Mutex::new(TraceState::default()));
+            let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+            let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state: state.clone() }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+            flash.activate_npu().unwrap();
+            let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
+            mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
+            mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+            mk_bytes.extend_from_slice(&1u32.to_le_bytes());
+            mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
+            let markov = MarkovHead::from_bytes(&mk_bytes).unwrap();
+            let prefix_ids = vec![256u32; prefix_len];
+            let res = generate_dspark_flash(
+                &flash, &assets, &cfg, &markov, &prefix_ids, 9, 7,
+                SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+                None, &CancelToken::new(),
+            ).unwrap();
+            assert_eq!(res.tokens, vec![2; 9]);
+            let st = state.lock().unwrap();
+            // First 11 prefix rows appended via append_kv_pair_rows with exact tap order [10, 20, 30|31, 40, 50].
+            assert_eq!(st.appended[0].0, 0);
+            assert_eq!(st.appended[10].0, 10);
+            for (pos, row) in &st.appended[..prefix_len] {
+                for (slot, exp_v) in [(0, 10.0), (1, 20.0), (2, expected_tap2), (3, 40.0), (4, 50.0)] {
+                    assert_eq!(row[slot * LM_WIDTH], exp_v, "d={depth} pos={pos} slot={slot}");
+                }
+            }
+            // Non-multiple-of-8 prefix sets gdn_override=true on the very first verify round (pos=11).
+            let first_verify = st.calls.iter().find(|c| c.0 == "music0" && (c.1 & 0x00FF_FFFF) == prefix_len as u32).unwrap();
+            assert!(first_verify.3, "expected gdn_in override on verify round 0 after partial prefix");
+            // Draft block used raw anchor_emb (4.25 for token 2) + mask_emb (0.0 for token 0).
+            assert_eq!(st.draft_first_vals[0], vec![4.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            // write dispatch matches .v8 availability.
+            if write_has_v8 { assert!(st.write_lens.iter().all(|&l| l == 8)); } else { assert!(st.write_lens.iter().all(|&l| l == 1)); }
+            // head_raw served both n=1 (initial token) and n=8 (draft/verify).
+            assert!(st.head_lens.contains(&1) && st.head_lens.contains(&8));
+        }
+    }
+}

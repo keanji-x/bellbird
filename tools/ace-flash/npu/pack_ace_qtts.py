@@ -42,6 +42,8 @@ from qtts_packer.vocab_prune import PrunedVocab  # noqa: E402
 
 TOKENIZER_ENTRY = "dit/tokenizer/tokenizer.json"
 MAX_TOKENIZER_BYTES = 20 * 1024 * 1024
+MARKOV_MAGIC = b"ACMK0001"
+MARKOV_HEADER_BYTES = 16
 SPECIAL_TOKENS = {
     "eos": 248044,
     "im_start": 248045,
@@ -273,6 +275,22 @@ def _quant_blob(
     return TensorBlob(name, module, QuantDType.Q8_0G32, 32, tuple(arr.shape), quantize_q8_0_g32(arr, group_size=32))
 
 
+def validate_dspark_markov_blob(data: bytes) -> tuple[int, int]:
+    """Validate an ACMK0001 FP16 Markov head blob and return `(vocab, dim)`."""
+    if len(data) < MARKOV_HEADER_BYTES or data[:8] != MARKOV_MAGIC:
+        raise ValueError("Invalid ACMK0001 Markov header or magic")
+    vocab, dim = struct.unpack("<II", data[8:16])
+    if vocab == 0 or dim == 0:
+        raise ValueError(f"Invalid ACMK0001 dims: vocab={vocab}, dim={dim}")
+    expected = MARKOV_HEADER_BYTES + 4 * vocab * dim
+    if len(data) != expected or len(data) % 2 != 0:
+        raise ValueError(f"Invalid ACMK0001 byte len {len(data)} != expected {expected}")
+    weights = np.frombuffer(data, dtype="<f2", offset=MARKOV_HEADER_BYTES)
+    if not np.all(np.isfinite(weights)):
+        raise ValueError("Non-finite FP16 weight in ACMK0001 Markov blob")
+    return vocab, dim
+
+
 def _typed_blob(
     name: str, arr: np.ndarray, module: TensorModule, dtype: QuantDType
 ) -> TensorBlob:
@@ -304,6 +322,7 @@ def build_ace_qtts(
     dit_silence_latents: np.ndarray,
     vk_blob: bytes,
     tokenizer_bytes: bytes,
+    dspark_markov_blob: bytes | None = None,
     embed_quant: str = "q8",
     capacity: int = DEFAULT_VARLEN_CAPACITY,
     frames: int = DEFAULT_VARLEN_FRAMES,
@@ -342,6 +361,18 @@ def build_ace_qtts(
         _typed_blob("ace.dit.silence_latents", dit_silence_latents, TensorModule.CODE_PREDICTOR, QuantDType.F32),
         TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob),
     ]
+    if dspark_markov_blob is not None:
+        validate_dspark_markov_blob(dspark_markov_blob)
+        blobs.append(
+            TensorBlob(
+                "ace.dspark.markov_blob",
+                TensorModule.TALKER,
+                QuantDType.F16,
+                0,
+                (len(dspark_markov_blob) // 2,),
+                dspark_markov_blob,
+            )
+        )
     metadata = {
         "model_arch": "ace_music",
         "model_id": "ace_music_flash",
@@ -372,6 +403,7 @@ def pack_ace_gguf_to_qtts(
     prompt_max: int = DEFAULT_PROMPT_MAX,
     lyrics_max: int = DEFAULT_LYRICS_MAX,
     text_budget: int = DEFAULT_TEXT_BUDGET,
+    dspark_markov_path: Path | None = None,
 ) -> tuple[bytes, int]:
     """Extract, strictly validate shapes, stream-quantize embeddings, and write ACE `.qtts`."""
     if embed_quant != "q8":
@@ -423,6 +455,19 @@ def pack_ace_gguf_to_qtts(
     if not vk_blob or len(vk_blob) % 256 != 0:
         raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
     blobs.append(TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob))
+    if dspark_markov_path is not None:
+        markov_blob = dspark_markov_path.read_bytes()
+        validate_dspark_markov_blob(markov_blob)
+        blobs.append(
+            TensorBlob(
+                "ace.dspark.markov_blob",
+                TensorModule.TALKER,
+                QuantDType.F16,
+                0,
+                (len(markov_blob) // 2,),
+                markov_blob,
+            )
+        )
     metadata = {
         "model_arch": "ace_music", "model_id": "ace_music_flash", "preset": "v1_flash",
         "sample_rate": 48000, "frame_rate_hz": 25.0,
@@ -444,11 +489,12 @@ def main() -> None:
     p.add_argument("--prompt-max", type=int, default=DEFAULT_PROMPT_MAX)
     p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
     p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
+    p.add_argument("--dspark-markov", type=Path, default=None, help="Optional ACMK0001 FP16 Markov head blob")
     a = p.parse_args()
     fp, nbytes = pack_ace_gguf_to_qtts(
         a.gguf, a.output, embed_quant=a.embed_quant, capacity=a.capacity,
         frames=a.frames, prompt_max=a.prompt_max, lyrics_max=a.lyrics_max,
-        text_budget=a.text_budget,
+        text_budget=a.text_budget, dspark_markov_path=a.dspark_markov,
     )
     print(f"Packed {a.output} ({nbytes} bytes, {nbytes / 1e9:.3f} GB) model_fp={fp.hex()}")
 

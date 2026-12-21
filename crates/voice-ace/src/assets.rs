@@ -70,6 +70,7 @@ pub struct AceAssets {
     lm_norm_w: Vec<f32>,
     loop_decay: Vec<f32>,
     dit_null_token: Vec<f32>,
+    dspark_markov: Option<crate::dspark::MarkovHead>,
 }
 
 fn require_tensor<'a>(c: &'a QttsContainer, name: &str, expected: &[u64], dtypes: &[QuantDType]) -> Result<&'a [u8], TtsError> {
@@ -152,7 +153,24 @@ impl AceAssets {
         let vk = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
         if vk.0.ndim != 1 || vk.0.dtype != QuantDType::F16 || vk.0.shape[0] == 0 || vk.0.shape[0] as usize * 2 != vk.1.len() { return Err(invalid("ace.decoder.vk_blob must be non-empty 1D F16")); }
         verify_vk_blob(vk.1)?;
-        Ok(Self { container, tokenizer, qtts_cfg, lm_norm_w, loop_decay, dit_null_token })
+        let dspark_markov = match container.tensor_bytes("ace.dspark.markov_blob") {
+            Some((entry, bytes)) => {
+                if entry.ndim != 1
+                    || entry.dtype != QuantDType::F16
+                    || entry.shape[0] == 0
+                    || (entry.shape[0] as usize).checked_mul(2) != Some(bytes.len())
+                {
+                    return Err(invalid("ace.dspark.markov_blob must be non-empty 1D F16"));
+                }
+                let mh = crate::dspark::MarkovHead::from_bytes(bytes)?;
+                if strict_specials && mh.vocab() != s.music_rows {
+                    return Err(invalid(format!("ace.dspark.markov_blob vocab {} != {}", mh.vocab(), s.music_rows)));
+                }
+                Some(mh)
+            }
+            None => None,
+        };
+        Ok(Self { container, tokenizer, qtts_cfg, lm_norm_w, loop_decay, dit_null_token, dspark_markov })
     }
 
     pub fn config(&self) -> &AceQttsConfig { &self.qtts_cfg }
@@ -163,6 +181,7 @@ impl AceAssets {
     pub fn lm_norm_weight(&self) -> &[f32] { &self.lm_norm_w }
     pub fn loop_decay(&self) -> &[f32] { &self.loop_decay }
     pub fn dit_null_token(&self) -> &[f32] { &self.dit_null_token }
+    pub fn dspark_markov(&self) -> Option<&crate::dspark::MarkovHead> { self.dspark_markov.as_ref() }
 
     pub fn vk_decoder_blob(&self) -> Result<&[u8], TtsError> {
         let (_, bytes) = self.container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing ace.decoder.vk_blob"))?;
@@ -199,6 +218,7 @@ impl AceAssets {
     }
 
     pub fn embed_lm_music(&self, music_id: usize, dst: &mut [f32]) -> Result<(), TtsError> { lookup_row(&self.container.load_embedding("ace.lm.music_embed_tokens")?, music_id, dst) }
+    pub fn lm_music_embed_row(&self, tok: usize, dst: &mut [f32]) -> Result<(), TtsError> { self.embed_lm_music(tok, dst) }
     pub fn embed_dit_music(&self, music_id: usize, dst: &mut [f32]) -> Result<(), TtsError> { lookup_row(&self.container.load_embedding("ace.dit.music_token_embed")?, music_id, dst) }
     pub fn loop_initial_row(&self, pos: usize, dst: &mut [f32]) -> Result<(), TtsError> { lookup_row(&self.container.load_embedding("ace.lm.loop_initial")?, pos, dst) }
 
@@ -263,12 +283,17 @@ pub(crate) mod tests {
     type ST<'a> = (&'a str, u16, u16, Vec<u64>, Vec<u8>);
 
     pub(crate) fn open_synth_assets(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16]) -> AceAssets {
-        let (s, _) = write_synth_ex(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget);
+        open_synth_assets_with_markov(path, capacity, frames, prompt_max, lyrics_max, text_budget, fp, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_synth_assets_with_markov(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16], markov: Option<&[u8]>) -> AceAssets {
+        let (s, _) = write_synth_ex(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov);
         AceAssets::from_container_with_shapes(Arc::new(QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap()), s, false).unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize) -> (ExpectedShapes, Vec<u8>) {
+    fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>) -> (ExpectedShapes, Vec<u8>) {
         let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows: 16, silence_rows: 8, capacity };
         let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
@@ -282,7 +307,7 @@ pub(crate) mod tests {
         vk[..8].copy_from_slice(if bad_vk { b"BADMAGIC" } else { VK_DECODER_MAGIC });
         let mus_bytes = if mus_dt == 1 { f16_b(&lm_mus) } else { f32_b(&lm_mus) };
         let mask_bytes = if mask_dt == 0 { f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) } else { f16_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) };
-        let tensors: Vec<ST<'_>> = vec![
+        let mut tensors: Vec<ST<'_>> = vec![
             ("ace.prompt.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&p_emb, s.text_rows, TEXT_DIM)),
             ("ace.lyrics.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM)),
             ("ace.lm.text_embed_tokens", 3, 32, vec![s.lm_text_rows as u64, LM_WIDTH as u64], q8_b(&lm_txt, s.lm_text_rows, LM_WIDTH)),
@@ -297,6 +322,9 @@ pub(crate) mod tests {
             ("ace.dit.silence_latents", 0, 0, vec![s.silence_rows as u64, LATENT_DIM as u64], f32_b(&sil)),
             ("ace.decoder.vk_blob", 1, 0, vec![(vk.len() / 2) as u64], vk.clone()),
         ];
+        if let Some(mb) = markov {
+            tensors.push(("ace.dspark.markov_blob", 1, 0, vec![(mb.len() / 2) as u64], mb.to_vec()));
+        }
         let a64 = |v: u64| v.div_ceil(64) * 64;
         let (meta_off, vocab_off) = (128u64, a64(128 + meta.len() as u64));
         let idx_off = a64(vocab_off + vocab.len() as u64);
@@ -327,8 +355,16 @@ pub(crate) mod tests {
         let tmp = crate::TempTestDir::new("assets");
         let open = |p: &std::path::Path| Arc::new(QttsContainer::open(&ModelSource::FilePath(p.to_string_lossy().into())).unwrap());
         let ok_p = tmp.0.join("ok.qtts");
-        let (s, vk) = write_synth_ex(&ok_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24);
+        let (s, vk) = write_synth_ex(&ok_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, None);
         let a = AceAssets::from_container_with_shapes(open(&ok_p), s, false).unwrap();
+        assert!(a.dspark_markov().is_none());
+        let good_m = [crate::dspark::MARKOV_MAGIC.as_slice(), &4u32.to_le_bytes(), &2u32.to_le_bytes(), &[0u8; 32]].concat();
+        let mk_p = tmp.0.join("mk.qtts");
+        let (sm, _) = write_synth_ex(&mk_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, Some(&good_m));
+        assert_eq!(AceAssets::from_container_with_shapes(open(&mk_p), sm, false).unwrap().dspark_markov().unwrap().vocab(), 4);
+        let bad_mk_p = tmp.0.join("bad_mk.qtts");
+        let (sb, _) = write_synth_ex(&bad_mk_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, Some(&good_m[..good_m.len() - 2]));
+        assert!(AceAssets::from_container_with_shapes(open(&bad_mk_p), sb, false).is_err());
         assert_eq!((a.model_fp(), a.vk_decoder_blob().unwrap()), ([0xAB; 16], vk.as_slice()));
         let pe = a.embed_prompt(&[65], 3).unwrap();
         assert!((pe[0] - 1.5).abs() < 0.05 && pe[TEXT_DIM..].iter().all(|&v| v == 0.0) && a.embed_prompt(&[1, 2], 1).is_err());
@@ -346,7 +382,7 @@ pub(crate) mod tests {
             ("vocab_col", ACE_ARCH, false, [65, 257, 258, 259, 260], 1, 0),
         ] {
             let p = tmp.0.join(format!("{tag}.qtts"));
-            let (sx, _) = write_synth_ex(&p, arch, bad_vk, [0xAB; 16], sp, mus_dt, mask_dt, 8, 4, 16, 16, 24);
+            let (sx, _) = write_synth_ex(&p, arch, bad_vk, [0xAB; 16], sp, mus_dt, mask_dt, 8, 4, 16, 16, 24, None);
             assert!(AceAssets::from_container_with_shapes(open(&p), sx, false).is_err(), "{tag}");
         }
     }

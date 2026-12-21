@@ -4,6 +4,7 @@ pub mod assets;
 pub mod audio;
 pub mod config;
 pub mod dspark;
+pub mod dspark_flash;
 pub mod factory;
 pub mod flow;
 pub mod frontend;
@@ -444,6 +445,15 @@ impl Flash {
         let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
         guard.as_ref().and_then(|m| m.get(id)).map(|g| g.effective_prefill)
             .ok_or_else(|| invalid(format!("graph not active: {id}")))
+    }
+
+    /// Whether an active stateless graph accepts an input of `elems` floats (primary or sibling).
+    pub fn supports_input_len(&self, id: &str, elems: usize) -> bool {
+        self.graphs.lock().ok().and_then(|g| {
+            let gr = g.as_ref()?.get(id)?;
+            let gi = gr.inputs.first()?;
+            Some(gr.inputs.len() == 1 && (gi.len == elems || gr.pfs.iter().any(|(pi, _)| pi.len == elems)))
+        }).unwrap_or(false)
     }
 
     /// Return reflected `.v8` verify-sibling metadata for an active recurrent shard, if loaded.
