@@ -417,6 +417,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       openBattery: _bridge.openHyperOsBatterySettings,
       openAutoStart: _bridge.openHyperOsAutoStartSettings,
       systemTtsEligible: _ctrl.capabilities.systemTtsEligible,
+      engineStatus: _ctrl.engineStatus,
       languageController: _effectiveLanguageController,
       onSelectLanguage: _ctrl.selectAppLanguage,
     );

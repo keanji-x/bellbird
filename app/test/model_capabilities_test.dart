@@ -685,6 +685,10 @@ void main() {
 
         expect(find.text(AppStrings.en.systemTtsEngineTitle), findsNothing);
         expect(find.text(AppStrings.en.viewSetupSteps), findsNothing);
+        expect(
+          find.text(AppStrings.en.settingsSystemReadingSectionTitle),
+          findsNothing,
+        );
         expect(find.text(AppStrings.en.lockScreenSectionTitle), findsNothing);
         expect(find.text(AppStrings.en.batterySettingsTitle), findsNothing);
         expect(find.text(AppStrings.en.autoStartTitle), findsNothing);

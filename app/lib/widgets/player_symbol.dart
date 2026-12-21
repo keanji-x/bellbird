@@ -12,6 +12,14 @@ enum PlayerSymbol {
   npu,
   broadcast,
   music,
+  layers,
+  gauge,
+  battery,
+  power,
+  diagnostics,
+  globe,
+  back,
+  trash,
 }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
@@ -208,6 +216,123 @@ class _SymbolPainter extends CustomPainter {
             ..lineTo(19.33, 15.25),
           stroke,
         );
+      case PlayerSymbol.layers:
+        stroke.strokeWidth = 1.5;
+        canvas.drawPath(
+          Path()
+            ..moveTo(12, 3.8)
+            ..lineTo(20.2, 8.2)
+            ..lineTo(12, 12.6)
+            ..lineTo(3.8, 8.2)
+            ..close(),
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(3.8, 12.3)
+            ..lineTo(12, 16.7)
+            ..lineTo(20.2, 12.3),
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(3.8, 16.2)
+            ..lineTo(12, 20.6)
+            ..lineTo(20.2, 16.2),
+          stroke,
+        );
+      case PlayerSymbol.gauge:
+        stroke.strokeWidth = 1.5;
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(12, 13.8), radius: 8.2),
+          math.pi * 0.80,
+          math.pi * 1.40,
+          false,
+          stroke,
+        );
+        line(12, 13.8, 16.4, 9.2);
+        canvas.drawCircle(
+          const Offset(12, 13.8),
+          1.4,
+          Paint()..color = color,
+        );
+      case PlayerSymbol.battery:
+        stroke.strokeWidth = 1.5;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(2.8, 7.2, 16.2, 9.6),
+            const Radius.circular(2.2),
+          ),
+          stroke,
+        );
+        line(21.2, 10.3, 21.2, 13.7);
+        line(6.6, 10.1, 6.6, 13.9);
+        line(10.2, 10.1, 10.2, 13.9);
+      case PlayerSymbol.power:
+        stroke.strokeWidth = 1.5;
+        line(12, 3.6, 12, 11.4);
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(12, 12.6), radius: 7.4),
+          -math.pi / 2 + 0.62,
+          2 * math.pi - 1.24,
+          false,
+          stroke,
+        );
+      case PlayerSymbol.diagnostics:
+        stroke.strokeWidth = 1.5;
+        canvas.drawPath(
+          Path()
+            ..moveTo(2.6, 12.6)
+            ..lineTo(6.8, 12.6)
+            ..lineTo(9.3, 6.2)
+            ..lineTo(12.8, 18.2)
+            ..lineTo(15.4, 10.0)
+            ..lineTo(17.2, 12.6)
+            ..lineTo(21.4, 12.6),
+          stroke,
+        );
+      case PlayerSymbol.globe:
+        stroke.strokeWidth = 1.5;
+        canvas.drawCircle(const Offset(12, 12), 8.2, stroke);
+        line(3.8, 12, 20.2, 12);
+        canvas.drawOval(
+          Rect.fromCenter(center: const Offset(12, 12), width: 7.4, height: 16.4),
+          stroke,
+        );
+      case PlayerSymbol.back:
+        stroke.strokeWidth = 1.5;
+        canvas.drawPath(
+          Path()
+            ..moveTo(14.6, 5.2)
+            ..lineTo(7.8, 12.0)
+            ..lineTo(14.6, 18.8),
+          stroke,
+        );
+      case PlayerSymbol.trash:
+        stroke.strokeWidth = 1.5;
+        line(4.4, 6.8, 19.6, 6.8);
+        canvas.drawPath(
+          Path()
+            ..moveTo(9.1, 6.8)
+            ..lineTo(9.5, 4.9)
+            ..quadraticBezierTo(9.7, 4.3, 10.4, 4.3)
+            ..lineTo(13.6, 4.3)
+            ..quadraticBezierTo(14.3, 4.3, 14.5, 4.9)
+            ..lineTo(14.9, 6.8),
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(6.1, 6.8)
+            ..lineTo(7.1, 17.8)
+            ..quadraticBezierTo(7.25, 19.5, 9.0, 19.5)
+            ..lineTo(15.0, 19.5)
+            ..quadraticBezierTo(16.75, 19.5, 16.9, 17.8)
+            ..lineTo(17.9, 6.8),
+          stroke,
+        );
+        line(10.2, 10.5, 10.5, 16.1);
+        line(13.8, 10.5, 13.5, 16.1);
     }
     canvas.restore();
   }

@@ -39,7 +39,7 @@ class _TransportKeyState extends State<TransportKey> {
         onTapUp: (_) => setState(() => _pressed = false),
         onTap: () {
           if (widget.primary) {
-            HapticFeedback.lightImpact();
+            HapticFeedback.mediumImpact();
           } else {
             HapticFeedback.selectionClick();
           }

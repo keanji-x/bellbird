@@ -1324,6 +1324,21 @@ class AppStrings {
     es: 'Ajustes de voz',
     zh: '语音设置',
   );
+  String get settingsEngineSectionTitle => _pick(
+    en: 'Engine & Compute',
+    es: 'Motor y cómputo',
+    zh: '引擎与算力',
+  );
+  String get settingsSystemReadingSectionTitle => _pick(
+    en: 'System Reading',
+    es: 'Lectura del sistema',
+    zh: '系统朗读托管',
+  );
+  String get settingsGeneralSectionTitle => _pick(
+    en: 'General & Support',
+    es: 'General y soporte',
+    zh: '通用与支持',
+  );
   String get openAppInfoFallbackSnack => _pick(
     en: "Couldn't open settings. Find Bellbird in system App Info.",
     es: 'No se pudo abrir. Busca Bellbird en Información de la app.',
