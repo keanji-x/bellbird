@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::Deserialize;
 use voice_contract::TtsError;
 
+pub const MAX_TENSOR_LEN: usize = 16 * 1024 * 1024;
 pub const LATENT_DIM: usize = 128;
 pub const TEXT_DIM: usize = 1024;
 pub const DIT_HIDDEN_DIM: usize = 2048;
@@ -12,6 +13,8 @@ pub const MUSIC_EMB_DIM: usize = 512;
 pub const TIME_ROWS: usize = 2;
 pub const LM_WIDTH: usize = 2048;
 pub const LM_VOCAB: usize = 32768;
+pub const LM_MUSIC_FIRST: usize = 248_077;
+pub const TEXT_VOCAB_ROWS: usize = 248_320;
 pub const MIN_CAPACITY: usize = 8;
 pub const MAX_CAPACITY: usize = 24576;
 pub const RECURRENT_MAX_SLOTS: u8 = 4;
@@ -36,6 +39,18 @@ pub fn parse_target_arch(target: &str) -> Result<u16, TtsError> {
         return Err(invalid("target arch must be > 0"));
     }
     Ok(arch)
+}
+
+/// Parse a 32-character lowercase hex `.qtts` model fingerprint into 16 bytes.
+pub fn parse_model_fp_hex(hex: &str) -> Result<[u8; 16], TtsError> {
+    if hex.len() != 32 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(invalid(format!("model_fp must be 32 lowercase hex chars: {hex:?}")));
+    }
+    let mut fp = [0u8; 16];
+    for (i, dst) in fp.iter_mut().enumerate() {
+        *dst = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| invalid("invalid model_fp byte"))?;
+    }
+    Ok(fp)
 }
 
 /// Compute the 128-aligned control row width matching `cache_graph.layout`.
@@ -95,6 +110,14 @@ pub struct AceConfig {
     pub dit_steps: usize,
     pub dit_cache: u32,
     pub tokens: usize,
+    pub varlen: bool,
+    pub prompt_max: usize,
+    pub lyrics_max: usize,
+    pub text_budget: usize,
+    pub dit_masked: bool,
+    pub front_split: bool,
+    pub flat_layout: bool,
+    pub model_fp: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,40 +126,102 @@ struct ManifestDto {
     capacity: usize,
     frames: usize,
     prefill: usize,
-    prompt_len: usize,
-    lyrics_len: usize,
+    #[serde(default)] prompt_len: usize,
+    #[serde(default)] lyrics_len: usize,
     dit_seq: usize,
-    #[serde(default)]
-    include_decoder: Option<bool>,
-    #[serde(default)]
-    decoder_backend: Option<String>,
-    #[serde(default)]
-    loop_depth: Option<usize>,
-    #[serde(default)]
-    dit_steps: Option<usize>,
-    #[serde(default)]
-    dit_cache: Option<u32>,
-    #[serde(default)]
-    tokens: Option<usize>,
+    #[serde(default)] include_decoder: Option<bool>,
+    #[serde(default)] decoder_backend: Option<String>,
+    #[serde(default)] loop_depth: Option<usize>,
+    #[serde(default)] dit_steps: Option<usize>,
+    #[serde(default)] dit_cache: Option<u32>,
+    #[serde(default)] tokens: Option<usize>,
+    #[serde(default)] varlen: bool,
+    #[serde(default)] prompt_max: Option<usize>,
+    #[serde(default)] lyrics_max: Option<usize>,
+    #[serde(default)] text_budget: Option<usize>,
+    #[serde(default)] dit_masked: bool,
+    #[serde(default)] front_split: bool,
+    #[serde(default)] layout: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AccelBundleDto {
+    model_fp: String,
+    compile_options: AccelCompileOpts,
+    #[serde(default)] target_tag: Option<String>,
+    ace_bundle: AceBundleMeta,
+}
+#[derive(Debug, Deserialize)]
+struct AccelCompileOpts { htp_arch: String, #[serde(default)] lm_max_seq: Option<usize> }
+#[derive(Debug, Deserialize)]
+struct AceBundleMeta {
+    #[serde(default)] varlen: bool,
+    capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize,
+    dit_seq: usize, prefill: usize,
+    #[serde(default)] dit_masked: bool, #[serde(default)] front_split: bool,
+    #[serde(default)] include_decoder: Option<bool>, #[serde(default)] decoder_backend: Option<String>,
+}
+
+fn resolve_decoder(explicit: Option<bool>, backend: Option<&str>) -> Result<bool, TtsError> {
+    match (explicit, backend) {
+        (Some(v), _) => Ok(v),
+        (None, Some("qnn")) => Ok(true),
+        (None, Some("vulkan")) | (None, None) => Ok(false),
+        (None, Some(other)) => Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
+    }
 }
 
 impl AceConfig {
     pub fn from_manifest_json(json: &str) -> Result<Self, TtsError> {
-        let dto: ManifestDto = serde_json::from_str(json).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
-        let include_decoder = match (dto.include_decoder, dto.decoder_backend.as_deref()) {
-            (Some(v), _) => v,
-            (None, Some("qnn")) => true,
-            (None, Some("vulkan")) | (None, None) => false,
-            (None, Some(other)) => return Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
-        };
-        let cfg = Self {
-            target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
-            prompt_len: dto.prompt_len, lyrics_len: dto.lyrics_len, dit_seq: dto.dit_seq, include_decoder,
-            loop_depth: dto.loop_depth.unwrap_or(2), dit_steps: dto.dit_steps.unwrap_or(15),
-            dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
+        let cfg = if value.get("ace_bundle").is_some() {
+            let d: AccelBundleDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad accel_bundle_manifest: {e}")))?;
+            let (fp, target, b) = (Some(parse_model_fp_hex(&d.model_fp)?), d.compile_options.htp_arch, d.ace_bundle);
+            if d.target_tag.as_deref().is_some_and(|t| t != format!("qnn:{target}")) {
+                return Err(invalid(format!("target_tag disagrees with htp_arch {target}")));
+            }
+            if d.compile_options.lm_max_seq.is_some_and(|m| m != b.capacity) {
+                return Err(invalid("compile_options.lm_max_seq disagrees with ace_bundle.capacity"));
+            }
+            Self {
+                target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
+                prompt_len: b.prompt_max, lyrics_len: b.lyrics_max, dit_seq: b.dit_seq,
+                include_decoder: resolve_decoder(b.include_decoder, b.decoder_backend.as_deref())?,
+                loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: b.frames,
+                varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
+                text_budget: b.text_budget, dit_masked: b.dit_masked, front_split: b.front_split,
+                flat_layout: true, model_fp: fp,
+            }
+        } else {
+            let dto: ManifestDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
+            let flat_layout = match dto.layout.as_deref() {
+                Some("flat") => true,
+                Some("nested") | None => false,
+                Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
+            };
+            let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
+            Self {
+                target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
+                prompt_len: if dto.prompt_len > 0 { dto.prompt_len } else { p_max },
+                lyrics_len: if dto.lyrics_len > 0 { dto.lyrics_len } else { l_max },
+                dit_seq: dto.dit_seq, include_decoder: resolve_decoder(dto.include_decoder, dto.decoder_backend.as_deref())?,
+                loop_depth: dto.loop_depth.unwrap_or(2), dit_steps: dto.dit_steps.unwrap_or(15),
+                dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
+                varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
+                dit_masked: dto.dit_masked, front_split: dto.front_split, flat_layout, model_fp: None,
+            }
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Discover `accel_bundle_manifest.json` (flat) first, then `bundle_manifest.json` (nested).
+    pub fn from_bundle_dir(dir: &Path) -> Result<Self, TtsError> {
+        for name in ["accel_bundle_manifest.json", "bundle_manifest.json"] {
+            let p = dir.join(name);
+            if p.is_file() { return Self::from_manifest_path(&p); }
+        }
+        Err(invalid(format!("no ACE manifest found in {}", dir.display())))
     }
 
     pub fn from_manifest_path(path: &Path) -> Result<Self, TtsError> {
@@ -149,30 +234,46 @@ impl AceConfig {
         if !(MIN_CAPACITY..=MAX_CAPACITY).contains(&self.capacity) {
             return Err(invalid(format!("capacity {} out of range", self.capacity)));
         }
-        if self.frames == 0 || self.prompt_len == 0 || self.lyrics_len == 0 {
-            return Err(invalid("frames, prompt_len, and lyrics_len must be > 0"));
+        if self.frames == 0 || (self.prefill != 8 && self.prefill != 16) || self.prefill > self.capacity {
+            return Err(invalid("invalid frames or prefill"));
         }
-        if (self.prefill != 8 && self.prefill != 16) || self.prefill > self.capacity {
-            return Err(invalid(format!("invalid prefill {}", self.prefill)));
-        }
-        let expected_seq = 2usize
-            .checked_add(self.prompt_len)
-            .and_then(|v| v.checked_add(self.lyrics_len))
-            .and_then(|v| v.checked_add(self.frames))
-            .ok_or_else(|| invalid("dit_seq overflow"))?;
+        let expected_seq = if self.varlen {
+            if self.prompt_max == 0 || self.lyrics_max == 0 || self.text_budget == 0 || self.capacity <= self.frames {
+                return Err(invalid("invalid varlen dimensions (need positive budgets and capacity > frames)"));
+            }
+            self.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
+        } else {
+            if self.prompt_len == 0 || self.lyrics_len == 0 {
+                return Err(invalid("frames, prompt_len, and lyrics_len must be > 0"));
+            }
+            2usize.checked_add(self.prompt_len).and_then(|v| v.checked_add(self.lyrics_len)).and_then(|v| v.checked_add(self.frames))
+        }.ok_or_else(|| invalid("dit_seq overflow"))?;
         if self.dit_seq != expected_seq {
             return Err(invalid(format!("dit_seq {} != expected {expected_seq}", self.dit_seq)));
         }
+        self.dit_seq.checked_mul(DIT_HIDDEN_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
+            .ok_or_else(|| invalid("dit_seq * DIT_HIDDEN_DIM overflow or exceeds MAX_TENSOR_LEN"))?;
         if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_cache > 2 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }
         Ok(())
     }
 
+    /// Bind this runtime config to the opened `.qtts` container's fingerprint and varlen dims.
+    pub fn verify_against_assets(&self, assets: &crate::assets::AceAssets) -> Result<(), TtsError> {
+        self.validate()?;
+        if (self.flat_layout || self.model_fp.is_some()) && self.model_fp != Some(assets.model_fp()) {
+            return Err(invalid("bundle model_fp missing or does not match .qtts container"));
+        }
+        let (cfg_dims, q_dims) = ((self.capacity, self.frames, self.prompt_max, self.lyrics_max, self.text_budget), assets.dims_tuple());
+        if cfg_dims != q_dims { return Err(invalid(format!("bundle varlen dims {cfg_dims:?} != .qtts dims {q_dims:?}"))); }
+        Ok(())
+    }
+
     pub fn target_arch(&self) -> Result<u16, TtsError> { parse_target_arch(&self.target) }
     pub fn ctrl_width(&self) -> Result<usize, TtsError> { ctrl_width(self.capacity, self.prefill.max(16)) }
     pub fn condition_floats(&self) -> Result<usize, TtsError> { expected_condition_floats(self.prompt_len, self.lyrics_len, self.frames) }
-    pub fn dit_prefix(&self) -> usize { 2 + self.prompt_len + self.lyrics_len }
+    pub fn dit_prefix(&self) -> usize { self.dit_seq.saturating_sub(self.frames) }
     pub fn window_secs(&self) -> f64 { self.tokens as f64 / 25.0 }
 }
 
@@ -249,5 +350,56 @@ mod tests {
         assert_eq!(expected_condition_floats(122, 27, 128).unwrap(), 6058 * 128);
         assert_eq!(expected_condition_floats(147, 91, 768).unwrap(), 768 * 4864 + 256 + 238 * 1024);
         assert!(expected_condition_floats(0, 27, 128).is_err() && expected_condition_floats(usize::MAX, 1, 1).is_err());
+    }
+
+    #[test]
+    fn parses_flat_varlen_manifest_and_dir_discovery() {
+        let fp = "0123456789abcdef0123456789abcdef";
+        let flat = format!(
+            r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true,"decoder_backend":"vulkan"}}}}"#
+        );
+        let v = AceConfig::from_manifest_json(&flat).unwrap();
+        assert!(v.varlen && v.dit_masked && v.front_split && v.flat_layout && !v.include_decoder);
+        assert_eq!((v.capacity, v.frames, v.prompt_max, v.lyrics_max, v.text_budget, v.dit_seq, v.dit_prefix()), (2048, 768, 256, 384, 510, 1280, 512));
+        assert_eq!(v.model_fp.unwrap()[0], 0x01);
+        for bad in [
+            r#"{"target":"v79","capacity":768,"frames":768,"prefill":16,"dit_seq":1280,"varlen":true,"prompt_max":256,"lyrics_max":384,"text_budget":510}"#,
+            r#"{"target":"v79","capacity":2048,"frames":768,"prefill":16,"dit_seq":1280,"varlen":true,"prompt_max":256,"lyrics_max":384,"text_budget":0}"#,
+            r#"{"model_fp":"BAD","compile_options":{"htp_arch":"v79","lm_max_seq":2048},"ace_bundle":{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16}}"#,
+            r#"{"model_fp":"0123456789abcdef0123456789abcdef","compile_options":{"htp_arch":"v79","lm_max_seq":1024},"ace_bundle":{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16}}"#,
+        ] {
+            assert!(AceConfig::from_manifest_json(bad).is_err(), "{bad}");
+        }
+        let tmp = crate::TempTestDir::new("cfg_dir");
+        std::fs::write(tmp.0.join("bundle_manifest.json"), manifest_json("v75", 328, 128, 16, 122, 27, "vulkan")).unwrap();
+        assert!(!AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
+        std::fs::write(tmp.0.join("accel_bundle_manifest.json"), &flat).unwrap();
+        assert!(AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
+
+        // verify_against_assets enforces model_fp binding on flat bundles and all 5 varlen dims.
+        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("bind.qtts"), 8, 4, 16, 16, 24, [0xAB; 16]);
+        let mut bind = AceConfig {
+            target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+            dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+            varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+            flat_layout: true, model_fp: Some([0xAB; 16]),
+        };
+        assert!(bind.verify_against_assets(&assets).is_ok());
+        for mutate in [
+            (|c: &mut AceConfig| c.model_fp = None) as fn(&mut AceConfig),
+            |c| c.model_fp = Some([0xCD; 16]),
+            |c| { c.capacity = 9; },
+            |c| { c.prompt_max = 15; },
+            |c| { c.lyrics_max = 15; },
+            |c| { c.text_budget = 23; c.dit_seq = 29; },
+            |c| { c.frames = 3; c.dit_seq = 29; },
+        ] {
+            let mut bad = bind.clone();
+            mutate(&mut bad);
+            assert!(bad.verify_against_assets(&assets).is_err());
+        }
+        bind.capacity = 16;
+        bind.prompt_max = 16;
+        assert!(bind.verify_against_assets(&assets).is_err());
     }
 }

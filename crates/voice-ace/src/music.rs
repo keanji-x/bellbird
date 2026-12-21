@@ -9,6 +9,7 @@ use std::{
 use voice_contract::{CancelToken, TtsError};
 
 use crate::{
+    assets::AceAssets,
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
     invalid, load_f32, save_f32, wall_ms, Flash,
 };
@@ -98,6 +99,18 @@ impl Default for SampleParams {
     fn default() -> Self { Self { temperature: 1.0, top_k: 100, top_p: 0.95, rep_penalty: 1.2, rep_window: 50 } }
 }
 
+impl SampleParams {
+    pub fn validate(&self) -> Result<(), TtsError> {
+        if !self.temperature.is_finite() || self.temperature < 0.0
+            || !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0
+            || !self.rep_penalty.is_finite() || self.rep_penalty <= 0.0
+        {
+            return Err(invalid("invalid SampleParams"));
+        }
+        Ok(())
+    }
+}
+
 /// Official ACE Music sampling with repetition penalty, top-k, top-p, and temperature.
 pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, seed: &mut u64) -> usize {
     if scores.is_empty() { return 0; }
@@ -148,13 +161,142 @@ fn check_write_len(actual: usize, n: usize) -> Result<(), TtsError> {
     Ok(())
 }
 
+/// Compute exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-6`, matching Qwen3.5 `tower.py:norm`)
+/// dotted against `(emb_eos, emb_im_end)` for CPU-side EOS / `<|im_end|>` stopping.
+pub fn rms_norm_dot_pair(x: &[f32], weight: &[f32], emb_eos: &[f32], emb_im_end: &[f32]) -> (f32, f32) {
+    debug_assert_eq!(x.len(), weight.len());
+    debug_assert_eq!(x.len(), emb_eos.len());
+    debug_assert_eq!(x.len(), emb_im_end.len());
+    let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (x.len() as f64);
+    let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
+    let (mut d_eos, mut d_im) = (0.0f64, 0.0f64);
+    for i in 0..x.len() {
+        let y = (x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0);
+        d_eos += y * (emb_eos[i] as f64);
+        d_im += y * (emb_im_end[i] as f64);
+    }
+    (d_eos as f32, d_im as f32)
+}
+
+fn append_eos_logits(logits: &mut Vec<f32>, step: usize, eos_logit: f32, im_end_logit: f32) -> Result<(), TtsError> {
+    if !eos_logit.is_finite() || !im_end_logit.is_finite() {
+        return Err(invalid("non-finite CPU EOS/im_end logit"));
+    }
+    if step < 2 {
+        logits.push(f32::NEG_INFINITY);
+        logits.push(f32::NEG_INFINITY);
+    } else {
+        logits.push(eos_logit);
+        logits.push(im_end_logit);
+    }
+    Ok(())
+}
+
+/// Run in-memory stateful Music LM prefill + EOS-aware generation with zero disk I/O.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_stateful_in_memory(
+    model: &Flash,
+    assets: &AceAssets,
+    cfg: &AceConfig,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    cancel: &CancelToken,
+) -> Result<Vec<usize>, TtsError> {
+    model.verify_bound_assets(cfg, assets)?;
+    params.validate()?;
+    let prefix_len = lm_prefix_ids.len();
+    if prefix_len == 0 || max_tokens < 2 {
+        return Err(invalid("lm_prefix_ids must be non-empty and max_tokens >= 2"));
+    }
+    if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cfg.capacity) {
+        return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({})", cfg.capacity)));
+    }
+    let ctrl_w = cfg.ctrl_width()?;
+    let visits = visit_schedule(cfg.loop_depth)?;
+    for &(idx, _) in &visits {
+        model.verify_recurrent_shard(SHARD_IDS[idx], cfg.capacity, LM_WIDTH, ctrl_w)?;
+    }
+    let pf_chunk = visits.iter().map(|&(idx, _)| SHARD_IDS[idx]).chain(std::iter::once("write"))
+        .try_fold(cfg.prefill, |acc, id| model.effective_prefill_chunk(id).map(|c| acc.min(c)))?;
+    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+    let decay = assets.loop_decay();
+    let norm_w = assets.lm_norm_weight();
+    let (emb_eos, emb_im_end) = assets.eos_embeddings()?;
+
+    let (mut x, mut next_x, mut init_buf) = (vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH]);
+    let mut write = Vec::new();
+    let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<(), TtsError> {
+        let ctrl = control_rows_direct(pos, n, cfg.capacity, ctrl_w)?;
+        next_x.resize(n * LM_WIDTH, 0.0);
+        for (step_idx, &(shard_idx, slot_id)) in visits.iter().enumerate() {
+            if shard_idx == 2 {
+                if step_idx == 2 {
+                    write = model.run("write", hidden, cancel)?;
+                    check_write_len(write.len(), n)?;
+                    for r in 0..n {
+                        assets.loop_initial_row(pos + r, &mut init_buf[r * LM_WIDTH..(r + 1) * LM_WIDTH])?;
+                    }
+                    hidden.copy_from_slice(&init_buf[..n * LM_WIDTH]);
+                }
+                ortho_inject_cpu(hidden, &write, decay, n);
+            }
+            model.run_recurrent_slot(SHARD_IDS[shard_idx], hidden, &ctrl, n, slot_id, pos, &mut next_x[..n * LM_WIDTH], cancel)?;
+            std::mem::swap(hidden, &mut next_x);
+        }
+        Ok(())
+    };
+
+    let (mut pos, mut step_x) = (0usize, vec![0.0f32; LM_WIDTH]);
+    while pos < prefix_len {
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
+        x.resize(n * LM_WIDTH, 0.0);
+        x.copy_from_slice(&prefix_emb[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
+        advance(&mut x, pos, n)?;
+        if pos + n == prefix_len {
+            step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
+        }
+        pos += n;
+    }
+
+    let (mut rng_seed, mut history) = (seed, Vec::with_capacity(max_tokens));
+    for step in 0..max_tokens {
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let mut logits = model.run("head", &step_x, cancel)?;
+        if logits.len() != LM_VOCAB {
+            return Err(invalid(format!("bad logit len {}", logits.len())));
+        }
+        let (eos_l, im_l) = rms_norm_dot_pair(&step_x, norm_w, &emb_eos, &emb_im_end);
+        append_eos_logits(&mut logits, step, eos_l, im_l)?;
+        let id = choose(logits, &history, &params, &mut rng_seed);
+        if id >= LM_VOCAB {
+            break; // eos (LM_VOCAB) or im_end (LM_VOCAB + 1)
+        }
+        history.push(id);
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(history.len(), max_tokens);
+        }
+        if step + 1 == max_tokens { break; }
+        assets.embed_lm_music(id, &mut step_x)?;
+        advance(&mut step_x, prefix_len + step, 1)?;
+    }
+    Ok(history)
+}
+
 /// Run stateful Music LM prefill and token generation on an activated [`Flash`] group.
 pub fn generate_stateful(
     model: &Flash,
     req: &LmRequest<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
+    if model.is_flat_layout() || req.cfg.flat_layout {
+        return Err(invalid("flat/bound Flash handles must use generate_stateful_in_memory"));
+    }
     req.cfg.validate()?;
+    req.sample_params.validate()?;
     let cfg = req.cfg;
     let ctrl_w = cfg.ctrl_width()?;
     let prefix_path = req.data_dir.join("lm.prefix");
@@ -291,5 +433,38 @@ mod tests {
         ortho_inject_cpu(&mut state, &update, &decay, 1);
         assert!((state[0] - 2.0).abs() < 1e-3 && (state[1] - 4.0).abs() < 1e-3);
         assert!(check_write_len(LM_WIDTH, 1).is_ok() && check_write_len(LM_WIDTH - 1, 1).is_err() && check_write_len(0, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn rms_norm_eos_dots_and_min_two_frames_guard() {
+        let x = vec![3.0f32, 4.0, 0.0, 0.0];
+        let w = vec![0.0f32, 1.0, 0.0, 0.0]; // weight + 1.0 => [1.0, 2.0, 1.0, 1.0]
+        let eos = vec![1.0f32, 0.0, 0.0, 0.0];
+        let im_end = vec![0.0f32, 1.0, 0.0, 0.0];
+        let rms = ((9.0 + 16.0) / 4.0_f64 + 1e-6).sqrt();
+        let (d_eos, d_im) = rms_norm_dot_pair(&x, &w, &eos, &im_end);
+        assert!((d_eos - (3.0 / rms) as f32).abs() < 1e-5);
+        assert!((d_im - (8.0 / rms) as f32).abs() < 1e-5);
+
+        // step < 2 masks out EOS/im_end even when logits are huge; step >= 2 exposes them.
+        let mut s0 = vec![-10.0f32; LM_VOCAB];
+        s0[7] = 0.0;
+        append_eos_logits(&mut s0, 1, 100.0, 99.0).unwrap();
+        assert_eq!(choose(s0, &[], &SampleParams { temperature: 0.0, ..Default::default() }, &mut 1), 7);
+
+        let mut s2 = vec![-10.0f32; LM_VOCAB];
+        s2[7] = 0.0;
+        append_eos_logits(&mut s2, 2, 100.0, 99.0).unwrap();
+        assert_eq!(choose(s2, &[], &SampleParams { temperature: 0.0, ..Default::default() }, &mut 1), LM_VOCAB);
+        assert!(append_eos_logits(&mut vec![], 2, f32::NAN, 0.0).is_err());
+        assert!(append_eos_logits(&mut vec![], 2, 0.0, f32::INFINITY).is_err());
+        for bad in [
+            SampleParams { temperature: -0.1, ..Default::default() },
+            SampleParams { top_p: 0.0, ..Default::default() },
+            SampleParams { rep_penalty: 0.0, ..Default::default() },
+            SampleParams { temperature: f32::NAN, ..Default::default() },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

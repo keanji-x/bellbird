@@ -251,7 +251,9 @@ dependencies = [
  "serde_json",
  "voice-contract",
  "voice-hal",
+ "voice-nn",
  "voice-runtime",
+ "voice-tokenizer",
 ]
 
 [[package]]
