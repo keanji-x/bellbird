@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build standalone Android arm64-v8a Vulkan 1.2 FP16 Audio Decoder (16 KB aligned, zero vendor SDKs).
+# Build Android arm64-v8a Vulkan 1.2 FP16 Audio Decoder shared library + CLI (16 KB aligned, zero vendor SDKs).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -38,22 +38,44 @@ with hdr.open("w", encoding="utf-8") as f:
         f.write("};\n")
 PY
 
-"$cxx" -std=c++17 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers \
-    -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
-    -I"$out_dir" -I"$here" "$here/vk_decoder.cpp" -o "$out_dir/vk_decoder" -lvulkan
+common_flags=(-std=c++17 -O3 -Wall -Wextra -Werror -Wno-missing-field-initializers -fPIC -fvisibility=hidden -I"$out_dir" -I"$here")
+link_flags=(-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 -Wl,--exclude-libs,ALL -lvulkan)
 
-python3 - "$readelf" "$out_dir/vk_decoder" <<'PY'
+"$cxx" "${common_flags[@]}" -c "$here/vk_decoder_lib.cpp" -o "$out_dir/vk_decoder_lib.o"
+"$cxx" -shared -Wl,-soname,libvk_ace_decoder.so "$out_dir/vk_decoder_lib.o" -o "$out_dir/libvk_ace_decoder.so" "${link_flags[@]}"
+"$cxx" "${common_flags[@]}" "$here/vk_decoder.cpp" "$out_dir/vk_decoder_lib.o" -o "$out_dir/vk_decoder" "${link_flags[@]}"
+
+python3 - "$readelf" "$out_dir/libvk_ace_decoder.so" "$out_dir/vk_decoder" <<'PY'
 import re, subprocess, sys
-readelf, binary = sys.argv[1], sys.argv[2]
+
+readelf, so_path, cli_path = sys.argv[1], sys.argv[2], sys.argv[3]
 allowed = {"libvulkan.so", "libm.so", "libdl.so", "libc.so"}
-needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", subprocess.check_output([readelf, "-d", binary], text=True))
-if not needed or (bad := [x for x in needed if x not in allowed]):
-    raise SystemExit(f"ERROR: invalid DT_NEEDED in {binary}: needed={needed} bad={bad if needed else 'none'}")
-loads = [l for l in subprocess.check_output([readelf, "-lW", binary], text=True).splitlines() if l.strip().startswith("LOAD ")]
-if not loads:
-    raise SystemExit(f"ERROR: no PT_LOAD segments in {binary}")
-for l in loads:
-    if int((tok := l.strip().split()[-1]), 16) < 0x4000:
-        raise SystemExit(f"ERROR: PT_LOAD align {tok} < 0x4000 in: {l}")
-print(f"Verified ELF {binary}: DT_NEEDED={needed}, PT_LOAD={len(loads)} (all >= 0x4000)")
+expected_exports = {
+    "vk_ace_decoder_abi_version",
+    "vk_ace_decoder_open_memory",
+    "vk_ace_decoder_decode_128",
+    "vk_ace_decoder_close",
+}
+
+for binary in (so_path, cli_path):
+    needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", subprocess.check_output([readelf, "-d", binary], text=True))
+    if not needed or (bad := [x for x in needed if x not in allowed]):
+        raise SystemExit(f"ERROR: invalid DT_NEEDED in {binary}: needed={needed} bad={bad if needed else 'none'}")
+    loads = [l for l in subprocess.check_output([readelf, "-lW", binary], text=True).splitlines() if l.strip().startswith("LOAD ")]
+    if not loads:
+        raise SystemExit(f"ERROR: no PT_LOAD segments in {binary}")
+    for l in loads:
+        if int((tok := l.strip().split()[-1]), 16) < 0x4000:
+            raise SystemExit(f"ERROR: PT_LOAD align {tok} < 0x4000 in: {l}")
+    print(f"Verified ELF {binary}: DT_NEEDED={needed}, PT_LOAD={len(loads)} (all >= 0x4000)")
+
+dynsyms = subprocess.check_output([readelf, "--dyn-syms", "-W", so_path], text=True)
+defined = set()
+for line in dynsyms.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[6] != "UND" and parts[4] in ("GLOBAL", "WEAK"):
+        defined.add(parts[7].split("@")[0])
+if defined != expected_exports:
+    raise SystemExit(f"ERROR: unexpected exported symbols in {so_path}: got={sorted(defined)} expected={sorted(expected_exports)}")
+print(f"Verified exports in {so_path}: {sorted(defined)}")
 PY

@@ -1,12 +1,16 @@
 //! ACE Music Flash adapter for Bellbird's `EngineRuntime` and ABI v3 plugins.
 
 pub mod assets;
+pub mod audio;
 pub mod config;
 pub mod flow;
 pub mod frontend;
 pub mod music;
+pub mod pipeline;
+pub mod vk_decoder;
 
 pub use config::AceConfig;
+pub use pipeline::{AceMusicPipeline, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings};
 
 use std::{any::Any, collections::BTreeMap, ffi::CString, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -147,7 +151,7 @@ fn pf_seq_len(pf_inputs: Option<&BTreeMap<String, Vec<u32>>>, key: Option<&str>)
 struct RecurrentSpec { hidden_dim: usize, ctrl_dim: usize, capacity: usize, valid_ns: Vec<usize> }
 
 #[derive(Debug, Clone, Copy)]
-struct ExpectedRecurrent { capacity: usize, hidden: usize, ctrl_w: usize, prefill: usize }
+pub(crate) struct ExpectedRecurrent { pub(crate) capacity: usize, pub(crate) hidden: usize, pub(crate) ctrl_w: usize, pub(crate) prefill: usize }
 
 fn parse_recurrent_dims(
     inputs: &BTreeMap<String, Vec<u32>>,
@@ -293,7 +297,7 @@ impl Flash {
         Self::from_backend(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound)
     }
     #[allow(clippy::too_many_arguments)]
-    fn from_backend(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
+    pub(crate) fn from_backend(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
