@@ -98,9 +98,9 @@ internal object BbpackInstaller {
     const val PACK_SCHEMA_VERSION = 1
     const val MAX_MANIFEST_BYTES = 256 * 1024
     const val MAX_SIGNATURE_BYTES = 256
-    const val MAX_ARCHIVE_BYTES = 4L * 1024 * 1024 * 1024
+    const val MAX_ARCHIVE_BYTES = 8L * 1024 * 1024 * 1024
     const val MAX_ENTRY_BYTES = 6L * 1024 * 1024 * 1024
-    const val MAX_TOTAL_BYTES = 8L * 1024 * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 12L * 1024 * 1024 * 1024
     const val MAX_ZIP_CD_BYTES = 16L * 1024 * 1024
     const val MAX_ZIP_ENTRIES = 512
     const val MIN_EXTRACT_HEADROOM_BYTES = 128L * 1024 * 1024
