@@ -18,6 +18,7 @@ and ``tools/qnn-locdit-export/compile_htp_offline.py`` (offline HTP compilation 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -42,6 +43,8 @@ KV_HEADS = 2
 HEAD_DIM = 64
 DEFAULT_HEADROOM = 1.25
 DEFAULT_MAX_REL_L2 = 0.02
+DEFAULT_MAX_KV_REL_L2 = 0.03
+NORM_WEIGHT_KEY = "model.model.norm.weight"
 
 INPUT_NAMES = ("x", "past", "cos", "sin", "mask")
 OUTPUT_NAMES = ("hidden", "kv")
@@ -146,14 +149,150 @@ def _rename_io(model: Any, input_names: Sequence[str], output_names: Sequence[st
                     refs[i] = rename[ref]
 
 
+def _validate_norm_weight(arr: np.ndarray, source: str) -> np.ndarray:
+    """Validate final RMSNorm weight ``model.model.norm.weight`` and return shape ``[1, WIDTH]``."""
+    arr_f32 = np.asarray(arr, dtype=np.float32)
+    if arr_f32.shape == (1, WIDTH):
+        arr_f32 = arr_f32.reshape(WIDTH)
+    if arr_f32.shape != (WIDTH,):
+        raise ValueError(
+            f"invalid {NORM_WEIGHT_KEY} shape in {source}: expected ({WIDTH},), got {arr_f32.shape}"
+        )
+    if not np.isfinite(arr_f32).all():
+        raise ValueError(f"non-finite {NORM_WEIGHT_KEY} in {source}")
+    return arr_f32.reshape(1, WIDTH).copy()
+
+
+def load_norm_weight_from_qtts(qtts_path: Path) -> np.ndarray:
+    """Load ``model.model.norm.weight`` from a ``.qtts`` container using ``qtts_packer.format``."""
+    from qtts_packer.format import QuantDType, inspect_qtts_container
+
+    rb = inspect_qtts_container(qtts_path)
+    meta = rb.tensors.get(NORM_WEIGHT_KEY)
+    if meta is None:
+        raise ValueError(f"missing {NORM_WEIGHT_KEY!r} tensor in {qtts_path}")
+    if meta["dtype"] != QuantDType.F32:
+        raise ValueError(
+            f"expected {NORM_WEIGHT_KEY!r} dtype F32 in {qtts_path}, got {meta['dtype'].name}"
+        )
+    if tuple(meta["shape"]) != (WIDTH,):
+        raise ValueError(
+            f"invalid {NORM_WEIGHT_KEY} shape in {qtts_path}: expected ({WIDTH},), got {tuple(meta['shape'])}"
+        )
+    expected_bytes = WIDTH * 4
+    if meta["data_len"] != expected_bytes:
+        raise ValueError(
+            f"invalid {NORM_WEIGHT_KEY} byte length in {qtts_path}: "
+            f"expected {expected_bytes}, got {meta['data_len']}"
+        )
+    with qtts_path.open("rb") as f:
+        f.seek(meta["data_offset"])
+        raw = f.read(expected_bytes)
+    if len(raw) != expected_bytes:
+        raise ValueError(f"truncated {NORM_WEIGHT_KEY!r} payload in {qtts_path}")
+    arr = np.frombuffer(raw, dtype="<f4").copy()
+    return _validate_norm_weight(arr, str(qtts_path))
+
+
 def _validate_decode_layout(model: Any, label: str) -> Tuple[List[Any], List[Any]]:
+    from onnx import numpy_helper as N
+
+    g = model.graph
     core_len = len(EXPECTED_LAYER_OPS) * LAYERS_PER_GROUP
-    core = list(model.graph.node[:core_len])
-    tail = list(model.graph.node[core_len:])
+    core = list(g.node[:core_len])
+    tail = list(g.node[core_len:])
     if [n.op_type for n in core] != list(EXPECTED_LAYER_OPS) * LAYERS_PER_GROUP or [
         n.op_type for n in tail
     ] != ["Concat"]:
         raise ValueError(f"unexpected decode topology in {label}")
+    if len(g.input) < 2 or len(g.output) != 2:
+        raise ValueError(f"unexpected graph I/O count in {label}")
+
+    past_name = g.input[1].name
+    inits = {init.name: N.to_array(init) for init in g.initializer}
+
+    def _int_attr(node: Any, name: str) -> int | None:
+        for attr in node.attribute:
+            if attr.name == name:
+                return int(attr.i)
+        return None
+
+    def _ints_attr(node: Any, name: str) -> List[int] | None:
+        for attr in node.attribute:
+            if attr.name == name:
+                return [int(v) for v in attr.ints]
+        return None
+
+    def _check_slice_range(
+        node: Any, expected_start: int, expected_end: int, layer: int, kind: str
+    ) -> None:
+        if len(node.input) < 4:
+            raise ValueError(f"{label} layer {layer} {kind} Slice missing inputs")
+        if node.input[0] != past_name:
+            raise ValueError(
+                f"{label} layer {layer} {kind} Slice must read {past_name!r}, got {node.input[0]!r}"
+            )
+        for idx, expected, field in (
+            (1, [expected_start], "start"),
+            (2, [expected_end], "end"),
+            (3, [1], "axes"),
+        ):
+            cname = node.input[idx]
+            if cname not in inits:
+                raise ValueError(
+                    f"{label} layer {layer} {kind} Slice {field} constant {cname!r} missing"
+                )
+            arr = inits[cname]
+            if arr.dtype not in (np.int64, np.int32) or arr.tolist() != expected:
+                raise ValueError(
+                    f"{label} layer {layer} {kind} Slice {field} expected {expected}, got {arr.tolist()}"
+                )
+
+    expected_new_kv: List[str] = []
+    for layer in range(LAYERS_PER_GROUP):
+        base = layer * len(EXPECTED_LAYER_OPS)
+        q_rope = core[base + 15].output[0]
+        k_new = core[base + 23].output[0]
+        v_new = core[base + 27].output[0]
+        expected_new_kv.extend([k_new, v_new])
+
+        pk_slice = core[base + 28]
+        k_concat = core[base + 29]
+        pv_slice = core[base + 30]
+        v_concat = core[base + 31]
+        q_reshape = core[base + 32]
+        k_transpose = core[base + 33]
+        qk_matmul = core[base + 34]
+        softmax = core[base + 38]
+        probs_reshape = core[base + 39]
+        av_matmul = core[base + 40]
+
+        _check_slice_range(pk_slice, 4 * layer, 4 * layer + 2, layer, "K")
+        _check_slice_range(pv_slice, 4 * layer + 2, 4 * layer + 4, layer, "V")
+
+        if _int_attr(k_concat, "axis") != 2 or list(k_concat.input) != [pk_slice.output[0], k_new]:
+            raise ValueError(f"{label} layer {layer}: invalid K Concat wiring")
+        if _int_attr(v_concat, "axis") != 2 or list(v_concat.input) != [pv_slice.output[0], v_new]:
+            raise ValueError(f"{label} layer {layer}: invalid V Concat wiring")
+        if q_reshape.input[0] != q_rope:
+            raise ValueError(f"{label} layer {layer}: invalid Q Reshape wiring")
+        if _ints_attr(k_transpose, "perm") != [0, 1, 3, 2] or list(k_transpose.input) != [
+            k_concat.output[0]
+        ]:
+            raise ValueError(f"{label} layer {layer}: invalid K Transpose wiring")
+        if list(qk_matmul.input) != [q_reshape.output[0], k_transpose.output[0]]:
+            raise ValueError(f"{label} layer {layer}: invalid Q*K^T MatMul wiring")
+        if probs_reshape.input[0] != softmax.output[0]:
+            raise ValueError(f"{label} layer {layer}: invalid Softmax->Reshape wiring")
+        if list(av_matmul.input) != [probs_reshape.output[0], v_concat.output[0]]:
+            raise ValueError(f"{label} layer {layer}: invalid Attn*V MatMul wiring")
+
+    kv_tail = tail[0]
+    if _int_attr(kv_tail, "axis") != 1 or list(kv_tail.input) != expected_new_kv:
+        raise ValueError(f"{label}: invalid trailing KV Concat wiring")
+    if core[-1].output[0] != g.output[0].name or kv_tail.output[0] != g.output[1].name:
+        raise ValueError(f"{label}: unexpected decode output port wiring")
+
     return core, tail
 
 
@@ -370,6 +509,7 @@ def collect_calibration_trajectory(
     fixture_dir: Path,
     flow_onnx: Path,
     agg_onnx: Path,
+    norm_weight: np.ndarray,
     capacity: int = DEFAULT_CAPACITY,
     n_steps: int = 32,
     seed: int = 1234,
@@ -378,6 +518,7 @@ def collect_calibration_trajectory(
     import onnxruntime as ort
 
     validate_capacity(capacity)
+    norm_w = _validate_norm_weight(norm_weight, "collect_calibration_trajectory")
     so = ort.SessionOptions()
     so.intra_op_num_threads = 8
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -416,6 +557,8 @@ def collect_calibration_trajectory(
             feed = {"x": cur_x.copy(), "past": cache[grp].copy(), "cos": cos, "sin": sin, "mask": mask}
             per_shard_inputs[grp].append(feed)
             y_out, kv_out = decs[grp].run(None, feed)
+            if not np.isfinite(y_out).all() or not np.isfinite(kv_out).all():
+                raise ValueError(f"non-finite decode output at step={step}, shard={grp}")
             if step == 0:
                 fp32_ref["kv"].append(kv_out.copy())
             cache[grp, 0, :, pos, :] = kv_out[0, :, 0, :]
@@ -424,7 +567,9 @@ def collect_calibration_trajectory(
             fp32_ref["y"] = cur_x.copy()
 
         rms = np.sqrt(np.mean(cur_x * cur_x, axis=-1, keepdims=True) + 1e-6)
-        cond = (cur_x / rms).astype(np.float32)
+        cond = ((cur_x / rms) * norm_w).astype(np.float32)
+        if not np.isfinite(cond).all():
+            raise ValueError(f"non-finite normalized flow condition at step={step}")
         z = rng.standard_normal((1, 64)).astype(np.float32)
         for s_idx in range(3):
             t_arr = np.array([s_idx / 3.0], dtype=np.float32) if flow_t_shape else np.array(s_idx / 3.0, dtype=np.float32)
@@ -438,8 +583,12 @@ def collect_calibration_trajectory(
                 feed_flow[flow_in[4]] = np.array([1.0], dtype=np.float32)
             vel = flow.run(None, feed_flow)[0]
             z = (z + vel.reshape(1, 64) / 3.0).astype(np.float32)
+            if not np.isfinite(z).all():
+                raise ValueError(f"non-finite flow latent at step={step}, euler={s_idx}")
         prev_z = z
         x = agg.run(None, {agg_in.name: z.reshape(agg_in.shape)})[0].reshape(1, WIDTH).astype(np.float32)
+        if not np.isfinite(x).all():
+            raise ValueError(f"non-finite feedback embedding at step={step}")
 
     return per_shard_inputs, fp32_ref
 
@@ -470,16 +619,36 @@ def calibrate_and_quantize_shard(
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     ref = ort.InferenceSession(model.SerializeToString(), so, providers=["CPUExecutionProvider"])
 
+    if not samples:
+        raise ValueError(f"calibration samples must not be empty for {src_path.name}")
+
     in_peaks = {"x": 1e-6, "past": 1e-6}
     node_peaks: Dict[str, float] = {}
-    for feed in samples:
+    for sample_idx, feed in enumerate(samples):
+        for name in INPUT_NAMES:
+            if not np.isfinite(feed[name]).all():
+                raise ValueError(
+                    f"non-finite calibration input {name!r} at sample {sample_idx} in {src_path.name}"
+                )
         vals = ref.run(None, feed)
         y_h, y_kv, tap_vals = vals[0], vals[1], vals[2:]
+        if not np.isfinite(y_h).all():
+            raise ValueError(
+                f"non-finite calibration output {out_hidden!r} at sample {sample_idx} in {src_path.name}"
+            )
+        if not np.isfinite(y_kv).all():
+            raise ValueError(
+                f"non-finite calibration output {out_kv!r} at sample {sample_idx} in {src_path.name}"
+            )
         in_peaks["x"] = max(in_peaks["x"], float(np.abs(feed["x"]).max()))
         in_peaks["past"] = max(in_peaks["past"], float(np.abs(feed["past"]).max()))
         node_peaks[out_hidden] = max(node_peaks.get(out_hidden, 1e-6), float(np.abs(y_h).max()))
         node_peaks[out_kv] = max(node_peaks.get(out_kv, 1e-6), float(np.abs(y_kv).max()))
         for key, arr in zip(taps, tap_vals, strict=True):
+            if not np.isfinite(arr).all():
+                raise ValueError(
+                    f"non-finite calibration activation at {key!r} (sample {sample_idx}) in {src_path.name}"
+                )
             node_peaks[key] = max(node_peaks.get(key, 1e-6), float(np.abs(arr).max()))
     del ref
     del g.output[2:]
@@ -513,10 +682,13 @@ def verify_host_chained(
     *,
     capacity: int = DEFAULT_CAPACITY,
     max_rel_l2: float = DEFAULT_MAX_REL_L2,
+    max_kv_rel_l2: float = DEFAULT_MAX_KV_REL_L2,
 ) -> float:
-    """Verify chained 24-layer host QDQ accuracy against FP32 reference and enforce ``max_rel_l2``."""
+    """Verify chained 24-layer host QDQ accuracy against FP32 reference and enforce hidden/KV gates."""
     import onnxruntime as ort
 
+    if len(qdq_paths) != GROUPS:
+        raise ValueError(f"expected {GROUPS} decode shards, got {len(qdq_paths)}")
     so = ort.SessionOptions()
     so.intra_op_num_threads = 8
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -536,6 +708,11 @@ def verify_host_chained(
         kv_ref = fp32_ref["kv"][grp]
         kv_err = float(np.linalg.norm(kv_out - kv_ref) / (np.linalg.norm(kv_ref) + 1e-12))
         print(f"  ming.dec{grp}: host QDQ kv rel_L2 = {kv_err:.6f} ({kv_err * 100:.3f}%)")
+        if not np.isfinite(kv_err) or kv_err > max_kv_rel_l2:
+            raise RuntimeError(
+                f"Ming W8A16 decode shard ming.dec{grp} failed kv rel_L2 gate: "
+                f"{kv_err:.6f} > {max_kv_rel_l2:.6f}"
+            )
         cur_x = y_out
     y_ref = fp32_ref["y"]
     rel_l2 = float(np.linalg.norm(cur_x - y_ref) / (np.linalg.norm(y_ref) + 1e-12))
@@ -545,6 +722,92 @@ def verify_host_chained(
             f"Ming W8A16 decode failed rel_L2 gate: {rel_l2:.6f} > {max_rel_l2:.6f}"
         )
     return rel_l2
+
+
+def validate_w8a16_decode_shard(path: Path, *, capacity: int) -> None:
+    """Validate that ``path`` is a canonical, quantized W8A16 QDQ ``ming.dec*`` graph."""
+    import onnx
+    from onnx import TensorProto
+
+    validate_capacity(capacity)
+    if not path.is_file():
+        raise FileNotFoundError(f"missing W8A16 decode graph: {path}")
+    model = onnx.load(str(path), load_external_data=False)
+    g = model.graph
+    if [i.name for i in g.input] != list(INPUT_NAMES):
+        raise ValueError(
+            f"{path.name}: expected inputs {list(INPUT_NAMES)}, got {[i.name for i in g.input]}"
+        )
+    if [o.name for o in g.output] != list(OUTPUT_NAMES):
+        raise ValueError(
+            f"{path.name}: expected outputs {list(OUTPUT_NAMES)}, got {[o.name for o in g.output]}"
+        )
+
+    expected_shapes = {
+        "x": [1, WIDTH],
+        "past": [1, 16, capacity, HEAD_DIM],
+        "cos": [1, HEAD_DIM],
+        "sin": [1, HEAD_DIM],
+        "mask": [1, 1, 1, capacity + 1],
+        "hidden": [1, WIDTH],
+        "kv": [1, 16, 1, HEAD_DIM],
+    }
+    for port in (*g.input, *g.output):
+        actual = [d.dim_value for d in port.type.tensor_type.shape.dim]
+        if actual != expected_shapes[port.name]:
+            raise ValueError(
+                f"{path.name}: expected {port.name} shape {expected_shapes[port.name]}, got {actual}"
+            )
+
+    if not any(opset.domain == "com.microsoft" for opset in model.opset_import):
+        raise ValueError(f"{path.name}: missing com.microsoft opset import (not W8A16 QDQ)")
+    has_ms_q = any(n.domain == "com.microsoft" and n.op_type == "QuantizeLinear" for n in g.node)
+    has_ms_dq = any(n.domain == "com.microsoft" and n.op_type == "DequantizeLinear" for n in g.node)
+    if not (has_ms_q and has_ms_dq):
+        raise ValueError(f"{path.name}: missing com.microsoft QDQ nodes (not W8A16 QDQ)")
+    past_quantized = any(
+        n.domain == "com.microsoft" and n.op_type == "QuantizeLinear" and "past" in n.input
+        for n in g.node
+    )
+    if not past_quantized:
+        raise ValueError(
+            f"{path.name}: input 'past' is not quantized via com.microsoft.QuantizeLinear"
+        )
+
+    int8_weights = 0
+    fp32_linear_weights = 0
+    for init in g.initializer:
+        if len(init.dims) == 2 and min(init.dims) >= 128:
+            if init.data_type == TensorProto.INT8:
+                int8_weights += 1
+            elif init.data_type == TensorProto.FLOAT:
+                fp32_linear_weights += 1
+    expected_int8 = LAYERS_PER_GROUP * 7
+    if int8_weights != expected_int8 or fp32_linear_weights != 0:
+        raise ValueError(
+            f"{path.name}: expected {expected_int8} INT8 linear weights and 0 FP32 linear weights, "
+            f"got int8={int8_weights}, fp32={fp32_linear_weights}"
+        )
+
+
+def validate_w8a16_decode_bundle(src_dir: Path, *, capacity: int) -> None:
+    """Validate all six ``ming.dec0..5.onnx`` W8A16 QDQ graphs in ``src_dir``."""
+    for grp in range(GROUPS):
+        validate_w8a16_decode_shard(src_dir / f"ming.dec{grp}.onnx", capacity=capacity)
+
+
+def verify_single_epcontext_bundle(bundle_dir: Path) -> None:
+    """Verify every ``ming.dec0..5.ctx.onnx`` in ``bundle_dir`` is a single ``EPContext`` partition."""
+    import onnx
+
+    for grp in range(GROUPS):
+        ctx_path = bundle_dir / f"ming.dec{grp}.ctx.onnx"
+        if not ctx_path.is_file():
+            raise FileNotFoundError(f"missing compiled decode context: {ctx_path}")
+        shell = onnx.load(str(ctx_path), load_external_data=False)
+        ops = [n.op_type for n in shell.graph.node]
+        if ops != ["EPContext"]:
+            raise RuntimeError(f"{ctx_path.name}: expected single EPContext partition, got {ops}")
 
 
 def compile_decode_bundle(
@@ -557,7 +820,6 @@ def compile_decode_bundle(
 ) -> None:
     """Compile ``ming.dec0..5.onnx`` via ``compile_htp_offline.py`` and verify single EPContext."""
     import compile_htp_offline as cho
-    import onnx
 
     target = cho.resolve_target(arch)
     subgraphs = [f"ming.dec{i}" for i in range(GROUPS)]
@@ -572,46 +834,91 @@ def compile_decode_bundle(
         ir_version=cho.ANDROID_COMPAT_IR_VERSION,
         model_fp=model_fp,
     )
-    for grp in range(GROUPS):
-        ctx_path = out_dir / f"ming.dec{grp}.ctx.onnx"
-        shell = onnx.load(str(ctx_path), load_external_data=False)
-        ops = [n.op_type for n in shell.graph.node]
-        if ops != ["EPContext"]:
-            raise RuntimeError(f"{ctx_path.name}: expected single EPContext partition, got {ops}")
+    verify_single_epcontext_bundle(out_dir)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    src_group = parser.add_mutually_exclusive_group(required=True)
+    src_group = parser.add_mutually_exclusive_group(required=False)
     src_group.add_argument("--weights", type=Path, help="Ming 0.5B weights dir containing model.safetensors")
     src_group.add_argument("--src-dec-dir", type=Path, help="Dir containing pre-exported dec0..5.fixed.onnx")
-    parser.add_argument("--out-dir", type=Path, required=True, help="Output dir for ming.dec0..5.onnx")
+    parser.add_argument("--qtts", type=Path, help="Ming .qtts package providing model.model.norm.weight for calibration")
+    parser.add_argument("--out-dir", type=Path, help="Output dir for ming.dec0..5.onnx")
     parser.add_argument("--fixture-dir", type=Path, help="Fixture dir with check.{x,cache,pos} for calibration")
     parser.add_argument("--flow-onnx", type=Path, help="FP32 flow ONNX for autoregressive calibration")
     parser.add_argument("--agg-onnx", type=Path, help="FP32 agg ONNX for autoregressive calibration")
     parser.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
     parser.add_argument("--n-steps", type=int, default=32)
     parser.add_argument("--max-rel-l2", type=float, default=DEFAULT_MAX_REL_L2)
+    parser.add_argument("--max-kv-rel-l2", type=float, default=DEFAULT_MAX_KV_REL_L2)
     parser.add_argument("--compile-arch", type=str, help="Optional Hexagon arch (e.g. v79) to compile offline")
     parser.add_argument("--compile-out-dir", type=Path, help="Output dir for compiled HTP bundle")
+    parser.add_argument(
+        "--compile-existing-qdq",
+        action="store_true",
+        help="Explicitly validate and compile existing W8A16 QDQ ming.dec0..5.onnx in --out-dir when --fixture-dir is omitted",
+    )
+    parser.add_argument(
+        "--verify-compiled-bundle",
+        type=Path,
+        help="Verify single-EPContext partitioning for ming.dec0..5.ctx.onnx in the given bundle dir and exit",
+    )
     parser.add_argument("--model-fp", type=str, default="", help="32-hex QTTS model fingerprint for manifest")
     parser.add_argument("--opt-mode", type=str, default="3")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.verify_compiled_bundle is not None:
+        verify_single_epcontext_bundle(args.verify_compiled_bundle)
+        print(f"Verified single-EPContext ming.dec0..5 in {args.verify_compiled_bundle}")
+        return
 
     validate_capacity(args.capacity)
+    if args.out_dir is None:
+        raise ValueError("--out-dir is required")
+
+    if args.compile_arch:
+        if args.compile_out_dir is None or not re.fullmatch(r"[0-9a-fA-F]{32}", args.model_fp):
+            raise ValueError("--compile-out-dir and 32-hex --model-fp are required with --compile-arch")
+        if args.fixture_dir is None and not args.compile_existing_qdq:
+            raise ValueError(
+                "--compile-arch without --fixture-dir requires --compile-existing-qdq "
+                "to avoid compiling stale or unquantized ONNX files"
+            )
+
+    if args.weights is None and args.src_dec_dir is None:
+        if not (args.compile_arch and args.compile_existing_qdq):
+            raise ValueError(
+                "one of --weights, --src-dec-dir, or (--compile-arch --compile-existing-qdq) is required"
+            )
+        validate_w8a16_decode_bundle(args.out_dir, capacity=args.capacity)
+        compile_decode_bundle(
+            args.out_dir,
+            args.compile_out_dir,
+            arch=args.compile_arch,
+            model_fp=args.model_fp.lower(),
+            opt_mode=args.opt_mode,
+        )
+        return
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     fp32_dir = args.out_dir / "fp32"
     fp32_dir.mkdir(parents=True, exist_ok=True)
 
     fp32_paths: List[Path] = []
+    norm_weight: np.ndarray | None = None
     if args.weights is not None:
         from qtts_packer.safetensors_io import iter_safetensors_file
 
+        st_path = args.weights / "model.safetensors"
         layers: List[Dict[str, np.ndarray]] = [{} for _ in range(GROUPS * LAYERS_PER_GROUP)]
-        for name, tensor, _ in iter_safetensors_file(args.weights / "model.safetensors"):
-            if name.startswith("model.model.layers."):
+        for name, tensor, _ in iter_safetensors_file(st_path):
+            if name == NORM_WEIGHT_KEY:
+                norm_weight = _validate_norm_weight(tensor, str(st_path))
+            elif name.startswith("model.model.layers."):
                 idx_str, key = name.removeprefix("model.model.layers.").split(".", 1)
                 layers[int(idx_str)][key] = tensor
+        if norm_weight is None:
+            raise ValueError(f"missing {NORM_WEIGHT_KEY!r} tensor in {st_path}")
         for grp in range(GROUPS):
             dst = fp32_dir / f"ming.dec{grp}.fp32.onnx"
             build_decode_shard(
@@ -631,15 +938,24 @@ def main() -> None:
             )
             fp32_paths.append(dst)
 
+    if args.qtts is not None:
+        norm_weight = load_norm_weight_from_qtts(args.qtts)
+
+    fresh_qdq = False
     if args.fixture_dir is not None:
         if args.flow_onnx is None or args.agg_onnx is None:
             raise ValueError("--flow-onnx and --agg-onnx are required with --fixture-dir")
+        if norm_weight is None:
+            raise ValueError(
+                f"calibration requires {NORM_WEIGHT_KEY!r} from --weights or --qtts"
+            )
         t0 = time.time()
         samples, fp32_ref = collect_calibration_trajectory(
             fp32_paths,
             fixture_dir=args.fixture_dir,
             flow_onnx=args.flow_onnx,
             agg_onnx=args.agg_onnx,
+            norm_weight=norm_weight,
             capacity=args.capacity,
             n_steps=args.n_steps,
         )
@@ -655,15 +971,22 @@ def main() -> None:
             fp32_ref,
             capacity=args.capacity,
             max_rel_l2=args.max_rel_l2,
+            max_kv_rel_l2=args.max_kv_rel_l2,
         )
+        fresh_qdq = True
+
     if args.compile_arch:
-        if args.compile_out_dir is None or len(args.model_fp) != 32:
-            raise ValueError("--compile-out-dir and 32-hex --model-fp are required with --compile-arch")
+        if not fresh_qdq and not args.compile_existing_qdq:
+            raise ValueError(
+                "--compile-arch without --fixture-dir requires --compile-existing-qdq "
+                "to avoid compiling stale or unquantized ONNX files"
+            )
+        validate_w8a16_decode_bundle(args.out_dir, capacity=args.capacity)
         compile_decode_bundle(
             args.out_dir,
             args.compile_out_dir,
             arch=args.compile_arch,
-            model_fp=args.model_fp,
+            model_fp=args.model_fp.lower(),
             opt_mode=args.opt_mode,
         )
 

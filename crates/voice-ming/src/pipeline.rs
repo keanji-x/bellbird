@@ -13,7 +13,7 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Mutex,
     },
 };
@@ -77,6 +77,9 @@ struct Resident {
     /// Reusable per-stream CPU/NPU scratch & KV state so consecutive System TTS requests avoid
     /// reallocating ~22 MB of buffers; automatically freed when `Resident` is dropped on park.
     scratch: Mutex<Option<State>>,
+    /// Heap bytes of the currently leased `State` while `scratch` is `None` so
+    /// `memory_footprint()` never under-reports active synthesis working buffers.
+    leased_scratch_bytes: AtomicU64,
 }
 
 impl Resident {
@@ -101,25 +104,42 @@ impl Resident {
             decode,
             wave,
             scratch: Mutex::new(None),
+            leased_scratch_bytes: AtomicU64::new(0),
         })
+    }
+
+    fn scratch_heap_bytes(&self) -> u64 {
+        let guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or_else(
+            || self.leased_scratch_bytes.load(Ordering::Acquire),
+            State::heap_bytes,
+        )
+    }
+
+    fn update_leased_scratch_bytes(&self, state: &State) {
+        self.leased_scratch_bytes
+            .store(state.heap_bytes(), Ordering::Release);
     }
 }
 
 struct ScratchLease<'a> {
     slot: &'a Mutex<Option<State>>,
+    leased_bytes: &'a AtomicU64,
     state: Option<State>,
 }
 
 impl<'a> ScratchLease<'a> {
-    fn acquire(slot: &'a Mutex<Option<State>>) -> Self {
-        let mut state = slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
+    fn acquire(resident: &'a Resident) -> Self {
+        let mut guard = resident.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = guard.take().unwrap_or_default();
         state.reset();
+        resident
+            .leased_scratch_bytes
+            .store(state.heap_bytes(), Ordering::Release);
+        drop(guard);
         Self {
-            slot,
+            slot: &resident.scratch,
+            leased_bytes: &resident.leased_scratch_bytes,
             state: Some(state),
         }
     }
@@ -133,7 +153,9 @@ impl Drop for ScratchLease<'_> {
     fn drop(&mut self) {
         if let Some(mut state) = self.state.take() {
             state.reset();
-            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(state);
+            self.leased_bytes.store(0, Ordering::Release);
         }
     }
 }
@@ -235,13 +257,7 @@ impl LoadedModel for MingPipeline {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |r| {
-                let scratch_bytes = r
-                    .scratch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map_or(0, State::heap_bytes);
-                r.wave.heap_bytes() + r.prefill.cached_prefix_bytes() + scratch_bytes
+                r.wave.heap_bytes() + r.prefill.cached_prefix_bytes() + r.scratch_heap_bytes()
             });
         MemoryFootprint {
             mmap_bytes: self.weights.borrow_owner().file_size_bytes() as u64,
@@ -350,7 +366,7 @@ impl VoicePipeline for MingPipeline {
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
-                    let mut state_lease = ScratchLease::acquire(&resident.scratch);
+                    let mut state_lease = ScratchLease::acquire(&resident);
                     let mut rng = SplitMix64::new(lm.default_seed());
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
@@ -492,6 +508,7 @@ impl Resident {
                     .step(&mut state.decode, x, pos, decode_hint, token);
             }
             state.decode.export_to_cache(&mut state.cache)?;
+            self.update_leased_scratch_bytes(state);
             *on_npu = false;
         }
         lm.step(cpu, state, x, token)
@@ -519,6 +536,7 @@ impl Resident {
             .run(voice_id, &prompt, lm, cpu, state, hint, token)?;
         let processed = state.cache.len();
         state.decode.ensure_capacity(cap);
+        self.update_leased_scratch_bytes(state);
         let mut on_npu = if processed <= cap {
             state.decode.import_from_cache(&state.cache, processed)?;
             true
@@ -557,6 +575,7 @@ impl Resident {
         if !tail_pcm.is_empty() {
             on_pcm(&tail_pcm)?;
         }
+        self.update_leased_scratch_bytes(state);
         Ok(())
     }
 }
@@ -745,6 +764,137 @@ mod tests {
         let st = State::default();
         assert!(st.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
         assert!(st.decode.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resident_tracks_active_leased_scratch_bytes_and_growth() {
+        let base = std::env::temp_dir().join(format!("ming-lease-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+        let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let prefill = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let decode = decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco).unwrap();
+        let wave_dir = base.join("wave");
+        std::fs::create_dir_all(&wave_dir).unwrap();
+        let qtts_path = wave_dir.join("ming.qtts");
+        let fc1_w = vec![0u8; 896 * 64 * 4];
+        let fc1_b = vec![0u8; 896 * 4];
+        let meta = serde_json::json!({
+            "model_arch": "ming_dense",
+            "model_id": "test",
+            "preset": "ming_dense",
+            "sample_rate": 44100,
+            "frame_rate_hz": 12.5,
+            "voices": [{ "voice_id": "v", "display_name": "V", "language_tag": "zh", "preview_text": "p" }]
+        });
+        let meta_bytes = meta.to_string().into_bytes();
+        let align = |n: usize| (n + 63) & !63;
+        let meta_off = 128usize;
+        let tidx_off = align(meta_off + meta_bytes.len());
+        let name_w = b"audio.decoder.fc1.weight";
+        let name_b = b"audio.decoder.fc1.bias";
+        let tidx_len = (4 + name_w.len() + 56) + (4 + name_b.len() + 56);
+        let w_off = align(tidx_off + tidx_len);
+        let b_off = align(w_off + fc1_w.len());
+        let mut buf = vec![0u8; b_off + fc1_b.len()];
+        let mut hdr = Vec::with_capacity(100);
+        hdr.extend_from_slice(b"QTTS0001");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 16]);
+        for v in [
+            meta_off as u64,
+            meta_bytes.len() as u64,
+            0,
+            0,
+            0,
+            0,
+            tidx_off as u64,
+            tidx_len as u64,
+        ] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(hdr.len(), 100);
+        let crc = voice_runtime::package::crc32_ieee(&hdr);
+        buf[..100].copy_from_slice(&hdr);
+        buf[100..104].copy_from_slice(&crc.to_le_bytes());
+        buf[meta_off..meta_off + meta_bytes.len()].copy_from_slice(&meta_bytes);
+        let mut cur = tidx_off;
+        for (name, shape0, shape1, off, len) in [
+            (name_w.as_slice(), 896u64, 64u64, w_off as u64, fc1_w.len() as u64),
+            (name_b.as_slice(), 896u64, 0u64, b_off as u64, fc1_b.len() as u64),
+        ] {
+            buf[cur..cur + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            cur += 4;
+            buf[cur..cur + name.len()].copy_from_slice(name);
+            cur += name.len();
+            let ndim: u16 = if shape1 == 0 { 1 } else { 2 };
+            for h in [1u16, 0u16, 0u16, ndim] {
+                buf[cur..cur + 2].copy_from_slice(&h.to_le_bytes());
+                cur += 2;
+            }
+            for q in [shape0, shape1, 0u64, 0u64, off, len] {
+                buf[cur..cur + 8].copy_from_slice(&q.to_le_bytes());
+                cur += 8;
+            }
+        }
+        buf[w_off..w_off + fc1_w.len()].copy_from_slice(&fc1_w);
+        buf[b_off..b_off + fc1_b.len()].copy_from_slice(&fc1_b);
+        std::fs::write(&qtts_path, buf).unwrap();
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+        let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+        let resident = Resident {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(None),
+            leased_scratch_bytes: AtomicU64::new(0),
+        };
+
+        assert_eq!(resident.scratch_heap_bytes(), 0);
+        let min_expected = (6 * 16 * decode::CAPACITY * 64 * 4) as u64;
+        let initial_bytes;
+        let grown_bytes;
+        {
+            let mut lease = ScratchLease::acquire(&resident);
+            initial_bytes = lease.state_mut().heap_bytes();
+            assert!(initial_bytes >= min_expected);
+            assert_eq!(resident.scratch_heap_bytes(), initial_bytes);
+            assert_eq!(
+                resident.leased_scratch_bytes.load(Ordering::Acquire),
+                initial_bytes
+            );
+
+            lease.state_mut().decode.ensure_capacity(decode::CAPACITY + 16);
+            grown_bytes = lease.state_mut().heap_bytes();
+            assert!(grown_bytes > initial_bytes);
+            resident.update_leased_scratch_bytes(lease.state_mut());
+            assert_eq!(resident.scratch_heap_bytes(), grown_bytes);
+        }
+        assert_eq!(resident.leased_scratch_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(resident.scratch_heap_bytes(), grown_bytes);
 
         let _ = std::fs::remove_dir_all(&base);
     }

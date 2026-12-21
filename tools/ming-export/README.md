@@ -1,13 +1,15 @@
 # Ming 3.0 TTS 0.5B dense, B=1
 
-The hybrid pipeline uses the shared CPU backend for prompt processing and
-autoregressive decoding. It requires a compatible accelerator for three
-linear Euler steps, feedback and six AudioVAE stages. It supports one or more
-built-in Mandarin IP voices (default `lingxiaorou`) and streams PCM per 40-frame
-AudioVAE window. It does not advertise custom voices, batch synthesis or style
-control.
+Ming uses a single canonical **20-graph Full-NPU bundle** (`ming.dit`,
+`ming.feedback`, `ming.wave0..5`, `ming.prefill0..5`, and block-wise W8A16
+`ming.dec0..5` at `capacity=383`). The CPU runs only the cached 40-position
+FP32 prompt prefix (avoiding the first-token residual outlier in FP16), stop
+head, wave `fc1` / ISTFT, and an emergency sequential fallback only if a rare
+chunk exceeds `capacity=383`. It supports one or more built-in Mandarin IP
+voices (default `lingxiaorou`) and streams PCM per 40-frame AudioVAE window. It
+does not advertise custom voices, batch synthesis or style control.
 
-## Build the CPU package and accelerator bundle
+## Build the CPU package and canonical 20-graph Full-NPU bundle
 
 `pack.py` is self-contained and builds the Ming 3.0 TTS 0.5B dense IP prompt
 templates directly from `tokenizer.json` without an external upstream checkout.
@@ -24,18 +26,39 @@ PYTHONPATH=tools/qtts-packer python3 tools/ming-export/pack.py \
     "$WEIGHTS" "$OUT/ming.qtts" >"$OUT/package.fp"
 python3 tools/ming-export/frame.py "$FLOW" "$OUT/src" >"$OUT/frame.fp"
 python3 tools/ming-export/wave.py "$WAVE" "$OUT/src"
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/prefill.py \
+    "$WEIGHTS" "$OUT/src"
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/decode.py \
+    --weights "$WEIGHTS" \
+    --out-dir "$OUT/src" \
+    --fixture-dir "$FIXTURE" \
+    --flow-onnx "$FLOW/guided.fixed.onnx" \
+    --agg-onnx "$FLOW/agg.fixed.onnx" \
+    --capacity 383
 python3 tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
     --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
     --model-fp "$(cat "$OUT/package.fp")" \
-    --subgraphs ming.dit ming.feedback ming.wave{0..5}
+    --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5} ming.dec{0..5}
+PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/decode.py \
+    --verify-compiled-bundle "$OUT/bundle"
 cargo build --release --target aarch64-linux-android -p voice-ming --example ming_read
 ```
 
 The graph inputs to `frame.py` and `wave.py` remain pre-exported ONNX graphs
 (`guided.fixed.onnx`, `agg.fixed.onnx`, and `block0..5.fixed.onnx`), while
-`prefill.py` exports all six causal FP16 prefill graphs directly from
-`model.safetensors`. To package a signed `.bbpack` archive for Android, use
-`scripts/build-apk.py --profile ming-npu-v79 --mode bbpack`.
+`prefill.py` and `decode.py` export the six causal FP16 prefill graphs and six
+block-wise W8A16 decode graphs directly from `model.safetensors`. If exporting
+from pre-existing `dec0..5.fixed.onnx` via `--src-dec-dir`, also pass `--qtts
+"$OUT/ming.qtts"` so calibration loads `model.model.norm.weight` matching
+production RMSNorm conditioning. To compile `ming.dec0..5` directly from
+pre-validated W8A16 QDQ graphs with built-in single-`EPContext` enforcement,
+pass `--compile-arch v79 --compile-out-dir "$OUT/dec-bundle" --model-fp
+"$(cat "$OUT/package.fp")" --compile-existing-qdq`.
+
+At runtime, `ming.dec0..5` execute with `low_balanced` (`PerfHint::Eco`) while
+`ming.dit`, `ming.feedback`, `ming.prefill0..5`, and `ming.wave0..5` run at
+`balanced`. Partial bundles fail closed. To package a signed `.bbpack` archive
+for Android, use `scripts/build-apk.py --profile ming-npu-v79 --mode bbpack`.
 
 With the standard audited ABI v3 QNN plugin and runtime libraries in PLUGIN_DIR,
 and the verified compiled bundle in GRAPH_DIR, run on the phone with the
@@ -70,32 +93,3 @@ from a CPU/HTP replay fixture. It writes a raw little-endian float array
 with 896 LM values, 24 K/V rows of 256 values each, then the prompt
 embeddings. The diagnostic examples require their own fixtures and never
 participate in production synthesis.
-
-## Build the canonical 20-graph Full-NPU bundle
-
-Ming uses a single canonical **20-graph Full-NPU bundle** (`ming.dit`,
-`ming.feedback`, `ming.wave0..5`, `ming.prefill0..5`, and block-wise W8A16
-`ming.dec0..5` at `capacity=383`). The CPU runs only the cached 40-position
-FP32 prompt prefix (avoiding the first-token residual outlier in FP16), stop
-head, wave `fc1` / ISTFT, and an emergency sequential fallback only if a rare
-chunk exceeds `capacity=383`.
-
-```bash
-PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/prefill.py \
-    "$WEIGHTS" "$OUT/src"
-PYTHONPATH=tools/qtts-packer:tools/qnn-locdit-export python3 tools/ming-export/decode.py \
-    --weights "$WEIGHTS" \
-    --out-dir "$OUT/src" \
-    --fixture-dir "$FIXTURE" \
-    --flow-onnx "$FLOW/guided.fixed.onnx" \
-    --agg-onnx "$FLOW/agg.fixed.onnx" \
-    --capacity 383
-python3 tools/qnn-locdit-export/compile_htp_offline.py --arch v79 \
-    --in-dir "$OUT/src" --out-dir "$OUT/bundle" --opt-mode 3 \
-    --model-fp "$(cat "$OUT/package.fp")" \
-    --subgraphs ming.dit ming.feedback ming.wave{0..5} ming.prefill{0..5} ming.dec{0..5}
-```
-
-At runtime, `ming.dec0..5` execute with `low_balanced` (`PerfHint::Eco`) while
-`ming.dit`, `ming.feedback`, `ming.prefill0..5`, and `ming.wave0..5` run at
-`balanced`. Partial bundles fail closed.
