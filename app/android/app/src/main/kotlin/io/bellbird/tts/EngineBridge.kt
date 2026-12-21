@@ -169,6 +169,22 @@ object EngineBridge {
         nativeMusicOpenStream(requestJson, cancelTokenPtr, outStatus)
     }
 
+    /**
+     * Opens the fixed public 10 s instrumental self-check stream while holding [streamResetLock]'s
+     * read lock so hot-reload reset cannot interleave with stream creation.
+     */
+    fun openMusicSelfCheckStream(
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+        expectedGeneration: Long = 0L,
+    ): Long = streamResetLock.read {
+        if (expectedGeneration > 0L && activeSnapshot?.generation != expectedGeneration) {
+            if (outStatus.isNotEmpty()) outStatus[0] = STATUS_ERR_NOT_INIT
+            return@read 0L
+        }
+        nativeMusicOpenSelfCheck(cancelTokenPtr, outStatus)
+    }
+
     const val STATUS_OK = 0
     const val STATUS_ERR_NOT_INIT = 1
     const val STATUS_ERR_INVALID_ARG = 2

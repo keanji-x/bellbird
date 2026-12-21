@@ -178,3 +178,26 @@ internal fun submitIfNotDestroyed(
         false
     }
 }
+
+/**
+ * Atomically verifies that a music generation request is still foreground, undestroyed,
+ * generation-current, and non-stale under [lock] before updating `lastError`.
+ */
+internal fun commitMusicErrorIfCurrent(
+    lock: Any,
+    destroyed: () -> Boolean,
+    genGuard: MusicGenerationGuard,
+    expectedPlaybackGen: Long?,
+    emitProgress: Boolean,
+    isStale: () -> Boolean,
+    setError: (String) -> Unit,
+    error: String,
+): Boolean = synchronized(lock) {
+    if (!emitProgress || destroyed()) return@synchronized false
+    if (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
+        return@synchronized false
+    }
+    if (isStale()) return@synchronized false
+    setError(error)
+    true
+}

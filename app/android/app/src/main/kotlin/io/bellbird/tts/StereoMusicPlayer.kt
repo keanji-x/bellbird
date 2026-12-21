@@ -737,19 +737,31 @@ internal class StereoMusicPlayer(
         expectedPlaybackGen: Long? = null,
         isStale: () -> Boolean,
     ): BufferedMusicSegment? {
+        val recordError: (String) -> Unit = { err ->
+            commitMusicErrorIfCurrent(
+                lock = stateLock,
+                destroyed = destroyed::get,
+                genGuard = genGuard,
+                expectedPlaybackGen = expectedPlaybackGen,
+                emitProgress = emitProgress,
+                isStale = isStale,
+                setError = { lastError = it },
+                error = err,
+            )
+        }
         if (!EngineBridge.ensureInitialized(appContext)) {
-            if (emitProgress) lastError = "MUSIC_ENGINE_NOT_READY"
+            recordError("MUSIC_ENGINE_NOT_READY")
             return null
         }
         val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
         if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) {
-            if (emitProgress) lastError = "MUSIC_ENGINE_NOT_READY"
+            recordError("MUSIC_ENGINE_NOT_READY")
             return null
         }
         return PlaybackAdmission.npu.withPermit(
             enabled = EngineBridge.isHtpActiveIfInitialized(),
             cancelled = isStale,
-            onTimeout = { if (emitProgress) lastError = "NPU_BUSY" },
+            onTimeout = { recordError("NPU_BUSY") },
         ) {
             val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
             val directBuf = ByteBuffer.allocateDirect(chunkBytes)
@@ -758,7 +770,7 @@ internal class StereoMusicPlayer(
             val pcmOut = ByteArrayOutputStream(StereoCrossfadeMixer.SAMPLE_RATE * StereoCrossfadeMixer.FRAME_BYTES * 8)
             val cancelPtr = EngineBridge.nativeCancelTokenNew()
             if (cancelPtr == 0L) {
-                if (emitProgress) lastError = "CANCEL_TOKEN_FAILED"
+                recordError("CANCEL_TOKEN_FAILED")
                 return@withPermit null
             }
             var poller: ScheduledFuture<*>? = null
@@ -773,7 +785,7 @@ internal class StereoMusicPlayer(
                     expectedGeneration = snapshotGen,
                 )
                 if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) {
-                    if (emitProgress) lastError = "MUSIC_OPEN_FAILED:${statusOut[0]}"
+                    recordError("MUSIC_OPEN_FAILED:${statusOut[0]}")
                     return@withPermit null
                 }
                 streamSlot.publish(streamPtr)
@@ -817,8 +829,8 @@ internal class StereoMusicPlayer(
                 while (!isStale()) {
                     val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, directBuf, meta)
                     if (st != EngineBridge.STATUS_OK) {
-                        if (st != EngineBridge.STATUS_ERR_CANCELLED && emitProgress) {
-                            lastError = "MUSIC_READ_FAILED:$st"
+                        if (st != EngineBridge.STATUS_ERR_CANCELLED) {
+                            recordError("MUSIC_READ_FAILED:$st")
                         }
                         return@withPermit null
                     }
@@ -839,7 +851,7 @@ internal class StereoMusicPlayer(
                 if (pcm.size >= StereoCrossfadeMixer.FRAME_BYTES) {
                     BufferedMusicSegment(segmentId, presetId, seed, pcm)
                 } else {
-                    if (emitProgress) lastError = "EMPTY_AUDIO"
+                    recordError("EMPTY_AUDIO")
                     null
                 }
             } finally {

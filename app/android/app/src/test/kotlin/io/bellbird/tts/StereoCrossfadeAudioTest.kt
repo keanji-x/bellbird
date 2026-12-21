@@ -271,6 +271,7 @@ class StereoCrossfadeAudioTest {
                     firstEntered.countDown()
                     assertTrue(releaseFirst.await(2L, java.util.concurrent.TimeUnit.SECONDS))
                 } finally {
+                    events.add("poller:cancel")
                     streamSlot.detachAndFree()
                     tokenSlot.detachAndFree()
                     events.add("music:cleanupDone")
@@ -299,25 +300,120 @@ class StereoCrossfadeAudioTest {
         assertFalse(musicThread.isAlive)
         assertFalse(ttsThread.isAlive)
         assertEquals(1, maxConcurrent.get())
-        // Stream and token must be freed in order BEFORE music exits and BEFORE TTS enters.
+        // Poller -> stream -> token must finish BEFORE music releases the permit and TTS enters.
         assertEquals(
-            listOf("music:enter", "freeStream:202", "freeToken:101", "music:cleanupDone", "tts:enter"),
+            listOf(
+                "music:enter",
+                "poller:cancel",
+                "freeStream:202",
+                "freeToken:101",
+                "music:cleanupDone",
+                "tts:enter",
+            ),
             events,
         )
     }
 
     @Test
-    fun musicGenerationCancelAndTimeoutSkipTokenAndStreamAllocation() {
+    fun musicErrorCommitGuardsStaleTimeoutAndPrebufferWhileRecordingCurrentTimeout() {
         val gate = PlaybackAdmission(60)
-        val cancelledDuringWait = java.util.concurrent.atomic.AtomicBoolean(false)
-        val waiterStarted = java.util.concurrent.CountDownLatch(1)
-        val timeoutFired = java.util.concurrent.atomic.AtomicBoolean(false)
-        val allocated = java.util.concurrent.atomic.AtomicInteger(0)
+        val stateLock = Any()
+        val destroyed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val genGuard = MusicGenerationGuard()
+        var lastError: String? = null
 
         assertTrue(gate.enter { false })
         try {
-            // Cancelled while waiting -> exits early, no onTimeout, no native token/stream allocation.
-            val t = Thread {
+            // 1. Stale request A times out, but main thread advances to request B and clears
+            //    lastError BEFORE onTimeout commits -> request A must NOT clobber request B.
+            val genA = genGuard.nextPlayback()
+            val timeoutReached = java.util.concurrent.CountDownLatch(1)
+            val allowCommit = java.util.concurrent.CountDownLatch(1)
+            var committedStale = true
+            val staleThread = Thread {
+                val res = gate.withPermit(
+                    enabled = true,
+                    cancelled = { false },
+                    onTimeout = {
+                        timeoutReached.countDown()
+                        assertTrue(allowCommit.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+                        committedStale = commitMusicErrorIfCurrent(
+                            lock = stateLock,
+                            destroyed = destroyed::get,
+                            genGuard = genGuard,
+                            expectedPlaybackGen = genA,
+                            emitProgress = true,
+                            isStale = { false },
+                            setError = { lastError = it },
+                            error = "NPU_BUSY",
+                        )
+                    },
+                ) { "unexpected" }
+                assertNull(res)
+            }
+            staleThread.start()
+            assertTrue(timeoutReached.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+            val genB = synchronized(stateLock) {
+                lastError = null
+                genGuard.nextPlayback()
+            }
+            allowCommit.countDown()
+            staleThread.join(2_000L)
+            assertFalse(staleThread.isAlive)
+            assertFalse(committedStale)
+            assertNull(lastError)
+
+            // 2. Foreground timeout on current generation B commits "NPU_BUSY".
+            var committedCurrent = false
+            val currentRes = gate.withPermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = {
+                    committedCurrent = commitMusicErrorIfCurrent(
+                        lock = stateLock,
+                        destroyed = destroyed::get,
+                        genGuard = genGuard,
+                        expectedPlaybackGen = genB,
+                        emitProgress = true,
+                        isStale = { !genGuard.isPlaybackCurrent(genB) },
+                        setError = { lastError = it },
+                        error = "NPU_BUSY",
+                    )
+                },
+            ) { "unexpected" }
+            assertNull(currentRes)
+            assertTrue(committedCurrent)
+            assertEquals("NPU_BUSY", lastError)
+
+            // 3. Background prebuffer timeout (emitProgress = false) never pollutes foreground lastError.
+            synchronized(stateLock) { lastError = null }
+            var committedPrebuffer = true
+            val prebufRes = gate.withPermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = {
+                    committedPrebuffer = commitMusicErrorIfCurrent(
+                        lock = stateLock,
+                        destroyed = destroyed::get,
+                        genGuard = genGuard,
+                        expectedPlaybackGen = null,
+                        emitProgress = false,
+                        isStale = { false },
+                        setError = { lastError = it },
+                        error = "NPU_BUSY",
+                    )
+                },
+            ) { "unexpected" }
+            assertNull(prebufRes)
+            assertFalse(committedPrebuffer)
+            assertNull(lastError)
+
+            // 4. Cancelled request waiting on permit skips onTimeout and native allocation completely.
+            val cancelledDuringWait = java.util.concurrent.atomic.AtomicBoolean(false)
+            val waiterStarted = java.util.concurrent.CountDownLatch(1)
+            val timeoutFired = java.util.concurrent.atomic.AtomicBoolean(false)
+            val allocated = java.util.concurrent.atomic.AtomicInteger(0)
+            val cancelThread = Thread {
                 val res = gate.withPermit(
                     enabled = true,
                     cancelled = {
@@ -330,25 +426,12 @@ class StereoCrossfadeAudioTest {
                 }
                 assertNull(res)
             }
-            t.start()
+            cancelThread.start()
             assertTrue(waiterStarted.await(2L, java.util.concurrent.TimeUnit.SECONDS))
             cancelledDuringWait.set(true)
-            t.join(1_000L)
-            assertFalse(t.isAlive)
+            cancelThread.join(1_000L)
+            assertFalse(cancelThread.isAlive)
             assertFalse(timeoutFired.get())
-            assertEquals(0, allocated.get())
-
-            // Uncancelled timeout -> invokes onTimeout (NPU_BUSY) with zero native allocation.
-            var lastError: String? = null
-            val res = gate.withPermit(
-                enabled = true,
-                cancelled = { false },
-                onTimeout = { lastError = "NPU_BUSY" },
-            ) {
-                allocated.incrementAndGet()
-            }
-            assertNull(res)
-            assertEquals("NPU_BUSY", lastError)
             assertEquals(0, allocated.get())
         } finally {
             gate.leave()
@@ -373,14 +456,15 @@ class StereoCrossfadeAudioTest {
             try {
                 null
             } finally {
+                events.add("poller:cancel")
                 streamSlot.detachAndFree()
                 tokenSlot.detachAndFree()
             }
         }
         assertNull(openFailResult)
-        assertEquals(listOf("freeToken:7"), events)
+        assertEquals(listOf("poller:cancel", "freeToken:7"), events)
 
-        // Simulated exception while stream is active frees stream before token and releases permit.
+        // Simulated exception while stream is active frees poller -> stream -> token -> permit.
         events.clear()
         val threw = runCatching {
             gate.withPermit(enabled = true, cancelled = { false }) {
@@ -389,13 +473,14 @@ class StereoCrossfadeAudioTest {
                     streamSlot.publish(18L)
                     throw IllegalStateException("read exploded")
                 } finally {
+                    events.add("poller:cancel")
                     streamSlot.detachAndFree()
                     tokenSlot.detachAndFree()
                 }
             }
         }.isFailure
         assertTrue(threw)
-        assertEquals(listOf("freeStream:18", "freeToken:8"), events)
+        assertEquals(listOf("poller:cancel", "freeStream:18", "freeToken:8"), events)
         assertTrue(gate.enter { false })
         gate.leave()
     }

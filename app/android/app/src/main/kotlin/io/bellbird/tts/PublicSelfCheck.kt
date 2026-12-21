@@ -79,43 +79,64 @@ internal class PublicSelfCheck private constructor(
 
         fun runMusic(context: Context): MusicSelfCheckResult? {
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
-            if (!ready || !EngineBridge.isMusicModalityActive()) return null
-            val statusOut = IntArray(1)
-            val startNs = System.nanoTime()
-            val handle = EngineBridge.nativeMusicOpenSelfCheck(0L, statusOut)
-            if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return null
-            try {
+            if (!ready) return null
+            val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
+            if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) return null
+            return PlaybackAdmission.npu.withPermit(
+                enabled = EngineBridge.isHtpActiveIfInitialized(),
+                cancelled = { false },
+            ) {
                 val chunkBytes = EngineBridge.MUSIC_SAMPLE_RATE / 5 * EngineBridge.MUSIC_FRAME_BYTES
                 val buffer = ByteBuffer.allocateDirect(chunkBytes)
                 val meta = IntArray(2)
-                var totalBytes = 0L
-                var firstPcmMs: Long? = null
-                while (true) {
-                    val status = EngineBridge.nativeMusicReadPcmInto(handle, buffer, meta)
-                    if (status != EngineBridge.STATUS_OK) return null
-                    val count = meta[0]
-                    val isFinal = meta[1] != 0
-                    if (count < 0 || count > chunkBytes || count % EngineBridge.MUSIC_FRAME_BYTES != 0) {
-                        return null
+                val statusOut = IntArray(1)
+                val cancelPtr = EngineBridge.nativeCancelTokenNew()
+                if (cancelPtr == 0L) return@withPermit null
+                var handle = 0L
+                try {
+                    val startNs = System.nanoTime()
+                    handle = EngineBridge.openMusicSelfCheckStream(
+                        cancelTokenPtr = cancelPtr,
+                        outStatus = statusOut,
+                        expectedGeneration = snapshotGen,
+                    )
+                    if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withPermit null
+                    var totalBytes = 0L
+                    var firstPcmMs: Long? = null
+                    while (true) {
+                        val status = EngineBridge.nativeMusicReadPcmInto(handle, buffer, meta)
+                        if (status != EngineBridge.STATUS_OK) return@withPermit null
+                        val count = meta[0]
+                        val isFinal = meta[1] != 0
+                        if (count < 0 || count > chunkBytes || count % EngineBridge.MUSIC_FRAME_BYTES != 0) {
+                            return@withPermit null
+                        }
+                        if (count > 0) {
+                            if (firstPcmMs == null) firstPcmMs = (System.nanoTime() - startNs) / 1_000_000L
+                            totalBytes += count.toLong()
+                        }
+                        if (isFinal) break
                     }
-                    if (count > 0) {
-                        if (firstPcmMs == null) firstPcmMs = (System.nanoTime() - startNs) / 1_000_000L
-                        totalBytes += count.toLong()
+                    if (totalBytes <= 0L) return@withPermit null
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+                    val audioMs = computeMusicAudioMs(totalBytes)
+                    MusicSelfCheckResult(
+                        totalBytes = totalBytes,
+                        audioMs = audioMs,
+                        elapsedMs = elapsedMs,
+                        firstPcmMs = firstPcmMs,
+                        rtf = computeRealTimeFactor(elapsedMs, audioMs),
+                    )
+                } finally {
+                    // Always free stream BEFORE cancel token, and finish both BEFORE permit release.
+                    try {
+                        if (handle != 0L) {
+                            EngineBridge.nativeMusicStreamFree(handle)
+                        }
+                    } finally {
+                        EngineBridge.nativeCancelTokenFree(cancelPtr)
                     }
-                    if (isFinal) break
                 }
-                if (totalBytes <= 0L) return null
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
-                val audioMs = computeMusicAudioMs(totalBytes)
-                return MusicSelfCheckResult(
-                    totalBytes = totalBytes,
-                    audioMs = audioMs,
-                    elapsedMs = elapsedMs,
-                    firstPcmMs = firstPcmMs,
-                    rtf = computeRealTimeFactor(elapsedMs, audioMs),
-                )
-            } finally {
-                EngineBridge.nativeMusicStreamFree(handle)
             }
         }
 
