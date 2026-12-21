@@ -2,9 +2,7 @@
 //! transposed-conv tap transpose, and HAL conv/snake re-exports).
 
 use voice_contract::TtsError;
-pub use voice_hal::ops::{
-    causal_conv1d, snake_activation_inplace, snake_beta_inplace_time_major, snake_beta_time_major,
-};
+pub use voice_hal::ops::{snake_beta_inplace_time_major, snake_beta_time_major};
 use voice_hal::ClusterThreadPool;
 
 use crate::tensor::FloatWeightView;

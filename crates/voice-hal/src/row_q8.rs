@@ -1,5 +1,7 @@
 //! Single-vector projection using one symmetric FP32 scale per output row.
 use crate::thread_pool::ClusterThreadPool;
+#[cfg(target_arch = "aarch64")]
+use crate::topology::runtime_features;
 
 /// Row-major canonical storage. No ISA-specific packing is needed.
 pub struct RowQ8<'a> {
@@ -61,7 +63,7 @@ impl<'a> RowQ8<'a> {
             .checked_add(out.len())
             .is_some_and(|end| end <= self.scales.len()));
         #[cfg(target_arch = "aarch64")]
-        let fast = std::arch::is_aarch64_feature_detected!("dotprod") && self.k.is_multiple_of(16);
+        let fast = runtime_features().arm_dotprod && self.k.is_multiple_of(16);
         #[cfg(target_arch = "aarch64")]
         if fast {
             let mut j = 0;
@@ -163,9 +165,9 @@ impl<'a> RowQ8<'a> {
         let py = SendMutF32(y.as_mut_ptr());
 
         #[cfg(target_arch = "aarch64")]
-        let use_i8mm = std::arch::is_aarch64_feature_detected!("i8mm") && k.is_multiple_of(8);
+        let use_i8mm = runtime_features().arm_i8mm && k.is_multiple_of(8);
         #[cfg(target_arch = "aarch64")]
-        let use_dot = std::arch::is_aarch64_feature_detected!("dotprod") && k.is_multiple_of(16);
+        let use_dot = runtime_features().arm_dotprod && k.is_multiple_of(16);
 
         pool.parallel_for(n, 16, |row_start, row_end| {
             let mut row = row_start;

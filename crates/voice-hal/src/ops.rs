@@ -1,11 +1,10 @@
 //! Core model-agnostic Voice operator primitives (`voice-hal`).
 //!
-//! Covers all 6 Voice primitive families:
+//! Covers core primitive families:
 //! - Normalization & RoPE (`rmsnorm`, `rope_apply_inplace`)
 //! - Gated MLP activations (`silu_mul` SwiGLU)
-//! - Ultra-short-sequence L1-resident GQA Attention (`gqa_short_seq_attn`, specialized for `L <= 16`)
-//! - Quantized `Q8_0_G32` head projection (`matmul_q8_g32`, used for Code Predictor 15 `lm_head`s)
-//! - Speech Decoder primitives (`causal_conv1d`, `snake_activation`)
+//! - Quantized `Q8_0_G32` head projection (`matmul_q8_g32`)
+//! - Strided SGEMM and Snake-beta speech decoder primitives
 
 use std::mem::MaybeUninit;
 
@@ -346,87 +345,6 @@ impl RopeTable {
     }
 }
 
-/// Branchless stack-allocated GQA Attention specialized for ultra-short sequences (`L <= 16`)
-/// in Qwen3-TTS 5-layer Code Predictor!
-///
-/// Zero heap allocations, zero thread synchronization overhead: the entire KV cache for a
-/// single Code Predictor step (`L <= 16`, `kv_heads=8`, `head_dim=128`) is only `<= 64 KB`,
-/// staying 100% resident in Oryon L1/L2 cache.
-///
-/// Layout:
-/// - `q`: `[num_heads, head_dim]`
-/// - `k_cache`: `[max_seq, num_kv_heads, head_dim]`
-/// - `v_cache`: `[max_seq, num_kv_heads, head_dim]`
-/// - `out`: `[num_heads, head_dim]`
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn gqa_short_seq_attn(
-    q: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
-    seq_len: usize,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    out: &mut [f32],
-) {
-    assert!((1..=16).contains(&seq_len));
-    assert!(num_heads > 0 && num_kv_heads > 0 && head_dim > 0);
-    assert_eq!(num_heads % num_kv_heads, 0);
-    assert_eq!(q.len(), elements(num_heads, head_dim));
-    assert_eq!(out.len(), q.len());
-    let needed = elements(seq_len, elements(num_kv_heads, head_dim));
-    assert!(k_cache.len() >= needed && v_cache.len() >= needed);
-    let group_size = num_heads / num_kv_heads;
-    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
-    let kv_step_stride = num_kv_heads * head_dim;
-
-    let mut scores = [0.0f32; 16];
-
-    for h in 0..num_heads {
-        let kv_h = h / group_size;
-        let q_head = &q[h * head_dim..(h + 1) * head_dim];
-        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
-
-        // 1. Dot products Q · K[t] for t in 0..seq_len
-        let mut max_score = f32::NEG_INFINITY;
-        for t in 0..seq_len {
-            let k_head = &k_cache[t * kv_step_stride + kv_h * head_dim..][..head_dim];
-            let mut dot = 0.0f32;
-            for d in 0..head_dim {
-                dot += q_head[d] * k_head[d];
-            }
-            let sc = dot * inv_sqrt_d;
-            scores[t] = sc;
-            if sc > max_score {
-                max_score = sc;
-            }
-        }
-
-        // 2. Numerically stable inline Softmax over `seq_len <= 16`
-        let mut sum_exp = 0.0f32;
-        for sc in &mut scores[..seq_len] {
-            let e = (*sc - max_score).exp();
-            *sc = e;
-            sum_exp += e;
-        }
-        let inv_sum = 1.0f32 / sum_exp;
-        for sc in &mut scores[..seq_len] {
-            *sc *= inv_sum;
-        }
-
-        // 3. Weighted sum over V[t]
-        out_head.fill(0.0);
-        for t in 0..seq_len {
-            let w = scores[t];
-            let v_head = &v_cache[t * kv_step_stride + kv_h * head_dim..][..head_dim];
-            for d in 0..head_dim {
-                out_head[d] += w * v_head[d];
-            }
-        }
-    }
-}
-
 /// Parallel `Q8_0_G32` MatMul (`dst[M, N] = lhs[M, K] * W_q8[N, K]^T`) for Code Predictor
 /// 15 `lm_head` projections and sensitive `v_proj`/`down_proj` layers.
 pub fn matmul_q8_g32(
@@ -670,65 +588,6 @@ pub fn matmul_q8_g32_prequant(
         };
         assert_eq!(rc, 0, "voice_kai_matmul_q8_g32_slice failed");
     });
-}
-
-/// Fused Snake activation used in Qwen3-TTS `Code2Wav` (BigVGAN/Mimi-derived Vocoder):
-/// `y[c, t] = x[c, t] + (1 / alpha[c]) * sin^2(alpha[c] * x[c, t])`.
-/// Always kept in FP32 accumulation to prevent metallic high-frequency artifacts.
-pub fn snake_activation_inplace(data: &mut [f32], channels: usize, frames: usize, alpha: &[f32]) {
-    assert_eq!(data.len(), elements(channels, frames));
-    assert_eq!(alpha.len(), channels);
-    for c in 0..channels {
-        let a = alpha[c];
-        let inv_a = if a.abs() > 1e-8 { 1.0 / a } else { 0.0 };
-        let row = &mut data[c * frames..(c + 1) * frames];
-        for v in row.iter_mut() {
-            let s = (a * *v).sin();
-            *v += inv_a * s * s;
-        }
-    }
-}
-
-/// Streaming Causal 1D Convolution (`[C_in, T] -> [C_out, T]`) with left-only causal padding.
-/// `weight`: `[C_out, C_in, kernel_size]`, `bias`: optional `[C_out]`.
-#[allow(clippy::too_many_arguments)]
-pub fn causal_conv1d(
-    input: &[f32],
-    c_in: usize,
-    frames: usize,
-    weight: &[f32],
-    bias: Option<&[f32]>,
-    c_out: usize,
-    kernel_size: usize,
-    dilation: usize,
-    output: &mut [f32],
-) {
-    assert!(kernel_size > 0 && (kernel_size - 1).checked_mul(dilation).is_some());
-    if let Some(b) = bias {
-        assert!(b.len() >= c_out);
-    }
-    assert_eq!(input.len(), elements(c_in, frames));
-    assert_eq!(weight.len(), elements(elements(c_out, c_in), kernel_size));
-    assert_eq!(output.len(), elements(c_out, frames));
-
-    for oc in 0..c_out {
-        let b_val = bias.map_or(0.0, |b| b[oc]);
-        let out_row = &mut output[oc * frames..(oc + 1) * frames];
-        for t in 0..frames {
-            let mut acc = b_val;
-            for ic in 0..c_in {
-                let in_row = &input[ic * frames..(ic + 1) * frames];
-                let w_row = &weight[(oc * c_in + ic) * kernel_size..][..kernel_size];
-                for (k, &w) in w_row.iter().enumerate() {
-                    let tap = (kernel_size - 1 - k) * dilation;
-                    if t >= tap {
-                        acc += in_row[t - tap] * w;
-                    }
-                }
-            }
-            out_row[t] = acc;
-        }
-    }
 }
 
 /// Multi-threaded, NEON-accelerated strided NT SGEMM (`FP32` activations × `FP32` weights):
@@ -1168,52 +1027,6 @@ pub fn snake_beta_inplace_time_major(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn short_seq_gqa_attention_is_normalized_and_exact() {
-        let num_heads = 4;
-        let num_kv_heads = 2;
-        let head_dim = 8;
-        let seq_len = 5;
-        let q = vec![0.5f32; num_heads * head_dim];
-        let mut k = vec![0.0f32; seq_len * num_kv_heads * head_dim];
-        let mut v = vec![0.0f32; seq_len * num_kv_heads * head_dim];
-        for t in 0..seq_len {
-            for i in 0..(num_kv_heads * head_dim) {
-                k[t * num_kv_heads * head_dim + i] = (t as f32 + 1.0) * 0.1;
-                v[t * num_kv_heads * head_dim + i] = (t as f32) * 2.0;
-            }
-        }
-        let mut out = vec![0.0f32; num_heads * head_dim];
-        gqa_short_seq_attn(
-            &q,
-            &k,
-            &v,
-            seq_len,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            &mut out,
-        );
-        // Since keys increase monotonically with t and q > 0, attention weights skew toward larger v.
-        assert!(out[0] > 4.0 && out[0] < 8.0);
-        // Heads sharing the same kv group with identical q must match identically.
-        assert!((out[0] - out[head_dim]).abs() < 1e-6);
-    }
-
-    #[test]
-    fn snake_and_causal_conv1d_behave_causally() {
-        let mut x = vec![0.5f32, -0.5, 1.0, 0.0];
-        snake_activation_inplace(&mut x, 2, 2, &[1.0, 2.0]);
-        assert!(x[0] > 0.5);
-        assert!((x[3] - 0.0).abs() < 1e-6);
-
-        let inp = vec![1.0f32, 2.0, 3.0, 4.0]; // C_in=1, T=4
-        let w = vec![0.5f32, 1.0]; // kernel=2: w[0]*x[t-1] + w[1]*x[t]
-        let mut out = vec![0.0f32; 4];
-        causal_conv1d(&inp, 1, 4, &w, None, 1, 2, 1, &mut out);
-        assert_eq!(out, vec![1.0, 2.5, 4.0, 5.5]);
-    }
 
     #[test]
     fn matmul_q8_g32_matches_fp32_reference_for_m1_and_m4() {

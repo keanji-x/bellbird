@@ -273,23 +273,26 @@ pub fn query_q4_layout(
     Ok(info)
 }
 
-pub(crate) fn validate_q4_data(
-    view: RepackedQ4View<'_>,
+fn validate_q4_data(
+    isa: IsaTier,
+    n: usize,
+    k: usize,
+    bl: usize,
+    layout: KaiLayoutInfo,
+    data: &[u8],
     expected_bias: Option<bool>,
 ) -> Result<(), String> {
-    if view.data.len() != view.layout.packed_bytes
-        || !(view.data.as_ptr() as usize).is_multiple_of(8)
-    {
+    if data.len() != layout.packed_bytes || !(data.as_ptr() as usize).is_multiple_of(8) {
         return Err("invalid Q4 data capacity or alignment".into());
     }
-    if runtime_features().q4_tag(view.isa) == 0 {
+    if runtime_features().q4_tag(isa) == 0 {
         let rc = unsafe {
             voice_kai_validate_portable_q4(
-                view.n,
-                view.k,
-                view.bl,
-                view.data.as_ptr().cast(),
-                view.data.len(),
+                n,
+                k,
+                bl,
+                data.as_ptr().cast(),
+                data.len(),
                 expected_bias.map_or(-1, i32::from),
             )
         };
@@ -357,29 +360,180 @@ pub fn repack_q4_g32_into(
     Ok(info)
 }
 
-/// Owned repacked `Q4_0_G32` weight matrix ready for `KleidiCpuBackend` execution.
+/// 8-byte aligned owned byte buffer (`align_of::<u64>() == 8` on allocation and `Clone`).
 #[derive(Debug, Clone)]
-pub struct RepackedQ4Matrix {
-    pub isa: IsaTier,
-    pub n: usize,
-    pub k: usize,
-    pub bl: usize,
-    pub layout: KaiLayoutInfo,
-    pub data: Vec<u8>,
+struct AlignedBytes8 {
+    words: Vec<u64>,
+    byte_len: usize,
 }
 
-/// Borrowed view over a repacked `Q4_0_G32` matrix (e.g. directly inside an `mmap`'d `.repack` file).
+impl AlignedBytes8 {
+    fn zeroed(byte_len: usize) -> Self {
+        Self {
+            words: vec![0u64; byte_len.div_ceil(std::mem::size_of::<u64>())],
+            byte_len,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        // Safety: `self.words` is initialized `u64` storage covering at least `self.byte_len`
+        // bytes and aligned to 8 bytes.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.byte_len) }
+    }
+
+    #[inline]
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // Safety: `self.words` is uniquely borrowed initialized `u64` storage covering at least
+        // `self.byte_len` bytes and aligned to 8 bytes.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.byte_len)
+        }
+    }
+}
+
+/// Owned repacked `Q4_0_G32` weight matrix ready for `KleidiCpuBackend` execution.
+///
+/// Fields are private and `data` is 8-byte aligned so layout, alignment, and portable-header
+/// invariants hold by construction across moves and clones.
+#[derive(Debug, Clone)]
+pub struct RepackedQ4Matrix {
+    isa: IsaTier,
+    n: usize,
+    k: usize,
+    bl: usize,
+    layout: KaiLayoutInfo,
+    data: AlignedBytes8,
+}
+
+/// Borrowed view over a validated repacked `Q4_0_G32` matrix (e.g. inside an `mmap`'d `.repack`).
+///
+/// Fields are private so callers cannot construct or mutate an invalid layout or buffer slice.
 #[derive(Debug, Clone, Copy)]
 pub struct RepackedQ4View<'a> {
-    pub isa: IsaTier,
-    pub n: usize,
-    pub k: usize,
-    pub bl: usize,
-    pub layout: KaiLayoutInfo,
-    pub data: &'a [u8],
+    isa: IsaTier,
+    n: usize,
+    k: usize,
+    bl: usize,
+    layout: KaiLayoutInfo,
+    data: &'a [u8],
+}
+
+impl<'a> RepackedQ4View<'a> {
+    /// Construct a validated view by checking both layout metadata and packed buffer contents.
+    pub fn try_new(
+        isa: IsaTier,
+        n: usize,
+        k: usize,
+        bl: usize,
+        layout: KaiLayoutInfo,
+        data: &'a [u8],
+        expected_bias: Option<bool>,
+    ) -> Result<Self, String> {
+        let expected = query_q4_layout(isa, n, k, bl)?;
+        if layout != expected {
+            return Err("incompatible Q4 layout".into());
+        }
+        Self::try_from_layout(isa, n, k, bl, layout, data, expected_bias)
+    }
+
+    /// Construct a view using a `layout` already obtained from [`query_q4_layout`].
+    pub(crate) fn try_from_layout(
+        isa: IsaTier,
+        n: usize,
+        k: usize,
+        bl: usize,
+        layout: KaiLayoutInfo,
+        data: &'a [u8],
+        expected_bias: Option<bool>,
+    ) -> Result<Self, String> {
+        validate_q4_data(isa, n, k, bl, layout, data, expected_bias)?;
+        Ok(Self {
+            isa,
+            n,
+            k,
+            bl,
+            layout,
+            data,
+        })
+    }
+
+    /// Wrap parts already validated against the same immutable backing storage (e.g. `RepackCache`).
+    pub(crate) fn from_validated_parts(
+        isa: IsaTier,
+        n: usize,
+        k: usize,
+        bl: usize,
+        layout: KaiLayoutInfo,
+        data: &'a [u8],
+    ) -> Self {
+        debug_assert_eq!(data.len(), layout.packed_bytes);
+        debug_assert!((data.as_ptr() as usize).is_multiple_of(8));
+        Self {
+            isa,
+            n,
+            k,
+            bl,
+            layout,
+            data,
+        }
+    }
+
+    #[inline]
+    pub fn isa(&self) -> IsaTier {
+        self.isa
+    }
+
+    #[inline]
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub fn bl(&self) -> usize {
+        self.bl
+    }
+
+    #[inline]
+    pub fn layout(&self) -> KaiLayoutInfo {
+        self.layout
+    }
+
+    #[inline]
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
 }
 
 impl RepackedQ4Matrix {
+    pub fn isa(&self) -> IsaTier {
+        self.isa
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    pub fn bl(&self) -> usize {
+        self.bl
+    }
+
+    pub fn layout(&self) -> KaiLayoutInfo {
+        self.layout
+    }
+
+    pub fn data(&self) -> &[u8] {
+        self.data.as_bytes()
+    }
     pub fn from_canonical(
         isa: IsaTier,
         canonical: &CanonicalQ4G32,
@@ -392,7 +546,7 @@ impl RepackedQ4Matrix {
         {
             return Err("invalid canonical Q4 buffers".into());
         }
-        let mut data = vec![0u8; layout.packed_bytes];
+        let mut data = AlignedBytes8::zeroed(layout.packed_bytes);
         repack_q4_g32_into(
             isa,
             canonical.n,
@@ -401,7 +555,7 @@ impl RepackedQ4Matrix {
             &canonical.quants_qsu4,
             &canonical.scales_bf16,
             bias_opt,
-            &mut data,
+            data.as_bytes_mut(),
         )?;
         Ok(Self {
             isa,
@@ -436,7 +590,7 @@ impl RepackedQ4Matrix {
             k: self.k,
             bl: self.bl,
             layout: self.layout,
-            data: &self.data,
+            data: self.data.as_bytes(),
         }
     }
 }
@@ -485,10 +639,19 @@ impl KleidiCpuBackend {
         if m == 0 {
             return;
         }
-        let layout = query_q4_layout(rhs.isa, rhs.n, rhs.k, rhs.bl).expect("invalid Q4 dimensions");
-        assert_eq!(rhs.layout, layout, "incompatible Q4 layout");
-        validate_q4_data(rhs, None).expect("invalid Q4 packed view");
         assert_eq!(rhs.isa, self.isa_tier);
+        debug_assert_eq!(
+            query_q4_layout(rhs.isa, rhs.n, rhs.k, rhs.bl),
+            Ok(rhs.layout),
+            "incompatible Q4 layout"
+        );
+        debug_assert!(
+            validate_q4_data(
+                rhs.isa, rhs.n, rhs.k, rhs.bl, rhs.layout, rhs.data, None
+            )
+            .is_ok(),
+            "invalid Q4 packed view"
+        );
 
         let isa_tag = runtime_features().q4_tag(self.isa_tier);
         let lhs_bytes = unsafe { voice_kai_lhs_packed_size(isa_tag, m, rhs.k) };
@@ -527,8 +690,8 @@ impl KleidiCpuBackend {
                         lhs_ptr as *const c_void,
                         rhs_ptr as *const c_void,
                         lhs_bytes,
-                        layout.packed_bytes,
-                        layout.nr,
+                        rhs.layout.packed_bytes,
+                        rhs.layout.nr,
                         dst_ptr as *mut f32,
                         rhs.n,
                     )
@@ -612,30 +775,84 @@ mod tests {
     }
 
     #[test]
-    fn malformed_q4_views_never_reach_kernel() {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
-        let backend = KleidiCpuBackend::new(IsaTier::Scalar);
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
-        let arena = StaticArena::new(1024);
+    fn malformed_q4_views_rejected_at_construction() {
         let mut matrix =
             RepackedQ4Matrix::quantize_and_repack(IsaTier::Scalar, &[1.; 64], 2, 32, None).unwrap();
         assert!(query_q4_layout(IsaTier::Scalar, usize::MAX, 32, 32).is_err());
         assert!(query_q4_layout(IsaTier::Scalar, 2, 32, 0).is_err());
-        matrix.data[40..48].fill(255);
-        for case in 0..3 {
-            let mut view = matrix.as_view();
-            match case {
-                0 => view.layout.n_step = usize::MAX,
-                1 => view.data = &view.data[..64],
-                _ => {}
-            }
-            let mut dst = [2.; 2];
-            assert!(catch_unwind(AssertUnwindSafe(
-                || backend.matmul_q4_g32(&pool, &arena, 1, &[1.; 32], view, &mut dst)
-            ))
-            .is_err());
-            assert_eq!(dst, [2.; 2]);
-        }
+
+        // Valid layout & bytes succeed.
+        assert!(RepackedQ4View::try_new(
+            IsaTier::Scalar,
+            matrix.n,
+            matrix.k,
+            matrix.bl,
+            matrix.layout,
+            matrix.data(),
+            Some(false),
+        )
+        .is_ok());
+
+        // Forged layout rejected.
+        let mut bad_layout = matrix.layout;
+        bad_layout.n_step = usize::MAX;
+        assert!(RepackedQ4View::try_new(
+            IsaTier::Scalar,
+            matrix.n,
+            matrix.k,
+            matrix.bl,
+            bad_layout,
+            matrix.data(),
+            None,
+        )
+        .is_err());
+
+        // Truncated data rejected.
+        assert!(RepackedQ4View::try_new(
+            IsaTier::Scalar,
+            matrix.n,
+            matrix.k,
+            matrix.bl,
+            matrix.layout,
+            &matrix.data()[..64],
+            None,
+        )
+        .is_err());
+
+        // Corrupted portable header rejected.
+        matrix.data.as_bytes_mut()[40..48].fill(255);
+        assert!(RepackedQ4View::try_new(
+            IsaTier::Scalar,
+            matrix.n,
+            matrix.k,
+            matrix.bl,
+            matrix.layout,
+            matrix.data(),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cloned_repacked_q4_matrix_preserves_8byte_alignment_and_matmul() {
+        let backend = KleidiCpuBackend::new(IsaTier::Scalar);
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let arena = StaticArena::new(4096);
+        let weights: Vec<f32> = (0..128).map(|i| (i as f32 * 0.13).sin()).collect();
+        let original =
+            RepackedQ4Matrix::quantize_and_repack(IsaTier::Scalar, &weights, 4, 32, None).unwrap();
+        let cloned = original.clone();
+
+        assert_eq!(original.as_view().data().as_ptr() as usize % 8, 0);
+        assert_eq!(cloned.as_view().data().as_ptr() as usize % 8, 0);
+        assert_eq!(original.data(), cloned.data());
+
+        let lhs: Vec<f32> = (0..32).map(|i| (i as f32 * 0.21).cos()).collect();
+        let mut out_orig = [0.0f32; 4];
+        let mut out_clone = [0.0f32; 4];
+        backend.matmul_q4_g32(&pool, &arena, 1, &lhs, original.as_view(), &mut out_orig);
+        backend.matmul_q4_g32(&pool, &arena, 1, &lhs, cloned.as_view(), &mut out_clone);
+        assert_eq!(out_orig, out_clone);
     }
 
     #[test]
