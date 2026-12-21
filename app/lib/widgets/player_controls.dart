@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/model_capabilities.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
@@ -15,16 +16,18 @@ class PlayerControls extends StatelessWidget {
     required this.compact,
     required this.phase,
     required this.showWaitHint,
-    required this.singleVoice,
+    this.capabilities = const ModelCapabilities(),
+    this.singleVoice,
     required this.roleMode,
     required this.engineStatus,
     required this.prompt,
     required this.onEdit,
-    required this.onSettings,
+    this.onSettings,
     required this.onEnable,
     required this.onSkip,
     required this.onPlay,
     required this.onVoices,
+    this.onModelInfo,
     this.hideMissingModelNotice = false,
     this.initProgress,
     this.showLoadingHint = false,
@@ -34,17 +37,20 @@ class PlayerControls extends StatelessWidget {
   final bool compact;
   final PreviewPhase phase;
   final bool showWaitHint;
-  final bool singleVoice;
+  final ModelCapabilities capabilities;
+  final bool? singleVoice;
   final bool roleMode;
+  bool get _singleVoice => singleVoice ?? !capabilities.supportsVoiceSwitching;
   bool get _busy => phase == PreviewPhase.loading || phase.waiting;
   final EngineStatus engineStatus;
   final ReadingPrompt prompt;
   final VoidCallback onEdit;
-  final VoidCallback onSettings;
+  final VoidCallback? onSettings;
   final VoidCallback onEnable;
   final ValueChanged<int> onSkip;
   final VoidCallback onPlay;
   final VoidCallback onVoices;
+  final VoidCallback? onModelInfo;
   final bool hideMissingModelNotice;
   final EngineInitProgress? initProgress;
   final bool showLoadingHint;
@@ -268,7 +274,9 @@ class PlayerControls extends StatelessWidget {
   }
 
   Widget _setupPrompt(AppStrings s) {
-    if (!engineStatus.ready || prompt == ReadingPrompt.hidden) {
+    if (!engineStatus.ready ||
+        !capabilities.systemTtsEligible ||
+        prompt == ReadingPrompt.hidden) {
       return const SizedBox.shrink();
     }
     if (prompt == ReadingPrompt.confirmed) {
@@ -372,7 +380,7 @@ class PlayerControls extends StatelessWidget {
         child: Row(
           children: [
             Expanded(child: _editButton(pal.inkSecondary, s)),
-            if (!singleVoice)
+            if (!_singleVoice)
               Expanded(
                 child: TransportKey(
                   key: const Key('prev_voice_btn'),
@@ -393,7 +401,7 @@ class PlayerControls extends StatelessWidget {
                 onTap: onPlay,
               ),
             ),
-            if (!singleVoice)
+            if (!_singleVoice)
               Expanded(
                 child: TransportKey(
                   key: const Key('next_voice_btn'),
@@ -404,17 +412,8 @@ class PlayerControls extends StatelessWidget {
                 ),
               ),
             Expanded(
-              child: singleVoice
+              child: capabilities.hasVoiceListAction
                   ? IconButton(
-                      key: const Key('system_settings_btn'),
-                      tooltip: s.systemSettingsTooltip,
-                      onPressed: onSettings,
-                      icon: PlayerIcon(
-                        PlayerSymbol.settings,
-                        color: pal.inkSecondary,
-                      ),
-                    )
-                  : IconButton(
                       key: const Key('voice_list_btn'),
                       tooltip: roleMode
                           ? s.switchRoleTooltip
@@ -422,6 +421,16 @@ class PlayerControls extends StatelessWidget {
                       onPressed: onVoices,
                       icon: PlayerIcon(
                         PlayerSymbol.people,
+                        color: pal.inkSecondary,
+                      ),
+                    )
+                  : IconButton(
+                      key: const Key('model_info_btn'),
+                      tooltip: s.modelInfoTooltip,
+                      onPressed: onModelInfo,
+                      icon: Icon(
+                        Icons.layers_outlined,
+                        size: 23,
                         color: pal.inkSecondary,
                       ),
                     ),

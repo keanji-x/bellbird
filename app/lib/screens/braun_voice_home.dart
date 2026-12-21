@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../controllers/home_playback_controller.dart';
 import '../l10n/app_strings.dart';
+import '../models/model_capabilities.dart';
 import '../models/model_guide_info.dart';
 import '../models/reading_setup.dart';
 import '../models/voice_models.dart';
@@ -12,7 +13,9 @@ import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
+import '../widgets/model_info_sheet.dart';
 import '../widgets/player_controls.dart';
+import '../widgets/player_symbol.dart';
 import '../widgets/reading_settings_sheet.dart';
 import '../widgets/reading_window.dart';
 import '../widgets/role_menu.dart';
@@ -364,6 +367,40 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
+  Future<void> _openModelSelectionPage() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => AppLanguageScope(
+          controller: _effectiveLanguageController,
+          child: ModelSelectionPage(
+            bridge: _bridge,
+            palette: _ctrl.currentVoice.palette,
+            guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
+            engineStatus: _ctrl.engineStatus,
+            onboarding: false,
+            onModelReady: _ctrl.recheckModelPack,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openModelInfoSheet() async {
+    await _ctrl.voiceLoad;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final switchModel = await showModelInfoSheet(
+      context: context,
+      palette: _ctrl.currentVoice.palette,
+      voice: _ctrl.currentVoice,
+      engineStatus: _ctrl.engineStatus,
+      capabilities: _ctrl.capabilities,
+      languageController: _effectiveLanguageController,
+    );
+    if (switchModel == true && mounted) {
+      await _openModelSelectionPage();
+    }
+  }
+
   Future<ReadingSettingsAction?> _showSettingsSheet() async {
     final action = await showReadingSettings(
       context: context,
@@ -371,26 +408,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       setup: _ctrl.reading.snapshot,
       openBattery: _bridge.openHyperOsBatterySettings,
       openAutoStart: _bridge.openHyperOsAutoStartSettings,
+      systemTtsEligible: _ctrl.capabilities.systemTtsEligible,
       languageController: _effectiveLanguageController,
       onSelectLanguage: _ctrl.selectAppLanguage,
     );
     if (!mounted || action == null) return null;
     if (action == ReadingSettingsAction.models) {
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => AppLanguageScope(
-            controller: _effectiveLanguageController,
-            child: ModelSelectionPage(
-              bridge: _bridge,
-              palette: _ctrl.currentVoice.palette,
-              guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
-              engineStatus: _ctrl.engineStatus,
-              onboarding: false,
-              onModelReady: _ctrl.recheckModelPack,
-            ),
-          ),
-        ),
-      );
+      await _openModelSelectionPage();
       return null;
     }
     if (action == ReadingSettingsAction.benchmark) {
@@ -510,25 +534,21 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   ) {
     return (compact, maxHeight) {
       final request = _ctrl.requestId;
+      final capabilities = _ctrl.capabilities;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildHeader(pal, compact),
-          if (_ctrl.voicesUnavailable)
+          _buildHeaderSlot(pal, compact, capabilities),
+          if (_ctrl.voicesUnavailable &&
+              capabilities.modality == ModelModality.tts)
             Expanded(child: _voiceLoadError(pal))
           else ...[
-            Expanded(
-              child: AnimatedOpacity(
-                opacity: _ctrl.loading && _ctrl.showLoadingHint ? 0.45 : 1.0,
-                duration: const Duration(milliseconds: 240),
-                child: _buildReader(pal),
-              ),
-            ),
-            _buildControls(
+            Expanded(child: _buildCanvasSlot(pal, capabilities)),
+            _buildControlsSlot(
               pal,
               compact,
               request,
-              hideMissingModelNotice: false,
+              capabilities,
             ),
           ],
           SizedBox(height: compact ? 12 : maxHeight * 0.076),
@@ -537,7 +557,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     };
   }
 
-  Widget _buildHeader(MorandiPalette pal, bool compact) {
+  Widget _buildHeaderSlot(
+    MorandiPalette pal,
+    bool compact,
+    ModelCapabilities capabilities,
+  ) {
     final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
         _ctrl.initProgress?.stage == EngineInitStage.failed;
     return VoiceHeader(
@@ -548,30 +572,90 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       compact: compact,
       playing: _ctrl.phase == PreviewPhase.playing,
       amplitude: _ctrl.amplitude,
-      onSelect: _ctrl.voices.length > 1 ? _openVoiceSheet : null,
-      onCreate: _ctrl.catalog != null ? () => _manageRole(null) : null,
+      onSelect: capabilities.hasVoiceListAction ? _openVoiceSheet : null,
+      onCreate: capabilities.canCreateRole && _ctrl.catalog != null
+          ? () => _manageRole(null)
+          : null,
       onSettings: _openSettings,
     );
   }
 
-  Widget _buildControls(
+  Widget _buildCanvasSlot(
+    MorandiPalette pal,
+    ModelCapabilities capabilities,
+  ) {
+    return switch (capabilities.modality) {
+      ModelModality.tts => AnimatedOpacity(
+        opacity: _ctrl.loading && _ctrl.showLoadingHint ? 0.45 : 1.0,
+        duration: const Duration(milliseconds: 240),
+        child: _buildReader(pal, capabilities),
+      ),
+      ModelModality.music => _buildMusicCanvasPlaceholder(pal),
+    };
+  }
+
+  Widget _buildMusicCanvasPlaceholder(MorandiPalette pal) {
+    final s = AppStrings.of(context);
+    return Center(
+      key: const Key('music_canvas_slot'),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            PlayerIcon(
+              PlayerSymbol.waveform,
+              size: 40,
+              color: pal.accent.withValues(alpha: 0.85),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              s.musicCanvasTitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: pal.ink,
+                fontSize: 18,
+                fontWeight: FontWeight.w500,
+                letterSpacing: -0.2,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              s.musicCanvasSubtitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: pal.inkSecondary,
+                fontSize: 13.5,
+                height: 1.5,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildControlsSlot(
     MorandiPalette pal,
     bool compact,
-    int request, {
-    required bool hideMissingModelNotice,
-  }) {
+    int request,
+    ModelCapabilities capabilities,
+  ) {
+    if (capabilities.modality == ModelModality.music) {
+      return _buildMusicControlsSlot(pal, compact);
+    }
     return PlayerControls(
       palette: pal,
       compact: compact,
       phase: _ctrl.phase,
-      singleVoice: _ctrl.voices.length <= 1,
+      capabilities: capabilities,
       roleMode: _ctrl.catalog != null,
       showWaitHint: _ctrl.showWaitHint,
       initProgress: _ctrl.initProgress,
       showLoadingHint: _ctrl.showLoadingHint,
       engineStatus: _ctrl.engineStatus,
       prompt: _ctrl.reading.prompt,
-      hideMissingModelNotice: hideMissingModelNotice,
+      hideMissingModelNotice: false,
       onEdit: _openExcerptSheet,
       onSettings: _openSettings,
       onEnable: _enableReading,
@@ -582,6 +666,60 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
       },
       onVoices: _openVoiceSheet,
+      onModelInfo: _openModelInfoSheet,
+    );
+  }
+
+  Widget _buildMusicControlsSlot(MorandiPalette pal, bool compact) {
+    final s = AppStrings.of(context);
+    return Padding(
+      key: const Key('music_controls_slot'),
+      padding: EdgeInsets.symmetric(
+        horizontal: 24,
+        vertical: compact ? 8 : 12,
+      ),
+      child: Center(
+        child: SizedBox(
+          height: 52,
+          child: TextButton(
+            key: const Key('model_info_btn'),
+            onPressed: _openModelInfoSheet,
+            style: TextButton.styleFrom(
+              foregroundColor: pal.ink,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: pal.ink.withValues(alpha: 0.16),
+                  width: 0.8,
+                ),
+              ),
+            ),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.layers_outlined,
+                    size: 19,
+                    color: pal.inkSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    s.modelInfoTooltip,
+                    maxLines: 1,
+                    style: TextStyle(
+                      color: pal.ink,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -593,7 +731,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         children: [
           Text(strings.voicesUnavailable, style: TextStyle(color: palette.ink)),
           TextButton(
-            key: const Key('system_settings_btn'),
+            key: const Key('voice_error_settings_btn'),
             onPressed: _openSettings,
             child: Text(
               strings.voiceSettingsTitle,
@@ -610,14 +748,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  Widget _buildReader(MorandiPalette pal) {
+  Widget _buildReader(MorandiPalette pal, ModelCapabilities capabilities) {
     final activeLine = _ctrl.activeLineIndex();
     final visualProgress =
         _ctrl.scrubProgress ??
         _ctrl.timeline.sliderAt(activeLine, _ctrl.progress);
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onHorizontalDragEnd: _ctrl.voices.length == 1
+      onHorizontalDragEnd: !capabilities.supportsVoiceSwitching
           ? null
           : (details) {
               final v = details.primaryVelocity ?? 0;

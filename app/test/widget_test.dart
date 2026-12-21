@@ -4,7 +4,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/theme/morandi_palettes.dart';
+import 'package:bellbird/widgets/player_controls.dart';
 import 'package:bellbird/widgets/reading_settings_sheet.dart';
+import 'package:bellbird/widgets/voice_header.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -327,9 +329,27 @@ void main() {
         tester.getCenter(find.byKey(const Key('play_pause_btn'))).dx,
         closeTo(200, 0.1),
       );
-      for (final key in ['system_settings_btn', 'excerpt_editor_trigger']) {
+      for (final key in [
+        'system_settings_btn',
+        'model_info_btn',
+        'excerpt_editor_trigger',
+      ]) {
         expect(find.byKey(Key(key)), findsOneWidget);
       }
+      expect(
+        find.descendant(
+          of: find.byType(VoiceHeader),
+          matching: find.byKey(const Key('system_settings_btn')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(PlayerControls),
+          matching: find.byKey(const Key('system_settings_btn')),
+        ),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     },
   );

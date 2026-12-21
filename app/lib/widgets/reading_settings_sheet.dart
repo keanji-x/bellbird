@@ -19,6 +19,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
   required ReadingSetup setup,
   required Future<bool> Function() openBattery,
   required Future<bool> Function() openAutoStart,
+  bool systemTtsEligible = true,
   AppLanguageController? languageController,
   ValueChanged<AppLanguage>? onSelectLanguage,
 }) {
@@ -59,131 +60,133 @@ Future<ReadingSettingsAction?> showReadingSettings({
                 ),
                 const SizedBox(height: 14),
               ],
-              Material(
-                color: accent.withValues(alpha: 0.10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(18),
-                  side: BorderSide(
-                    color: accent.withValues(alpha: 0.16),
-                    width: 0.8,
-                  ),
-                ),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(18),
-                  onTap: () =>
-                      Navigator.pop(sheetCtx, ReadingSettingsAction.system),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 16,
+              if (systemTtsEligible) ...[
+                Material(
+                  color: accent.withValues(alpha: 0.10),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: BorderSide(
+                      color: accent.withValues(alpha: 0.16),
+                      width: 0.8,
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                s.systemTtsEngineTitle,
-                                style: TextStyle(
-                                  color: palette.ink,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(18),
+                    onTap: () =>
+                        Navigator.pop(sheetCtx, ReadingSettingsAction.system),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 16,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  s.systemTtsEngineTitle,
+                                  style: TextStyle(
+                                    color: palette.ink,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            if (setup.enabled == true) ...[
+                              const SizedBox(width: 8),
+                              if (setup.enabled == true) ...[
+                                Icon(
+                                  Icons.check_rounded,
+                                  size: 17,
+                                  color: accent,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Text(
+                                switch (setup.enabled) {
+                                  true => s.systemTtsEnabledShort,
+                                  false => s.systemTtsSelectAction,
+                                  null => s.systemTtsRecheckAction,
+                                },
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(width: 3),
                               Icon(
-                                Icons.check_rounded,
-                                size: 17,
+                                Icons.chevron_right_rounded,
+                                size: 18,
                                 color: accent,
                               ),
-                              const SizedBox(width: 4),
                             ],
-                            Text(
-                              switch (setup.enabled) {
-                                true => s.systemTtsEnabledShort,
-                                false => s.systemTtsSelectAction,
-                                null => s.systemTtsRecheckAction,
-                              },
-                              style: TextStyle(
-                                color: accent,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            const SizedBox(width: 3),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: accent,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          switch (setup.enabled) {
-                            true => s.systemTtsSubtitleEnabled,
-                            false => s.systemTtsSubtitleDisabled,
-                            null => s.systemTtsSubtitleUnknown,
-                          },
-                          style: TextStyle(
-                            color: palette.inkSecondary,
-                            fontSize: 13,
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 6),
+                          Text(
+                            switch (setup.enabled) {
+                              true => s.systemTtsSubtitleEnabled,
+                              false => s.systemTtsSubtitleDisabled,
+                              null => s.systemTtsSubtitleUnknown,
+                            },
+                            style: TextStyle(
+                              color: palette.inkSecondary,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 4),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () =>
-                      Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
-                  style: TextButton.styleFrom(
-                    foregroundColor: accent,
-                    padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
-                    minimumSize: const Size(48, 38),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () =>
+                        Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
+                    style: TextButton.styleFrom(
+                      foregroundColor: accent,
+                      padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
+                      minimumSize: const Size(48, 38),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.help_outline_rounded, size: 16),
+                    label: Text(s.viewSetupSteps),
                   ),
-                  icon: const Icon(Icons.help_outline_rounded, size: 16),
-                  label: Text(s.viewSetupSteps),
                 ),
-              ),
-              Divider(
-                height: 24,
-                thickness: 0.8,
-                color: sheetInk.withValues(alpha: 0.09),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(left: 2, bottom: 10),
-                child: Text(
-                  s.lockScreenSectionTitle,
-                  style: const TextStyle(color: sheetMuted, fontSize: 13),
+                Divider(
+                  height: 24,
+                  thickness: 0.8,
+                  color: sheetInk.withValues(alpha: 0.09),
                 ),
-              ),
-              _SettingsRow(
-                icon: Icons.battery_charging_full_rounded,
-                title: s.batterySettingsTitle,
-                subtitle: s.batterySettingsSubtitle,
-                accent: accent,
-                onTap: () => openHelp(openBattery),
-              ),
-              if (setup.autoStart) ...[
-                const SizedBox(height: 10),
+                Padding(
+                  padding: const EdgeInsets.only(left: 2, bottom: 10),
+                  child: Text(
+                    s.lockScreenSectionTitle,
+                    style: const TextStyle(color: sheetMuted, fontSize: 13),
+                  ),
+                ),
                 _SettingsRow(
-                  icon: Icons.power_settings_new_rounded,
-                  title: s.autoStartTitle,
-                  subtitle: s.autoStartSubtitle,
+                  icon: Icons.battery_charging_full_rounded,
+                  title: s.batterySettingsTitle,
+                  subtitle: s.batterySettingsSubtitle,
                   accent: accent,
-                  onTap: () => openHelp(openAutoStart),
+                  onTap: () => openHelp(openBattery),
                 ),
+                if (setup.autoStart) ...[
+                  const SizedBox(height: 10),
+                  _SettingsRow(
+                    icon: Icons.power_settings_new_rounded,
+                    title: s.autoStartTitle,
+                    subtitle: s.autoStartSubtitle,
+                    accent: accent,
+                    onTap: () => openHelp(openAutoStart),
+                  ),
+                ],
+                const SizedBox(height: 10),
               ],
-              const SizedBox(height: 10),
               _SettingsRow(
                 key: const Key('settings_models_row'),
                 icon: Icons.layers_outlined,

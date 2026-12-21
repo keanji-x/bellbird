@@ -29,14 +29,14 @@ class VoiceHeader extends StatelessWidget {
   final bool playing;
   final double amplitude;
   final VoidCallback? onSelect;
-  final VoidCallback onSettings;
+  final VoidCallback? onSettings;
   final VoidCallback? onCreate;
   final bool showLoadingBadge;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final showSettings = onSelect != null;
+    final showSettings = onSettings != null;
     final showCreate = onCreate != null;
     final showLoading = htpActive == null && showLoadingBadge;
     const leftInset = 22.0;

@@ -540,6 +540,7 @@ class EngineStatus {
     this.htpActive,
     this.supportsStyleControl = false,
     this.supportsVoiceCloning = false,
+    this.modality = 'tts',
   });
 
   final bool ready;
@@ -551,6 +552,15 @@ class EngineStatus {
   final bool? htpActive;
   final bool supportsStyleControl;
   final bool supportsVoiceCloning;
+  final String modality;
+
+  static String _parseModality(Object? raw) {
+    if (raw is String) {
+      final normalized = raw.trim().toLowerCase();
+      if (normalized == 'music' || normalized == 'tts') return normalized;
+    }
+    return 'tts';
+  }
 
   EngineStatus withAcceleration(bool? active) {
     if (!ready || active == null || active == htpActive) return this;
@@ -562,6 +572,7 @@ class EngineStatus {
       htpActive: active,
       supportsStyleControl: supportsStyleControl,
       supportsVoiceCloning: supportsVoiceCloning,
+      modality: modality,
     );
   }
 
@@ -574,6 +585,7 @@ class EngineStatus {
       error: map['error'] as String?,
       supportsStyleControl: map['supportsStyleControl'] == true,
       supportsVoiceCloning: map['supportsVoiceCloning'] == true,
+      modality: _parseModality(map['modality']),
     );
   }
 }
