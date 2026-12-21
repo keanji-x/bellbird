@@ -506,13 +506,32 @@ fn check_existing_init(key: &ModelSourceKey, output: OutputMode) -> Option<Resul
 /// never duplicate 1.5 GB model loads, while sharing the runtime's persistent thermal atomic
 /// that captures OS thermal notifications even before/during initialization.
 pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
-    init_with_output(source, cache_dir, OutputMode::Contract)
+    init_with_output_and_config(source, cache_dir, OutputMode::Contract, ModelLoadConfig::default())
+}
+
+/// Initialize the singleton engine with an explicit [`ModelLoadConfig`] (e.g., CLI `--accel-dir`
+/// without mutating process environment variables).
+pub fn init_engine_with_config(
+    source: ModelSource,
+    cache_dir: String,
+    config: ModelLoadConfig,
+) -> Result<(), TtsError> {
+    init_with_output_and_config(source, cache_dir, OutputMode::Contract, config)
 }
 
 fn init_with_output(
     source: ModelSource,
     cache_dir: String,
     output: OutputMode,
+) -> Result<(), TtsError> {
+    init_with_output_and_config(source, cache_dir, output, ModelLoadConfig::default())
+}
+
+fn init_with_output_and_config(
+    source: ModelSource,
+    cache_dir: String,
+    output: OutputMode,
+    config: ModelLoadConfig,
 ) -> Result<(), TtsError> {
     let key = ModelSourceKey::from_source(&source)?;
     if let Some(res) = check_existing_init(&key, output) {
@@ -559,7 +578,7 @@ fn init_with_output(
                     cache_dir: cache_path,
                     device: rt.device_profile(),
                     thermal: thermal.clone(),
-                    config: ModelLoadConfig::default(),
+                    config: config.clone(),
                 };
                 let factory: Arc<dyn voice_runtime::ModelFactory> =
                     Arc::new(voice_ace::AceModelFactory);
@@ -599,7 +618,7 @@ fn init_with_output(
         &source,
         Path::new(&cache_dir),
         output,
-        ModelLoadConfig::default(),
+        config,
         prepare_and_lock_voices_dir,
     )?;
 

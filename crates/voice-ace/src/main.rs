@@ -10,7 +10,7 @@ use std::{
 
 use voice_ace::{
     config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, MUSIC_EMB_DIM, TEXT_DIM, TIME_ROWS},
-    load_f32, music, save_f32, wall_ms, Flash,
+    flow, load_f32, music, save_f32, wall_ms, Flash,
 };
 use voice_contract::CancelToken;
 use voice_hal::DeviceProfile;
@@ -188,7 +188,7 @@ impl Runner {
                 nfe += 1;
                 let h0 = if let Some(ref base_buf) = base {
                     step_in[..latent_size].copy_from_slice(x_cur);
-                    fill_time_embed(&mut step_in[latent_size..text_off], t);
+                    flow::fill_time_embed(&mut step_in[latent_size..text_off], t)?;
                     let delta = model.run("front_step", &step_in, &self.cancel)?;
                     if delta.len() != delta_len { return Err("front_step size mismatch".into()); }
                     dit_in.copy_from_slice(base_buf);
@@ -197,7 +197,7 @@ impl Runner {
                     model.run(dit_blocks[0], &dit_in, &self.cancel)?
                 } else {
                     packed[..latent_size].copy_from_slice(x_cur);
-                    fill_time_embed(&mut packed[latent_size..text_off], t);
+                    flow::fill_time_embed(&mut packed[latent_size..text_off], t)?;
                     let first = model.run("front", &packed, &self.cancel)?;
                     model.run(dit_blocks[0], &first, &self.cancel)?
                 };
@@ -265,14 +265,9 @@ impl Runner {
     }
 }
 
-fn fill_time_embed(dst: &mut [f32], t: f32) {
-    let base = -(10000.0_f32.ln()) / (LATENT_DIM as f32);
-    for i in 0..LATENT_DIM {
-        let theta = t * (base * i as f32).exp();
-        (dst[i], dst[LATENT_DIM + i]) = (theta.cos(), theta.sin());
-    }
-}
-
+/// Fixed uniform-step (`dt = 1.0 / steps`) single-window AB2/AB3 solver dedicated to the
+/// offline benchmark runner (`Runner::flow`). Production multi-window rendering uses
+/// [`voice_ace::flow::solve_window_ab3`] with f64 Gauss-Legendre Adams-Bashforth weights.
 fn ab3_steps_cached(
     mut x: Vec<f32>,
     steps: usize,
@@ -282,8 +277,7 @@ fn ab3_steps_cached(
     let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
     for step in 0..steps {
         let t = 1.0 - (step as f32) * dt;
-        let allow_cache = (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps)
-            || (cache_mode >= 2 && step >= 2 && step + 1 < steps);
+        let allow_cache = flow::should_reuse_cached_mid(cache_mode, step, steps);
         let v = predict(&x, t, allow_cache)?;
         if v.len() != x.len() { return Err("velocity length mismatch".into()); }
         if step == 0 {
