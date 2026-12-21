@@ -141,3 +141,10 @@ def test_refine_zero_mask_no_concat():
     np.testing.assert_allclose(actual[offset:], expected_tail, atol=1e-5, rtol=1e-4)
     with pytest.raises(ValueError, match="frames"):
         Graph(w, "dit", 16, frames=24).refine("x", "q", 19)
+
+
+def test_masked_and_text_proj_tower_guards():
+    with pytest.raises(ValueError, match="masked=True"):
+        Graph({}, "lm", 8, masked=True)
+    with pytest.raises(ValueError, match="append_dit_text_proj"):
+        Graph({}, "dit", 8).append_dit_text_proj("x")

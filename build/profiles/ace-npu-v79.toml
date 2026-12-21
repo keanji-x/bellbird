@@ -1,0 +1,53 @@
+# Bellbird ModelPack (.bbpack) Build Profile — ACE Music Flash (Hexagon v79 · Snapdragon 8 Elite)
+# Usage:
+#   python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack --doctor
+#   python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack --model /path/to/ace_flash.qtts --graph-dir /path/to/accel_qnn --bbpack-signing-key /path/to/key.pem
+extends = "_base"
+
+[profile]
+id = "ace-npu-v79"
+name = "ACE Music Flash (Hexagon v79 · Snapdragon 8 Elite)"
+description = "Varlen Hexagon v79 HTP (LM, masked DiT, fused text encoders) + Adreno Vulkan 1.2 FP16/FP32-Acc 48 kHz stereo decoder."
+version_suffix = "ace-npu-v79"
+artifact_stem = "ACE-NPU-v79"
+release_chip_slug = "ace-sd8elite-v79"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[model]
+id = "ace_music_flash"
+qtts = "target/models/ace_flash.qtts"
+asset_name = "ace_flash.qtts"
+require_voice_cloning = false
+slim_npu = false
+quantize_embed_q8 = true
+
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+graph_dirs = ["target/ace-htp/v79/accel_qnn"]
+runtime_libs_dir = "target/qnn-runtime/v79"
+subgraphs = [
+    "lyrics0",
+    "lyrics1",
+    "prompt0",
+    "prompt1",
+    "music0",
+    "music1",
+    "music2",
+    "music3",
+    "music4",
+    "music5",
+    "write",
+    "head",
+    "front_cond",
+    "front_step",
+    "dit0",
+    "dit1",
+    "dit2",
+    "tail",
+]
+plugin_mode = "auto"
+ort_aar_version = "1.29.0"
+opt_mode = "3"
+max_ir_version = 10
