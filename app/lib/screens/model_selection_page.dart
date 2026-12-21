@@ -33,6 +33,7 @@ class ModelSelectionPage extends StatefulWidget {
     required this.palette,
     required this.guide,
     required this.engineStatus,
+    this.store,
     this.onboarding = true,
     this.rechecking = false,
     this.onRecheck,
@@ -44,6 +45,7 @@ class ModelSelectionPage extends StatefulWidget {
   final MorandiPalette palette;
   final DeviceModelGuideInfo guide;
   final EngineStatus engineStatus;
+  final ModelStoreController? store;
   final bool onboarding;
   final bool rechecking;
   final Future<void> Function()? onRecheck;
@@ -63,12 +65,14 @@ class ModelSelectionPage extends StatefulWidget {
 
 class _ModelSelectionPageState extends State<ModelSelectionPage> {
   late final ModelSelectionController _controller;
+  bool _poppedOnActivation = false;
 
   @override
   void initState() {
     super.initState();
     _controller = ModelSelectionController(
       bridge: widget.bridge,
+      store: widget.store,
       guide: widget.guide,
       engineStatus: widget.engineStatus,
       onboarding: widget.onboarding,
@@ -80,7 +84,14 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   @override
   void didUpdateWidget(covariant ModelSelectionPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(widget.bridge, oldWidget.bridge)) {
+    if (!identical(widget.store, oldWidget.store)) {
+      _controller.updateStore(
+        widget.store,
+        bridge: widget.bridge,
+        guide: widget.guide,
+        engineStatus: widget.engineStatus,
+      );
+    } else if (!identical(widget.bridge, oldWidget.bridge)) {
       _controller.updateBridge(widget.bridge);
     }
     if (widget.onboarding != oldWidget.onboarding) {
@@ -136,6 +147,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       ModelFeedbackKind.sourceUnpublished => s.modelSourceUnpublishedNotice,
     };
     _showSnack(message);
+    if (!widget.onboarding &&
+        !_poppedOnActivation &&
+        feedback.activatedModel &&
+        identical(feedback.origin, _controller.origin) &&
+        (ModalRoute.of(context)?.isCurrent == true) &&
+        Navigator.of(context).canPop()) {
+      _poppedOnActivation = true;
+      Navigator.of(context).pop();
+    }
   }
 
   String _entryName(ModelCatalogEntry entry, AppStrings s) {
@@ -212,7 +232,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     String? initialTargetLocalFileStamp,
   }) async {
     final langController = AppLanguageScope.maybeOf(context);
-    final onModelReady = widget.onModelReady;
     final page = BenchmarkPage(
       bridge: widget.bridge,
       palette: widget.palette,
@@ -222,10 +241,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       initialModelSourceKey: modelSourceKey,
       initialRecord: initialRecord,
       initialTargetLocalFileStamp: initialTargetLocalFileStamp,
-      onModelChanged: () async {
-        await onModelReady?.call();
-        if (mounted) await _controller.refreshEngineStatus();
-      },
+      onModelChanged: _controller.notifyEngineChanged,
     );
     await Navigator.of(context).push<ModelBenchmarkRecord?>(
       MaterialPageRoute(
@@ -395,7 +411,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                             const SizedBox(height: 24),
                             ModelSourceSelector(
                               source: c.source,
-                              disabled: c.downloading,
+                              disabled: c.downloading || c.importing,
                               pal: pal,
                               hairline: hairline,
                               onSelect: _selectSource,
@@ -452,7 +468,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             IconButton(
               key: const Key('model_selection_back_btn'),
               tooltip: s.backTooltip,
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: () {
+                if (_poppedOnActivation) return;
+                _poppedOnActivation = true;
+                Navigator.of(context).pop();
+              },
               icon: PlayerIcon(PlayerSymbol.back, color: pal.ink, size: 18),
             )
           else
@@ -666,31 +686,29 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         updateRequired ||
         sourceUnpublished;
 
+    final activeTransfer = c.activeTransfer;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 10, 22, 16),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (c.importing && c.importStage != null)
-            ModelImportProgressStrip(
-              stage: c.importStage!,
-              progress: c.importProgress,
+          if (activeTransfer != null)
+            ModelTransferProgressFooter(
+              isLocalImport: activeTransfer.isLocalImport,
+              stage: activeTransfer.stage,
+              lastActiveStep: activeTransfer.lastActiveStep,
+              progress: activeTransfer.progress,
+              processedBytes: activeTransfer.processedBytes,
+              totalBytes: activeTransfer.totalBytes,
+              bytesPerSecond: activeTransfer.bytesPerSecond,
+              currentFileIndex: activeTransfer.currentFileIndex,
+              totalFiles: activeTransfer.totalFiles,
+              cancelling: activeTransfer.cancelling,
               pal: pal,
               hairline: hairline,
-            ),
-          if (c.downloading)
-            ModelDownloadProgressFooter(
-              stage: c.downloadStage,
-              lastActiveStep: c.lastActiveDownloadStep,
-              progress: c.downloadProgress,
-              downloadedBytes: c.downloadedBytes,
-              totalBytes: c.totalBytes,
-              bytesPerSecond: c.bytesPerSecond,
-              cancelling: c.cancelling,
-              pal: pal,
-              hairline: hairline,
-              onCancel: c.cancelDownload,
+              onCancel: c.cancelActiveTransfer,
             )
           else if (showPrimaryCta) ...[
             if (versionUnknown) ...[
@@ -758,18 +776,66 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                 ),
               ),
               child: Text(
-                c.importing ? s.modelImportingLabel : ctaLabel,
+                ctaLabel,
                 style: const TextStyle(
                   fontSize: 14.5,
                   fontWeight: FontWeight.w600,
                 ),
               ),
             ),
+            if (c.source == ModelSource.local) ...[
+              const SizedBox(height: 4),
+              TextButton(
+                key: const Key('model_import_folder_secondary_btn'),
+                onPressed: c.importFromFolder,
+                style: TextButton.styleFrom(
+                  foregroundColor: pal.inkSecondary,
+                  minimumSize: const Size(double.infinity, 40),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 6,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text(
+                  '${s.modelImportFolderSecondaryBtn} ›',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
           ] else ...[
             Divider(height: 1, thickness: 0.8, color: hairline),
+            const SizedBox(height: 10),
+            FilledButton(
+              key: const Key('model_manage_import_file_btn'),
+              onPressed: c.importFromFile,
+              style: FilledButton.styleFrom(
+                backgroundColor: pal.accent,
+                foregroundColor: pal.surfaceBottom,
+                minimumSize: const Size(double.infinity, 46),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: Text(
+                s.modelImportFileBtn,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(height: 2),
             TextButton(
               key: const Key('model_manage_import_btn'),
-              onPressed: c.importing ? null : c.importFromFolder,
+              onPressed: c.importFromFolder,
               style: TextButton.styleFrom(
                 foregroundColor: pal.inkSecondary,
                 disabledForegroundColor: pal.inkSecondary.withValues(alpha: 0.45),
@@ -778,9 +844,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: Text(
-                c.importing
-                    ? s.modelImportingLabel
-                    : '${s.modelImportFolderBtn} ›',
+                '${s.modelImportFolderBtn} ›',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(

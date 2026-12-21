@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/home_playback_controller.dart';
+import '../controllers/model_store_controller.dart';
 import '../controllers/music_radio_controller.dart';
 import '../l10n/app_strings.dart';
 import '../models/model_capabilities.dart';
@@ -47,6 +48,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   late final RoleApi? _roleApi =
       widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
   late final HomePlaybackController _ctrl;
+  late final ModelStoreController _modelStore;
   late final MusicRadioController _musicCtrl;
   AppLanguageController? _ownedLanguageController;
   AppLanguageController? _languageController;
@@ -69,6 +71,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onSelectionHaptic: HapticFeedback.selectionClick,
       onUnavailableHaptic: HapticFeedback.lightImpact,
     )..addListener(_onControllerChanged);
+    _modelStore = ModelStoreController(
+      bridge: _bridge,
+      guide: _ctrl.modelGuideInfo,
+      engineStatus: _ctrl.engineStatus,
+      onEngineStateChanged: _ctrl.recheckModelPack,
+    )..start();
     _musicCtrl = MusicRadioController(bridge: _bridge)
       ..addListener(_onControllerChanged);
   }
@@ -102,6 +110,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _onControllerChanged() {
+    final guide = _ctrl.modelGuideInfo;
+    if (guide != null) {
+      _modelStore.updateGuide(guide);
+    }
+    _modelStore.updateEngineStatus(_ctrl.engineStatus);
     final isMusic =
         _ctrl.engineStatus.ready &&
         _ctrl.capabilities.modality == ModelModality.music;
@@ -136,6 +149,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _ownedLanguageController?.dispose();
     _ctrl.removeListener(_onControllerChanged);
     _ctrl.dispose();
+    _modelStore.dispose();
     _musicCtrl.removeListener(_onControllerChanged);
     _musicCtrl.dispose();
     super.dispose();
@@ -159,6 +173,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_ctrl.refreshSystemTtsStatus());
+      unawaited(_modelStore.syncActiveTransfer());
     } else if (state == AppLifecycleState.paused && _ctrl.phase.active) {
       unawaited(_ctrl.stopPreview());
     }
@@ -439,11 +454,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           controller: _effectiveLanguageController,
           child: ModelSelectionPage(
             bridge: _bridge,
+            store: _modelStore,
             palette: _ctrl.currentVoice.palette,
             guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
             engineStatus: _ctrl.engineStatus,
             onboarding: false,
-            onModelReady: _ctrl.recheckModelPack,
           ),
         ),
       ),
@@ -542,12 +557,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final paletteEpoch = isMusic
         ? 'music_${_musicCtrl.paletteEpoch}'
         : 'tts_${_ctrl.paletteEpoch}';
-    final content = TweenAnimationBuilder<MorandiPalette>(
-      key: ValueKey(paletteEpoch),
-      tween: MorandiPaletteTween(begin: fromPalette, end: targetPalette),
-      duration: const Duration(milliseconds: 450),
-      curve: Curves.easeOutCubic,
-      builder: (context, pal, _) => _buildSurfaceScaffold(
+    final content = PaletteTransitionScope(
+      fromPalette: fromPalette,
+      targetPalette: targetPalette,
+      epoch: paletteEpoch,
+      builder: (context, pal) => _buildSurfaceScaffold(
         pal: pal,
         body: showMissingModel
             ? _buildMissingModelBranch(pal)
@@ -601,13 +615,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   ) {
     return (compact, maxHeight) => ModelSelectionPage(
       bridge: _bridge,
+      store: _modelStore,
       palette: pal,
       guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
       engineStatus: _ctrl.engineStatus,
       onboarding: true,
       rechecking: _ctrl.recheckingModel,
       onRecheck: _recheckModelPack,
-      onModelReady: _ctrl.recheckModelPack,
       onOpenSettings: _openSettings,
     );
   }
@@ -831,6 +845,91 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Animates Morandi palette transitions without ever assigning a changing
+/// [ValueKey] above [Scaffold], [ModelSelectionPage], or reader subtrees.
+@visibleForTesting
+class PaletteTransitionScope extends StatefulWidget {
+  const PaletteTransitionScope({
+    super.key,
+    required this.fromPalette,
+    required this.targetPalette,
+    required this.epoch,
+    required this.builder,
+  });
+
+  final MorandiPalette fromPalette;
+  final MorandiPalette targetPalette;
+  final String epoch;
+  final Widget Function(BuildContext context, MorandiPalette palette) builder;
+
+  @override
+  State<PaletteTransitionScope> createState() =>
+      _PaletteTransitionScopeState();
+}
+
+class _PaletteTransitionScopeState extends State<PaletteTransitionScope>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final CurvedAnimation _animation;
+  late MorandiPaletteTween _tween;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 450),
+    );
+    _animation = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeOutCubic,
+    );
+    _tween = MorandiPaletteTween(
+      begin: widget.fromPalette,
+      end: widget.targetPalette,
+    );
+    if (widget.fromPalette != widget.targetPalette) {
+      _controller.forward(from: 0.0);
+    } else {
+      _controller.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant PaletteTransitionScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.epoch != oldWidget.epoch ||
+        widget.fromPalette != oldWidget.fromPalette ||
+        widget.targetPalette != oldWidget.targetPalette) {
+      _tween = MorandiPaletteTween(
+        begin: widget.fromPalette,
+        end: widget.targetPalette,
+      );
+      if (widget.fromPalette != widget.targetPalette) {
+        _controller.forward(from: 0.0);
+      } else {
+        _controller.value = 1.0;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _animation.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _animation,
+      builder: (context, _) =>
+          widget.builder(context, _tween.evaluate(_animation)),
     );
   }
 }

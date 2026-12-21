@@ -952,7 +952,300 @@ class ModelSourceSelector extends StatelessWidget {
   }
 }
 
-/// Compact inline progress bar shown during local folder verification/import.
+/// Unified 3-stage transfer progress card used for both online downloads and
+/// local SAF file/folder imports.
+class ModelTransferProgressFooter extends StatelessWidget {
+  const ModelTransferProgressFooter({
+    super.key,
+    required this.isLocalImport,
+    required this.stage,
+    required this.lastActiveStep,
+    required this.progress,
+    required this.processedBytes,
+    required this.totalBytes,
+    required this.bytesPerSecond,
+    required this.cancelling,
+    required this.pal,
+    required this.hairline,
+    required this.onCancel,
+    this.currentFileIndex,
+    this.totalFiles,
+  });
+
+  final bool isLocalImport;
+  final ModelDownloadStage stage;
+  final int lastActiveStep;
+  final double progress;
+  final int processedBytes;
+  final int totalBytes;
+  final int bytesPerSecond;
+  final int? currentFileIndex;
+  final int? totalFiles;
+  final bool cancelling;
+  final MorandiPalette pal;
+  final Color hairline;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+    final activeStep = switch (stage) {
+      ModelDownloadStage.downloading || ModelDownloadStage.copying => 0,
+      ModelDownloadStage.verifying ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => 1,
+      ModelDownloadStage.initializing => 2,
+      ModelDownloadStage.completed => 3,
+      ModelDownloadStage.failed ||
+      ModelDownloadStage.cancelled => lastActiveStep,
+    };
+
+    final statusLabel = isLocalImport
+        ? switch (stage) {
+            ModelDownloadStage.copying => s.modelImportCopyingLabel,
+            ModelDownloadStage.verifying => s.modelImportVerifyingLabel,
+            ModelDownloadStage.extracting ||
+            ModelDownloadStage.installing => s.modelImportInstallingLabel,
+            ModelDownloadStage.initializing => s.modelImportInitializingLabel,
+            ModelDownloadStage.completed => s.modelStageCompletedStatus,
+            ModelDownloadStage.failed =>
+              lastActiveStep >= 2
+                  ? s.modelStageInitFailedStatus
+                  : s.modelImportFailedStatus,
+            ModelDownloadStage.cancelled => s.modelImportCancelledStatus,
+            ModelDownloadStage.downloading => s.modelImportingLabel,
+          }
+        : switch (stage) {
+            ModelDownloadStage.downloading ||
+            ModelDownloadStage.copying => s.modelStageDownloadingStatus,
+            ModelDownloadStage.verifying => s.modelStageVerifyingStatus,
+            ModelDownloadStage.extracting ||
+            ModelDownloadStage.installing => s.modelStageExtractingStatus,
+            ModelDownloadStage.initializing => s.modelStageInitializingStatus,
+            ModelDownloadStage.completed => s.modelStageCompletedStatus,
+            ModelDownloadStage.failed =>
+              lastActiveStep >= 2
+                  ? s.modelStageInitFailedStatus
+                  : s.modelStageFailedStatus,
+            ModelDownloadStage.cancelled => s.modelStageCancelledStatus,
+          };
+
+    final progressValue = switch (stage) {
+      ModelDownloadStage.downloading ||
+      ModelDownloadStage.copying ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => progress > 0 ? progress.clamp(0.0, 1.0) : null,
+      ModelDownloadStage.verifying =>
+        isLocalImport && progress > 0 ? progress.clamp(0.0, 1.0) : null,
+      ModelDownloadStage.initializing => null,
+      ModelDownloadStage.completed => 1.0,
+      ModelDownloadStage.failed =>
+        lastActiveStep >= 2 ? 1.0 : progress.clamp(0.0, 1.0),
+      ModelDownloadStage.cancelled => progress.clamp(0.0, 1.0),
+    };
+
+    final showCancel =
+        stage == ModelDownloadStage.downloading ||
+        stage == ModelDownloadStage.copying ||
+        stage == ModelDownloadStage.verifying ||
+        stage == ModelDownloadStage.extracting ||
+        stage == ModelDownloadStage.installing;
+
+    final fileCountLabel =
+        isLocalImport &&
+            totalFiles != null &&
+            totalFiles! > 1 &&
+            currentFileIndex != null &&
+            currentFileIndex! > 0
+        ? '$currentFileIndex/$totalFiles'
+        : '';
+
+    final pctText = switch (stage) {
+      ModelDownloadStage.downloading =>
+        (totalBytes > 0 || progress > 0 || processedBytes == 0)
+            ? '${(progress * 100).round()}%'
+            : '',
+      ModelDownloadStage.copying ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing =>
+        (!isLocalImport || progress > 0)
+            ? '${(progress * 100).round()}%'
+            : '',
+      ModelDownloadStage.verifying =>
+        (isLocalImport && progress > 0) ? '${(progress * 100).round()}%' : '',
+      ModelDownloadStage.completed => '100%',
+      ModelDownloadStage.initializing ||
+      ModelDownloadStage.cancelled ||
+      ModelDownloadStage.failed => '',
+    };
+
+    final bytePair = switch (stage) {
+      ModelDownloadStage.downloading ||
+      ModelDownloadStage.copying ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => _formatBytePair(
+        processedBytes,
+        totalBytes,
+      ),
+      ModelDownloadStage.verifying =>
+        isLocalImport ? _formatBytePair(processedBytes, totalBytes) : '',
+      ModelDownloadStage.initializing ||
+      ModelDownloadStage.completed ||
+      ModelDownloadStage.cancelled ||
+      ModelDownloadStage.failed => '',
+    };
+
+    final speedText =
+        !isLocalImport && stage == ModelDownloadStage.downloading
+        ? _formatTransferSpeed(bytesPerSecond)
+        : '';
+
+    final downloadTelemetry = [
+      if (pctText.isNotEmpty) pctText,
+      if (bytePair.isNotEmpty) bytePair,
+      if (speedText.isNotEmpty) speedText,
+    ].join(' · ');
+
+    final stepLabels = isLocalImport
+        ? [
+            s.modelImportStageRead,
+            s.modelImportStageVerifyExtract,
+            s.modelStageInit,
+          ]
+        : [
+            s.modelStageDownload,
+            s.modelStageExtractVerify,
+            s.modelStageInit,
+          ];
+
+    final stageBarKey = isLocalImport
+        ? const Key('model_import_stage_bar')
+        : const Key('model_download_stage_bar');
+    final progressKey = isLocalImport
+        ? const Key('model_import_progress_bar')
+        : const Key('model_download_progress');
+    final cancelKey = isLocalImport
+        ? const Key('model_cancel_import_btn')
+        : const Key('model_cancel_download_btn');
+    final cancelLabel = isLocalImport
+        ? s.modelCancelImportBtn
+        : s.modelCancelDownloadBtn;
+
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Divider(height: 1, thickness: 0.8, color: hairline),
+        const SizedBox(height: 12),
+        ModelDownloadStageBar(
+          key: stageBarKey,
+          labels: stepLabels,
+          activeStep: activeStep,
+          palette: pal,
+          hairline: hairline,
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 2,
+          children: [
+            Text(
+              fileCountLabel.isEmpty
+                  ? statusLabel
+                  : '$statusLabel · $fileCountLabel',
+              style: TextStyle(
+                color: pal.inkSecondary,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            if (isLocalImport) ...[
+              if (pctText.isNotEmpty || bytePair.isNotEmpty)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (pctText.isNotEmpty)
+                      Text(
+                        pctText,
+                        key: const Key('model_import_progress_percent'),
+                        style: TextStyle(
+                          color: pal.ink,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    if (pctText.isNotEmpty && bytePair.isNotEmpty)
+                      Text(
+                        ' · ',
+                        style: TextStyle(
+                          color: pal.inkSecondary.withValues(alpha: 0.65),
+                          fontSize: 12,
+                        ),
+                      ),
+                    if (bytePair.isNotEmpty)
+                      Text(
+                        bytePair,
+                        key: const Key('model_import_progress_bytes'),
+                        style: TextStyle(
+                          color: pal.inkSecondary,
+                          fontSize: 12,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                  ],
+                ),
+            ] else if (downloadTelemetry.isNotEmpty)
+              Text(
+                downloadTelemetry,
+                key: const Key('model_download_telemetry'),
+                style: TextStyle(
+                  color: pal.ink,
+                  fontSize: 12,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(2),
+          child: LinearProgressIndicator(
+            key: progressKey,
+            value: progressValue,
+            minHeight: 3,
+            backgroundColor: hairline,
+            color: pal.accent,
+          ),
+        ),
+        if (showCancel) ...[
+          const SizedBox(height: 6),
+          TextButton(
+            key: cancelKey,
+            onPressed: cancelling ? null : onCancel,
+            child: Text(
+              cancelLabel,
+              style: TextStyle(color: pal.inkSecondary),
+            ),
+          ),
+        ] else
+          const SizedBox(height: 10),
+      ],
+    );
+
+    if (isLocalImport) {
+      return KeyedSubtree(
+        key: const Key('model_import_progress_strip'),
+        child: content,
+      );
+    }
+    return content;
+  }
+}
+
+/// Thin wrapper kept for local-import callers; renders [ModelTransferProgressFooter].
 class ModelImportProgressStrip extends StatelessWidget {
   const ModelImportProgressStrip({
     super.key,
@@ -960,73 +1253,49 @@ class ModelImportProgressStrip extends StatelessWidget {
     required this.progress,
     required this.pal,
     required this.hairline,
+    this.processedBytes = 0,
+    this.totalBytes = -1,
+    this.currentFileIndex,
+    this.totalFiles,
+    this.cancelling = false,
+    this.onCancel,
   });
 
   final ModelDownloadStage stage;
   final double? progress;
+  final int processedBytes;
+  final int totalBytes;
+  final int? currentFileIndex;
+  final int? totalFiles;
+  final bool cancelling;
   final MorandiPalette pal;
   final Color hairline;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final stageLabel = switch (stage) {
-      ModelDownloadStage.copying => s.modelImportCopyingLabel,
-      ModelDownloadStage.verifying => s.modelImportVerifyingLabel,
+    final lastActiveStep = switch (stage) {
+      ModelDownloadStage.copying || ModelDownloadStage.downloading => 0,
+      ModelDownloadStage.verifying ||
       ModelDownloadStage.extracting ||
-      ModelDownloadStage.installing => s.modelImportInstallingLabel,
-      ModelDownloadStage.initializing => s.modelImportInitializingLabel,
-      _ => s.modelImportingLabel,
+      ModelDownloadStage.installing => 1,
+      ModelDownloadStage.initializing => 2,
+      _ => 0,
     };
-    final pct = progress != null ? '${(progress! * 100).round()}%' : '';
-    return Padding(
-      key: const Key('model_import_progress_strip'),
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  stageLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: pal.inkSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-              if (pct.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                Text(
-                  pct,
-                  key: const Key('model_import_progress_percent'),
-                  style: TextStyle(
-                    color: pal.ink,
-                    fontSize: 12,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 6),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              key: const Key('model_import_progress_bar'),
-              value: progress,
-              minHeight: 3,
-              backgroundColor: hairline,
-              color: pal.accent,
-            ),
-          ),
-        ],
-      ),
+    return ModelTransferProgressFooter(
+      isLocalImport: true,
+      stage: stage,
+      lastActiveStep: lastActiveStep,
+      progress: progress ?? 0.0,
+      processedBytes: processedBytes,
+      totalBytes: totalBytes,
+      bytesPerSecond: 0,
+      currentFileIndex: currentFileIndex,
+      totalFiles: totalFiles,
+      cancelling: cancelling,
+      pal: pal,
+      hairline: hairline,
+      onCancel: onCancel ?? () {},
     );
   }
 }
@@ -1060,148 +1329,18 @@ class ModelDownloadProgressFooter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final activeStep = switch (stage) {
-      ModelDownloadStage.downloading || ModelDownloadStage.copying => 0,
-      ModelDownloadStage.verifying ||
-      ModelDownloadStage.extracting ||
-      ModelDownloadStage.installing => 1,
-      ModelDownloadStage.initializing => 2,
-      ModelDownloadStage.completed => 3,
-      ModelDownloadStage.failed ||
-      ModelDownloadStage.cancelled => lastActiveStep,
-    };
-
-    final statusLabel = switch (stage) {
-      ModelDownloadStage.downloading ||
-      ModelDownloadStage.copying => s.modelStageDownloadingStatus,
-      ModelDownloadStage.verifying => s.modelStageVerifyingStatus,
-      ModelDownloadStage.extracting ||
-      ModelDownloadStage.installing => s.modelStageExtractingStatus,
-      ModelDownloadStage.initializing => s.modelStageInitializingStatus,
-      ModelDownloadStage.completed => s.modelStageCompletedStatus,
-      ModelDownloadStage.failed =>
-        lastActiveStep >= 2
-            ? s.modelStageInitFailedStatus
-            : s.modelStageFailedStatus,
-      ModelDownloadStage.cancelled => s.modelStageCancelledStatus,
-    };
-
-    final progressValue = switch (stage) {
-      ModelDownloadStage.downloading ||
-      ModelDownloadStage.copying ||
-      ModelDownloadStage.extracting ||
-      ModelDownloadStage.installing => progress > 0 ? progress : null,
-      ModelDownloadStage.verifying || ModelDownloadStage.initializing => null,
-      ModelDownloadStage.completed => 1.0,
-      ModelDownloadStage.failed =>
-        lastActiveStep >= 2 ? 1.0 : progress.clamp(0.0, 1.0),
-      ModelDownloadStage.cancelled => progress.clamp(0.0, 1.0),
-    };
-
-    final showCancel =
-        stage == ModelDownloadStage.downloading ||
-        stage == ModelDownloadStage.copying ||
-        stage == ModelDownloadStage.verifying ||
-        stage == ModelDownloadStage.extracting ||
-        stage == ModelDownloadStage.installing;
-
-    final telemetryParts = <String>[];
-    switch (stage) {
-      case ModelDownloadStage.downloading:
-        if (totalBytes > 0 || progress > 0 || downloadedBytes == 0) {
-          telemetryParts.add('${(progress * 100).round()}%');
-        }
-        final pair = _formatBytePair(downloadedBytes, totalBytes);
-        if (pair.isNotEmpty) telemetryParts.add(pair);
-        final speed = _formatTransferSpeed(bytesPerSecond);
-        if (speed.isNotEmpty) telemetryParts.add(speed);
-      case ModelDownloadStage.copying:
-      case ModelDownloadStage.extracting:
-      case ModelDownloadStage.installing:
-        telemetryParts.add('${(progress * 100).round()}%');
-        final pair = _formatBytePair(downloadedBytes, totalBytes);
-        if (pair.isNotEmpty) telemetryParts.add(pair);
-      case ModelDownloadStage.completed:
-        telemetryParts.add('100%');
-      case ModelDownloadStage.verifying:
-      case ModelDownloadStage.initializing:
-      case ModelDownloadStage.cancelled:
-      case ModelDownloadStage.failed:
-        break;
-    }
-    final telemetry = telemetryParts.join(' · ');
-
-    final stepLabels = [
-      s.modelStageDownload,
-      s.modelStageExtractVerify,
-      s.modelStageInit,
-    ];
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Divider(height: 1, thickness: 0.8, color: hairline),
-        const SizedBox(height: 12),
-        ModelDownloadStageBar(
-          key: const Key('model_download_stage_bar'),
-          labels: stepLabels,
-          activeStep: activeStep,
-          palette: pal,
-          hairline: hairline,
-        ),
-        const SizedBox(height: 10),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          runSpacing: 2,
-          children: [
-            Text(
-              statusLabel,
-              style: TextStyle(
-                color: pal.inkSecondary,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            if (telemetry.isNotEmpty)
-              Text(
-                telemetry,
-                key: const Key('model_download_telemetry'),
-                style: TextStyle(
-                  color: pal.ink,
-                  fontSize: 12,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(2),
-          child: LinearProgressIndicator(
-            key: const Key('model_download_progress'),
-            value: progressValue,
-            minHeight: 3,
-            backgroundColor: hairline,
-            color: pal.accent,
-          ),
-        ),
-        if (showCancel) ...[
-          const SizedBox(height: 6),
-          TextButton(
-            key: const Key('model_cancel_download_btn'),
-            onPressed: cancelling ? null : onCancel,
-            child: Text(
-              s.modelCancelDownloadBtn,
-              style: TextStyle(color: pal.inkSecondary),
-            ),
-          ),
-        ] else
-          const SizedBox(height: 10),
-      ],
+    return ModelTransferProgressFooter(
+      isLocalImport: false,
+      stage: stage,
+      lastActiveStep: lastActiveStep,
+      progress: progress,
+      processedBytes: downloadedBytes,
+      totalBytes: totalBytes,
+      bytesPerSecond: bytesPerSecond,
+      cancelling: cancelling,
+      pal: pal,
+      hairline: hairline,
+      onCancel: onCancel,
     );
   }
 }
