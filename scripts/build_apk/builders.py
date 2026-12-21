@@ -39,6 +39,7 @@ from . import (
     validate_so_basename,
 )
 from .doctor import (
+    ACE_MODEL_ID,
     _import_compile_htp_offline,
     _verify_recipe_inputs,
     emit_litert_bundle_manifest,
@@ -615,7 +616,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 subgraphs=plan.subgraphs,
                 litert_version=plan.litert_version,
             )
-        elif plan.accel_backend != "none" and not is_core and plan.model_id == "ace_music":
+        elif plan.accel_backend != "none" and not is_core and plan.model_id == ACE_MODEL_ID:
             assert qtts_info is not None
             bundle_stage_dir.mkdir(parents=True, exist_ok=True)
             found_graphs, missing_sgs = find_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)

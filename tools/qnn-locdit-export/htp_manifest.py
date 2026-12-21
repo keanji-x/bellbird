@@ -565,20 +565,29 @@ def extract_onnx_external_refs(onnx_path: Path) -> List[str]:
     return list(inspect_onnx_ctx_file(onnx_path).external_refs)
 
 
-def build_accel_bundle_manifest(
+@dataclass(frozen=True)
+class VerifiedBundleArtifacts:
+    """Verified per-subgraph artifact inventory and cross-graph compatibility facts."""
+
+    subgraphs: Dict[str, Any]
+    onnx_ir_version: int
+    qnn_sdk_version: str
+    lm_max_seqs: Tuple[int, ...]
+
+
+def verify_compiled_subgraph_artifacts(
     out_dir: Path,
     target: HexagonTarget,
     jobs: Sequence[CompileJob],
-    model_fp: str,
-    opt_mode: str = "3",
+    *,
     max_ir_version: int = ANDROID_COMPAT_IR_VERSION,
     qnn_sdk_version: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Build runtime-verified `accel_bundle_manifest.json` from REAL graph metadata.
+) -> VerifiedBundleArtifacts:
+    """Verify compiled `.ctx.onnx` graphs and external weights against deployment invariants.
 
-    Reads actual `ir_version` and `EPContext.ep_sdk_version` from every `.ctx.onnx` / `.pf16.ctx.onnx`,
-    cross-checks them against deployment compatibility policy (IR ceiling),
-    and refuses unknown/unparseable SDK versions rather than fabricating defaults.
+    Reads actual `ir_version`, `EPContext` counts, `ep_sdk_version`, and external weight references
+    from every compiled context file, enforcing IR ceilings, external weight existence, sibling
+    IR/SDK/KV consistency, and optional explicit SDK matching.
     """
     explicit_sdk: Optional[str] = (
         normalize_qnn_sdk_version(qnn_sdk_version)
@@ -725,14 +734,46 @@ def build_accel_bundle_manifest(
         raise ValueError(
             f"Bundle LM subgraphs disagree on static KV max_seq: {sorted(bundle_lm_max_seqs)}"
         )
+    return VerifiedBundleArtifacts(
+        subgraphs=subgraphs,
+        onnx_ir_version=int(bundle_ir),
+        qnn_sdk_version=bundle_sdk,
+        lm_max_seqs=tuple(sorted(bundle_lm_max_seqs)),
+    )
+
+
+def build_accel_bundle_manifest(
+    out_dir: Path,
+    target: HexagonTarget,
+    jobs: Sequence[CompileJob],
+    model_fp: str,
+    opt_mode: str = "3",
+    max_ir_version: int = ANDROID_COMPAT_IR_VERSION,
+    qnn_sdk_version: Optional[str] = None,
+    *,
+    _verified: Optional[VerifiedBundleArtifacts] = None,
+) -> Dict[str, Any]:
+    """Build runtime-verified `accel_bundle_manifest.json` from REAL graph metadata.
+
+    Reads actual `ir_version` and `EPContext.ep_sdk_version` from every `.ctx.onnx` / `.pf16.ctx.onnx`,
+    cross-checks them against deployment compatibility policy (IR ceiling),
+    and refuses unknown/unparseable SDK versions rather than fabricating defaults.
+    """
+    verified = _verified or verify_compiled_subgraph_artifacts(
+        out_dir=out_dir,
+        target=target,
+        jobs=jobs,
+        max_ir_version=max_ir_version,
+        qnn_sdk_version=qnn_sdk_version,
+    )
     compile_options: Dict[str, Any] = {
         "htp_arch": target.name,
         "opt_mode": str(opt_mode),
         "fp16_precision": True,
-        "onnx_ir_version": int(bundle_ir),
+        "onnx_ir_version": verified.onnx_ir_version,
     }
-    if len(bundle_lm_max_seqs) == 1:
-        compile_options["lm_max_seq"] = int(next(iter(bundle_lm_max_seqs)))
+    if len(verified.lm_max_seqs) == 1:
+        compile_options["lm_max_seq"] = int(verified.lm_max_seqs[0])
     return {
         "schema_version": 1,
         "runtime_abi": 3,
@@ -741,9 +782,9 @@ def build_accel_bundle_manifest(
         "model_fp": model_fp,
         "compile_options": compile_options,
         "runtime_compat": {
-            "qnn_sdk_version": bundle_sdk,
+            "qnn_sdk_version": verified.qnn_sdk_version,
         },
-        "subgraphs": subgraphs,
+        "subgraphs": verified.subgraphs,
     }
 
 

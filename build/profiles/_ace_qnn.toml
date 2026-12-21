@@ -3,7 +3,7 @@
 extends = "_base"
 
 [model]
-id = "ace_music"
+id = "ace_music_flash"
 qtts = "target/models/ace_flash.qtts"
 asset_name = "ace_flash.qtts"
 require_voice_cloning = false

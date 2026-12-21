@@ -44,6 +44,7 @@ from htp_manifest import (
     ANDROID_COMPAT_IR_VERSION,
     CompileJob,
     OnnxCtxMetadata,
+    VerifiedBundleArtifacts,
     _atomic_save_onnx,
     _atomic_write_json,
     _detect_qnn_versions,
@@ -72,6 +73,7 @@ from htp_manifest import (
     sha256_file,
     stamp_onnx_metadata,
     validate_subgraph_name,
+    verify_compiled_subgraph_artifacts,
 )
 from htp_runner import (
     _validate_unique_job_outputs,
@@ -278,6 +280,7 @@ __all__ = [
     "HEXAGON_TARGETS",
     "HexagonTarget",
     "OnnxCtxMetadata",
+    "VerifiedBundleArtifacts",
     "_atomic_save_onnx",
     "_atomic_write_json",
     "_detect_qnn_versions",
@@ -321,6 +324,7 @@ __all__ = [
     "validate_inputs_and_dirs",
     "validate_pf16_inputs",
     "validate_subgraph_name",
+    "verify_compiled_subgraph_artifacts",
 ]
 
 

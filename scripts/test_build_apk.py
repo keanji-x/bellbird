@@ -2790,7 +2790,18 @@ def _make_fake_ace_flat_bundle(
         ctx_path = bundle_dir / ctx_name
         audit_path = bundle_dir / audit_name
         ctx_path.write_bytes(ctx_bytes)
-        audit_path.write_text(json.dumps({"bytes": len(ctx_bytes)}) + "\n", encoding="utf-8")
+        audit_path.write_text(
+            json.dumps(
+                {
+                    "source_sha256": hashlib.sha256(sg.encode("utf-8")).hexdigest(),
+                    "bytes": len(ctx_bytes),
+                    "inputs": {"x": [1, 16]},
+                    "outputs": {"y": [1, 16]},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         files = {
             ctx_name: hashlib.sha256(ctx_path.read_bytes()).hexdigest(),
             audit_name: hashlib.sha256(audit_path.read_bytes()).hexdigest(),
@@ -2867,7 +2878,7 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
         "front_cond", "front_step", "dit0", "dit1", "dit2", "tail",
     ]
     base_plan = MOD.resolve_plan(MOD.parse_args(["--profile", "ace-npu-v79", "--no-local-config"]))
-    assert base_plan.model_id == "ace_music"
+    assert base_plan.model_id == "ace_music_flash"
     assert base_plan.mode == "bbpack"
     assert base_plan.release_naming is True
     assert base_plan.release_slug == "ace-sd8elite-v79"
@@ -2902,7 +2913,11 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
     assert MOD.main([*cli_args, "--doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["ready"] is True
-    assert next(c for c in doc["checks"] if c["id"] == "accel_graphs")["status"] == "ok"
+    graphs_chk = next(c for c in doc["checks"] if c["id"] == "accel_graphs")
+    assert graphs_chk["status"] == "ok"
+    assert "structure verified" in graphs_chk["summary"]
+    assert "SHA-256 verified on pack" in graphs_chk["summary"]
+    assert graphs_chk["detail"]["hashes_verified"] is False
 
     # 3. End-to-end build produces signed .bbpack verified by bbpack.verify_bbpack
     #    with ace_bundle metadata and flat .audit.json files preserved.
@@ -2917,7 +2932,7 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
     verified = bbpack_mod.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
     assert verified["ok"] is True
     assert verified["signatureVerified"] is True
-    assert verified["modelId"] == "ace_music"
+    assert verified["modelId"] == "ace_music_flash"
     assert verified["modelFp"] == fp
     assert verified["targetArch"] == "v79"
     with zipfile.ZipFile(out_bbpack, "r") as zf:
@@ -2962,3 +2977,52 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
     assert ok_nom is False
     assert next(c for c in checks_nom if c.id == "accel_graphs").status == "fail"
     manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 5. External .bin removed from BOTH disk AND manifest MUST still fail (P1-2).
+    m_obj = json.loads(saved_manifest)
+    bin_path = bundle_dir / "music0.ctx_qnn.bin"
+    saved_bin = bin_path.read_bytes()
+    bin_path.unlink()
+    m_obj["subgraphs"]["music0"]["files"].pop("music0.ctx_qnn.bin")
+    manifest_path.write_text(json.dumps(m_obj, indent=2) + "\n", encoding="utf-8")
+    ok_nobin, checks_nobin, _ = MOD.run_doctor(plan)
+    assert ok_nobin is False
+    assert "music0.ctx_qnn.bin" in next(c for c in checks_nobin if c.id == "accel_graphs").summary
+    bin_path.write_bytes(saved_bin)
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 6. Manifest IR mismatch vs actual .ctx.onnx header MUST fail.
+    m_bad_ir = json.loads(saved_manifest)
+    m_bad_ir["subgraphs"]["dit0"]["onnx_ir_version"] = 9
+    manifest_path.write_text(json.dumps(m_bad_ir, indent=2) + "\n", encoding="utf-8")
+    ok_bad_ir, checks_bad_ir, _ = MOD.run_doctor(plan)
+    assert ok_bad_ir is False
+    assert "ir_version" in next(c for c in checks_bad_ir if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 7. Manifest SDK mismatch vs actual EPContext ep_sdk_version MUST fail.
+    m_bad_sdk = json.loads(saved_manifest)
+    m_bad_sdk["subgraphs"]["dit0"]["qnn_sdk_version"] = "2.53.0"
+    manifest_path.write_text(json.dumps(m_bad_sdk, indent=2) + "\n", encoding="utf-8")
+    ok_bad_sdk, checks_bad_sdk, _ = MOD.run_doctor(plan)
+    assert ok_bad_sdk is False
+    assert "ep_sdk_version" in next(c for c in checks_bad_sdk if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 8. ace_bundle.varlen=false MUST fail.
+    m_novarlen = json.loads(saved_manifest)
+    m_novarlen["ace_bundle"]["varlen"] = False
+    manifest_path.write_text(json.dumps(m_novarlen, indent=2) + "\n", encoding="utf-8")
+    ok_novar, checks_novar, _ = MOD.run_doctor(plan)
+    assert ok_novar is False
+    assert "varlen" in next(c for c in checks_novar if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 9. Audit JSON missing required source_sha256 MUST fail.
+    audit_path = bundle_dir / "dit0.audit.json"
+    saved_audit = audit_path.read_text(encoding="utf-8")
+    audit_path.write_text(json.dumps({"bytes": 120, "inputs": {"x": [1, 16]}, "outputs": {"y": [1, 16]}}), encoding="utf-8")
+    ok_badaud, checks_badaud, _ = MOD.run_doctor(plan)
+    assert ok_badaud is False
+    assert "source_sha256" in next(c for c in checks_badaud if c.id == "accel_graphs").summary
+    audit_path.write_text(saved_audit, encoding="utf-8")

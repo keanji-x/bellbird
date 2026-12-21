@@ -198,9 +198,17 @@ def emit_litert_bundle_manifest(
     return out_path
 
 
+ACE_MODEL_ID = "ace_music_flash"
 _ACE_MODEL_FP_RE = re.compile(r"^[0-9a-f]{32}$")
 _ACE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ACE_MANIFEST_NAME = "accel_bundle_manifest.json"
+_MAX_ACE_AUDIT_BYTES = 256 * 1024
+_ACE_BUILD_FIX_HINT = (
+    "Build a flat ACE bundle with "
+    "`python3 tools/ace-flash/npu/build_fast_bundle.py <ace.gguf> <unused_ref_dir> <calib.json> <out_root> "
+    "--target v79 --varlen --flat --qtts <ace_flash.qtts>` "
+    "and pass `--graph-dir <out_root>/accel_qnn`."
+)
 
 
 def _require_pos_int(obj: Dict[str, Any], key: str, label: str) -> int:
@@ -208,6 +216,43 @@ def _require_pos_int(obj: Dict[str, Any], key: str, label: str) -> int:
     if type(val) is not int or val <= 0:
         raise ValueError(f"{label}.{key} must be a positive integer, got {val!r}")
     return val
+
+
+def _validate_ace_tensor_shape_map(obj: Any, label: str) -> None:
+    if not isinstance(obj, dict) or not obj:
+        raise ValueError(f"{label} must be a non-empty object mapping tensor name -> shape")
+    for name, dims in obj.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{label} contains empty/invalid tensor name: {name!r}")
+        if not isinstance(dims, list) or not (1 <= len(dims) <= 4):
+            raise ValueError(f"{label}[{name!r}] must be a 1D-4D shape list, got {dims!r}")
+        if any(type(d) is not int or d <= 0 for d in dims):
+            raise ValueError(f"{label}[{name!r}] dims must be positive integers, got {dims!r}")
+
+
+def _validate_ace_audit_json(audit_path: Path, sg_id: str, bbpack_mod: Any) -> None:
+    st = os.lstat(audit_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"ACE audit file must be a regular non-symlink file: {audit_path}")
+    if st.st_size <= 0 or st.st_size > _MAX_ACE_AUDIT_BYTES:
+        raise ValueError(
+            f"{audit_path.name} empty or exceeds {_MAX_ACE_AUDIT_BYTES} bytes ({st.st_size})"
+        )
+    try:
+        raw = audit_path.read_bytes().decode("utf-8", errors="strict")
+        audit = json.loads(raw, object_pairs_hook=bbpack_mod._no_dup_bundle_manifest_pairs_hook)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed ACE audit JSON {audit_path.name}: {exc}") from exc
+    if not isinstance(audit, dict):
+        raise ValueError(f"ACE audit JSON {audit_path.name} root must be an object")
+    src_sha = audit.get("source_sha256")
+    if not isinstance(src_sha, str) or not _ACE_SHA256_RE.fullmatch(src_sha):
+        raise ValueError(
+            f"{audit_path.name} (subgraph {sg_id!r}) missing valid 64-hex 'source_sha256'"
+        )
+    _require_pos_int(audit, "bytes", audit_path.name)
+    _validate_ace_tensor_shape_map(audit.get("inputs"), f"{audit_path.name}.inputs")
+    _validate_ace_tensor_shape_map(audit.get("outputs"), f"{audit_path.name}.outputs")
 
 
 def validate_ace_bundle_dir(
@@ -237,10 +282,16 @@ def validate_ace_bundle_dir(
         sys.path.insert(0, scripts_dir)
     import bbpack as bbpack_mod  # type: ignore
 
-    raw_bytes = manifest_path.read_bytes()
-    if not raw_bytes or len(raw_bytes) > bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+    manifest_st = os.lstat(manifest_path)
+    if manifest_st.st_size <= 0 or manifest_st.st_size > bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
         raise ValueError(
-            f"{_ACE_MANIFEST_NAME} empty or exceeds {bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
+            f"{_ACE_MANIFEST_NAME} empty or exceeds {bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes "
+            f"({manifest_st.st_size})"
+        )
+    raw_bytes = manifest_path.read_bytes()
+    if len(raw_bytes) > bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} exceeds {bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
         )
     try:
         text = raw_bytes.decode("utf-8", errors="strict")
@@ -299,9 +350,10 @@ def validate_ace_bundle_dir(
         raise ValueError(
             f"{_ACE_MANIFEST_NAME} missing 'ace_bundle' metadata required by voice-ace"
         )
-    is_varlen = ace_meta.get("varlen", False)
-    if type(is_varlen) is not bool:
-        raise ValueError(f"ace_bundle.varlen must be boolean, got {is_varlen!r}")
+    if type(ace_meta.get("varlen")) is not bool or ace_meta.get("varlen") is not True:
+        raise ValueError(
+            f"ace_bundle.varlen must be true for flat ACE profile bundles, got {ace_meta.get('varlen')!r}"
+        )
     capacity = _require_pos_int(ace_meta, "capacity", "ace_bundle")
     frames = _require_pos_int(ace_meta, "frames", "ace_bundle")
     prefill = _require_pos_int(ace_meta, "prefill", "ace_bundle")
@@ -317,18 +369,16 @@ def validate_ace_bundle_dir(
         raise ValueError(
             f"Unsupported ace_bundle.decoder_backend={decoder_backend!r} (expected 'vulkan' or 'qnn')"
         )
-    prompt_max = lyrics_max = text_budget = None
-    if is_varlen:
-        prompt_max = _require_pos_int(ace_meta, "prompt_max", "ace_bundle")
-        lyrics_max = _require_pos_int(ace_meta, "lyrics_max", "ace_bundle")
-        text_budget = _require_pos_int(ace_meta, "text_budget", "ace_bundle")
-        if capacity <= frames:
-            raise ValueError(f"ace_bundle.capacity ({capacity}) must be > frames ({frames})")
-        expected_dit_seq = text_budget + 2 + frames
-        if dit_seq != expected_dit_seq:
-            raise ValueError(
-                f"ace_bundle.dit_seq ({dit_seq}) != expected text_budget+2+frames ({expected_dit_seq})"
-            )
+    prompt_max = _require_pos_int(ace_meta, "prompt_max", "ace_bundle")
+    lyrics_max = _require_pos_int(ace_meta, "lyrics_max", "ace_bundle")
+    text_budget = _require_pos_int(ace_meta, "text_budget", "ace_bundle")
+    if capacity <= frames:
+        raise ValueError(f"ace_bundle.capacity ({capacity}) must be > frames ({frames})")
+    expected_dit_seq = text_budget + 2 + frames
+    if dit_seq != expected_dit_seq:
+        raise ValueError(
+            f"ace_bundle.dit_seq ({dit_seq}) != expected text_budget+2+frames ({expected_dit_seq})"
+        )
 
     if qtts_info is not None:
         qtts_meta = _read_qtts_header(qtts_info.path, verify_crc=True, error_cls=ValueError)["metadata"]
@@ -339,10 +389,13 @@ def validate_ace_bundle_dir(
         qtts_cfg = qtts_meta.get("model_config")
         if not isinstance(qtts_cfg, dict):
             raise ValueError(".qtts metadata missing object 'model_config'")
-        dim_checks: Dict[str, int] = {"capacity": capacity, "frames": frames}
-        if is_varlen:
-            assert prompt_max is not None and lyrics_max is not None and text_budget is not None
-            dim_checks.update(prompt_max=prompt_max, lyrics_max=lyrics_max, text_budget=text_budget)
+        dim_checks: Dict[str, int] = {
+            "capacity": capacity,
+            "frames": frames,
+            "prompt_max": prompt_max,
+            "lyrics_max": lyrics_max,
+            "text_budget": text_budget,
+        }
         for key, expected in dim_checks.items():
             actual = qtts_cfg.get(key)
             if type(actual) is not int or actual != expected:
@@ -402,6 +455,85 @@ def validate_ace_bundle_dir(
             f"{_ACE_MANIFEST_NAME} two-way file mismatch (undeclared_extra={extra}, missing={missing})"
         )
 
+    compiler = _import_compile_htp_offline()
+    ir_over: List[str] = []
+    sg_summary: Dict[str, Any] = {}
+    actual_irs: set[int] = set()
+    for sg_id, sg_entry in subgraphs_obj.items():
+        sg_files = sg_entry["files"]
+        declared_ir = sg_entry.get("onnx_ir_version")
+        if type(declared_ir) is not int or declared_ir <= 0:
+            raise ValueError(
+                f"{_ACE_MANIFEST_NAME} subgraph {sg_id!r} missing valid integer 'onnx_ir_version'"
+            )
+        declared_sdk = sg_entry.get("qnn_sdk_version")
+        if not isinstance(declared_sdk, str) or not declared_sdk.strip():
+            raise ValueError(
+                f"{_ACE_MANIFEST_NAME} subgraph {sg_id!r} missing valid 'qnn_sdk_version'"
+            )
+        declared_sdk = declared_sdk.strip()
+
+        _validate_ace_audit_json(disk_files[f"{sg_id}.audit.json"], str(sg_id), bbpack_mod)
+
+        for fname in sorted(sg_files):
+            if not fname.endswith(".ctx.onnx"):
+                continue
+            fpath = disk_files[fname]
+            meta = compiler.inspect_onnx_ctx_file(fpath)
+            if meta.ep_context_count <= 0:
+                raise ValueError(
+                    f"ACE graph {fname} contains zero EPContext nodes; refusing non-compiled ONNX"
+                )
+            if meta.ir_version > max_ir_version:
+                ir_over.append(f"{fname}(ir={meta.ir_version})")
+            if meta.ir_version != declared_ir:
+                raise ValueError(
+                    f"ACE graph {fname} actual ir_version={meta.ir_version} != manifest "
+                    f"subgraphs[{sg_id!r}].onnx_ir_version={declared_ir}"
+                )
+            if len(meta.ep_sdk_versions) != 1:
+                raise ValueError(
+                    f"ACE graph {fname} missing or mixes EPContext SDK versions: {meta.ep_sdk_versions}"
+                )
+            actual_sdk = meta.ep_sdk_versions[0]
+            if actual_sdk != declared_sdk:
+                raise ValueError(
+                    f"ACE graph {fname} actual ep_sdk_version={actual_sdk!r} != manifest "
+                    f"subgraphs[{sg_id!r}].qnn_sdk_version={declared_sdk!r}"
+                )
+            for ext_ref in meta.external_refs:
+                if not bbpack_mod._is_safe_accel_asset_name(ext_ref):
+                    raise ValueError(
+                        f"Unsafe external weight reference {ext_ref!r} in ACE graph {fname}"
+                    )
+                if ext_ref not in sg_files:
+                    raise ValueError(
+                        f"External weight {ext_ref!r} referenced by {fname} is not declared in "
+                        f"manifest subgraphs[{sg_id!r}].files"
+                    )
+                if ext_ref not in disk_files:
+                    raise ValueError(
+                        f"External weight {ext_ref!r} referenced by {fname} is missing on disk"
+                    )
+            actual_irs.add(meta.ir_version)
+            sg_summary[fname] = {
+                "ir": meta.ir_version,
+                "ep_sdk": list(meta.ep_sdk_versions),
+                "external_refs": list(meta.external_refs),
+            }
+
+    if ir_over:
+        raise ValueError(
+            f"Compiled ACE graph(s) exceed max_ir_version={max_ir_version}: {ir_over} "
+            "(recompile with ir_version=10; auto-capping would invalidate manifest SHA-256 digests)"
+        )
+    if "onnx_ir_version" in compile_opts:
+        top_ir = compile_opts["onnx_ir_version"]
+        if type(top_ir) is not int or top_ir != max(actual_irs):
+            raise ValueError(
+                f"compile_options.onnx_ir_version ({top_ir!r}) != actual max graph ir_version ({max(actual_irs)})"
+            )
+
     if verify_hashes:
         for fname, exp_sha in sorted(declared.items()):
             actual_sha = _sha256_file(disk_files[fname])
@@ -410,33 +542,20 @@ def validate_ace_bundle_dir(
                     f"SHA-256 mismatch for ACE bundle file {fname!r}: expected={exp_sha}, actual={actual_sha}"
                 )
 
-    compiler = _import_compile_htp_offline()
-    ir_over: List[str] = []
-    sg_summary: Dict[str, Any] = {}
-    total_bytes = 0
-    for fname, fpath in sorted(disk_files.items()):
-        total_bytes += fpath.stat().st_size
-        if fname.endswith(".ctx.onnx"):
-            meta = compiler.inspect_onnx_ctx_file(fpath)
-            sg_summary[fname] = {"ir": meta.ir_version, "ep_sdk": list(meta.ep_sdk_versions)}
-            if meta.ir_version > max_ir_version:
-                ir_over.append(f"{fname}(ir={meta.ir_version})")
-    if ir_over:
-        raise ValueError(
-            f"Compiled ACE graph(s) exceed max_ir_version={max_ir_version}: {ir_over} "
-            "(recompile with ir_version=10; auto-capping would invalidate manifest SHA-256 digests)"
-        )
+    total_bytes = sum(fpath.stat().st_size for fpath in disk_files.values())
 
     return {
         "bundle_dir": bundle_dir,
         "declared_files": declared,
         "qnn_sdk_version": qnn_sdk_version.strip(),
         "total_bytes": total_bytes,
+        "hashes_verified": verify_hashes,
         "details": {
             "bundle_dir": str(bundle_dir),
             "model_fp": model_fp,
             "qnn_sdk_version": qnn_sdk_version.strip(),
             "file_count": len(declared),
+            "hashes_verified": verify_hashes,
             "ace_bundle": ace_meta,
             "graphs": sg_summary,
         },
@@ -669,7 +788,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                             fix="Repack with `qtts_packer.cli pack --keep-encoder` or pass `--model /path/to/voxcpm2_with_enc.qtts`.",
                         )
                     )
-                elif plan.model_id == "ace_music" and qtts_info.model_arch != "ace_music":
+                elif plan.model_id == ACE_MODEL_ID and qtts_info.model_arch != "ace_music":
                     checks.append(
                         CheckItem(
                             "model_qtts",
@@ -1052,9 +1171,8 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     checks.append(CheckItem("recipe", "fail", str(exc)))
             if missing_sgs:
                 graph_fix = (
-                    "Build via `tools/ace-flash/npu/build_fast_bundle.py --varlen --flat --qtts <ace_flash.qtts>` "
-                    "or pass `--graph-dir <out_root>/accel_qnn`."
-                    if plan.model_id == "ace_music"
+                    _ACE_BUILD_FIX_HINT
+                    if plan.model_id == ACE_MODEL_ID
                     else "Compile via `tools/qnn-locdit-export/compile_htp_offline.py` or pass `--graph-dir <dir>` (repeatable)."
                 )
                 checks.append(
@@ -1066,7 +1184,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                         fix=graph_fix,
                     )
                 )
-            elif plan.model_id == "ace_music":
+            elif plan.model_id == ACE_MODEL_ID:
                 try:
                     ace_info = validate_ace_bundle_dir(
                         found_graphs=found_graphs,
@@ -1082,8 +1200,9 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                             "accel_graphs",
                             "ok",
                             (
-                                f"All {len(found_graphs)} ACE subgraphs + accel_bundle_manifest.json verified "
-                                f"IR<={plan.max_ir_version} ({ace_info['total_bytes'] / (1024**3):.2f} GiB)"
+                                f"All {len(found_graphs)} ACE subgraphs + accel_bundle_manifest.json structure "
+                                f"verified IR<={plan.max_ir_version} ({ace_info['total_bytes'] / (1024**3):.2f} GiB; "
+                                "SHA-256 verified on pack)"
                             ),
                             ace_info["details"],
                         )
@@ -1095,11 +1214,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                             "fail",
                             f"Invalid ACE bundle: {exc}",
                             {"searched_dirs": [str(d) for d in plan.graph_dirs]},
-                            fix=(
-                                "Build a flat ACE bundle with "
-                                "`tools/ace-flash/npu/build_fast_bundle.py --varlen --flat --qtts <ace_flash.qtts>` "
-                                "and pass `--graph-dir <out_root>/accel_qnn`."
-                            ),
+                            fix=_ACE_BUILD_FIX_HINT,
                         )
                     )
             else:
