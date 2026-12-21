@@ -411,6 +411,61 @@ class AppStrings {
     es: 'Descargando…',
     zh: '正在下载…',
   );
+  String get modelStageDownload => _pick(
+    en: 'Download',
+    es: 'Descargar',
+    zh: '下载',
+  );
+  String get modelStageExtractVerify => _pick(
+    en: 'Verify & Extract',
+    es: 'Verificar y extraer',
+    zh: '解压校验',
+  );
+  String get modelStageInit => _pick(
+    en: 'Load Engine',
+    es: 'Cargar motor',
+    zh: '装载引擎',
+  );
+  String get modelStageDownloadingStatus => _pick(
+    en: 'Downloading package (1/3)',
+    es: 'Descargando paquete (1/3)',
+    zh: '正在下载模型包 (1/3)',
+  );
+  String get modelStageVerifyingStatus => _pick(
+    en: 'Verifying integrity… (2/3)',
+    es: 'Verificando integridad… (2/3)',
+    zh: '正在校验完整性… (2/3)',
+  );
+  String get modelStageExtractingStatus => _pick(
+    en: 'Extracting & verifying (2/3)',
+    es: 'Extrayendo y verificando (2/3)',
+    zh: '正在解压并校验 (2/3)',
+  );
+  String get modelStageInitializingStatus => _pick(
+    en: 'Loading engine… (3/3)',
+    es: 'Cargando motor… (3/3)',
+    zh: '正在装载引擎… (3/3)',
+  );
+  String get modelStageCompletedStatus => _pick(
+    en: 'Completed',
+    es: 'Completado',
+    zh: '已完成',
+  );
+  String get modelStageInitFailedStatus => _pick(
+    en: 'Engine load failed',
+    es: 'Error al cargar el motor',
+    zh: '引擎装载失败',
+  );
+  String get modelStageFailedStatus => _pick(
+    en: 'Download failed',
+    es: 'Error en la descarga',
+    zh: '下载失败',
+  );
+  String get modelStageCancelledStatus => _pick(
+    en: 'Download cancelled',
+    es: 'Descarga cancelada',
+    zh: '已取消下载',
+  );
   String get modelCancelDownloadBtn => _pick(
     en: 'Cancel',
     es: 'Cancelar',

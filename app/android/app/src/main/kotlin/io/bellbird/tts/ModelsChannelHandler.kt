@@ -293,6 +293,7 @@ internal class ModelsChannelHandler(
                 val fileName = call.argument<String>("fileName").orEmpty()
                 val expectedSha256 = call.argument<String>("expectedSha256").orEmpty()
                 val expectedBytes = (call.argument<Number>("sizeBytes"))?.toLong() ?: 0L
+                val requestId = (call.argument<Number>("requestId"))?.toInt()
                 // Allocate cancel token synchronously on the caller thread before queuing work.
                 val token = downloader.acquireDownloadToken()
                 if (token == null) {
@@ -322,6 +323,23 @@ internal class ModelsChannelHandler(
                         completeReply(pending, cancelPayload, synchronous = true)
                     },
                 ) {
+                    val emitUiProgress: (Map<String, Any?>) -> Unit = { progress ->
+                        activity.runOnUiThread {
+                            if (!activityDestroyed.get()) emitDownloadEvent(progress)
+                        }
+                    }
+                    fun stageEvent(state: String, progress: Double): Map<String, Any?> =
+                        HashMap<String, Any?>(7).apply {
+                            put("state", state)
+                            put("fileName", fileName)
+                            put("downloadedBytes", 0L)
+                            put("totalBytes", 0L)
+                            put("progress", progress)
+                            put("bytesPerSecond", 0L)
+                            if (requestId != null) {
+                                put("requestId", requestId)
+                            }
+                        }
                     val transfer = try {
                         downloader.downloadModel(
                             url = url,
@@ -334,11 +352,10 @@ internal class ModelsChannelHandler(
                             currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
                             deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
                             preAcquiredToken = token,
-                        ) { progress ->
-                            activity.runOnUiThread {
-                                if (!activityDestroyed.get()) emitDownloadEvent(progress)
-                            }
-                        }
+                            emitCompletedOnFinish = false,
+                            requestId = requestId,
+                            onProgress = emitUiProgress,
+                        )
                     } finally {
                         ownedDownloadToken.compareAndSet(token, null)
                     }
@@ -358,10 +375,14 @@ internal class ModelsChannelHandler(
                             VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
                         }
                         if (!initialized) {
+                            emitUiProgress(stageEvent("initializing", 1.0))
                             initialized = runCatching {
                                 EngineBridge.ensureInitialized(appContext)
                             }.getOrDefault(EngineBridge.isInitialized())
                         }
+                        emitUiProgress(
+                            stageEvent(if (initialized) "completed" else "failed", 1.0),
+                        )
                     }
                     val response = HashMap<String, Any?>(transfer).apply {
                         put("initialized", initialized)

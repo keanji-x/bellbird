@@ -608,4 +608,101 @@ class ModelDownloadAndImportTest {
             manager.releaseDownloadToken(ownedToken!!)
         }
     }
+
+    @Test
+    fun downloadReportsSpeedTelemetryVerifyingStageAndOptionalCompleted() {
+        val modelsDir = tempFolder.newFolder("dl_telemetry")
+        val payload = validQttsBytes("A".repeat(200_000))
+        val expectedSha = sha256Hex(payload)
+        var timeMs = 0L
+        val events = mutableListOf<Map<String, Any?>>()
+
+        val manager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(
+                    url,
+                    code = 200,
+                    body = payload,
+                    declaredLength = payload.size.toLong(),
+                )
+            },
+            clockMs = { timeMs.also { timeMs += 200L } },
+        )
+
+        val res = manager.downloadModel(
+            url = "https://github.com/keanji-x/bellbird/releases/download/model-v1/model.qtts",
+            fileName = "speed.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            emitCompletedOnFinish = true,
+        ) { events.add(it) }
+
+        assertEquals(true, res["ok"])
+        val downloadingEvents = events.filter { it["state"] == "downloading" }
+        assertTrue(downloadingEvents.size >= 2)
+        assertTrue(
+            "Expected positive speed telemetry on throttled download emits",
+            downloadingEvents.drop(1).all { (it["bytesPerSecond"] as Long) > 0L },
+        )
+        for (i in 1 until downloadingEvents.size) {
+            assertTrue(
+                (downloadingEvents[i]["downloadedBytes"] as Long) >=
+                    (downloadingEvents[i - 1]["downloadedBytes"] as Long),
+            )
+        }
+        val verifyingIdx = events.indexOfFirst { it["state"] == "verifying" }
+        assertTrue(verifyingIdx > events.indexOfLast { it["state"] == "downloading" })
+        assertEquals(0.0, events[verifyingIdx]["progress"] as Double, 1e-9)
+        assertEquals(0L, events[verifyingIdx]["bytesPerSecond"] as Long)
+        assertEquals("completed", events.last()["state"])
+
+        val eventsNoComplete = mutableListOf<Map<String, Any?>>()
+        val resNoComplete = manager.downloadModel(
+            url = "https://github.com/keanji-x/bellbird/releases/download/model-v1/model.qtts",
+            fileName = "speed2.qtts",
+            expectedSha256 = expectedSha,
+            modelsDir = modelsDir,
+            emitCompletedOnFinish = false,
+        ) { eventsNoComplete.add(it) }
+        assertEquals(true, resNoComplete["ok"])
+        assertTrue(eventsNoComplete.any { it["state"] == "verifying" })
+        assertFalse(eventsNoComplete.any { it["state"] == "completed" })
+    }
+
+    @Test
+    fun cancelAfterMarkCommittedReturnsFalseAndPreservesCommittedState() {
+        val manager = ModelDownloadManager()
+        val token = manager.acquireDownloadToken()
+        assertNotNull(token)
+        try {
+            token!!.markCommitted()
+            assertTrue(token.isCommitted())
+            assertFalse(token.cancel())
+            assertFalse(token.isCancelled())
+            assertFalse(manager.cancel(token))
+            assertFalse(token.isCancelled())
+        } finally {
+            manager.releaseDownloadToken(token!!)
+        }
+
+        // Verify requestId is propagated onto emitted download events.
+        val modelsDir = tempFolder.newFolder("dl_req_id")
+        val payload = validQttsBytes("request-id-check")
+        val events = mutableListOf<Map<String, Any?>>()
+        val dlManager = ModelDownloadManager(
+            connectionOpener = { url ->
+                FakeHttpURLConnection(url, code = 200, body = payload)
+            },
+        )
+        val res = dlManager.downloadModel(
+            url = "https://github.com/keanji-x/bellbird/releases/download/model-v1/model.qtts",
+            fileName = "reqid.qtts",
+            expectedSha256 = sha256Hex(payload),
+            modelsDir = modelsDir,
+            requestId = 42,
+        ) { events.add(it) }
+        assertEquals(true, res["ok"])
+        assertTrue(events.isNotEmpty())
+        assertTrue(events.all { it["requestId"] == 42 })
+    }
 }

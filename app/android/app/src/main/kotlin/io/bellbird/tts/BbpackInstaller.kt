@@ -105,6 +105,7 @@ internal object BbpackInstaller {
     const val MAX_ZIP_ENTRIES = 512
     const val MIN_EXTRACT_HEADROOM_BYTES = 128L * 1024 * 1024
     const val SPACE_CHECK_INTERVAL_BYTES = 16L * 1024 * 1024
+    const val PROGRESS_THROTTLE_MS = 150L
 
     /**
      * Process-wide read/write lock protecting installed `.bbpack` directory swaps & deletions:
@@ -733,6 +734,9 @@ internal object BbpackInstaller {
         isCancelled: () -> Boolean = { false },
         commitLock: Any? = null,
         freeSpaceProvider: (File) -> Long = ::usableSpaceFor,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+        onProgress: ((stage: String, processedBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onCommitted: (() -> Unit)? = null,
     ): BbpackInstallResult {
         if (isCancelled()) return BbpackInstallResult(false, "CANCELLED")
         if (LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir)) {
@@ -796,6 +800,7 @@ internal object BbpackInstaller {
                     entriesByName[name] = entry
                 }
 
+                onProgress?.invoke("verifying", 0L, 0L)
                 val manifestEntry = entriesByName[MANIFEST_NAME]
                     ?: return BbpackInstallResult(false, "MISSING_MANIFEST")
                 val manifestBytes = zip.getInputStream(manifestEntry).use { input ->
@@ -849,8 +854,26 @@ internal object BbpackInstaller {
                 stageDir = createdStage
                 val stageCanon = createdStage.canonicalFile
 
+                var sumExtractBytes = 0L
+                var hasUnknownExtractSize = false
+                for (rel in manifest.files.keys) {
+                    val entrySize = entriesByName[rel]?.size ?: -1L
+                    if (entrySize < 0L || entrySize > Long.MAX_VALUE - sumExtractBytes) {
+                        hasUnknownExtractSize = true
+                        break
+                    }
+                    sumExtractBytes += entrySize
+                }
+                val totalExtractBytes = if (!hasUnknownExtractSize && sumExtractBytes > 0L) {
+                    sumExtractBytes
+                } else {
+                    archiveBytes
+                }
+
                 var totalExtracted = 0L
                 var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
+                var lastProgressEmitMs = clockMs()
+                onProgress?.invoke("extracting", 0L, totalExtractBytes)
                 val buf = ByteArray(COPY_BUFFER_BYTES)
                 for ((rel, expectedSha) in manifest.files) {
                     if (isCancelled()) {
@@ -900,6 +923,12 @@ internal object BbpackInstaller {
                                 }
                                 out.write(buf, 0, n)
                                 md.update(buf, 0, n)
+
+                                val now = clockMs()
+                                if (now - lastProgressEmitMs >= PROGRESS_THROTTLE_MS) {
+                                    onProgress?.invoke("extracting", totalExtracted, totalExtractBytes)
+                                    lastProgressEmitMs = now
+                                }
                             }
                             out.flush()
                             runCatching { out.fd.sync() }
@@ -920,6 +949,7 @@ internal object BbpackInstaller {
                         }
                     }
                 }
+                onProgress?.invoke("extracting", totalExtracted, maxOf(totalExtractBytes, totalExtracted))
 
                 // Write manifest & optional signature verbatim into staging dir.
                 File(createdStage, MANIFEST_NAME).writeBytes(manifestBytes)
@@ -934,7 +964,7 @@ internal object BbpackInstaller {
                 val (result, trashToDelete) = packStoreLock.writeLock().withLock {
                     if (commitLock != null) {
                         synchronized(commitLock) {
-                            publishStageAtomic(
+                            val published = publishStageAtomic(
                                 createdStage = createdStage,
                                 modelsDir = modelsDir,
                                 boundaryDir = boundaryDir,
@@ -942,9 +972,13 @@ internal object BbpackInstaller {
                                 sigValid = sigValid,
                                 isCancelled = isCancelled,
                             )
+                            if (published.first.ok) {
+                                onCommitted?.invoke()
+                            }
+                            published
                         }
                     } else {
-                        publishStageAtomic(
+                        val published = publishStageAtomic(
                             createdStage = createdStage,
                             modelsDir = modelsDir,
                             boundaryDir = boundaryDir,
@@ -952,6 +986,10 @@ internal object BbpackInstaller {
                             sigValid = sigValid,
                             isCancelled = isCancelled,
                         )
+                        if (published.first.ok) {
+                            onCommitted?.invoke()
+                        }
+                        published
                     }
                 }
                 if (result.ok) {

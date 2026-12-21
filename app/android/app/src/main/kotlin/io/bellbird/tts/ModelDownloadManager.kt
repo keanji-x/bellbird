@@ -30,15 +30,24 @@ internal class ModelDownloadManager(
 ) {
     internal class CancelToken {
         private val cancelled = AtomicBoolean(false)
+        private val committed = AtomicBoolean(false)
 
         @Volatile
         private var connection: HttpURLConnection? = null
 
         fun isCancelled(): Boolean = cancelled.get()
 
-        fun cancel() {
+        fun isCommitted(): Boolean = committed.get()
+
+        fun markCommitted() {
+            committed.set(true)
+        }
+
+        fun cancel(): Boolean {
+            if (committed.get()) return false
             cancelled.set(true)
             connection?.let { conn -> runCatching { conn.disconnect() } }
+            return true
         }
 
         fun attachConnection(conn: HttpURLConnection?) {
@@ -126,7 +135,6 @@ internal class ModelDownloadManager(
                 return false
             }
             current.cancel()
-            true
         }
     }
 
@@ -247,6 +255,8 @@ internal class ModelDownloadManager(
         deviceHexagonArch: String = "",
         preAcquiredToken: CancelToken? = null,
         beforeCommitHook: ((CancelToken) -> Unit)? = null,
+        emitCompletedOnFinish: Boolean = true,
+        requestId: Int? = null,
         onProgress: (Map<String, Any?>) -> Unit,
     ): Map<String, Any?> {
         if (!isAllowedBellbirdWebUrl(url)) {
@@ -277,16 +287,25 @@ internal class ModelDownloadManager(
         var downloadedBytes = 0L
         var totalBytes = -1L
 
-        fun emit(state: String, progress: Double) {
-            onProgress(
-                mapOf(
-                    "state" to state,
-                    "fileName" to fileName,
-                    "downloadedBytes" to downloadedBytes,
-                    "totalBytes" to totalBytes,
-                    "progress" to progress.coerceIn(0.0, 1.0),
-                ),
-            )
+        fun emit(
+            state: String,
+            progress: Double,
+            emittedDownloaded: Long = downloadedBytes,
+            emittedTotal: Long = totalBytes,
+            bytesPerSecond: Long = 0L,
+        ) {
+            val payload = HashMap<String, Any?>(7).apply {
+                put("state", state)
+                put("fileName", fileName)
+                put("downloadedBytes", emittedDownloaded)
+                put("totalBytes", emittedTotal)
+                put("progress", progress.coerceIn(0.0, 1.0))
+                put("bytesPerSecond", bytesPerSecond.coerceAtLeast(0L))
+                if (requestId != null) {
+                    put("requestId", requestId)
+                }
+            }
+            onProgress(payload)
         }
 
         return try {
@@ -391,6 +410,9 @@ internal class ModelDownloadManager(
             var magicRead = 0
             var magicVerified = false
             var lastEmitMs = clockMs()
+            var speedWindowStartMs = lastEmitMs
+            var speedWindowStartBytes = 0L
+            var smoothBytesPerSecond = 0L
             var nextSpaceCheckAt = SPACE_CHECK_INTERVAL_BYTES
 
             conn.inputStream.use { input ->
@@ -437,10 +459,41 @@ internal class ModelDownloadManager(
 
                         val now = clockMs()
                         if (now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                            val dtMs = now - speedWindowStartMs
+                            val deltaBytes = downloadedBytes - speedWindowStartBytes
+                            if (dtMs > 0L && deltaBytes >= 0L) {
+                                val instantBps = ((deltaBytes.toDouble() * 1000.0) / dtMs.toDouble())
+                                    .toLong()
+                                    .coerceAtLeast(0L)
+                                smoothBytesPerSecond = if (smoothBytesPerSecond == 0L) {
+                                    instantBps
+                                } else {
+                                    (smoothBytesPerSecond * 0.6 + instantBps * 0.4)
+                                        .toLong()
+                                        .coerceAtLeast(0L)
+                                }
+                                speedWindowStartMs = now
+                                speedWindowStartBytes = downloadedBytes
+                            }
                             val ratio = if (totalBytes > 0L) downloadedBytes.toDouble() / totalBytes else 0.0
-                            emit("downloading", ratio)
+                            emit(
+                                state = "downloading",
+                                progress = ratio,
+                                emittedDownloaded = downloadedBytes,
+                                emittedTotal = totalBytes,
+                                bytesPerSecond = smoothBytesPerSecond,
+                            )
                             lastEmitMs = now
                         }
+                    }
+                    if (!token.isCancelled()) {
+                        emit(
+                            state = "verifying",
+                            progress = 0.0,
+                            emittedDownloaded = downloadedBytes,
+                            emittedTotal = if (totalBytes > 0L) totalBytes else downloadedBytes,
+                            bytesPerSecond = 0L,
+                        )
                     }
                     out.flush()
                     runCatching { out.fd.sync() }
@@ -477,14 +530,49 @@ internal class ModelDownloadManager(
                         isCancelled = token::isCancelled,
                         commitLock = commitLock,
                         freeSpaceProvider = freeSpaceProvider,
+                        clockMs = clockMs,
+                        onProgress = { stage, processedBytes, totalExtractBytes ->
+                            if (!token.isCancelled()) {
+                                when (stage) {
+                                    "verifying" -> emit(
+                                        state = "verifying",
+                                        progress = 0.0,
+                                        emittedDownloaded = downloadedBytes,
+                                        emittedTotal = if (totalBytes > 0L) totalBytes else downloadedBytes,
+                                        bytesPerSecond = 0L,
+                                    )
+                                    "extracting" -> {
+                                        val ratio = if (totalExtractBytes > 0L) {
+                                            processedBytes.toDouble() / totalExtractBytes.toDouble()
+                                        } else {
+                                            0.0
+                                        }
+                                        emit(
+                                            state = "extracting",
+                                            progress = ratio,
+                                            emittedDownloaded = processedBytes,
+                                            emittedTotal = totalExtractBytes,
+                                            bytesPerSecond = 0L,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onCommitted = {
+                            committed = true
+                            token.markCommitted()
+                        },
                     )
                 }
                 if (!installRes.ok) {
                     return mapOf("ok" to false, "code" to installRes.code, "fileName" to fileName)
                 }
                 committed = true
+                token.markCommitted()
                 totalBytes = downloadedBytes
-                emit("completed", 1.0)
+                if (emitCompletedOnFinish) {
+                    emit("completed", 1.0)
+                }
                 terminalEmitted = true
                 mapOf(
                     "ok" to true,
@@ -504,6 +592,7 @@ internal class ModelDownloadManager(
                         !LocalModelImporter.atomicReplace(createdPart, targetFile) -> "ATOMIC_MOVE_FAILED"
                         else -> {
                             committed = true
+                            token.markCommitted()
                             null
                         }
                     }
@@ -513,7 +602,9 @@ internal class ModelDownloadManager(
                 }
 
                 totalBytes = downloadedBytes
-                emit("completed", 1.0)
+                if (emitCompletedOnFinish) {
+                    emit("completed", 1.0)
+                }
                 terminalEmitted = true
                 mapOf("ok" to true, "code" to "OK", "fileName" to fileName)
             }

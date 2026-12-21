@@ -812,4 +812,151 @@ class BbpackInstallerTest {
         assertEquals("FILE_TOO_LARGE", res["code"])
         assertTrue(modelsDir.listFiles().orEmpty().isEmpty())
     }
+
+    @Test
+    fun installFromZipEmitsStagedProgressOutsideLocksWithThrottledMonotonicBytes() {
+        val base = tempFolder.newFolder("bbpack_progress")
+        val modelsDir = File(base, "models")
+        val modelBytes = qttsBytes(body = ByteArray(150_000) { (it and 0x7F).toByte() })
+        val modelSha = sha256Hex(modelBytes)
+        val manifest =
+            """{"accelBackend":"none","files":{"model.qtts":"$modelSha"},"minAppVersionCode":1,"modelFile":"model.qtts","modelFp":"$FP_HEX","modelId":"voxcpm2","packId":"voxcpm2-cpu-prog","packSchemaVersion":1,"packVersion":"cpu-v1","qnnSdkVersion":"","targetArch":"cpu"}"""
+        val zip = writeZip(
+            File(base, "cpu_prog.bbpack"),
+            listOf(
+                "pack_manifest.json" to manifest.toByteArray(StandardCharsets.UTF_8),
+                "model.qtts" to modelBytes,
+            ),
+        )
+
+        val commitLock = Any()
+        val events = mutableListOf<Triple<String, Long, Long>>()
+        var timeMs = 0L
+
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+            commitLock = commitLock,
+            clockMs = { timeMs.also { timeMs += 100L } },
+            onProgress = { stage, processed, total ->
+                assertFalse(
+                    "onProgress must never run while holding packStoreLock.writeLock",
+                    BbpackInstaller.packStoreLock.isWriteLockedByCurrentThread,
+                )
+                assertFalse(
+                    "onProgress must never run while holding commitLock",
+                    Thread.holdsLock(commitLock),
+                )
+                events.add(Triple(stage, processed, total))
+            },
+        )
+        assertTrue(res.ok)
+        assertTrue(events.isNotEmpty())
+        assertEquals("verifying", events.first().first)
+        assertEquals(0L, events.first().second)
+        assertEquals(0L, events.first().third)
+
+        val extractEvents = events.filter { it.first == "extracting" }
+        assertTrue("Expected >= 3 extracting events (start, mid, final)", extractEvents.size >= 3)
+        assertEquals(0L, extractEvents.first().second)
+        assertEquals(modelBytes.size.toLong(), extractEvents.last().second)
+        assertTrue(extractEvents.last().third >= extractEvents.last().second)
+        for (i in 1 until extractEvents.size) {
+            assertTrue(
+                "Extraction bytes must be monotonically non-decreasing",
+                extractEvents[i].second >= extractEvents[i - 1].second,
+            )
+        }
+    }
+
+    @Test
+    fun downloadModelBbpackEmitsAllStagesAndRespectsEmitCompletedOnFinish() {
+        val base = tempFolder.newFolder("dl_bbpack_stages")
+        val modelsDir = File(base, "models")
+        val zipBytes = validSignedNpuZip(File(base, "src.bbpack")).readBytes()
+        val sha = sha256Hex(zipBytes)
+        val url = "https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/voxcpm2-v4-v79.bbpack"
+
+        fun runDownload(emitCompleted: Boolean): List<Map<String, Any?>> {
+            val events = mutableListOf<Map<String, Any?>>()
+            var timeMs = 0L
+            val manager = ModelDownloadManager(
+                connectionOpener = { u ->
+                    object : HttpURLConnection(u) {
+                        override fun connect() {}
+                        override fun disconnect() {}
+                        override fun usingProxy(): Boolean = false
+                        override fun getResponseCode(): Int = HTTP_OK
+                        override fun getContentLengthLong(): Long = zipBytes.size.toLong()
+                        override fun getInputStream() = ByteArrayInputStream(zipBytes)
+                    }
+                },
+                clockMs = { timeMs.also { timeMs += 200L } },
+            )
+            val res = manager.downloadModel(
+                url = url,
+                fileName = "voxcpm2-v4-v79.bbpack",
+                expectedSha256 = sha,
+                modelsDir = modelsDir,
+                boundaryDir = base,
+                trustedPublicKeys = TRUSTED_KEYS,
+                currentAppVersionCode = 10L,
+                deviceHexagonArch = "v79",
+                emitCompletedOnFinish = emitCompleted,
+            ) { events.add(it) }
+            assertEquals(true, res["ok"])
+            return events
+        }
+
+        val withCompleted = runDownload(emitCompleted = true)
+        val statesWith = withCompleted.map { it["state"] as String }
+        assertTrue(statesWith.indexOf("downloading") >= 0)
+        assertTrue(statesWith.indexOf("verifying") > statesWith.indexOf("downloading"))
+        assertTrue(statesWith.indexOf("extracting") > statesWith.indexOf("verifying"))
+        assertEquals("completed", statesWith.last())
+        assertTrue(withCompleted.all { ((it["bytesPerSecond"] as? Long) ?: -1L) >= 0L })
+
+        val withoutCompleted = runDownload(emitCompleted = false)
+        val statesWithout = withoutCompleted.map { it["state"] as String }
+        assertTrue(statesWithout.contains("downloading"))
+        assertTrue(statesWithout.contains("verifying"))
+        assertTrue(statesWithout.contains("extracting"))
+        assertFalse(statesWithout.contains("completed"))
+    }
+
+    @Test
+    fun installFromZipInvokesOnCommittedInsideCommitLockAndBlocksLateCancel() {
+        val base = tempFolder.newFolder("bbpack_on_committed")
+        val modelsDir = File(base, "models")
+        val zip = unsignedCpuZip(File(base, "cpu_commit.bbpack"), packId = "voxcpm2-cpu-commit")
+        val commitLock = Any()
+        val token = ModelDownloadManager.CancelToken()
+        var committedCalledInsideLock = false
+        var cancelDuringCommitResult: Boolean? = null
+
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = TRUSTED_KEYS,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+            isCancelled = token::isCancelled,
+            commitLock = commitLock,
+            onCommitted = {
+                committedCalledInsideLock = Thread.holdsLock(commitLock)
+                token.markCommitted()
+                cancelDuringCommitResult = token.cancel()
+            },
+        )
+        assertTrue(res.ok)
+        assertTrue(committedCalledInsideLock)
+        assertEquals(false, cancelDuringCommitResult)
+        assertTrue(token.isCommitted())
+        assertFalse(token.isCancelled())
+    }
 }

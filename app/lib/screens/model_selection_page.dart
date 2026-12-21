@@ -95,6 +95,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   int _downloadGen = 0;
   bool _manageShowAcquire = false;
   double _downloadProgress = 0.0;
+  ModelDownloadStage _downloadStage = ModelDownloadStage.downloading;
+  int _lastActiveDownloadStep = 0;
+  int _downloadedBytes = 0;
+  int _totalBytes = -1;
+  int _bytesPerSecond = 0;
+  String? _activeDownloadFileName;
   StreamSubscription<ModelDownloadProgress>? _downloadSub;
 
   @override
@@ -134,6 +140,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     _downloading = false;
     _cancelling = false;
     _downloadProgress = 0.0;
+    _downloadStage = ModelDownloadStage.downloading;
+    _lastActiveDownloadStep = 0;
+    _downloadedBytes = 0;
+    _totalBytes = -1;
+    _bytesPerSecond = 0;
+    _activeDownloadFileName = null;
     unawaited(widget.bridge.cancelModelDownload());
   }
 
@@ -168,8 +180,32 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     // Never clear `_downloading` here; only the `downloadModel()` future owns
     // terminal busy-state reset to prevent premature re-entry / stale overwrites.
     if (!mounted || !_downloading) return;
+    if (event.requestId != null && event.requestId != _downloadGen) return;
+    if (_activeDownloadFileName != null &&
+        event.fileName.isNotEmpty &&
+        event.fileName != _activeDownloadFileName) {
+      return;
+    }
+    final stage = event.stage;
     setState(() {
       _downloadProgress = event.progress;
+      _downloadStage = stage;
+      switch (stage) {
+        case ModelDownloadStage.downloading:
+          _lastActiveDownloadStep = 0;
+        case ModelDownloadStage.verifying:
+        case ModelDownloadStage.extracting:
+          _lastActiveDownloadStep = 1;
+        case ModelDownloadStage.initializing:
+          _lastActiveDownloadStep = 2;
+        case ModelDownloadStage.completed:
+        case ModelDownloadStage.failed:
+        case ModelDownloadStage.cancelled:
+          break;
+      }
+      _downloadedBytes = event.downloadedBytes;
+      _totalBytes = event.totalBytes;
+      _bytesPerSecond = event.bytesPerSecond;
     });
   }
 
@@ -536,6 +572,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       _downloading = true;
       _cancelling = false;
       _downloadProgress = 0.0;
+      _downloadStage = ModelDownloadStage.downloading;
+      _lastActiveDownloadStep = 0;
+      _downloadedBytes = 0;
+      _totalBytes = expectedBytes ?? -1;
+      _bytesPerSecond = 0;
+      _activeDownloadFileName = fileName;
     });
     try {
       final res = await widget.bridge.downloadModel(
@@ -543,6 +585,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         fileName: fileName,
         expectedSha256: expectedSha256,
         expectedBytes: expectedBytes,
+        requestId: gen,
       );
       if (!mounted ||
           gen != _downloadGen ||
@@ -551,7 +594,14 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       }
       final s = AppStrings.of(context);
       if (res.ok) {
-        setState(() => _downloadProgress = 1.0);
+        setState(() {
+          if (!res.initialized) _lastActiveDownloadStep = 2;
+          _downloadStage = res.initialized
+              ? ModelDownloadStage.completed
+              : ModelDownloadStage.failed;
+          _downloadProgress = 1.0;
+          _bytesPerSecond = 0;
+        });
         await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
         if (!mounted ||
             gen != _downloadGen ||
@@ -573,6 +623,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         setState(() {
           _downloading = false;
           _cancelling = false;
+          _activeDownloadFileName = null;
         });
       }
     }
@@ -625,6 +676,189 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       return '${(bytes / mib).toStringAsFixed(0)} MB';
     }
     return '${(bytes / 1024).toStringAsFixed(0)} KB';
+  }
+
+  String _formatTelemetryBytes(int bytes) {
+    const gib = 1024 * 1024 * 1024;
+    const mib = 1024 * 1024;
+    if (bytes >= gib) {
+      return '${(bytes / gib).toStringAsFixed(2)} GB';
+    }
+    if (bytes >= mib) {
+      return '${(bytes / mib).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
+  }
+
+  String _formatBytePair(int processed, int total) {
+    if (processed < 0 && total <= 0) return '';
+    final safeProcessed = processed < 0 ? 0 : processed;
+    if (total <= 0) {
+      return safeProcessed > 0 ? _formatTelemetryBytes(safeProcessed) : '';
+    }
+    const gib = 1024 * 1024 * 1024;
+    const mib = 1024 * 1024;
+    if (total >= gib) {
+      return '${(safeProcessed / gib).toStringAsFixed(2)} / ${(total / gib).toStringAsFixed(2)} GB';
+    }
+    if (total >= mib) {
+      return '${(safeProcessed / mib).toStringAsFixed(1)} / ${(total / mib).toStringAsFixed(1)} MB';
+    }
+    return '${_formatTelemetryBytes(safeProcessed)} / ${_formatTelemetryBytes(total)}';
+  }
+
+  String _formatSpeed(int bytesPerSecond) {
+    if (bytesPerSecond <= 0) return '';
+    const mib = 1024 * 1024;
+    if (bytesPerSecond >= mib) {
+      return '${(bytesPerSecond / mib).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSecond >= 1024) {
+      return '${(bytesPerSecond / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '$bytesPerSecond B/s';
+  }
+
+  Widget _buildDownloadProgressFooter(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+  ) {
+    final activeStep = switch (_downloadStage) {
+      ModelDownloadStage.downloading => 0,
+      ModelDownloadStage.verifying || ModelDownloadStage.extracting => 1,
+      ModelDownloadStage.initializing => 2,
+      ModelDownloadStage.completed => 3,
+      ModelDownloadStage.failed ||
+      ModelDownloadStage.cancelled => _lastActiveDownloadStep,
+    };
+
+    final statusLabel = switch (_downloadStage) {
+      ModelDownloadStage.downloading => s.modelStageDownloadingStatus,
+      ModelDownloadStage.verifying => s.modelStageVerifyingStatus,
+      ModelDownloadStage.extracting => s.modelStageExtractingStatus,
+      ModelDownloadStage.initializing => s.modelStageInitializingStatus,
+      ModelDownloadStage.completed => s.modelStageCompletedStatus,
+      ModelDownloadStage.failed =>
+        _lastActiveDownloadStep >= 2
+            ? s.modelStageInitFailedStatus
+            : s.modelStageFailedStatus,
+      ModelDownloadStage.cancelled => s.modelStageCancelledStatus,
+    };
+
+    final progressValue = switch (_downloadStage) {
+      ModelDownloadStage.downloading || ModelDownloadStage.extracting =>
+        _downloadProgress > 0 ? _downloadProgress : null,
+      ModelDownloadStage.verifying || ModelDownloadStage.initializing => null,
+      ModelDownloadStage.completed => 1.0,
+      ModelDownloadStage.failed =>
+        _lastActiveDownloadStep >= 2 ? 1.0 : _downloadProgress.clamp(0.0, 1.0),
+      ModelDownloadStage.cancelled => _downloadProgress.clamp(0.0, 1.0),
+    };
+
+    final showCancel =
+        _downloadStage == ModelDownloadStage.downloading ||
+        _downloadStage == ModelDownloadStage.verifying ||
+        _downloadStage == ModelDownloadStage.extracting;
+
+    final telemetryParts = <String>[];
+    switch (_downloadStage) {
+      case ModelDownloadStage.downloading:
+        if (_totalBytes > 0 || _downloadProgress > 0 || _downloadedBytes == 0) {
+          telemetryParts.add('${(_downloadProgress * 100).round()}%');
+        }
+        final pair = _formatBytePair(_downloadedBytes, _totalBytes);
+        if (pair.isNotEmpty) telemetryParts.add(pair);
+        final speed = _formatSpeed(_bytesPerSecond);
+        if (speed.isNotEmpty) telemetryParts.add(speed);
+      case ModelDownloadStage.extracting:
+        telemetryParts.add('${(_downloadProgress * 100).round()}%');
+        final pair = _formatBytePair(_downloadedBytes, _totalBytes);
+        if (pair.isNotEmpty) telemetryParts.add(pair);
+      case ModelDownloadStage.completed:
+        telemetryParts.add('100%');
+      case ModelDownloadStage.verifying:
+      case ModelDownloadStage.initializing:
+      case ModelDownloadStage.cancelled:
+      case ModelDownloadStage.failed:
+        break;
+    }
+    final telemetry = telemetryParts.join(' · ');
+
+    final stepLabels = [
+      s.modelStageDownload,
+      s.modelStageExtractVerify,
+      s.modelStageInit,
+    ];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Divider(height: 1, thickness: 0.8, color: hairline),
+        const SizedBox(height: 12),
+        _DownloadStageBar(
+          key: const Key('model_download_stage_bar'),
+          labels: stepLabels,
+          activeStep: activeStep,
+          palette: pal,
+          hairline: hairline,
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 2,
+          children: [
+            Text(
+              statusLabel,
+              style: TextStyle(
+                color: pal.inkSecondary,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            if (telemetry.isNotEmpty)
+              Text(
+                telemetry,
+                key: const Key('model_download_telemetry'),
+                style: TextStyle(
+                  color: pal.ink,
+                  fontSize: 12,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(2),
+          child: LinearProgressIndicator(
+            key: const Key('model_download_progress'),
+            value: progressValue,
+            minHeight: 3,
+            backgroundColor: hairline,
+            color: pal.accent,
+          ),
+        ),
+        if (showCancel) ...[
+          const SizedBox(height: 6),
+          TextButton(
+            key: const Key('model_cancel_download_btn'),
+            onPressed: _cancelling ? null : _cancelDownload,
+            child: Text(
+              s.modelCancelDownloadBtn,
+              style: TextStyle(color: pal.inkSecondary),
+            ),
+          ),
+        ] else
+          const SizedBox(height: 10),
+      ],
+    );
   }
 
   String _entryName(ModelCatalogEntry entry, AppStrings s) {
@@ -1642,45 +1876,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (_downloading) ...[
-            Row(
-              children: [
-                Text(
-                  s.modelDownloadingLabel,
-                  style: TextStyle(color: pal.inkSecondary, fontSize: 12.5),
-                ),
-                const Spacer(),
-                Text(
-                  '${(_downloadProgress * 100).round()}%',
-                  style: TextStyle(
-                    color: pal.ink,
-                    fontSize: 12.5,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                key: const Key('model_download_progress'),
-                value: _downloadProgress > 0 ? _downloadProgress : null,
-                minHeight: 3,
-                backgroundColor: hairline,
-                color: pal.accent,
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextButton(
-              key: const Key('model_cancel_download_btn'),
-              onPressed: _cancelling ? null : _cancelDownload,
-              child: Text(
-                s.modelCancelDownloadBtn,
-                style: TextStyle(color: pal.inkSecondary),
-              ),
-            ),
-          ] else if (showPrimaryCta) ...[
+          if (_downloading)
+            _buildDownloadProgressFooter(s, pal, hairline)
+          else if (showPrimaryCta) ...[
             if (versionUnknown) ...[
               Text(
                 s.modelVersionUnknownNotice,
@@ -1794,6 +1992,100 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           ],
         ],
       ),
+    );
+  }
+}
+
+class _DownloadStageBar extends StatelessWidget {
+  const _DownloadStageBar({
+    super.key,
+    required this.labels,
+    required this.activeStep,
+    required this.palette,
+    required this.hairline,
+  });
+
+  final List<String> labels;
+  final int activeStep;
+  final MorandiPalette palette;
+  final Color hairline;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        for (var i = 0; i < labels.length; i++) ...[
+          if (i > 0)
+            Container(
+              width: 14,
+              height: 0.8,
+              margin: const EdgeInsets.symmetric(horizontal: 5),
+              color: i <= activeStep
+                  ? palette.accent.withValues(alpha: 0.55)
+                  : hairline,
+            ),
+          Flexible(
+            flex: labels[i].length.clamp(4, 24),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: i == 0
+                  ? Alignment.centerLeft
+                  : (i == labels.length - 1
+                        ? Alignment.centerRight
+                        : Alignment.center),
+              child: _buildStep(i),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildStep(int index) {
+    final completed = index < activeStep;
+    final active = index == activeStep;
+    final indicator = completed
+        ? Icon(
+            Icons.check_circle_rounded,
+            size: 13,
+            color: palette.accent,
+          )
+        : Container(
+            width: active ? 8 : 7,
+            height: active ? 8 : 7,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: active ? palette.accent : Colors.transparent,
+              border: active
+                  ? null
+                  : Border.all(
+                      color: palette.inkSecondary.withValues(alpha: 0.42),
+                      width: 1.1,
+                    ),
+            ),
+          );
+    final labelColor = active
+        ? palette.ink
+        : (completed
+              ? palette.inkSecondary
+              : palette.inkSecondary.withValues(alpha: 0.55));
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        indicator,
+        const SizedBox(width: 4),
+        Text(
+          labels[index],
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: labelColor,
+            fontSize: 11.5,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ],
     );
   }
 }
