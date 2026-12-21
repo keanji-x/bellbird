@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod audio;
 pub mod config;
+pub mod dspark;
 pub mod factory;
 pub mod flow;
 pub mod frontend;
@@ -59,6 +60,10 @@ struct Spec {
     #[serde(default)] pf_outputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] pf8_inputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] pf8_outputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)] v8_inputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)] v8_outputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)] append_inputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)] append_outputs: Option<BTreeMap<String, Vec<u32>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,24 +154,65 @@ fn pf_seq_len(pf_inputs: Option<&BTreeMap<String, Vec<u32>>>, key: Option<&str>)
     dims.first().copied().map(|v| v as usize)
 }
 
+/// Optional extra tensors for `Flash::run_recurrent_slot_ext` (`.v8` verify & rollback).
+#[derive(Default)]
+pub struct RecurrentExtArgs<'a> {
+    pub gdn_override: Option<&'a [f32]>,
+    pub tap_out: Option<&'a mut [f32]>,
+    pub gdn_trace_out: Option<&'a mut [f32]>,
+    pub gdn_out: Option<&'a mut [f32]>,
+}
+
+/// Reflected verify-sibling metadata exposed by an active `RecurrentStateful` shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecurrentVerifyInfo {
+    pub verify_n: usize,
+    pub gdn_shape: (usize, usize),
+    pub tap_cols: Option<usize>,
+    pub trace_shape: Option<(usize, usize)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RecurrentSpec { hidden_dim: usize, ctrl_dim: usize, capacity: usize, valid_ns: Vec<usize> }
+struct RecurrentSpec {
+    hidden_dim: usize,
+    ctrl_dim: usize,
+    capacity: usize,
+    gdn_shape: (usize, usize),
+    valid_ns: Vec<usize>,
+    verify_n: Option<usize>,
+    verify_tap_cols: Option<usize>,
+    verify_trace_shape: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KvPairAppendSpec { seq_len: usize, taps_dim: usize, head_dim: usize }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KvPairSpec {
+    seq_len: usize,
+    hidden_dim: usize,
+    ctrl_dim: usize,
+    max_seq: usize,
+    head_dim: usize,
+    append: Option<KvPairAppendSpec>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExpectedRecurrent { pub(crate) capacity: usize, pub(crate) hidden: usize, pub(crate) ctrl_w: usize, pub(crate) prefill: usize }
 
-fn parse_recurrent_dims(
-    inputs: &BTreeMap<String, Vec<u32>>,
-) -> Result<(usize, usize, usize, usize, usize, usize), TtsError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedRecurrentDims { n: usize, h: usize, cw: usize, kv_h: usize, cap: usize, hd: usize, gdn: (usize, usize) }
+
+fn parse_recurrent_dims(inputs: &BTreeMap<String, Vec<u32>>) -> Result<ParsedRecurrentDims, TtsError> {
     let get = |k: &str| inputs.get(k).ok_or_else(|| invalid(format!("missing {k}")));
-    let (h, c, k, v) = (get("hidden_in")?, get("ctrl_in")?, get("k_in")?, get("v_in")?);
-    if h.len() != 2 || c.len() != 2 || k.len() != 3 || v != k || h[0] == 0 || h[0] != c[0] {
+    let (h, c, g, k, v) = (get("hidden_in")?, get("ctrl_in")?, get("gdn_in")?, get("k_in")?, get("v_in")?);
+    if h.len() != 2 || c.len() != 2 || g.len() != 2 || k.len() != 3 || v != k || h[0] == 0 || h[0] != c[0] {
         return Err(invalid("invalid recurrent input tensor shape"));
     }
-    if h[1] == 0 || c[1] == 0 || k[0] == 0 || k[1] == 0 || k[2] == 0 {
+    if h[1] == 0 || c[1] == 0 || g[0] == 0 || g[1] == 0 || k[0] == 0 || k[1] == 0 || k[2] == 0 {
         return Err(invalid("zero dimension in recurrent input tensor"));
     }
-    Ok((h[0] as usize, h[1] as usize, c[1] as usize, k[0] as usize, k[1] as usize, k[2] as usize))
+    Ok(ParsedRecurrentDims { n: h[0] as usize, h: h[1] as usize, cw: c[1] as usize, kv_h: k[0] as usize, cap: k[1] as usize, hd: k[2] as usize, gdn: (g[0] as usize, g[1] as usize) })
 }
 
 fn validate_recurrent_spec(
@@ -175,8 +221,10 @@ fn validate_recurrent_spec(
     expected_hidden: usize,
     expected_ctrl_w: usize,
     expected_pf_chunk: usize,
+    has_v8_ctx: bool,
 ) -> Result<RecurrentSpec, TtsError> {
-    let (n, h, cw, kv_h, cap, hd) = parse_recurrent_dims(&s.inputs)?;
+    let base = parse_recurrent_dims(&s.inputs)?;
+    let (n, h, cw, kv_h, cap, hd, gdn_shape) = (base.n, base.h, base.cw, base.kv_h, base.cap, base.hd, base.gdn);
     if n != 1 || cap != expected_cap || h != expected_hidden || cw != expected_ctrl_w {
         return Err(invalid(format!(
             "recurrent spec mismatch: got n={n} cap={cap} h={h} cw={cw}, expected n=1 cap={expected_cap} h={expected_hidden} cw={expected_ctrl_w}"
@@ -185,23 +233,89 @@ fn validate_recurrent_spec(
     let mut valid_ns = vec![1];
     match (&s.pf_inputs, &s.pf_outputs) {
         (Some(pi), Some(_)) if expected_pf_chunk > 1 => {
-            let (pn, ph, pcw, pkv_h, pcap, phd) = parse_recurrent_dims(pi)?;
-            if pn != expected_pf_chunk || pcap != expected_cap || ph != expected_hidden || pcw != expected_ctrl_w || pkv_h != kv_h || phd != hd {
+            let pf = parse_recurrent_dims(pi)?;
+            if pf.n != expected_pf_chunk || pf.cap != expected_cap || pf.h != expected_hidden || pf.cw != expected_ctrl_w || pf.kv_h != kv_h || pf.hd != hd || pf.gdn != gdn_shape {
                 return Err(invalid(format!(
-                    "recurrent pf spec mismatch: got n={pn} cap={pcap} h={ph} cw={pcw}, expected n={expected_pf_chunk} cap={expected_cap} h={expected_hidden} cw={expected_ctrl_w}"
+                    "recurrent pf spec mismatch: got n={} cap={} h={} cw={}, expected n={expected_pf_chunk} cap={expected_cap} h={expected_hidden} cw={expected_ctrl_w}",
+                    pf.n, pf.cap, pf.h, pf.cw
                 )));
             }
-            valid_ns.push(pn);
+            valid_ns.push(pf.n);
         }
         (Some(_), Some(_)) => {}
         (None, None) if expected_pf_chunk == 1 => {}
         (None, None) => return Err(invalid("missing pf_inputs/pf_outputs for chunked prefill")),
         _ => return Err(invalid("incomplete pf sibling spec")),
     }
-    if s.pf8_inputs.is_some() != s.pf8_outputs.is_some() {
-        return Err(invalid("incomplete pf8 sibling spec"));
+    if s.pf8_inputs.is_some() != s.pf8_outputs.is_some() || s.v8_inputs.is_some() != s.v8_outputs.is_some() {
+        return Err(invalid("incomplete pf8/v8 sibling spec"));
     }
-    Ok(RecurrentSpec { hidden_dim: h, ctrl_dim: cw, capacity: cap, valid_ns })
+    let (mut verify_n, mut verify_tap_cols, mut verify_trace_shape) = (None, None, None);
+    if has_v8_ctx {
+        if let (Some(vi), Some(vo)) = (&s.v8_inputs, &s.v8_outputs) {
+            let vf = parse_recurrent_dims(vi)?;
+            if vf.n <= 1 || vf.n > cap || vf.n == expected_pf_chunk || vf.cap != expected_cap || vf.h != expected_hidden || vf.cw != expected_ctrl_w || vf.kv_h != kv_h || vf.hd != hd || vf.gdn != gdn_shape {
+                return Err(invalid(format!("recurrent v8 spec mismatch: n={} cap={} h={} cw={}", vf.n, vf.cap, vf.h, vf.cw)));
+            }
+            let req = |k: &str, exp: &[u32]| {
+                if vo.get(k).map(Vec::as_slice) != Some(exp) { Err(invalid(format!("invalid recurrent v8 output {k}"))) } else { Ok(()) }
+            };
+            req("hidden_out", &[vf.n as u32, vf.h as u32])?;
+            req("gdn_out", &[vf.gdn.0 as u32, vf.gdn.1 as u32])?;
+            req("k_new", &[vf.kv_h as u32, vf.n as u32, vf.hd as u32])?;
+            req("v_new", &[vf.kv_h as u32, vf.n as u32, vf.hd as u32])?;
+            if let Some(tap) = vo.get("tap_out") {
+                if tap.len() != 2 || tap[0] as usize != vf.n || tap[1] == 0 { return Err(invalid("invalid recurrent v8 tap_out shape")); }
+                verify_tap_cols = Some(tap[1] as usize);
+            }
+            if let Some(tr) = vo.get("gdn_trace") {
+                if tr.len() != 2 || tr[0] == 0 || tr[1] == 0 { return Err(invalid("invalid recurrent v8 gdn_trace shape")); }
+                verify_trace_shape = Some((tr[0] as usize, tr[1] as usize));
+            }
+            if !valid_ns.contains(&vf.n) { valid_ns.push(vf.n); }
+            verify_n = Some(vf.n);
+        }
+    }
+    Ok(RecurrentSpec { hidden_dim: h, ctrl_dim: cw, capacity: cap, gdn_shape, valid_ns, verify_n, verify_tap_cols, verify_trace_shape })
+}
+
+fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: bool) -> Result<KvPairSpec, TtsError> {
+    let get_in = |k: &str| s.inputs.get(k).ok_or_else(|| invalid(format!("kv_pair missing input {k}")));
+    let (h, c, k, v) = (get_in("hidden_in")?, get_in("ctrl_in")?, get_in("k_in")?, get_in("v_in")?);
+    let h_out = s.outputs.get("hidden_out").ok_or_else(|| invalid("kv_pair missing hidden_out"))?;
+    if s.inputs.len() != 4 || s.outputs.len() != 1 || h.len() != 2 || c.len() != 2 || k.len() != 4 || v != k || h_out != h || h[0] != c[0] {
+        return Err(invalid("invalid kv_pair tensor rank/shape"));
+    }
+    if h[0] == 0 || h[1] == 0 || c[1] == 0 || k[0] != 5 || k[1] != 2 || k[2] == 0 || k[3] as usize != dspark::DSPARK_HEAD_DIM {
+        return Err(invalid("kv_pair must match supported DSpark shape [layers=5, kv_heads=2, cap, head_dim=256]"));
+    }
+    if let Some(cap) = expected_cap {
+        if k[2] as usize != cap {
+            return Err(invalid(format!("kv_pair capacity {} != expected {cap}", k[2])));
+        }
+    }
+    if s.append_inputs.is_some() != s.append_outputs.is_some() {
+        return Err(invalid("incomplete kv_pair append sibling spec"));
+    }
+    let append = if has_append_ctx {
+        match (&s.append_inputs, &s.append_outputs) {
+            (Some(ai), Some(ao)) => {
+                if ai.len() != 2 || ao.len() != 2 {
+                    return Err(invalid("kv_pair append must have exactly 2 inputs and 2 outputs"));
+                }
+                let (t, r) = (ai.get("taps_in").ok_or_else(|| invalid("missing taps_in"))?, ai.get("rope_in").ok_or_else(|| invalid("missing rope_in"))?);
+                let (kn, vn) = (ao.get("k_new").ok_or_else(|| invalid("missing k_new"))?, ao.get("v_new").ok_or_else(|| invalid("missing v_new"))?);
+                if t.len() != 2 || r.len() != 2 || kn.len() != 4 || vn != kn || t[0] != 1 || r[0] != 1 || t[1] == 0 || r[1] != k[3] || kn[0] != k[0] || kn[1] != k[1] || kn[2] != 1 || kn[3] != k[3] || t[0] > k[2] {
+                    return Err(invalid("invalid kv_pair append tensor shape (requires seq_len=1, head_dim=256)"));
+                }
+                Some(KvPairAppendSpec { seq_len: 1, taps_dim: t[1] as usize, head_dim: r[1] as usize })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(KvPairSpec { seq_len: h[0] as usize, hidden_dim: h[1] as usize, ctrl_dim: c[1] as usize, max_seq: k[2] as usize, head_dim: k[3] as usize, append })
 }
 
 fn check_recurrent_match(spec: &RecurrentSpec, capacity: usize, hidden: usize, ctrl_w: usize) -> Result<(), TtsError> {
@@ -224,13 +338,15 @@ fn validate_recurrent_call(spec: &RecurrentSpec, h_in: usize, c_in: usize, h_out
     Ok((n as u32, spec.hidden_dim as u32, spec.ctrl_dim as u32))
 }
 
-fn parse_stateless_pfs(s: &Spec) -> Result<Vec<(Shape, Shape)>, TtsError> {
+fn parse_stateless_pfs(s: &Spec, has_pf16: bool, has_v8: bool) -> Result<Vec<(Shape, Shape)>, TtsError> {
     let mut pairs = Vec::new();
-    for (label, pi, po) in [("pf", &s.pf_inputs, &s.pf_outputs), ("pf8", &s.pf8_inputs, &s.pf8_outputs)] {
-        match (pi, po) {
-            (Some(i), Some(o)) => pairs.push((Shape::parse(i)?, Shape::parse(o)?)),
-            (None, None) => {}
-            _ => return Err(invalid(format!("incomplete {label} sibling spec"))),
+    for (label, enabled, pi, po) in [
+        ("pf", has_pf16, &s.pf_inputs, &s.pf_outputs),
+        ("v8", has_v8, &s.v8_inputs, &s.v8_outputs),
+    ] {
+        if pi.is_some() != po.is_some() { return Err(invalid(format!("incomplete {label} sibling spec"))); }
+        if enabled {
+            if let (Some(i), Some(o)) = (pi, po) { pairs.push((Shape::parse(i)?, Shape::parse(o)?)); }
         }
     }
     Ok(pairs)
@@ -238,7 +354,7 @@ fn parse_stateless_pfs(s: &Spec) -> Result<Vec<(Shape, Shape)>, TtsError> {
 
 struct Graph {
     inputs: Vec<Shape>, output: Option<Shape>, pfs: Vec<(Shape, Shape)>,
-    recurrent: Option<RecurrentSpec>, effective_prefill: usize, handle: Arc<dyn CompiledSubgraph>,
+    recurrent: Option<RecurrentSpec>, kv_pair: Option<KvPairSpec>, effective_prefill: usize, handle: Arc<dyn CompiledSubgraph>,
 }
 
 /// Resolve default `PerfHint` from `ACE_PERF_HINT` (default `Burst`).
@@ -330,6 +446,19 @@ impl Flash {
             .ok_or_else(|| invalid(format!("graph not active: {id}")))
     }
 
+    /// Return reflected `.v8` verify-sibling metadata for an active recurrent shard, if loaded.
+    pub fn recurrent_verify_info(&self, id: &str) -> Result<Option<RecurrentVerifyInfo>, TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        let spec = guard.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
+            .ok_or_else(|| invalid(format!("recurrent graph not active: {id}")))?;
+        Ok(spec.verify_n.map(|verify_n| RecurrentVerifyInfo {
+            verify_n,
+            gdn_shape: spec.gdn_shape,
+            tap_cols: spec.verify_tap_cols,
+            trace_shape: spec.verify_trace_shape,
+        }))
+    }
+
     pub fn run(&self, id: &str, x: &[f32], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
         let mut output = Vec::new();
         self.run_into(id, x, &mut output, 0, cancel)?;
@@ -381,18 +510,140 @@ impl Flash {
         &self, id: &str, hidden_in: &[f32], ctrl_in: &[f32], n: usize,
         slot: u8, pos: usize, hidden_out: &mut [f32], cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        self.run_recurrent_slot_ext(id, hidden_in, ctrl_in, n, slot, pos, hidden_out, RecurrentExtArgs::default(), cancel)
+    }
+
+    /// Execute a `RecurrentStateful` shard with optional `.v8` `gdn_in` override and
+    /// optional `tap_out` / `gdn_trace` / `gdn_out` outputs matching PR #162 plugin contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_recurrent_slot_ext(
+        &self, id: &str, hidden_in: &[f32], ctrl_in: &[f32], n: usize,
+        slot: u8, pos: usize, hidden_out: &mut [f32], ext: RecurrentExtArgs<'_>, cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
         let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
         let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.recurrent.as_ref().ok_or_else(|| invalid("graph is not recurrent stateful"))?;
         let (n_u, h_u, c_u) = validate_recurrent_call(spec, hidden_in.len(), ctrl_in.len(), hidden_out.len(), n, pos)?;
+        let (gr, gc) = spec.gdn_shape;
+        let gdn_len = gr.checked_mul(gc).ok_or_else(|| invalid("gdn size overflow"))?;
+        let mut ins = Vec::with_capacity(3);
+        ins.push(TensorIn::new(c"hidden_in", hidden_in, 2, [n_u, h_u, 0, 0]));
+        ins.push(TensorIn::new(c"ctrl_in", ctrl_in, 2, [n_u, c_u, 0, 0]));
+        if let Some(g_in) = ext.gdn_override {
+            if g_in.len() != gdn_len {
+                return Err(invalid(format!("gdn_in length {} != expected {gdn_len}", g_in.len())));
+            }
+            ins.push(TensorIn::new(c"gdn_in", g_in, 2, [gr as u32, gc as u32, 0, 0]));
+        }
+        let mut outs = Vec::with_capacity(4);
+        outs.push(TensorOut::new(c"hidden_out", hidden_out, 2, [n_u, h_u, 0, 0]));
+        if let Some(tap) = ext.tap_out {
+            let tc = spec.verify_tap_cols.ok_or_else(|| invalid(format!("{id}: tap_out unavailable")))?;
+            if spec.verify_n != Some(n) || tap.len() != n.checked_mul(tc).ok_or_else(|| invalid("tap_out overflow"))? {
+                return Err(invalid(format!("{id}: tap_out shape mismatch for n={n}")));
+            }
+            outs.push(TensorOut::new(c"tap_out", tap, 2, [n_u, tc as u32, 0, 0]));
+        }
+        if let Some(trace) = ext.gdn_trace_out {
+            let (tr_r, tr_c) = spec.verify_trace_shape.ok_or_else(|| invalid(format!("{id}: gdn_trace unavailable")))?;
+            if spec.verify_n != Some(n) || trace.len() != tr_r.checked_mul(tr_c).ok_or_else(|| invalid("gdn_trace overflow"))? {
+                return Err(invalid(format!("{id}: gdn_trace shape mismatch for n={n}")));
+            }
+            outs.push(TensorOut::new(c"gdn_trace", trace, 2, [tr_r as u32, tr_c as u32, 0, 0]));
+        }
+        if let Some(g_out) = ext.gdn_out {
+            if g_out.len() != gdn_len {
+                return Err(invalid(format!("gdn_out length {} != expected {gdn_len}", g_out.len())));
+            }
+            outs.push(TensorOut::new(c"gdn_out", g_out, 2, [gr as u32, gc as u32, 0, 0]));
+        }
         let mut params = AccelRunParams::new(1, self.perf.to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
+        g.handle.run_guarded(id, &ins, &mut outs, &params, cancel)
+    }
+
+    /// Execute the primary draft pass of a `KvPairStateful` subgraph (e.g. `dspark_draft`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_kv_pair_draft(
+        &self, id: &str, hidden_in: &[f32], ctrl_in: &[f32],
+        slot: u8, pos: usize, hidden_out: &mut [f32], cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
+        if pos > spec.max_seq {
+            return Err(invalid(format!("kv_pair draft pos={pos} > max_seq={}", spec.max_seq)));
+        }
+        let exp_h = spec.seq_len.checked_mul(spec.hidden_dim).ok_or_else(|| invalid("kv_pair hidden overflow"))?;
+        let exp_c = spec.seq_len.checked_mul(spec.ctrl_dim).ok_or_else(|| invalid("kv_pair ctrl overflow"))?;
+        if hidden_in.len() != exp_h || hidden_out.len() != exp_h || ctrl_in.len() != exp_c {
+            return Err(invalid("kv_pair draft tensor length mismatch"));
+        }
+        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
+        let (n_u, h_u, c_u) = (spec.seq_len as u32, spec.hidden_dim as u32, spec.ctrl_dim as u32);
         g.handle.run_guarded(
             id,
             &[TensorIn::new(c"hidden_in", hidden_in, 2, [n_u, h_u, 0, 0]), TensorIn::new(c"ctrl_in", ctrl_in, 2, [n_u, c_u, 0, 0])],
             &mut [TensorOut::new(c"hidden_out", hidden_out, 2, [n_u, h_u, 0, 0])],
             &params, cancel,
         )
+    }
+
+    /// Execute the append sibling of a `KvPairStateful` subgraph (sends empty output slice `&mut []`).
+    /// Fails fast before calling FFI when `.append.ctx.onnx` is missing, shadowed by `.v8`, or shape-mismatched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_kv_pair_append(
+        &self, id: &str, taps_in: &[f32], rope_in: &[f32], n: usize,
+        slot: u8, pos: usize, cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
+        let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
+        if n == 0 || n != a.seq_len || pos.checked_add(n).is_none_or(|e| e > spec.max_seq)
+            || taps_in.len() != n.checked_mul(a.taps_dim).ok_or_else(|| invalid("taps overflow"))?
+            || rope_in.len() != n.checked_mul(a.head_dim).ok_or_else(|| invalid("rope overflow"))?
+        {
+            return Err(invalid(format!("{id}: kv_pair append mismatch (n={n}, exp={}, pos={pos})", a.seq_len)));
+        }
+        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
+        g.handle.run_guarded(
+            id,
+            &[TensorIn::new(c"taps_in", taps_in, 2, [n as u32, a.taps_dim as u32, 0, 0]), TensorIn::new(c"rope_in", rope_in, 2, [n as u32, a.head_dim as u32, 0, 0])],
+            &mut [], &params, cancel,
+        )
+    }
+
+    /// Commit `m` tap rows (`m % append_seq == 0`) to a `KvPairStateful` slot using `dspark_append_rope`.
+    /// Validates `m`, divisibility, capacity, and append sibling availability before issuing any FFI call.
+    pub fn append_kv_pair_rows(
+        &self, id: &str, slot: u8, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
+        let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
+        if m == 0 || !m.is_multiple_of(a.seq_len) || pos.checked_add(m).is_none_or(|e| e > spec.max_seq)
+            || taps.len() != m.checked_mul(a.taps_dim).ok_or_else(|| invalid("taps overflow"))?
+        {
+            return Err(invalid(format!("{id}: invalid append_kv_pair_rows m={m} append_seq={} pos={pos}", a.seq_len)));
+        }
+        let step = a.seq_len;
+        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        for off in (0..m).step_by(step) {
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            let rope = dspark::dspark_append_rope(pos + off, step)?;
+            let row = &taps[off * a.taps_dim..(off + step) * a.taps_dim];
+            params.seq_pos = config::pack_recurrent_seq_pos(slot, pos + off)?;
+            g.handle.run_guarded(
+                id,
+                &[TensorIn::new(c"taps_in", row, 2, [step as u32, a.taps_dim as u32, 0, 0]), TensorIn::new(c"rope_in", &rope, 2, [step as u32, a.head_dim as u32, 0, 0])],
+                &mut [], &params, cancel,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -434,21 +685,28 @@ impl LoadedModel for Flash {
             };
             let dir = if self.flat_layout { self.bundle_dir.clone() } else { self.bundle_dir.join(name) };
             let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
+            let has_v8 = file_nonempty(&dir.join(format!("{name}.v8.ctx.onnx")));
+            // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append.ctx.onnx`.
+            let has_append = !has_v8 && file_nonempty(&dir.join(format!("{name}.append.ctx.onnx")));
             let cfg_pf = self.expected_recurrent.map_or(1, |e| e.prefill);
             let is_rec = ["gdn_in", "k_in", "v_in"].iter().all(|k| s.inputs.contains_key(*k));
-            let (inputs, output, pfs, recurrent, effective_prefill) = if is_rec {
+            let is_kv_pair = !is_rec && s.inputs.contains_key("k_in") && s.inputs.contains_key("v_in");
+            let (inputs, output, pfs, recurrent, kv_pair, effective_prefill) = if is_rec {
                 let eff_pf = resolve_prefill_chunk(has_pf16, pf_seq_len(s.pf_inputs.as_ref(), Some("hidden_in")), cfg_pf);
                 let exp = self.expected_recurrent.ok_or_else(|| invalid("recurrent graph requires AceConfig"))?;
-                (Vec::new(), None, Vec::new(), Some(validate_recurrent_spec(s, exp.capacity, exp.hidden, exp.ctrl_w, eff_pf)?), eff_pf)
+                (Vec::new(), None, Vec::new(), Some(validate_recurrent_spec(s, exp.capacity, exp.hidden, exp.ctrl_w, eff_pf, has_v8)?), None, eff_pf)
+            } else if is_kv_pair {
+                let exp_cap = self.expected_recurrent.map(|e| e.capacity);
+                (Vec::new(), None, Vec::new(), None, Some(parse_kv_pair_spec(s, exp_cap, has_append)?), 1)
             } else {
                 let eff_pf = resolve_prefill_chunk(has_pf16, pf_seq_len(s.pf_inputs.as_ref(), None), cfg_pf);
                 let parsed_in = Shape::parse_all(&s.inputs)?;
                 let parsed_out = Shape::parse(&s.outputs)?;
-                let pfs = if parsed_in.len() == 1 { parse_stateless_pfs(s)? } else { Vec::new() };
-                (parsed_in, Some(parsed_out), pfs, None, eff_pf)
+                let pfs = if parsed_in.len() == 1 { parse_stateless_pfs(s, has_pf16, has_v8)? } else { Vec::new() };
+                (parsed_in, Some(parsed_out), pfs, None, None, eff_pf)
             };
             let handle = self.backend.open_subgraph(name, &dir, fp, self.perf)?;
-            graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, effective_prefill, handle });
+            graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, kv_pair, effective_prefill, handle });
         }
         *guard = Some(graphs);
         Ok(())
@@ -525,7 +783,7 @@ mod tests {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
-            flat_layout: true, model_fp: Some([0x7E; 16]),
+            flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None,
         };
         assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
         assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());
@@ -571,7 +829,7 @@ mod tests {
         let rec_pf16: Spec = serde_json::from_str(&format!(
             r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,2048],"ctrl_in":[1,512],"gdn_in":[6576,128],"k_in":[4,328,128],"v_in":[4,328,128]}},"outputs":{{"hidden_out":[1,2048]}},"pf_inputs":{{"hidden_in":[16,2048],"ctrl_in":[16,512],"gdn_in":[6576,128],"k_in":[4,328,128],"v_in":[4,328,128]}},"pf_outputs":{{"hidden_out":[16,2048]}}}}"#
         )).unwrap();
-        let rec = validate_recurrent_spec(&rec_pf16, 328, 2048, 512, 16).unwrap();
+        let rec = validate_recurrent_spec(&rec_pf16, 328, 2048, 512, 16, false).unwrap();
         assert_eq!(rec.valid_ns, vec![1, 16]);
         assert_eq!(validate_recurrent_call(&rec, 16 * 2048, 16 * 512, 16 * 2048, 16, 312).unwrap(), (16, 2048, 512));
         assert!(validate_recurrent_call(&rec, 16 * 2048, 16 * 512, 16 * 2048, 16, 313).is_err());
@@ -582,22 +840,115 @@ mod tests {
         let cap_mismatch: Spec = serde_json::from_str(&format!(
             r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,2048],"ctrl_in":[1,512],"gdn_in":[6576,128],"k_in":[4,344,128],"v_in":[4,344,128]}},"outputs":{{"hidden_out":[1,2048]}}}}"#
         )).unwrap();
-        assert!(validate_recurrent_spec(&cap_mismatch, 328, 2048, 512, 1).is_err());
-        assert!(validate_recurrent_spec(&rec_pf16, 328, 2048, 640, 1).is_err());
-        assert!(validate_recurrent_spec(&rec_pf16, 328, 1024, 512, 1).is_err());
-        assert!(validate_recurrent_spec(&cap_mismatch, 344, 2048, 512, 16).is_err());
+        assert!(validate_recurrent_spec(&cap_mismatch, 328, 2048, 512, 1, false).is_err());
+        assert!(validate_recurrent_spec(&rec_pf16, 328, 2048, 640, 1, false).is_err());
+        assert!(validate_recurrent_spec(&rec_pf16, 328, 1024, 512, 1, false).is_err());
+        assert!(validate_recurrent_spec(&cap_mismatch, 344, 2048, 512, 16, false).is_err());
         assert!(check_recurrent_match(&rec, 328, 2048, 512).is_ok());
         assert!(check_recurrent_match(&rec, 344, 2048, 512).is_err() && check_recurrent_match(&rec, 328, 1024, 512).is_err() && check_recurrent_match(&rec, 328, 2048, 640).is_err());
 
         let pf8: Spec = serde_json::from_str(&format!(
-            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf8_inputs":{{"x":[8,2048]}},"pf8_outputs":{{"y":[8,2048]}}}}"#
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf_inputs":{{"x":[16,2048]}},"pf_outputs":{{"y":[16,2048]}},"v8_inputs":{{"x":[8,2048]}},"v8_outputs":{{"y":[8,2048]}}}}"#
         )).unwrap();
-        assert_eq!(parse_stateless_pfs(&pf8).unwrap()[0].0.len, 8 * 2048);
-
+        assert_eq!(parse_stateless_pfs(&pf8, false, false).unwrap().len(), 0);
+        assert_eq!(parse_stateless_pfs(&pf8, false, true).unwrap()[0].0.len, 8 * 2048);
+        assert_eq!(parse_stateless_pfs(&pf8, true, true).unwrap().len(), 2);
         let half: Spec = serde_json::from_str(&format!(
             r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf_inputs":{{"x":[16,2048]}}}}"#
         )).unwrap();
-        assert!(parse_stateless_pfs(&half).is_err());
+        assert!(parse_stateless_pfs(&half, false, false).is_err());
+
+        // Recurrent .v8 verify + optional tap_out / gdn_trace + KvPairStateful wrapper tests.
+        type TensorLog = Arc<Mutex<Vec<(String, Vec<u32>, usize)>>>;
+        struct SpySg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo, li: TensorLog, lo: TensorLog, sp: Arc<Mutex<u32>>, calls: Arc<Mutex<usize>> }
+        impl CompiledSubgraph for SpySg {
+            fn subgraph_id(&self) -> &str { "spy" }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], p: &AccelRunParams) -> Result<(), String> {
+                *self.calls.lock().unwrap() += 1;
+                *self.li.lock().unwrap() = ins.iter().map(|t| (t.name.to_string_lossy().into(), t.dims[..t.rank as usize].to_vec(), t.data.len())).collect();
+                *self.lo.lock().unwrap() = outs.iter().map(|t| (t.name.to_string_lossy().into(), t.dims[..t.rank as usize].to_vec(), t.data.len())).collect();
+                *self.sp.lock().unwrap() = p.seq_pos;
+                for o in outs.iter_mut() { o.data.fill(1.0); }
+                Ok(())
+            }
+        }
+        struct SpyBe { h: Arc<AccelBackendHealth>, li: TensorLog, lo: TensorLog, sp: Arc<Mutex<u32>>, calls: Arc<Mutex<usize>> }
+        impl AccelBackend for SpyBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(SpySg { h: self.h.clone(), info, li: self.li.clone(), lo: self.lo.clone(), sp: self.sp.clone(), calls: self.calls.clone() }))
+            }
+        }
+        let tmp = TempTestDir::new("ext_wrappers");
+        let (rec_dir, kp_dir) = (tmp.0.join("music0"), tmp.0.join("dspark_draft"));
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&kp_dir).unwrap();
+        std::fs::write(rec_dir.join("music0.v8.ctx.onnx"), b"stub").unwrap();
+        std::fs::write(rec_dir.join("audit.json"), format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,4],"ctrl_in":[1,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"outputs":{{"hidden_out":[1,4],"gdn_out":[2,4],"k_new":[2,1,4],"v_new":[2,1,4]}},"v8_inputs":{{"hidden_in":[8,4],"ctrl_in":[8,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"v8_outputs":{{"hidden_out":[8,4],"gdn_out":[2,4],"k_new":[2,8,4],"v_new":[2,8,4],"tap_out":[8,4],"gdn_trace":[3,4]}}}}"#
+        )).unwrap();
+        let kp_audit = format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,4],"ctrl_in":[8,384],"k_in":[5,2,16,256],"v_in":[5,2,16,256]}},"outputs":{{"hidden_out":[8,4]}},"append_inputs":{{"taps_in":[1,8],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
+        );
+        std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
+        std::fs::write(kp_dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+        let (li, lo, sp, calls) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let mk = |c: &Arc<Mutex<usize>>| Arc::new(SpyBe { h: Arc::new(AccelBackendHealth::new()), li: li.clone(), lo: lo.clone(), sp: sp.clone(), calls: c.clone() });
+        let exp = ExpectedRecurrent { capacity: 16, hidden: 4, ctrl_w: 128, prefill: 1 };
+        let flash = Flash::from_backend(mk(&calls), &tmp.0, &["music0", "dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+        flash.activate_npu().unwrap();
+        assert_eq!(flash.recurrent_verify_info("music0").unwrap().unwrap(), RecurrentVerifyInfo { verify_n: 8, gdn_shape: (2, 4), tap_cols: Some(4), trace_shape: Some((3, 4)) });
+        let (mut ho, mut tap, mut tr, mut go) = (vec![0.0; 32], vec![0.0; 32], vec![0.0; 12], vec![0.0; 8]);
+        flash.run_recurrent_slot_ext("music0", &[0.0; 32], &[0.0; 8 * 128], 8, 1, 4, &mut ho, RecurrentExtArgs { gdn_override: Some(&[0.5; 8]), tap_out: Some(&mut tap), gdn_trace_out: Some(&mut tr), gdn_out: Some(&mut go) }, &CancelToken::new()).unwrap();
+        assert_eq!(*sp.lock().unwrap(), config::pack_recurrent_seq_pos(1, 4).unwrap());
+        assert_eq!(li.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_in", "ctrl_in", "gdn_in"]);
+        assert_eq!(lo.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_out", "tap_out", "gdn_trace", "gdn_out"]);
+
+        let mut dho = vec![0.0; 32];
+        flash.run_kv_pair_draft("dspark_draft", &[0.0; 32], &[0.0; 8 * 384], 0, 5, &mut dho, &CancelToken::new()).unwrap();
+        assert_eq!(lo.lock().unwrap().len(), 1);
+        for m in 1..=8 {
+            let c0 = *calls.lock().unwrap();
+            let taps = vec![0.0f32; m * 8];
+            flash.append_kv_pair_rows("dspark_draft", 0, 0, &taps, m, &CancelToken::new()).unwrap();
+            assert!(lo.lock().unwrap().is_empty());
+            assert_eq!((*calls.lock().unwrap() - c0, *sp.lock().unwrap()), (m, config::pack_recurrent_seq_pos(0, m - 1).unwrap()));
+        }
+        // Negative: bad append_seq/head_dim/extra I/O, missing/shadowed append, and capacity mismatch fail before FFI.
+        let calls_before = *calls.lock().unwrap();
+        assert!(flash.run_kv_pair_append("dspark_draft", &[0.0; 16], &[0.0; 512], 2, 0, 5, &CancelToken::new()).is_err());
+        assert_eq!(*calls.lock().unwrap(), calls_before);
+        for bad_kp in [
+            kp_audit.replace(",256]", ",128]"),
+            kp_audit.replace("[1,8]", "[8,8]").replace("[1,256]", "[8,256]").replace("[5,2,1,256]", "[5,2,8,256]"),
+            kp_audit.replace(r#""rope_in":[1,256]"#, r#""rope_in":[1,256],"extra":[1,1]"#),
+            kp_audit.replace(r#""v_new":[5,2,1,256]"#, r#""v_new":[5,2,1,256],"extra":[1,1]"#),
+        ] {
+            std::fs::write(kp_dir.join("audit.json"), &bad_kp).unwrap();
+            let fb = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+            assert!(fb.activate_npu().is_err(), "expected reject: {bad_kp}");
+        }
+        assert_eq!(*calls.lock().unwrap(), calls_before);
+        std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
+        std::fs::write(kp_dir.join("dspark_draft.v8.ctx.onnx"), b"shadow").unwrap();
+        let f_sh = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+        f_sh.activate_npu().unwrap();
+        assert!(f_sh.append_kv_pair_rows("dspark_draft", 0, 0, &[0.0; 8], 1, &CancelToken::new()).is_err());
+        assert_eq!(*calls.lock().unwrap(), calls_before);
+        let _ = std::fs::remove_file(kp_dir.join("dspark_draft.v8.ctx.onnx"));
+        let _ = std::fs::remove_file(kp_dir.join("dspark_draft.append.ctx.onnx"));
+        let f_no = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+        f_no.activate_npu().unwrap();
+        assert!(f_no.run_kv_pair_append("dspark_draft", &[0.0; 8], &[0.0; 256], 1, 0, 0, &CancelToken::new()).is_err());
+        assert_eq!(*calls.lock().unwrap(), calls_before);
+        let f_cap = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(ExpectedRecurrent { capacity: 32, ..exp }), false, None, None).unwrap();
+        assert!(f_cap.activate_npu().is_err());
 
         // Multi-input stateless matching (order-independent, rejects missing/extra/dup/bad len).
         let multi = BTreeMap::from([("x".into(), vec![4, 2]), ("valid_mask".into(), vec![4, 1])]);

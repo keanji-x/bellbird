@@ -534,7 +534,7 @@ mod tests {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         };
         write_audits(&tmp.0, &cfg);
         let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
@@ -641,7 +641,7 @@ mod tests {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         };
         write_audits(&tmp.0, &cfg);
         let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -729,7 +729,7 @@ mod tests {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         };
         write_audits(&tmp.0, &cfg);
         let opened = Arc::new(Mutex::new(Vec::new()));
@@ -778,7 +778,7 @@ mod tests {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         };
         write_audits(&tmp.0, &cfg);
 
@@ -905,6 +905,7 @@ mod tests {
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 4, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: None, short_dit: None,
         };
         write_audits(&tmp.0, &cfg);
         let pipe = AceMusicPipeline::with_backend_and_decoder(

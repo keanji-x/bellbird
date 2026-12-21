@@ -21,6 +21,90 @@ pub const RECURRENT_MAX_SLOTS: u8 = 4;
 pub const RECURRENT_SLOT_SHIFT: u32 = 24;
 pub const RECURRENT_SEQ_POS_MAX: usize = 0x00FF_FFFF;
 
+fn default_dspark_layers() -> usize { 5 }
+fn default_dspark_kv_heads() -> usize { 2 }
+fn default_dspark_head_dim() -> usize { 256 }
+fn default_dspark_width() -> usize { 2048 }
+
+/// Optional DSpark speculative drafter metadata declared in manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DsparkMeta {
+    pub block_size: usize,
+    pub verify_n: usize,
+    #[serde(default = "default_dspark_layers")]
+    pub layers: usize,
+    #[serde(default = "default_dspark_kv_heads")]
+    pub kv_heads: usize,
+    #[serde(default = "default_dspark_head_dim")]
+    pub head_dim: usize,
+    #[serde(default = "default_dspark_width")]
+    pub width: usize,
+    #[serde(default)]
+    pub append_seq: Option<usize>,
+    #[serde(default)]
+    pub markov_asset: Option<String>,
+}
+
+impl DsparkMeta {
+    pub fn validate(&self, capacity: usize) -> Result<(), TtsError> {
+        if self.block_size != 8 || self.verify_n != 8 || self.verify_n > capacity {
+            return Err(invalid(format!("unsupported dspark block_size={} verify_n={} for capacity={capacity} (requires 8/8)", self.block_size, self.verify_n)));
+        }
+        if self.layers != 5 || self.kv_heads != 2 || self.head_dim != 256 || self.width != 2048 {
+            return Err(invalid("unsupported dspark architecture dims (requires layers=5 kv_heads=2 head_dim=256 width=2048)"));
+        }
+        dspark_ctrl_width(capacity, self.block_size)?;
+        if self.append_seq.unwrap_or(1) != 1 {
+            return Err(invalid(format!("unsupported dspark append_seq={:?} (requires 1 for partial commits)", self.append_seq)));
+        }
+        if let Some(ref name) = self.markov_asset {
+            if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+                return Err(invalid(format!("unsafe dspark markov_asset: {name:?}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional short-window DiT metadata declared in manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ShortDitMeta {
+    pub frames: usize,
+    pub dit_seq: usize,
+}
+
+impl ShortDitMeta {
+    pub fn validate(&self, cfg: &AceConfig) -> Result<(), TtsError> {
+        if self.frames == 0 || self.frames > cfg.frames {
+            return Err(invalid(format!("short_dit.frames={} out of range 1..={}", self.frames, cfg.frames)));
+        }
+        let expected = if cfg.varlen {
+            cfg.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
+        } else {
+            2usize.checked_add(cfg.prompt_len).and_then(|v| v.checked_add(cfg.lyrics_len)).and_then(|v| v.checked_add(self.frames))
+        }.ok_or_else(|| invalid("short_dit.dit_seq overflow"))?;
+        if self.dit_seq != expected {
+            return Err(invalid(format!("short_dit.dit_seq={} != expected {expected}", self.dit_seq)));
+        }
+        self.dit_seq.checked_mul(DIT_HIDDEN_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
+            .ok_or_else(|| invalid("short_dit.dit_seq * DIT_HIDDEN_DIM overflow or exceeds MAX_TENSOR_LEN"))?;
+        Ok(())
+    }
+}
+
+/// Compute the 128-aligned control row width matching `export_dspark.dspark_ctrl_width`.
+pub fn dspark_ctrl_width(capacity: usize, n: usize) -> Result<usize, TtsError> {
+    if capacity == 0 || n == 0 {
+        return Err(invalid(format!("invalid dspark_ctrl_width args: capacity={capacity}, n={n}")));
+    }
+    let raw = 256usize
+        .checked_add(capacity)
+        .and_then(|v| v.checked_add(n))
+        .and_then(|v| v.checked_add(127))
+        .ok_or_else(|| invalid("dspark_ctrl_width overflow"))?;
+    Ok((raw / 128) * 128)
+}
+
 const COND_FLOATS_PER_FRAME: usize =
     LATENT_DIM + LATENT_DIM + DIT_HIDDEN_DIM + DIT_HIDDEN_DIM + MUSIC_EMB_DIM;
 
@@ -118,6 +202,8 @@ pub struct AceConfig {
     pub front_split: bool,
     pub flat_layout: bool,
     pub model_fp: Option<[u8; 16]>,
+    pub dspark: Option<DsparkMeta>,
+    pub short_dit: Option<ShortDitMeta>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,6 +228,8 @@ struct ManifestDto {
     #[serde(default)] dit_masked: bool,
     #[serde(default)] front_split: bool,
     #[serde(default)] layout: Option<String>,
+    #[serde(default)] dspark: Option<DsparkMeta>,
+    #[serde(default)] short_dit: Option<ShortDitMeta>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +248,7 @@ struct AceBundleMeta {
     dit_seq: usize, prefill: usize,
     #[serde(default)] dit_masked: bool, #[serde(default)] front_split: bool,
     #[serde(default)] include_decoder: Option<bool>, #[serde(default)] decoder_backend: Option<String>,
+    #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
 }
 
 fn resolve_decoder(explicit: Option<bool>, backend: Option<&str>) -> Result<bool, TtsError> {
@@ -190,7 +279,7 @@ impl AceConfig {
                 loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: b.frames,
                 varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
                 text_budget: b.text_budget, dit_masked: b.dit_masked, front_split: b.front_split,
-                flat_layout: true, model_fp: fp,
+                flat_layout: true, model_fp: fp, dspark: b.dspark, short_dit: b.short_dit,
             }
         } else {
             let dto: ManifestDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
@@ -209,6 +298,7 @@ impl AceConfig {
                 dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
                 varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
                 dit_masked: dto.dit_masked, front_split: dto.front_split, flat_layout, model_fp: None,
+                dspark: dto.dspark, short_dit: dto.short_dit,
             }
         };
         cfg.validate()?;
@@ -265,6 +355,12 @@ impl AceConfig {
         if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_cache > 2 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }
+        if let Some(ref ds) = self.dspark {
+            ds.validate(self.capacity)?;
+        }
+        if let Some(ref sd) = self.short_dit {
+            sd.validate(self)?;
+        }
         Ok(())
     }
 
@@ -281,6 +377,10 @@ impl AceConfig {
 
     pub fn target_arch(&self) -> Result<u16, TtsError> { parse_target_arch(&self.target) }
     pub fn ctrl_width(&self) -> Result<usize, TtsError> { ctrl_width(self.capacity, self.prefill.max(16)) }
+    pub fn dspark_ctrl_width(&self) -> Result<usize, TtsError> {
+        let ds = self.dspark.as_ref().ok_or_else(|| invalid("bundle does not declare dspark metadata"))?;
+        dspark_ctrl_width(self.capacity, ds.block_size)
+    }
     pub fn condition_floats(&self) -> Result<usize, TtsError> { expected_condition_floats(self.prompt_len, self.lyrics_len, self.frames) }
     pub fn dit_prefix(&self) -> usize { self.dit_seq.saturating_sub(self.frames) }
     pub fn window_secs(&self) -> f64 { self.tokens as f64 / 25.0 }
@@ -391,7 +491,7 @@ mod tests {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
-            flat_layout: true, model_fp: Some([0xAB; 16]),
+            flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None,
         };
         assert!(bind.verify_against_assets(&assets).is_ok());
         for mutate in [
@@ -410,5 +510,43 @@ mod tests {
         bind.capacity = 16;
         bind.prompt_max = 16;
         assert!(bind.verify_against_assets(&assets).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_dspark_and_short_dit_metadata() {
+        let fp = "0123456789abcdef0123456789abcdef";
+        let v1 = format!(
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true}}}}"#
+        );
+        let c1 = AceConfig::from_manifest_json(&v1).unwrap();
+        assert!(c1.dspark.is_none() && c1.short_dit.is_none() && c1.dspark_ctrl_width().is_err());
+
+        let v2 = format!(
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true,"dspark":{{"block_size":8,"verify_n":8,"append_seq":1,"markov_asset":"dspark_markov.bin"}},"short_dit":{{"frames":128,"dit_seq":640}}}}}}"#
+        );
+        let c2 = AceConfig::from_manifest_json(&v2).unwrap();
+        assert_eq!((c2.dspark_ctrl_width().unwrap(), c2.short_dit.as_ref().unwrap().frames, c2.dspark.as_ref().unwrap().layers), (2432, 128, 5));
+        assert_eq!(dspark_ctrl_width(1104, 8).unwrap(), 1408);
+        assert!(dspark_ctrl_width(0, 8).is_err() && dspark_ctrl_width(usize::MAX, 8).is_err());
+
+        for bad in [
+            v2.replace("\"block_size\":8", "\"block_size\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":9"),
+            v2.replace("\"append_seq\":1", "\"append_seq\":16"),
+            v2.replace("\"append_seq\":1", "\"append_seq\":0"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"layers\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"kv_heads\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"head_dim\":128"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"width\":1024"),
+            v2.replace("\"markov_asset\":\"dspark_markov.bin\"", "\"markov_asset\":\"../evil.bin\""),
+            v2.replace("\"frames\":128", "\"frames\":769"),
+            v2.replace("\"dit_seq\":640", "\"dit_seq\":641"),
+        ] {
+            assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
+        }
+        // Fixed (non-varlen) short_dit requires exact 2 + prompt_len + lyrics_len + frames.
+        let fixed_ok = r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"dit_seq":160}}"#;
+        assert!(AceConfig::from_manifest_json(fixed_ok).is_ok());
+        assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"dit_seq\":160", "\"dit_seq\":159")).is_err());
     }
 }
