@@ -47,24 +47,15 @@ pub struct DsparkMeta {
 
 impl DsparkMeta {
     pub fn validate(&self, capacity: usize) -> Result<(), TtsError> {
-        if self.block_size < 2 || !matches!(self.verify_n, 8 | 9)
-            || self.block_size > self.verify_n || self.verify_n > capacity
-        {
-            return Err(invalid(format!(
-                "invalid dspark block_size={} verify_n={} for capacity={capacity}",
-                self.block_size, self.verify_n
-            )));
+        if self.block_size != 8 || self.verify_n != 8 || self.verify_n > capacity {
+            return Err(invalid(format!("unsupported dspark block_size={} verify_n={} for capacity={capacity} (requires 8/8)", self.block_size, self.verify_n)));
         }
-        if self.layers == 0 || self.kv_heads == 0 || self.head_dim == 0
-            || !self.head_dim.is_multiple_of(2) || self.width == 0
-        {
-            return Err(invalid("invalid dspark architecture dimensions"));
+        if self.layers != 5 || self.kv_heads != 2 || self.head_dim != 256 || self.width != 2048 {
+            return Err(invalid("unsupported dspark architecture dims (requires layers=5 kv_heads=2 head_dim=256 width=2048)"));
         }
         dspark_ctrl_width(capacity, self.block_size)?;
-        if let Some(a) = self.append_seq {
-            if a == 0 || a > capacity {
-                return Err(invalid(format!("invalid dspark append_seq={a} for capacity={capacity}")));
-            }
+        if self.append_seq.unwrap_or(1) != 1 {
+            return Err(invalid(format!("unsupported dspark append_seq={:?} (requires 1 for partial commits)", self.append_seq)));
         }
         if let Some(ref name) = self.markov_asset {
             if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
@@ -87,14 +78,13 @@ impl ShortDitMeta {
         if self.frames == 0 || self.frames > cfg.frames {
             return Err(invalid(format!("short_dit.frames={} out of range 1..={}", self.frames, cfg.frames)));
         }
-        if cfg.varlen {
-            let expected = cfg.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
-                .ok_or_else(|| invalid("short_dit.dit_seq overflow"))?;
-            if self.dit_seq != expected {
-                return Err(invalid(format!("short_dit.dit_seq={} != expected {expected}", self.dit_seq)));
-            }
-        } else if self.dit_seq < self.frames || self.dit_seq > cfg.dit_seq {
-            return Err(invalid(format!("short_dit.dit_seq={} out of range {}..={}", self.dit_seq, self.frames, cfg.dit_seq)));
+        let expected = if cfg.varlen {
+            cfg.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
+        } else {
+            2usize.checked_add(cfg.prompt_len).and_then(|v| v.checked_add(cfg.lyrics_len)).and_then(|v| v.checked_add(self.frames))
+        }.ok_or_else(|| invalid("short_dit.dit_seq overflow"))?;
+        if self.dit_seq != expected {
+            return Err(invalid(format!("short_dit.dit_seq={} != expected {expected}", self.dit_seq)));
         }
         self.dit_seq.checked_mul(DIT_HIDDEN_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
             .ok_or_else(|| invalid("short_dit.dit_seq * DIT_HIDDEN_DIM overflow or exceeds MAX_TENSOR_LEN"))?;
@@ -532,24 +522,31 @@ mod tests {
         assert!(c1.dspark.is_none() && c1.short_dit.is_none() && c1.dspark_ctrl_width().is_err());
 
         let v2 = format!(
-            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true,"dspark":{{"block_size":8,"verify_n":8,"append_seq":16,"markov_asset":"dspark_markov.bin"}},"short_dit":{{"frames":128,"dit_seq":640}}}}}}"#
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true,"dspark":{{"block_size":8,"verify_n":8,"append_seq":1,"markov_asset":"dspark_markov.bin"}},"short_dit":{{"frames":128,"dit_seq":640}}}}}}"#
         );
         let c2 = AceConfig::from_manifest_json(&v2).unwrap();
-        assert_eq!(c2.dspark_ctrl_width().unwrap(), 2432);
-        assert_eq!(c2.short_dit.as_ref().unwrap().frames, 128);
-        assert_eq!(c2.dspark.as_ref().unwrap().layers, 5);
+        assert_eq!((c2.dspark_ctrl_width().unwrap(), c2.short_dit.as_ref().unwrap().frames, c2.dspark.as_ref().unwrap().layers), (2432, 128, 5));
         assert_eq!(dspark_ctrl_width(1104, 8).unwrap(), 1408);
         assert!(dspark_ctrl_width(0, 8).is_err() && dspark_ctrl_width(usize::MAX, 8).is_err());
 
         for bad in [
-            v2.replace("\"block_size\":8", "\"block_size\":1"),
-            v2.replace("\"verify_n\":8", "\"verify_n\":7"),
+            v2.replace("\"block_size\":8", "\"block_size\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":9"),
+            v2.replace("\"append_seq\":1", "\"append_seq\":16"),
+            v2.replace("\"append_seq\":1", "\"append_seq\":0"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"layers\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"kv_heads\":4"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"head_dim\":128"),
+            v2.replace("\"verify_n\":8", "\"verify_n\":8,\"width\":1024"),
             v2.replace("\"markov_asset\":\"dspark_markov.bin\"", "\"markov_asset\":\"../evil.bin\""),
             v2.replace("\"frames\":128", "\"frames\":769"),
             v2.replace("\"dit_seq\":640", "\"dit_seq\":641"),
-            v2.replace("\"append_seq\":16", "\"append_seq\":0"),
         ] {
             assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
         }
+        // Fixed (non-varlen) short_dit requires exact 2 + prompt_len + lyrics_len + frames.
+        let fixed_ok = r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"dit_seq":160}}"#;
+        assert!(AceConfig::from_manifest_json(fixed_ok).is_ok());
+        assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"dit_seq\":160", "\"dit_seq\":159")).is_err());
     }
 }
