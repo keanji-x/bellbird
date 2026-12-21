@@ -5,8 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "voice_engine.h"
-
-#define BELLBIRD_MAX_BATCH_SENTENCES 256
+#include "bellbird_bridge.h"
 
 static void write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
     if (!j_out_status || (*env)->ExceptionCheck(env)) {
@@ -171,114 +170,6 @@ static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-// Private companions to voice_engine.h, linked with the matching engine build.
-typedef struct VoiceBatchStreamHandle VoiceBatchStreamHandle;
-typedef struct BellbirdBatchChunkMeta {
-    uint32_t bytes_written;
-    uint32_t sentence_index;
-    uint8_t sentence_done;
-    uint8_t is_final;
-} BellbirdBatchChunkMeta;
-
-extern VoiceStatus bellbird_stream_enable_audiobook(VoiceStreamHandle* handle);
-extern char* bellbird_list_style_presets_json(void);
-extern uint8_t bellbird_supports_style_control(void);
-extern uint8_t bellbird_is_htp_active(void);
-extern uint8_t bellbird_supports_batch4(void);
-extern VoiceStatus bellbird_synthesize_stream_with_control(
-    const char* text,
-    const char* voice_id,
-    float speech_rate,
-    const char* control_prompt,
-    const VoiceCancelToken* cancel_token,
-    VoiceStreamHandle** out_handle
-);
-extern VoiceStatus bellbird_set_voices_dir(const char* voices_dir);
-extern uint8_t bellbird_supports_voice_cloning(void);
-extern char* bellbird_list_custom_voices_json(void);
-extern VoiceStatus bellbird_create_voice_from_pcm(
-    const char* display_name,
-    const int16_t* pcm_samples,
-    size_t sample_count,
-    uint32_t sample_rate,
-    const char* language_tag,
-    const VoiceCancelToken* cancel_token,
-    char** out_voice_json
-);
-extern VoiceStatus bellbird_create_voice_from_style(
-    const char* display_name,
-    const char* control_prompt,
-    const char* language_tag,
-    const VoiceCancelToken* cancel_token,
-    char** out_voice_json
-);
-extern VoiceStatus bellbird_delete_custom_voice(const char* voice_id);
-extern VoiceStatus bellbird_rename_custom_voice(
-    const char* voice_id,
-    const char* display_name,
-    char** out_voice_json
-);
-extern VoiceStatus bellbird_import_anchor_wav(
-    const uint8_t* wav_bytes,
-    size_t wav_len,
-    const char* display_name,
-    const VoiceCancelToken* cancel_token,
-    char** out_voice_json
-);
-extern VoiceStatus bellbird_export_anchor_wav(
-    const char* voice_id,
-    uint8_t include_transcript,
-    uint8_t* out_buf,
-    size_t out_cap,
-    size_t* out_len
-);
-extern VoiceStatus bellbird_synthesize_stream_with_intent(
-    const char* text,
-    const char* voice_id,
-    float speech_rate,
-    uint8_t intent_mode,
-    const char* control_prompt,
-    const VoiceCancelToken* cancel_token,
-    VoiceStreamHandle** out_handle
-);
-extern VoiceStatus bellbird_prosody_set_config(uint8_t mode, uint8_t intensity);
-extern VoiceStatus bellbird_prosody_load_path(const char* model_path);
-extern VoiceStatus bellbird_prosody_load_fd(int32_t fd, uint64_t offset, uint64_t len, const char* label);
-extern VoiceStatus bellbird_prosody_unload(void);
-extern char* bellbird_prosody_status_json(void);
-extern char* bellbird_prosody_inspect_json(const char* model_path);
-extern char* bellbird_prosody_validate_file_json(const char* model_path);
-extern VoiceStatus bellbird_synthesize_batch_stream(
-    const char* const* sentences,
-    size_t sentence_count,
-    const char* voice_id,
-    float speech_rate,
-    const char* control_prompt,
-    const VoiceCancelToken* cancel_token,
-    VoiceBatchStreamHandle** out_handle
-);
-extern void bellbird_batch_report_runway(VoiceBatchStreamHandle* handle, double seconds);
-extern VoiceStatus bellbird_batch_read_pcm_into(
-    VoiceBatchStreamHandle* handle,
-    uint8_t* out_buf,
-    size_t out_buf_len,
-    BellbirdBatchChunkMeta* out_meta
-);
-extern void bellbird_batch_stream_free(VoiceBatchStreamHandle* handle);
-
-// Private single-reader taps, paired with voice-service/src/ffi.rs.
-#define ALIGNMENT_WORD_DSP 1
-#define MAX_ALIGNMENT_INTS (384 * 3)
-#define MAX_ALIGNMENT_OWNERS BELLBIRD_MAX_BATCH_SENTENCES
-
-extern VoiceStatus bellbird_stream_enable_alignment(
-    VoiceStreamHandle*, const char*, uint32_t, uint8_t);
-extern VoiceStatus bellbird_batch_stream_enable_alignment(
-    VoiceBatchStreamHandle*, const char* const*, const uint32_t*, size_t, uint8_t);
-extern int32_t bellbird_stream_take_alignment_tokens(VoiceStreamHandle*, int32_t*, size_t);
-extern int32_t bellbird_batch_stream_take_alignment_tokens(
-    VoiceBatchStreamHandle*, uint32_t, int32_t*, size_t);
-
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeStreamEnableAlignment(
     JNIEnv* env, jclass clazz, jlong ptr, jstring raw, jint trim
@@ -289,7 +180,7 @@ Java_io_bellbird_tts_EngineBridge_nativeStreamEnableAlignment(
     VoiceStatus status = VOICE_ERR_INVALID_ARG;
     if (!(*env)->ExceptionCheck(env) && text) {
         status = bellbird_stream_enable_alignment(
-            (VoiceStreamHandle*)(uintptr_t)ptr, text, (uint32_t)trim, ALIGNMENT_WORD_DSP);
+            (VoiceStreamHandle*)(uintptr_t)ptr, text, (uint32_t)trim, BELLBIRD_ALIGNMENT_WORD_DSP);
     }
     free(text);
     return (jint)status;
@@ -302,17 +193,17 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchStreamEnableAlignment(
     (void)clazz;
     if (!ptr || !raw || !leading || (*env)->ExceptionCheck(env)) return VOICE_ERR_INVALID_ARG;
     jsize count = (*env)->GetArrayLength(env, raw);
-    if ((*env)->ExceptionCheck(env) || count < 1 || count > MAX_ALIGNMENT_OWNERS) {
+    if ((*env)->ExceptionCheck(env) || count < 1 || count > BELLBIRD_MAX_ALIGNMENT_OWNERS) {
         return VOICE_ERR_INVALID_ARG;
     }
     jsize trim_count = (*env)->GetArrayLength(env, leading);
     if ((*env)->ExceptionCheck(env) || trim_count != count) return VOICE_ERR_INVALID_ARG;
-    jint values[MAX_ALIGNMENT_OWNERS];
+    jint values[BELLBIRD_MAX_ALIGNMENT_OWNERS];
     (*env)->GetIntArrayRegion(env, leading, 0, count, values);
     if ((*env)->ExceptionCheck(env)) return VOICE_ERR_INVALID_ARG;
 
-    char* texts[MAX_ALIGNMENT_OWNERS] = {0};
-    uint32_t trims[MAX_ALIGNMENT_OWNERS];
+    char* texts[BELLBIRD_MAX_ALIGNMENT_OWNERS] = {0};
+    uint32_t trims[BELLBIRD_MAX_ALIGNMENT_OWNERS];
     VoiceStatus status = VOICE_ERR_INVALID_ARG;
     for (jsize i = 0; i < count; ++i) {
         if (values[i] < 0) goto cleanup;
@@ -325,7 +216,7 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchStreamEnableAlignment(
     }
     status = bellbird_batch_stream_enable_alignment(
         (VoiceBatchStreamHandle*)(uintptr_t)ptr, (const char* const*)texts,
-        trims, (size_t)count, ALIGNMENT_WORD_DSP);
+        trims, (size_t)count, BELLBIRD_ALIGNMENT_WORD_DSP);
 cleanup:
     for (jsize i = 0; i < count; ++i) free(texts[i]);
     return (jint)status;
@@ -333,9 +224,9 @@ cleanup:
 
 // Rust writes only into this call's stack buffer. Return an exact-size JVM copy.
 static jintArray take_alignment_tokens(JNIEnv* env, jlong ptr, jint owner, jint cap, int batch) {
-    if (!ptr || owner < 0 || owner >= MAX_ALIGNMENT_OWNERS || cap < 3 ||
-        cap > MAX_ALIGNMENT_INTS || (*env)->ExceptionCheck(env)) return NULL;
-    int32_t tokens[MAX_ALIGNMENT_INTS];
+    if (!ptr || owner < 0 || owner >= BELLBIRD_MAX_ALIGNMENT_OWNERS || cap < 3 ||
+        cap > BELLBIRD_MAX_ALIGNMENT_INTS || (*env)->ExceptionCheck(env)) return NULL;
+    int32_t tokens[BELLBIRD_MAX_ALIGNMENT_INTS];
     int32_t size = batch
         ? bellbird_batch_stream_take_alignment_tokens(
             (VoiceBatchStreamHandle*)(uintptr_t)ptr, (uint32_t)owner, tokens, (size_t)cap)
@@ -363,10 +254,6 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchStreamTakeAlignmentTokens(
 ) {
     (void)clazz;
     return take_alignment_tokens(env, ptr, local_idx, cap, 1);
-}
-
-static void write_out_status(JNIEnv* env, jintArray j_out_status, VoiceStatus status) {
-    write_status(env, j_out_status, status);
 }
 
 JNIEXPORT jint JNICALL
@@ -494,11 +381,9 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeBatchStream(
         }
     }
 
-    const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
+    char* voice_id = jstring_to_utf8(env, j_voice_id);
     if (!voice_id || (*env)->ExceptionCheck(env)) {
-        if (voice_id) {
-            (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
-        }
+        free(voice_id);
         free(control_prompt);
         for (jsize k = 0; k < count; ++k) free(utf8_sentences[k]);
         free(utf8_sentences);
@@ -516,7 +401,7 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeBatchStream(
         (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
         &handle
     );
-    (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+    free(voice_id);
 
     free(control_prompt);
     for (jsize k = 0; k < count; ++k) free(utf8_sentences[k]);
@@ -641,18 +526,18 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
 ) {
     (void)clazz;
     if (!j_display_name || !j_pcm || sample_rate <= 0) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     jsize pcm_len = (*env)->GetArrayLength(env, j_pcm);
-    if (pcm_len <= 0) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+    if ((*env)->ExceptionCheck(env) || pcm_len <= 0) {
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     char* display_name = jstring_to_utf8(env, j_display_name);
     if (!display_name || (*env)->ExceptionCheck(env)) {
         free(display_name);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     char* language_tag = NULL;
@@ -661,7 +546,7 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
         if (!language_tag || (*env)->ExceptionCheck(env)) {
             free(display_name);
             free(language_tag);
-            write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
             return NULL;
         }
     }
@@ -672,7 +557,7 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
         if (pcm_ptr) {
             (*env)->ReleaseShortArrayElements(env, j_pcm, pcm_ptr, JNI_ABORT);
         }
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
 
@@ -691,7 +576,7 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
     free(display_name);
     free(language_tag);
 
-    write_out_status(env, j_out_status, status);
+    write_status(env, j_out_status, status);
     if (status != VOICE_OK || !out_json) {
         if (out_json) {
             voice_free_string(out_json);
@@ -715,20 +600,20 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromStyle(
 ) {
     (void)clazz;
     if (!j_display_name || !j_control_prompt) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     char* display_name = jstring_to_utf8(env, j_display_name);
     if (!display_name || (*env)->ExceptionCheck(env)) {
         free(display_name);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     char* control_prompt = jstring_to_utf8(env, j_control_prompt);
     if (!control_prompt || (*env)->ExceptionCheck(env)) {
         free(display_name);
         free(control_prompt);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     char* language_tag = NULL;
@@ -738,7 +623,7 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromStyle(
             free(display_name);
             free(control_prompt);
             free(language_tag);
-            write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
             return NULL;
         }
     }
@@ -756,7 +641,7 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromStyle(
     free(control_prompt);
     free(language_tag);
 
-    write_out_status(env, j_out_status, status);
+    write_status(env, j_out_status, status);
     if (status != VOICE_OK || !out_json) {
         if (out_json) {
             voice_free_string(out_json);
@@ -798,20 +683,20 @@ Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice(
 ) {
     (void)clazz;
     if (!j_voice_id || !j_display_name) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     char* voice_id = jstring_to_utf8(env, j_voice_id);
     if (!voice_id || (*env)->ExceptionCheck(env)) {
         free(voice_id);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     char* display_name = jstring_to_utf8(env, j_display_name);
     if (!display_name || (*env)->ExceptionCheck(env)) {
         free(voice_id);
         free(display_name);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
 
@@ -820,7 +705,7 @@ Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice(
     free(voice_id);
     free(display_name);
 
-    write_out_status(env, j_out_status, status);
+    write_status(env, j_out_status, status);
     if (status != VOICE_OK || !out_json) {
         if (out_json) {
             voice_free_string(out_json);
@@ -831,8 +716,6 @@ Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice(
     voice_free_string(out_json);
     return result;
 }
-
-#define BELLBIRD_MAX_ANCHOR_WAV_BYTES (1310720u)
 
 JNIEXPORT jstring JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
@@ -845,12 +728,12 @@ Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
 ) {
     (void)clazz;
     if (!j_wav_bytes) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     jsize wav_len = (*env)->GetArrayLength(env, j_wav_bytes);
-    if (wav_len <= 0 || (size_t)wav_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+    if ((*env)->ExceptionCheck(env) || wav_len <= 0 || (size_t)wav_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     char* display_name = NULL;
@@ -858,7 +741,7 @@ Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
         display_name = jstring_to_utf8(env, j_display_name);
         if (!display_name || (*env)->ExceptionCheck(env)) {
             free(display_name);
-            write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
             return NULL;
         }
     }
@@ -868,7 +751,7 @@ Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
         if (wav_ptr) {
             (*env)->ReleaseByteArrayElements(env, j_wav_bytes, wav_ptr, JNI_ABORT);
         }
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
 
@@ -884,7 +767,7 @@ Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
     (*env)->ReleaseByteArrayElements(env, j_wav_bytes, wav_ptr, JNI_ABORT);
     free(display_name);
 
-    write_out_status(env, j_out_status, status);
+    write_status(env, j_out_status, status);
     if (status != VOICE_OK || !out_json) {
         if (out_json) {
             voice_free_string(out_json);
@@ -906,19 +789,19 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
 ) {
     (void)clazz;
     if (!j_voice_id) {
-        write_out_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return NULL;
     }
     char* voice_id = jstring_to_utf8(env, j_voice_id);
     if (!voice_id || (*env)->ExceptionCheck(env)) {
         free(voice_id);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     uint8_t* tmp = (uint8_t*)malloc(BELLBIRD_MAX_ANCHOR_WAV_BYTES);
     if (!tmp) {
         free(voice_id);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     size_t out_len = 0;
@@ -931,7 +814,7 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     );
     free(voice_id);
 
-    write_out_status(env, j_out_status, status);
+    write_status(env, j_out_status, status);
     if (status != VOICE_OK || out_len == 0 || out_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
         free(tmp);
         return NULL;
@@ -939,16 +822,16 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     jbyteArray out_arr = (*env)->NewByteArray(env, (jsize)out_len);
     if (!out_arr || (*env)->ExceptionCheck(env)) {
         free(tmp);
-        write_out_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     (*env)->SetByteArrayRegion(env, out_arr, 0, (jsize)out_len, (const jbyte*)tmp);
     free(tmp);
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     return out_arr;
 }
-
-extern VoiceStatus bellbird_init_native(const char*, int32_t, uint64_t, uint64_t, const char*);
-extern uint32_t bellbird_output_sample_rate(void);
 
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
@@ -961,18 +844,20 @@ Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
     if (!j_model_path || !j_cache_dir) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
-    const char* model_path = (*env)->GetStringUTFChars(env, j_model_path, NULL);
-    const char* cache_dir = (*env)->GetStringUTFChars(env, j_cache_dir, NULL);
-    VoiceStatus status = VOICE_ERR_INTERNAL;
-    if (model_path && cache_dir) {
-        status = bellbird_init_native(model_path, -1, 0, 0, cache_dir);
+    char* model_path = jstring_to_utf8(env, j_model_path);
+    if (!model_path || (*env)->ExceptionCheck(env)) {
+        free(model_path);
+        return (jint)VOICE_ERR_INTERNAL;
     }
-    if (model_path) {
-        (*env)->ReleaseStringUTFChars(env, j_model_path, model_path);
+    char* cache_dir = jstring_to_utf8(env, j_cache_dir);
+    if (!cache_dir || (*env)->ExceptionCheck(env)) {
+        free(model_path);
+        free(cache_dir);
+        return (jint)VOICE_ERR_INTERNAL;
     }
-    if (cache_dir) {
-        (*env)->ReleaseStringUTFChars(env, j_cache_dir, cache_dir);
-    }
+    VoiceStatus status = bellbird_init_native(model_path, -1, 0, 0, cache_dir);
+    free(model_path);
+    free(cache_dir);
     return (jint)status;
 }
 
@@ -989,12 +874,13 @@ Java_io_bellbird_tts_EngineBridge_nativeInitFromFd(
     if (!j_cache_dir || offset < 0 || len < 0) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
-    const char* cache_dir = (*env)->GetStringUTFChars(env, j_cache_dir, NULL);
-    VoiceStatus status = VOICE_ERR_INTERNAL;
-    if (cache_dir) {
-        status = bellbird_init_native(NULL, (int32_t)fd, (uint64_t)offset, (uint64_t)len, cache_dir);
-        (*env)->ReleaseStringUTFChars(env, j_cache_dir, cache_dir);
+    char* cache_dir = jstring_to_utf8(env, j_cache_dir);
+    if (!cache_dir || (*env)->ExceptionCheck(env)) {
+        free(cache_dir);
+        return (jint)VOICE_ERR_INTERNAL;
     }
+    VoiceStatus status = bellbird_init_native(NULL, (int32_t)fd, (uint64_t)offset, (uint64_t)len, cache_dir);
+    free(cache_dir);
     return (jint)status;
 }
 
@@ -1058,21 +944,14 @@ static jlong synthesize_stream_impl(
     int use_control_entry
 ) {
     if (!j_text || !j_voice_id) {
-        if (j_out_status && (*env)->GetArrayLength(env, j_out_status) >= 1) {
-            jint err = (jint)VOICE_ERR_INVALID_ARG;
-            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
-        }
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
         return 0;
     }
 
     char* text = jstring_to_utf8(env, j_text);
     if (!text || (*env)->ExceptionCheck(env)) {
         free(text);
-        if (!(*env)->ExceptionCheck(env) && j_out_status &&
-            (*env)->GetArrayLength(env, j_out_status) >= 1) {
-            jint err = (jint)VOICE_ERR_INTERNAL;
-            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
-        }
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return 0;
     }
 
@@ -1082,27 +961,17 @@ static jlong synthesize_stream_impl(
         if (!control_prompt || (*env)->ExceptionCheck(env)) {
             free(text);
             free(control_prompt);
-            if (!(*env)->ExceptionCheck(env) && j_out_status &&
-                (*env)->GetArrayLength(env, j_out_status) >= 1) {
-                jint err = (jint)VOICE_ERR_INTERNAL;
-                (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
-            }
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
             return 0;
         }
     }
 
-    const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
+    char* voice_id = jstring_to_utf8(env, j_voice_id);
     if (!voice_id || (*env)->ExceptionCheck(env)) {
         free(text);
         free(control_prompt);
-        if (voice_id) {
-            (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
-        }
-        if (!(*env)->ExceptionCheck(env) && j_out_status &&
-            (*env)->GetArrayLength(env, j_out_status) >= 1) {
-            jint err = (jint)VOICE_ERR_INTERNAL;
-            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
-        }
+        free(voice_id);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return 0;
     }
 
@@ -1143,13 +1012,9 @@ static jlong synthesize_stream_impl(
 
     free(text);
     free(control_prompt);
-    (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+    free(voice_id);
 
-    if (!(*env)->ExceptionCheck(env) && j_out_status &&
-        (*env)->GetArrayLength(env, j_out_status) >= 1) {
-        jint st = (jint)status;
-        (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &st);
-    }
+    write_status(env, j_out_status, status);
     return (status == VOICE_OK) ? (jlong)(uintptr_t)handle : 0;
 }
 
@@ -1293,7 +1158,8 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadPath(
         return (jint)VOICE_ERR_INVALID_ARG;
     }
     char* path = jstring_to_utf8(env, j_model_path);
-    if (!path) {
+    if (!path || (*env)->ExceptionCheck(env)) {
+        free(path);
         return (jint)VOICE_ERR_INTERNAL;
     }
     VoiceStatus status = bellbird_prosody_load_path(path);
@@ -1314,7 +1180,14 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadFd(
     if (offset < 0 || len <= 0) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
-    char* label = j_label ? jstring_to_utf8(env, j_label) : NULL;
+    char* label = NULL;
+    if (j_label != NULL) {
+        label = jstring_to_utf8(env, j_label);
+        if (!label || (*env)->ExceptionCheck(env)) {
+            free(label);
+            return (jint)VOICE_ERR_INTERNAL;
+        }
+    }
     VoiceStatus status = bellbird_prosody_load_fd((int32_t)fd, (uint64_t)offset, (uint64_t)len, label);
     free(label);
     return (jint)status;
@@ -1356,7 +1229,11 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyInspectJson(
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"null path\"}");
     }
     char* path = jstring_to_utf8(env, j_model_path);
-    if (!path) {
+    if (!path || (*env)->ExceptionCheck(env)) {
+        free(path);
+        if ((*env)->ExceptionCheck(env)) {
+            return NULL;
+        }
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"utf8 failed\"}");
     }
     char* json = bellbird_prosody_inspect_json(path);
@@ -1380,7 +1257,11 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson(
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"null path\"}");
     }
     char* path = jstring_to_utf8(env, j_model_path);
-    if (!path) {
+    if (!path || (*env)->ExceptionCheck(env)) {
+        free(path);
+        if ((*env)->ExceptionCheck(env)) {
+            return NULL;
+        }
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"utf8 failed\"}");
     }
     char* json = bellbird_prosody_validate_file_json(path);
@@ -1393,27 +1274,24 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson(
     return result;
 }
 
-// Private companion interface. Only numbers cross this boundary.
-extern VoiceStreamHandle *bellbird_open_self_check(void);
-extern size_t bellbird_observation(const VoiceStreamHandle *, double *, size_t);
-extern int64_t bellbird_install_breadcrumb(int32_t fd);
-
 JNIEXPORT jlong JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeOpenSelfCheck(JNIEnv *env, jclass clazz) {
     (void)env;
     (void)clazz;
-    return (jlong)(intptr_t)bellbird_open_self_check();
+    return (jlong)(uintptr_t)bellbird_open_self_check();
 }
 
 JNIEXPORT jdoubleArray JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeObservation(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
-    jdouble values[1024];
+    jdouble values[BELLBIRD_MAX_OBSERVATION_LEN];
     const size_t capacity = sizeof(values) / sizeof(values[0]);
-    const size_t n = bellbird_observation((const VoiceStreamHandle *)(intptr_t)handle, values, capacity);
+    const size_t n = bellbird_observation((const VoiceStreamHandle *)(uintptr_t)handle, values, capacity);
     if (!n || n > capacity) return NULL;
     jdoubleArray out = (*env)->NewDoubleArray(env, (jsize)n);
-    if (out) (*env)->SetDoubleArrayRegion(env, out, 0, (jsize)n, values);
+    if ((*env)->ExceptionCheck(env) || !out) return NULL;
+    (*env)->SetDoubleArrayRegion(env, out, 0, (jsize)n, values);
+    if ((*env)->ExceptionCheck(env)) return NULL;
     return out;
 }
 

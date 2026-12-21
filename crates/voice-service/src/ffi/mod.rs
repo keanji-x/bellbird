@@ -17,6 +17,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
 
+use serde::Serialize;
 use voice_contract::{ModelSource, TtsError, VoiceInfo};
 
 use crate::{cancel, init_engine, list_voices, notify_thermal_status};
@@ -61,30 +62,44 @@ pub(super) unsafe fn cstr_to_string(ptr: *const c_char) -> Result<String, VoiceS
         .map_err(|_| VoiceStatus::ErrInvalidArg)
 }
 
-pub(super) fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+pub(super) fn serialize_to_c_json<T: Serialize>(value: &T) -> Option<CString> {
+    let json = serde_json::to_string(value).ok()?;
+    CString::new(json).ok()
 }
 
-fn format_voice_info_json(v: &VoiceInfo) -> String {
-    format!(
-        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\"}}",
-        escape_json(&v.voice_id),
-        escape_json(&v.display_name),
-        escape_json(&v.language_tag),
-        escape_json(&v.preview_text),
-    )
+pub(super) fn serialize_into_out_json<T: Serialize>(
+    value: &T,
+    out_json: *mut *mut c_char,
+) -> VoiceStatus {
+    match serialize_to_c_json(value) {
+        Some(c) => {
+            // SAFETY: caller guarantees `out_json` is non-null and writable.
+            unsafe {
+                *out_json = c.into_raw();
+            }
+            VoiceStatus::Ok
+        }
+        None => VoiceStatus::ErrInternal,
+    }
+}
+
+#[derive(Serialize)]
+struct VoiceInfoJson<'a> {
+    voice_id: &'a str,
+    display_name: &'a str,
+    language_tag: &'a str,
+    preview_text: &'a str,
+}
+
+impl<'a> From<&'a VoiceInfo> for VoiceInfoJson<'a> {
+    fn from(v: &'a VoiceInfo) -> Self {
+        Self {
+            voice_id: &v.voice_id,
+            display_name: &v.display_name,
+            language_tag: &v.language_tag,
+            preview_text: &v.preview_text,
+        }
+    }
 }
 
 /// Initialize the global TTS engine from a `.qtts` model file path and cache directory.
@@ -172,18 +187,8 @@ pub extern "C" fn bellbird_output_sample_rate() -> u32 {
 #[no_mangle]
 pub extern "C" fn voice_list_voices_json() -> *mut c_char {
     let voices = list_voices();
-    let mut json = String::from("[");
-    for (idx, v) in voices.iter().enumerate() {
-        if idx > 0 {
-            json.push(',');
-        }
-        json.push_str(&format_voice_info_json(v));
-    }
-    json.push(']');
-    match CString::new(json) {
-        Ok(c) => c.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+    let payload: Vec<VoiceInfoJson<'_>> = voices.iter().map(VoiceInfoJson::from).collect();
+    serialize_to_c_json(&payload).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Free a C string previously returned by [`voice_list_voices_json`].
