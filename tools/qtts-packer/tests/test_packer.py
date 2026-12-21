@@ -575,3 +575,119 @@ def test_detect_arch_supports_voxcpm15_and_voxcpm2_and_rejects_unknown(tmp_path:
     qwen_dir.mkdir()
     (qwen_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}), encoding="utf-8")
     assert _detect_arch(qwen_dir) == "qwen3_tts"
+
+
+def test_inspect_qtts_enforces_rust_section_caps(tmp_path: Path):
+    import struct
+    import zlib
+    from qtts_packer.header import (
+        MAX_META_BYTES,
+        MAX_TENSOR_INDEX_BYTES,
+        MAX_TENSORS,
+        QTTS_MAGIC,
+    )
+
+    def _write_hdr(
+        path: Path,
+        meta_off: int,
+        meta_len: int,
+        tidx_off: int,
+        tidx_len: int,
+        tcount: int,
+        *,
+        total_size: int = 0,
+    ) -> None:
+        hdr = bytearray(128)
+        hdr[0:8] = QTTS_MAGIC
+        struct.pack_into("<II", hdr, 8, 1, 0)
+        struct.pack_into(
+            "<QQQQQQQQI",
+            hdr,
+            32,
+            meta_off,
+            meta_len,
+            0,
+            0,
+            0,
+            0,
+            tidx_off,
+            tidx_len,
+            tcount,
+        )
+        struct.pack_into("<I", hdr, 100, zlib.crc32(hdr[:100]) & 0xFFFFFFFF)
+        with path.open("wb") as f:
+            f.write(hdr)
+            f.write(b"{}")
+            if total_size > 130:
+                f.truncate(total_size)
+
+    # 1. Empty metadata rejected (Rust package.rs requires meta_len > 0)
+    p_empty = tmp_path / "empty_meta.qtts"
+    _write_hdr(p_empty, 0, 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="metadata size"):
+        inspect_qtts_container(p_empty)
+
+    # 2. Metadata > 1 MiB rejected
+    p_big_meta = tmp_path / "big_meta.qtts"
+    _write_hdr(p_big_meta, 128, MAX_META_BYTES + 1, 0, 0, 0)
+    with pytest.raises(ValueError, match="metadata size"):
+        inspect_qtts_container(p_big_meta)
+
+    # 3. Tensor index > 4 MiB rejected before allocating index buffer
+    p_big_idx = tmp_path / "big_idx.qtts"
+    _write_hdr(p_big_idx, 128, 2, 192, MAX_TENSOR_INDEX_BYTES + 1, 0)
+    with pytest.raises(ValueError, match="tensor_index size"):
+        inspect_qtts_container(p_big_idx)
+
+    # 4. Excessive tensor_count vs index_size and MAX_TENSORS rejected
+    p_bad_cnt = tmp_path / "bad_cnt.qtts"
+    _write_hdr(p_bad_cnt, 128, 2, 192, 64, 2, total_size=512)
+    with pytest.raises(ValueError, match="tensor_count"):
+        inspect_qtts_container(p_bad_cnt)
+
+    p_too_many = tmp_path / "too_many.qtts"
+    _write_hdr(
+        p_too_many,
+        128,
+        2,
+        192,
+        MAX_TENSOR_INDEX_BYTES,
+        MAX_TENSORS + 1,
+        total_size=192 + MAX_TENSOR_INDEX_BYTES,
+    )
+    with pytest.raises(ValueError, match="tensor_count"):
+        inspect_qtts_container(p_too_many)
+
+    # 5. Non-zero offset on empty optional section rejected
+    p_nonzero_empty = tmp_path / "nonzero_empty.qtts"
+    _write_hdr(p_nonzero_empty, 128, 2, 192, 0, 0)
+    with pytest.raises(ValueError, match="Non-zero offset"):
+        inspect_qtts_container(p_nonzero_empty)
+
+    # 6. Unaligned non-empty section rejected (must be 64B aligned)
+    p_unaligned = tmp_path / "unaligned.qtts"
+    _write_hdr(p_unaligned, 128, 2, 190, 64, 0, total_size=512)
+    with pytest.raises(ValueError, match="unaligned"):
+        inspect_qtts_container(p_unaligned)
+
+    # 7. Overlapping sections rejected (index starts before metadata ends)
+    p_overlap = tmp_path / "overlap.qtts"
+    _write_hdr(p_overlap, 128, 128, 192, 64, 0, total_size=512)
+    with pytest.raises(ValueError, match="overlapping"):
+        inspect_qtts_container(p_overlap)
+
+
+def test_qtts_packer_format_imports_without_tools_dir():
+    import subprocess
+    import sys
+
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    code = (
+        "import sys; "
+        f"sys.path[:] = [{pkg_root!r}] + [p for p in sys.path if not p.endswith('/tools')]; "
+        "import qtts_packer.format as fmt; "
+        "assert 'bellbird_tools' not in sys.modules; "
+        "assert hasattr(fmt, 'read_qtts_header')"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

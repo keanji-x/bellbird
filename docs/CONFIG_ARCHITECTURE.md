@@ -5,7 +5,7 @@ Bellbird separates configuration into **three orthogonal layers** so hardware fa
 ```text
 Layer 1: Hardware Truth          Layer 2: Build & Staging            Layer 3: Runtime Resolution
 ─────────────────────────        ────────────────────────────        ───────────────────────────────
-crates/voice-hal/                build/profiles/*.toml               crates/voice-models/src/runtime/
+crates/voice-hal/                build/profiles/*.toml               crates/voice-runtime/src/
   soc_registry.toml                (_base -> _voxcpm2_qnn_full       ModelLoadConfig {
   - [[hexagon_arch]]                 -> voxcpm2-npu-v{69,75,79,81})    vocoder_precision,
   - [[soc]]                        scripts/build-apk.py                accel: AccelOffloadConfig {
@@ -38,7 +38,8 @@ crates/voice-hal/                build/profiles/*.toml               crates/voic
 - Internal shared templates start with `_` and are hidden from `--list-profiles` (and rejected if passed to `--profile`):
   - `_base.toml` *(model-agnostic & backend-agnostic base)*: `schema_version = 1`, `[native]` (`kleidiai-backend`, API 31), `[signing]`, `[audit]` (`16 KB` alignment + forbidden `QUERY_ALL_PACKAGES`; main app allows `INTERNET` strictly for model catalog/download with 100% offline inference, while custom TOMLs may opt-in to forbidding `INTERNET` and `--mode bbpack` emits signed pure-data `.bbpack` archives). Inherit from `_base` for CPU-only shells, non-QNN backends, non-`native_w4a16` hybrid targets (e.g. `v69`), or Hybrid `B=4` profiles (`slim_npu = false`).
   - `_voxcpm2_qnn_full.toml` *(VoxCPM2 2.0B Full-NPU QNN template)*: `extends = "_base"`, shared 5-subgraph Full-NPU VoxCPM2 (`base_lm.p0`, `base_lm.p1`, `res_lm`, `locdit.b1`, `locenc.b1`) + `slim_npu = true` + `quantize_embed_q8 = true` + QNN ORT settings + companion prosody defaults. Inherit from `_voxcpm2_qnn_full` only for `native_w4a16 = true` Qualcomm Hexagon Full-NPU buckets (`v73`/`v75`/`v79`/`v81`).
-- Selectable profiles (`shell`, `voxcpm2-npu-v69`, `voxcpm2-npu-v75`, `voxcpm2-npu-v79`, `voxcpm2-npu-v81`) inherit via `extends` and declare only their delta (`hexagon_arch`, `graph_dirs`, `runtime_libs_dir`).
+  - `_ming_qnn.toml` *(Ming 3.0 QNN template)*: `extends = "_base"`, shared Ming 3.0 QNN configuration inherited by `ming-npu-v79`.
+- Selectable profiles: `shell`, `voxcpm2-core-qcom`, `voxcpm2-core-litert`, `voxcpm2-litert-hybrid`, `voxcpm2-npu-v69`, `voxcpm2-npu-v75`, `voxcpm2-npu-v79`, `voxcpm2-npu-v81`, `ming-npu-v79`, and `ming-litert-npu`. Profiles inherit via `extends` and declare only their delta (`hexagon_arch`, `graph_dirs`, `runtime_libs_dir`, or LiteRT backend config).
 - Path & security guards in `scripts/build-apk.py`: `--config <path>` resolves relative to `Path.cwd()`; `extends` accepts only a single `[A-Za-z0-9_-]+` stem inside `build/profiles/` (no `/`, `\`, `..`); lexical symlink checks walk from `REPO_ROOT` through `build/` and `build/profiles/` before `.resolve()`; enforces cycle detection and `depth <= 4`, and always retains `DEFAULT_FORBID_PERMISSIONS`.
 - Optional machine-local overrides live in gitignored `build/local.toml` (`CLI > local.toml by_profile > local.toml global > profile TOML`).
 
@@ -84,7 +85,7 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
 ### Recipe A — Add a New Qualcomm SoC / Hexagon Arch Bucket
 
 1. Add `[[soc]]` (and `[[hexagon_arch]]` if a new ISA generation) to `crates/voice-hal/soc_registry.toml`.
-2. Sync C++ header: `python3 scripts/gen_soc_arches_header.py` (CI enforces `--check`).
+2. Sync C++ header: `python3 scripts/gen_soc_arches_header.py --write` (CI enforces `--check`).
 3. Create `build/profiles/voxcpm2-npu-vXX.toml` (~15 lines):
    ```toml
    extends = "_voxcpm2_qnn_full"   # or "_base" for non-W4A16 hybrid targets

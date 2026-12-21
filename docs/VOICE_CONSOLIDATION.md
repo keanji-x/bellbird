@@ -23,7 +23,7 @@ and refresh metadata after an engine or model pack replacement.
 ## Review order
 
 1. Check timing independently of synthesis. Run `cargo test -p voice-align`
-   and `cargo test -p voice-models runtime::`. Verify startup, capacity,
+   and `cargo test -p voice-runtime`. Verify startup, capacity,
    low-watermark release and sample offsets with the same durations.
 2. Switch output only when the engine, JNI, Android TTS, preview, batch
    metadata and reader clocks agree. Test cold metadata lookup, model pack

@@ -33,7 +33,9 @@ jobs:
 
       - name: Shell script syntax check
         run: |
-          bash -n scripts/*.sh tools/detect-app/build.sh plugins/voice-plugin-template/build.sh
+          for s in scripts/*.sh tools/detect-app/build.sh plugins/voice-plugin-template/build.sh; do
+            bash -n "$s"
+          done
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -62,6 +64,7 @@ jobs:
             scripts/test_device_guide_sync.py \
             scripts/test_bbpack.py \
             scripts/test_build_apk.py \
+            scripts/test_docs_links.py \
             tools/ming-export/test_ming_export.py \
             tools/litert-export/test_export_ming_litert.py
 

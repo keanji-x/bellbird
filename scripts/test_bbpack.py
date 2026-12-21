@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import stat
+import struct
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -15,11 +17,15 @@ import bbpack  # noqa: E402
 
 def _make_qtts_bytes(fp: bytes = bytes.fromhex("0123456789abcdef0123456789abcdef"), body: bytes = b"payload") -> bytes:
     assert len(fp) == 16
+    meta = b"{}"
     hdr = bytearray(128)
     hdr[0:8] = b"QTTS0001"
     hdr[8:12] = (1).to_bytes(4, "little")
     hdr[16:32] = fp
-    return bytes(hdr) + body
+    struct.pack_into("<QQ", hdr, 32, 128, len(meta))
+    crc = zlib.crc32(hdr[:100]) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 100, crc)
+    return bytes(hdr) + meta + body
 
 
 def _make_accel_dir(tmp_path: Path) -> Path:
@@ -591,3 +597,135 @@ def test_litert_bbpack_requires_bundle_manifest_and_accepts_litert_npu_arch(tmp_
             "--model", str(qtts),
             "--signing-key", str(priv_key),
         ]) == 1
+
+
+def test_read_qtts_header_rejects_bad_crc_and_bad_version(tmp_path: Path):
+    good = bytearray(_make_qtts_bytes())
+    good_path = tmp_path / "good.qtts"
+    good_path.write_bytes(good)
+    assert len(bbpack.read_qtts_model_fp(good_path)) == 32
+
+    bad_crc = bytearray(good)
+    bad_crc[100] ^= 0xFF
+    bad_crc_path = tmp_path / "bad_crc.qtts"
+    bad_crc_path.write_bytes(bad_crc)
+    with pytest.raises(bbpack.BbpackError, match="CRC32 mismatch"):
+        bbpack.read_qtts_model_fp(bad_crc_path)
+
+    bad_ver = bytearray(good)
+    struct.pack_into("<I", bad_ver, 8, 99)
+    struct.pack_into("<I", bad_ver, 100, zlib.crc32(bad_ver[:100]) & 0xFFFFFFFF)
+    bad_ver_path = tmp_path / "bad_ver.qtts"
+    bad_ver_path.write_bytes(bad_ver)
+    with pytest.raises(bbpack.BbpackError, match="Unsupported QTTS version"):
+        bbpack.read_qtts_model_fp(bad_ver_path)
+
+
+def test_read_qtts_header_zero_copy_sparse_file(tmp_path: Path):
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from bellbird_tools.qtts_header import read_qtts_header
+
+    meta = json.dumps({"model_arch": "voxcpm2", "model_id": "test/sparse"}).encode("utf-8")
+    fp = bytes.fromhex("abcdef0123456789abcdef0123456789")
+    hdr = bytearray(128)
+    hdr[0:8] = b"QTTS0001"
+    struct.pack_into("<II", hdr, 8, 1, 0)
+    hdr[16:32] = fp
+    struct.pack_into("<QQQQQQQQI", hdr, 32, 128, len(meta), 0, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<I", hdr, 100, zlib.crc32(hdr[:100]) & 0xFFFFFFFF)
+
+    p = tmp_path / "sparse.qtts"
+    with p.open("wb") as f:
+        f.write(hdr)
+        f.write(meta)
+        f.truncate(64 * 1024 * 1024)
+
+    info = read_qtts_header(p)
+    assert info["version"] == 1
+    assert info["flags"] == 0
+    assert info["model_fp_hex"] == fp.hex()
+    assert info["metadata"] == {"model_arch": "voxcpm2", "model_id": "test/sparse"}
+    assert info["meta_offset"] == 128
+    assert info["meta_size"] == len(meta)
+    assert info["index_offset"] == 0
+    assert info["index_size"] == 0
+    assert info["tensor_count"] == 0
+    assert info["data_offset"] == 192
+    assert info["file_size"] == 64 * 1024 * 1024
+
+
+def test_fs_safe_rejects_symlink_dir_dotdot_escape(tmp_path: Path):
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from bellbird_tools.fs_safe import assert_no_symlink_ancestors
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    safe_file = tmp_path / "safe.txt"
+    safe_file.write_text("ok", encoding="utf-8")
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+
+    traversal = sym_dir / ".." / "safe.txt"
+    for allow_missing in (False, True):
+        with pytest.raises(ValueError, match="Refusing symlink"):
+            assert_no_symlink_ancestors(traversal, allow_missing=allow_missing)
+        with pytest.raises(ValueError, match="Refusing symlink"):
+            assert_no_symlink_ancestors(traversal, boundary=tmp_path, allow_missing=allow_missing)
+
+
+def test_bellbird_tools_qtts_header_imports_without_numpy():
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    tools_dir = str(repo_root / "tools")
+    code = (
+        "import sys; "
+        f"sys.path[:] = [{tools_dir!r}] + [p for p in sys.path if 'qtts-packer' not in p]; "
+        "sys.modules['numpy'] = None; "
+        "from bellbird_tools.qtts_header import read_qtts_header, MAX_META_BYTES, MAX_TENSOR_INDEX_BYTES; "
+        "assert MAX_META_BYTES == 1024 * 1024; "
+        "assert MAX_TENSOR_INDEX_BYTES == 4 * 1024 * 1024"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_verify_bbpack_rejects_truncated_qtts_entry(tmp_path: Path):
+    import hashlib
+
+    fp = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    hdr = bytearray(128)
+    hdr[0:8] = b"QTTS0001"
+    struct.pack_into("<II", hdr, 8, 1, 0)
+    hdr[16:32] = fp
+    # Declare a 1024-byte metadata section inside a 130-byte truncated entry.
+    struct.pack_into("<QQQQQQQQI", hdr, 32, 128, 1024, 0, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<I", hdr, 100, zlib.crc32(hdr[:100]) & 0xFFFFFFFF)
+    truncated_qtts = bytes(hdr) + b"{}"
+
+    manifest = {
+        "packSchemaVersion": 1,
+        "packId": "trunc-test",
+        "modelId": "voxcpm2",
+        "packVersion": "1.0.0",
+        "targetArch": "cpu",
+        "accelBackend": "none",
+        "qnnSdkVersion": "",
+        "minAppVersionCode": 1,
+        "modelFile": "model.qtts",
+        "modelFp": fp.hex(),
+        "files": {"model.qtts": hashlib.sha256(truncated_qtts).hexdigest()},
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    archive = tmp_path / "trunc.bbpack"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("pack_manifest.json", manifest_bytes)
+        zf.writestr("model.qtts", truncated_qtts, compress_type=zipfile.ZIP_STORED)
+
+    with pytest.raises(bbpack.BbpackError, match="exceeds file_size"):
+        bbpack.verify_bbpack(archive)

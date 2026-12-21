@@ -3,11 +3,16 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 import tomllib
 import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+_TOOLS_DIR = str(ROOT / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from bellbird_tools.fs_safe import no_dup_object_pairs_hook  # noqa: E402
 MANIFEST = ROOT / "build/release-manifest.json"
 SITE_MODELS = ROOT / "site/models.json"
 ASSET_MODELS = ROOT / "app/assets/models.json"
@@ -133,20 +138,12 @@ def _check_json_depth(value: object, depth: int = 0) -> None:
 
 
 def _loads_strict_json(raw_text: str):
-    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        obj: dict[str, object] = {}
-        for k, v in pairs:
-            if k in obj:
-                raise ValueError(f"Duplicate JSON key: {k!r}")
-            obj[k] = v
-        return obj
-
     def _reject_constant(val: str) -> None:
         raise ValueError(f"Non-standard JSON constant not allowed: {val!r}")
 
     parsed = json.loads(
         raw_text,
-        object_pairs_hook=_no_duplicate_keys,
+        object_pairs_hook=no_dup_object_pairs_hook,
         parse_constant=_reject_constant,
     )
     _check_json_depth(parsed)

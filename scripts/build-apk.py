@@ -43,6 +43,20 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+TOOLS_DIR = str(REPO_ROOT / "tools")
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+from bellbird_tools.fs_safe import (  # noqa: E402
+    assert_no_symlink_ancestors as _fs_assert_no_symlink_ancestors,
+    assert_regular_file_no_symlink as _fs_assert_regular_file_no_symlink,
+    sha256_file as _sha256_file,
+)
+from bellbird_tools.qtts_header import (  # noqa: E402
+    QTTS_FLAG_ENCODER_STRIPPED,
+    QTTS_MAGIC,
+    read_qtts_header as _read_qtts_header,
+)
+
 SCRIPTS_DIR = str(REPO_ROOT / "scripts")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
@@ -92,8 +106,6 @@ DEFAULT_FORBID_PERMISSIONS = (
     "android.permission.QUERY_ALL_PACKAGES",
 )
 
-QTTS_MAGIC = b"QTTS0001"
-QTTS_FLAG_ENCODER_STRIPPED = 1 << 0
 SUPPORTED_SCHEMA_VERSION = 1
 
 
@@ -243,55 +255,14 @@ def _assert_no_symlink_in_path(
     redact_path: bool = False,
 ) -> None:
     """Reject a symlink at `path` itself OR at ANY ancestor component (both inside `stop_at` and for external paths)."""
-    if path is None:
-        return
-    path_norm = Path(os.path.normpath(str(path)))
-    walk_root: Optional[Path] = None
-    rel_parts: Tuple[str, ...] = ()
-    if stop_at is not None:
-        stop_norm = Path(os.path.normpath(str(stop_at)))
-        try:
-            rel = path_norm.relative_to(stop_norm)
-            walk_root = stop_norm
-            rel_parts = rel.parts
-        except ValueError:
-            walk_root = None
-    if walk_root is None:
-        if path_norm.is_absolute():
-            walk_root = Path(path_norm.anchor)
-            rel_parts = path_norm.parts[1:]
-        else:
-            walk_root = Path(".")
-            rel_parts = path_norm.parts
-
-    cur = walk_root
-    for part in rel_parts:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            break
-        except OSError:
-            if redact_path:
-                raise ValueError(f"Invalid or inaccessible {label} component (<redacted>)") from None
-            raise
-        if stat.S_ISLNK(st.st_mode):
-            if redact_path:
-                raise ValueError(f"Refusing symlink {label} component (<redacted>)") from None
-            raise ValueError(f"Refusing symlink {label} component: {cur}")
-
-    try:
-        st = os.lstat(path_norm)
-    except FileNotFoundError:
-        return
-    except OSError:
-        if redact_path:
-            raise ValueError(f"Invalid or inaccessible {label} (<redacted>)") from None
-        raise
-    if stat.S_ISLNK(st.st_mode):
-        if redact_path:
-            raise ValueError(f"Refusing symlink {label} (<redacted>)") from None
-        raise ValueError(f"Refusing symlink {label}: {path_norm}")
+    _fs_assert_no_symlink_ancestors(
+        path,
+        boundary=stop_at,
+        allow_missing=True,
+        label=label,
+        redact_path=redact_path,
+        error_cls=ValueError,
+    )
 
 
 def _load_toml(path: Path) -> Dict[str, Any]:
@@ -643,35 +614,20 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
 
 
 def inspect_qtts_header(path: Path) -> QttsInfo:
-    """Zero-copy header + JSON metadata reader for QTTS0001 files (stdlib only)."""
+    """Zero-copy header + JSON metadata reader for QTTS0001 files (stdlib only, CRC32-verified)."""
     _assert_direct_regular_file(path)
-    st = os.lstat(path)
-    if st.st_size < 128:
-        raise ValueError(f"QTTS file too small ({st.st_size} bytes): {path}")
-    with path.open("rb") as f:
-        hdr = f.read(128)
-        magic = hdr[:8]
-        if magic != QTTS_MAGIC:
-            raise ValueError(f"Invalid QTTS magic {magic!r} (expected {QTTS_MAGIC!r}): {path}")
-        version, flags = struct.unpack_from("<II", hdr, 8)
-        model_fp = hdr[16:32].hex()
-        meta_off, meta_len = struct.unpack_from("<QQ", hdr, 32)
-        model_arch = ""
-        model_id = ""
-        if 128 <= meta_off < st.st_size and 0 < meta_len <= 16 * 1024 * 1024:
-            f.seek(meta_off)
-            meta = json.loads(f.read(meta_len).decode("utf-8"))
-            model_arch = str(meta.get("model_arch", ""))
-            model_id = str(meta.get("model_id", ""))
+    info = _read_qtts_header(path, verify_crc=True, error_cls=ValueError)
+    meta = info["metadata"]
+    flags = info["flags"]
     return QttsInfo(
         path=path,
-        size_bytes=st.st_size,
-        version=version,
+        size_bytes=info["file_size"],
+        version=info["version"],
         flags=flags,
-        model_fp=model_fp,
+        model_fp=info["model_fp_hex"],
         has_encoder=not bool(flags & QTTS_FLAG_ENCODER_STRIPPED),
-        model_arch=model_arch,
-        model_id=model_id,
+        model_arch=str(meta.get("model_arch", "")),
+        model_id=str(meta.get("model_id", "")),
     )
 
 
@@ -722,14 +678,12 @@ def _assert_non_symlink_dir(path: Path) -> None:
 
 
 def _assert_direct_regular_file(path: Path) -> None:
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise FileNotFoundError(f"File not found: {path}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"Refusing symlink file: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Expected regular file (not dir/fifo/device): {path}")
+    _fs_assert_regular_file_no_symlink(
+        path,
+        check_ancestors=False,
+        error_cls=ValueError,
+        missing_error_cls=FileNotFoundError,
+    )
 
 
 def _iter_direct_regular_files(directory: Path, *, suffix: Optional[str] = None) -> List[Path]:
@@ -2457,14 +2411,6 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
     return ok, checks, qtts_info
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _copy_file_exclusive_nofollow(src: Path, dst: Path) -> None:
     """Copy a direct regular file `src` to `dst` using `O_CREAT | O_EXCL | O_NOFOLLOW`.
 
@@ -3067,16 +3013,16 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
             if need_cap:
                 py_onnx = str(plan.python_onnx or sys.executable)
-                cap_code = (
-                    "import pathlib, sys; "
-                    f"sys.path.insert(0, {str(REPO_ROOT / 'tools' / 'qnn-locdit-export')!r}); "
-                    "import compile_htp_offline as c; "
-                    f"paths = {[str(p) for p in need_cap]!r}; "
-                    f"max_ir = {plan.max_ir_version}; "
-                    "[print(p, 'capped=', c.cap_ir_version(pathlib.Path(p), max_ir)) for p in paths]"
-                )
+                compile_script = REPO_ROOT / "tools" / "qnn-locdit-export" / "compile_htp_offline.py"
                 _run(
-                    [py_onnx, "-c", cap_code],
+                    [
+                        py_onnx,
+                        str(compile_script),
+                        "--cap-ir-only",
+                        *(str(p) for p in need_cap),
+                        "--ir-version",
+                        str(plan.max_ir_version),
+                    ],
                     env=base_env,
                     label=f"[3/6] Capping ONNX header ir_version <= {plan.max_ir_version} on staged copies",
                 )

@@ -10,7 +10,7 @@
 
 很多端侧异构框架（如把 ORT、GGML、MNN、QNN 硬揉进一个壳）之所以失控，是因为试图做**通用图编译器**或**算子级（Op-by-Op）自动切图**。
 
-Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其实已经写出了最正确的种子：[runtime/decoder.rs](../crates/voice-models/src/runtime/decoder.rs) 的 `StreamingDecoder<I>` 工厂模式。
+Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其实已经写出了最正确的种子：[decoder.rs](../crates/voice-runtime/src/decoder.rs) 的 `StreamingDecoder<I>` 工厂模式。
 
 本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**：
 
@@ -116,7 +116,7 @@ pub struct NpuCapability {
 }
 ```
 
-### 4.2 `crates/voice-models/src/runtime/subgraph.rs`：意图级 `PatchDiffusionSolver` Trait
+### 4.2 `crates/voice-runtime/src/accel/mod.rs`：意图级 `PatchDiffusionSolver` Trait
 
 **关键设计点**：
 - 上层模型仅调用整块求解意图 `solve_patches`（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
@@ -164,7 +164,7 @@ pub trait PatchDiffusionSolver: Send + Sync {
 > **为什么把 `init_noise` 放在宿主生成？**
 > 这样 CPU 与 HTP 在同一 `seed` 下输入**完全一致的初始高斯噪声**，才能在真机做严格的 **CPU vs HTP 逐样本 `SNR` & 盲听对照**（避免噪声 RNG 差异掩盖量化误差，吸取 Report 第 33 节的经验！）。
 
-### 4.3 `crates/voice-models/src/runtime/subgraph.rs`：封闭式执行档位（消灭笛卡尔组合爆炸） & 单份权重驻留
+### 4.3 `crates/voice-runtime/src/accel/mod.rs`：封闭式执行档位（消灭笛卡尔组合爆炸） & 单份权重驻留
 
 > **反组合爆炸原则（用户评审拍板）**：绝不暴露 `LM × LocDiT × Vocoder` 的任意笛卡尔积开关（大多数跨后端组合在物理上毫无意义，只会造出测不完的矩阵与维护灾难）。系统只维护极少数**经过硅片验证的封闭式命名执行档位 `ExecutionProfile`**：
 

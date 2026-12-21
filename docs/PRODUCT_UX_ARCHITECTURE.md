@@ -82,8 +82,8 @@ flowchart LR
 | **F4.1** | 系统 TTS 引导 | `systemTtsEligible` | L1 操控台上方 | 未开启时轻胶囊，开启后自动隐退 | 需绑定 `systemTtsEligible`，未来音乐模型自动隐藏 |
 | **F5.\*** | 音乐创作画布 | `modality == music` | L1 主舞台中心 | 波形 + 元数据条 + 词曲预览 | 规划态（随 ACE Flash 落地，先建插槽架构） |
 | **F6.1** | 模型管理 | 全模态 | L2 设置 → L3 页面 | 一键切换与获取模型 | 已实现（可从单音色底栏增加快捷直达） |
-| **F6.2** | NPU/CPU 徽标 | 全模态 | L1 顶栏右侧 | 常驻可信度背书 | **Bug**：Ming 未实现 `PipelineDiagnostics` 误报 CPU |
-| **F6.3** | 不服跑个分 | `supportsBenchmark` | L2 设置 / L3 模型行 | 实测 RTF 大字结论 | **Bug**：Ming 缺少 `public_self_check` 导致 100% 失败 |
+| **F6.2** | NPU/CPU 徽标 | 全模态 | L1 顶栏右侧 | 常驻可信度背书 | 已修复（PR 1 已落地 `MingPipeline::diagnostics()`） |
+| **F6.3** | 不服跑个分 | `supportsBenchmark` | L2 设置 / L3 模型行 | 实测 RTF 大字结论 | 已修复（PR 1 已落地 `public_self_check`） |
 
 ---
 
@@ -208,8 +208,8 @@ class ModelCapabilities {
 
 结合仓库协作交付规范（`acp:antigravity@b` 实现 + `astra` 正确性审查 + Lead 品味把关），按优先级拆分为 4 个独立、可验证的小 PR：
 
-1. **PR 1（P0 · Rust Bug 修复）**：`fix(ming): implement PipelineDiagnostics for MingPipeline`
-   - 补齐 `MingPipeline::diagnostics()`（`is_htp_active` + `public_self_check`），一次性修复 Ming 模型下 Benchmark / 自检失败与 NPU 徽标误报 CPU 问题，并补足 Rust 单测。
+1. **✅ PR 1（P0 · Rust Bug 修复，已合入）**：`fix(ming): implement PipelineDiagnostics for MingPipeline`
+   - 已补齐 `MingPipeline::diagnostics()`（`is_htp_active` + `public_self_check`），修复 Ming 模型下 Benchmark / 自检失败与 NPU 徽标误报 CPU 问题，并补足 Rust 单测（见 `crates/voice-ming/src/pipeline.rs`）。
 2. **PR 2（P1 · 下载三段式进度）**：`feat(models): emit staged download/verify/extract/init progress`
    - 打通 `BbpackInstaller` 解压字节回调、`ModelDownloadManager` 阶段事件（`downloading` / `verifying` / `extracting` / `initializing`）与 `ModelSelectionPage` 三段式进度页脚（含下载速率与真实字节进度）。
 3. **PR 3（P1 · 冷启动分阶段反馈）**：`feat(startup): show staged engine loading feedback on home screen`

@@ -18,16 +18,23 @@ from typing import Any, BinaryIO, Iterator
 
 import numpy as np
 
+from .header import (
+    MAX_META_BYTES,
+    MAX_PREFIX_INDEX_BYTES,
+    MAX_TENSOR_INDEX_BYTES,
+    MAX_TENSORS,
+    MAX_VOCAB_BYTES,
+    MIN_TENSOR_INDEX_ENTRY_BYTES,
+    QTTS_FLAG_ENCODER_STRIPPED,
+    QTTS_FLAG_HAS_PREFIX_KV,
+    QTTS_FLAG_VOCAB_PRUNED,
+    QTTS_HEADER_LEN,
+    QTTS_MAGIC,
+    QTTS_VERSION,
+    read_qtts_header,
+)
 from .quant import align_up
 from .vocab_prune import PrunedVocab
-
-QTTS_MAGIC = b"QTTS0001"
-QTTS_VERSION = 1
-QTTS_HEADER_LEN = 128
-
-QTTS_FLAG_ENCODER_STRIPPED = 1 << 0
-QTTS_FLAG_VOCAB_PRUNED = 1 << 1
-QTTS_FLAG_HAS_PREFIX_KV = 1 << 2
 
 
 class TensorModule(IntEnum):
@@ -272,99 +279,109 @@ def write_qtts_container(
 
 
 def inspect_qtts_container(path: Path) -> QttsReadback:
-    """Parse and verify a `.qtts` container file (header CRC32, 64B alignment, all sections)."""
-    raw = path.read_bytes()
-    if len(raw) < QTTS_HEADER_LEN:
-        raise ValueError("File smaller than 128B QTTS header")
-    (
-        magic,
-        version,
-        flags,
-        fingerprint,
-        meta_off,
-        meta_len,
-        vocab_off,
-        vocab_len,
-        pkv_off,
-        pkv_len,
-        tidx_off,
-        tidx_len,
-        tensor_count,
-        header_crc,
-    ) = struct.unpack_from("<8sII16sQQQQQQQQII", raw, 0)
-
-    if magic != QTTS_MAGIC:
-        raise ValueError(f"Invalid magic: {magic!r}")
-    if version != QTTS_VERSION:
-        raise ValueError(f"Unsupported version: {version}")
-    actual_crc = zlib.crc32(raw[:100]) & 0xFFFFFFFF
-    if actual_crc != header_crc:
-        raise ValueError(f"Header CRC32 mismatch: expected 0x{header_crc:08x}, got 0x{actual_crc:08x}")
-
-    metadata = json.loads(raw[meta_off : meta_off + meta_len].decode("utf-8"))
+    """Parse and verify a `.qtts` container file via seek/read (header CRC32, 64B alignment, all sections)."""
+    hdr = read_qtts_header(path, verify_crc=True)
+    file_size = hdr["file_size"]
+    vocab_off = hdr["vocab_offset"]
+    vocab_len = hdr["vocab_size"]
+    pkv_off = hdr["prefix_kv_offset"]
+    pkv_len = hdr["prefix_kv_size"]
+    tidx_off = hdr["index_offset"]
+    tidx_len = hdr["index_size"]
+    tensor_count = hdr["tensor_count"]
 
     vocab_count = 0
     orig_vocab_size = 0
     pruned_ids = None
-    if vocab_len >= 16:
-        vocab_count, orig_vocab_size, tok_json_len, _ = struct.unpack_from("<IIII", raw, vocab_off)
-        remap_start = vocab_off + 16
-        remap_end = remap_start + vocab_count * 4
-        pruned_ids = np.frombuffer(raw[remap_start:remap_end], dtype="<u4").copy()
-        assert remap_end + tok_json_len <= vocab_off + vocab_len
-
     prefix_kv: dict[str, dict[str, Any]] = {}
-    if pkv_len >= 8:
-        v_count, _ = struct.unpack_from("<II", raw, pkv_off)
-        pos = pkv_off + 8
-        for _ in range(v_count):
-            (vid_len,) = struct.unpack_from("<I", raw, pos)
-            pos += 4
-            vid = raw[pos : pos + vid_len].decode("utf-8")
-            pos += vid_len
-            n_layers, plen, n_kv, hdim, kv_dt, _, k_off, k_len, v_off, v_len = struct.unpack_from(
-                "<IIIIHHQQQQ", raw, pos
-            )
-            pos += 52
-            assert k_off % 64 == 0 and v_off % 64 == 0
-            prefix_kv[vid] = {
-                "num_layers": n_layers,
-                "prefix_len": plen,
-                "num_kv_heads": n_kv,
-                "head_dim": hdim,
-                "kv_dtype": QuantDType(kv_dt),
-                "k_offset": k_off,
-                "k_len": k_len,
-                "v_offset": v_off,
-                "v_len": v_len,
-            }
-
     tensors: dict[str, dict[str, Any]] = {}
-    pos = tidx_off
-    for _ in range(tensor_count):
-        (name_len,) = struct.unpack_from("<I", raw, pos)
-        pos += 4
-        name = raw[pos : pos + name_len].decode("utf-8")
-        pos += name_len
-        mod, dt, gs, ndim, d0, d1, d2, d3, d_off, d_len = struct.unpack_from(
-            "<HHHHQQQQQQ", raw, pos
-        )
-        pos += 56
-        assert d_off % 64 == 0, f"Tensor {name} offset 0x{d_off:x} not 64B aligned"
-        tensors[name] = {
-            "module": TensorModule(mod),
-            "dtype": QuantDType(dt),
-            "group_size": gs,
-            "shape": tuple([d0, d1, d2, d3][:ndim]),
-            "data_offset": d_off,
-            "data_len": d_len,
-        }
+
+    with path.open("rb") as f:
+        if vocab_len >= 16:
+            if vocab_len > MAX_VOCAB_BYTES or vocab_off < QTTS_HEADER_LEN or vocab_off + vocab_len > file_size:
+                raise ValueError(f"Invalid vocab section bounds in {path}")
+            f.seek(vocab_off)
+            vocab_hdr = f.read(16)
+            if len(vocab_hdr) != 16:
+                raise ValueError(f"Truncated vocab header in {path}")
+            vocab_count, orig_vocab_size, tok_json_len, _ = struct.unpack("<IIII", vocab_hdr)
+            remap_bytes_len = vocab_count * 4
+            if 16 + remap_bytes_len + tok_json_len > vocab_len:
+                raise ValueError(f"Vocab section exceeds declared size in {path}")
+            remap_raw = f.read(remap_bytes_len)
+            if len(remap_raw) != remap_bytes_len:
+                raise ValueError(f"Truncated vocab remap table in {path}")
+            pruned_ids = np.frombuffer(remap_raw, dtype="<u4").copy()
+
+        if pkv_len >= 8:
+            if pkv_len > MAX_PREFIX_INDEX_BYTES or pkv_off < QTTS_HEADER_LEN or pkv_off + pkv_len > file_size:
+                raise ValueError(f"Invalid prefix_kv index bounds in {path}")
+            f.seek(pkv_off)
+            pkv_raw = f.read(pkv_len)
+            if len(pkv_raw) != pkv_len:
+                raise ValueError(f"Truncated prefix_kv index in {path}")
+            v_count, _ = struct.unpack_from("<II", pkv_raw, 0)
+            pos = 8
+            for _ in range(v_count):
+                (vid_len,) = struct.unpack_from("<I", pkv_raw, pos)
+                pos += 4
+                vid = pkv_raw[pos : pos + vid_len].decode("utf-8")
+                pos += vid_len
+                n_layers, plen, n_kv, hdim, kv_dt, _, k_off, k_len, v_off, v_len = struct.unpack_from(
+                    "<IIIIHHQQQQ", pkv_raw, pos
+                )
+                pos += 52
+                assert k_off % 64 == 0 and v_off % 64 == 0
+                prefix_kv[vid] = {
+                    "num_layers": n_layers,
+                    "prefix_len": plen,
+                    "num_kv_heads": n_kv,
+                    "head_dim": hdim,
+                    "kv_dtype": QuantDType(kv_dt),
+                    "k_offset": k_off,
+                    "k_len": k_len,
+                    "v_offset": v_off,
+                    "v_len": v_len,
+                }
+
+        if tensor_count > 0 or tidx_len > 0:
+            if (
+                tidx_len > MAX_TENSOR_INDEX_BYTES
+                or tensor_count > MAX_TENSORS
+                or tensor_count > tidx_len // MIN_TENSOR_INDEX_ENTRY_BYTES
+                or tidx_off < QTTS_HEADER_LEN
+                or tidx_off + tidx_len > file_size
+            ):
+                raise ValueError(f"Invalid tensor index bounds in {path}")
+            f.seek(tidx_off)
+            tidx_raw = f.read(tidx_len)
+            if len(tidx_raw) != tidx_len:
+                raise ValueError(f"Truncated tensor index in {path}")
+            pos = 0
+            for _ in range(tensor_count):
+                (name_len,) = struct.unpack_from("<I", tidx_raw, pos)
+                pos += 4
+                name = tidx_raw[pos : pos + name_len].decode("utf-8")
+                pos += name_len
+                mod, dt, gs, ndim, d0, d1, d2, d3, d_off, d_len = struct.unpack_from(
+                    "<HHHHQQQQQQ", tidx_raw, pos
+                )
+                pos += 56
+                assert d_off % 64 == 0, f"Tensor {name} offset 0x{d_off:x} not 64B aligned"
+                tensors[name] = {
+                    "module": TensorModule(mod),
+                    "dtype": QuantDType(dt),
+                    "group_size": gs,
+                    "shape": tuple([d0, d1, d2, d3][:ndim]),
+                    "data_offset": d_off,
+                    "data_len": d_len,
+                }
 
     return QttsReadback(
-        version=version,
-        flags=flags,
-        model_fingerprint=fingerprint,
-        metadata=metadata,
+        version=hdr["version"],
+        flags=hdr["flags"],
+        model_fingerprint=hdr["model_fp"],
+        metadata=hdr["metadata"],
         vocab_count=vocab_count,
         orig_vocab_size=orig_vocab_size,
         pruned_to_orig_ids=pruned_ids,
