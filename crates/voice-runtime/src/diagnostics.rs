@@ -49,3 +49,34 @@ pub fn log(make: impl FnOnce() -> String) {
         }
     }
 }
+
+/// Emit a single stage timing summary line with a sanitized machine-readable backend label.
+pub fn log_stage(
+    stage: &str,
+    backend: &str,
+    calls: u64,
+    total: std::time::Duration,
+    max: std::time::Duration,
+) {
+    if calls == 0 {
+        return;
+    }
+    // Only allow a short machine label, never arbitrary plugin-supplied log content.
+    let label = if !backend.is_empty()
+        && backend.len() <= 32
+        && backend
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        backend
+    } else {
+        "custom"
+    };
+    log(|| {
+        format!(
+            "stage={stage} backend={label} calls={calls} total_us={} max_us={}",
+            total.as_micros(),
+            max.as_micros()
+        )
+    });
+}

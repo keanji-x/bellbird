@@ -8,12 +8,12 @@ use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
-use voice_runtime::profile::{Stage, StageTimer};
 use voice_runtime::thermal;
 
 use crate::accel::PatchSolveInput;
 use crate::backbone::MiniCpmScratch;
 use crate::local_modules::{LocDiTBuffers, RngState};
+use crate::profile::{Stage, StageTimer};
 
 use super::{
     effective_patch_diffusion_steps, PrefilledSentence, VoxCpm15Engine, VoxCpmGenerateConfig,

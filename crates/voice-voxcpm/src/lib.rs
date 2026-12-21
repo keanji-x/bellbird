@@ -20,6 +20,7 @@ mod backbone;
 mod engine;
 mod local_modules;
 mod pipeline;
+mod profile;
 mod scheduler;
 mod shared_cache;
 #[cfg(test)]

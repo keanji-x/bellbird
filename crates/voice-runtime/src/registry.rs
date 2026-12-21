@@ -393,32 +393,6 @@ impl EngineRuntime {
         self.load_with_factory(&factory, &req, None)
     }
 
-    /// Open a `.qtts` [`WeightPackage`], dispatch by `package.arch_str()` to a registered
-    /// factory (outside `slots`/`scheduler` locks), and mark the resulting handle as
-    /// service-owned (unloadable only via [`Self::unload_protected`] or
-    /// [`Self::unload_protected_take`]).
-    pub fn load_package_protected(
-        &self,
-        source: &ModelSource,
-        cache_dir: &Path,
-        config: ModelLoadConfig,
-    ) -> Result<ProtectedHandle, TtsError> {
-        let package = Arc::new(WeightPackage::open(source)?);
-        let arch = package.arch_str().to_owned();
-        let factory = self.find_factory(&arch)?;
-        let req = ModelLoadRequest {
-            source,
-            package: Some(package),
-            cache_dir,
-            device: &self.device,
-            thermal: Arc::clone(&self.thermal),
-            config,
-        };
-        let cap = alloc_protected_cap();
-        self.load_with_factory(&factory, &req, Some(cap))
-            .map(|handle| ProtectedHandle { handle, cap })
-    }
-
     /// Dispatch directly to a registered factory matching `arch` without opening a `.qtts` file.
     pub fn load_with_arch(
         &self,
@@ -437,30 +411,6 @@ impl EngineRuntime {
             config,
         };
         self.load_with_factory(&factory, &req, None)
-    }
-
-    /// Dispatch to a registered factory matching `arch` and mark the resulting handle as
-    /// service-owned (unloadable only via [`Self::unload_protected`] or
-    /// [`Self::unload_protected_take`]).
-    pub fn load_with_arch_protected(
-        &self,
-        arch: &str,
-        source: &ModelSource,
-        cache_dir: &Path,
-        config: ModelLoadConfig,
-    ) -> Result<ProtectedHandle, TtsError> {
-        let factory = self.find_factory(arch)?;
-        let req = ModelLoadRequest {
-            source,
-            package: None,
-            cache_dir,
-            device: &self.device,
-            thermal: Arc::clone(&self.thermal),
-            config,
-        };
-        let cap = alloc_protected_cap();
-        self.load_with_factory(&factory, &req, Some(cap))
-            .map(|handle| ProtectedHandle { handle, cap })
     }
 
     /// Dispatch to a registered factory matching `arch`, run `prepare` on the constructed model
@@ -489,18 +439,6 @@ impl EngineRuntime {
         let cap = alloc_protected_cap();
         self.load_with_factory_then(&factory, &req, Some(cap), prepare)
             .map(|(handle, prepared)| (ProtectedHandle { handle, cap }, prepared))
-    }
-
-    /// Construct and register a service-owned model via an explicit `factory`, enforcing the
-    /// exact same pre-load exclusive NPU admission rule as [`Self::load_package`].
-    pub fn load_with_factory_protected(
-        &self,
-        factory: &Arc<dyn ModelFactory>,
-        req: &ModelLoadRequest<'_>,
-    ) -> Result<ProtectedHandle, TtsError> {
-        let cap = alloc_protected_cap();
-        self.load_with_factory(factory, req, Some(cap))
-            .map(|handle| ProtectedHandle { handle, cap })
     }
 
     /// Construct a model via an explicit `factory`, run `prepare` BEFORE inserting it into the

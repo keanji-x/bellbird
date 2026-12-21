@@ -7,7 +7,7 @@ use voice_models::{
     audio_boundary::{AudioBoundaryAssembler, NoopBoundaryObserver},
     factory::{OutputMode, TtsFactory},
     text_frontend::{split_with_ranges_budget, ChunkBudget},
-    PipelineDiagnostics, VoicePipeline,
+    PipelineDiagnostics, PipelineExecutionInfo, VoicePipeline,
 };
 use std::{
     any::Any,
@@ -368,6 +368,26 @@ impl VoicePipeline for MingPipeline {
 impl PipelineDiagnostics for MingPipeline {
     fn is_htp_active(&self) -> bool {
         is_htp_active_for_state(self.residency(), self.is_healthy())
+    }
+
+    fn execution_info(&self) -> Option<PipelineExecutionInfo> {
+        if !self.is_htp_active() {
+            return Some(PipelineExecutionInfo {
+                execution_profile: "CpuOnly".into(),
+                loc_dit_backend: "cpu".into(),
+            });
+        }
+        let target = self.backend.target();
+        let tag = target.as_str();
+        let backend_label = if let Some(sub) = tag.strip_prefix("qnn:") {
+            format!("qnn-htp-{sub}")
+        } else {
+            tag.replace(':', "-")
+        };
+        Some(PipelineExecutionInfo {
+            execution_profile: format!("HybridAccel({tag})"),
+            loc_dit_backend: backend_label,
+        })
     }
 
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {

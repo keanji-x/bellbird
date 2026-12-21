@@ -17,11 +17,11 @@ use super::super::{
     VOCODER_JOB_QUEUE_CAPACITY,
 };
 use super::super::audio_vae::AudioVaeStage;
+use crate::profile::Stage;
 use super::{snapshot_voice_prompt, VoxCpm15Pipeline};
 use voice_runtime::accel::PerfHint;
 use voice_runtime::decoder::DecoderSession;
 use voice_runtime::diagnostics;
-use voice_runtime::profile::Stage;
 use voice_runtime::stream::WorkerPermit;
 use voice_runtime::thermal;
 use voice_models::text_frontend::split_batch_segments;
@@ -308,7 +308,7 @@ impl VoxCpm15Pipeline {
                             factory,
                             || Box::new(AudioVaeStage::new(audio_vae)),
                             audio_vae.hop_length,
-                            Stage::AudioVae,
+                            Stage::AudioVae.key(),
                         )?;
                         let mut resampler =
                             StreamingResampler::new(native_sr, output_hz);

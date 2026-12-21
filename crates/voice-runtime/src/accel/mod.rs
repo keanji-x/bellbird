@@ -243,9 +243,6 @@ pub struct AccelOffloadConfig {
     pub initial_perf_hint: PerfHint,
 }
 
-/// Backward-compatible alias for [`AccelOffloadConfig`].
-pub type HtpOffloadConfig = AccelOffloadConfig;
-
 impl Default for AccelOffloadConfig {
     fn default() -> Self {
         Self {

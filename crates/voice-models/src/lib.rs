@@ -15,6 +15,9 @@ pub mod voice_store;
 /// Fixed public self-check phrase shared by model diagnostics (never accepts user text).
 pub const PUBLIC_SELF_CHECK_TEXT: &str = "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。";
 
+/// Default pause inserted between consecutive synthesized sentences (milliseconds).
+pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -204,10 +207,24 @@ pub trait BatchSynthesisPipeline: Send + Sync {
     ) -> Result<Box<dyn BatchPcmStream>, TtsError>;
 }
 
+/// Active execution profile and acoustic backend metadata for diagnostics and Level-1 NPU checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineExecutionInfo {
+    /// Active execution profile (e.g. `CpuOnly`, `HybridAccel(qnn:v79)`, `FullAccel(qnn:v79)`).
+    pub execution_profile: String,
+    /// Active acoustic/local-diffusion backend label (e.g. `cpu-kleidiai`, `qnn-htp-v79`).
+    pub loc_dit_backend: String,
+}
+
 /// Optional capability for accelerator status reporting and public self-check synthesis.
 pub trait PipelineDiagnostics: Send + Sync {
     /// Whether this pipeline currently has an active, non-poisoned HTP accelerator backend.
     fn is_htp_active(&self) -> bool;
+
+    /// Active execution profile and backend identifier for CLI / Level-1 NPU verification.
+    fn execution_info(&self) -> Option<PipelineExecutionInfo> {
+        None
+    }
 
     /// Opt-in only. No request or voice argument can reach the public sample.
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError>;

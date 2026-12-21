@@ -40,6 +40,7 @@ use super::{
     prompt_cache_key, VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig,
     VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
 };
+use crate::profile::{Stage, StageTimer};
 use voice_runtime::accel::{
     parse_android_staged_manifest, AccelOffloadConfig, AccelPolicy, PerfHint,
 };
@@ -47,14 +48,11 @@ use voice_runtime::decoder::{DecoderFactory, DecoderSession};
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{self, enter, Phase};
 use voice_runtime::package::QttsContainer;
-use voice_runtime::profile::{Stage, StageTimer};
 use voice_runtime::stream::{
     StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY,
 };
 use voice_runtime::thermal;
-use voice_runtime::{
-    ModelLoadConfig, ResidencyState, VocoderPrecision, INTER_SENTENCE_PAUSE_MS,
-};
+use voice_runtime::{ModelLoadConfig, ResidencyState, VocoderPrecision};
 use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
 use voice_models::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget};
 use voice_models::voice_store::{
@@ -62,7 +60,7 @@ use voice_models::voice_store::{
     sanitize_voice_display_name, save_builtin_anchor_wav_atomic, AnchorOrigin, AnchorTranscript,
     StoredVoiceMeta, VoiceAnchor, ANCHOR_SCHEMA_VERSION, ANCHOR_WAV_EXTENSION,
 };
-use voice_models::PcmStream;
+use voice_models::{PcmStream, INTER_SENTENCE_PAUSE_MS};
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
 #[derive(Debug, Clone)]
@@ -982,7 +980,7 @@ impl VoxCpm15Pipeline {
                             factory,
                             || Box::new(AudioVaeStage::new(audio_vae)),
                             audio_vae.hop_length,
-                            Stage::AudioVae,
+                            Stage::AudioVae.key(),
                         )?;
                         struct StageObserver {
                             resample: StageTimer,

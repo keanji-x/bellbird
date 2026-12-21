@@ -163,6 +163,10 @@ pub const QTTS_FLAG_ENCODER_STRIPPED: u32 = 1 << 0;
 pub const QTTS_FLAG_VOCAB_PRUNED: u32 = 1 << 1;
 pub const QTTS_FLAG_HAS_PREFIX_KV: u32 = 1 << 2;
 
+/// Canonical `.qtts` tensor module tag.
+///
+/// Discriminants `0..=3` are historical `.qtts` v1 wire tags preserved for binary container
+/// compatibility with existing model packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum TensorModule {
@@ -237,7 +241,7 @@ impl std::fmt::Display for ModelArch {
 }
 
 fn default_model_arch() -> String {
-    "qwen3_tts".to_owned()
+    String::new()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -269,6 +273,13 @@ impl QttsMetadata {
     /// Detect the typed model architecture family (`voxcpm15`, `prosody_lm`, or unknown/retired).
     pub fn arch(&self) -> ModelArch {
         ModelArch::from_arch_str(&self.model_arch)
+    }
+
+    /// Whether this container uses the self-describing tensor-index layout (no pre-baked
+    /// section-3 `prefix_kv`, strictly increasing pruned vocab remap, and streaming numeric
+    /// finiteness checks on tensor payloads).
+    pub fn is_self_describing_index_only(&self) -> bool {
+        self.arch() == ModelArch::ProsodyLm
     }
 }
 
@@ -953,13 +964,15 @@ impl WeightPackage {
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
         sha.update(&meta_bytes);
         drop(meta_bytes);
-        let is_prosody = metadata.arch() == ModelArch::ProsodyLm;
+        let self_describing = metadata.is_self_describing_index_only();
 
-        // ProsodyLm v1 does not use pre-baked section 3 prefix_kv; reject unexpected payloads cleanly.
-        if is_prosody && prefix_len > 0 {
-            return Err(TtsError::InvalidModel(
-                "prosody_lm v1 does not support section 3 prefix_kv payloads".into(),
-            ));
+        // Self-describing index-only models do not use pre-baked section 3 prefix_kv; reject
+        // unexpected payloads cleanly.
+        if self_describing && prefix_len > 0 {
+            return Err(TtsError::InvalidModel(format!(
+                "{} v1 does not support section 3 prefix_kv payloads",
+                metadata.arch_str()
+            )));
         }
 
         // 2. Vocab section (validate structure, zero trailing bytes, identity remap for prosody_lm)
@@ -983,10 +996,11 @@ impl WeightPackage {
                 .checked_mul(4)
                 .ok_or_else(size_error)?;
             let remap_slice = take(&mut vslice, remap_bytes, "vocab remap")?;
-            if is_prosody {
+            if self_describing {
                 if vocab_count == 0 || vocab_count > orig_vocab_size {
                     return Err(TtsError::InvalidModel(format!(
-                        "prosody_lm invalid vocab bounds (vocab_count={vocab_count}, orig={orig_vocab_size})"
+                        "{} invalid vocab bounds (vocab_count={vocab_count}, orig={orig_vocab_size})",
+                        metadata.arch_str()
                     )));
                 }
                 let mut prev: Option<u32> = None;
@@ -994,13 +1008,15 @@ impl WeightPackage {
                     let mapped = u32::from_le_bytes(chunk);
                     if mapped >= orig_vocab_size {
                         return Err(TtsError::InvalidModel(format!(
-                            "prosody_lm vocab remap out of range (index {i} -> {mapped} >= {orig_vocab_size})"
+                            "{} vocab remap out of range (index {i} -> {mapped} >= {orig_vocab_size})",
+                            metadata.arch_str()
                         )));
                     }
                     if let Some(p) = prev {
                         if mapped <= p {
                             return Err(TtsError::InvalidModel(format!(
-                                "prosody_lm vocab remap must be strictly increasing (index {i}: {mapped} <= {p})"
+                                "{} vocab remap must be strictly increasing (index {i}: {mapped} <= {p})",
+                                metadata.arch_str()
                             )));
                         }
                     }
@@ -1116,7 +1132,7 @@ impl WeightPackage {
                 data_len: checked_size(d_len)?,
             };
             tensor.validate_layout()?;
-            let check = if is_prosody {
+            let check = if self_describing {
                 match tensor.dtype {
                     QuantDType::F32 => PayloadCheck::F32Finite,
                     QuantDType::F16 => PayloadCheck::F16Finite,
@@ -1662,8 +1678,23 @@ mod tests {
     }
 
     #[test]
-    fn metadata_retired_qwen3_tts_maps_to_unknown() {
+    fn metadata_omitted_and_retired_qwen3_tts_map_to_unknown() {
+        let omitted_arch_json = r#"{
+            "model_id": "legacy-without-arch",
+            "preset": "legacy",
+            "sample_rate": 24000,
+            "frame_rate_hz": 12.5,
+            "num_codebooks": 16
+        }"#;
+        let omitted: QttsMetadata =
+            serde_json::from_str(omitted_arch_json).expect("parse omitted arch meta");
+        assert_eq!(omitted.model_arch, "");
+        assert_eq!(omitted.arch(), ModelArch::Unknown(String::new()));
+        assert!(!omitted.is_self_describing_index_only());
+        assert!(omitted.model_config.is_null());
+
         let legacy_json = r#"{
+            "model_arch": "qwen3_tts",
             "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
             "preset": "qwen3-tts-12hz-1.7b",
             "sample_rate": 24000,
@@ -1785,9 +1816,10 @@ mod tests {
     #[test]
     fn weight_package_open_arch_str_and_nn_loaders() {
         let model = parse(&fixture()).unwrap();
-        // Default arch_str is open string even when not a built-in ModelArch variant.
-        assert_eq!(model.arch_str(), "qwen3_tts");
-        assert_eq!(model.metadata.arch_str(), "qwen3_tts");
+        // Omitted model_arch defaults to empty string (never pretends to be retired Qwen3-TTS).
+        assert_eq!(model.arch_str(), "");
+        assert_eq!(model.metadata.arch_str(), "");
+        assert_eq!(model.arch(), ModelArch::Unknown(String::new()));
 
         // Open custom model arch string round-trips through metadata.
         let ming_meta: QttsMetadata = serde_json::from_str(

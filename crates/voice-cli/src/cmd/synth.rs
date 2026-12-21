@@ -1,23 +1,89 @@
-//! `voice-cli synth` subcommand: single-utterance end-to-end VoxCPM synthesis.
+//! `voice-cli synth` subcommand: single-utterance end-to-end TTS synthesis.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use voice_contract::{CancelToken, ModelSource};
+use voice_contract::{CancelToken, ModelSource, SynthesisRequest, ThermalLevel};
 use voice_dsp::SonicTimeScaler;
+use voice_engine::OutputMode;
 use voice_hal::DeviceProfile;
 use voice_runtime::accel::{AccelPolicy, PerfHint};
 use voice_runtime::package::{ModelArch, QttsContainer};
-use voice_runtime::VocoderPrecision;
+use voice_runtime::{ModelLoadConfig, VocoderPrecision};
 use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;
 use voice_voxcpm::{VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache};
 
+use super::{parse_optional_u64_flag, read_stream_to_f32};
 use crate::sys_metrics::read_peak_rss_mb;
 use crate::wav::{compute_pcm_quality, write_wav_pcm16_mono};
 use crate::{
     has_flag, parse_accel_offload_config, parse_optional_usize_flag, parse_string_flag,
     parse_usize_flag, parse_vocoder_precision_flag, print_profile, reject_prosody_lm_for_tts_cli,
 };
+
+struct UnifiedSynthSummary<'a> {
+    pipeline_name: &'a str,
+    isa_tier: voice_hal::IsaTier,
+    execution_profile: &'a str,
+    loc_dit_backend: &'a str,
+    voice_id: &'a str,
+    rate: f32,
+    out_path: &'a str,
+    samples: usize,
+    sample_rate: u32,
+    non_finite: usize,
+    peak: f32,
+    bind_ms: f64,
+    ttfa_ms: f64,
+    wall_ms: f64,
+    audio_sec: f64,
+    rtf: f64,
+    peak_rss_mb: f64,
+    rms_db: f64,
+}
+
+fn format_unified_synth_summary(s: &UnifiedSynthSummary<'_>) -> String {
+    format!(
+        "\nE2E Synthesis Complete [pipeline={} isa={:?} execution_profile={} loc_dit_backend={} voice={} rate={:.2}x] -> {}\n  \
+         samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+         bind_ms={:.2} | ttfa_ms={:.2} | wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+        s.pipeline_name,
+        s.isa_tier,
+        s.execution_profile,
+        s.loc_dit_backend,
+        s.voice_id,
+        s.rate,
+        s.out_path,
+        s.samples,
+        s.sample_rate,
+        s.non_finite,
+        s.peak,
+        s.bind_ms,
+        s.ttfa_ms,
+        s.wall_ms,
+        s.audio_sec,
+        s.rtf,
+        s.peak_rss_mb,
+        s.rms_db,
+    )
+}
+
+fn uses_voxcpm_offline_flags(args: &[String]) -> bool {
+    const VOXCPM_OFFLINE_FLAGS: &[&str] = &[
+        "--ref-wav",
+        "--benchmark-batches",
+        "--dump-patches",
+        "--timesteps",
+        "--cfg",
+        "--temperature",
+        "--max-patches",
+        "--no-retry",
+        "--threads",
+        "--vocoder-threads",
+    ];
+    args.iter()
+        .any(|arg| VOXCPM_OFFLINE_FLAGS.contains(&arg.as_str()))
+}
 
 pub(crate) fn run_synth(args: &[String]) {
     let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
@@ -36,9 +102,11 @@ pub(crate) fn run_synth(args: &[String]) {
     let out_wav = parse_string_flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/voxcpm_synth.wav"));
-    let seed = parse_string_flag(args, "--seed")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(42);
+    let explicit_seed = parse_optional_u64_flag(args, "--seed").unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let seed = explicit_seed.unwrap_or(42);
     let ar_b1_threads_override = parse_optional_usize_flag(args, "--threads");
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
     let accel_cfg = parse_accel_offload_config(args, AccelPolicy::Auto, PerfHint::Sustained, None)
@@ -52,15 +120,99 @@ pub(crate) fn run_synth(args: &[String]) {
     let profile = DeviceProfile::probe();
     print_profile(&profile);
 
+    let source = ModelSource::FilePath(qtts_path.clone());
+    if !uses_voxcpm_offline_flags(args) && explicit_seed.is_none() {
+        let load_cfg = ModelLoadConfig {
+            vocoder_precision,
+            accel: accel_cfg,
+        };
+        let t_bind = Instant::now();
+        let pipeline =
+            voice_engine::open_tts_pipeline(&source, &repack_dir, OutputMode::Native, load_cfg)
+                .unwrap_or_else(|e| {
+                    eprintln!("Failed to initialize TTS pipeline: {e}");
+                    std::process::exit(2);
+                });
+        let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
+        let voices = pipeline.list_voices();
+        let voice_id = parse_string_flag(args, "--speaker")
+            .or_else(|| parse_string_flag(args, "--voice"))
+            .unwrap_or_else(|| {
+                voices
+                    .first()
+                    .map(|v| v.voice_id.clone())
+                    .unwrap_or_default()
+            });
+        let native_sr = pipeline.output_sample_rate();
+        let t_req = Instant::now();
+        let mut stream = pipeline
+            .synthesize_stream(
+                SynthesisRequest {
+                    text,
+                    voice_id: voice_id.clone(),
+                    speech_rate: rate,
+                },
+                CancelToken::new(),
+                ThermalLevel::None,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Synthesis failed: {e}");
+                std::process::exit(1);
+            });
+        let (pcm_f32, ttfa_ms) =
+            read_stream_to_f32(&mut *stream, native_sr, t_req).unwrap_or_else(|e| {
+                eprintln!("Stream read failed: {e}");
+                std::process::exit(1);
+            });
+        let wall_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+        let audio_sec = pcm_f32.len() as f64 / native_sr.max(1) as f64;
+        let rtf = (wall_ms / 1000.0) / audio_sec.max(1e-6);
+        let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+        let peak_rss_mb = read_peak_rss_mb();
+        write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).unwrap_or_else(|e| {
+            eprintln!("Failed to write WAV {}: {e}", out_wav.display());
+            std::process::exit(1);
+        });
+        let exec_info = pipeline.diagnostics().and_then(|d| d.execution_info());
+        let (exec_profile, loc_dit_backend) = match exec_info.as_ref() {
+            Some(info) => (info.execution_profile.as_str(), info.loc_dit_backend.as_str()),
+            None => ("CpuOnly", "cpu"),
+        };
+        let out_display = out_wav.display().to_string();
+        println!(
+            "{}",
+            format_unified_synth_summary(&UnifiedSynthSummary {
+                pipeline_name: pipeline.pipeline_name(),
+                isa_tier: profile.isa_tier,
+                execution_profile: exec_profile,
+                loc_dit_backend,
+                voice_id: &voice_id,
+                rate,
+                out_path: &out_display,
+                samples: pcm_f32.len(),
+                sample_rate: native_sr,
+                non_finite,
+                peak,
+                bind_ms,
+                ttfa_ms: ttfa_ms.unwrap_or(0.0),
+                wall_ms,
+                audio_sec,
+                rtf,
+                peak_rss_mb,
+                rms_db,
+            })
+        );
+        return;
+    }
+
     let t_open = Instant::now();
-    let container =
-        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let container = QttsContainer::open(&source).expect("open .qtts");
     reject_prosody_lm_for_tts_cli(&container, "synth");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     if container.arch() != ModelArch::VoxCpm15 {
         eprintln!(
-            "Unsupported .qtts model architecture for synth: {}",
+            "VoxCPM offline/--seed flags are only supported for voxcpm models (got {})",
             container.arch()
         );
         std::process::exit(2);
@@ -188,4 +340,54 @@ pub(crate) fn run_synth(args: &[String]) {
         peak_rss_mb,
         rms_db,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voice_hal::IsaTier;
+
+    #[test]
+    fn unified_synth_summary_emits_strict_npu_verifier_fields() {
+        for (exec_profile, backend) in [
+            ("CpuOnly", "cpu-kleidiai"),
+            ("HybridAccel(qnn:v79)", "qnn-htp-v79"),
+        ] {
+            let line = format_unified_synth_summary(&UnifiedSynthSummary {
+                pipeline_name: "voxcpm2-48khz-kleidiai",
+                isa_tier: IsaTier::ArmI8mm,
+                execution_profile: exec_profile,
+                loc_dit_backend: backend,
+                voice_id: "zh_narrator_calm",
+                rate: 1.0,
+                out_path: "/tmp/out.wav",
+                samples: 48000,
+                sample_rate: 48000,
+                non_finite: 0,
+                peak: 0.5,
+                bind_ms: 120.0,
+                ttfa_ms: 80.5,
+                wall_ms: 400.0,
+                audio_sec: 1.0,
+                rtf: 0.4,
+                peak_rss_mb: 720.0,
+                rms_db: -18.0,
+            });
+            assert_eq!(
+                line.matches("execution_profile=").count(),
+                1,
+                "expected single execution_profile in: {line}"
+            );
+            assert!(line.contains(&format!(" execution_profile={exec_profile} ")));
+            assert_eq!(
+                line.matches("loc_dit_backend=").count(),
+                1,
+                "expected single loc_dit_backend in: {line}"
+            );
+            assert!(line.contains(&format!(" loc_dit_backend={backend} ")));
+            for req in ["ttfa_ms=80.50", "rtf=0.4000", "peak_rss_mb=720.0"] {
+                assert!(line.contains(req), "missing {req} in: {line}");
+            }
+        }
+    }
 }

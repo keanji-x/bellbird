@@ -1,28 +1,40 @@
 //! Lightweight diagnostic subcommands: `smoke`, `inspect-qtts`, and `probe-device`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use voice_contract::{
-    CancelToken, ModelSource, SynthesisRequest, AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+    CancelToken, ModelSource, SynthesisRequest, ThermalLevel, AUDIO_BYTES_PER_SAMPLE,
+    AUDIO_SAMPLE_RATE,
 };
-use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
+use voice_engine::TtsRegistration;
 use voice_hal::DeviceProfile;
+use voice_models::mock::MockModelFactory;
 use voice_runtime::package::QttsContainer;
+use voice_runtime::{EngineRuntime, ModelLoadConfig};
 
 use crate::print_profile;
 
 pub(crate) fn run_smoke() {
-    init_engine(
-        ModelSource::FilePath("mock.qtts".into()),
-        "/tmp/voice_cache".into(),
-    )
-    .expect("engine init");
+    let profile = DeviceProfile::probe();
+    let rt = EngineRuntime::new(profile.clone());
+    let entry = TtsRegistration::new(MockModelFactory);
+    rt.register_factory(Arc::clone(entry.factory()));
+    let handle = rt
+        .load_with_arch(
+            "mock",
+            &ModelSource::FilePath("mock.qtts".into()),
+            Path::new("/tmp/voice_cache"),
+            ModelLoadConfig::default(),
+        )
+        .expect("load mock pipeline");
+    let model = rt.get_model(handle).expect("get mock model");
+    let pipeline = entry.pipeline(&model).expect("extract mock pipeline");
 
-    let profile = device_profile().expect("device profile");
     print_profile(&profile);
 
-    let voices = list_voices();
+    let voices = pipeline.list_voices();
     println!("Available voices ({}):", voices.len());
     for v in &voices {
         println!("  - {} [{}] {}", v.voice_id, v.language_tag, v.display_name);
@@ -30,20 +42,22 @@ pub(crate) fn run_smoke() {
 
     let sample_text = &voices[0].preview_text;
     let t0 = Instant::now();
-    let mut stream = synthesize_stream(
-        SynthesisRequest {
-            text: sample_text.clone(),
-            voice_id: voices[0].voice_id.clone(),
-            speech_rate: 1.0,
-        },
-        CancelToken::new(),
-    )
-    .expect("open stream");
+    let mut stream = pipeline
+        .synthesize_stream(
+            SynthesisRequest {
+                text: sample_text.clone(),
+                voice_id: voices[0].voice_id.clone(),
+                speech_rate: 1.0,
+            },
+            CancelToken::new(),
+            ThermalLevel::None,
+        )
+        .expect("open stream");
 
     let mut buf = vec![0u8; 9600];
     let mut total_bytes = 0usize;
     let mut ttfa_ms = None;
-    while let Some(meta) = read_pcm_into(&mut stream, &mut buf).expect("read pcm") {
+    while let Some(meta) = stream.read_pcm_into(&mut buf).expect("read pcm") {
         if ttfa_ms.is_none() {
             ttfa_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
