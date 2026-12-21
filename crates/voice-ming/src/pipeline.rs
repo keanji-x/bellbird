@@ -326,6 +326,7 @@ impl VoicePipeline for MingPipeline {
                         let active_hint = if eco { PerfHint::Eco } else { base_hint };
                         wave_frag.reset();
                         wave_frag.set_perf_hint(active_hint);
+                        wave_frag.set_early_first_window(piece_idx == 0);
                         let mut emit_bytes =
                             |bytes: Vec<u8>| tx.send(StreamItem::PcmBytes(bytes), &token);
                         let mut emit_pcm = |samples_44k: &[f32]| -> Result<(), TtsError> {

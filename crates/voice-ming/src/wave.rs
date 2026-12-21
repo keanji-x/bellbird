@@ -1,12 +1,25 @@
 use super::*;
 use voice_hal::ClusterThreadPool;
 use voice_dsp::{InverseStft, StreamingIstft};
-use voice_runtime::{StreamingDecoder, WeightPackage};
+use voice_runtime::{SlidingWindow, SlidingWindowSchedule, StreamingDecoder, WeightPackage};
 
 const HOPS: usize = 160;
 const BINS: usize = 3530;
 const WINDOW_FRAMES: usize = 40;
 const CONTEXT_FRAMES: usize = 24;
+const LOOKAHEAD_FRAMES: usize = 1;
+const COLD_START_FIRST_EMIT_FRAMES: usize = 10;
+
+const STEADY_SCHEDULE: SlidingWindowSchedule =
+    match SlidingWindowSchedule::full_window(WINDOW_FRAMES, CONTEXT_FRAMES, LOOKAHEAD_FRAMES) {
+        Some(s) => s,
+        None => panic!("invalid steady Ming wave schedule"),
+    };
+const COLD_START_SCHEDULE: SlidingWindowSchedule =
+    match STEADY_SCHEDULE.with_first_emit(COLD_START_FIRST_EMIT_FRAMES) {
+        Some(s) => s,
+        None => panic!("invalid cold-start Ming wave schedule"),
+    };
 
 /// Batch-size-invariant 4-lane unrolled f32 dot product over 64-element latent vectors so
 /// streaming `fc1` projection produces bit-exact features regardless of chunk size or ISA.
@@ -67,12 +80,15 @@ impl Wave {
 
 /// Incremental sliding-window acoustic fragment decoder with 24-frame overlap context.
 ///
-/// Full 40-frame AudioVAE windows fire as soon as 1 lookahead frame is available
-/// (`latents.len() >= start + 41`), emitting finalized ISTFT PCM with zero extra NPU
-/// window calls and bit-exact equivalence to whole-fragment decoding.
+/// Uses a shared [`SlidingWindowSchedule`] to fire either full 40-frame steady windows
+/// (`latents.len() >= start + 41`) or an early 10-frame cold-start first window
+/// (`latents.len() >= 11`, then capped at the 16-frame steady stride; up to 2 extra windows
+/// on the cold-start chunk), preserving exact causal overlap-add equivalence for strictly
+/// causal wave stages.
 pub(super) struct Fragment {
     wave: Arc<Wave>,
     params: AccelRunParams,
+    schedule: SlidingWindowSchedule,
     latents: Vec<Latent>,
     features: Vec<[f32; 896]>,
     done: usize,
@@ -87,6 +103,7 @@ impl Fragment {
         Self {
             wave,
             params: AccelRunParams::new(1, hint.to_abi()),
+            schedule: STEADY_SCHEDULE,
             latents: Vec::new(),
             features: Vec::new(),
             done: 0,
@@ -99,6 +116,14 @@ impl Fragment {
 
     pub fn set_perf_hint(&mut self, hint: PerfHint) {
         self.params = AccelRunParams::new(1, hint.to_abi());
+    }
+
+    pub fn set_early_first_window(&mut self, enabled: bool) {
+        self.schedule = if enabled {
+            COLD_START_SCHEDULE
+        } else {
+            STEADY_SCHEDULE
+        };
     }
 
     fn project_pending(&mut self, pool: &ClusterThreadPool) {
@@ -124,12 +149,13 @@ impl Fragment {
 
     fn run_next_window(
         &mut self,
+        window: SlidingWindow,
         pool: &ClusterThreadPool,
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError> {
         let wave = &self.wave;
         let total = self.features.len();
-        let start = self.done.saturating_sub(CONTEXT_FRAMES);
+        let start = window.start;
         let max_frame = (total - 1) as f32;
         let features = &self.features;
         pool.parallel_chunks_mut(&mut self.x, 896 * 8, |chunk_idx, sub| {
@@ -178,8 +204,8 @@ impl Fragment {
                 )?;
             }
         }
-        let end = (start + WINDOW_FRAMES).min(total);
-        let new_rows = &self.y[(self.done - start) * 4 * BINS..(end - start) * 4 * BINS];
+        let end = window.end;
+        let new_rows = &self.y[(window.emit_start - start) * 4 * BINS..(end - start) * 4 * BINS];
         let pcm = self
             .istft
             .push_rows(&wave.fft, Some(pool), new_rows, 100.)
@@ -188,8 +214,8 @@ impl Fragment {
         Ok(pcm)
     }
 
-    /// Append one acoustic latent frame and emit finalized 44.1 kHz PCM if a full 40-frame
-    /// window (plus 1 lookahead frame) is ready.
+    /// Append one acoustic latent frame and emit finalized 44.1 kHz PCM if the active
+    /// [`SlidingWindowSchedule`] has enough lookahead frames to run the next window.
     pub fn push_frame(
         &mut self,
         latent: Latent,
@@ -200,10 +226,12 @@ impl Fragment {
             return Err(TtsError::InvalidArgument("Ming frame count".into()));
         }
         self.latents.push(latent);
-        let start = self.done.saturating_sub(CONTEXT_FRAMES);
-        if self.latents.len() > start + WINDOW_FRAMES {
+        if let Some(window) = self
+            .schedule
+            .next_streaming_window(self.done, self.latents.len())
+        {
             self.project_pending(pool);
-            return self.run_next_window(pool, cancel);
+            return self.run_next_window(window, pool, cancel);
         }
         Ok(Vec::new())
     }
@@ -219,8 +247,11 @@ impl Fragment {
         }
         self.project_pending(pool);
         let mut out = Vec::new();
-        while self.done < self.features.len() {
-            let chunk = self.run_next_window(pool, cancel)?;
+        while let Some(window) = self
+            .schedule
+            .next_finish_window(self.done, self.features.len())
+        {
+            let chunk = self.run_next_window(window, pool, cancel)?;
             out.extend_from_slice(&chunk);
         }
         let tail = self
@@ -335,56 +366,81 @@ mod tests {
         let mut frag_stream = Fragment::new(make_wave(calls_stream.clone()), PerfHint::Balanced);
         let mut frag_batch = Fragment::new(make_wave(calls_batch.clone()), PerfHint::Balanced);
 
-        for n_frames in [1usize, 20, 40, 41, 45, 48, 56, 60, 75] {
-            calls_stream.store(0, Ordering::Relaxed);
-            calls_batch.store(0, Ordering::Relaxed);
-            let latents: Vec<Latent> = (0..n_frames)
-                .map(|t| {
-                    let mut z = [0.0_f32; 64];
-                    for (k, v) in z.iter_mut().enumerate() {
-                        *v = (((t * 31 + k * 7) % 19) as f32 - 9.0) * 0.08;
+        let lengths = [1usize, 9, 10, 11, 20, 26, 27, 40, 41, 42, 43, 48, 56, 60, 75];
+        for early in [false, true] {
+            frag_stream.set_early_first_window(early);
+            for n_frames in lengths {
+                calls_stream.store(0, Ordering::Relaxed);
+                calls_batch.store(0, Ordering::Relaxed);
+                let latents: Vec<Latent> = (0..n_frames)
+                    .map(|t| {
+                        let mut z = [0.0_f32; 64];
+                        for (k, v) in z.iter_mut().enumerate() {
+                            *v = (((t * 31 + k * 7) % 19) as f32 - 9.0) * 0.08;
+                        }
+                        z
+                    })
+                    .collect();
+
+                let expected = frag_batch.decode(&latents, &pool, &cancel).unwrap();
+
+                frag_stream.reset();
+                let mut streamed = Vec::new();
+                let mut emit_frames = Vec::new();
+                for (idx, &z) in latents.iter().enumerate() {
+                    let part = frag_stream.push_frame(z, &pool, &cancel).unwrap();
+                    if !part.is_empty() {
+                        emit_frames.push(idx);
                     }
-                    z
-                })
-                .collect();
-
-            let expected = frag_batch.decode(&latents, &pool, &cancel).unwrap();
-
-            frag_stream.reset();
-            let mut streamed = Vec::new();
-            let mut first_emit_frame = None;
-            for (idx, &z) in latents.iter().enumerate() {
-                let part = frag_stream.push_frame(z, &pool, &cancel).unwrap();
-                if !part.is_empty() && first_emit_frame.is_none() {
-                    first_emit_frame = Some(idx);
+                    streamed.extend_from_slice(&part);
                 }
-                streamed.extend_from_slice(&part);
-            }
-            streamed.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
+                streamed.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
 
-            assert_eq!(streamed.len(), expected.len());
-            for (i, (a, e)) in streamed.iter().zip(&expected).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    e.to_bits(),
-                    "bit mismatch at sample {i}, n_frames={n_frames}"
-                );
-            }
-            assert_eq!(
-                calls_stream.load(Ordering::Relaxed),
-                calls_batch.load(Ordering::Relaxed),
-                "extra NPU calls at n_frames={n_frames}"
-            );
-            if n_frames >= 41 {
-                assert_eq!(
-                    first_emit_frame,
-                    Some(40),
-                    "expected first streaming PCM right on 41st frame (index 40)"
-                );
+                assert_eq!(streamed.len(), expected.len());
+                for (i, (a, e)) in streamed.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "bit mismatch at sample {i}, early={early}, n_frames={n_frames}"
+                    );
+                }
+                let stream_calls = calls_stream.load(Ordering::Relaxed);
+                let batch_calls = calls_batch.load(Ordering::Relaxed);
+                if !early {
+                    assert_eq!(
+                        stream_calls, batch_calls,
+                        "extra NPU calls at early=false, n_frames={n_frames}"
+                    );
+                    if n_frames >= 41 {
+                        assert_eq!(
+                            emit_frames.first().copied(),
+                            Some(40),
+                            "expected first steady streaming PCM at frame index 40"
+                        );
+                    } else {
+                        assert!(emit_frames.is_empty());
+                    }
+                } else {
+                    // Early first_emit=10 trails full_window=40 by 30 frames; stepping by
+                    // steady_stride=16 takes at most ceil(30 / 16) = 2 extra windows (12 calls).
+                    assert!(
+                        stream_calls <= batch_calls + 2 * 6,
+                        "too many extra NPU calls at early=true, n_frames={n_frames}: stream={stream_calls} batch={batch_calls}"
+                    );
+                    if n_frames >= 43 {
+                        assert_eq!(&emit_frames[..3], &[10, 26, 42]);
+                    } else if n_frames >= 27 {
+                        assert_eq!(&emit_frames[..2], &[10, 26]);
+                    } else if n_frames >= 11 {
+                        assert_eq!(&emit_frames[..1], &[10]);
+                    } else {
+                        assert!(emit_frames.is_empty());
+                    }
+                }
             }
         }
 
-        // Mid-stream cancel leaves Fragment cleanly reusable after reset().
+        // Mid-stream cancel leaves Fragment cleanly reusable after reset() in both modes.
         let latents_48: Vec<Latent> = (0..48)
             .map(|t| {
                 let mut z = [0.0_f32; 64];
@@ -393,25 +449,28 @@ mod tests {
             })
             .collect();
         let expected_48 = frag_batch.decode(&latents_48, &pool, &cancel).unwrap();
-        let cancel_mid = CancelToken::new();
-        frag_stream.reset();
-        for &z in &latents_48[..40] {
-            assert!(frag_stream.push_frame(z, &pool, &cancel_mid).unwrap().is_empty());
-        }
-        cancel_mid.cancel();
-        assert!(matches!(
-            frag_stream.push_frame(latents_48[40], &pool, &cancel_mid),
-            Err(TtsError::Cancelled)
-        ));
-        frag_stream.reset();
-        let mut recovered = Vec::new();
-        for &z in &latents_48 {
-            recovered.extend_from_slice(&frag_stream.push_frame(z, &pool, &cancel).unwrap());
-        }
-        recovered.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
-        assert_eq!(recovered.len(), expected_48.len());
-        for (a, e) in recovered.iter().zip(&expected_48) {
-            assert_eq!(a.to_bits(), e.to_bits());
+        for (early, cancel_idx) in [(false, 40usize), (true, 10usize)] {
+            frag_stream.set_early_first_window(early);
+            let cancel_mid = CancelToken::new();
+            frag_stream.reset();
+            for &z in &latents_48[..cancel_idx] {
+                assert!(frag_stream.push_frame(z, &pool, &cancel_mid).unwrap().is_empty());
+            }
+            cancel_mid.cancel();
+            assert!(matches!(
+                frag_stream.push_frame(latents_48[cancel_idx], &pool, &cancel_mid),
+                Err(TtsError::Cancelled)
+            ));
+            frag_stream.reset();
+            let mut recovered = Vec::new();
+            for &z in &latents_48 {
+                recovered.extend_from_slice(&frag_stream.push_frame(z, &pool, &cancel).unwrap());
+            }
+            recovered.extend_from_slice(&frag_stream.finish(&pool, &cancel).unwrap());
+            assert_eq!(recovered.len(), expected_48.len());
+            for (a, e) in recovered.iter().zip(&expected_48) {
+                assert_eq!(a.to_bits(), e.to_bits());
+            }
         }
     }
 }
