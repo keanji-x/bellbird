@@ -729,3 +729,531 @@ def test_verify_bbpack_rejects_truncated_qtts_entry(tmp_path: Path):
 
     with pytest.raises(bbpack.BbpackError, match="exceeds file_size"):
         bbpack.verify_bbpack(archive)
+
+
+def test_pack_rejects_undeclared_stray_htp_manifest_and_accepts_subgraphs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    priv = tmp_path / "k.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts = tmp_path / "ming.qtts"
+    qtts.write_bytes(_make_qtts_bytes())
+
+    accel = tmp_path / "accel_subgraphs"
+    accel.mkdir()
+    graph = accel / "ming.dit.ctx.onnx"
+    graph.write_bytes(b"ctx-onnx-payload")
+    bundle = {
+        "schema_version": 1,
+        "backend_id": "qnn",
+        "subgraphs": {
+            "ming.dit": {"files": {"ming.dit.ctx.onnx": bbpack._sha256_file(graph)}},
+        },
+    }
+    (accel / "accel_bundle_manifest.json").write_text(json.dumps(bundle), encoding="utf-8")
+    # Stray legacy htp_manifest.json not declared in accel_bundle_manifest.json MUST fail pack!
+    stray_legacy = accel / "htp_manifest.json"
+    stray_legacy.write_text('{"legacy": true}', encoding="utf-8")
+
+    out = tmp_path / "ming-v79.bbpack"
+    rc = bbpack.main([
+        "pack",
+        "--output", str(out),
+        "--pack-id", "ming-npu-v79",
+        "--model-id", "ming_dense",
+        "--pack-version", "ming-v1",
+        "--target-arch", "v79",
+        "--accel-backend", "qnn",
+        "--qnn-sdk-version", "2.48.40",
+        "--min-app-version-code", "40001",
+        "--model", str(qtts),
+        "--accel-dir", str(accel),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 1
+    assert "two-way file mismatch" in capsys.readouterr().err
+
+    # Removing stray file makes pack & verify succeed with subgraphs format.
+    stray_legacy.unlink()
+    rc = bbpack.main([
+        "pack",
+        "--output", str(out),
+        "--pack-id", "ming-npu-v79",
+        "--model-id", "ming_dense",
+        "--pack-version", "ming-v1",
+        "--target-arch", "v79",
+        "--accel-backend", "qnn",
+        "--qnn-sdk-version", "2.48.40",
+        "--min-app-version-code", "40001",
+        "--model", str(qtts),
+        "--accel-dir", str(accel),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 0
+    capsys.readouterr()
+    res = bbpack.verify_bbpack(out, public_key_hex=pub, require_signature=True)
+    assert res["ok"] is True
+    assert res["signatureVerified"] is True
+
+
+def test_verify_rejects_signed_archive_with_undeclared_accel_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import hashlib
+
+    priv = tmp_path / "k.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts_bytes = _make_qtts_bytes()
+    graph_bytes = b"graph-bytes"
+    stray_bytes = b'{"legacy": true}'
+
+    graph_sha = hashlib.sha256(graph_bytes).hexdigest()
+    bundle_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "backend_id": "qnn",
+            "files": {"graph.bin": graph_sha},
+        }
+    ).encode("utf-8")
+    manifest = {
+        "packSchemaVersion": 1,
+        "packId": "broken-npu-v79",
+        "modelId": "ming_dense",
+        "packVersion": "ming-v1",
+        "targetArch": "v79",
+        "accelBackend": "qnn",
+        "qnnSdkVersion": "2.48.40",
+        "minAppVersionCode": 40001,
+        "modelFile": "ming.qtts",
+        "modelFp": "0123456789abcdef0123456789abcdef",
+        "files": {
+            "ming.qtts": hashlib.sha256(qtts_bytes).hexdigest(),
+            "accel/qnn/accel_bundle_manifest.json": hashlib.sha256(bundle_bytes).hexdigest(),
+            "accel/qnn/graph.bin": graph_sha,
+            "accel/qnn/htp_manifest.json": hashlib.sha256(stray_bytes).hexdigest(),
+        },
+    }
+    manifest_bytes = bbpack._canonical_manifest_bytes(manifest)
+    sig_bytes = bbpack._sign_manifest_bytes(manifest_bytes, priv)
+    broken = tmp_path / "broken.bbpack"
+    with zipfile.ZipFile(broken, "w") as zf:
+        zf.writestr("pack_manifest.json", manifest_bytes)
+        zf.writestr("pack_manifest.sig", sig_bytes)
+        zf.writestr("ming.qtts", qtts_bytes)
+        zf.writestr("accel/qnn/accel_bundle_manifest.json", bundle_bytes)
+        zf.writestr("accel/qnn/graph.bin", graph_bytes)
+        zf.writestr("accel/qnn/htp_manifest.json", stray_bytes)
+
+    with pytest.raises(bbpack.BbpackError, match="two-way file mismatch"):
+        bbpack.verify_bbpack(broken, public_key_hex=pub, require_signature=True)
+
+
+def _write_signed_archive(
+    out_path: Path,
+    priv_key: Path,
+    qtts_bytes: bytes,
+    accel_backend: str,
+    target_arch: str,
+    accel_entries: dict[str, bytes],
+) -> None:
+    import hashlib
+
+    files_map = {"model.qtts": hashlib.sha256(qtts_bytes).hexdigest()}
+    for name, payload in accel_entries.items():
+        files_map[f"accel/{accel_backend}/{name}"] = hashlib.sha256(payload).hexdigest()
+    manifest = {
+        "packSchemaVersion": 1,
+        "packId": f"{accel_backend}-parity-test",
+        "modelId": "voxcpm2",
+        "packVersion": "1.0.0",
+        "targetArch": target_arch,
+        "accelBackend": accel_backend,
+        "qnnSdkVersion": "",
+        "minAppVersionCode": 40001,
+        "modelFile": "model.qtts",
+        "modelFp": "0123456789abcdef0123456789abcdef",
+        "files": files_map,
+    }
+    manifest_bytes = bbpack._canonical_manifest_bytes(manifest)
+    sig_bytes = bbpack._sign_manifest_bytes(manifest_bytes, priv_key)
+    with zipfile.ZipFile(out_path, "w") as zf:
+        zf.writestr("pack_manifest.json", manifest_bytes)
+        zf.writestr("pack_manifest.sig", sig_bytes)
+        zf.writestr("model.qtts", qtts_bytes)
+        for name, payload in accel_entries.items():
+            zf.writestr(f"accel/{accel_backend}/{name}", payload)
+
+
+def test_litert_tflite_two_way_bundle_manifest_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import hashlib
+
+    priv = tmp_path / "k.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts_bytes = _make_qtts_bytes()
+    qtts = tmp_path / "model.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    tflite_bytes = b"TFL3_LOCDIT_PAYLOAD"
+    tflite_sha = hashlib.sha256(tflite_bytes).hexdigest()
+    extra_bytes = b"TFL3_EXTRA_UNDECLARED"
+    wrong_sha = hashlib.sha256(b"OTHER_CONTENT").hexdigest()
+
+    def _pack_litert(accel_dir: Path, out: Path) -> int:
+        return bbpack.main([
+            "pack",
+            "--output", str(out),
+            "--pack-id", "litert-parity",
+            "--model-id", "voxcpm2",
+            "--pack-version", "1.0.0",
+            "--target-arch", "litert_npu",
+            "--accel-backend", "litert",
+            "--min-app-version-code", "40001",
+            "--model", str(qtts),
+            "--accel-dir", str(accel_dir),
+            "--signing-key", str(priv),
+        ])
+
+    # 1. Valid LiteRT .tflite pack & verify (flat files map).
+    valid_dir = tmp_path / "litert_valid"
+    valid_dir.mkdir()
+    (valid_dir / "locdit.tflite").write_bytes(tflite_bytes)
+    valid_bundle = json.dumps(
+        {
+            "schema_version": 1,
+            "backend_id": "litert",
+            "files": {"locdit.tflite": tflite_sha},
+        }
+    ).encode("utf-8")
+    (valid_dir / "accel_bundle_manifest.json").write_bytes(valid_bundle)
+    valid_out = tmp_path / "litert_valid.bbpack"
+    assert _pack_litert(valid_dir, valid_out) == 0
+    capsys.readouterr()
+    res = bbpack.verify_bbpack(valid_out, public_key_hex=pub, require_signature=True)
+    assert res["ok"] is True
+    assert res["accelBackend"] == "litert"
+    assert res["signatureVerified"] is True
+
+    # 2. Extra undeclared .tflite file rejected in both pack and verify.
+    extra_dir = tmp_path / "litert_extra"
+    extra_dir.mkdir()
+    (extra_dir / "locdit.tflite").write_bytes(tflite_bytes)
+    (extra_dir / "extra.tflite").write_bytes(extra_bytes)
+    (extra_dir / "accel_bundle_manifest.json").write_bytes(valid_bundle)
+    assert _pack_litert(extra_dir, tmp_path / "litert_extra_pack.bbpack") == 1
+    assert "two-way file mismatch" in capsys.readouterr().err
+
+    extra_arc = tmp_path / "litert_extra_verify.bbpack"
+    _write_signed_archive(
+        extra_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": valid_bundle,
+            "locdit.tflite": tflite_bytes,
+            "extra.tflite": extra_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="two-way file mismatch"):
+        bbpack.verify_bbpack(extra_arc, public_key_hex=pub, require_signature=True)
+
+    # 3. Missing declared .tflite file rejected in both pack and verify.
+    missing_bundle = json.dumps(
+        {
+            "schema_version": 1,
+            "backend_id": "litert",
+            "files": {
+                "locdit.tflite": tflite_sha,
+                "missing.tflite": wrong_sha,
+            },
+        }
+    ).encode("utf-8")
+    missing_dir = tmp_path / "litert_missing"
+    missing_dir.mkdir()
+    (missing_dir / "locdit.tflite").write_bytes(tflite_bytes)
+    (missing_dir / "accel_bundle_manifest.json").write_bytes(missing_bundle)
+    assert _pack_litert(missing_dir, tmp_path / "litert_missing_pack.bbpack") == 1
+    assert "two-way file mismatch" in capsys.readouterr().err
+
+    missing_arc = tmp_path / "litert_missing_verify.bbpack"
+    _write_signed_archive(
+        missing_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": missing_bundle,
+            "locdit.tflite": tflite_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="two-way file mismatch"):
+        bbpack.verify_bbpack(missing_arc, public_key_hex=pub, require_signature=True)
+
+    # 4. SHA-256 mismatch for .tflite file rejected in both pack and verify.
+    bad_sha_bundle = json.dumps(
+        {
+            "schema_version": 1,
+            "backend_id": "litert",
+            "files": {"locdit.tflite": wrong_sha},
+        }
+    ).encode("utf-8")
+    bad_sha_dir = tmp_path / "litert_bad_sha"
+    bad_sha_dir.mkdir()
+    (bad_sha_dir / "locdit.tflite").write_bytes(tflite_bytes)
+    (bad_sha_dir / "accel_bundle_manifest.json").write_bytes(bad_sha_bundle)
+    assert _pack_litert(bad_sha_dir, tmp_path / "litert_bad_sha_pack.bbpack") == 1
+    assert "SHA-256 mismatch" in capsys.readouterr().err
+
+    bad_sha_arc = tmp_path / "litert_bad_sha_verify.bbpack"
+    _write_signed_archive(
+        bad_sha_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": bad_sha_bundle,
+            "locdit.tflite": tflite_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="SHA-256 mismatch"):
+        bbpack.verify_bbpack(bad_sha_arc, public_key_hex=pub, require_signature=True)
+
+    # 5. Nested subdirectory and unsupported suffix rejected.
+    nested_arc = tmp_path / "litert_nested.bbpack"
+    _write_signed_archive(
+        nested_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": valid_bundle,
+            "locdit.tflite": tflite_bytes,
+            "nested/sub.tflite": extra_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="Unsupported accelerator entry path"):
+        bbpack.verify_bbpack(nested_arc, public_key_hex=pub, require_signature=True)
+
+    bad_ext_arc = tmp_path / "litert_bad_ext.bbpack"
+    _write_signed_archive(
+        bad_ext_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": valid_bundle,
+            "locdit.tflite": tflite_bytes,
+            "notes.txt": b"nope",
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="Unsupported accelerator entry path"):
+        bbpack.verify_bbpack(bad_ext_arc, public_key_hex=pub, require_signature=True)
+
+    # 6. Oversized accel_bundle_manifest.json (> 256 KiB) rejected during verify streaming.
+    oversized_bundle = b" " * (bbpack.MAX_ACCEL_BUNDLE_MANIFEST_BYTES + 1)
+    oversized_arc = tmp_path / "litert_oversized.bbpack"
+    _write_signed_archive(
+        oversized_arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": oversized_bundle,
+            "locdit.tflite": tflite_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="exceeds 262144 bytes"):
+        bbpack.verify_bbpack(oversized_arc, public_key_hex=pub, require_signature=True)
+
+
+def _nested_extra_json(depth: int, leaf: str = "{}") -> str:
+    return '{"x":' * depth + leaf + "}" * depth
+
+
+@pytest.mark.parametrize(
+    ("label", "extra_json", "expected_error"),
+    [
+        ("int64_overflow_pos", f',"n":{1 << 63}', "64-bit signed range"),
+        ("int64_overflow_neg", f',"n":{-(1 << 63) - 1}', "64-bit signed range"),
+        ("int_huge_digits", ',"n":' + "9" * 30, "64-bit signed range"),
+        ("float_overflow_pos", ',"f":1e309', "Non-finite float"),
+        ("float_overflow_neg", ',"f":-1e309', "Non-finite float"),
+        ("depth_17_scalar_in_depth16_obj", ',"meta":' + _nested_extra_json(7, '{"a":1}'), "nesting too deep"),
+        ("depth_17_empty_obj", ',"meta":' + _nested_extra_json(8, "{}"), "nesting too deep"),
+        ("depth_17_array_elem", ',"meta":' + _nested_extra_json(7, "[1]"), "nesting too deep"),
+        ("depth_extreme_recursion", ',"meta":' + _nested_extra_json(1200, "{}"), "nesting too deep"),
+    ],
+)
+def test_bundle_manifest_numeric_range_and_depth_parity_rejections(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    extra_json: str,
+    expected_error: str,
+):
+    import hashlib
+
+    priv = tmp_path / "k.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts_bytes = _make_qtts_bytes()
+    qtts = tmp_path / "model.qtts"
+    qtts.write_bytes(qtts_bytes)
+    graph_bytes = b"TFL3_VALID"
+    graph_sha = hashlib.sha256(graph_bytes).hexdigest()
+    bundle_bytes = (
+        '{"schema_version":1,"backend_id":"litert","files":{"locdit.tflite":"'
+        + graph_sha
+        + '"}'
+        + extra_json
+        + "}"
+    ).encode("utf-8")
+
+    accel_dir = tmp_path / f"accel_{label}"
+    accel_dir.mkdir()
+    (accel_dir / "locdit.tflite").write_bytes(graph_bytes)
+    (accel_dir / "accel_bundle_manifest.json").write_bytes(bundle_bytes)
+    rc = bbpack.main([
+        "pack",
+        "--output", str(tmp_path / f"{label}.bbpack"),
+        "--pack-id", "parity-neg",
+        "--model-id", "voxcpm2",
+        "--pack-version", "1.0.0",
+        "--target-arch", "litert_npu",
+        "--accel-backend", "litert",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dir),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 1
+    assert expected_error in capsys.readouterr().err
+
+    arc = tmp_path / f"{label}_verify.bbpack"
+    _write_signed_archive(
+        arc,
+        priv,
+        qtts_bytes,
+        "litert",
+        "litert_npu",
+        {
+            "accel_bundle_manifest.json": bundle_bytes,
+            "locdit.tflite": graph_bytes,
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match=expected_error):
+        bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)
+
+
+@pytest.mark.parametrize(
+    ("label", "extra_json"),
+    [
+        ("int64_max", f',"n":{(1 << 63) - 1}'),
+        ("int64_min", f',"n":{-(1 << 63)}'),
+        ("depth_16_empty_obj_boundary", ',"meta":' + _nested_extra_json(7, "{}")),
+        ("depth_16_empty_arr_boundary", ',"meta":' + _nested_extra_json(7, "[]")),
+    ],
+)
+def test_bundle_manifest_numeric_range_and_depth_exact_boundaries_accepted(
+    label: str,
+    extra_json: str,
+):
+    import hashlib
+
+    graph_sha = hashlib.sha256(b"ok").hexdigest()
+    bundle_bytes = (
+        '{"schema_version":1,"backend_id":"litert","files":{"locdit.tflite":"'
+        + graph_sha
+        + '"}'
+        + extra_json
+        + "}"
+    ).encode("utf-8")
+    files_map = {
+        "model.qtts": hashlib.sha256(b"qtts").hexdigest(),
+        "accel/litert/accel_bundle_manifest.json": hashlib.sha256(bundle_bytes).hexdigest(),
+        "accel/litert/locdit.tflite": graph_sha,
+    }
+    bbpack._validate_accel_bundle_manifest("litert", files_map, bundle_bytes)
+
+
+@pytest.mark.parametrize(
+    ("accel_backend", "target_arch", "asset_name"),
+    [
+        ("qnn", "v79", "graph.bin"),
+        ("litert", "litert_npu", "locdit.tflite"),
+    ],
+)
+def test_zero_byte_accel_asset_rejected_in_pack_and_verify(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    accel_backend: str,
+    target_arch: str,
+    asset_name: str,
+):
+    import hashlib
+
+    priv = tmp_path / "k.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts_bytes = _make_qtts_bytes()
+    qtts = tmp_path / "model.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    bundle_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "backend_id": accel_backend,
+            "files": {asset_name: empty_sha},
+        }
+    ).encode("utf-8")
+
+    accel_dir = tmp_path / f"empty_{accel_backend}"
+    accel_dir.mkdir()
+    (accel_dir / asset_name).write_bytes(b"")
+    (accel_dir / "accel_bundle_manifest.json").write_bytes(bundle_bytes)
+
+    rc = bbpack.main([
+        "pack",
+        "--output", str(tmp_path / f"empty_{accel_backend}.bbpack"),
+        "--pack-id", f"empty-{accel_backend}",
+        "--model-id", "voxcpm2",
+        "--pack-version", "1.0.0",
+        "--target-arch", target_arch,
+        "--accel-backend", accel_backend,
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dir),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 1
+    assert "Empty accelerator entry rejected" in capsys.readouterr().err
+
+    arc = tmp_path / f"empty_{accel_backend}_verify.bbpack"
+    _write_signed_archive(
+        arc,
+        priv,
+        qtts_bytes,
+        accel_backend,
+        target_arch,
+        {
+            "accel_bundle_manifest.json": bundle_bytes,
+            asset_name: b"",
+        },
+    )
+    with pytest.raises(bbpack.BbpackError, match="Empty accelerator entry rejected"):
+        bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)

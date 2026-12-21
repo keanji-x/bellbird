@@ -36,10 +36,14 @@ private val DOWNLOAD_REDIRECT_HOSTS = setOf(
     "cdn-lfs-us-1.hf.co",
     "cdn-lfs-eu-1.hf.co",
     "cdn-lfs.huggingface.co",
+    "cdn-lfs.modelscope.cn",
 )
 // Regional Hugging Face Xet/LFS CDN hosts observed on live 302 redirects (e.g. `us.aws.cdn.hf.co`).
 private val HF_REGIONAL_CDN_HOST_REGEX =
     Regex("^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\\.[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\\.cdn\\.hf\\.co$")
+// Regional ModelScope LFS CDN hosts observed on live CN 302 redirects (e.g. `cdn-lfs-cn-1.modelscope.cn`).
+private val MS_REGIONAL_CDN_HOST_REGEX =
+    Regex("^cdn-lfs-[a-z0-9]{1,16}(?:-[a-z0-9]{1,16}){0,2}\\.modelscope\\.cn$")
 
 /**
  * Pure JVM-testable security policy for Bellbird model catalog URLs, download redirects,
@@ -123,7 +127,9 @@ internal fun isAllowedDownloadRedirectUrl(rawUrl: String?): Boolean {
     val uri = parseStrictHttpsUri(rawUrl, maxLength = MAX_REDIRECT_URL_LENGTH) ?: return false
     val host = uri.host.lowercase(Locale.ROOT)
     val path = uri.rawPath.orEmpty()
-    val allowedHost = host in DOWNLOAD_REDIRECT_HOSTS || HF_REGIONAL_CDN_HOST_REGEX.matches(host)
+    val allowedHost = host in DOWNLOAD_REDIRECT_HOSTS ||
+        HF_REGIONAL_CDN_HOST_REGEX.matches(host) ||
+        MS_REGIONAL_CDN_HOST_REGEX.matches(host)
     return allowedHost && path.startsWith("/") && path.length > 1
 }
 
