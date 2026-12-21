@@ -18,6 +18,8 @@ import 'package:material_ui/material_ui.dart';
 import 'fake_voice_platform_bridge.dart';
 
 void main() {
+  setUp(() => rootBundle.evict('assets/models.json'));
+
   testWidgets(
     'Missing model launches full-screen v4 onboarding without header, dead controls, recommendation badges, or sample rates',
     (tester) async {
@@ -48,12 +50,36 @@ void main() {
       expect(find.byKey(const Key('model_chip_label')), findsOneWidget);
       expect(find.text('SM8750 · v79'), findsOneWidget);
 
-      // v4 functionalist list: name + size + capabilities, muted coming_soon row.
+      // v4 functionalist list (Plan A): leading modality glyph + zero-redundancy
+      // subtitle (only incremental capabilities or coming_soon).
       expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
       expect(find.text('1.57 GB'), findsOneWidget);
-      expect(find.text('文字转语音 · 音色克隆'), findsOneWidget);
+      expect(find.text('音色克隆'), findsOneWidget);
+      expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+      expect(find.textContaining('文字转语音'), findsNothing);
       expect(find.text('音乐生成'), findsOneWidget);
       expect(find.text('即将支持'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('model_row_voxcpm2')),
+          matching: find.byKey(const Key('model_modality_icon_tts')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('model_row_ming_dense')),
+          matching: find.byKey(const Key('model_modality_icon_tts')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('model_row_music_gen')),
+          matching: find.byKey(const Key('model_modality_icon_music')),
+        ),
+        findsOneWidget,
+      );
 
       // Strictly NO "推荐" badge or sample rate noise.
       expect(find.textContaining('推荐'), findsNothing);
@@ -300,12 +326,14 @@ void main() {
       expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
       expect(find.byKey(const Key('model_selection_back_btn')), findsOneWidget);
       expect(find.text('已安装'), findsOneWidget);
+      expect(find.text('可获取'), findsOneWidget);
       expect(find.text('voxcpm2.qtts'), findsOneWidget);
       expect(find.text('当前使用'), findsOneWidget);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
       expect(find.byKey(const Key('model_manage_import_btn')), findsOneWidget);
 
       // Tapping an uninstalled/catalog row reveals the 3-way source selector.
-      await tester.tap(find.byKey(const Key('model_row_voxcpm2')));
+      await tester.tap(find.byKey(const Key('model_row_ming_dense')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
       expect(find.byKey(const Key('model_source_intl')), findsOneWidget);
@@ -2133,6 +2161,771 @@ void main() {
         completer.complete(ModelTransferResult(ok: false, code: resultCode));
         await tester.pumpAndSettle();
       }
+    },
+  );
+
+  testWidgets(
+    'Manage mode hides installed Ming 3.0 from Available, shows catalog name, and restores it after delete',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+          htpActive: true,
+        ),
+      )..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            version: 'v1.0.0-beta.7',
+            targetArch: 'v79',
+            hasAccel: true,
+            minAppVersionCode: 7,
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('已安装'), findsOneWidget);
+      expect(find.text('可获取'), findsOneWidget);
+
+      // Clean catalog name shown instead of raw packId under Installed.
+      final installedRow = find.byKey(
+        const Key('installed_model_row_bellbird-ming-v79'),
+      );
+      expect(
+        find.descendant(
+          of: installedRow,
+          matching: find.text('Ming 3.0 TTS 0.5B'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: installedRow,
+          matching: find.byKey(const Key('model_modality_icon_tts')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('bellbird-ming-v79'), findsNothing);
+      expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+
+      // Installed Ming is strictly excluded from Available; VoxCPM2 and coming-soon remain.
+      expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+      expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
+      expect(find.text('音色克隆'), findsOneWidget);
+      expect(find.textContaining('文字转语音'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('model_row_voxcpm2')),
+          matching: find.byKey(const Key('model_modality_icon_tts')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+      expect(find.text('音乐生成'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('model_row_music_gen')),
+          matching: find.byKey(const Key('model_modality_icon_music')),
+        ),
+        findsOneWidget,
+      );
+
+      // Deleting the installed Ming pack immediately restores it in Available.
+      await tester.tap(find.byKey(const Key('delete_model_btn_bellbird-ming-v79')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm_delete_model_btn')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('installed_model_row_bellbird-ming-v79')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Manage mode collapses acquire UI when all downloadable models are installed and hides Available header when catalog is empty',
+    (tester) async {
+      final bothInstalled = const [
+        InstalledLocalModel(
+          fileName: 'bellbird-voxcpm2-v79',
+          sizeBytes: 1681376732,
+          sourceKey: 'bbpack:bellbird-voxcpm2-v79:sig_vox',
+          packId: 'bellbird-voxcpm2-v79',
+          modelId: 'voxcpm2',
+          modelFile: 'model.qtts',
+          compatible: true,
+          format: 'bbpack',
+        ),
+        InstalledLocalModel(
+          fileName: 'bellbird-ming-v79',
+          sizeBytes: 1844597714,
+          sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+          packId: 'bellbird-ming-v79',
+          modelId: 'ming_dense',
+          modelFile: 'model.qtts',
+          compatible: true,
+          format: 'bbpack',
+        ),
+      ];
+
+      // 1. With coming_soon entry in bundled catalog: downloadable models hidden,
+      // coming_soon preview remains, acquire source/CTA collapsed to import button.
+      final bridgeWithComingSoon = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+          htpActive: true,
+        ),
+      )..installedLocalModels = bothInstalled;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              key: const ValueKey('all_installed_with_coming_soon'),
+              bridge: bridgeWithComingSoon,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridgeWithComingSoon.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
+      expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+      expect(find.byKey(const Key('model_source_cn')), findsNothing);
+      expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+      expect(find.byKey(const Key('model_manage_import_btn')), findsOneWidget);
+
+      // 2. When catalog has no coming_soon entries and all are installed, the
+      // Available section header itself is completely hidden.
+      final bridgeNoComingSoon = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+          htpActive: true,
+        ),
+      )
+        ..installedLocalModels = bothInstalled
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts","voice_clone"],"status":"available","targets":{}},
+  {"id":"ming_dense","name":"Ming 3.0 TTS 0.5B","sizeBytes":1844597714,"capabilities":["tts"],"status":"available","targets":{}}
+]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              key: const ValueKey('all_installed_empty_available'),
+              bridge: bridgeNoComingSoon,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridgeNoComingSoon.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('已安装'), findsWidgets);
+      expect(find.text('可获取'), findsNothing);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
+      expect(find.byKey(const Key('model_manage_import_btn')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Incompatible installed bbpack does NOT hide its catalog entry so user can re-download',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: false,
+          htpActive: false,
+        ),
+      )..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_old',
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            version: 'v1.0.0-beta.7',
+            targetArch: 'v79',
+            minAppVersionCode: 999,
+            compatible: false,
+            incompatibleReason: 'APP_UPDATE_REQUIRED',
+            format: 'bbpack',
+          ),
+        ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('installed_model_row_bellbird-ming-v79')),
+        findsOneWidget,
+      );
+      expect(find.text('需更新主程序'), findsOneWidget);
+      // Incompatible pack must NOT exclude the catalog entry from Available.
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Manage mode matches bbpack by target stem when modelId is empty and collapses acquire after download',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'voxcpm2.qtts',
+          modelSourceKey: 'companion:io.bellbird.pack.v79:1:100',
+          htpActive: true,
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+            packId: 'bellbird-ming-v79',
+            modelId: '',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ]
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts","voice_clone"],"status":"available","targets":{"v79":{"version":"v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}},
+  {"id":"ming_dense","name":"Ming 3.0 TTS 0.5B","sizeBytes":1844597714,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1844597714,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-ming-v79.bbpack","intlUrl":""}}}
+]}
+''';
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Both excluded: ming_dense via packId stem match, voxcpm2 via external active row stem.
+      expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.text('可获取'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('installed_model_row_bellbird-ming-v79')),
+          matching: find.text('Ming 3.0 TTS 0.5B'),
+        ),
+        findsOneWidget,
+      );
+
+      // Verify download completing collapses _manageShowAcquire when last available entry becomes installed.
+      final downloadBridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'bellbird-ming-v79.qtts',
+          modelSourceKey: 'private_files',
+          htpActive: true,
+        ),
+      )
+        ..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ]
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts","voice_clone"],"status":"available","targets":{"v79":{"version":"v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}},
+  {"id":"ming_dense","name":"Ming 3.0 TTS 0.5B","sizeBytes":1844597714,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1844597714,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-ming-v79.bbpack","intlUrl":""}}}
+]}
+''';
+      downloadBridge.onDownloadModel = () async {
+        downloadBridge.installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+          InstalledLocalModel(
+            fileName: 'bellbird-voxcpm2-v79',
+            sizeBytes: 1681376732,
+            sourceKey: 'bbpack:bellbird-voxcpm2-v79:sig_vox',
+            packId: 'bellbird-voxcpm2-v79',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ];
+        return const ModelTransferResult(
+          ok: true,
+          code: 'OK',
+          fileName: 'bellbird-voxcpm2-v79.bbpack',
+          initialized: true,
+        );
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              key: const ValueKey('download_collapses_acquire'),
+              bridge: downloadBridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: downloadBridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('model_row_voxcpm2')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_primary_cta')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.text('可获取'), findsNothing);
+      expect(find.byKey(const Key('model_source_cn')), findsNothing);
+      expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+      expect(find.byKey(const Key('model_manage_import_btn')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Deleting active private_files model removes it from Installed without ghost external row and restores Available entry',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'voxcpm2.qtts',
+          modelSourceKey: 'private_files',
+          htpActive: true,
+        ),
+      )..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'voxcpm2.qtts',
+            sizeBytes: 1681376732,
+          ),
+        ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initially voxcpm2.qtts is installed & active, excluded from Available.
+      expect(
+        find.byKey(const Key('installed_model_row_voxcpm2.qtts')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('installed_active_pack_row')), findsNothing);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+
+      // Delete the active private_files model while engineStatus remains stale.
+      await tester.tap(find.byKey(const Key('delete_model_btn_voxcpm2.qtts')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm_delete_model_btn')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('installed_model_row_voxcpm2.qtts')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('installed_active_pack_row')), findsNothing);
+      expect(find.text('已安装'), findsNothing);
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Deleting active bbpack model does not resurrect ghost external active row or hide catalog entry',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+          htpActive: true,
+        ),
+      )..installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: 'bbpack:bellbird-ming-v79:sig_ming',
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('delete_model_btn_bellbird-ming-v79')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm_delete_model_btn')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('installed_model_row_bellbird-ming-v79')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('installed_active_pack_row')), findsNothing);
+      expect(find.text('已安装'), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Manage mode collapses acquire panel after successful download even when another downloadable model remains',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(ready: false),
+      )
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1681376732,"capabilities":["tts","voice_clone"],"status":"available","targets":{"v79":{"version":"v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1681376732,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v4/bellbird-voxcpm2-v79.bbpack","intlUrl":""}}},
+  {"id":"ming_dense","name":"Ming 3.0 TTS 0.5B","sizeBytes":1844597714,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1844597714,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-ming-v79.bbpack","intlUrl":""}}}
+]}
+''';
+      bridge.onDownloadModel = () async {
+        bridge.installedLocalModels = const [
+          InstalledLocalModel(
+            fileName: 'bellbird-voxcpm2-v79',
+            sizeBytes: 1681376732,
+            sourceKey: 'bbpack:bellbird-voxcpm2-v79:sig_vox',
+            packId: 'bellbird-voxcpm2-v79',
+            modelId: 'voxcpm2',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ];
+        return const ModelTransferResult(
+          ok: true,
+          code: 'OK',
+          fileName: 'bellbird-voxcpm2-v79.bbpack',
+          initialized: true,
+        );
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: const EngineStatus(ready: false),
+              onboarding: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('model_row_voxcpm2')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
+      expect(find.byKey(const Key('model_primary_cta')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pumpAndSettle();
+
+      // VoxCPM2 moved to Installed; Ming remains Available; acquire UI MUST collapse.
+      expect(
+        find.byKey(const Key('installed_model_row_bellbird-voxcpm2-v79')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+      expect(find.byKey(const Key('model_source_cn')), findsNothing);
+      expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+      expect(find.byKey(const Key('model_manage_import_btn')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Zero overflow on narrow 320dp @ 1.35x text scale in Spanish (Manage & Onboarding)',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('es', 'ES')];
+      tester.platformDispatcher.localeTestValue = const Locale('es', 'ES');
+      tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+        tester.view.reset();
+      });
+
+      final guide = const DeviceModelGuideInfo(
+        displaySocCode: 'SM8750',
+        hexagonArch: 'v79',
+        supportTier: 'verified',
+        appVersionCode: 400,
+      );
+      final mingSourceKey = 'bbpack:bellbird-ming-v79:sig_ming';
+      final manageBridge = FakeVoicePlatformBridge(
+        engineStatus: EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: mingSourceKey,
+          htpActive: true,
+        ),
+        deviceModelGuideInfo: guide,
+      )
+        ..installedLocalModels = [
+          InstalledLocalModel(
+            fileName: 'bellbird-ming-v79',
+            sizeBytes: 1844597714,
+            sourceKey: mingSourceKey,
+            packId: 'bellbird-ming-v79',
+            modelId: 'ming_dense',
+            modelFile: 'model.qtts',
+            compatible: true,
+            format: 'bbpack',
+          ),
+        ]
+        ..modelBenchmarks = {
+          ModelBenchmarkRecord.recordKey(mingSourceKey, 'model.qtts'):
+              ModelBenchmarkRecord(
+                modelKey: ModelBenchmarkRecord.recordKey(
+                  mingSourceKey,
+                  'model.qtts',
+                ),
+                modelName: 'model.qtts',
+                modelSourceKey: mingSourceKey,
+                rtf: 0.312,
+                firstPcmMs: 280,
+                htpActive: true,
+                chipCode: 'SM8750',
+                hexagonArch: 'v79',
+                testedAtMs: 1734750000000,
+              ),
+        };
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            padding: EdgeInsets.only(top: 40, bottom: 24),
+            textScaler: TextScaler.linear(1.35),
+          ),
+          child: MaterialApp(
+            key: const ValueKey('es_narrow_manage_app'),
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.es),
+              child: ModelSelectionPage(
+                bridge: manageBridge,
+                palette: MorandiPalette.slateMist,
+                guide: guide,
+                engineStatus: manageBridge.engineStatus,
+                onboarding: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+      expect(find.text('Obtener ›'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final onboardingBridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+        deviceModelGuideInfo: guide,
+      );
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            padding: EdgeInsets.only(top: 40, bottom: 24),
+            textScaler: TextScaler.linear(1.35),
+          ),
+          child: MaterialApp(
+            key: const ValueKey('es_narrow_onboarding_app'),
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.es),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  bridge: onboardingBridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: guide,
+                  engineStatus: const EngineStatus(ready: false),
+                  onboarding: true,
+                  onRecheck: () async {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+      expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 }

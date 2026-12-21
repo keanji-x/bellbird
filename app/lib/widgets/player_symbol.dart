@@ -2,7 +2,17 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-enum PlayerSymbol { edit, settings, people, add, waveform, cpu, npu }
+enum PlayerSymbol {
+  edit,
+  settings,
+  people,
+  add,
+  waveform,
+  cpu,
+  npu,
+  broadcast,
+  music,
+}
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
 class PlayerIcon extends StatelessWidget {
@@ -153,6 +163,51 @@ class _SymbolPainter extends CustomPainter {
         ]) {
           line(x, 12 - h, x, 12 + h);
         }
+      case PlayerSymbol.broadcast:
+        // Minimalist speaking person (matches PlayerSymbol.people DNA) + 2 waves.
+        stroke.strokeWidth = 1.6;
+        canvas.drawCircle(const Offset(8.6, 8.2), 3.1, stroke);
+        canvas.drawPath(
+          Path()
+            ..moveTo(3.2, 19.2)
+            ..cubicTo(3.8, 15.2, 6.0, 13.8, 8.6, 13.8)
+            ..cubicTo(11.2, 13.8, 13.4, 15.2, 14.0, 19.2),
+          stroke,
+        );
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(13.4, 8.8), radius: 3.4),
+          -0.72,
+          1.44,
+          false,
+          stroke,
+        );
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(13.4, 8.8), radius: 6.6),
+          -0.78,
+          1.56,
+          false,
+          stroke,
+        );
+      case PlayerSymbol.music:
+        // Beamed double eighth note with tilted oval noteheads.
+        for (final (cx, cy) in [(7.1, 17.6), (16.9, 15.6)]) {
+          canvas.save();
+          canvas.translate(cx, cy);
+          canvas.rotate(-0.35);
+          canvas.drawOval(
+            const Rect.fromLTWH(-2.5, -1.8, 5.0, 3.6),
+            stroke,
+          );
+          canvas.restore();
+        }
+        canvas.drawPath(
+          Path()
+            ..moveTo(9.53, 17.25)
+            ..lineTo(9.53, 6.6)
+            ..lineTo(19.33, 4.6)
+            ..lineTo(19.33, 15.25),
+          stroke,
+        );
     }
     canvas.restore();
   }

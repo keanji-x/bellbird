@@ -7,11 +7,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:bellbird/l10n/app_strings.dart';
 import 'package:bellbird/models/diagnostic_snapshot.dart';
+import 'package:bellbird/models/model_benchmark.dart';
 import 'package:bellbird/models/model_guide_info.dart';
 import 'package:bellbird/models/reading_setup.dart';
 import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/screens/model_selection_page.dart';
+import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/theme/morandi_palettes.dart';
 
 import 'fake_voice_platform_bridge.dart';
 import 'fake_roles.dart';
@@ -943,6 +948,187 @@ void main() {
       tester,
       boundary,
       'es/08_model_pack_narrow_320dp.png',
+    );
+  });
+
+  testWidgets('Render Plan A modality icon & dedup model selection screenshots', (
+    tester,
+  ) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+    tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+    addTearDown(() {
+      tester.platformDispatcher.clearLocalesTestValue();
+      tester.platformDispatcher.clearLocaleTestValue();
+    });
+    await _loadRealFonts();
+    tester.view.physicalSize = const Size(784, 1744); // 392x872 dp @ 2.0x
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    final boundary = GlobalKey();
+    final theme = ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      fontFamily: 'NotoSansCJK',
+    );
+    const guide = DeviceModelGuideInfo(
+      socModel: 'SM8750',
+      hardware: 'qcom',
+      board: 'sun',
+      displaySocCode: 'SM8750',
+      chipNameZh: '骁龙 8 至尊版',
+      chipNameEn: 'Snapdragon 8 Elite',
+      targetTag: 'qnn:v79',
+      hexagonArch: 'v79',
+      supportTier: 'verified',
+      appVersionCode: 400,
+    );
+
+    // 1. Manage mode (onboarding: false) — Ming 3.0 installed & active (RTF 0.312 · 流畅),
+    // mutual exclusion against Available (VoxCPM2 + 音乐生成).
+    const mingSourceKey = 'bbpack:bellbird-ming-v79:sig_ming';
+    final mingActiveStatus = const EngineStatus(
+      ready: true,
+      modelName: 'model.qtts',
+      modelSourceKey: mingSourceKey,
+      htpActive: true,
+      modality: 'tts',
+    );
+    final catalogJson = File('assets/models.json').readAsStringSync();
+    final manageBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: true,
+      engineStatus: mingActiveStatus,
+      deviceModelGuideInfo: guide,
+    )
+      ..remoteCatalogJson = catalogJson
+      ..installedLocalModels = const [
+        InstalledLocalModel(
+          fileName: 'bellbird-ming-v79',
+          sizeBytes: 1844597714,
+          sourceKey: mingSourceKey,
+          packId: 'bellbird-ming-v79',
+          modelId: 'ming_dense',
+          modelFile: 'model.qtts',
+          version: 'v1.0.0-beta.7',
+          targetArch: 'v79',
+          hasAccel: true,
+          minAppVersionCode: 7,
+          compatible: true,
+          format: 'bbpack',
+        ),
+      ]
+      ..modelBenchmarks = {
+        ModelBenchmarkRecord.recordKey(mingSourceKey, 'model.qtts'):
+            ModelBenchmarkRecord(
+              modelKey: ModelBenchmarkRecord.recordKey(
+                mingSourceKey,
+                'model.qtts',
+              ),
+              modelName: 'model.qtts',
+              modelSourceKey: mingSourceKey,
+              rtf: 0.312,
+              firstPcmMs: 280,
+              htpActive: true,
+              chipCode: 'SM8750',
+              hexagonArch: 'v79',
+              testedAtMs: 1734750000000,
+            ),
+      };
+
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('plan_a_manage_app'),
+          debugShowCheckedModeBanner: false,
+          theme: theme,
+          builder: _phone,
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: manageBridge,
+              palette: MorandiPalette.slateMist,
+              guide: guide,
+              engineStatus: mingActiveStatus,
+              onboarding: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+    expect(find.text('RTF 0.312 · 流畅'), findsOneWidget);
+    expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
+    expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+    expect(find.text('音色克隆'), findsOneWidget);
+    expect(find.textContaining('文字转语音'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'model_selection_manage_dedup.png',
+    );
+
+    // 2. Onboarding mode (onboarding: true) — VoxCPM2, Ming 3.0, and 音乐生成
+    // with Braun modality icons & zero-redundancy subtitles.
+    final onboardingBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      voices: const [],
+      engineStatus: const EngineStatus(ready: false),
+      deviceModelGuideInfo: guide,
+    )..remoteCatalogJson = catalogJson;
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('plan_a_onboarding_app'),
+          debugShowCheckedModeBanner: false,
+          theme: theme,
+          builder: _phone,
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              backgroundColor: MorandiPalette.slateMist.surfaceBottom,
+              body: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: const Alignment(-0.4, -1),
+                    end: const Alignment(0.1, 1),
+                    colors: [
+                      MorandiPalette.slateMist.surfaceTop,
+                      MorandiPalette.slateMist.surfaceBottom,
+                    ],
+                  ),
+                ),
+                child: SafeArea(
+                  child: ModelSelectionPage(
+                    bridge: onboardingBridge,
+                    palette: MorandiPalette.slateMist,
+                    guide: guide,
+                    engineStatus: const EngineStatus(ready: false),
+                    onboarding: true,
+                    onRecheck: () async {},
+                    onOpenSettings: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
+    expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+    expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+    expect(find.text('音色克隆'), findsOneWidget);
+    expect(find.textContaining('文字转语音'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'model_selection_onboarding_icons.png',
     );
   });
 }

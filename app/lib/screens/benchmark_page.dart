@@ -5,10 +5,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/model_benchmark.dart';
+import '../models/model_capabilities.dart';
 import '../models/model_guide_info.dart';
 import '../models/voice_models.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
+import '../widgets/player_symbol.dart';
 import '../widgets/sheet_container.dart';
 
 class _BenchmarkModelOption {
@@ -499,6 +501,14 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
                           alignment: Alignment.centerLeft,
                           child: _ModelPill(
                             modelName: modelName,
+                            symbol:
+                                _isSelectedModelActive &&
+                                    ModelModality.fromRaw(
+                                          _engineStatus.modality,
+                                        ) ==
+                                        ModelModality.music
+                                ? PlayerSymbol.music
+                                : PlayerSymbol.broadcast,
                             pal: pal,
                             hairline: hairline,
                             onTap: _options.length > 1
@@ -909,12 +919,14 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
 class _ModelPill extends StatelessWidget {
   const _ModelPill({
     required this.modelName,
+    this.symbol = PlayerSymbol.broadcast,
     required this.pal,
     required this.hairline,
     this.onTap,
   });
 
   final String modelName;
+  final PlayerSymbol symbol;
   final MorandiPalette pal;
   final Color hairline;
   final VoidCallback? onTap;
@@ -932,6 +944,17 @@ class _ModelPill extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          PlayerIcon(
+            symbol,
+            key: Key(
+              symbol == PlayerSymbol.music
+                  ? 'benchmark_model_icon_music'
+                  : 'benchmark_model_icon_tts',
+            ),
+            size: 14,
+            color: pal.accent,
+          ),
+          const SizedBox(width: 6),
           Flexible(
             child: Text(
               modelName,
