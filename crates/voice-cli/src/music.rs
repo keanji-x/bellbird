@@ -113,6 +113,7 @@ fn validate_output_target(qtts_path: &Path, out_wav: &Path) -> Result<(), String
 }
 
 fn create_atomic_temp_wav(
+    qtts_path: &Path,
     out_wav: &Path,
     sample_rate: u32,
     channels: u16,
@@ -130,6 +131,9 @@ fn create_atomic_temp_wav(
     }
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+    // Re-validate after creating parent directories so paths like `new/../model.qtts`
+    // (where `new` did not exist before `create_dir_all`) cannot bypass identity checks.
+    validate_output_target(qtts_path, out_wav)?;
     let file_name = out_wav
         .file_name()
         .ok_or_else(|| format!("invalid --out path `{}`", out_wav.display()))?
@@ -172,7 +176,7 @@ where
     F: FnOnce(&mut StreamingWavWriter) -> Result<(), String>,
 {
     validate_output_target(qtts_path, out_wav)?;
-    let (mut wav, mut tmp_guard) = create_atomic_temp_wav(out_wav, sample_rate, channels)?;
+    let (mut wav, mut tmp_guard) = create_atomic_temp_wav(qtts_path, out_wav, sample_rate, channels)?;
     write_chunks(&mut wav)?;
     let data_bytes = wav
         .finish()
@@ -600,6 +604,21 @@ mod tests {
             std::os::unix::fs::symlink(&qtts, &sym).unwrap();
             assert!(validate_output_target(&qtts, &sym).is_err());
         }
+
+        // 2b. Non-existent intermediate parent (`new/../model.qtts`) cannot bypass identity check.
+        let tricky_out = dir.join("new").join("..").join("model.qtts");
+        assert!(stream_to_atomic_wav(&qtts, &tricky_out, 48_000, 2, |wav| {
+            wav.write_pcm16_bytes(&[1u8; 8]).unwrap();
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(std::fs::read(&qtts).unwrap(), b"MODEL_BYTES");
+        let leftovers_tricky: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers_tricky.is_empty(), "leftover temp files: {leftovers_tricky:?}");
 
         // 3. Mid-stream error preserves existing --out and leaves no temp file behind.
         let err = stream_to_atomic_wav(&qtts, &out, 48_000, 2, |wav| {

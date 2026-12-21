@@ -545,6 +545,22 @@ mod tests {
             fn info(&self) -> &AccelInfo { &self.info }
             fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
             fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for out in outs.iter_mut() {
+                    out.data.fill(0.0);
+                }
+                Ok(())
+            }
+            fn run_guarded(
+                &self,
+                _stage: &str,
+                _inputs: &[TensorIn<'_>],
+                outs: &mut [TensorOut<'_>],
+                _params: &AccelRunParams,
+                cancel: &CancelToken,
+            ) -> Result<(), TtsError> {
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
                 self.total_calls.fetch_add(1, Ordering::Relaxed);
                 if self.id == "head" {
                     self.head_calls.fetch_add(1, Ordering::Relaxed);
@@ -552,6 +568,8 @@ mod tests {
                 for out in outs.iter_mut() {
                     out.data.fill(0.0);
                 }
+                // Intentionally return Ok(()) after cancelling so the caller's own
+                // loop-entry `if cancel.is_cancelled()` guard is exercised directly.
                 if self.cancel_on_id.as_deref() == Some(self.id.as_str()) {
                     self.cancel.cancel();
                 }
@@ -646,10 +664,15 @@ mod tests {
         let flash_mid = Flash::from_backend(be_mid, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
         flash_mid.activate_npu().unwrap();
         assert_eq!(generate_stateful(&flash_mid, &req, &mid_cancel).unwrap_err(), TtsError::Cancelled);
-        assert!(total_mid.load(Ordering::Relaxed) > 0);
+        // loop_depth=1 prefill executes music0, music1, write, music2, music3, music4, music5 (7 calls).
+        assert_eq!(total_mid.load(Ordering::Relaxed), 7);
         assert_eq!(head_mid.load(Ordering::Relaxed), 0);
 
         // 3. Cancelled during step-0 "head" stops cleanly before any step-1 "head" inference.
+        let step0_req = LmRequest {
+            sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            ..req
+        };
         let step0_cancel = CancelToken::new();
         let (head_s0, total_s0) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let be_s0 = Arc::new(CancelBackend {
@@ -658,7 +681,7 @@ mod tests {
         });
         let flash_s0 = Flash::from_backend(be_s0, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
         flash_s0.activate_npu().unwrap();
-        assert_eq!(generate_stateful(&flash_s0, &req, &step0_cancel).unwrap_err(), TtsError::Cancelled);
+        assert_eq!(generate_stateful(&flash_s0, &step0_req, &step0_cancel).unwrap_err(), TtsError::Cancelled);
         assert_eq!(head_s0.load(Ordering::Relaxed), 1);
     }
 }
