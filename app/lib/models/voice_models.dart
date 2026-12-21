@@ -7,11 +7,64 @@ abstract final class RoleLimits {
   static const int maxCustomRoles = 24;
 }
 
-/// Normalizes a role prompt by stripping delimiter/control characters and
-/// collapsing runs of whitespace to single spaces.
-String sanitizeRolePrompt(String raw) => raw
-    .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
-    .trim();
+bool _isRolePromptDelimiterOrControl(int cp) =>
+    cp == 0x28 || // '('
+    cp == 0x29 || // ')'
+    cp == 0xFF08 || // '（'
+    cp == 0xFF09 || // '）'
+    cp == 0x3C || // '<'
+    cp == 0x3E || // '>'
+    cp == 0x7C || // '|'
+    cp <= 0x1F ||
+    (cp >= 0x7F && cp <= 0x9F);
+
+// Matches Rust `char::is_whitespace()` (Unicode White_Space) and excludes
+// U+FEFF (ZERO WIDTH NO-BREAK SPACE), matching Rust and Kotlin behavior.
+bool _isRolePromptWhitespace(int cp) =>
+    cp == 0x20 ||
+    cp == 0xA0 ||
+    cp == 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200A) ||
+    cp == 0x2028 ||
+    cp == 0x2029 ||
+    cp == 0x202F ||
+    cp == 0x205F ||
+    cp == 0x3000;
+
+/// Normalizes a role prompt by stripping delimiter/control characters,
+/// collapsing runs of Unicode whitespace to single ASCII spaces, and
+/// truncating to [RoleLimits.maxPromptChars] Unicode code points (matching
+/// Rust `sanitize_control_prompt` and Kotlin `sanitizeControlPrompt`,
+/// preserving U+FEFF).
+String sanitizeRolePrompt(String raw) {
+  if (raw.isEmpty) return '';
+  final buffer = StringBuffer();
+  var codePointsWritten = 0;
+  var pendingSpace = false;
+
+  for (final cp in raw.runes) {
+    if (_isRolePromptDelimiterOrControl(cp) || _isRolePromptWhitespace(cp)) {
+      if (codePointsWritten > 0) {
+        pendingSpace = true;
+      }
+      continue;
+    }
+    if (pendingSpace) {
+      if (codePointsWritten + 1 >= RoleLimits.maxPromptChars) {
+        break;
+      }
+      buffer.writeCharCode(0x20);
+      codePointsWritten += 1;
+      pendingSpace = false;
+    }
+    if (codePointsWritten >= RoleLimits.maxPromptChars) {
+      break;
+    }
+    buffer.writeCharCode(cp);
+    codePointsWritten += 1;
+  }
+  return buffer.toString();
+}
 
 /// Closed domain model representing the acoustic backing of a saved or built-in
 /// role (1:1 conceptual mirror of Kotlin `RoleBacking` in `RoleModels.kt`).

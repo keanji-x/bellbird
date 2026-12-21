@@ -1,3 +1,5 @@
+import 'soc_arches_gen.dart';
+
 /// Chipset support classification returned by Android `DeviceModelGuide`.
 enum ChipSupportState {
   supported('supported'),
@@ -67,7 +69,6 @@ class DeviceModelGuideInfo {
   final int appVersionCode;
   final bool litertPluginBundled;
 
-  static const Set<String> _w4a16Arches = {'v73', 'v75', 'v79', 'v81', 'v85'};
   static const Set<String> _litertNpuSelfProbeVendors = {'mediatek', 'google'};
 
   /// Effective chipset support classification, falling back to derivation from
@@ -113,12 +114,8 @@ class DeviceModelGuideInfo {
       return ChipSupportState.unsupported;
     }
     final isW4a16 =
-        _w4a16Arches.contains(cleanArch) ||
-        cleanTag == 'qnn:v73' ||
-        cleanTag == 'qnn:v75' ||
-        cleanTag == 'qnn:v79' ||
-        cleanTag == 'qnn:v81' ||
-        cleanTag == 'qnn:v85';
+        kW4a16HexagonArches.contains(cleanArch) ||
+        kW4a16TargetTags.contains(cleanTag);
     if (isW4a16 && (cleanTier == 'verified' || cleanTier == 'compat')) {
       return ChipSupportState.supported;
     }
