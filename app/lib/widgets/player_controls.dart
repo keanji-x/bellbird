@@ -177,11 +177,16 @@ class PlayerControls extends StatelessWidget {
   Widget _engineLoadingStepper(AppStrings s) {
     final stage = initProgress?.stage;
     final modelName = initProgress?.modelName ?? '';
+    final isCompilingNpu = stage == EngineInitStage.compilingNpu;
     final (activeStep, caption) = switch (stage) {
       EngineInitStage.verifying => (0, s.engineStatusVerifying(modelName)),
       EngineInitStage.loadingEngine => (
         1,
         s.engineStatusLoadingEngine(modelName),
+      ),
+      EngineInitStage.compilingNpu => (
+        1,
+        s.engineStatusCompilingNpu(modelName),
       ),
       EngineInitStage.ready => (2, s.engineStatusReady),
       _ => (0, s.engineStatusDiscovering),
@@ -194,44 +199,57 @@ class PlayerControls extends StatelessWidget {
     return Semantics(
       key: const Key('engine_loading_stepper'),
       liveRegion: true,
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) => FittedBox(
+          fit: BoxFit.scaleDown,
+          child: SizedBox(
+            width: constraints.hasBoundedWidth ? constraints.maxWidth : null,
+            child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (var i = 0; i < steps.length; i++) ...[
-                  if (i > 0)
-                    Container(
-                      width: 14,
-                      height: 1,
-                      margin: const EdgeInsets.symmetric(horizontal: 5),
-                      color: i <= activeStep
-                          ? palette.accent.withValues(alpha: 0.72)
-                          : palette.inkSecondary.withValues(alpha: 0.25),
-                    ),
-                  _stepperNode(
-                    label: steps[i],
-                    done: i < activeStep,
-                    active: i == activeStep,
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < steps.length; i++) ...[
+                        if (i > 0)
+                          Container(
+                            width: 14,
+                            height: 1,
+                            margin: const EdgeInsets.symmetric(horizontal: 5),
+                            color: i <= activeStep
+                                ? palette.accent.withValues(alpha: 0.72)
+                                : palette.inkSecondary.withValues(alpha: 0.25),
+                          ),
+                        _stepperNode(
+                          label: steps[i],
+                          done: i < activeStep,
+                          active: i == activeStep,
+                        ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Text(
+                    caption,
+                    maxLines: isCompilingNpu ? 2 : 1,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: isCompilingNpu ? 11.5 : 12,
+                      color: palette.inkSecondary,
+                      letterSpacing: 0.25,
+                      height: isCompilingNpu ? 1.25 : null,
+                    ),
+                  ),
+                ),
               ],
             ),
-            const SizedBox(height: 4),
-            Text(
-              caption,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: palette.inkSecondary,
-                letterSpacing: 0.3,
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );

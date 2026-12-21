@@ -280,6 +280,7 @@ enum EngineInitStage {
   discovering,
   verifying,
   loadingEngine,
+  compilingNpu,
   ready,
   missing,
   failed;
@@ -288,6 +289,7 @@ enum EngineInitStage {
     'discovering' => EngineInitStage.discovering,
     'verifying' => EngineInitStage.verifying,
     'loading_engine' => EngineInitStage.loadingEngine,
+    'compiling_npu' => EngineInitStage.compilingNpu,
     'ready' => EngineInitStage.ready,
     'missing' => EngineInitStage.missing,
     'failed' => EngineInitStage.failed,

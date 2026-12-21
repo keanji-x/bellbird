@@ -230,6 +230,25 @@ class DeviceModelGuideTest {
         val exynos = resolveDeviceModelGuideInfo(socModel = "Exynos2400", hardware = "", board = "")
         assertEquals("samsung", exynos.vendor)
         assertEquals(CHIP_SUPPORT_UNSUPPORTED, exynos.chipSupportState)
+
+        // Reverse cross-vendor conflict (MT6991 + Qualcomm SM7635 or hardware=qcom) MUST fail-closed
+        // to needs_adaptation even when litertPluginBundled=true (never authorize LiteRT download!).
+        val reverseConflict = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "SM7635",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, reverseConflict.chipSupportState)
+        assertEquals("unknown", reverseConflict.targetTag)
+        val reverseQcomHw = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "qcom",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, reverseQcomHw.chipSupportState)
+        assertEquals("unknown", reverseQcomHw.targetTag)
     }
 
     @Test
@@ -450,6 +469,103 @@ class DeviceModelGuideTest {
         assertEquals("mediatek", map["vendor"])
         assertEquals(CHIP_SUPPORT_UNSUPPORTED, map["chipSupportState"])
         assertEquals(UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED, map["unsupportedReason"])
+        assertEquals(false, map["litertPluginBundled"])
+    }
+
+    @Test
+    fun litertPluginBundledEnablesMt6991AndNonQualcommSelfProbeWithoutAffectingQualcomm() {
+        // Registered MT6991 with LiteRT plugin bundled -> supported (litert:npu).
+        val mt6991WithLitert = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "mt6991",
+            board = "mt6991",
+            litertPluginBundled = true,
+        )
+        assertEquals("mediatek", mt6991WithLitert.vendor)
+        assertEquals("litert:npu", mt6991WithLitert.targetTag)
+        assertEquals("", mt6991WithLitert.hexagonArch)
+        assertEquals("compat", mt6991WithLitert.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, mt6991WithLitert.chipSupportState)
+        assertEquals("", mt6991WithLitert.unsupportedReason)
+        assertEquals(true, mt6991WithLitert.toMap()["litertPluginBundled"])
+
+        // Unregistered MediaTek & Google Tensor (AllowSelfProbe) with LiteRT plugin bundled -> supported.
+        val mt6989 = resolveDeviceModelGuideInfo(
+            socModel = "MT6989",
+            hardware = "mt6989_evb",
+            board = "mt6989",
+            litertPluginBundled = true,
+        )
+        assertEquals("mediatek", mt6989.vendor)
+        assertEquals("", mt6989.hexagonArch)
+        assertEquals("self_probe", mt6989.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, mt6989.chipSupportState)
+        assertEquals("", mt6989.unsupportedReason)
+        assertTrue(mt6989.litertPluginBundled)
+
+        val tensor = resolveDeviceModelGuideInfo(
+            socModel = "Google Tensor G4",
+            hardware = "tensor",
+            board = "zumapro",
+            litertPluginBundled = true,
+        )
+        assertEquals("google", tensor.vendor)
+        assertEquals("", tensor.hexagonArch)
+        assertEquals("self_probe", tensor.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, tensor.chipSupportState)
+        assertTrue(tensor.litertPluginBundled)
+
+        // Qualcomm v69 / legacy / detect_only / unknown / conflict MUST stay fail-closed.
+        val v69 = resolveDeviceModelGuideInfo(
+            socModel = "SM8475",
+            hardware = "qcom",
+            board = "taro",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, v69.chipSupportState)
+        assertEquals(UNSUPPORTED_REASON_V69_NO_W4A16, v69.unsupportedReason)
+
+        val legacyQcom = resolveDeviceModelGuideInfo(
+            socModel = "SM8350",
+            hardware = "qcom",
+            board = "lahaina",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, legacyQcom.chipSupportState)
+
+        val detectOnly = resolveDeviceModelGuideInfo(
+            socModel = "SM8635",
+            hardware = "qcom",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, detectOnly.chipSupportState)
+
+        val unknownQcom = resolveDeviceModelGuideInfo(
+            socModel = "SM8950",
+            hardware = "qcom",
+            board = "pineapple_next",
+            litertPluginBundled = true,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, unknownQcom.chipSupportState)
+
+        val conflict = resolveDeviceModelGuideInfo(
+            socModel = "SM8750",
+            hardware = "mt6991",
+            board = "sun",
+            litertPluginBundled = true,
+        )
+        assertEquals("", conflict.vendor)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, conflict.chipSupportState)
+
+        val empty = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("", empty.vendor)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, empty.chipSupportState)
     }
 
     @Test

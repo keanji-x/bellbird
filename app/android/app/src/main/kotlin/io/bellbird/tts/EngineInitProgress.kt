@@ -1,5 +1,8 @@
 package io.bellbird.tts
 
+import java.io.File
+import java.io.IOException
+
 /**
  * Lightweight, JVM-testable cold-start initialization stage reported from [EngineBridge]
  * over `io.bellbird.tts/engine_init_events`.
@@ -12,6 +15,7 @@ data class EngineInitProgress(
         const val STAGE_DISCOVERING = "discovering"
         const val STAGE_VERIFYING = "verifying"
         const val STAGE_LOADING_ENGINE = "loading_engine"
+        const val STAGE_COMPILING_NPU = "compiling_npu"
         const val STAGE_READY = "ready"
         const val STAGE_MISSING = "missing"
         const val STAGE_FAILED = "failed"
@@ -21,6 +25,75 @@ data class EngineInitProgress(
         "stage" to stage,
         "modelName" to modelName,
     )
+}
+
+internal const val LITERT_COMPILE_CACHE_DIR_NAME = "litert_compile_cache"
+private const val LITERT_COMPILE_COMPLETE_MARKER = ".compile_complete"
+
+internal fun resolveLiteRtCompileCacheDir(cacheDir: File): File? {
+    if (!cacheDir.isDirectory || isSymlink(cacheDir)) return null
+    val topManifest = File(cacheDir, ACCEL_STAGED_MANIFEST_NAME)
+    if (!topManifest.isFile || isSymlink(topManifest)) return null
+    val topLines = try {
+        topManifest.readLines()
+    } catch (_: IOException) {
+        return null
+    }
+    if (topLines.size < 2) return null
+    val activeBackends = topLines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+    if ("litert" !in activeBackends) return null
+
+    val accelDir = File(cacheDir, ACCEL_SUBDIR_NAME)
+    if (!accelDir.isDirectory || isSymlink(accelDir)) return null
+    val litertDir = File(accelDir, "litert")
+    if (!litertDir.isDirectory || isSymlink(litertDir)) return null
+    val backendManifest = readBackendManifest(File(litertDir, ACCEL_BACKEND_MANIFEST_NAME))
+    if (backendManifest.corrupted || backendManifest.genDir.isEmpty()) return null
+
+    val compileCacheRoot = File(cacheDir, LITERT_COMPILE_CACHE_DIR_NAME)
+    if (isSymlink(compileCacheRoot)) return null
+    val compileCacheDir = File(compileCacheRoot, backendManifest.genDir)
+    if (isSymlink(compileCacheDir)) return null
+    return compileCacheDir
+}
+
+/**
+ * Return `true` when [cacheDir] has an active staged LiteRT generation directory and no
+ * completed-compilation marker (`.compile_complete`) exists yet in `<cacheDir>/litert_compile_cache/<gen_16hex>`.
+ *
+ * Checking an explicit post-init completion sentinel (instead of any non-empty cache file) ensures
+ * a partial/interrupted 14-subgraph compile still displays `compiling_npu` on the next launch.
+ * Strictly read-only, symlink-safe, and never emits or logs raw paths.
+ */
+internal fun isFirstRunLiteRtCompile(cacheDir: File): Boolean {
+    val compileCacheDir = resolveLiteRtCompileCacheDir(cacheDir) ?: return false
+    if (!compileCacheDir.exists()) return true
+    if (!compileCacheDir.isDirectory) return false
+    val marker = File(compileCacheDir, LITERT_COMPILE_COMPLETE_MARKER)
+    if (isSymlink(marker)) return false
+    return !marker.isFile
+}
+
+/**
+ * Record that all LiteRT subgraphs for the active staged generation finished opening/compiling
+ * cleanly, so subsequent launches can show normal fast `loading_engine` feedback.
+ */
+internal fun markLiteRtCompileComplete(cacheDir: File): Boolean {
+    val compileCacheDir = resolveLiteRtCompileCacheDir(cacheDir) ?: return false
+    val compileCacheRoot = compileCacheDir.parentFile ?: return false
+    if (isSymlink(compileCacheRoot) || isSymlink(compileCacheDir)) return false
+    return try {
+        if (!compileCacheRoot.exists() && !compileCacheRoot.mkdirs()) return false
+        if (isSymlink(compileCacheRoot) || !compileCacheRoot.isDirectory) return false
+        if (!compileCacheDir.exists() && !compileCacheDir.mkdirs()) return false
+        if (isSymlink(compileCacheDir) || !compileCacheDir.isDirectory) return false
+        val marker = File(compileCacheDir, LITERT_COMPILE_COMPLETE_MARKER)
+        if (isSymlink(marker)) return false
+        marker.writeText("ok\n", Charsets.UTF_8)
+        true
+    } catch (_: IOException) {
+        false
+    }
 }
 
 /**

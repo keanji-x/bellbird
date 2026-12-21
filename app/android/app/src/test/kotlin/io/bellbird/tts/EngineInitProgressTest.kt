@@ -1,8 +1,12 @@
 package io.bellbird.tts
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class EngineInitProgressTest {
     @Test
@@ -156,5 +160,85 @@ class EngineInitProgressTest {
             listOf(EngineInitProgress(EngineInitProgress.STAGE_READY, "ming")),
             delivered,
         )
+    }
+
+    @Test
+    fun compilingNpuStageRoundTripsWithoutLeakingPaths() {
+        val progress = EngineInitProgress(
+            EngineInitProgress.STAGE_COMPILING_NPU,
+            cleanModelDisplayLabel("bellbird-ming-litert-npu"),
+        )
+        assertEquals(
+            mapOf("stage" to "compiling_npu", "modelName" to "bellbird-ming-litert-npu"),
+            progress.toMap(),
+        )
+    }
+
+    @Test
+    fun isFirstRunLiteRtCompileDetectsMissingEmptyAndPopulatedCompileCache() {
+        val root = Files.createTempDirectory("bellbird_litert_cache_test").toFile()
+        try {
+            val gen = "gen_0123456789abcdef"
+
+            // Missing top-level manifest (e.g. fresh install or cpu_fallback) -> false.
+            assertFalse(isFirstRunLiteRtCompile(root))
+
+            // QNN-only staged -> false.
+            File(root, ACCEL_STAGED_MANIFEST_NAME).writeText("content:abc\nqnn\n")
+            assertFalse(isFirstRunLiteRtCompile(root))
+
+            // LiteRT staged, missing backend manifest -> false.
+            File(root, ACCEL_STAGED_MANIFEST_NAME).writeText("content:abc\nlitert\n")
+            val litertDir = File(root, "$ACCEL_SUBDIR_NAME/litert").apply { mkdirs() }
+            assertFalse(isFirstRunLiteRtCompile(root))
+
+            // Legacy flat backend manifest (no gen=) -> false.
+            val backendManifest = File(litertDir, ACCEL_BACKEND_MANIFEST_NAME)
+            backendManifest.writeText("content:abc\n")
+            assertFalse(isFirstRunLiteRtCompile(root))
+
+            // Corrupted backend manifest -> false.
+            backendManifest.writeText("content:abc\ngen=not_a_gen\n")
+            assertFalse(isFirstRunLiteRtCompile(root))
+
+            // Valid gen= manifest, missing compile cache dir -> true (first run!).
+            backendManifest.writeText("content:abc\ngen=$gen\n")
+            assertTrue(isFirstRunLiteRtCompile(root))
+
+            // Empty compile cache dir -> true (interrupted or never populated).
+            val compileDir = File(root, "$LITERT_COMPILE_CACHE_DIR_NAME/$gen").apply { mkdirs() }
+            assertTrue(isFirstRunLiteRtCompile(root))
+
+            // Partial compiled file from an interrupted multi-subgraph run -> STILL true!
+            val partialFile = File(compileDir, "ming.dit.cache")
+            partialFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+            assertTrue(isFirstRunLiteRtCompile(root))
+
+            // Marking compile complete after full engine open succeeds -> false (cached launch).
+            assertTrue(markLiteRtCompileComplete(root))
+            assertFalse(isFirstRunLiteRtCompile(root))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun isFirstRunLiteRtCompileRejectsSymlinkedCompileCacheDir() {
+        val root = Files.createTempDirectory("bellbird_litert_symlink_test").toFile()
+        val outside = Files.createTempDirectory("bellbird_litert_outside").toFile()
+        try {
+            val gen = "gen_fedcba9876543210"
+            File(root, ACCEL_STAGED_MANIFEST_NAME).writeText("content:def\nlitert\n")
+            val litertDir = File(root, "$ACCEL_SUBDIR_NAME/litert").apply { mkdirs() }
+            File(litertDir, ACCEL_BACKEND_MANIFEST_NAME).writeText("content:def\ngen=$gen\n")
+            Files.createSymbolicLink(
+                File(root, LITERT_COMPILE_CACHE_DIR_NAME).toPath(),
+                outside.toPath(),
+            )
+            assertFalse(isFirstRunLiteRtCompile(root))
+        } finally {
+            root.deleteRecursively()
+            outside.deleteRecursively()
+        }
     }
 }

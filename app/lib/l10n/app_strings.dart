@@ -1067,6 +1067,17 @@ class AppStrings {
           es: 'Cargando motor del modelo… ($modelName)',
           zh: '正在装载模型引擎…（$modelName）',
         );
+  String engineStatusCompilingNpu(String modelName) => modelName.isEmpty
+      ? _pick(
+          en: 'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)…',
+          es: 'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)…',
+          zh: '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…',
+        )
+      : _pick(
+          en: 'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)… ($modelName)',
+          es: 'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… ($modelName)',
+          zh: '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（$modelName）',
+        );
   String get engineStatusReady => _pick(
     en: 'Engine ready',
     es: 'Motor listo',

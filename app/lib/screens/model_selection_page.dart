@@ -19,6 +19,28 @@ enum _ModelSource { cn, intl, local }
 const String _modelScopeCnResolveBase =
     'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/';
 
+/// Resolves the best downloadable catalog target for [guide].
+///
+/// - Qualcomm devices with a non-empty `hexagonArch` strictly match
+///   `entry.targets[hexagonArch]` and never fall back to `litert_npu`.
+/// - Non-Qualcomm devices eligible for LiteRT (`guide.isLiteRtEligible`) match
+///   `entry.targets['litert_npu']`.
+@visibleForTesting
+ModelTargetArtifact? resolveCatalogTargetForDevice(
+  ModelCatalogEntry? entry,
+  DeviceModelGuideInfo guide,
+) {
+  if (entry == null) return null;
+  final arch = guide.hexagonArch.trim();
+  if (arch.isNotEmpty) {
+    return entry.targets[arch];
+  }
+  if (guide.isLiteRtEligible) {
+    return entry.targets['litert_npu'];
+  }
+  return null;
+}
+
 /// v4 cardless functionalist model selection page.
 ///
 /// Serves both:
@@ -493,14 +515,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     return null;
   }
 
-  ModelTargetArtifact? _targetForDevice(ModelCatalogEntry? entry) {
-    if (entry == null) return null;
-    final arch = _guide.hexagonArch.trim();
-    if (arch.isNotEmpty && entry.targets.containsKey(arch)) {
-      return entry.targets[arch];
-    }
-    return null;
-  }
+  ModelTargetArtifact? _targetForDevice(ModelCatalogEntry? entry) =>
+      resolveCatalogTargetForDevice(entry, _guide);
 
   bool _isTargetAppUpdateRequired(ModelTargetArtifact? target) {
     if (target == null) return false;

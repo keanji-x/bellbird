@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:bellbird/l10n/app_strings.dart';
@@ -3213,6 +3214,248 @@ void main() {
       expect(find.text('CN Only Remote Model'), findsNothing);
       expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
       expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+    },
+  );
+
+  test(
+    'resolveCatalogTargetForDevice matches litert_npu strictly for eligible non-Qualcomm devices',
+    () {
+      const v79Artifact = ModelTargetArtifact(
+        version: '0.4.0',
+        fileName: 'bellbird-ming-v79.bbpack',
+        sizeBytes: 1500000000,
+        sha256:
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        cnPath: 'models/bellbird-ming-v79.bbpack',
+        intlUrl: '',
+      );
+      const litertArtifact = ModelTargetArtifact(
+        version: '0.4.0',
+        fileName: 'bellbird-ming-litert-npu.bbpack',
+        sizeBytes: 2074325190,
+        sha256:
+            'caf51519a098fdc78598968c8ddcdf0bdea5cc74c26f2e128e01c93c70ca385a',
+        cnPath: 'models/bellbird-ming-litert-npu.bbpack',
+        intlUrl: '',
+      );
+      const entryBoth = ModelCatalogEntry(
+        id: 'ming_dense',
+        name: 'Ming 0.5B',
+        sizeBytes: 1500000000,
+        capabilities: [ModelCapability.tts],
+        status: ModelCatalogStatus.available,
+        targets: {
+          'v79': v79Artifact,
+          'litert_npu': litertArtifact,
+        },
+      );
+      const entryLitertOnly = ModelCatalogEntry(
+        id: 'ming_dense',
+        name: 'Ming 0.5B',
+        sizeBytes: 2074325190,
+        capabilities: [ModelCapability.tts],
+        status: ModelCatalogStatus.available,
+        targets: {'litert_npu': litertArtifact},
+      );
+
+      // Qualcomm v79 -> always picks v79, never litert_npu even if v79 absent.
+      const qcomV79 = DeviceModelGuideInfo(
+        socModel: 'SM8750',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v79',
+        hexagonArch: 'v79',
+        supportTier: 'verified',
+        litertPluginBundled: true,
+      );
+      expect(resolveCatalogTargetForDevice(entryBoth, qcomV79), v79Artifact);
+      expect(resolveCatalogTargetForDevice(entryLitertOnly, qcomV79), isNull);
+
+      // Qualcomm v69 / detect_only / unknown / conflict -> always null.
+      const qcomV69 = DeviceModelGuideInfo(
+        socModel: 'SM8475',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v69',
+        hexagonArch: 'v69',
+        supportTier: 'verified',
+        litertPluginBundled: true,
+      );
+      const qcomDetectOnly = DeviceModelGuideInfo(
+        socModel: 'SM8635',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v73',
+        hexagonArch: 'v73',
+        supportTier: 'detect_only',
+        litertPluginBundled: true,
+      );
+      const qcomUnknown = DeviceModelGuideInfo(
+        socModel: 'SM8950',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'unknown',
+        hexagonArch: '',
+        supportTier: 'unknown',
+        litertPluginBundled: true,
+      );
+      const conflict = DeviceModelGuideInfo(
+        socModel: 'SM8750',
+        hardware: 'mt6991',
+        vendor: '',
+        targetTag: 'unknown',
+        hexagonArch: '',
+        supportTier: 'unknown',
+        litertPluginBundled: true,
+      );
+      expect(resolveCatalogTargetForDevice(entryBoth, qcomV69), isNull);
+      expect(resolveCatalogTargetForDevice(entryBoth, qcomDetectOnly), isNull);
+      expect(resolveCatalogTargetForDevice(entryLitertOnly, qcomUnknown), isNull);
+      expect(resolveCatalogTargetForDevice(entryLitertOnly, conflict), isNull);
+
+      // MediaTek MT6991 (registered litert:npu) -> picks litert_npu.
+      const mt6991WithPlugin = DeviceModelGuideInfo(
+        socModel: 'MT6991',
+        hardware: 'mt6991',
+        vendor: 'mediatek',
+        targetTag: 'litert:npu',
+        hexagonArch: '',
+        supportTier: 'compat',
+        litertPluginBundled: true,
+      );
+      expect(
+        resolveCatalogTargetForDevice(entryBoth, mt6991WithPlugin),
+        litertArtifact,
+      );
+      expect(mt6991WithPlugin.chipSupportState, ChipSupportState.supported);
+
+      // Without LiteRT plugin bundled, MT6991 chipSupportState stays unsupported
+      // (prevents QNN-only APKs from downloading unusable LiteRT packs).
+      const mt6991NoPlugin = DeviceModelGuideInfo(
+        socModel: 'MT6991',
+        hardware: 'mt6991',
+        vendor: 'mediatek',
+        targetTag: 'litert:npu',
+        hexagonArch: '',
+        supportTier: 'compat',
+        litertPluginBundled: false,
+      );
+      expect(
+        resolveCatalogTargetForDevice(entryBoth, mt6991NoPlugin),
+        litertArtifact,
+      );
+      expect(mt6991NoPlugin.chipSupportState, ChipSupportState.unsupported);
+
+      // Unregistered MediaTek / Google Tensor (AllowSelfProbe with LiteRT plugin)
+      // -> picks litert_npu and derives supported.
+      const mt6989 = DeviceModelGuideInfo(
+        socModel: 'MT6989',
+        hardware: 'mt6989_evb',
+        vendor: 'mediatek',
+        targetTag: 'unknown',
+        hexagonArch: '',
+        supportTier: 'self_probe',
+        litertPluginBundled: true,
+      );
+      final tensor = DeviceModelGuideInfo.fromMap({
+        'socModel': 'Google Tensor G4',
+        'hardware': 'tensor',
+        'vendor': 'google',
+        'targetTag': 'unknown',
+        'hexagonArch': '',
+        'supportTier': 'self_probe',
+        'litertPluginBundled': true,
+      });
+      expect(resolveCatalogTargetForDevice(entryLitertOnly, mt6989), litertArtifact);
+      expect(mt6989.chipSupportState, ChipSupportState.supported);
+      expect(tensor.litertPluginBundled, isTrue);
+      expect(resolveCatalogTargetForDevice(entryLitertOnly, tensor), litertArtifact);
+      expect(tensor.chipSupportState, ChipSupportState.supported);
+    },
+  );
+
+  testWidgets(
+    'MT6991 with LiteRT plugin resolves and downloads litert_npu bbpack in-app',
+    (tester) async {
+      const litertSha =
+          'caf51519a098fdc78598968c8ddcdf0bdea5cc74c26f2e128e01c93c70ca385a';
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+        deviceModelGuideInfo: const DeviceModelGuideInfo(
+          socModel: 'MT6991',
+          hardware: 'mt6991',
+          board: 'mt6991',
+          displaySocCode: 'MT6991',
+          chipNameZh: '天玑 9400+',
+          chipNameEn: 'Dimensity 9400+',
+          vendor: 'mediatek',
+          targetTag: 'litert:npu',
+          hexagonArch: '',
+          supportTier: 'compat',
+          chipSupportState: ChipSupportState.supported,
+          litertPluginBundled: true,
+          appVersionCode: 400,
+        ),
+      )
+        ..remoteCatalogJson = jsonEncode({
+          'schemaVersion': 1,
+          'updatedAt': '2026-12-21',
+          'models': [
+            {
+              'id': 'ming_dense',
+              'name': 'Ming 0.5B',
+              'sizeBytes': 2074325190,
+              'capabilities': ['tts'],
+              'status': 'available',
+              'targets': {
+                'litert_npu': {
+                  'version': '0.4.0',
+                  'fileName': 'bellbird-ming-litert-npu.bbpack',
+                  'sizeBytes': 2074325190,
+                  'sha256': litertSha,
+                  'cnPath': 'models/bellbird-ming-litert-npu.bbpack',
+                  'intlUrl':
+                      'https://huggingface.co/xiejiann/bellbird/resolve/main/bellbird-ming-litert-npu.bbpack',
+                },
+              },
+            },
+          ],
+        })
+        ..downloadModelResult = const ModelTransferResult(
+          ok: true,
+          code: 'OK',
+          initialized: true,
+        );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: bridge.deviceModelGuideInfo,
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('chip_guidance_unsupported')), findsNothing);
+      expect(find.byKey(const Key('model_row_ming_dense')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.lastDownloadFileName, 'bellbird-ming-litert-npu.bbpack');
+      expect(
+        bridge.lastDownloadUrl,
+        'https://modelscope.cn/models/KeanjiX/bellbird/resolve/master/models/bellbird-ming-litert-npu.bbpack',
+      );
     },
   );
 }
