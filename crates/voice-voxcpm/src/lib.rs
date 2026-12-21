@@ -34,12 +34,12 @@ pub(crate) use engine::{
     compute_prefill_effective_max_len, encode_cold_start_prompt_tokens, is_empty_prompt_tokens,
     resolve_ref_controlled_prompt_tokens, MIN_HTP_CONTROL_DECODE_HEADROOM,
 };
-pub(crate) use engine::BatchPatchEvent;
+pub(crate) use engine::{BatchGenRequest, BatchPatchEvent, BatchThermalOpts};
 pub use engine::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpmBatchStats, VoxCpmGenerateConfig, VoxCpmNativeSynthOutput,
     VoxCpmStageBreakdown, VoxCpmSynthStats,
 };
-pub(crate) use local_modules::solve_cfm_euler_cfg_guarded;
+pub(crate) use local_modules::{solve_cfm_euler_cfg_guarded, CfmSolveSpec};
 pub use local_modules::{
     cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
     sinusoidal_pos_emb, solve_cfm_euler_cfg, MAX_DIFFUSION_STEPS,

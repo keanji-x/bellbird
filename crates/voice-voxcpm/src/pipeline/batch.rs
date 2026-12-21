@@ -10,15 +10,15 @@ use voice_dsp::{
 use voice_hal::{ClusterRole, ClusterThreadPool};
 
 use super::anchor::VoiceAnchorMode;
-use super::custom_voices::resolve_custom_voice_prompt;
-use super::resident::ensure_prompt_embeds_cached;
+use super::custom_voices::{resolve_custom_voice_prompt, CustomVoiceResolveCtx};
+use super::resident::{ensure_prompt_embeds_cached, EmbedCacheCtx};
 use super::super::{
-    scheduler, BatchPatchEvent, VoxCpmGenerateConfig, VoxCpmVoicePrompt,
-    VOCODER_JOB_QUEUE_CAPACITY,
+    scheduler, BatchGenRequest, BatchPatchEvent, BatchThermalOpts, VoxCpmGenerateConfig,
+    VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
 };
 use super::super::audio_vae::AudioVaeStage;
 use crate::profile::Stage;
-use super::{snapshot_voice_prompt, VoxCpm15Pipeline};
+use super::{snapshot_voice_prompt, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use voice_runtime::accel::PerfHint;
 use voice_runtime::decoder::DecoderSession;
 use voice_runtime::diagnostics;
@@ -196,10 +196,12 @@ impl VoxCpm15Pipeline {
                             &prompt_key,
                             prompt_version,
                             &mut pr,
-                            eng,
-                            &ar_pool,
-                            &shared,
-                            lock_perf_hint,
+                            &EmbedCacheCtx {
+                                eng,
+                                ar_pool: &ar_pool,
+                                shared: &shared,
+                                perf_hint: lock_perf_hint,
+                            },
                             &cancel_worker,
                         ) {
                             let _ = send_batch_cancellable(
@@ -214,16 +216,18 @@ impl VoxCpm15Pipeline {
                     None if is_custom_voice => {
                         match resolve_custom_voice_prompt(
                             &voice_id,
-                            &cache_dir,
-                            container,
-                            has_audio_encoder,
-                            eng,
-                            &ar_pool,
-                            &shared,
-                            &voices_dir,
-                            &custom_digests,
-                            &encode_gate,
-                            lock_perf_hint,
+                            &CustomVoiceResolveCtx {
+                                cache_dir: &cache_dir,
+                                container,
+                                has_audio_encoder,
+                                eng,
+                                ar_pool: &ar_pool,
+                                shared: &shared,
+                                voices_dir: &voices_dir,
+                                custom_digests: &custom_digests,
+                                encode_gate: &encode_gate,
+                                perf_hint: lock_perf_hint,
+                            },
                             &cancel_worker,
                         ) {
                             Ok((_, pr)) => Some(pr),
@@ -248,17 +252,19 @@ impl VoxCpm15Pipeline {
                         };
                         match VoxCpm15Pipeline::ensure_builtin_prompt_locked(
                             b_voice,
-                            container,
-                            &cache_dir,
-                            has_audio_encoder,
-                            eng,
-                            &ar_pool,
-                            &shared,
-                            &voices_dir,
-                            &builtin_anchor_lock,
-                            &encode_gate,
-                            lock_perf_hint,
-                            Some(&status),
+                            &BuiltinAnchorCtx {
+                                container,
+                                cache_dir: &cache_dir,
+                                has_audio_encoder,
+                                eng,
+                                ar_pool: &ar_pool,
+                                shared: &shared,
+                                voices_dir: &voices_dir,
+                                builtin_anchor_lock: &builtin_anchor_lock,
+                                encode_gate: &encode_gate,
+                                perf_hint: lock_perf_hint,
+                                thermal_status: Some(&status),
+                            },
                             &cancel_worker,
                         ) {
                             Ok((_, pr)) => Some(pr),
@@ -466,11 +472,15 @@ impl VoxCpm15Pipeline {
                         .generate_latents_sentences_batch_with_thermal(
                             &ar_pool,
                             &seg_texts,
-                            4,
-                            &cfg,
+                            &BatchGenRequest {
+                                batch_size: 4,
+                                cfg: &cfg,
+                                thermal: BatchThermalOpts {
+                                    thermal_status: Some(&status),
+                                    feedback: Some(&worker_runway),
+                                },
+                            },
                             &cancel_worker,
-                            Some(&status),
-                            Some(&worker_runway),
                             |ev| match ev {
                                 BatchPatchEvent::Patch {
                                     sentence_idx: seg_idx,

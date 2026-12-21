@@ -220,6 +220,15 @@ pub(super) fn validate_patch_encode_io(
     Ok(out_lm_embed.len() / input.batch_size)
 }
 
+/// Borrowed input bundle for [`LmBackboneSession::decode_lanes`].
+pub struct LmDecodeLanes<'a> {
+    pub ids: &'a [usize],
+    pub positions: &'a [usize; 4],
+    pub x: &'a [f32],
+    pub rope: Option<(&'a [f32], &'a [f32])>,
+    pub hint: PerfHint,
+}
+
 /// Exclusive per-utterance session over a stateful static-KV LM accelerator.
 ///
 /// Holding `&mut dyn LmBackboneSession` statically guarantees no other stream can reset or
@@ -236,14 +245,9 @@ pub trait LmBackboneSession {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decode_lanes(
         &mut self,
-        _ids: &[usize],
-        _positions: &[usize; 4],
-        _x: &[f32],
-        _rope: Option<(&[f32], &[f32])>,
-        _hint: PerfHint,
+        _req: &LmDecodeLanes<'_>,
         _out: &mut [f32],
         _cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -267,6 +271,7 @@ pub trait LmBackboneSession {
     /// Invalidate any recorded persistent KV prefix snapshot.
     fn clear_cached_prefix(&mut self) {}
 
+    /// Public trait contract stays flat for `voice-cli` compatibility.
     #[allow(clippy::too_many_arguments)]
     fn step_base(
         &mut self,
@@ -290,6 +295,7 @@ pub trait LmBackboneSession {
 
     /// Chunked causal prefill for `base_lm` (`seq_len` tokens starting at `start_pos`).
     /// Default implementation loops `step_base`; HTP implementations submit 16-token chunks.
+    /// Public trait contract stays flat for `voice-cli` compatibility.
     #[allow(clippy::too_many_arguments)]
     fn prefill_base(
         &mut self,

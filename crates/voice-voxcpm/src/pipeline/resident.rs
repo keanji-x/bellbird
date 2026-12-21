@@ -107,42 +107,46 @@ const _: fn() = || {
 pub(super) const STYLE_ANCHOR_PERMIT_WAIT_MS: u64 = 3_000;
 pub(super) const STYLE_ANCHOR_PERMIT_POLL_MS: u64 = 15;
 
+/// Context for [`recover_prepared_resident`].
+pub(super) struct ResidentRecoveryCtx<'a> {
+    pub(super) prepared: &'a std::sync::RwLock<Option<Arc<PreparedVox>>>,
+    pub(super) npu_only: bool,
+    pub(super) cache_dir: &'a Path,
+    pub(super) accel_cfg: &'a AccelOffloadConfig,
+    pub(super) staged_backends: Option<&'a [(String, PathBuf)]>,
+    pub(super) npu_reinit_attempts: &'a std::sync::atomic::AtomicUsize,
+    pub(super) profile: &'a DeviceProfile,
+    pub(super) shared: &'a Arc<VoxCpmSharedCache>,
+    pub(super) vocoder_precision: VocoderPrecision,
+}
+
 /// Recover a poisoned resident `PreparedVox` using either bounded Full-NPU re-initialization
 /// (for `npu_only` slim bundles) or clean `CpuOnly` fallback (for full hybrid bundles).
 /// Fails fast when the pipeline is currently parked (`None`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_prepared_resident(
-    prepared: &std::sync::RwLock<Option<Arc<PreparedVox>>>,
-    npu_only: bool,
-    cache_dir: &Path,
-    accel_cfg: &AccelOffloadConfig,
-    staged_backends: Option<&[(String, PathBuf)]>,
-    npu_reinit_attempts: &std::sync::atomic::AtomicUsize,
-    profile: &DeviceProfile,
-    shared: &Arc<VoxCpmSharedCache>,
-    vocoder_precision: VocoderPrecision,
+    ctx: &ResidentRecoveryCtx<'_>,
 ) -> Result<(Arc<PreparedVox>, bool), TtsError> {
     let parked_err = || TtsError::Internal("VoxCPM model is parked; activate before synthesis".into());
     let current = {
-        let guard = prepared.read().unwrap_or_else(|e| e.into_inner());
+        let guard = ctx.prepared.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(Arc::clone).ok_or_else(parked_err)?
     };
     let needs_recovery = |cur: &PreparedVox| {
         let (_, _, health) = cur.borrow_owner();
         health.is_poisoned()
-            && (npu_only || cur.borrow_dependent().execution_profile().offloads_loc_dit())
+            && (ctx.npu_only || cur.borrow_dependent().execution_profile().offloads_loc_dit())
     };
     if !needs_recovery(&current) {
         return Ok((current, true));
     }
-    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    let mut slot = ctx.prepared.write().unwrap_or_else(|e| e.into_inner());
     let cur = slot.as_ref().ok_or_else(parked_err)?;
     if !needs_recovery(cur) {
         return Ok((Arc::clone(cur), true));
     }
     let (container, repack, _) = cur.borrow_owner();
-    let recovered = if npu_only {
-        let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
+    let recovered = if ctx.npu_only {
+        let attempt = ctx.npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
         if attempt >= MAX_NPU_ONLY_REINITS {
             return Err(TtsError::InvalidModel(format!(
                 "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
@@ -155,13 +159,13 @@ pub(super) fn recover_prepared_resident(
             )
         });
         let fresh_bundle = resolve_voxcpm_accel_bundle(
-            profile,
-            cache_dir,
+            ctx.profile,
+            ctx.cache_dir,
             container.model_fingerprint,
             true,
             cur.borrow_dependent().dims.dit_mean_mode,
-            accel_cfg,
-            staged_backends,
+            ctx.accel_cfg,
+            ctx.staged_backends,
         );
         let fresh_health = Arc::clone(&fresh_bundle.health);
         PreparedVox::try_new(
@@ -170,10 +174,10 @@ pub(super) fn recover_prepared_resident(
                 VoxCpm15Engine::load_with_bundle_and_precision(
                     model,
                     cache,
-                    profile.isa_tier,
-                    shared,
+                    ctx.profile.isa_tier,
+                    ctx.shared,
                     &fresh_bundle,
-                    vocoder_precision,
+                    ctx.vocoder_precision,
                 )
             },
         )?
@@ -190,10 +194,10 @@ pub(super) fn recover_prepared_resident(
                 VoxCpm15Engine::load_with_bundle_and_precision(
                     model,
                     cache,
-                    profile.isa_tier,
-                    shared,
+                    ctx.profile.isa_tier,
+                    ctx.shared,
                     &cpu_bundle,
-                    vocoder_precision,
+                    ctx.vocoder_precision,
                 )
             },
         )?
@@ -230,27 +234,38 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Context for [`ensure_prompt_embeds_cached`].
+pub(super) struct EmbedCacheCtx<'a, 'b> {
+    pub(super) eng: &'a VoxCpm15Engine<'b>,
+    pub(super) ar_pool: &'a ClusterThreadPool,
+    pub(super) shared: &'a VoxCpmSharedCache,
+    pub(super) perf_hint: PerfHint,
+}
+
 pub(super) fn ensure_prompt_embeds_cached(
     voice_id: &str,
     version: u64,
     prompt: &mut VoxCpmVoicePrompt,
-    eng: &VoxCpm15Engine,
-    ar_pool: &ClusterThreadPool,
-    shared: &VoxCpmSharedCache,
-    perf_hint: PerfHint,
+    ctx: &EmbedCacheCtx<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<(), TtsError> {
     if prompt.cached_feat_embeds.is_none() && !prompt.prompt_patches.is_empty() {
         let _phase = enter(Phase::AnchorInit);
         let start = Instant::now();
-        let result = eng.preencode_prompt_patches(ar_pool, &prompt.prompt_patches, perf_hint, cancel);
+        let result = ctx.eng.preencode_prompt_patches(
+            ctx.ar_pool,
+            &prompt.prompt_patches,
+            ctx.perf_hint,
+            cancel,
+        );
         observation::record(|s| {
             s.anchor_ms += start.elapsed().as_secs_f64() * 1000.;
             s.anchor_failed |= result.is_err();
         });
         let embeds = result?;
-        let _ = shared.set_prompt_embeds_if_present(voice_id, version, embeds.clone());
+        let _ = ctx
+            .shared
+            .set_prompt_embeds_if_present(voice_id, version, embeds.clone());
         prompt.cached_feat_embeds = Some(embeds);
     }
     Ok(())

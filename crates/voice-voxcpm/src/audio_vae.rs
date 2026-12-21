@@ -57,6 +57,23 @@ fn pack_f16_matrix_to_i8_smmla(w_f16: &[u16], n: usize, k: usize) -> (Vec<i8>, V
     (packed, b_sc)
 }
 
+/// Borrowed scratch buffers for pointwise/transposed AudioVAE convolutions.
+pub(super) struct ConvScratch<'a> {
+    pub(super) w_f32_buf: &'a mut Vec<f32>,
+    pub(super) a_q8_buf: &'a mut Vec<i8>,
+    pub(super) a_sc_buf: &'a mut Vec<f32>,
+}
+
+/// Borrowed recurrent state and scratch buffers for [`CausalTransConv1d::forward_stateful`].
+pub(super) struct TransConvState<'a> {
+    pub(super) prev_frame: &'a mut [f32],
+    pub(super) has_prev: &'a mut bool,
+    pub(super) w_f16_buf: &'a mut Vec<u16>,
+    pub(super) w_f32_buf: &'a mut Vec<f32>,
+    pub(super) a_q8_buf: &'a mut Vec<i8>,
+    pub(super) a_sc_buf: &'a mut Vec<f32>,
+}
+
 /// Pointwise 1×1 Conv1d (`[C_out, C_in, 1]` FP16 zero-copy -> W8A8 i8mm SMMLA or FP16 NEON).
 pub(super) struct PointwiseConv1d<'a> {
     pub(super) weight: FloatWeightView<'a>,
@@ -95,18 +112,20 @@ impl<'a> PointwiseConv1d<'a> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward(
         &self,
         pool: &ClusterThreadPool,
         input: &[f32],
         t_len: usize,
-        w_scratch: &mut Vec<f32>,
-        a_q8_buf: &mut Vec<i8>,
-        a_sc_buf: &mut Vec<f32>,
+        scratch: &mut ConvScratch<'_>,
         out: &mut [f32],
         add_to_out: bool,
     ) {
+        let ConvScratch {
+            w_f32_buf: w_scratch,
+            a_q8_buf,
+            a_sc_buf,
+        } = scratch;
         if t_len == 0 {
             return;
         }
@@ -311,20 +330,20 @@ impl<'a> CausalTransConv1d<'a> {
     /// Stateful polyphase causal transposed conv (`[T_in, C_in] -> [T_in * stride, C_out]`).
     /// `prev_frame` holds the single previous input frame `[C_in]` (zero-initialized on chunk 0,
     /// matching unpadded `ConvTranspose1d` trimmed by `stride` on the right).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_stateful(
         &self,
         pool: &ClusterThreadPool,
         input: &[f32],
         t_in: usize,
-        prev_frame: &mut [f32],
-        has_prev: &mut bool,
-        w_f16_buf: &mut Vec<u16>,
-        w_f32_buf: &mut Vec<f32>,
-        a_q8_buf: &mut Vec<i8>,
-        a_sc_buf: &mut Vec<f32>,
+        state: &mut TransConvState<'_>,
         out: &mut [f32],
     ) {
+        let prev_frame: &mut [f32] = state.prev_frame;
+        let has_prev: &mut bool = state.has_prev;
+        let w_f16_buf: &mut Vec<u16> = state.w_f16_buf;
+        let w_f32_buf: &mut Vec<f32> = state.w_f32_buf;
+        let a_q8_buf: &mut Vec<i8> = state.a_q8_buf;
+        let a_sc_buf: &mut Vec<f32> = state.a_sc_buf;
         let c_in = self.c_in;
         let c_out = self.c_out;
         let k_size = self.kernel;
@@ -1038,9 +1057,11 @@ impl<'a> AudioVaeDecoder<'a> {
                 pool,
                 tmp1,
                 cur_t,
-                &mut state.w_f32_buf,
-                &mut state.a_q8_buf,
-                &mut state.a_sc_buf,
+                &mut ConvScratch {
+                    w_f32_buf: &mut state.w_f32_buf,
+                    a_q8_buf: &mut state.a_q8_buf,
+                    a_sc_buf: &mut state.a_sc_buf,
+                },
                 x,
                 false,
             );
@@ -1076,12 +1097,14 @@ impl<'a> AudioVaeDecoder<'a> {
                     pool,
                     x,
                     cur_t,
-                    prev_frame,
-                    has_prev,
-                    &mut state.w_f16_buf,
-                    &mut state.w_f32_buf,
-                    &mut state.a_q8_buf,
-                    &mut state.a_sc_buf,
+                    &mut TransConvState {
+                        prev_frame,
+                        has_prev,
+                        w_f16_buf: &mut state.w_f16_buf,
+                        w_f32_buf: &mut state.w_f32_buf,
+                        a_q8_buf: &mut state.a_q8_buf,
+                        a_sc_buf: &mut state.a_sc_buf,
+                    },
                     y,
                 );
             }
@@ -1120,9 +1143,11 @@ impl<'a> AudioVaeDecoder<'a> {
                     pool,
                     &state.buf_tmp2[..cur_len],
                     cur_t,
-                    &mut state.w_f32_buf,
-                    &mut state.a_q8_buf,
-                    &mut state.a_sc_buf,
+                    &mut ConvScratch {
+                        w_f32_buf: &mut state.w_f32_buf,
+                        a_q8_buf: &mut state.a_q8_buf,
+                        a_sc_buf: &mut state.a_sc_buf,
+                    },
                     &mut state.buf_x[..cur_len],
                     true,
                 );

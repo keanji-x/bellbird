@@ -241,8 +241,18 @@ impl<'a> EncoderResUnit<'a> {
         let mut a_q8 = Vec::new();
         let mut a_sc = Vec::new();
         // `add_to_out = true` fuses the residual addition `x += conv2_pw(sb)` directly in-place.
-        self.conv2_pw
-            .forward(pool, sb, t_len, &mut w_scratch, &mut a_q8, &mut a_sc, x, true);
+        self.conv2_pw.forward(
+            pool,
+            sb,
+            t_len,
+            &mut crate::audio_vae::ConvScratch {
+                w_f32_buf: &mut w_scratch,
+                a_q8_buf: &mut a_q8,
+                a_sc_buf: &mut a_sc,
+            },
+            x,
+            true,
+        );
     }
 }
 

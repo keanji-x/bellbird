@@ -146,12 +146,14 @@ impl VoiceAnchorStore for VoxCpm15Pipeline {
         cancel: &CancelToken,
     ) -> Result<StoredVoiceMeta, TtsError> {
         self.enroll_pcm_anchor(
-            display_name,
-            pcm_i16,
-            sample_rate,
-            language_tag,
-            AnchorOrigin::Cloned,
-            None,
+            super::custom_voices::EnrollPcmRequest {
+                display_name,
+                pcm_i16,
+                sample_rate,
+                language_tag,
+                origin: AnchorOrigin::Cloned,
+                transcript: None,
+            },
             cancel,
         )
     }
