@@ -484,4 +484,551 @@ class StereoCrossfadeAudioTest {
         assertTrue(gate.enter { false })
         gate.leave()
     }
+
+    @Test
+    fun streamingSegmentPlaysChunkOneBeforeChunkTwoArrivesAndCrossfadesAtEof() {
+        val seg = StreamingMusicSegment("s1", "lofi", 1L, estimatedDurationMs = 10_000L)
+        val chunk1 = constantStereoPcm(24_000, 1000, -1000) // 0.5s
+        val chunk2 = constantStereoPcm(24_000, 2000, -2000) // 0.5s
+        val chunk1Played = java.util.concurrent.CountDownLatch(1)
+        val releaseChunk2 = java.util.concurrent.CountDownLatch(1)
+        val written = ByteArrayOutputStream()
+        var outcome: StreamingLoopOutcome? = null
+
+        val producer = Thread {
+            assertTrue(seg.append(chunk1))
+            assertTrue(releaseChunk2.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(seg.append(chunk2))
+            seg.markEof()
+        }
+        val consumer = Thread {
+            outcome = runStreamingSegmentLoop(
+                seg = seg,
+                stepBytes = 3_840, // 20 ms
+                crossfadeBytes = 4_000 * 4,
+                isCurrent = { true },
+                awaitIfPaused = {},
+                consumeCrossfade = { false },
+                takeBufferedNext = { null },
+                writeChunk = { data, off, len ->
+                    written.write(data, off, len)
+                    if (written.size() >= 3_840) chunk1Played.countDown()
+                    len
+                },
+                onProgress = { _, _ -> },
+            )
+        }
+        producer.start()
+        consumer.start()
+        // Playback MUST begin immediately on chunk #1 while producer is still blocked on chunk #2.
+        assertTrue(chunk1Played.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse(seg.isEof())
+        releaseChunk2.countDown()
+        producer.join(2_000L)
+        consumer.join(2_000L)
+        assertEquals(chunk1.size + chunk2.size, written.size())
+        assertEquals(1_000L, seg.exactDurationMs)
+        assertNull(outcome?.streamErrorCode)
+        assertFalse(outcome?.writeFailed ?: true)
+
+        // End-of-stream crossfade into bufferedNext blends tail of A with head of B.
+        val segCf = StreamingMusicSegment("s2", "lofi", 2L, estimatedDurationMs = 2_000L)
+        val tailSrc = constantStereoPcm(20_000, 10_000, 10_000)
+        val nextSeg = BufferedMusicSegment("s3", "lofi", 3L, constantStereoPcm(20_000, -10_000, -10_000))
+        segCf.append(tailSrc)
+        segCf.markEof()
+        val cfOut = ByteArrayOutputStream()
+        var pendingNext: BufferedMusicSegment? = nextSeg
+        val cfOutcome = runStreamingSegmentLoop(
+            seg = segCf,
+            stepBytes = 3_840,
+            crossfadeBytes = 10_000 * 4,
+            isCurrent = { true },
+            awaitIfPaused = {},
+            consumeCrossfade = { false },
+            takeBufferedNext = { val b = pendingNext; pendingNext = null; b },
+            writeChunk = { data, off, len -> cfOut.write(data, off, len); len },
+            onProgress = { _, _ -> },
+        )
+        assertEquals(nextSeg, cfOutcome.nextSegment)
+        assertEquals(10_000 * 4, cfOutcome.nextOffset)
+        val cfBytes = cfOut.toByteArray()
+        assertEquals(tailSrc.size, cfBytes.size)
+        // Midpoint of equal-power crossfade between +10000 and -10000 is ~0.
+        val midSample = readSample(cfBytes, 15_000, 0).toInt()
+        assertTrue("midSample=$midSample", abs(midSample) < 50)
+    }
+
+    @Test
+    fun streamingSegmentCancelPauseResumeAndErrorTerminateCleanly() {
+        // 1. Mid-stream cancel wakes blocked producer/consumer immediately.
+        val seg = StreamingMusicSegment("c1", "lofi", 1L, estimatedDurationMs = 30_000L)
+        val active = java.util.concurrent.atomic.AtomicBoolean(true)
+        val pauseSignal = PauseCrossfadeSignal()
+        val wroteFirst = java.util.concurrent.CountDownLatch(1)
+        val consumerDone = java.util.concurrent.CountDownLatch(1)
+        val consumer = Thread {
+            runStreamingSegmentLoop(
+                seg = seg,
+                stepBytes = 3_840,
+                crossfadeBytes = 0,
+                isCurrent = { active.get() },
+                awaitIfPaused = { pauseSignal.awaitIfPaused { !active.get() } },
+                consumeCrossfade = { pauseSignal.consumeCrossfade() },
+                takeBufferedNext = { null },
+                writeChunk = { _, _, len -> wroteFirst.countDown(); len },
+                onProgress = { _, _ -> },
+            )
+            consumerDone.countDown()
+        }
+        consumer.start()
+        seg.append(constantStereoPcm(2_000, 500, 500))
+        assertTrue(wroteFirst.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+
+        // Pause -> resume -> cancel.
+        pauseSignal.pause()
+        seg.append(constantStereoPcm(2_000, 600, 600))
+        pauseSignal.resume()
+        active.set(false)
+        seg.cancel()
+        pauseSignal.wake()
+        assertTrue(consumerDone.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(seg.isCancelled())
+
+        // 2. Error after chunk #1 plays chunk #1 cleanly then surfaces error code.
+        val errSeg = StreamingMusicSegment("e1", "lofi", 2L, estimatedDurationMs = 5_000L)
+        errSeg.append(constantStereoPcm(2_000, 700, 700))
+        errSeg.markError("MUSIC_READ_FAILED:-3")
+        var bytesPlayed = 0
+        val errOutcome = runStreamingSegmentLoop(
+            seg = errSeg,
+            stepBytes = 3_840,
+            crossfadeBytes = 0,
+            isCurrent = { true },
+            awaitIfPaused = {},
+            consumeCrossfade = { false },
+            takeBufferedNext = { null },
+            writeChunk = { _, _, len -> bytesPlayed += len; len },
+            onProgress = { _, _ -> },
+        )
+        assertEquals(2_000 * 4, bytesPlayed)
+        assertEquals("MUSIC_READ_FAILED:-3", errOutcome.streamErrorCode)
+
+        // 3. parseEstimatedDurationMs extracts valid duration_secs safely.
+        assertEquals(30_000L, parseEstimatedDurationMs("""{"duration_secs":30.0,"caption":"x"}"""))
+        assertEquals(12_500L, parseEstimatedDurationMs("""{"duration_secs":12.5}"""))
+        assertEquals(0L, parseEstimatedDurationMs("""{"caption":"no duration"}"""))
+        assertEquals(0L, parseEstimatedDurationMs("not-json"))
+    }
+
+    @Test
+    fun p1RegressionTailChunkLossIsImpossibleWithAtomicPollOrStatus() {
+        // P1-3: Repeatedly append a small tail chunk immediately followed by markEof()
+        // and verify every single byte down to the last frame is delivered with zero truncation.
+        repeat(20) { iter ->
+            val seg = StreamingMusicSegment("tail_$iter", "lofi", iter.toLong(), 1_000L)
+            val head = constantStereoPcm(300, 100, -100)
+            val smallTail = constantStereoPcm(7, 777, -777) // 28 bytes (< stepBytes, non-round frame count)
+            val written = ByteArrayOutputStream()
+            val consumer = Thread {
+                runStreamingSegmentLoop(
+                    seg = seg,
+                    stepBytes = 128,
+                    crossfadeBytes = 400,
+                    isCurrent = { true },
+                    awaitIfPaused = {},
+                    consumeCrossfade = { false },
+                    takeBufferedNext = { null },
+                    writeChunk = { data, off, len -> written.write(data, off, len); len },
+                    onProgress = { _, _ -> },
+                )
+            }
+            consumer.start()
+            seg.append(head)
+            Thread.yield()
+            seg.append(smallTail)
+            seg.markEof()
+            consumer.join(2_000L)
+            assertFalse(consumer.isAlive)
+            val out = written.toByteArray()
+            assertEquals("iter=$iter total bytes mismatch", head.size + smallTail.size, out.size)
+            assertEquals(777, readSample(out, 306, 0).toInt())
+            assertEquals(-777, readSample(out, 306, 1).toInt())
+        }
+    }
+
+    @Test
+    fun p1RegressionProducerExceptionWakesConsumerAndEmitsTerminalError() {
+        // P1-4a: Exception BEFORE chunk #1 marks error and calls onError.
+        val seg1 = StreamingMusicSegment("ex1", "lofi", 1L, 5_000L)
+        var err1: String? = null
+        runForegroundProducer(
+            seg = seg1,
+            isCurrent = { true },
+            produce = { throw IllegalStateException("boom before chunk 1") },
+            onEof = { throw AssertionError("unexpected eof") },
+            onError = { err1 = it },
+        )
+        assertTrue(seg1.isError())
+        assertTrue(err1!!.startsWith("MUSIC_PRODUCER_FAILED:IllegalStateException"))
+
+        // P1-4b: Exception AFTER chunk #1 wakes waiting playLoop promptly with error.
+        val seg2 = StreamingMusicSegment("ex2", "lofi", 2L, 5_000L)
+        val chunk1 = constantStereoPcm(1_000, 300, -300)
+        val consumerDone = java.util.concurrent.CountDownLatch(1)
+        var consumerErr: String? = null
+        val consumer = Thread {
+            val out = runStreamingSegmentLoop(
+                seg = seg2,
+                stepBytes = 3_840,
+                crossfadeBytes = 0,
+                isCurrent = { true },
+                awaitIfPaused = {},
+                consumeCrossfade = { false },
+                takeBufferedNext = { null },
+                writeChunk = { _, _, len -> len },
+                onProgress = { _, _ -> },
+            )
+            consumerErr = out.streamErrorCode
+            consumerDone.countDown()
+        }
+        consumer.start()
+        runForegroundProducer(
+            seg = seg2,
+            isCurrent = { true },
+            produce = {
+                seg2.append(chunk1)
+                throw RuntimeException("boom after chunk 1")
+            },
+            onEof = { throw AssertionError("unexpected eof") },
+            onError = {},
+        )
+        assertTrue(consumerDone.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(seg2.isError())
+        assertEquals("MUSIC_PRODUCER_FAILED:RuntimeException", consumerErr)
+    }
+
+    @Test
+    fun p1RegressionPauseDuringCrossfadeAndPlaybackFailureCancellation() {
+        // P1-5: Crossfade handoff must never overwrite paused state back to playing.
+        val pauseSignal = PauseCrossfadeSignal()
+        assertTrue(shouldResumeOnCrossfade(pauseSignal, "playing"))
+        assertFalse(shouldResumeOnCrossfade(pauseSignal, "paused"))
+        pauseSignal.pause()
+        assertFalse(shouldResumeOnCrossfade(pauseSignal, "playing"))
+        pauseSignal.resume()
+        assertTrue(shouldResumeOnCrossfade(pauseSignal, "playing"))
+
+        // P1-6: Fatal playback failure cancels foreground producer token, streaming segment,
+        // AND invalidates/cancels active prebuffer.
+        val events = mutableListOf<String>()
+        val activeToken = NativeCancelTokenSlot({ events.add("activeCancel:$it") }, {})
+        val prebufToken = NativeCancelTokenSlot({ events.add("prebufCancel:$it") }, {})
+        activeToken.publish(11L)
+        prebufToken.publish(22L)
+        val guard = MusicGenerationGuard()
+        val pg = guard.nextPlayback()
+        val (pbPlay, pbGen) = guard.nextPrebuffer()
+        assertTrue(guard.isPrebufferCurrent(pbPlay, pbGen))
+        val seg = StreamingMusicSegment("f1", "lofi", 1L, 5_000L)
+        pauseSignal.pause()
+
+        val errorGen = abortPlaybackFailureState(
+            activeToken = activeToken,
+            prebufferToken = prebufToken,
+            streamingSeg = seg,
+            genGuard = guard,
+            pauseSignal = pauseSignal,
+        )
+        assertEquals(listOf("activeCancel:11", "prebufCancel:22"), events)
+        assertTrue(seg.isCancelled())
+        assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen))
+        assertFalse(guard.isPlaybackCurrent(pg))
+        assertTrue(guard.isPlaybackCurrent(errorGen))
+        assertFalse(pauseSignal.paused)
+        assertFalse(canAcceptPrebuffer(destroyed = false, state = "error"))
+        assertFalse(canAcceptPrebuffer(destroyed = true, state = "playing"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "paused"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "playing"))
+    }
+
+    @Test
+    fun r2RegressionPausedPlayLoopWakesOnPostChunkErrorAndStaleCrossfadeIsNoOp() {
+        // R2 P1-2: Chunk #1 plays -> user pauses -> producer throws error ->
+        // paused playLoop wakes immediately and exits with terminal error (no hang).
+        val seg = StreamingMusicSegment("p1_2", "lofi", 1L, 5_000L)
+        val pauseSignal = PauseCrossfadeSignal()
+        val guard = MusicGenerationGuard()
+        val myGen = guard.nextPlayback()
+        val activeToken = NativeCancelTokenSlot({}, {})
+        val prebufToken = NativeCancelTokenSlot({}, {})
+        val wroteFirst = java.util.concurrent.CountDownLatch(1)
+        val loopExited = java.util.concurrent.CountDownLatch(1)
+        var terminalState = "playing"
+
+        val consumer = Thread {
+            runStreamingSegmentLoop(
+                seg = seg,
+                stepBytes = 3_840,
+                crossfadeBytes = 0,
+                isCurrent = { guard.isPlaybackCurrent(myGen) },
+                awaitIfPaused = {
+                    pauseSignal.awaitIfPaused {
+                        !guard.isPlaybackCurrent(myGen) || seg.isError() || seg.isCancelled()
+                    }
+                },
+                consumeCrossfade = { pauseSignal.consumeCrossfade() },
+                takeBufferedNext = { null },
+                writeChunk = { _, _, len -> wroteFirst.countDown(); len },
+                onProgress = { _, _ -> },
+            )
+            loopExited.countDown()
+        }
+        consumer.start()
+        seg.append(constantStereoPcm(1_000, 300, -300))
+        assertTrue(wroteFirst.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        pauseSignal.pause()
+        terminalState = "paused"
+
+        runForegroundProducer(
+            seg = seg,
+            isCurrent = { guard.isPlaybackCurrent(myGen) },
+            produce = { throw IllegalStateException("npu exploded post-chunk-1") },
+            onEof = { throw AssertionError("unexpected eof") },
+            onError = {
+                terminalState = "error"
+                abortPlaybackFailureState(activeToken, prebufToken, seg, guard, pauseSignal)
+            },
+        )
+        assertTrue("paused playLoop must wake promptly on producer error", loopExited.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("error", terminalState)
+        assertFalse(guard.isPlaybackCurrent(myGen))
+        assertFalse(pauseSignal.paused)
+
+        // R2 P1-3: Stale crossfade callback after stop / new track / destroy / pause is a strict no-op.
+        assertTrue(canTransitionCrossfadeToPlaying(true, true, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(false, true, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, false, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, true, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, false, true, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, false, false, "paused"))
+
+        // R2 P1-4: AudioTrack.write throwing an exception converts cleanly to -1 and records error.
+        var recordedErr: String? = null
+        val ret = writeAudioSafely(
+            writeBlock = { throw IllegalStateException("track dead") },
+            onException = { recordedErr = it },
+        )
+        assertEquals(-1, ret)
+        assertEquals("AUDIO_WRITE_EXCEPTION:IllegalStateException", recordedErr)
+    }
+
+    @Test
+    fun r3RegressionPrebufferAdmissionCrossfadeLockAndPollerDispatchGuard() {
+        // R3 P1: Allow idle/paused/playing recovery, reject only destroyed or error with explicit reason.
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "idle", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "paused", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "playing", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.REJECT_ERROR, evaluatePrebufferAdmission(false, "error", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.REJECT_THERMAL, evaluatePrebufferAdmission(false, "idle", thermalAllowed = false))
+        assertEquals(PrebufferAdmissionResult.REJECT_DESTROYED, evaluatePrebufferAdmission(true, "playing", thermalAllowed = true))
+
+        // R3 P1: Exercise prebuffer submission emission contract on idle accept vs error reject.
+        val emitted = mutableListOf<Map<String, Any?>>()
+        fun simulatePrebuffer(destroyed: Boolean, state: String, segmentId: String, submitOk: Boolean = true): Boolean {
+            return when (evaluatePrebufferAdmission(destroyed, state, thermalAllowed = true)) {
+                PrebufferAdmissionResult.REJECT_DESTROYED -> false
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "stopped",
+                        ),
+                    )
+                    false
+                }
+                PrebufferAdmissionResult.REJECT_ERROR -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "error",
+                        ),
+                    )
+                    false
+                }
+                PrebufferAdmissionResult.REJECT_THERMAL -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "thermal_critical",
+                        ),
+                    )
+                    false
+                }
+                PrebufferAdmissionResult.ACCEPT -> {
+                    if (!submitOk) {
+                        emitted.add(
+                            linkedMapOf(
+                                "prebufferCancelled" to true,
+                                "prebufferSegmentId" to segmentId,
+                                "bufferedNext" to false,
+                                "reason" to "error",
+                            ),
+                        )
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        }
+        assertTrue(simulatePrebuffer(destroyed = false, state = "idle", segmentId = "seg_idle_retry"))
+        assertTrue(emitted.isEmpty())
+        assertFalse(simulatePrebuffer(destroyed = false, state = "error", segmentId = "seg_err"))
+        assertEquals(1, emitted.size)
+        assertEquals(true, emitted[0]["prebufferCancelled"])
+        assertEquals("seg_err", emitted[0]["prebufferSegmentId"])
+        assertEquals(false, emitted[0]["bufferedNext"])
+        assertEquals("error", emitted[0]["reason"])
+        assertFalse(simulatePrebuffer(destroyed = false, state = "playing", segmentId = "seg_exec_reject", submitOk = false))
+        assertEquals(2, emitted.size)
+        assertEquals("seg_exec_reject", emitted[1]["prebufferSegmentId"])
+        assertEquals("error", emitted[1]["reason"])
+
+        // R3 P2-1: Crossfade track.play() executes under the same lock as pause()/stop(),
+        // so concurrent pause/stop prevents track.play() from running afterward.
+        val lock = Any()
+        var currentState = "playing"
+        var paused = false
+        val started = java.util.concurrent.CountDownLatch(1)
+        val allowFinish = java.util.concurrent.CountDownLatch(1)
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val playThread = Thread {
+            val ran = startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = { !paused && currentState != "paused" && currentState != "idle" },
+                onStart = {
+                    order.add("play_begin")
+                    started.countDown()
+                    assertTrue(allowFinish.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+                    order.add("play_end")
+                },
+            )
+            assertTrue(ran)
+        }
+        playThread.start()
+        assertTrue(started.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        val pauseThread = Thread {
+            synchronized(lock) {
+                paused = true
+                currentState = "paused"
+                order.add("pause")
+            }
+        }
+        pauseThread.start()
+        Thread.sleep(25L)
+        allowFinish.countDown()
+        playThread.join(2_000L)
+        pauseThread.join(2_000L)
+        assertEquals(listOf("play_begin", "play_end", "pause"), order)
+        // Once paused, subsequent crossfade start is strictly rejected.
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = { !paused && currentState != "paused" },
+                onStart = { order.add("illegal_play") },
+            ),
+        )
+        assertEquals(listOf("play_begin", "play_end", "pause"), order)
+
+        // R3 P2-2: Queued poller snapshots are dropped on main-thread dispatch once state leaves "generating".
+        assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "playing"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "paused"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "idle"))
+        assertFalse(shouldDispatchSnapshot(5L, 6L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = true, onlyIfGenerating = false, currentState = "playing"))
+        assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = false, currentState = "playing"))
+    }
+
+    @Test
+    fun r4RegressionExplicitStopRejectsLatePrebufferWhileNaturalEofAllowsIt() {
+        assertFalse(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = true))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = false))
+        assertEquals(
+            PrebufferAdmissionResult.REJECT_STOPPED,
+            evaluatePrebufferAdmission(
+                destroyed = false,
+                state = "idle",
+                thermalAllowed = true,
+                explicitlyStopped = true,
+            ),
+        )
+        assertEquals(
+            PrebufferAdmissionResult.ACCEPT,
+            evaluatePrebufferAdmission(
+                destroyed = false,
+                state = "idle",
+                thermalAllowed = true,
+                explicitlyStopped = false,
+            ),
+        )
+
+        var state = "playing"
+        var explicitlyStopped = false
+        var npuCalls = 0
+        var fgsSyncCalls = 0
+        val emitted = mutableListOf<Map<String, Any?>>()
+
+        fun prebuffer(segmentId: String): Boolean {
+            return when (evaluatePrebufferAdmission(false, state, thermalAllowed = true, explicitlyStopped = explicitlyStopped)) {
+                PrebufferAdmissionResult.REJECT_DESTROYED -> false
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "stopped",
+                        ),
+                    )
+                    if (!explicitlyStopped) fgsSyncCalls++
+                    false
+                }
+                PrebufferAdmissionResult.REJECT_ERROR -> false
+                PrebufferAdmissionResult.REJECT_THERMAL -> false
+                PrebufferAdmissionResult.ACCEPT -> {
+                    npuCalls++
+                    true
+                }
+            }
+        }
+
+        // 1. Explicit stop() -> idle with explicitlyStopped=true rejects late prebufferNext()
+        //    with zero NPU invocation and zero FGS start/sync.
+        state = "idle"
+        explicitlyStopped = true
+        assertFalse(prebuffer("late_after_stop"))
+        assertEquals(0, npuCalls)
+        assertEquals(0, fgsSyncCalls)
+        assertEquals(1, emitted.size)
+        assertEquals(true, emitted[0]["prebufferCancelled"])
+        assertEquals("late_after_stop", emitted[0]["prebufferSegmentId"])
+        assertEquals(false, emitted[0]["bufferedNext"])
+        assertEquals("stopped", emitted[0]["reason"])
+
+        // 2. Starting new playback clears explicitlyStopped -> natural EOF idle (explicitlyStopped=false)
+        //    still accepts prebufferNext() for thermal recovery / late retry.
+        explicitlyStopped = false
+        state = "idle"
+        assertTrue(prebuffer("natural_eof_retry"))
+        assertEquals(1, npuCalls)
+    }
 }

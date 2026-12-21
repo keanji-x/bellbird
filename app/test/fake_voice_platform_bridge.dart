@@ -325,9 +325,12 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     cancelModelDownloadCalls++;
   }
 
+  String? lastImportSessionId;
+
   @override
-  Future<ModelImportResult> importModelFolder() async {
+  Future<ModelImportResult> importModelFolder({String? sessionId}) async {
     importModelFolderCalls++;
+    lastImportSessionId = sessionId;
     return importModelFolderResult;
   }
 

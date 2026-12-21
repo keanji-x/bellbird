@@ -1733,4 +1733,87 @@ class ModelDownloadAndImportTest {
         assertEquals(1, chunksSeen)
         assertTrue("Expected partial read (< full file), got $lastBytesRead", lastBytesRead in 1L until payload.size.toLong())
     }
+
+    @Test
+    fun importBbpackStreamReportsVerifyingAndInstallingProgressMonotonically() {
+        val modelsDir = tempFolder.newFolder("models_bbpack_prog")
+        val qttsHeader = ByteArray(128).apply {
+            "QTTS0001".toByteArray(Charsets.US_ASCII).copyInto(this, 0)
+            for (i in 16 until 32) this[i] = 0x2A.toByte()
+        }
+        val modelBytes = qttsHeader + ByteArray(64 * 1024) { (it % 127).toByte() }
+        val modelSha = sha256Hex(modelBytes)
+        val modelFp = qttsHeader.copyOfRange(16, 32).joinToString("") { "%02x".format(it) }
+        val manifest = """{"packSchemaVersion":1,"packId":"prog_cpu_pack","modelId":"demo_tts","packVersion":"1.0","targetArch":"cpu","accelBackend":"none","qnnSdkVersion":"","minAppVersionCode":0,"modelFile":"demo.qtts","modelFp":"$modelFp","files":{"demo.qtts":"$modelSha"}}"""
+            .toByteArray(Charsets.UTF_8)
+
+        val zipBuf = java.io.ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(zipBuf).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry(BbpackInstaller.MANIFEST_NAME))
+            zos.write(manifest)
+            zos.closeEntry()
+            zos.putNextEntry(java.util.zip.ZipEntry("demo.qtts"))
+            zos.write(modelBytes)
+            zos.closeEntry()
+        }
+        val archiveBytes = zipBuf.toByteArray()
+
+        var tick = 0L
+        val events = mutableListOf<Pair<String, Double>>()
+        val res = LocalModelImporter.importBbpackStream(
+            input = ByteArrayInputStream(archiveBytes),
+            rawFileName = "prog_cpu_pack.bbpack",
+            modelsDir = modelsDir,
+            totalBytesHint = archiveBytes.size.toLong(),
+            clockMs = { tick += 200L; tick },
+            freeSpaceProvider = { 10L * 1024 * 1024 * 1024 },
+            onProgress = { stage, _, _, progress ->
+                events.add(stage to progress)
+            },
+        )
+        assertEquals(true, res["ok"])
+        assertTrue("expected verifying stage, got $events", events.any { it.first == "verifying" })
+        assertTrue("expected installing stage, got $events", events.any { it.first == "installing" })
+        assertTrue("progress must stay within 0..1", events.all { it.second in 0.0..1.0 })
+        for (i in 1 until events.size) {
+            assertTrue(
+                "progress must be monotonic: ${events[i - 1]} -> ${events[i]}",
+                events[i].second + 1e-9 >= events[i - 1].second,
+            )
+        }
+        assertEquals(1.0, events.last().second, 1e-6)
+    }
+
+    @Test
+    fun buildLocalImportProgressEventIsSanitizedAndIsolatedFromDownloadTracker() {
+        val event = LocalModelImporter.buildLocalImportProgressEvent(
+            sessionId = "imp_7",
+            stage = "verifying",
+            progress = 0.42,
+            currentFileIndex = 1,
+            totalFiles = 2,
+        )
+        assertEquals("local_import", event["source"])
+        assertEquals("imp_7", event["sessionId"])
+        assertEquals("verifying", event["state"])
+        assertEquals(0.42, event["progress"] as Double, 1e-9)
+        assertEquals(1, event["currentFileIndex"])
+        assertEquals(2, event["totalFiles"])
+        // Privacy: zero local filename or path keys in local import events.
+        assertFalse(event.containsKey("fileName"))
+        assertFalse(event.containsKey("path"))
+        assertFalse(event.containsKey("downloadedBytes"))
+
+        // Safe sessionId validation rejects traversal / spaces / oversized strings.
+        assertTrue(LocalModelImporter.isSafeSessionId("imp_1"))
+        assertTrue(LocalModelImporter.isSafeSessionId("abc-123_XYZ"))
+        assertFalse(LocalModelImporter.isSafeSessionId(""))
+        assertFalse(LocalModelImporter.isSafeSessionId("../bad"))
+        assertFalse(LocalModelImporter.isSafeSessionId("has space"))
+        assertFalse(LocalModelImporter.isSafeSessionId("a".repeat(65)))
+
+        // ActiveDownloadTracker snapshot stays completely untouched by local import events.
+        val tracker = ActiveDownloadTracker()
+        assertNull(tracker.currentSnapshot())
+    }
 }

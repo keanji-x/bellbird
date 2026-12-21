@@ -227,7 +227,24 @@ pub type WindowFinalizedCallback<'a> = &'a mut dyn FnMut(&[f32], usize, bool) ->
 pub fn render_multi_window_latents_streaming(
     model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
     music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    on_window_finalized: WindowFinalizedCallback<'_>,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, TtsError> {
+    render_multi_window_latents_streaming_with_step(
+        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
+        initial_reference, on_progress, None, on_window_finalized, cancel,
+    )
+}
+
+/// Internal streaming variant adding a per-DiT-step callback so concurrent GPU PCM chunks
+/// are drained responsively during subsequent window steps (R2 P2-3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_multi_window_latents_streaming_with_step(
+    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
+    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    mut on_step: Option<&mut dyn FnMut() -> Result<(), TtsError>>,
     on_window_finalized: WindowFinalizedCallback<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
@@ -294,6 +311,7 @@ pub fn render_multi_window_latents_streaming(
             let h2 = model.run_multi("dit2", &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = model.run_multi("tail", &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
+            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
             Ok(v)
         })?;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);

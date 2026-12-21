@@ -78,14 +78,17 @@ internal class ModelsChannelHandler(
     private val stopPreview: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
     private val activeDownloadTracker: ActiveDownloadTracker = ActiveDownloadTracker.shared,
+    private val emitLocalImportEvent: (Map<String, Any?>) -> Unit = {},
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_IMPORT_MODEL_FOLDER = 4105
         private val modelSwitchCoordinator = ModelSwitchCoordinator()
+        private val importSessionSeq = AtomicLong(0L)
     }
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingImportRef = AtomicReference<PendingReply?>(null)
+    private val pendingImportSessionIdRef = AtomicReference<String?>(null)
     private val ownedDownloadToken = AtomicReference<ModelDownloadManager.CancelToken?>(null)
 
     private fun modelsDir(): File = File(appContext.filesDir, "models")
@@ -652,13 +655,19 @@ internal class ModelsChannelHandler(
                 ownedDownloadToken.get()?.let { downloader.cancel(it) }
                 result.success(null)
             }
-            "importModelFolder" -> launchImportFolder(result)
+            "importModelFolder" -> launchImportFolder(
+                result = result,
+                requestedSessionId = call.argument<String>("sessionId"),
+            )
             else -> return false
         }
         return true
     }
 
-    private fun launchImportFolder(result: MethodChannel.Result) {
+    private fun launchImportFolder(
+        result: MethodChannel.Result,
+        requestedSessionId: String? = null,
+    ) {
         val pending = registerReply(result, cancelPayload = cancelledImportPayload(initialized = false))
         if (!pendingImportRef.compareAndSet(null, pending)) {
             completeReply(
@@ -673,6 +682,9 @@ internal class ModelsChannelHandler(
             )
             return
         }
+        val cleanSid = requestedSessionId?.trim()?.takeIf(LocalModelImporter::isSafeSessionId)
+            ?: "imp_${importSessionSeq.incrementAndGet()}"
+        pendingImportSessionIdRef.set(cleanSid)
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(
@@ -683,6 +695,7 @@ internal class ModelsChannelHandler(
             )
         } catch (_: Exception) {
             if (pendingImportRef.compareAndSet(pending, null)) {
+                pendingImportSessionIdRef.set(null)
                 completeReply(
                     pending,
                     mapOf(
@@ -702,6 +715,7 @@ internal class ModelsChannelHandler(
         if (pendingImportRef.get() == null) return true
         val treeUri = data?.data
         if (resultCode != Activity.RESULT_OK || treeUri == null) {
+            pendingImportSessionIdRef.set(null)
             replyPendingImportOnce(
                 mapOf(
                     "ok" to false,
@@ -713,6 +727,8 @@ internal class ModelsChannelHandler(
             )
             return true
         }
+        val sessionId = pendingImportSessionIdRef.getAndSet(null)
+            ?: "imp_${importSessionSeq.incrementAndGet()}"
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
@@ -730,6 +746,18 @@ internal class ModelsChannelHandler(
                 trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                 currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
                 deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                onProgress = { stage, progress, currentFileIndex, totalFiles ->
+                    val event = LocalModelImporter.buildLocalImportProgressEvent(
+                        sessionId = sessionId,
+                        stage = stage,
+                        progress = progress,
+                        currentFileIndex = currentFileIndex,
+                        totalFiles = totalFiles,
+                    )
+                    activity.runOnUiThread {
+                        if (!activityDestroyed.get()) emitLocalImportEvent(event)
+                    }
+                },
             )
             val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
                 ?: emptyList()

@@ -1,6 +1,12 @@
 //! End-to-end staged ACE Music Flash pipeline (TextEnc -> LM -> Multi-Window DiT -> Streaming iSTFT).
 
-use std::{cell::RefCell, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
 use voice_contract::{CancelToken, TtsError};
 use voice_runtime::{AccelBackend, LoadedModel};
 use crate::{
@@ -12,7 +18,40 @@ use crate::{
 };
 
 const FLOW_SHARDS: [&str; 6] = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
+const TEXT_COND_CACHE_CAP: usize = 4;
 pub const ROLLING_REDO_FRAMES: usize = 16;
+
+type TextCondKey = (Vec<u32>, Vec<u32>);
+type TextCondVal = (Arc<Vec<f32>>, Arc<Vec<f32>>);
+
+/// Fixed-capacity LRU cache for Stage 1 projected text conditioning (`prompt_proj`, `lyrics_proj`).
+struct TextCondCache {
+    capacity: usize,
+    entries: VecDeque<(TextCondKey, TextCondVal)>,
+}
+
+impl TextCondCache {
+    fn new(capacity: usize) -> Self {
+        Self { capacity: capacity.max(1), entries: VecDeque::with_capacity(capacity.max(1)) }
+    }
+
+    fn get(&mut self, prompt_ids: &[u32], lyrics_ids: &[u32]) -> Option<TextCondVal> {
+        let pos = self.entries.iter().position(|((p, l), _)| p.as_slice() == prompt_ids && l.as_slice() == lyrics_ids)?;
+        let entry = self.entries.remove(pos)?;
+        let val = (entry.1 .0.clone(), entry.1 .1.clone());
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, prompt_ids: Vec<u32>, lyrics_ids: Vec<u32>, prompt_proj: Arc<Vec<f32>>, lyrics_proj: Arc<Vec<f32>>) {
+        if let Some(pos) = self.entries.iter().position(|((p, l), _)| p.as_slice() == prompt_ids.as_slice() && l.as_slice() == lyrics_ids.as_slice()) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(((prompt_ids, lyrics_ids), (prompt_proj, lyrics_proj)));
+    }
+}
 
 /// Clamp or drop `initial_reference_latents` against the actual LM token count `total_frames`
 /// and window width `window_frames` so early EOS never fails flow rendering and at least 50%
@@ -83,6 +122,7 @@ pub struct AceMusicPipeline {
     bundle_dir: PathBuf,
     decoder: Arc<dyn LatentDecoder>,
     backend_override: Option<Arc<dyn AccelBackend>>,
+    text_cache: Mutex<TextCondCache>,
     in_flight: Mutex<()>,
 }
 
@@ -93,10 +133,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, in_flight: Mutex::new(()) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), in_flight: Mutex::new(()) }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), in_flight: Mutex::new(()) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), in_flight: Mutex::new(()) }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -147,25 +187,36 @@ impl AceMusicPipeline {
         let exp_p = cfg.prompt_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("prompt_max * DIT_HIDDEN_DIM overflow"))?;
         let keep_p = p_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("p_len * DIT_HIDDEN_DIM overflow"))?;
 
-        // Stage 1: EncodingText (lyrics0/1 then prompt0/1, never both resident).
+        // Stage 1: EncodingText with 4-entry LRU cache (lyrics0/1 then prompt0/1 on miss).
         let t_text = wall_ms();
-        let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
-        let mut lyrics_proj = self.with_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
-            let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
-        })?;
-        if lyrics_proj.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
-        lyrics_proj.truncate(keep_l);
-        on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 1, total: 2 });
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let cached = self.text_cache.lock().ok().and_then(|mut c| c.get(&prepared.prompt_ids, &prepared.lyrics_ids));
+        let (prompt_proj, lyrics_proj, text_ms) = if let Some((pp, lp)) = cached {
+            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
+            (pp, lp, 0.0)
+        } else {
+            let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
+            let mut lyrics_vec = self.with_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
+                let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
+            })?;
+            if lyrics_vec.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
+            lyrics_vec.truncate(keep_l);
+            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 1, total: 2 });
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
-        let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
-        let mut prompt_proj = self.with_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
-            let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
-        })?;
-        if prompt_proj.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
-        prompt_proj.truncate(keep_p);
-        on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
-        let text_ms = wall_ms() - t_text;
+            let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
+            let mut prompt_vec = self.with_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
+                let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
+            })?;
+            if prompt_vec.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
+            prompt_vec.truncate(keep_p);
+            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
+            let pp = Arc::new(prompt_vec);
+            let lp = Arc::new(lyrics_vec);
+            if let Ok(mut c) = self.text_cache.lock() {
+                c.insert(prepared.prompt_ids.clone(), prepared.lyrics_ids.clone(), pp.clone(), lp.clone());
+            }
+            (pp, lp, wall_ms() - t_text)
+        };
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         // Stage 2: ComposingLm (music0..5 + write + head).
@@ -178,7 +229,7 @@ impl AceMusicPipeline {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
-        // Stage 3: RenderingFlow + incremental DecodingAudio (48 kHz Stereo iSTFT).
+        // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
         // Resolve/clamp Rolling Latent reference AFTER LM completes so early EOS never fails.
         let redo_frames = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
         let (effective_ref, skip_frames) = match resolve_effective_reference(
@@ -193,51 +244,203 @@ impl AceMusicPipeline {
         let samples_per_latent_f32 = ACE_SAMPLES_PER_LATENT
             .checked_mul(ACE_CHANNELS)
             .ok_or_else(|| invalid("samples_per_latent overflow"))?;
-        let mut remaining_skip_samples = skip_frames
+        let initial_skip_samples = skip_frames
             .checked_mul(samples_per_latent_f32)
             .ok_or_else(|| invalid("skip_samples overflow"))?;
-        let mut emitted_samples = 0usize;
-        let (t_flow_wall, mut decode_ms) = (wall_ms(), 0.0f64);
-        let mut stream_dec = StreamingLatentDecoder::new(self.decoder.clone());
         let target_samples = music_tokens.len()
             .checked_sub(skip_frames)
             .and_then(|n| n.checked_mul(samples_per_latent_f32))
             .ok_or_else(|| invalid("target_samples overflow"))?;
-        let latents = self.with_group(&cfg, &FLOW_SHARDS, cancel, |m| {
-            let prog_cell = RefCell::new(&mut *on_progress);
-            let mut flow_prog = |cur, tot| (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
-            let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
-                let td = wall_ms();
-                let mut filtered_pcm = |chunk: &[f32]| {
-                    if remaining_skip_samples >= chunk.len() {
-                        remaining_skip_samples -= chunk.len();
-                        return;
+
+        let t_flow_wall = wall_ms();
+        let (latents, emitted_samples, flow_ms, decode_ms) = std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
+            let (lat_tx, lat_rx) = mpsc::sync_channel::<(Vec<f32>, bool)>(2);
+            let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+            let worker_dec = self.decoder.clone();
+            let worker_assets = self.assets.clone();
+            let worker_cancel = cancel.clone();
+
+            let gpu_handle = scope.spawn(move || -> f64 {
+                let mut stream_dec = StreamingLatentDecoder::new(worker_dec);
+                let mut remaining_skip = initial_skip_samples;
+                let mut worker_decode_ms = 0.0f64;
+                while let Ok((finalized, is_final)) = lat_rx.recv() {
+                    if worker_cancel.is_cancelled() {
+                        let _ = pcm_tx.send(Err(TtsError::Cancelled));
+                        break;
                     }
-                    let slice = if remaining_skip_samples > 0 {
-                        let s = &chunk[remaining_skip_samples..];
-                        remaining_skip_samples = 0;
-                        s
-                    } else {
-                        chunk
+                    let mut send_aborted = false;
+                    let mut send_wait_ms = 0.0f64;
+                    let mut on_chunk = |chunk: &[f32]| {
+                        if send_aborted { return; }
+                        let slice = if remaining_skip >= chunk.len() {
+                            remaining_skip -= chunk.len();
+                            return;
+                        } else if remaining_skip > 0 {
+                            let s = &chunk[remaining_skip..];
+                            remaining_skip = 0;
+                            s
+                        } else {
+                            chunk
+                        };
+                        if !slice.is_empty() {
+                            let ts = wall_ms();
+                            if pcm_tx.send(Ok(slice.to_vec())).is_err() {
+                                send_aborted = true;
+                            }
+                            send_wait_ms += wall_ms() - ts;
+                        }
                     };
-                    if !slice.is_empty() {
-                        on_pcm_chunk(slice);
-                        emitted_samples += slice.len();
+                    let td = wall_ms();
+                    let res = stream_dec.push_finalized_latents(
+                        &finalized,
+                        is_final,
+                        |f, dst| worker_assets.silence_latent_row(f, dst),
+                        &worker_cancel,
+                        &mut on_chunk,
+                    );
+                    // R2 P2-3: Exclude channel backpressure wait from GPU compute decode_ms.
+                    worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
+                    if let Err(err) = res {
+                        let _ = pcm_tx.send(Err(err));
+                        break;
                     }
-                };
-                stream_dec.push_finalized_latents(finalized, is_final, |f, dst| self.assets.silence_latent_row(f, dst), cancel, &mut filtered_pcm)?;
-                decode_ms += wall_ms() - td;
+                    if send_aborted || is_final {
+                        break;
+                    }
+                }
+                worker_decode_ms
+            });
+
+            let mut lat_tx_opt = Some(lat_tx);
+            let mut pcm_rx_opt = Some(pcm_rx);
+            let emitted_cell = Cell::new(0usize);
+
+            let emit_item = |item: Result<Vec<f32>, TtsError>,
+                             emitted: &Cell<usize>,
+                             on_prog: &mut dyn FnMut(MusicProgress),
+                             on_pcm: &mut dyn FnMut(&[f32])|
+             -> Result<(), TtsError> {
+                let chunk = item?;
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::DecodingAudio, current: emitted_samples, total: target_samples });
+                on_pcm(&chunk);
+                let next_emitted = emitted.get() + chunk.len();
+                emitted.set(next_emitted);
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: next_emitted, total: target_samples });
                 Ok(())
             };
-            flow::render_multi_window_latents_streaming(
-                m, &self.assets, &cfg, &prompt_proj, &lyrics_proj, &music_tokens,
-                req.seed, effective_ref, Some(&mut flow_prog), &mut on_win, cancel,
-            )
+
+            let drain_ready = |rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+                               emitted: &Cell<usize>,
+                               on_prog: &mut dyn FnMut(MusicProgress),
+                               on_pcm: &mut dyn FnMut(&[f32])|
+             -> Result<(), TtsError> {
+                while let Ok(item) = rx.try_recv() {
+                    emit_item(item, emitted, on_prog, on_pcm)?;
+                }
+                Ok(())
+            };
+
+            let t_flow_only = wall_ms();
+            let flow_res = self.with_group(&cfg, &FLOW_SHARDS, cancel, |m| {
+                let prog_cell = RefCell::new(&mut *on_progress);
+                let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                let mut flow_prog = |cur, tot| {
+                    (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
+                };
+                let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
+                    let rx = pcm_rx_opt.as_ref().ok_or_else(|| TtsError::Internal("PCM channel closed".into()))?;
+                    let tx = lat_tx_opt.as_ref().ok_or_else(|| TtsError::Internal("latent channel closed".into()))?;
+                    let mut pending = Some((finalized.to_vec(), is_final));
+                    while let Some(msg) = pending.take() {
+                        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                        match tx.try_send(msg) {
+                            Ok(()) => break,
+                            Err(mpsc::TrySendError::Full(returned)) => {
+                                pending = Some(returned);
+                                match rx.recv_timeout(Duration::from_millis(2)) {
+                                    Ok(item) => emit_item(item, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                        return Err(if cancel.is_cancelled() {
+                                            TtsError::Cancelled
+                                        } else {
+                                            TtsError::Internal("GPU decoder thread disconnected".into())
+                                        });
+                                    }
+                                }
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                                return Err(if cancel.is_cancelled() {
+                                    TtsError::Cancelled
+                                } else {
+                                    TtsError::Internal("GPU decoder thread disconnected".into())
+                                });
+                            }
+                        }
+                    }
+                    drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                    Ok(())
+                };
+                let mut flow_step = || -> Result<(), TtsError> {
+                    if let Some(rx) = pcm_rx_opt.as_ref() {
+                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                    }
+                    Ok(())
+                };
+                flow::render_multi_window_latents_streaming_with_step(
+                    m, &self.assets, &cfg, &prompt_proj, &lyrics_proj, &music_tokens,
+                    req.seed, effective_ref, Some(&mut flow_prog), Some(&mut flow_step), &mut on_win, cancel,
+                )
+            });
+
+            // DiT NPU subgraphs are now parked & freed (~1 GB Hexagon RAM reclaimed)
+            // before we block to drain any remaining GPU-decoded PCM chunks.
+            let flow_ms = (wall_ms() - t_flow_only).max(0.0);
+            drop(lat_tx_opt.take());
+
+            let latents = match flow_res {
+                Ok(l) => l,
+                Err(err) => {
+                    drop(pcm_rx_opt.take());
+                    let _ = gpu_handle.join();
+                    return Err(err);
+                }
+            };
+
+            let mut drain_err: Option<TtsError> = None;
+            if let Some(rx) = pcm_rx_opt.as_ref() {
+                while let Ok(item) = rx.recv() {
+                    if let Err(err) = emit_item(item, &emitted_cell, &mut *on_progress, &mut *on_pcm_chunk) {
+                        drain_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            drop(pcm_rx_opt.take());
+
+            let worker_decode_ms = gpu_handle.join()
+                .map_err(|_| TtsError::Internal("GPU decoder thread panicked".into()))?;
+
+            if let Some(err) = drain_err {
+                return Err(err);
+            }
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let emitted_samples = emitted_cell.get();
+            if emitted_samples != target_samples {
+                return Err(invalid(format!(
+                    "decoded sample count mismatch: emitted {emitted_samples} != expected {target_samples}"
+                )));
+            }
+            Ok((latents, emitted_samples, flow_ms, worker_decode_ms))
         })?;
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let flow_ms = (wall_ms() - t_flow_wall - decode_ms).max(0.0);
+
+        let _ = t_flow_wall;
         let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
         Ok(GeneratedSongInfo {
             sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
@@ -325,7 +528,7 @@ mod tests {
     fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
         let tmp = crate::TempTestDir::new("pipe");
         // frames=72 (max time_embed tick=15 < 16 synthetic rows), 5.5s -> 137 frames (3 DiT windows, 2 decoder chunks).
-        let (cap, frames, pmax, lmax, budget, fp) = (512, 72, 128, 128, 250, [0x42; 16]);
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
         let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
         let cfg = AceConfig {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
@@ -364,7 +567,7 @@ mod tests {
         // Regression: reentrant call fails fast via in_flight Mutex.
         let mut reenter_err = String::new();
         let _ = pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
-            if p.stage == MusicStage::EncodingText && p.current == 1 && reenter_err.is_empty() {
+            if p.stage == MusicStage::EncodingText && reenter_err.is_empty() {
                 reenter_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
             }
         });
@@ -432,7 +635,7 @@ mod tests {
     #[test]
     fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_generation() {
         let tmp = crate::TempTestDir::new("pipe_roll");
-        let (cap, frames, pmax, lmax, budget, fp) = (512, 72, 128, 128, 250, [0x42; 16]);
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
         let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
         let cfg = AceConfig {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
@@ -502,5 +705,193 @@ mod tests {
         assert_eq!(tight_info.frames, 50);
         assert_eq!(tight_info.total_samples, expected_short);
         assert_eq!(tight_pcm.len(), expected_short);
+    }
+
+    #[test]
+    fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
+        let mut lru = TextCondCache::new(4);
+        for i in 0..4u32 {
+            lru.insert(vec![i], vec![i], Arc::new(vec![i as f32]), Arc::new(vec![i as f32 * 2.0]));
+        }
+        // Touch entry 0 so entry 1 becomes least recently used.
+        assert_eq!(*lru.get(&[0], &[0]).unwrap().0, vec![0.0]);
+        lru.insert(vec![4], vec![4], Arc::new(vec![4.0]), Arc::new(vec![8.0]));
+        assert!(lru.get(&[1], &[1]).is_none(), "LRU entry 1 should be evicted");
+        assert!(lru.get(&[0], &[0]).is_some());
+        assert!(lru.get(&[2], &[2]).is_some());
+        assert!(lru.get(&[3], &[3]).is_some());
+        assert!(lru.get(&[4], &[4]).is_some());
+
+        let tmp = crate::TempTestDir::new("pipe_lru");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        };
+        write_audits(&tmp.0, &cfg);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let mk_req = |caption: &str| MusicRequest {
+            prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 3.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 11, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let req_a = mk_req("ambient rain piano");
+        let s1 = pipe.generate_song(&req_a, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == "lyrics0"));
+        assert!(opened.lock().unwrap().iter().any(|s| s == "prompt0"));
+
+        // Second identical request hits cache, skips Stage 1 subgraphs, emits EncodingText(2, 2), and matches PCM.
+        opened.lock().unwrap().clear();
+        let mut hit_prog = Vec::new();
+        let s2 = pipe.generate_song(&req_a, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::EncodingText { hit_prog.push((p.current, p.total)); }
+        }).unwrap();
+        assert!(!opened.lock().unwrap().iter().any(|s| s.starts_with("lyrics") || s.starts_with("prompt")));
+        assert_eq!(hit_prog, vec![(2, 2)]);
+        assert_eq!(s2.timings.text_ms, 0.0);
+        assert_eq!(s1.pcm_stereo, s2.pcm_stereo);
+
+        // Distinct prompt misses cache and re-runs Stage 1 subgraphs.
+        opened.lock().unwrap().clear();
+        let _ = pipe.generate_song(&mk_req("jazz saxophone night"), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == "lyrics0"));
+        assert!(opened.lock().unwrap().iter().any(|s| s == "prompt0"));
+    }
+
+    #[test]
+    fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = crate::TempTestDir::new("pipe_conc");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        };
+        write_audits(&tmp.0, &cfg);
+
+        // 1. Multi-window overlap: 10.0s -> 250 frames. Non-final win 3 locks 128 frames -> starts GPU chunk #1
+        //    while win 4 runs on NPU concurrently.
+        let gpu_entered = Arc::new(AtomicBool::new(false));
+        let npu_saw_gpu = Arc::new(AtomicBool::new(false));
+        let (gpu_entered_d, gpu_entered_n, npu_saw_gpu_n) = (gpu_entered.clone(), gpu_entered.clone(), npu_saw_gpu.clone());
+        struct OverlapDec { entered: Arc<AtomicBool>, calls: Arc<std::sync::atomic::AtomicUsize> }
+        impl LatentDecoder for OverlapDec {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                let c = self.calls.fetch_add(1, Ordering::SeqCst);
+                if c == 0 {
+                    self.entered.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                out.fill(0.0);
+                let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+                for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+                Ok(())
+            }
+        }
+        struct OverlapSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, gpu_entered: Arc<AtomicBool>, npu_saw_gpu: Arc<AtomicBool> }
+        impl CompiledSubgraph for OverlapSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.id == "front_cond" && self.gpu_entered.load(Ordering::SeqCst) {
+                    self.npu_saw_gpu.store(true, Ordering::SeqCst);
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct OverlapBe { health: Arc<AccelBackendHealth>, gpu_entered: Arc<AtomicBool>, npu_saw_gpu: Arc<AtomicBool> }
+        impl AccelBackend for OverlapBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(OverlapSg { id: id.to_string(), health: self.health.clone(), info, gpu_entered: self.gpu_entered.clone(), npu_saw_gpu: self.npu_saw_gpu.clone() }))
+            }
+        }
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(),
+            tmp.0.clone(),
+            cfg.clone(),
+            Arc::new(OverlapBe { health: Arc::new(AccelBackendHealth::new()), gpu_entered: gpu_entered_n, npu_saw_gpu: npu_saw_gpu_n }),
+            Arc::new(OverlapDec { entered: gpu_entered_d, calls: Arc::new(0.into()) }),
+        );
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "ambient overlap".into(), lyrics: "".into(), duration_secs: 10.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let song = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(song.frames, 250);
+        assert_eq!(song.pcm_stereo.len(), 250 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+        assert!(gpu_entered.load(Ordering::SeqCst), "GPU decoder should have started");
+        assert!(npu_saw_gpu.load(Ordering::SeqCst), "NPU should overlap with GPU decode on multi-window generation");
+
+        // Compare bit-identically against sequential StreamingLatentDecoder over the same latents.
+        let mut seq_pcm = Vec::new();
+        let mut seq_dec = StreamingLatentDecoder::new(Arc::new(MockDec(Arc::new(0.into()))));
+        seq_dec.push_finalized_latents(
+            &song.latents,
+            true,
+            |f, dst| assets.silence_latent_row(f, dst),
+            &CancelToken::new(),
+            &mut |c| seq_pcm.extend_from_slice(c),
+        ).unwrap();
+        assert_eq!(song.pcm_stereo, seq_pcm);
+
+        // 2. Mid-decode cancellation aborts GPU worker promptly and returns Cancelled.
+        let cancel_tok = CancelToken::new();
+        struct CancelDec(CancelToken);
+        impl LatentDecoder for CancelDec {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                out.fill(0.0);
+                self.0.cancel();
+                Ok(())
+            }
+        }
+        let cancel_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(),
+            tmp.0.clone(),
+            cfg.clone(),
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            Arc::new(CancelDec(cancel_tok.clone())),
+        );
+        assert!(matches!(cancel_pipe.generate_song(&req, &cancel_tok, &mut |_| {}), Err(TtsError::Cancelled)));
+
+        // 3. GPU decoder error propagation.
+        struct FailDec;
+        impl LatentDecoder for FailDec {
+            fn decode_128(&self, _: &[f32], _: &mut [f32]) -> Result<(), TtsError> {
+                Err(TtsError::Internal("gpu boom".into()))
+            }
+        }
+        let fail_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            Arc::new(FailDec),
+        );
+        let err = fail_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("gpu boom"), "got: {err}");
     }
 }

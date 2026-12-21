@@ -86,6 +86,7 @@ class ModelSelectionPage extends StatefulWidget {
 class _ModelSelectionPageState extends State<ModelSelectionPage> {
   // Isolate-wide monotonic request ID so recreated page instances never collide.
   static int _nextDownloadRequestId = 1;
+  static int _nextImportSessionSeq = 1;
   static const int _maxTrackedDownloadIds = 64;
   static final Set<int> _notifiedReadyRequestIds = <int>{};
   static final Set<int> _abortedRequestIds = <int>{};
@@ -125,6 +126,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   int _catalogReqGen = 0;
   int _guideReqGen = 0;
   bool _importing = false;
+  ModelDownloadStage? _importStage;
+  double? _importProgress;
+  String? _activeImportSessionId;
   bool _downloading = false;
   bool _ownsActiveDownloadFuture = false;
   bool _cancelling = false;
@@ -251,7 +255,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   int _stepForActiveStage(ModelDownloadStage stage) => switch (stage) {
     ModelDownloadStage.downloading => 0,
-    ModelDownloadStage.verifying || ModelDownloadStage.extracting => 1,
+    ModelDownloadStage.verifying ||
+    ModelDownloadStage.extracting ||
+    ModelDownloadStage.installing => 1,
     ModelDownloadStage.initializing => 2,
     ModelDownloadStage.completed ||
     ModelDownloadStage.failed ||
@@ -367,6 +373,23 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   void _onDownloadEvent(ModelDownloadProgress event) {
     if (!mounted) return;
+    if (event.isLocalImport) {
+      if (!_importing) return;
+      final sid = event.sessionId;
+      if (sid == null || sid != _activeImportSessionId) return;
+      if (event.stage != ModelDownloadStage.verifying &&
+          event.stage != ModelDownloadStage.installing &&
+          event.stage != ModelDownloadStage.extracting) {
+        return;
+      }
+      setState(() {
+        _importStage = event.stage;
+        _importProgress = event.progress > 0
+            ? event.progress.clamp(0.0, 1.0)
+            : null;
+      });
+      return;
+    }
     final seq = event.seq;
     if (seq != null && seq <= _lastSeenDownloadSeq) return;
     if (event.requestId != null &&
@@ -1071,9 +1094,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   Future<void> _importFromFolder() async {
     final onModelReady = widget.onModelReady;
-    setState(() => _importing = true);
+    final sessionId = 'imp_${_nextImportSessionSeq++}';
+    setState(() {
+      _importing = true;
+      _importStage = null;
+      _importProgress = null;
+      _activeImportSessionId = sessionId;
+    });
     try {
-      final res = await widget.bridge.importModelFolder();
+      final res = await widget.bridge.importModelFolder(sessionId: sessionId);
       if (res.ok && res.initialized) {
         await onModelReady?.call();
       }
@@ -1098,7 +1127,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       _showSnack(s.modelErrorMessage(res.code, isImport: true));
     } finally {
       if (mounted) {
-        setState(() => _importing = false);
+        setState(() {
+          _importing = false;
+          _importStage = null;
+          _importProgress = null;
+          _activeImportSessionId = null;
+        });
       }
     }
   }
@@ -1160,6 +1194,68 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     return '$bytesPerSecond B/s';
   }
 
+  Widget _buildImportProgressStrip(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+  ) {
+    final stageLabel = _importStage == ModelDownloadStage.installing
+        ? s.modelImportInstallingLabel
+        : s.modelImportVerifyingLabel;
+    final pct = _importProgress != null
+        ? '${(_importProgress! * 100).round()}%'
+        : '';
+    return Padding(
+      key: const Key('model_import_progress_strip'),
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  stageLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: pal.inkSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+              if (pct.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Text(
+                  pct,
+                  key: const Key('model_import_progress_percent'),
+                  style: TextStyle(
+                    color: pal.ink,
+                    fontSize: 12,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              key: const Key('model_import_progress_bar'),
+              value: _importProgress,
+              minHeight: 3,
+              backgroundColor: hairline,
+              color: pal.accent,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDownloadProgressFooter(
     AppStrings s,
     MorandiPalette pal,
@@ -1167,7 +1263,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   ) {
     final activeStep = switch (_downloadStage) {
       ModelDownloadStage.downloading => 0,
-      ModelDownloadStage.verifying || ModelDownloadStage.extracting => 1,
+      ModelDownloadStage.verifying ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => 1,
       ModelDownloadStage.initializing => 2,
       ModelDownloadStage.completed => 3,
       ModelDownloadStage.failed ||
@@ -1177,7 +1275,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final statusLabel = switch (_downloadStage) {
       ModelDownloadStage.downloading => s.modelStageDownloadingStatus,
       ModelDownloadStage.verifying => s.modelStageVerifyingStatus,
-      ModelDownloadStage.extracting => s.modelStageExtractingStatus,
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => s.modelStageExtractingStatus,
       ModelDownloadStage.initializing => s.modelStageInitializingStatus,
       ModelDownloadStage.completed => s.modelStageCompletedStatus,
       ModelDownloadStage.failed =>
@@ -1188,7 +1287,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     };
 
     final progressValue = switch (_downloadStage) {
-      ModelDownloadStage.downloading || ModelDownloadStage.extracting =>
+      ModelDownloadStage.downloading ||
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing =>
         _downloadProgress > 0 ? _downloadProgress : null,
       ModelDownloadStage.verifying || ModelDownloadStage.initializing => null,
       ModelDownloadStage.completed => 1.0,
@@ -1200,7 +1301,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final showCancel =
         _downloadStage == ModelDownloadStage.downloading ||
         _downloadStage == ModelDownloadStage.verifying ||
-        _downloadStage == ModelDownloadStage.extracting;
+        _downloadStage == ModelDownloadStage.extracting ||
+        _downloadStage == ModelDownloadStage.installing;
 
     final telemetryParts = <String>[];
     switch (_downloadStage) {
@@ -1213,6 +1315,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         final speed = _formatSpeed(_bytesPerSecond);
         if (speed.isNotEmpty) telemetryParts.add(speed);
       case ModelDownloadStage.extracting:
+      case ModelDownloadStage.installing:
         telemetryParts.add('${(_downloadProgress * 100).round()}%');
         final pair = _formatBytePair(_downloadedBytes, _totalBytes);
         if (pair.isNotEmpty) telemetryParts.add(pair);
@@ -2434,6 +2537,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (_importing && _importStage != null)
+            _buildImportProgressStrip(s, pal, hairline),
           if (_downloading)
             _buildDownloadProgressFooter(s, pal, hairline)
           else if (showPrimaryCta) ...[
