@@ -69,4 +69,123 @@ class PlaybackAdmissionTest {
         thread.join(2500)
         assertTrue(acquired.get())
     }
+
+    @Test fun withPermitSerializesMutuallyExclusiveAccess() {
+        val gate = PlaybackAdmission(500)
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val activeCount = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+
+        fun runWorker() {
+            gate.withPermit(
+                enabled = true,
+                cancelled = { false },
+            ) {
+                val cur = activeCount.incrementAndGet()
+                maxConcurrent.accumulateAndGet(cur, ::maxOf)
+                if (firstEntered.count > 0) {
+                    firstEntered.countDown()
+                    assertTrue(releaseFirst.await(2, TimeUnit.SECONDS))
+                }
+                Thread.sleep(20)
+                activeCount.decrementAndGet()
+            }
+        }
+
+        val t1 = Thread(::runWorker, "worker-1")
+        val t2 = Thread(::runWorker, "worker-2")
+        t1.start()
+        assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+        t2.start()
+        Thread.sleep(40)
+        releaseFirst.countDown()
+        t1.join(2_000)
+        t2.join(2_000)
+        assertEquals(1, maxConcurrent.get())
+        assertEquals(0, activeCount.get())
+    }
+
+    @Test fun withPermitCancellationWakesEarlyWithoutCallingOnTimeout() {
+        val gate = PlaybackAdmission(5_000)
+        assertTrue(gate.enter { false })
+        val cancelled = AtomicBoolean(false)
+        val timeoutCalled = AtomicBoolean(false)
+        val blockCalled = AtomicBoolean(false)
+        val resultRef = AtomicBoolean(true)
+
+        val waiter = Thread {
+            val res = gate.withPermit(
+                enabled = true,
+                cancelled = cancelled::get,
+                onTimeout = { timeoutCalled.set(true) },
+            ) {
+                blockCalled.set(true)
+                "ok"
+            }
+            resultRef.set(res != null)
+        }
+        val startNs = System.nanoTime()
+        waiter.start()
+        Thread.sleep(40)
+        cancelled.set(true)
+        waiter.join(1_000)
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+        gate.leave()
+
+        assertFalse("waiter must wake early on cancel", waiter.isAlive)
+        assertTrue("cancellation should finish well before 5s timeout (took ${elapsedMs}ms)", elapsedMs < 1_000)
+        assertFalse(resultRef.get())
+        assertFalse(timeoutCalled.get())
+        assertFalse(blockCalled.get())
+    }
+
+    @Test fun withPermitTimeoutInvokesCallbackWithoutEnteringBlock() {
+        val gate = PlaybackAdmission(50)
+        assertTrue(gate.enter { false })
+        try {
+            val timeoutCalled = AtomicBoolean(false)
+            val blockCalled = AtomicBoolean(false)
+            val res = gate.withPermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { timeoutCalled.set(true) },
+            ) {
+                blockCalled.set(true)
+                "never"
+            }
+            assertNull(res)
+            assertTrue(timeoutCalled.get())
+            assertFalse(blockCalled.get())
+        } finally {
+            gate.leave()
+        }
+    }
+
+    @Test fun withPermitReleasesOnExceptionAndSkipsWaitWhenDisabled() {
+        val gate = PlaybackAdmission(50)
+        var threw = false
+        try {
+            gate.withPermit(enabled = true, cancelled = { false }) {
+                throw IllegalStateException("boom")
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+
+        // Permit must have been released despite exception.
+        val next = gate.withPermit(enabled = true, cancelled = { false }) { "recovered" }
+        assertEquals("recovered", next)
+
+        // Disabled mode bypasses the semaphore even while held.
+        assertTrue(gate.enter { false })
+        try {
+            assertEquals("bypass", gate.withPermit(enabled = false, cancelled = { false }) { "bypass" })
+            val cancelledBypass = gate.withPermit(enabled = false, cancelled = { true }) { "never" }
+            assertNull(cancelledBypass)
+        } finally {
+            gate.leave()
+        }
+    }
 }

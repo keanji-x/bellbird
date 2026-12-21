@@ -759,7 +759,7 @@ class BbpackInstallerTest {
             deviceHexagonArch = "v79",
         )
         assertTrue(installed.ok)
-        val packDir = File(modelsDir, installed.packId)
+        val packDir = File(modelsDir, requireNotNull(installed.packId))
         val verifiedRef = java.util.concurrent.atomic.AtomicReference<InstalledBbpack?>()
         val worker = Thread {
             BbpackInstaller.packStoreLock.readLock().lock()

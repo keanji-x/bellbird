@@ -75,14 +75,14 @@ internal object TtsMetadataResolver {
         if (isEnglishVoiceId(voiceId)) "en-US" else "zh-CN"
 
     /**
-     * Bilingual VoxCPM catalogs (VoxCPM 1.5 / 2: `voxcpm_default`, optional bundled non-English
-     * anchors, and optional `custom_*` clones) synthesize both Chinese and English with the user's
+     * Bilingual catalogs without a dedicated built-in English voice (e.g. VoxCPM 1.5 / 2,
+     * Ming 3.0, and optional `custom_*` clones) synthesize both Chinese and English with the user's
      * active voice regardless of the voice's stored `languageTag`. Legacy multi-speaker catalogs
      * (e.g. Qwen3-TTS) ship a dedicated built-in English voice (`en_narrator_studio`) and keep
      * language-based speaker switching.
      */
     private fun usesMultilingualVoiceRouting(initializedVoices: List<VoiceEntry>): Boolean =
-        initializedVoices.any { it.voiceId == VoicePreferences.DEFAULT_VOICE_ID } &&
+        initializedVoices.isNotEmpty() &&
             initializedVoices.none {
                 it.voiceId in SYNTHETIC_ALIAS_VOICE_IDS ||
                     (!isSafeCustomVoiceId(it.voiceId) && it.languageTag.startsWith("en", ignoreCase = true))
@@ -346,7 +346,8 @@ class BellbirdTtsService : TextToSpeechService() {
         val text = spokenText(request.charSequenceText?.toString().orEmpty())
         if (text.isEmpty()) {
             // No samples follow. Complete the Android callback without loading a model.
-            callback.start(24_000, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
+            val hz = EngineBridge.currentSnapshot()?.outputHz?.takeIf { it > 0 } ?: 24_000
+            callback.start(hz, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
             callback.done()
             return
         }
@@ -402,7 +403,6 @@ class BellbirdTtsService : TextToSpeechService() {
             return
         }
 
-        var admitted = false
         var streamHandle = 0L
         var openedUs = -1L
         var firstReadUs = -1L
@@ -413,118 +413,127 @@ class BellbirdTtsService : TextToSpeechService() {
         val measurement = Diagnostics.streams.begin(Route.SYSTEM, snapshot.outputHz)
         val wakeLock = acquireSynthesisWakeLock()
         try {
-            if (generation.get() != myGen) {
-                measurement.outcome = Outcome.CANCELLED
-                callback.done()
-                return
-            }
-            if (EngineBridge.isHtpActiveIfInitialized()) {
-                admitted = PlaybackAdmission.npu.enter { generation.get() != myGen }
-                if (generation.get() != myGen) {
-                    measurement.outcome = Outcome.CANCELLED
-                    callback.done()
-                    return
-                }
-                if (!admitted) {
+            var timedOut = false
+            val entered = PlaybackAdmission.npu.withPermit(
+                enabled = EngineBridge.isHtpActiveIfInitialized(),
+                cancelled = { generation.get() != myGen },
+                onTimeout = {
+                    timedOut = true
                     Log.w(TAG, "System TTS waiting for preview timed out")
                     callback.error(TextToSpeech.ERROR_SERVICE)
-                    return
-                }
-            }
-            streamHandle = if (supportsStyleControl) {
-                EngineBridge.openSynthesizeStreamWithIntent(
-                    text,
-                    voiceId,
-                    speechRate,
-                    EngineBridge.INTENT_FOLLOW_SETTINGS,
-                    controlPrompt,
-                    cancelToken,
-                    statusBuf,
-                    expectedGeneration = snapshot.generation,
-                )
-            } else {
-                EngineBridge.openSynthesizeStream(
-                    text,
-                    voiceId,
-                    speechRate,
-                    cancelToken,
-                    statusBuf,
-                    expectedGeneration = snapshot.generation,
-                )
-            }
-            if (profile) openedUs = (System.nanoTime() - started) / 1000
-            if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED) {
-                measurement.outcome = Outcome.CANCELLED
-                callback.done()
-                return
-            }
-            if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
-                Log.w(TAG, "synthesize_stream failed: status=${statusBuf[0]} voice=$voiceId")
-                callback.error()
-                return
-            }
-
-            measurement.outcome = Outcome.REJECTED
-            if (callback.start(
-                    snapshot.outputHz,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    EngineBridge.CHANNELS,
-                ) != TextToSpeech.SUCCESS
+                },
             ) {
-                return
-            }
+                try {
+                    streamHandle = if (supportsStyleControl) {
+                        EngineBridge.openSynthesizeStreamWithIntent(
+                            text,
+                            voiceId,
+                            speechRate,
+                            EngineBridge.INTENT_FOLLOW_SETTINGS,
+                            controlPrompt,
+                            cancelToken,
+                            statusBuf,
+                            expectedGeneration = snapshot.generation,
+                        )
+                    } else {
+                        EngineBridge.openSynthesizeStream(
+                            text,
+                            voiceId,
+                            speechRate,
+                            cancelToken,
+                            statusBuf,
+                            expectedGeneration = snapshot.generation,
+                        )
+                    }
+                    if (profile) openedUs = (System.nanoTime() - started) / 1000
+                    if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED) {
+                        measurement.outcome = Outcome.CANCELLED
+                        callback.done()
+                        return
+                    }
+                    if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                        Log.w(TAG, "synthesize_stream failed: status=${statusBuf[0]} voice=$voiceId")
+                        callback.error()
+                        return
+                    }
 
-            val maxChunk = callback.maxBufferSize and -2
-            if (maxChunk < 2) { callback.error(); return }
-            ensurePcmBuffers(snapshot.chunkBytes)
-            while (true) {
-                val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
-                if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
-                    measurement.outcome = Outcome.CANCELLED
-                    callback.done()
-                    return
-                }
-                if (readStatus != EngineBridge.STATUS_OK) {
-                    measurement.outcome = Outcome.READ_FAILED
-                    callback.error()
-                    return
-                }
+                    measurement.outcome = Outcome.REJECTED
+                    if (callback.start(
+                            snapshot.outputHz,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            EngineBridge.CHANNELS,
+                        ) != TextToSpeech.SUCCESS
+                    ) {
+                        return
+                    }
 
-                val bytesWritten = metaBuf[0]
-                val isFinal = metaBuf[1] != 0
-
-                if (bytesWritten > 0) {
-                    if (profile && firstReadUs < 0) firstReadUs = (System.nanoTime() - started) / 1000
-                    directPcmBuffer.position(0)
-                    directPcmBuffer.get(transferBytes, 0, bytesWritten)
-                    measurement.add(transferBytes, bytesWritten)
-
-                    var offset = 0
-                    while (offset < bytesWritten) {
-                        val step = minOf(maxChunk, bytesWritten - offset)
-                        val before = if (profile) System.nanoTime() else 0L
-                        val result = callback.audioAvailable(transferBytes, offset, step)
-                        if (profile) {
-                            val now = System.nanoTime()
-                            callbackNs += now - before
-                            maxCallbackNs = maxOf(maxCallbackNs, now - before)
-                            if (result == TextToSpeech.SUCCESS) {
-                                if (firstAcceptedUs < 0) firstAcceptedUs = (now - started) / 1000
-                                acceptedBytes += step
-                            }
-                        }
-                        if (result != TextToSpeech.SUCCESS) {
-                            measurement.outcome = Outcome.REJECTED
+                    val maxChunk = callback.maxBufferSize and -2
+                    if (maxChunk < 2) { callback.error(); return }
+                    ensurePcmBuffers(snapshot.chunkBytes)
+                    while (true) {
+                        val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
+                        if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
+                            measurement.outcome = Outcome.CANCELLED
+                            callback.done()
                             return
                         }
-                        offset += step
+                        if (readStatus != EngineBridge.STATUS_OK) {
+                            measurement.outcome = Outcome.READ_FAILED
+                            callback.error()
+                            return
+                        }
+
+                        val bytesWritten = metaBuf[0]
+                        val isFinal = metaBuf[1] != 0
+
+                        if (bytesWritten > 0) {
+                            if (profile && firstReadUs < 0) firstReadUs = (System.nanoTime() - started) / 1000
+                            directPcmBuffer.position(0)
+                            directPcmBuffer.get(transferBytes, 0, bytesWritten)
+                            measurement.add(transferBytes, bytesWritten)
+
+                            var offset = 0
+                            while (offset < bytesWritten) {
+                                val step = minOf(maxChunk, bytesWritten - offset)
+                                val before = if (profile) System.nanoTime() else 0L
+                                val result = callback.audioAvailable(transferBytes, offset, step)
+                                if (profile) {
+                                    val now = System.nanoTime()
+                                    callbackNs += now - before
+                                    maxCallbackNs = maxOf(maxCallbackNs, now - before)
+                                    if (result == TextToSpeech.SUCCESS) {
+                                        if (firstAcceptedUs < 0) firstAcceptedUs = (now - started) / 1000
+                                        acceptedBytes += step
+                                    }
+                                }
+                                if (result != TextToSpeech.SUCCESS) {
+                                    measurement.outcome = Outcome.REJECTED
+                                    return
+                                }
+                                offset += step
+                            }
+                        }
+
+                        if (isFinal) {
+                            measurement.outcome = if (callback.done() == TextToSpeech.SUCCESS) Outcome.DONE else Outcome.REJECTED
+                            return
+                        }
+                    }
+                } finally {
+                    if (streamHandle != 0L) {
+                        val handle = streamHandle
+                        streamHandle = 0L
+                        try {
+                            measurement.capture(handle)
+                        } finally {
+                            EngineBridge.nativeStreamFree(handle)
+                        }
                     }
                 }
-
-                if (isFinal) {
-                    measurement.outcome = if (callback.done() == TextToSpeech.SUCCESS) Outcome.DONE else Outcome.REJECTED
-                    return
-                }
+            }
+            if (entered == null && !timedOut && generation.get() != myGen) {
+                measurement.outcome = Outcome.CANCELLED
+                callback.done()
             }
         } catch (e: Exception) {
             measurement.outcome = Outcome.FAILED
@@ -535,17 +544,6 @@ class BellbirdTtsService : TextToSpeechService() {
                 if (activeCancelToken == cancelToken) {
                     activeCancelToken = 0L
                 }
-            }
-            try {
-                if (streamHandle != 0L) {
-                    try {
-                        measurement.capture(streamHandle)
-                    } finally {
-                        EngineBridge.nativeStreamFree(streamHandle)
-                    }
-                }
-            } finally {
-                if (admitted) PlaybackAdmission.npu.leave()
             }
             if (cancelToken != 0L) {
                 EngineBridge.nativeCancelTokenFree(cancelToken)

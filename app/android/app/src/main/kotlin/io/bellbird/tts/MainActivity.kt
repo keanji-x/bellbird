@@ -21,6 +21,19 @@ internal interface TtsMethodHandler {
     fun onDestroy() {}
 }
 
+internal class PendingReply(
+    private val result: MethodChannel.Result,
+    val cancelPayload: Any?,
+) {
+    private val replied = AtomicBoolean(false)
+
+    fun complete(payload: Any?): Boolean {
+        if (!replied.compareAndSet(false, true)) return false
+        runCatching { result.success(payload) }
+        return true
+    }
+}
+
 internal fun ExecutorService.submitOrCancel(
     isDestroyed: () -> Boolean,
     onRejected: () -> Unit,
@@ -91,7 +104,6 @@ class MainActivity : FlutterActivity() {
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
             previewPlayer = previewPlayer,
-            voiceRecorder = voiceRecorder,
         )
         val prosodyHandler = ProsodyChannelHandler(
             activity = this,

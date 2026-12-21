@@ -825,4 +825,55 @@ class BellbirdTtsMetadataTest {
         assertTrue(gate.initialized)
         assertEquals(listOf(voxDefault), gate.listCachedVoices())
     }
+
+    @Test
+    fun mingCatalog_routesBothLanguagesViaDynamicAliasesWithoutVoxCpmDefaultHardcoding() {
+        val mingDefault = VoiceEntry("ming_default", "默认", "zh-CN", "")
+        val mingVoices = listOf(mingDefault)
+        val mingWithClone = listOf(mingDefault, customZh)
+
+        // Ming 3.0 ships `ming_default` (`zh-CN`) without a dedicated built-in English voice.
+        // Both zh-CN and en-US must expose dynamic aliases and synthesize with `ming_default`,
+        // even if the persisted preference is still `voxcpm_default` or a deleted custom voice.
+        for ((lang, alias, locale) in listOf(
+            Triple("zh-CN", TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID, Locale.SIMPLIFIED_CHINESE),
+            Triple("zho", TtsMetadataResolver.DEFAULT_CHINESE_VOICE_ID, Locale.SIMPLIFIED_CHINESE),
+            Triple("en-US", TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID, Locale.US),
+            Triple("eng", TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID, Locale.US),
+        )) {
+            assertAospSetLanguageAndSynthesize(
+                defaultLookupVoices = mingVoices,
+                postLoadVoices = mingVoices,
+                warmCatalog = mingVoices,
+                setLanguagePreferred = VoicePreferences.DEFAULT_VOICE_ID,
+                synthesisPreferred = VoicePreferences.DEFAULT_VOICE_ID,
+                lang = lang,
+                expectedDefaultName = alias,
+                expectedLocale = locale,
+                expectedSynthesizedVoiceId = mingDefault.voiceId,
+            )
+            assertAospSetLanguageAndSynthesize(
+                defaultLookupVoices = mingWithClone,
+                postLoadVoices = mingWithClone,
+                warmCatalog = mingWithClone,
+                setLanguagePreferred = customZh.voiceId,
+                synthesisPreferred = customZh.voiceId,
+                lang = lang,
+                expectedDefaultName = alias,
+                expectedLocale = locale,
+                expectedSynthesizedVoiceId = customZh.voiceId,
+            )
+        }
+
+        // Deleted preference falls back cleanly to `ming_default` (never hijacking a clone).
+        assertEquals(
+            mingDefault.voiceId,
+            TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = listOf(mingDefault, customZh),
+                preferredVoiceId = "custom_deleted_01",
+                requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
+                lang = "eng",
+            ),
+        )
+    }
 }
