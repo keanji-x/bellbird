@@ -507,3 +507,87 @@ def test_stdlib_ed25519_matches_rfc8032_vectors_without_cryptography():
     # Reject identity / low-order public key cleanly.
     identity_pub = bytes.fromhex("01" + "00" * 31)
     assert bbpack._ed25519_verify_raw(identity_pub, bytes(64), b"") is False
+
+
+def test_litert_bbpack_requires_bundle_manifest_and_accepts_litert_npu_arch(tmp_path: Path):
+    import hashlib, json
+
+    qtts = tmp_path / "m.qtts"
+    qtts.write_bytes(_make_qtts_bytes())
+    accel_dir = tmp_path / "litert_accel"
+    accel_dir.mkdir()
+    tflite = accel_dir / "voxcpm2.locdit.b1.tflite"
+    tflite.write_bytes(b"TFL3_MOCK")
+
+    # Generate ephemeral Ed25519 keypair to verify full signed LiteRT .bbpack flow.
+    priv_key = tmp_path / "litert_priv.pem"
+    pub_key = tmp_path / "litert_pub.hex"
+    assert bbpack.main([
+        "keygen",
+        "--private-key", str(priv_key),
+        "--public-key-out", str(pub_key),
+    ]) == 0
+    pub_hex = pub_key.read_text(encoding="utf-8").strip()
+
+    # Without accel_bundle_manifest.json, packing/verifying litert MUST fail closed!
+    no_manifest_out = tmp_path / "litert_no_manifest.bbpack"
+    assert bbpack.main([
+        "pack",
+        "--output", str(no_manifest_out),
+        "--pack-id", "litert-no-manifest",
+        "--model-id", "voxcpm2",
+        "--pack-version", "0.2.0",
+        "--target-arch", "litert_npu",
+        "--accel-backend", "litert",
+        "--accel-dir", str(accel_dir),
+        "--model", str(qtts),
+        "--signing-key", str(priv_key),
+    ]) == 1
+
+    # With accel_bundle_manifest.json and targetArch=litert_npu, signed pack + verify succeed!
+    manifest = {
+        "schema_version": 1,
+        "runtime_abi": 3,
+        "backend_id": "litert",
+        "target_tag": "litert:npu",
+        "model_fp": "00" * 16,
+        "subgraphs": {
+            "voxcpm2.locdit.b1": {
+                "files": {"voxcpm2.locdit.b1.tflite": hashlib.sha256(tflite.read_bytes()).hexdigest()}
+            }
+        },
+    }
+    (accel_dir / "accel_bundle_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    good_out = tmp_path / "litert_good.bbpack"
+    assert bbpack.main([
+        "pack",
+        "--output", str(good_out),
+        "--pack-id", "litert-good",
+        "--model-id", "voxcpm2",
+        "--pack-version", "0.2.0",
+        "--target-arch", "litert_npu",
+        "--accel-backend", "litert",
+        "--accel-dir", str(accel_dir),
+        "--model", str(qtts),
+        "--signing-key", str(priv_key),
+    ]) == 0
+    info = bbpack.verify_bbpack(good_out, public_key_hex=pub_hex, require_signature=True)
+    assert info["accelBackend"] == "litert"
+    assert info["targetArch"] == "litert_npu"
+    assert info["signed"] is True
+
+    # Reject targetArch=cpu and Qualcomm Hexagon targetArch=v79 for litert (matches BbpackInstaller.kt)
+    for bad_arch in ("cpu", "v79"):
+        bad_out = tmp_path / f"litert_{bad_arch}.bbpack"
+        assert bbpack.main([
+            "pack",
+            "--output", str(bad_out),
+            "--pack-id", f"litert-{bad_arch}",
+            "--model-id", "voxcpm2",
+            "--pack-version", "0.2.0",
+            "--target-arch", bad_arch,
+            "--accel-backend", "litert",
+            "--accel-dir", str(accel_dir),
+            "--model", str(qtts),
+            "--signing-key", str(priv_key),
+        ]) == 1

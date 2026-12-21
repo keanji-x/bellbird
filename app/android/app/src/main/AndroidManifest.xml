@@ -26,6 +26,43 @@
             android:name="libsdsprpc.so"
             android:required="false" />
 
+        <!-- Optional MediaTek NeuroPilot / Neuron & OpenCL public native libraries so LiteRT
+             NPU/GPU offload can dlopen vendor drivers under Android 12+ (API 35) linker namespaces;
+             safely ignored on devices without these libraries. -->
+        <uses-native-library
+            android:name="libneuronusdk_adapter.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_adapter_mgvi.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.10.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.9.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuronusdk_adapter.8.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_adapter.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.8.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.7.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.6.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_sys_util.mtk.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

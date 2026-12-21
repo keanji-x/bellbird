@@ -275,6 +275,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise BbpackError(
             f"accelBackend={accel_backend!r} requires a concrete targetArch, not {target_arch!r}"
         )
+    if accel_backend == "litert" and target_arch.lower() not in ("litert", "litert_npu", "litert_gpu"):
+        raise BbpackError(
+            f"accelBackend='litert' requires targetArch in ('litert', 'litert_npu', 'litert_gpu'), got {target_arch!r}"
+        )
 
     qnn_sdk_version = manifest["qnnSdkVersion"]
     if not isinstance(qnn_sdk_version, str) or len(qnn_sdk_version) > 64:
@@ -313,8 +317,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
     if model_file not in files:
         raise BbpackError(f"Manifest 'files' missing modelFile {model_file!r}")
-    if accel_backend == "qnn" and "accel/qnn/accel_bundle_manifest.json" not in files:
-        raise BbpackError("accelBackend='qnn' requires accel/qnn/accel_bundle_manifest.json")
+    if accel_backend in ("qnn", "litert") and f"accel/{accel_backend}/accel_bundle_manifest.json" not in files:
+        raise BbpackError(
+            f"accelBackend={accel_backend!r} requires accel/{accel_backend}/accel_bundle_manifest.json"
+        )
 
     return {
         "packSchemaVersion": schema_version,
@@ -662,6 +668,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
     if accel_backend != "none" and target_arch.lower() == "cpu":
         raise BbpackError(
             f"accelBackend={accel_backend!r} requires a concrete targetArch, not {target_arch!r}"
+        )
+    if accel_backend == "litert" and target_arch.lower() not in ("litert", "litert_npu", "litert_gpu"):
+        raise BbpackError(
+            f"accelBackend='litert' requires targetArch in ('litert', 'litert_npu', 'litert_gpu'), got {target_arch!r}"
         )
     qnn_sdk_version = args.qnn_sdk_version or ""
     if len(qnn_sdk_version) > 64:

@@ -344,9 +344,9 @@ class DeviceModelGuideTest {
             board = "mt6991",
         )
         assertEquals("mediatek", mt6991.vendor)
-        assertEquals("vulkan:compute", mt6991.targetTag)
+        assertEquals("litert:npu", mt6991.targetTag)
         assertEquals("", mt6991.hexagonArch)
-        assertEquals("detect_only", mt6991.supportTier)
+        assertEquals("compat", mt6991.supportTier)
         assertEquals(CHIP_SUPPORT_UNSUPPORTED, mt6991.chipSupportState)
         assertEquals(UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED, mt6991.unsupportedReason)
         assertEquals("MT6991", mt6991.displaySocCode)

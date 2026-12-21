@@ -537,7 +537,9 @@ internal object BbpackInstaller {
             files[rel] = digest
         }
         if (!files.containsKey(modelFile)) return null
-        if (accelBackend == "qnn" && !files.containsKey("accel/qnn/accel_bundle_manifest.json")) {
+        if ((accelBackend == "qnn" || accelBackend == "litert") &&
+            !files.containsKey("accel/$accelBackend/accel_bundle_manifest.json")
+        ) {
             return null
         }
 
@@ -587,8 +589,10 @@ internal object BbpackInstaller {
     /**
      * Strict architecture compatibility check:
      * - Pure CPU packs (`accelBackend == "none"`) run on any device.
-     * - Accelerator packs require a concrete non-`cpu` `targetArch` AND a known matching
-     *   `deviceHexagonArch` (unknown/blank chip MUST fail closed!).
+     * - Accelerator packs require a concrete non-`cpu` `targetArch`.
+     * - `litert` packs accept concrete LiteRT targets (`litert`, `litert_npu`, `litert_gpu`)
+     *   without requiring a Qualcomm `deviceHexagonArch`.
+     * - `qnn` and other vendor packs require a known matching `deviceHexagonArch`.
      */
     internal fun isCompatibleArch(
         targetArch: String,
@@ -597,6 +601,9 @@ internal object BbpackInstaller {
     ): Boolean {
         if (accelBackend == "none") return true
         if (targetArch.equals("cpu", ignoreCase = true)) return false
+        if (accelBackend == "litert") {
+            return targetArch.lowercase() in setOf("litert", "litert_npu", "litert_gpu")
+        }
         if (deviceHexagonArch.isBlank()) return false
         return targetArch.equals(deviceHexagonArch.trim(), ignoreCase = true)
     }

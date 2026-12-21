@@ -64,6 +64,7 @@ fn is_safe_staged_asset_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".onnx")
         || lower.ends_with(".onnx.data")
+        || lower.ends_with(".tflite")
         || lower.ends_with(".bin")
         || lower.ends_with(".json")
 }
@@ -98,8 +99,8 @@ fn is_valid_generation_dir_name(name: &str) -> bool {
 /// - The generation directory `cache_dir/accel/<backend_id>/<gen_16hex>` must be a real
 ///   non-symlink directory containing ONLY the exact non-empty unique `<name>\t<size>\t<sha256>`
 ///   entries listed in `.accel_backend_manifest` (zero stray/revoked files!).
-/// - For `qnn`, the staged file set MUST explicitly include `accel_bundle_manifest.json` so a
-///   lone unrelated JSON file can never authorize QNN.
+/// - For `qnn` and `litert`, the staged file set MUST explicitly include
+///   `accel_bundle_manifest.json` so a lone unrelated JSON file can never authorize them.
 pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, PathBuf)>> {
     if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
         return None;
@@ -187,7 +188,7 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, Pa
         if seen_files.is_empty() {
             return None;
         }
-        if line == "qnn" && !seen_files.contains("accel_bundle_manifest.json") {
+        if matches!(line, "qnn" | "litert") && !seen_files.contains("accel_bundle_manifest.json") {
             return None;
         }
         // Closed-directory guarantee: generation dir must contain ONLY declared entries.
@@ -327,14 +328,15 @@ fn is_safe_subgraph_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Check whether `backend_cache_dir` contains a real (non-symlink) `.ctx.onnx` or `.onnx` graph
-/// file for `subgraph_id`. Rejects path separators, parent components, or unsafe IDs.
+/// Check whether `backend_cache_dir` contains a real (non-symlink) `.ctx.onnx`, `.onnx`, or
+/// `.tflite` graph file for `subgraph_id`. Rejects path separators, parent components, or unsafe IDs.
 pub fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
     if !is_safe_subgraph_id(subgraph_id) {
         return false;
     }
     is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.ctx.onnx")))
         || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.onnx")))
+        || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.tflite")))
 }
 
 #[cfg(test)]
@@ -455,6 +457,46 @@ mod tests {
         )
         .unwrap();
         assert!(read_bundle_manifest_subgraphs(&sub).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn litert_staging_accepts_tflite_and_requires_bundle_manifest() {
+        let sha = "b".repeat(64);
+        let root = temp_dir("litert_staged");
+        let gen_dir = root.join("accel").join("litert").join("gen_fedcba9876543210");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        let tflite_bytes = b"TFL3_MOCK_BYTES";
+        std::fs::write(gen_dir.join("voxcpm2.locdit.b1.tflite"), tflite_bytes).unwrap();
+        // Without accel_bundle_manifest.json, `litert` MUST fail closed.
+        std::fs::write(
+            root.join("accel").join("litert").join(".accel_backend_manifest"),
+            format!(
+                "stamp_lt\ngen=gen_fedcba9876543210\nvoxcpm2.locdit.b1.tflite\t{}\t{sha}\n",
+                tflite_bytes.len()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(ACCEL_STAGED_MANIFEST_FILENAME), "stamp_lt\nlitert\n").unwrap();
+        assert!(parse_android_staged_manifest(&root).is_none());
+
+        // With accel_bundle_manifest.json, `litert` and `.tflite` pass.
+        let manifest_bytes = br#"{"subgraphs":{"voxcpm2.locdit.b1":{"files":{}}}}"#;
+        std::fs::write(gen_dir.join("accel_bundle_manifest.json"), manifest_bytes).unwrap();
+        std::fs::write(
+            root.join("accel").join("litert").join(".accel_backend_manifest"),
+            format!(
+                "stamp_lt\ngen=gen_fedcba9876543210\naccel_bundle_manifest.json\t{}\t{sha}\nvoxcpm2.locdit.b1.tflite\t{}\t{sha}\n",
+                manifest_bytes.len(),
+                tflite_bytes.len()
+            ),
+        )
+        .unwrap();
+        let parsed = parse_android_staged_manifest(&root).expect("valid litert staged manifest");
+        assert_eq!(parsed, vec![("litert".to_string(), gen_dir.clone())]);
+        assert!(bundle_has_graph_file(&gen_dir, "voxcpm2.locdit.b1"));
+        assert!(!bundle_has_graph_file(&gen_dir, "../voxcpm2.locdit.b1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

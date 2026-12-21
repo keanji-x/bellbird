@@ -1,0 +1,240 @@
+// Host unit tests for `litert_plan.h` (zero LiteRT link dependency).
+#include "litert_plan.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+static void write_file(const std::string& path, const std::string& body) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    assert(f.good());
+    f.write(body.data(), static_cast<std::streamsize>(body.size()));
+    assert(f.good());
+}
+
+int main() {
+    // 1. Target tag classification & Android CPU rejection
+    assert(voice_litert::classify_litert_target_tag(nullptr) == voice_litert::TargetKind::AutoSelfProbe);
+    assert(voice_litert::classify_litert_target_tag("") == voice_litert::TargetKind::AutoSelfProbe);
+    assert(voice_litert::classify_litert_target_tag("litert:npu") == voice_litert::TargetKind::Npu);
+    assert(voice_litert::classify_litert_target_tag("litert:gpu") == voice_litert::TargetKind::Gpu);
+    assert(voice_litert::classify_litert_target_tag("litert:cpu") == voice_litert::TargetKind::Cpu);
+    assert(voice_litert::classify_litert_target_tag("qnn:v79") == voice_litert::TargetKind::Unsupported);
+    assert(voice_litert::classify_litert_target_tag("litert:tpu") == voice_litert::TargetKind::Unsupported);
+
+    assert(!voice_litert::is_litert_cpu_allowed(true, "1"));
+    assert(!voice_litert::is_litert_cpu_allowed(true, nullptr));
+    assert(!voice_litert::is_litert_cpu_allowed(false, nullptr));
+    assert(!voice_litert::is_litert_cpu_allowed(false, "0"));
+    assert(voice_litert::is_litert_cpu_allowed(false, "1"));
+
+    // 2. Finiteness checks
+    {
+        const float ok[3] = {0.0f, -1.5f, 42.25f};
+        const float nan_v[2] = {1.0f, std::numeric_limits<float>::quiet_NaN()};
+        const float inf_v[2] = {std::numeric_limits<float>::infinity(), 0.0f};
+        assert(voice_litert::all_finite_f32(ok, 3));
+        assert(voice_litert::all_finite_f32(nullptr, 0));
+        assert(!voice_litert::all_finite_f32(nullptr, 1));
+        assert(!voice_litert::all_finite_f32(nan_v, 2));
+        assert(!voice_litert::all_finite_f32(inf_v, 2));
+    }
+
+    // 3. Subgraph ID safety
+    assert(voice_litert::is_safe_subgraph_id("voxcpm2.locdit.b1"));
+    assert(voice_litert::is_safe_subgraph_id("voxcpm2.locenc.b4"));
+    assert(!voice_litert::is_safe_subgraph_id(""));
+    assert(!voice_litert::is_safe_subgraph_id("../escape"));
+    assert(!voice_litert::is_safe_subgraph_id(".hidden"));
+    assert(!voice_litert::is_safe_subgraph_id("a/b"));
+
+    // 4. Delegation metrics formatting
+    {
+        const std::string s = voice_litert::format_delegation_summary(
+            42, {{"NpuAccelerator", 38}, {"CpuAccelerator", 4}});
+        assert(s == "delegated=38/42 nodes [NpuAccelerator:38,CpuAccelerator:4]");
+        const std::string zero = voice_litert::format_delegation_summary(
+            10, {{"XNNPACK", 10}});
+        assert(zero == "delegated=0/10 nodes [XNNPACK:10]");
+    }
+
+    // 5. Stateless plan reflection & matching (VoxCPM2 LocDiT B1 / B4 & LocEnc)
+    auto td = [](const std::string& name, std::vector<int64_t> shape, bool is_f32 = true) {
+        voice_litert::TensorDesc d;
+        d.name = name;
+        d.is_float32 = is_f32;
+        d.shape = std::move(shape);
+        return d;
+    };
+    auto make_in = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+        VoiceTensorIn t{};
+        t.name = name;
+        t.data = buf;
+        t.rank = static_cast<uint32_t>(dims.size());
+        size_t i = 0;
+        for (uint32_t d : dims) t.dims[i++] = d;
+        return t;
+    };
+    auto make_out = [](const char* name, float* buf, std::initializer_list<uint32_t> dims) {
+        VoiceTensorOut t{};
+        t.name = name;
+        t.data = buf;
+        t.rank = static_cast<uint32_t>(dims.size());
+        size_t i = 0;
+        for (uint32_t d : dims) t.dims[i++] = d;
+        return t;
+    };
+
+    {
+        // LocDiT B4 (shared batch=4, sin_t/sin_dt unbatched)
+        voice_litert::StatelessPlan plan;
+        std::string err;
+        assert(voice_litert::build_stateless_plan(
+            {
+                td("x_in", {4, 4, 64}),
+                td("mu_in", {4, 2, 1024}),
+                td("cond_in", {4, 4, 64}),
+                td("sin_t", {1, 1024}),
+                td("sin_dt", {1, 1024}),
+            },
+            {td("vel_out", {4, 8, 64})},
+            4u, &plan, &err));
+        assert(plan.static_batch == 4u);
+        assert(plan.inputs[0].batched && !plan.inputs[3].batched && plan.outputs[0].batched);
+
+        float dummy = 0.0f;
+        uint32_t in_map[5]{}, out_map[1]{};
+        size_t in_copy[5]{}, out_copy[1]{};
+        // Reordered partial batch=2
+        VoiceTensorIn call_b2[5] = {
+            make_in("sin_dt", &dummy, {1, 1024}),
+            make_in("mu_in", &dummy, {2, 2, 1024}),
+            make_in("x_in", &dummy, {2, 4, 64}),
+            make_in("cond_in", &dummy, {2, 4, 64}),
+            make_in("sin_t", &dummy, {1, 1024}),
+        };
+        VoiceTensorOut out_b2[1] = {make_out("vel_out", &dummy, {2, 8, 64})};
+        assert(voice_litert::match_stateless_call(
+            plan, 2u, call_b2, 5u, out_b2, 1u, in_map, out_map, in_copy, out_copy, &err));
+        assert(in_copy[0] == 512u && in_copy[1] == 4096u && out_copy[0] == 1024u);
+
+        // Pre-padded batch=2 with dims[0]=4
+        VoiceTensorIn call_b4[5] = {
+            make_in("x_in", &dummy, {4, 4, 64}),
+            make_in("mu_in", &dummy, {4, 2, 1024}),
+            make_in("cond_in", &dummy, {4, 4, 64}),
+            make_in("sin_t", &dummy, {1, 1024}),
+            make_in("sin_dt", &dummy, {1, 1024}),
+        };
+        VoiceTensorOut out_b4[1] = {make_out("vel_out", &dummy, {4, 8, 64})};
+        assert(voice_litert::match_stateless_call(
+            plan, 2u, call_b4, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+        assert(in_copy[0] == 1024u && out_copy[0] == 2048u);
+
+        // Negative cases: mismatch lanes, batch_size=5, duplicate, unknown, non-f32, dynamic dim
+        assert(!voice_litert::match_stateless_call(
+            plan, 2u, call_b2, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+        assert(!voice_litert::match_stateless_call(
+            plan, 5u, call_b4, 5u, out_b4, 1u, in_map, out_map, in_copy, out_copy, &err));
+        call_b2[0].name = "x_in";
+        assert(!voice_litert::match_stateless_call(
+            plan, 2u, call_b2, 5u, out_b2, 1u, in_map, out_map, in_copy, out_copy, &err));
+        call_b2[0].name = "unknown";
+        assert(!voice_litert::match_stateless_call(
+            plan, 2u, call_b2, 5u, out_b2, 1u, in_map, out_map, in_copy, out_copy, &err));
+
+        voice_litert::StatelessPlan bad;
+        assert(!voice_litert::build_stateless_plan({td("x", {1, 4}, false)}, {td("y", {1, 4})}, 4u, &bad, &err));
+        assert(!voice_litert::build_stateless_plan({td("x", {1, -1})}, {td("y", {1, 4})}, 4u, &bad, &err));
+        assert(!voice_litert::build_stateless_plan({td("x", {1, 2, 3, 4, 5})}, {td("y", {1, 4})}, 4u, &bad, &err));
+    }
+
+    // 6. Manifest verification (`accel_bundle_manifest.json`) & TOCTOU-free buffer load
+    const char* env_tmp = std::getenv("TMPDIR");
+    const std::string tmp_root =
+        (env_tmp != nullptr && env_tmp[0] != '\0') ? std::string(env_tmp) : std::string(".");
+    const std::string tmp =
+        voice_qnn::join_path_simple(tmp_root, "voice_litert_plan_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    assert(::mkdir(tmp.c_str(), 0755) == 0);
+
+    // 6a. Compile cache dir resolver (P1-1: never pollute Android gen_<16hex> or bundle dir)
+    assert(voice_litert::resolve_litert_compile_cache_dir(
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef") ==
+           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/gen_0123456789abcdef");
+    assert(voice_litert::resolve_litert_compile_cache_dir(
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef/") ==
+           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/gen_0123456789abcdef");
+    assert(voice_litert::resolve_litert_compile_cache_dir(
+               "/some/bundle/dir").empty());
+
+    const uint8_t fp[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
+    const std::string sg = "voxcpm2.locdit.b1";
+    const std::string fname = sg + ".tflite";
+    const std::string fpath = voice_qnn::join_path_simple(tmp, fname);
+    write_file(fpath, "TFL3_FAKE_MODEL_PAYLOAD");
+    const std::string fsha = voice_qnn::sha256_file_hex(fpath);
+
+    std::string merr;
+    // Missing manifest fails closed
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+
+    auto write_manifest = [&](const std::string& body) {
+        write_file(voice_qnn::join_path_simple(tmp, "accel_bundle_manifest.json"), body);
+    };
+
+    const std::string good_json =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"litert\","
+        "\"target_tag\":\"litert:npu\",\"model_fp\":\"" + fp_hex + "\","
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}";
+    write_manifest(good_json);
+    std::vector<uint8_t> loaded_bytes;
+    assert(voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, &loaded_bytes));
+    assert(std::string(loaded_bytes.begin(), loaded_bytes.end()) == "TFL3_FAKE_MODEL_PAYLOAD");
+
+    // Wrong target_tag / model_fp / runtime_abi / backend_id must fail
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:gpu", sg, fname, &merr));
+    uint8_t wrong_fp[16];
+    std::memcpy(wrong_fp, fp, 16);
+    wrong_fp[0] ^= 0xFFu;
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, wrong_fp, "litert:npu", sg, fname, &merr));
+    write_manifest(
+        "{\"schema_version\":1,\"runtime_abi\":2,\"backend_id\":\"litert\","
+        "\"target_tag\":\"litert:npu\",\"model_fp\":\"" + fp_hex + "\","
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}");
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+    write_manifest(
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\","
+        "\"target_tag\":\"litert:npu\",\"model_fp\":\"" + fp_hex + "\","
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}");
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+
+    // Tampered .tflite bytes must fail SHA-256 check
+    write_manifest(good_json);
+    write_file(fpath, "TAMPERED_TFLITE_BYTES");
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+
+    // Symlinked .tflite must fail O_NOFOLLOW check
+    const std::string ext_file = voice_qnn::join_path_simple(tmp_root, "voice_litert_ext_" + std::to_string(::getpid()) + ".tflite");
+    write_file(ext_file, "TFL3_FAKE_MODEL_PAYLOAD");
+    ::unlink(fpath.c_str());
+    assert(::symlink(ext_file.c_str(), fpath.c_str()) == 0);
+    assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+
+    ::unlink(ext_file.c_str());
+    std::filesystem::remove_all(tmp);
+
+    std::cout << "[ok] test_litert_plugin passed all assertions." << std::endl;
+    return 0;
+}

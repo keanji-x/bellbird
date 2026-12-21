@@ -196,6 +196,8 @@ class ResolvedPlan:
     bbpack_signing_key: Optional[Path] = None
     min_app_version_code: int = 0
     model_id: str = ""
+    litert_headers_dir: Optional[Path] = None
+    litert_version: str = "2.5.0"
 
 
 def _resolve_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
@@ -1272,6 +1274,11 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         or os.environ.get("ORT_HEADERS_DIR")
         or local_tc.get("ort_headers_dir")
     )
+    litert_headers_raw = (
+        getattr(args, "litert_headers_dir", None)
+        or os.environ.get("LITERT_HEADERS_DIR")
+        or local_tc.get("litert_headers_dir")
+    )
     python_onnx_raw = (
         args.python_onnx
         or local_tc.get("python_onnx")
@@ -1379,6 +1386,8 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         bbpack_signing_key=bbpack_signing_key,
         min_app_version_code=min_app_version_code,
         model_id=model_id,
+        litert_headers_dir=_resolve_path(litert_headers_raw),
+        litert_version=str(accel.get("litert_version", "2.5.0")),
     )
 
 
@@ -1451,6 +1460,102 @@ def find_subgraph_artifacts(
                 files.append(cand)
         found[sg] = files
     return found, missing
+
+
+def find_litert_subgraph_artifacts(
+    graph_dirs: Sequence[Path], subgraphs: Sequence[str]
+) -> Tuple[Dict[str, List[Path]], List[str]]:
+    """Locate `<subgraph>.tflite` for every LiteRT subgraph with strict no-symlink checks."""
+    valid_dirs: List[Path] = []
+    for d in graph_dirs:
+        try:
+            st = os.lstat(d)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink graph directory: {d}")
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        valid_dirs.append(d)
+
+    found: Dict[str, List[Path]] = {}
+    missing: List[str] = []
+    for sg in subgraphs:
+        validate_safe_basename(sg, label="subgraph id")
+        matched: Optional[Path] = None
+        for d in valid_dirs:
+            cand = d / f"{sg}.tflite"
+            try:
+                st = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing symlink graph artifact: {cand}")
+            if stat.S_ISREG(st.st_mode):
+                matched = cand
+                break
+        if matched is None:
+            missing.append(sg)
+            continue
+        validate_safe_basename(matched.name, label="graph artifact")
+        _assert_direct_regular_file(matched)
+        found[sg] = [matched]
+    return found, missing
+
+
+def resolve_bbpack_target_arch(accel_backend: str, hexagon_arch: str, target_tag: str) -> str:
+    """Resolve a SAFE_ARCH_RE-compliant (`^[a-z0-9_]{1,24}$`) targetArch for .bbpack manifests."""
+    if accel_backend == "qnn":
+        return hexagon_arch or "cpu"
+    if accel_backend == "litert":
+        tag = target_tag.strip().lower()
+        if tag in ("litert:npu", "litert_npu"):
+            return "litert_npu"
+        if tag in ("litert:gpu", "litert_gpu"):
+            return "litert_gpu"
+        return "litert"
+    if accel_backend == "none":
+        return "cpu"
+    return hexagon_arch or accel_backend
+
+
+def emit_litert_bundle_manifest(
+    bundle_dir: Path,
+    *,
+    target_tag: str,
+    model_fp: str,
+    subgraphs: Sequence[str],
+    litert_version: str = "2.5.0",
+) -> Path:
+    """Emit `accel_bundle_manifest.json` for a staged LiteRT `.tflite` subgraph bundle."""
+    if not re.fullmatch(r"[0-9a-f]{32}", model_fp):
+        raise ValueError(f"Invalid model_fp (expected 32 lowercase hex chars): {model_fp!r}")
+    if not target_tag or not target_tag.startswith("litert:"):
+        raise ValueError(f"Invalid LiteRT target_tag: {target_tag!r}")
+    sg_map: Dict[str, Any] = {}
+    for sg in subgraphs:
+        validate_safe_basename(sg, label="subgraph id")
+        fpath = bundle_dir / f"{sg}.tflite"
+        _assert_direct_regular_file(fpath)
+        sg_map[sg] = {
+            "files": {
+                fpath.name: _sha256_file(fpath),
+            }
+        }
+    manifest = {
+        "schema_version": 1,
+        "runtime_abi": 3,
+        "backend_id": "litert",
+        "target_tag": target_tag,
+        "model_fp": model_fp,
+        "runtime_compat": {
+            "litert_version": litert_version,
+        },
+        "subgraphs": sg_map,
+    }
+    out_path = bundle_dir / "accel_bundle_manifest.json"
+    out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return out_path
 
 
 def _verify_recipe_inputs(plan: Dict[str, Any], qtts: Optional[Path], graphs: Dict[str, List[Path]]) -> None:
@@ -1878,7 +1983,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                             fix="Provide both libQnnHtpV<N>Stub.so and libQnnHtpV<N>Skel.so for every bundled Hexagon arch.",
                         )
                     )
-                elif plan.optional_arch_runtime_libs and not disc.detected_hexagon_arches:
+                elif plan.accel_backend == "qnn" and plan.optional_arch_runtime_libs and not disc.detected_hexagon_arches:
                     checks.append(
                         CheckItem(
                             "accel_runtime_libs",
@@ -1893,6 +1998,24 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                                 f"Place at least one Hexagon Stub+Skel pair (e.g. libQnnHtpV79Stub.so + "
                                 f"libQnnHtpV79Skel.so) into `{plan.runtime_libs_dir}` or pass `--runtime-libs-dir`."
                             ),
+                        )
+                    )
+                elif plan.accel_backend == "litert":
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "ok",
+                            (
+                                f"LiteRT runtime ready: {len(disc.required_present)} required + "
+                                f"{len(disc.optional_present)} optional libs"
+                            ),
+                            {
+                                "dir": str(plan.runtime_libs_dir),
+                                "required_libs": disc.required_present,
+                                "optional_libs_present": disc.optional_present,
+                                "optional_libs_absent": disc.optional_missing,
+                                "libs": disc.staged_libs,
+                            },
                         )
                     )
                 elif plan.optional_arch_runtime_libs:
@@ -1956,6 +2079,30 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                         fix="Pass `--plugin-so /path/to/libvoice_plugin_qnn.so` or use `plugin_mode = \"auto\"`.",
                     )
                 )
+        elif plan.accel_backend == "litert":
+            litert_hdr = (
+                plan.litert_headers_dir / "litert" / "c" / "litert_compiled_model.h"
+                if plan.litert_headers_dir
+                else None
+            )
+            if litert_hdr and litert_hdr.is_file():
+                checks.append(
+                    CheckItem(
+                        "accel_plugin",
+                        "ok",
+                        f"Will compile ABI v3 libvoice_plugin_litert.so using headers at {plan.litert_headers_dir}",
+                        {"litert_headers_dir": str(plan.litert_headers_dir)},
+                    )
+                )
+            else:
+                checks.append(
+                    CheckItem(
+                        "accel_plugin",
+                        "fail",
+                        "LiteRT C headers (litert/c/litert_compiled_model.h) not configured",
+                        fix="Run `scripts/fetch-litert-sdk.sh --out-dir <dir>` and pass `--litert-headers-dir <dir>/include`.",
+                    )
+                )
         else:
             ort_hdr = plan.ort_headers_dir / "onnxruntime_cxx_api.h" if plan.ort_headers_dir else None
             if ort_hdr and ort_hdr.is_file():
@@ -1994,6 +2141,30 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     "Core APK mode (NPU graphs provided by .bbpack archive)",
                 )
             )
+        elif plan.accel_backend == "litert":
+            found_litert, missing_litert = find_litert_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
+            if missing_litert:
+                checks.append(
+                    CheckItem(
+                        "accel_graphs",
+                        "fail",
+                        f"Missing LiteRT .tflite subgraphs: {missing_litert}",
+                        {"searched_dirs": [str(d) for d in plan.graph_dirs], "missing": missing_litert},
+                        fix="Provide `<subgraph>.tflite` files or pass `--graph-dir <dir>` (repeatable).",
+                    )
+                )
+            else:
+                total_graph_bytes = sum(
+                    p.stat().st_size for paths in found_litert.values() for p in paths
+                )
+                checks.append(
+                    CheckItem(
+                        "accel_graphs",
+                        "ok",
+                        f"All {len(found_litert)} LiteRT .tflite subgraphs present ({total_graph_bytes / (1024**2):.1f} MiB)",
+                        {"subgraphs": {sg: [p.name for p in ps] for sg, ps in found_litert.items()}},
+                    )
+                )
         else:
             found_graphs, missing_sgs = find_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
             if plan.quantization_plan and not missing_sgs:
@@ -2228,6 +2399,7 @@ def stage_jni_libraries(
     required_runtime_libs: Sequence[str],
     *,
     optional_arch_runtime_libs: Sequence[str] = (),
+    require_hexagon_arch_pair: bool = True,
     stop_at: Optional[Path] = None,
 ) -> List[Path]:
     """Exclusively stage accelerator plugin and runtime `.so` files into `jnilibs_dir`.
@@ -2255,7 +2427,7 @@ def stage_jni_libraries(
         raise ValueError(
             f"Incomplete Hexagon Stub/Skel pair(s) in {runtime_libs_dir}: {disc.incomplete_arch_pairs}"
         )
-    if optional_arch_runtime_libs and not disc.detected_hexagon_arches:
+    if require_hexagon_arch_pair and optional_arch_runtime_libs and not disc.detected_hexagon_arches:
         raise FileNotFoundError(
             f"No complete Hexagon Stub/Skel arch pair found in {runtime_libs_dir}"
         )
@@ -2310,6 +2482,7 @@ def audit_core_apk_zip(
             low.endswith(".qtts")
             or low.endswith(".qtts.bin")
             or low.endswith(".ctx.onnx")
+            or low.endswith(".tflite")
             or (".ctx_" in low and low.endswith(".bin"))
             or low.startswith("assets/accel/")
             or low.startswith("assets/htp/")
@@ -2621,6 +2794,29 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             if plan.plugin_mode == "prebuilt":
                 assert plan.prebuilt_plugin_so is not None
                 plugin_so = plan.prebuilt_plugin_so
+            elif plan.accel_backend == "litert":
+                assert plan.runtime_libs_dir is not None
+                if not plan.litert_headers_dir or not (
+                    plan.litert_headers_dir / "litert" / "c" / "litert_compiled_model.h"
+                ).is_file():
+                    raise RuntimeError(
+                        "Missing LiteRT headers; run scripts/fetch-litert-sdk.sh and pass --litert-headers-dir"
+                    )
+                plugin_out_dir = work_dir / "plugins" / "arm64-v8a"
+                plugin_env = base_env.copy()
+                plugin_env["LITERT_HEADERS_DIR"] = str(plan.litert_headers_dir)
+                plugin_env["LITERT_LIBS_DIR"] = str(plan.runtime_libs_dir)
+                plugin_env["OUT_DIR"] = str(plugin_out_dir)
+                _run(
+                    [
+                        str(REPO_ROOT / "plugins" / "voice-plugin-litert" / "build.sh"),
+                        "--target",
+                        "android",
+                    ],
+                    env=plugin_env,
+                    label="[2/6] Building ABI v3 libvoice_plugin_litert.so",
+                )
+                plugin_so = plugin_out_dir / "libvoice_plugin_litert.so"
             else:
                 assert plan.runtime_libs_dir is not None
                 ort_hdrs = plan.ort_headers_dir
@@ -2689,7 +2885,23 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         recipe_receipt = None
         # Step 3: Prepare accel bundle & emit accel_bundle_manifest.json (All-in-One & bbpack only)
         bundle_stage_dir = work_dir / "accel-bundle"
-        if plan.accel_backend != "none" and not is_core:
+        if plan.accel_backend == "litert" and not is_core:
+            assert qtts_info is not None
+            bundle_stage_dir.mkdir(parents=True, exist_ok=True)
+            found_litert, missing_litert = find_litert_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
+            if missing_litert:
+                raise FileNotFoundError(f"Missing LiteRT .tflite subgraphs: {missing_litert}")
+            for sg, paths in found_litert.items():
+                for src in paths:
+                    _link_or_copy(src, bundle_stage_dir / src.name)
+            emit_litert_bundle_manifest(
+                bundle_stage_dir,
+                target_tag=plan.target_tag,
+                model_fp=qtts_info.model_fp,
+                subgraphs=plan.subgraphs,
+                litert_version=plan.litert_version,
+            )
+        elif plan.accel_backend != "none" and not is_core:
             assert qtts_info is not None
             bundle_stage_dir.mkdir(parents=True, exist_ok=True)
             found_graphs, missing_sgs = find_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
@@ -2786,7 +2998,9 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 pack_id=plan.package_name,
                 model_id=plan.model_id or (qtts_info.model_id if qtts_info else "voxcpm2") or "voxcpm2",
                 pack_version=plan.version_tag,
-                target_arch=plan.hexagon_arch or "cpu",
+                target_arch=resolve_bbpack_target_arch(
+                    plan.accel_backend, plan.hexagon_arch, plan.target_tag
+                ),
                 min_app_version_code=plan.min_app_version_code,
                 out_bbpack=plan.out_apk,
                 model_qtts=effective_model_qtts,
@@ -2872,6 +3086,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                         runtime_libs_dir=plan.runtime_libs_dir,
                         required_runtime_libs=plan.required_runtime_libs,
                         optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+                        require_hexagon_arch_pair=(plan.accel_backend == "qnn"),
                         stop_at=REPO_ROOT,
                     )
                 )
@@ -3110,6 +3325,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--runtime-libs-dir", default=None, help="Override directory containing QNN/ORT arm64-v8a .so files.")
     p.add_argument("--plugin-so", default=None, help="Path to prebuilt ABI v3 plugin .so (with plugin_mode=prebuilt).")
     p.add_argument("--ort-headers-dir", default=None, help="Directory containing onnxruntime_cxx_api.h.")
+    p.add_argument("--litert-headers-dir", default=None, help="Directory containing litert/c/litert_compiled_model.h.")
     p.add_argument("--python-onnx", default=None, help="Python executable with `onnx` installed (for --auto-cap-ir).")
     p.add_argument("--prosody-model", default=None, help="Path to companion prosody .qtts model (for --with-prosody).")
     # Toolchain overrides

@@ -1731,21 +1731,7 @@ pub fn probe_qualcomm_fastrpc_runtime() -> FastRpcRuntimeProbe {
     };
 
     let (opencl_dlopen_status, _) = probe_dlopen_sanitized("libOpenCL.so");
-    let mtk_neuron_dlopen_status = {
-        let (s1, _) = probe_dlopen_sanitized("libneuronusdk_adapter.mtk.so");
-        if s1 == "ok" {
-            s1
-        } else {
-            let (s2, _) = probe_dlopen_sanitized("libneuron_adapter.so");
-            if s2 == "ok" {
-                s2
-            } else if s1 != "not_found" {
-                s1
-            } else {
-                s2
-            }
-        }
-    };
+    let mtk_neuron_dlopen_status = select_mtk_neuron_probe_status(|lib| probe_dlopen_sanitized(lib).0);
 
     FastRpcRuntimeProbe {
         dlopen_status,
@@ -1758,6 +1744,44 @@ pub fn probe_qualcomm_fastrpc_runtime() -> FastRpcRuntimeProbe {
         opencl_dlopen_status,
         mtk_neuron_dlopen_status,
     }
+}
+
+const MTK_NEURON_ADAPTER_LIBS: &[&str] = &[
+    "libneuronusdk_adapter.mtk.so",
+    "libneuron_adapter_mgvi.so",
+    "libneuron_adapter.so",
+];
+
+const MTK_NEURON_RUNTIME_LIBS: &[&str] = &[
+    "libneuron_runtime.8.so",
+    "libneuron_runtime.7.so",
+    "libneuron_runtime.6.so",
+];
+
+fn select_mtk_neuron_probe_status<F>(mut probe_fn: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let mut first_non_missing: Option<String> = None;
+    for &lib in MTK_NEURON_ADAPTER_LIBS {
+        let status = probe_fn(lib);
+        if status == "ok" {
+            return "ok".to_string();
+        }
+        if status != "not_found" && first_non_missing.is_none() {
+            first_non_missing = Some(status);
+        }
+    }
+    for &lib in MTK_NEURON_RUNTIME_LIBS {
+        let status = probe_fn(lib);
+        if status == "ok" {
+            return "runtime_only".to_string();
+        }
+        if status != "not_found" && first_non_missing.is_none() {
+            first_non_missing = Some(status);
+        }
+    }
+    first_non_missing.unwrap_or_else(|| "not_found".to_string())
 }
 
 /// Full Qualcomm FastRPC + CDSP silicon + cross-vendor runtime probe.
@@ -3225,5 +3249,53 @@ mod tests {
         let crashed = FastRpcRuntimeProbe::decode_ipc("crashed", Some("crashed"));
         assert_eq!(crashed.dlopen_status, "crashed");
         assert_eq!(crashed.cdsp_hexagon_arch, None);
+    }
+
+    #[test]
+    fn mtk_neuron_probe_checks_mgvi_and_versioned_runtime_libs() {
+        let mut tried = Vec::new();
+        let st = select_mtk_neuron_probe_status(|lib| {
+            tried.push(lib.to_string());
+            if lib == "libneuron_adapter_mgvi.so" {
+                "ok".to_string()
+            } else {
+                "not_found".to_string()
+            }
+        });
+        assert_eq!(st, "ok");
+        assert_eq!(
+            tried,
+            vec!["libneuronusdk_adapter.mtk.so", "libneuron_adapter_mgvi.so"]
+        );
+
+        let st_rt8 = select_mtk_neuron_probe_status(|lib| {
+            if lib == "libneuron_runtime.8.so" {
+                "ok".to_string()
+            } else {
+                "not_found".to_string()
+            }
+        });
+        assert_eq!(st_rt8, "runtime_only");
+
+        let st_both = select_mtk_neuron_probe_status(|lib| {
+            if matches!(lib, "libneuron_adapter_mgvi.so" | "libneuron_runtime.8.so") {
+                "ok".to_string()
+            } else {
+                "not_found".to_string()
+            }
+        });
+        assert_eq!(st_both, "ok");
+
+        let st_err = select_mtk_neuron_probe_status(|lib| {
+            if lib == "libneuron_adapter_mgvi.so" {
+                "permission_denied".to_string()
+            } else {
+                "not_found".to_string()
+            }
+        });
+        assert_eq!(st_err, "permission_denied");
+
+        let st_miss = select_mtk_neuron_probe_status(|_| "not_found".to_string());
+        assert_eq!(st_miss, "not_found");
     }
 }

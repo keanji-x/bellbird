@@ -90,6 +90,7 @@ internal fun isSafeManagedAssetName(name: String): Boolean {
     }
     return name.endsWith(".onnx", ignoreCase = true) ||
         name.endsWith(".onnx.data", ignoreCase = true) ||
+        name.endsWith(".tflite", ignoreCase = true) ||
         name.endsWith(".bin", ignoreCase = true) ||
         name.endsWith(".json", ignoreCase = true)
 }
@@ -528,6 +529,12 @@ internal fun resolveAccelContentStampAndDigests(
             continue
         }
         if (ACCEL_BUNDLE_MANIFEST_NAME !in sortedFiles) {
+            if (backend == "litert") {
+                backendStatuses[backend] = BackendManifestStatus.INVALID_MANIFEST
+                invalidBackends.add(backend)
+                allBackendsValidManifest = false
+                continue
+            }
             backendStatuses[backend] = BackendManifestStatus.LEGACY_NO_MANIFEST
             allBackendsValidManifest = false
             continue

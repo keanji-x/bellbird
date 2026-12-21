@@ -1,0 +1,47 @@
+# Bellbird APK Build Profile — Experimental LiteRT Core App (MediaTek / Pixel / GPU + CPU Fallback)
+# Contains libvoice_engine.so + libvoice_jni.so + ABI v3 libvoice_plugin_litert.so + LiteRT 2.5.0
+# runtime libraries (zero GMS dependency, zero .qtts weights, zero .tflite graphs).
+#
+# Usage:
+#   scripts/fetch-litert-sdk.sh --out-dir <litert-sdk>
+#   python3 scripts/build-apk.py --profile voxcpm2-core-litert \
+#     --litert-headers-dir <litert-sdk>/include \
+#     --runtime-libs-dir <litert-sdk>/lib/arm64-v8a --doctor
+extends = "_base"
+
+[profile]
+id = "voxcpm2-core-litert"
+name = "Bellbird LiteRT Core (Experimental NPU/GPU · arm64-v8a)"
+description = "Experimental LiteRT 2.5.0 Core APK bundling ABI v3 LiteRT plugin + MediaTek/GoogleTensor/GPU runtimes; pairs with .bbpack model archives."
+default_mode = "core"
+release_naming = true
+release_vendor_slug = "litert"
+version_suffix = "litert"
+artifact_stem = "litert"
+default_version = "v0.2.0"
+default_build_number = 20
+
+[model]
+qtts = ""
+asset_name = ""
+require_voice_cloning = false
+
+[accel]
+backend = "litert"
+target_tag = "litert:npu"
+runtime_libs_dir = "target/litert-runtime/arm64-v8a"
+required_runtime_libs = [
+    "libLiteRt.so",
+]
+optional_arch_runtime_libs = [
+    "libLiteRtClGlAccelerator.so",
+    "libLiteRtDispatch_MediaTek.so",
+    "libLiteRtCompilerPlugin_MediaTek.so",
+    "libLiteRtDispatch_GoogleTensor.so",
+    "libLiteRtCompilerPlugin_google_tensor.so",
+]
+plugin_mode = "auto"
+litert_version = "2.5.0"
+
+[companion]
+prosody_qtts = ""

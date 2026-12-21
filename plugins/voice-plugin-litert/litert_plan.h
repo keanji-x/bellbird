@@ -1,0 +1,612 @@
+// Pure C++17 reflection, validation, target classification, and manifest
+// verification helpers for Bellbird's experimental LiteRT ABI v3 plugin.
+// Zero LiteRT link dependency so unit tests execute cleanly on host.
+#pragma once
+
+#include "../voice-plugin-qnn/cache_identity.h"
+#include "voice_accel_plugin.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace voice_litert {
+
+inline constexpr uint32_t kMaxBatch = 4u;
+inline constexpr char kBackendId[] = "litert";
+inline constexpr char kTargetNpu[] = "litert:npu";
+inline constexpr char kTargetGpu[] = "litert:gpu";
+inline constexpr char kTargetCpu[] = "litert:cpu";
+
+inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
+    "libneuronusdk_adapter.mtk.so",
+    "libneuron_adapter_mgvi.so",
+    "libneuronusdk_adapter.10.mtk.so",
+    "libneuronusdk_adapter.9.mtk.so",
+    "libneuronusdk_adapter.8.mtk.so",
+    "libneuron_adapter.so",
+};
+
+inline constexpr const char* kGoogleTensorLibCandidates[] = {
+    "libedgetpu.so",
+    "libedgetpu_client.google.so",
+    "libdarwinn_runtime.so",
+    "libgoogle_tensor_tpu.so",
+};
+
+enum class TargetKind {
+    AutoSelfProbe,
+    Npu,
+    Gpu,
+    Cpu,
+    Unsupported,
+};
+
+inline TargetKind classify_litert_target_tag(const char* raw_tag) {
+    if (raw_tag == nullptr || raw_tag[0] == '\0') {
+        return TargetKind::AutoSelfProbe;
+    }
+    if (std::strcmp(raw_tag, kTargetNpu) == 0) {
+        return TargetKind::Npu;
+    }
+    if (std::strcmp(raw_tag, kTargetGpu) == 0) {
+        return TargetKind::Gpu;
+    }
+    if (std::strcmp(raw_tag, kTargetCpu) == 0) {
+        return TargetKind::Cpu;
+    }
+    return TargetKind::Unsupported;
+}
+
+// Host-only CPU escape hatch for numeric SNR tests and `voice-cli verify-plugin --execute`.
+// Unconditionally forbidden on Android.
+inline bool is_litert_cpu_allowed(bool is_android, const char* env_allow_cpu) {
+    return !is_android && env_allow_cpu != nullptr && std::strcmp(env_allow_cpu, "1") == 0;
+}
+
+inline bool is_safe_subgraph_id(const std::string& id) {
+    if (id.empty() || id.size() > 128 || id[0] == '.' || id.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+inline bool all_finite_f32(const float* data, size_t count) {
+    if (count > 0 && data == nullptr) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(data[i])) return false;
+    }
+    return true;
+}
+
+struct TensorDesc {
+    std::string          name;
+    bool                 is_float32 = false;
+    std::vector<int64_t> shape;
+};
+
+struct StatelessSlot {
+    std::string          name;
+    std::vector<int64_t> shape;
+    size_t               numel = 0u;
+    bool                 batched = false;
+};
+
+struct StatelessPlan {
+    uint32_t                   static_batch = 1u;
+    std::vector<StatelessSlot> inputs;
+    std::vector<StatelessSlot> outputs;
+};
+
+inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_numel) {
+    if (out_numel == nullptr || shape.empty()) {
+        return false;
+    }
+    size_t total = 1u;
+    for (int64_t d : shape) {
+        if (d <= 0) {
+            return false;
+        }
+        const size_t du = static_cast<size_t>(d);
+        if (total > std::numeric_limits<size_t>::max() / du) {
+            return false;
+        }
+        total *= du;
+    }
+    *out_numel = total;
+    return true;
+}
+
+inline bool build_stateless_plan(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    uint32_t                       max_batch,
+    StatelessPlan*                 out_plan,
+    std::string*                   err_out
+) {
+    if (out_plan == nullptr) {
+        if (err_out) *err_out = "build_stateless_plan: NULL out_plan";
+        return false;
+    }
+    if (max_batch == 0u) {
+        if (err_out) *err_out = "build_stateless_plan: max_batch must be >= 1";
+        return false;
+    }
+    if (inputs.empty() || outputs.empty()) {
+        if (err_out) *err_out = "build_stateless_plan: graph must have at least 1 input and 1 output";
+        return false;
+    }
+
+    auto validate_side = [&](const std::vector<TensorDesc>& descs,
+                             const char* side,
+                             std::vector<StatelessSlot>* dst) -> bool {
+        dst->clear();
+        dst->reserve(descs.size());
+        for (size_t i = 0; i < descs.size(); ++i) {
+            const auto& d = descs[i];
+            if (d.name.empty()) {
+                if (err_out) *err_out = std::string("empty ") + side + " tensor name";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (descs[j].name == d.name) {
+                    if (err_out) *err_out = std::string("duplicate ") + side + " tensor '" + d.name + "'";
+                    return false;
+                }
+            }
+            if (!d.is_float32) {
+                if (err_out) *err_out = std::string(side) + " tensor '" + d.name + "' must be float32";
+                return false;
+            }
+            if (d.shape.empty() || d.shape.size() > 4u) {
+                if (err_out) {
+                    *err_out = std::string(side) + " tensor '" + d.name + "' rank=" +
+                               std::to_string(d.shape.size()) + " out of range [1, 4]";
+                }
+                return false;
+            }
+            size_t numel = 0u;
+            if (!checked_shape_numel(d.shape, &numel)) {
+                if (err_out) {
+                    *err_out = std::string(side) + " tensor '" + d.name +
+                               "' has dynamic, zero, or overflowing shape";
+                }
+                return false;
+            }
+            StatelessSlot slot;
+            slot.name = d.name;
+            slot.shape = d.shape;
+            slot.numel = numel;
+            slot.batched = false;
+            dst->push_back(std::move(slot));
+        }
+        return true;
+    };
+
+    StatelessPlan plan;
+    if (!validate_side(inputs, "input", &plan.inputs) ||
+        !validate_side(outputs, "output", &plan.outputs)) {
+        return false;
+    }
+
+    // Require matching batch evidence on BOTH inputs and outputs.
+    int64_t shared_batch = 0;
+    bool batch_uniform = true;
+    bool has_in_batch = false;
+    bool has_out_batch = false;
+    auto inspect_batch = [&](const std::vector<StatelessSlot>& slots, bool* seen_side) {
+        for (const auto& s : slots) {
+            if (s.shape.size() >= 2u && s.shape[0] > 1) {
+                *seen_side = true;
+                if (shared_batch == 0) {
+                    shared_batch = s.shape[0];
+                } else if (shared_batch != s.shape[0]) {
+                    batch_uniform = false;
+                }
+            }
+        }
+    };
+    inspect_batch(plan.inputs, &has_in_batch);
+    inspect_batch(plan.outputs, &has_out_batch);
+
+    if (has_in_batch && has_out_batch && batch_uniform &&
+        shared_batch >= 2 && shared_batch <= static_cast<int64_t>(max_batch)) {
+        plan.static_batch = static_cast<uint32_t>(shared_batch);
+        for (auto& s : plan.inputs) {
+            s.batched = (s.shape.size() >= 2u && s.shape[0] == shared_batch);
+        }
+        for (auto& s : plan.outputs) {
+            s.batched = (s.shape.size() >= 2u && s.shape[0] == shared_batch);
+        }
+    } else {
+        plan.static_batch = 1u;
+    }
+
+    *out_plan = std::move(plan);
+    return true;
+}
+
+namespace detail {
+
+template <typename Desc>
+inline bool match_side(
+    const std::vector<StatelessSlot>& slots,
+    uint32_t                          static_batch,
+    uint32_t                          batch_size,
+    const Desc*                       descs,
+    uint32_t                          count,
+    const char*                       side,
+    uint32_t*                         slot_map,
+    size_t*                           copy_elems,
+    uint32_t*                         agreed_lanes,
+    std::string*                      err_out
+) {
+    constexpr uint32_t kUnassigned = std::numeric_limits<uint32_t>::max();
+    const size_t n_slots = slots.size();
+    if (static_cast<size_t>(count) != n_slots) {
+        if (err_out) {
+            *err_out = std::string(side) + " count mismatch (got " + std::to_string(count) +
+                       ", expected " + std::to_string(n_slots) + ")";
+        }
+        return false;
+    }
+    for (size_t s = 0; s < n_slots; ++s) slot_map[s] = kUnassigned;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& desc = descs[i];
+        if (desc.name == nullptr || desc.data == nullptr) {
+            if (err_out) *err_out = std::string("NULL ") + side + " descriptor at index " + std::to_string(i);
+            return false;
+        }
+        size_t slot_idx = n_slots;
+        if (std::strcmp(desc.name, slots[i].name.c_str()) == 0) {
+            slot_idx = i;
+        } else {
+            for (size_t s = 0; s < n_slots; ++s) {
+                if (std::strcmp(desc.name, slots[s].name.c_str()) == 0) {
+                    slot_idx = s;
+                    break;
+                }
+            }
+        }
+        if (slot_idx == n_slots) {
+            if (err_out) *err_out = std::string("unknown ") + side + " tensor '" + desc.name + "'";
+            return false;
+        }
+        if (slot_map[slot_idx] != kUnassigned) {
+            if (err_out) *err_out = std::string("duplicate ") + side + " tensor '" + desc.name + "'";
+            return false;
+        }
+
+        const auto& slot = slots[slot_idx];
+        if (static_cast<size_t>(desc.rank) != slot.shape.size()) {
+            if (err_out) *err_out = std::string(side) + " tensor '" + slot.name + "' rank mismatch";
+            return false;
+        }
+        size_t elems = slot.numel;
+        if (!slot.batched) {
+            for (size_t d = 0; d < slot.shape.size(); ++d) {
+                if (static_cast<int64_t>(desc.dims[d]) != slot.shape[d]) {
+                    if (err_out) *err_out = std::string(side) + " tensor '" + slot.name + "' shape mismatch";
+                    return false;
+                }
+            }
+        } else {
+            const uint32_t lanes = desc.dims[0];
+            if (lanes != batch_size && lanes != static_batch) {
+                if (err_out) *err_out = std::string(side) + " tensor '" + slot.name + "' batch dim mismatch";
+                return false;
+            }
+            if (*agreed_lanes == 0u) {
+                *agreed_lanes = lanes;
+            } else if (*agreed_lanes != lanes) {
+                if (err_out) *err_out = std::string(side) + " tensor '" + slot.name + "' disagrees on batch lanes";
+                return false;
+            }
+            for (size_t d = 1; d < slot.shape.size(); ++d) {
+                if (static_cast<int64_t>(desc.dims[d]) != slot.shape[d]) {
+                    if (err_out) *err_out = std::string(side) + " tensor '" + slot.name + "' trailing shape mismatch";
+                    return false;
+                }
+            }
+            elems = static_cast<size_t>(lanes) * (slot.numel / static_cast<size_t>(static_batch));
+        }
+        slot_map[slot_idx] = i;
+        copy_elems[slot_idx] = elems;
+    }
+    return true;
+}
+
+}  // namespace detail
+
+inline bool match_stateless_call(
+    const StatelessPlan&  plan,
+    uint32_t              batch_size,
+    const VoiceTensorIn*  in_descs,
+    uint32_t              n_in,
+    const VoiceTensorOut* out_descs,
+    uint32_t              n_out,
+    uint32_t*             in_slot_map,
+    uint32_t*             out_slot_map,
+    size_t*               in_copy_elems,
+    size_t*               out_copy_elems,
+    std::string*          err_out
+) {
+    if (in_descs == nullptr || out_descs == nullptr ||
+        in_slot_map == nullptr || out_slot_map == nullptr ||
+        in_copy_elems == nullptr || out_copy_elems == nullptr) {
+        if (err_out) *err_out = "match_stateless_call: NULL argument";
+        return false;
+    }
+    if (batch_size == 0u || batch_size > plan.static_batch) {
+        if (err_out) {
+            *err_out = "batch_size=" + std::to_string(batch_size) +
+                       " unsupported (allowed 1.." + std::to_string(plan.static_batch) + ")";
+        }
+        return false;
+    }
+    uint32_t agreed_lanes = 0u;
+    if (!detail::match_side(
+            plan.inputs, plan.static_batch, batch_size, in_descs, n_in, "input",
+            in_slot_map, in_copy_elems, &agreed_lanes, err_out)) {
+        return false;
+    }
+    return detail::match_side(
+        plan.outputs, plan.static_batch, batch_size, out_descs, n_out, "output",
+        out_slot_map, out_copy_elems, &agreed_lanes, err_out);
+}
+
+inline std::string format_delegation_summary(
+    int total_nodes,
+    const std::vector<std::pair<std::string, int>>& delegated_by_accel
+) {
+    int non_cpu_delegated = 0;
+    std::string detail;
+    for (const auto& kv : delegated_by_accel) {
+        if (!detail.empty()) detail += ",";
+        detail += kv.first + ":" + std::to_string(kv.second);
+        if (kv.first.find("Cpu") == std::string::npos &&
+            kv.first.find("CPU") == std::string::npos &&
+            kv.first.find("XNNPACK") == std::string::npos) {
+            non_cpu_delegated += kv.second;
+        }
+    }
+    std::string out = "delegated=" + std::to_string(non_cpu_delegated) + "/" +
+                      std::to_string(total_nodes) + " nodes";
+    if (!detail.empty()) {
+        out += " [" + detail + "]";
+    }
+    return out;
+}
+
+// Resolve a safe LiteRT JIT compiler cache directory that NEVER pollutes an Android closed
+// generation directory (`.../accel/<backend>/gen_<16hex>`) or a bundle directory containing
+// `accel_bundle_manifest.json`.
+// Rules:
+//   1. If `cache_dir` ends with `/accel/<backend>/gen_<16hex>`, return
+//      `<app_cache_dir>/litert_compile_cache/<gen_16hex>` (outside `accel/`).
+//   2. Otherwise return empty string (omit `CompilerCacheDir` to avoid polluting bundle dirs).
+inline bool is_gen_16hex_dir(const std::string& name) {
+    if (name.size() != 20u || name.compare(0, 4, "gen_") != 0) return false;
+    for (size_t i = 4u; i < 20u; ++i) {
+        const char c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+inline std::string resolve_litert_compile_cache_dir(const std::string& cache_dir) {
+    // Strip trailing slashes.
+    std::string cur = cache_dir;
+    while (cur.size() > 1u && cur.back() == '/') {
+        cur.pop_back();
+    }
+    auto split_last = [](const std::string& p) -> std::pair<std::string, std::string> {
+        const size_t slash = p.rfind('/');
+        if (slash == std::string::npos) return {"", p};
+        if (slash == 0) return {"/", p.substr(1)};
+        return {p.substr(0, slash), p.substr(slash + 1)};
+    };
+    const auto [parent1, gen_name] = split_last(cur);
+    if (!is_gen_16hex_dir(gen_name) || parent1.empty()) {
+        return std::string();
+    }
+    const auto [parent2, backend_name] = split_last(parent1);
+    if (backend_name.empty() || backend_name == "." || backend_name == ".." || parent2.empty()) {
+        return std::string();
+    }
+    const auto [app_cache_dir, accel_name] = split_last(parent2);
+    if (accel_name != "accel" || app_cache_dir.empty()) {
+        return std::string();
+    }
+    return voice_qnn::join_path_simple(
+        voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
+        gen_name);
+}
+
+inline std::string sha256_bytes_hex(const uint8_t* data, size_t len) {
+    voice_qnn::Sha256 h;
+    if (len > 0 && data != nullptr) {
+        h.update(data, len);
+    }
+    return h.final_hex(64);
+}
+
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() noexcept {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
+// Read a regular non-symlink file strictly ONCE via O_NOFOLLOW into `out_bytes` (bounded).
+// Eliminates TOCTOU between SHA-256 verification and model loading.
+inline bool read_regular_file_bytes_nofollow(
+    const std::string&    path,
+    size_t                max_bytes,
+    std::vector<uint8_t>* out_bytes,
+    std::string*          err_out
+) {
+    if (out_bytes == nullptr) return false;
+    out_bytes->clear();
+    struct stat st {};
+    ScopedFd fd(voice_qnn::open_regular_nofollow(path, &st));
+    if (fd.fd < 0) {
+        if (err_out) *err_out = "unreadable or symlink file: " + path;
+        return false;
+    }
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
+        if (err_out) *err_out = "invalid file size: " + path;
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(st.st_size);
+    std::vector<uint8_t> buf(expected);
+    size_t got_total = 0u;
+    while (got_total < expected) {
+        const ssize_t r = ::read(fd.fd, buf.data() + got_total, expected - got_total);
+        if (r <= 0) {
+            if (err_out) *err_out = "short read on file: " + path;
+            return false;
+        }
+        got_total += static_cast<size_t>(r);
+    }
+    *out_bytes = std::move(buf);
+    return true;
+}
+
+// Verify `accel_bundle_manifest.json` for a LiteRT `.tflite` subgraph bundle,
+// reusing `voice_qnn`'s strict RFC 8259 JSON parser, SHA-256, and O_NOFOLLOW helpers.
+// When `out_primary_bytes` is non-null, reads `primary_tflite_filename` ONCE into memory via
+// `O_NOFOLLOW`, verifies SHA-256 over those exact bytes, and returns them to eliminate TOCTOU.
+inline bool verify_litert_bundle_manifest(
+    const std::string&    bundle_dir,
+    const uint8_t         model_fp[16],
+    const std::string&    expected_target_tag,
+    const std::string&    subgraph_id,
+    const std::string&    primary_tflite_filename,
+    std::string*          err_out,
+    std::vector<uint8_t>* out_primary_bytes = nullptr,
+    size_t                max_primary_bytes = (1024u * 1024u * 1024u)
+) {
+    if (out_primary_bytes != nullptr) {
+        out_primary_bytes->clear();
+    }
+    if (!is_safe_subgraph_id(subgraph_id)) {
+        if (err_out) *err_out = "unsafe subgraph_id: " + subgraph_id;
+        return false;
+    }
+    if (!voice_qnn::is_safe_manifest_filename(primary_tflite_filename)) {
+        if (err_out) *err_out = "unsafe tflite filename: " + primary_tflite_filename;
+        return false;
+    }
+    const std::string manifest_path =
+        voice_qnn::join_path_simple(bundle_dir, "accel_bundle_manifest.json");
+    std::string raw;
+    if (!voice_qnn::read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, err_out)) {
+        if (err_out && err_out->empty()) {
+            *err_out = "missing accel_bundle_manifest.json in " + bundle_dir;
+        }
+        return false;
+    }
+
+    voice_qnn::MiniJson root;
+    voice_qnn::MiniJsonParser parser(raw);
+    if (!parser.parse(&root) || root.kind != voice_qnn::MiniJson::Kind::Object) {
+        if (err_out) *err_out = "malformed JSON in accel_bundle_manifest.json";
+        return false;
+    }
+
+    const auto* sv = root.get("schema_version");
+    const auto* rabi = root.get("runtime_abi");
+    const auto* bid = root.get("backend_id");
+    const auto* ttag = root.get("target_tag");
+    const auto* mfp = root.get("model_fp");
+    const auto* sgs = root.get("subgraphs");
+    if (!sv || sv->kind != voice_qnn::MiniJson::Kind::Int || sv->int_val != 1) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: unsupported schema_version";
+        return false;
+    }
+    if (!rabi || rabi->kind != voice_qnn::MiniJson::Kind::Int || rabi->int_val != 3) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing or mismatched runtime_abi (expected 3)";
+        return false;
+    }
+    if (!bid || bid->kind != voice_qnn::MiniJson::Kind::String || bid->str_val != kBackendId) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: backend_id mismatch (expected 'litert')";
+        return false;
+    }
+    if (!ttag || ttag->kind != voice_qnn::MiniJson::Kind::String || ttag->str_val != expected_target_tag) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: target_tag mismatch";
+        return false;
+    }
+    const std::string expected_fp = voice_qnn::hex_fingerprint16(model_fp);
+    if (!mfp || mfp->kind != voice_qnn::MiniJson::Kind::String || mfp->str_val != expected_fp) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: model_fp mismatch";
+        return false;
+    }
+    if (!sgs || sgs->kind != voice_qnn::MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing subgraphs object";
+        return false;
+    }
+    const auto* sg_entry = sgs->get(subgraph_id);
+    if (!sg_entry || sg_entry->kind != voice_qnn::MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: subgraph '" + subgraph_id + "' not registered";
+        return false;
+    }
+    const auto* files = sg_entry->get("files");
+    if (!files || files->kind != voice_qnn::MiniJson::Kind::Object || files->obj_val.empty()) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing files map for '" + subgraph_id + "'";
+        return false;
+    }
+    if (files->get(primary_tflite_filename) == nullptr) {
+        if (err_out) {
+            *err_out = "accel_bundle_manifest.json: primary graph '" + primary_tflite_filename + "' not listed";
+        }
+        return false;
+    }
+
+    std::vector<uint8_t> loaded_primary;
+    for (const auto& kv : files->obj_val) {
+        const std::string& fname = kv.first;
+        const auto& digest = kv.second;
+        if (!voice_qnn::is_safe_manifest_filename(fname) ||
+            digest.kind != voice_qnn::MiniJson::Kind::String ||
+            !voice_qnn::is_lower_hex_of_len(digest.str_val, 64)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid file/sha256 entry for '" + fname + "'";
+            return false;
+        }
+        const std::string full_path = voice_qnn::join_path_simple(bundle_dir, fname);
+        std::string actual;
+        if (fname == primary_tflite_filename && out_primary_bytes != nullptr) {
+            if (!read_regular_file_bytes_nofollow(full_path, max_primary_bytes, &loaded_primary, err_out)) {
+                return false;
+            }
+            actual = sha256_bytes_hex(loaded_primary.data(), loaded_primary.size());
+        } else {
+            actual = voice_qnn::sha256_file_hex(full_path);
+        }
+        if (actual.empty() || actual != digest.str_val) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch or symlink for '" + fname + "'";
+            return false;
+        }
+    }
+    if (out_primary_bytes != nullptr) {
+        *out_primary_bytes = std::move(loaded_primary);
+    }
+    return true;
+}
+
+}  // namespace voice_litert

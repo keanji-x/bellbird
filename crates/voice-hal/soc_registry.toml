@@ -231,11 +231,12 @@ target_tag = "qnn:v69"
 hexagon_arch = 69
 status = "detect_only"
 
-# --- First MediaTek entry (detect_only until community verification) ---
+# --- First MediaTek entry (experimental LiteRT NPU backend; Issue #47) ---
 # OnePlus Ace 5 Ultra / PLC110 (Android 16): ro.soc.model=MT6991,
-# Mali-G925-Immortalis MC12 with fp16/int8/cooperative_matrix Vulkan compute.
-# Vulkan compute is the only accelerator confirmed by the sanitized device report;
-# MTK-Neuron dlopen was not_found, so no NPU backend is claimed here.
+# vendor public libs expose libneuron_adapter_mgvi.so + libneuron_runtime.8.so (NeuroPilot v8)
+# and Mali-G925-Immortalis MC12 with fp16/int8/cooperative_matrix Vulkan compute.
+# Experimental LiteRT NPU target is enabled under `compat` pending community real-device
+# Level 1 verification; `soc_ids` / `qnn_soc_model` / `hexagon_arch` remain unset.
 
 [[soc]]
 id = "mt6991"
@@ -244,7 +245,7 @@ marketing_name = "Dimensity 9400+"
 model_tokens = ["MT6991"]
 soc_ids = []
 qnn_soc_model = 0
-backend = "vulkan"
-target_tag = "vulkan:compute"
+backend = "litert"
+target_tag = "litert:npu"
 hexagon_arch = 0
-status = "detect_only"
+status = "compat"
