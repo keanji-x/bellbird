@@ -54,14 +54,25 @@ TEXT_VOCAB_ROWS = 248320
 LM_MUSIC_FIRST = SPECIAL_TOKENS["music_first"]
 LM_MUSIC_COUNT = SPECIAL_TOKENS["music_count"]
 LM_TOTAL_ROWS = LM_MUSIC_FIRST + LM_MUSIC_COUNT
+MAX_BPE_TOKEN_BYTES = 256
 
 
 def _is_strict_int(v: Any) -> bool:
     return isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))
 
 
+def _valid_merge(entry: Any) -> bool:
+    if isinstance(entry, str):
+        parts = entry.split(" ")
+    elif isinstance(entry, list):
+        parts = entry
+    else:
+        return False
+    return len(parts) == 2 and all(isinstance(p, str) and 0 < len(p.encode("utf-8")) <= MAX_BPE_TOKEN_BYTES for p in parts)
+
+
 def _validate_tokenizer_bytes(tok_bytes: bytes) -> int:
-    """Strictly validate tokenizer.json schema, IDs, merges, and vocab bound; return vocab_count."""
+    """Strictly validate tokenizer.json schema, LM text IDs, unique added_tokens, and BPE merges."""
     parsed = json.loads(tok_bytes.decode("utf-8", errors="strict"))
     if not isinstance(parsed, dict) or not isinstance(parsed.get("model"), dict):
         raise ValueError("tokenizer.json must be a JSON object with a model object")
@@ -70,21 +81,17 @@ def _validate_tokenizer_bytes(tok_bytes: bytes) -> int:
     if not isinstance(vocab_map, dict) or not vocab_map:
         raise ValueError("tokenizer.json model.vocab must be a non-empty object")
     merges = model.get("merges")
-    if not isinstance(merges, list) or not merges:
-        raise ValueError("tokenizer.json model.merges must be a non-empty list")
+    if not isinstance(merges, list) or not merges or any(not _valid_merge(m) for m in merges):
+        raise ValueError("tokenizer.json model.merges must be a non-empty list of valid 2-part BPE merges")
 
     seen_ids: set[int] = set()
     max_id = -1
     for tok, tid in vocab_map.items():
-        if not isinstance(tok, str):
-            raise ValueError(f"tokenizer.json vocab key must be str, got {type(tok).__name__}")
-        if not _is_strict_int(tid):
-            raise ValueError(f"tokenizer.json vocab ID for {tok!r} must be strict int, got {tid!r}")
+        if not isinstance(tok, str) or not _is_strict_int(tid):
+            raise ValueError(f"tokenizer.json invalid vocab entry {tok!r}: {tid!r}")
         tid_i = int(tid)
-        if not (0 <= tid_i < TEXT_VOCAB_ROWS):
-            raise ValueError(f"tokenizer.json vocab ID {tid_i} out of range [0, {TEXT_VOCAB_ROWS})")
-        if tid_i in seen_ids:
-            raise ValueError(f"tokenizer.json contains duplicate vocab ID {tid_i}")
+        if not (0 <= tid_i < LM_MUSIC_FIRST) or tid_i in seen_ids:
+            raise ValueError(f"tokenizer.json invalid or duplicate vocab ID {tid_i} (bound [0, {LM_MUSIC_FIRST}))")
         seen_ids.add(tid_i)
         max_id = max(max_id, tid_i)
 
@@ -92,16 +99,19 @@ def _validate_tokenizer_bytes(tok_bytes: bytes) -> int:
     if not isinstance(added_tokens, list):
         raise ValueError("tokenizer.json added_tokens must be a list")
     for item in added_tokens:
-        if not isinstance(item, dict) or not _is_strict_int(item.get("id")):
+        if not isinstance(item, dict) or not isinstance(item.get("content"), str) or not item["content"]:
+            raise ValueError(f"tokenizer.json added_tokens entry missing non-empty content: {item!r}")
+        if not _is_strict_int(item.get("id")):
             raise ValueError(f"tokenizer.json added_tokens entry missing strict int id: {item!r}")
         aid = int(item["id"])
-        if not (0 <= aid < TEXT_VOCAB_ROWS):
-            raise ValueError(f"tokenizer.json added_token id {aid} out of range [0, {TEXT_VOCAB_ROWS})")
+        if not (0 <= aid < LM_MUSIC_FIRST) or aid in seen_ids:
+            raise ValueError(f"tokenizer.json invalid or colliding added_token id {aid}")
+        seen_ids.add(aid)
         max_id = max(max_id, aid)
 
     count = max(len(vocab_map), max_id + 1)
-    if not (0 < count <= TEXT_VOCAB_ROWS):
-        raise ValueError(f"tokenizer.json vocab_count {count} exceeds limit {TEXT_VOCAB_ROWS}")
+    if not (0 < count <= LM_MUSIC_FIRST):
+        raise ValueError(f"tokenizer.json vocab_count {count} exceeds LM text bound {LM_MUSIC_FIRST}")
     return count
 
 
@@ -233,9 +243,9 @@ def build_ace_qtts(
         raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
     if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
         raise ValueError("frames, prompt_max, lyrics_max, and text_budget must all be > 0")
-    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity < frames:
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity <= frames:
         raise ValueError(
-            f"capacity ({capacity}) must be in [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}] and >= frames ({frames})"
+            f"capacity ({capacity}) must be in [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}] and > frames ({frames})"
         )
 
     vocab_count = _validate_tokenizer_bytes(tokenizer_bytes)

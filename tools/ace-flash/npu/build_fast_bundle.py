@@ -94,13 +94,42 @@ def resolve_varlen_dims(
         raise ValueError(
             f"capacity ({capacity}) must satisfy {MIN_MANIFEST_CAPACITY} <= capacity <= {MAX_MANIFEST_CAPACITY}"
         )
-    if capacity < frames:
-        raise ValueError(f"capacity ({capacity}) must be >= frames ({frames})")
+    if capacity <= frames:
+        raise ValueError(f"capacity ({capacity}) must be > frames ({frames})")
     if not (1 <= prefill <= capacity):
         raise ValueError(f"prefill ({prefill}) must satisfy 1 <= prefill <= capacity ({capacity})")
     if verify_n is not None and (verify_n not in TRACE_VERIFY_SIZES or verify_n > capacity):
         raise ValueError(f"verify_n ({verify_n}) must be in {TRACE_VERIFY_SIZES} and <= capacity ({capacity})")
     return prompt_max, lyrics_max, text_budget, text_budget + 2 + frames
+
+
+def bind_qtts_metadata(
+    qtts_path: Path, *, explicit_fp: str | None, capacity: int, frames: int,
+    prompt_max: int | None = None, lyrics_max: int | None = None,
+    text_budget: int | None = None, varlen: bool = False,
+) -> str:
+    """Inspect `.qtts`, verify `model_arch`, FP, and dimensions match bundle args; return `model_fp`."""
+    if qtts_path.is_symlink() or not qtts_path.is_file():
+        raise FileNotFoundError(f"Missing or symlinked .qtts container: {qtts_path}")
+    packer_dir = str(HERE.parents[1] / "qtts-packer")
+    if packer_dir not in sys.path:
+        sys.path.insert(0, packer_dir)
+    from qtts_packer.format import inspect_qtts_container
+
+    rb = inspect_qtts_container(qtts_path)
+    if rb.metadata.get("model_arch") != "ace_music":
+        raise ValueError(f".qtts model_arch must be 'ace_music', got {rb.metadata.get('model_arch')!r}")
+    actual_fp = rb.model_fingerprint.hex()
+    if explicit_fp is not None and explicit_fp != actual_fp:
+        raise ValueError(f"--model-fp ({explicit_fp}) disagrees with .qtts fingerprint ({actual_fp})")
+    cfg = rb.metadata.get("model_config") or {}
+    checks = {"capacity": capacity, "frames": frames}
+    if varlen:
+        checks.update(prompt_max=prompt_max, lyrics_max=lyrics_max, text_budget=text_budget)
+    for k, expected in checks.items():
+        if k not in cfg or type(cfg[k]) is not int or cfg[k] != expected:
+            raise ValueError(f".qtts model_config[{k!r}]={cfg.get(k)!r} disagrees with bundle {k}={expected!r}")
+    return actual_fp
 
 
 def _is_safe_staged_asset_name(name: str) -> bool:
@@ -487,7 +516,8 @@ def main():
     p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
     p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
     p.add_argument("--flat", action="store_true", help="Stage outputs flat in out_root/accel_qnn/ with accel_bundle_manifest.json")
-    p.add_argument("--model-fp", type=str, default=None, help="32-char lowercase hex .qtts fingerprint (required for --flat)")
+    p.add_argument("--qtts", type=Path, default=None, help="Bind model_fp and varlen dims directly to ACE .qtts container")
+    p.add_argument("--model-fp", type=str, default=None, help="32-char lowercase hex .qtts fingerprint (or derive via --qtts)")
     p.add_argument("--verify-n", type=int, default=None)
     p.add_argument("--lm-quant", choices=["w4a16", "w8a16", "w8a8"], default="w4a16")
     p.add_argument("--dit-quant", choices=["w4a16", "w8a16", "w8a8"], default="w4a16")
@@ -500,10 +530,10 @@ def main():
 
     if a.flat and a.only is not None:
         raise ValueError("--flat cannot be combined with --only")
-    if a.flat and (not a.model_fp or not MODEL_FP_RE.match(a.model_fp)):
-        raise ValueError(f"--flat requires --model-fp <32-hex>, got {a.model_fp!r}")
     if a.model_fp is not None and not MODEL_FP_RE.match(a.model_fp):
         raise ValueError(f"--model-fp must be 32 lowercase hex chars, got {a.model_fp!r}")
+    if a.flat and a.qtts is None and not a.model_fp:
+        raise ValueError("--flat requires --qtts <path> or --model-fp <32-hex>")
 
     capacity = a.capacity if a.capacity is not None else (DEFAULT_VARLEN_CAPACITY if a.varlen else DEFAULT_CAPACITY)
     frames = a.frames if a.frames is not None else (DEFAULT_VARLEN_FRAMES if a.varlen else 128)
@@ -521,6 +551,12 @@ def main():
             prompt_len=a.prompt_len, lyrics_len=a.lyrics_len, verify_n=a.verify_n,
         )
         ref_dir = a.ref_dir
+    model_fp = a.model_fp
+    if a.qtts is not None:
+        model_fp = bind_qtts_metadata(
+            a.qtts, explicit_fp=a.model_fp, capacity=capacity, frames=frames,
+            prompt_max=prompt_len, lyrics_max=lyrics_len, text_budget=text_budget, varlen=a.varlen,
+        )
     work_root = a.out_root / "partial" if a.only is not None else a.out_root
     out_ref = (work_root / "ref" if a.only is not None else None) if not a.varlen else None
     onnx_dir, compiled_dir = work_root / "onnx", work_root / "compiled"
@@ -568,7 +604,7 @@ def main():
         out_manifest = stage_flat_bundle(
             compiled_dir, a.out_root / "accel_qnn", jobs,
             bundle_manifest=manifest, target=a.target, opt_mode=a.opt_mode,
-            capacity=capacity, model_fp=a.model_fp,
+            capacity=capacity, model_fp=model_fp,
         )
     else:
         out_manifest = a.out_root / "bundle_manifest.json"

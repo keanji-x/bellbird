@@ -308,34 +308,37 @@ def _make_fake_ctx_onnx(path: Path, ext_bin_name: str, sdk_ver: str = "2.48.40")
 
 
 def test_pack_ace_validation_guards(tmp_path: Path):
-    """Reject bad tokenizer schemas/IDs, non-monotone offsets, q4 embed_quant, and bad varlen caps."""
-    good_tok = {"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]}}
+    """Reject bad tokenizer schemas/IDs/merges, non-monotone offsets, q4, and invalid varlen caps."""
+    base_m = {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]}
+    good_tok = {"version": "1.0", "model": base_m}
+    assert paq._validate_tokenizer_bytes(json.dumps({**good_tok, "model": {**base_m, "merges": [["a", "b"]]}}).encode()) == 2
     bad_toks = [
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}},  # missing merges
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}},  # empty merges
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0.5}, "merges": ["a"]}},  # fractional ID
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": True}, "merges": ["a"]}},  # bool ID
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": -1}, "merges": ["a"]}},  # negative ID
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 0}, "merges": ["a b"]}},  # duplicate ID
-        {**good_tok, "model": {"type": "BPE", "vocab": {"a": paq.TEXT_VOCAB_ROWS}, "merges": ["a"]}},  # OOR
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}},
+        {**good_tok, "model": {**base_m, "merges": []}},
+        {**good_tok, "model": {**base_m, "merges": [None]}},
+        {**good_tok, "model": {**base_m, "merges": [["a", "b", "c"]]}},
+        {**good_tok, "model": {**base_m, "merges": ["a  b"]}},
+        {**good_tok, "model": {**base_m, "merges": ["a " + "x" * 257]}},
+        {**good_tok, "model": {**base_m, "vocab": {"a": 0.5}}},
+        {**good_tok, "model": {**base_m, "vocab": {"a": True}}},
+        {**good_tok, "model": {**base_m, "vocab": {"a": -1}}},
+        {**good_tok, "model": {**base_m, "vocab": {"a": 0, "b": 0}}},
+        {**good_tok, "model": {**base_m, "vocab": {"a": paq.LM_MUSIC_FIRST}}},
+        {**good_tok, "added_tokens": [{"id": 1, "content": "<dup>"}]},
+        {**good_tok, "added_tokens": [{"id": 2, "content": ""}]},
     ]
     for bad in bad_toks:
         with pytest.raises(ValueError):
             paq._validate_tokenizer_bytes(json.dumps(bad).encode("utf-8"))
-
-    payload = b"hello" + json.dumps(good_tok).encode("utf-8")
     bad_gguf = tmp_path / "bad_off.gguf"
-    _make_mini_gguf(bad_gguf, ["dummy.txt", "dit/tokenizer/tokenizer.json"], [0, 10, 5], payload)
+    _make_mini_gguf(bad_gguf, ["dummy.txt", "dit/tokenizer/tokenizer.json"], [0, 10, 5], b"hello" + json.dumps(good_tok).encode())
     with pytest.raises(ValueError, match="monotone"):
         paq.extract_embedded_tokenizer(bad_gguf)
-
     with pytest.raises(ValueError, match="only 'q8'"):
         paq._quant_blob("x", np.zeros((2, 32), np.float32), paq.TensorModule.TEXT_EMBEDDING, "q4")
-    for bad_cap in (32, 8192, 512):
+    for bad_cap in (32, 8192, 512, 768):
         with pytest.raises(ValueError, match="capacity"):
-            bfb.resolve_varlen_dims(
-                frames=768, capacity=bad_cap, prefill=16, prompt_max=256, lyrics_max=384, text_budget=510,
-            )
+            bfb.resolve_varlen_dims(frames=768, capacity=bad_cap, prefill=16, prompt_max=256, lyrics_max=384, text_budget=510)
 
 
 def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
@@ -384,10 +387,15 @@ def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.Capt
     assert rb.vocab_count == 9
     assert np.array_equal(rb.pruned_to_orig_ids, np.arange(9, dtype=np.uint32))
 
-    # Upfront --flat without valid --model-fp must fail before touching gguf/export.
+    # Upfront --flat without --qtts/--model-fp fails; --qtts binds FP and dims strictly.
     monkeypatch.setattr(sys, "argv", ["build_fast_bundle.py", str(tmp_path / "missing.gguf"), "unused", "unused", str(tmp_path / "out"), "--varlen", "--flat"])
     with pytest.raises(ValueError, match="model-fp"):
         bfb.main()
+    assert bfb.bind_qtts_metadata(qtts_path, explicit_fp=None, capacity=2048, frames=768, prompt_max=256, lyrics_max=384, text_budget=510, varlen=True) == fp.hex()
+    with pytest.raises(ValueError, match="disagrees"):
+        bfb.bind_qtts_metadata(qtts_path, explicit_fp="0" * 32, capacity=2048, frames=768, prompt_max=256, lyrics_max=384, text_budget=510, varlen=True)
+    with pytest.raises(ValueError, match="capacity"):
+        bfb.bind_qtts_metadata(qtts_path, explicit_fp=None, capacity=1024, frames=768, prompt_max=256, lyrics_max=384, text_budget=510, varlen=True)
 
     # Build synthetic flat accel_qnn/ via stage_flat_bundle and verify exact two-way coverage + bbpack.
     p_max, l_max, tb, d_seq = bfb.resolve_varlen_dims(
