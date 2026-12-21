@@ -927,11 +927,7 @@ internal class StereoMusicPlayer(
             val directBuf = ByteBuffer.allocateDirect(chunkBytes)
             val tmp = ByteArray(chunkBytes)
             val meta = IntArray(2)
-            val cancelPtr = EngineBridge.nativeCancelTokenNew()
-            if (cancelPtr == 0L) {
-                onError("CANCEL_TOKEN_FAILED")
-                return@withPermit NativeStreamOutcome.Failed("CANCEL_TOKEN_FAILED")
-            }
+            val statusOut = IntArray(1)
             var poller: ScheduledFuture<*>? = null
             val progressStopped = AtomicBoolean(false)
             fun stopPoller() {
@@ -941,10 +937,14 @@ internal class StereoMusicPlayer(
                 poller?.cancel(false)
                 poller = null
             }
+            val cancelPtr = EngineBridge.nativeCancelTokenNew()
+            if (cancelPtr == 0L) {
+                onError("CANCEL_TOKEN_FAILED")
+                return@withPermit NativeStreamOutcome.Failed("CANCEL_TOKEN_FAILED")
+            }
             try {
                 tokenSlot.publish(cancelPtr)
                 if (isStale()) return@withPermit NativeStreamOutcome.Aborted
-                val statusOut = IntArray(1)
                 val streamPtr = EngineBridge.openMusicStream(
                     requestJson = requestJson,
                     cancelTokenPtr = cancelPtr,
