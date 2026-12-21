@@ -244,6 +244,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
+name = "voice-ace"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "voice-contract",
+ "voice-hal",
+ "voice-runtime",
+]
+
+[[package]]
 name = "voice-align"
 version = "0.1.0"
 

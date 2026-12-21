@@ -10,6 +10,7 @@ members = [
     "crates/voice-models",
     "crates/voice-ming",
     "crates/voice-prosody",
+    "crates/voice-ace",
     "crates/voice-service",
     "crates/voice-cli",
 ]
