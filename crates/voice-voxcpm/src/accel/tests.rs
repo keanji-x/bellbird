@@ -44,19 +44,19 @@ impl PatchDiffusionSolver for MockSolver {
 #[test]
 fn execution_profile_offload_flag_and_display() {
     let cpu = ExecutionProfile::CpuOnly;
-    assert!(!cpu.offloads_loc_dit());
+    assert!(!cpu.uses_accel());
     assert!(!cpu.offloads_lm());
     assert_eq!(cpu.to_string(), "CpuOnly");
 
     let q69 = AccelTarget::from_tag("qnn:v69").unwrap();
     let htp = ExecutionProfile::HybridAccel(q69);
-    assert!(htp.offloads_loc_dit());
+    assert!(htp.uses_accel());
     assert!(!htp.offloads_lm());
     assert_eq!(htp.to_string(), "HybridAccel(qnn:v69)");
 
     let q79 = AccelTarget::from_tag("qnn:v79").unwrap();
     let full = ExecutionProfile::FullAccel(q79);
-    assert!(full.offloads_loc_dit());
+    assert!(full.uses_accel());
     assert!(full.offloads_lm());
     assert_eq!(full.to_string(), "FullAccel(qnn:v79)");
 
@@ -250,7 +250,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &AccelOffloadConfig {
             policy: AccelPolicy::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             },
             plugin_dir: None,
             ..AccelOffloadConfig::default()
@@ -273,7 +273,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &AccelOffloadConfig {
             policy: AccelPolicy::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: false,
+                offload_encoder: false,
             },
             plugin_dir: Some(missing.clone()),
             ..AccelOffloadConfig::default()
@@ -312,21 +312,21 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
         AccelPolicy::parse("hybrid").unwrap(),
         AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: true,
+            offload_encoder: true,
         }
     );
     assert_eq!(
         AccelPolicy::parse("hybrid-b1").unwrap(),
         AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: true,
+            offload_encoder: true,
         }
     );
     assert_eq!(
         AccelPolicy::parse("hybrid-b4").unwrap(),
         AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: true,
+            offload_encoder: true,
         }
     );
     assert_eq!(AccelPolicy::parse("full").unwrap(), AccelPolicy::FullAccel);
@@ -341,11 +341,11 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
         AccelPolicy::CpuOnly,
         AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: true,
+            offload_encoder: true,
         },
         AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: true,
+            offload_encoder: true,
         },
         AccelPolicy::FullAccel,
     ] {
@@ -354,7 +354,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
     assert_eq!(
         AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: false,
+            offload_encoder: false,
         }
         .to_string(),
         "hybrid-b1(no-locenc)"
@@ -362,7 +362,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
     assert_eq!(
         AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: false,
+            offload_encoder: false,
         }
         .to_string(),
         "hybrid-b4(no-locenc)"
@@ -388,7 +388,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // Missing -> None
-    assert!(read_bundle_manifest_subgraphs(&dir).is_none());
+    assert!(read_bundle_manifest_subgraphs(&dir, VOXCPM2_OBSERVATION_OPS).is_none());
 
     // Production object form
     std::fs::write(
@@ -396,7 +396,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
         r#"{"schema_version":1,"subgraphs":{"voxcpm2.locdit.b1":{"files":{}},"voxcpm2.locenc.b1":{"files":{}}}}"#,
     )
     .unwrap();
-    let mut got_obj = read_bundle_manifest_subgraphs(&dir).unwrap();
+    let mut got_obj = read_bundle_manifest_subgraphs(&dir, VOXCPM2_OBSERVATION_OPS).unwrap();
     got_obj.sort();
     assert_eq!(got_obj, vec!["voxcpm2.locdit.b1", "voxcpm2.locenc.b1"]);
 
@@ -407,7 +407,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
     )
     .unwrap();
     assert_eq!(
-        read_bundle_manifest_subgraphs(&dir).unwrap(),
+        read_bundle_manifest_subgraphs(&dir, VOXCPM2_OBSERVATION_OPS).unwrap(),
         vec!["voxcpm2.locdit.b1", "voxcpm2.locdit.b4"]
     );
 
@@ -420,7 +420,7 @@ fn accel_policy_parse_display_and_manifest_reader_bounds() {
         format!(r#"{{"subgraphs":["a"],"pad":"{}"}}"#, "x".repeat(65 * 1024)),
     ] {
         std::fs::write(dir.join("accel_bundle_manifest.json"), bad_json).unwrap();
-        assert!(read_bundle_manifest_subgraphs(&dir).is_none());
+        assert!(read_bundle_manifest_subgraphs(&dir, VOXCPM2_OBSERVATION_OPS).is_none());
     }
 
     // 5. `read_bundle_manifest_lm_max_seq` parses valid compile_options.lm_max_seq and ignores invalid/legacy.
@@ -1507,7 +1507,7 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
     let cfg = AccelOffloadConfig {
         policy: AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: true,
+            offload_encoder: true,
         },
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
@@ -1602,7 +1602,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
     let cfg = AccelOffloadConfig {
         policy: AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: false,
+            offload_encoder: false,
         },
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
@@ -1881,7 +1881,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
     let cfg = AccelOffloadConfig {
         policy: AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: false,
+            offload_encoder: false,
         },
         plugin_dir: Some(plugin_dir.clone()),
         graph_dir: None,
@@ -2375,7 +2375,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         false,
         &base_cfg(AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: true,
+            offload_encoder: true,
         }),
         None,
     );
@@ -2609,7 +2609,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         AccelPolicy::Auto,
         AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: true,
+            offload_encoder: true,
         },
         AccelPolicy::FullAccel,
     ] {
@@ -2643,7 +2643,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
             AccelPolicy::Auto,
             AccelPolicy::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             },
             AccelPolicy::FullAccel,
         ] {
@@ -2676,7 +2676,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         AccelPolicy::Auto,
         AccelPolicy::Hybrid {
             prefer_batch4: true,
-            offload_locenc: true,
+            offload_encoder: true,
         },
     ] {
         let _ = std::fs::remove_file(&open_log);

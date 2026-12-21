@@ -191,7 +191,7 @@ pub(crate) fn parse_accel_offload_config(
         } else {
             AccelPolicy::Hybrid {
                 prefer_batch4: legacy_prefer_batch4.unwrap_or(false),
-                offload_locenc: !no_locenc,
+                offload_encoder: !no_locenc,
             }
         }
     } else {
@@ -256,7 +256,7 @@ mod tests {
             c1.policy,
             AccelPolicy::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             }
         );
         assert_eq!(c1.initial_perf_hint, PerfHint::Eco);
@@ -275,7 +275,7 @@ mod tests {
             c2.policy,
             AccelPolicy::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: false,
+                offload_encoder: false,
             }
         );
         assert_eq!(c2.initial_perf_hint, PerfHint::Balanced);
@@ -284,7 +284,7 @@ mod tests {
             &svec("--htp-lm"),
             AccelPolicy::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: true,
+                offload_encoder: true,
             },
             PerfHint::Sustained,
             Some(false),

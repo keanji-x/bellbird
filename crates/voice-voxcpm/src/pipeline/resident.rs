@@ -134,7 +134,7 @@ pub(super) fn recover_prepared_resident(
     let needs_recovery = |cur: &PreparedVox| {
         let (_, _, health) = cur.borrow_owner();
         health.is_poisoned()
-            && (ctx.npu_only || cur.borrow_dependent().execution_profile().offloads_loc_dit())
+            && (ctx.npu_only || cur.borrow_dependent().execution_profile().uses_accel())
     };
     if !needs_recovery(&current) {
         return Ok((current, true));

@@ -1,5 +1,6 @@
 //! Numeric, per-stream probes. Operator IDs are append-only wire identities.
-//! The registry drives manifest lookup, opening phases, storage and serialization.
+//! The registry drives opening phases, storage and serialization.
+//! Callers supply model-specific subgraph name bindings for manifest lookup.
 mod breadcrumb;
 #[cfg(unix)]
 pub use breadcrumb::install;
@@ -11,24 +12,25 @@ use std::{
 };
 
 macro_rules! operators {
-    ($($op:ident=$id:literal, $name:literal, $phase:ident;)*) => {
+    ($($op:ident=$id:literal, $phase:ident;)*) => {
         #[derive(Clone,Copy,Debug,PartialEq)]
         pub enum Op { $($op,)* }
         impl Op {
             pub const ALL:&'static [Self]=&[$(Self::$op,)*];
             pub fn id(self)->u16 {match self {$(Self::$op=>$id,)*}}
-            pub fn name(self)->&'static str {match self {$(Self::$op=>$name,)*}}
             pub fn phase(self)->Phase {match self {$(Self::$op=>Phase::$phase,)*}}
-            pub fn find(name:&str)->Option<Self> { Self::ALL.iter().copied().find(|op|op.name()==name) }
+            pub fn find_in(name:&str, op_bindings:&[(Self, &str)])->Option<Self> {
+                op_bindings.iter().find_map(|&(op, bound)| (bound == name).then_some(op))
+            }
         }
     }
 }
 operators! {
-    P0=1, "voxcpm2.base_lm.p0", OpenP0;
-    P1=2, "voxcpm2.base_lm.p1", OpenP1;
-    Res=3, "voxcpm2.res_lm", OpenRes;
-    Dit=4, "voxcpm2.locdit.b1", OpenDit;
-    Enc=5, "voxcpm2.locenc.b1", OpenEnc;
+    P0=1, OpenP0;
+    P1=2, OpenP1;
+    Res=3, OpenRes;
+    Dit=4, OpenDit;
+    Enc=5, OpenEnc;
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -71,9 +73,9 @@ fn sdk(raw: &str) -> Option<(u16, u16)> {
         .then_some(version)
 }
 impl Catalog {
-    pub fn manifest(&mut self, root: &serde_json::Value) {
-        for &op in Op::ALL {
-            self.0[op as usize].sdk = root["subgraphs"][op.name()]["qnn_sdk_version"]
+    pub fn manifest(&mut self, root: &serde_json::Value, op_bindings: &[(Op, &str)]) {
+        for &(op, name) in op_bindings {
+            self.0[op as usize].sdk = root["subgraphs"][name]["qnn_sdk_version"]
                 .as_str()
                 .and_then(sdk);
         }
@@ -362,11 +364,24 @@ mod tests {
     use super::*;
     #[test]
     fn catalog_ids_and_names_are_unique() {
+        let bindings = [
+            (Op::P0, "model.stage0"),
+            (Op::P1, "model.stage1"),
+            (Op::Res, "model.stage2"),
+            (Op::Dit, "model.solver"),
+            (Op::Enc, "model.encoder"),
+        ];
         for (i, &op) in Op::ALL.iter().enumerate() {
             assert!(op.id() > 0);
-            assert_eq!(Op::find(op.name()), Some(op));
+            let name = bindings
+                .iter()
+                .find_map(|&(bound_op, name)| (bound_op == op).then_some(name))
+                .expect("binding for op");
+            assert_eq!(Op::find_in(name, &bindings), Some(op));
             assert!(!Op::ALL[..i].iter().any(|other| other.id() == op.id()));
         }
+        assert_eq!(Op::find_in("model.unknown", &bindings), None);
+        assert_eq!(Op::find_in("model.stage0", &[]), None);
     }
     #[test]
     fn records_are_scoped_versioned_and_bounded() {
@@ -409,8 +424,16 @@ mod tests {
 
     #[test]
     fn sdk_is_numeric_and_per_graph() {
+        let bindings = [
+            (Op::P0, "model.stage0"),
+            (Op::P1, "model.stage1"),
+            (Op::Res, "model.stage2"),
+        ];
         let mut c = Catalog::default();
-        c.manifest(&serde_json::json!({"subgraphs":{"voxcpm2.base_lm.p0":{"qnn_sdk_version":"2.48.40"},"voxcpm2.base_lm.p1":{"qnn_sdk_version":"2.42.0"},"voxcpm2.res_lm":{"qnn_sdk_version":"2.48\nsecret"}}}));
+        c.manifest(
+            &serde_json::json!({"subgraphs":{"model.stage0":{"qnn_sdk_version":"2.48.40"},"model.stage1":{"qnn_sdk_version":"2.42.0"},"model.stage2":{"qnn_sdk_version":"2.48\nsecret"}}}),
+            &bindings,
+        );
         assert_eq!(c.0[0].sdk, Some((2, 48)));
         assert_eq!(c.0[1].sdk, Some((2, 42)));
         assert_eq!(c.0[2].sdk, None);
