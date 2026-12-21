@@ -155,6 +155,7 @@ impl AceMusicPipeline {
                 let td = wall_ms();
                 stream_dec.push_finalized_latents(finalized, is_final, |f, dst| self.assets.silence_latent_row(f, dst), cancel, on_pcm_chunk)?;
                 decode_ms += wall_ms() - td;
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
                 (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::DecodingAudio, current: stream_dec.emitted_samples(), total: target_samples });
                 Ok(())
             };
@@ -163,6 +164,7 @@ impl AceMusicPipeline {
                 req.seed, req.initial_reference_latents.as_deref(), Some(&mut flow_prog), &mut on_win, cancel,
             )
         })?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let flow_ms = (wall_ms() - t_flow_wall - decode_ms).max(0.0);
         let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
         Ok(GeneratedSongInfo {
@@ -295,6 +297,18 @@ mod tests {
             }
         });
         assert!(reenter_err.contains("already in progress"), "got: {reenter_err}");
+
+        // Regression: cancel inside final (2nd) on_pcm_chunk returns Cancelled and omits final DecodingAudio progress.
+        let (fin_tok, mut fin_chunks, mut fin_prog) = (CancelToken::new(), 0usize, Vec::new());
+        assert!(matches!(
+            pipe.generate_streaming(&req, &fin_tok, &mut |p| fin_prog.push(p), &mut |_| {
+                fin_chunks += 1;
+                if fin_chunks == 2 { fin_tok.cancel(); }
+            }),
+            Err(TtsError::Cancelled)
+        ));
+        assert_eq!(fin_chunks, 2);
+        assert!(!fin_prog.iter().any(|p| p.stage == MusicStage::DecodingAudio && p.current == p.total));
 
         // Regression: oversized prompt_max / lyrics_max rejected by AceConfig::validate().
         let mut huge_p = cfg.clone(); huge_p.prompt_max = 10_000;

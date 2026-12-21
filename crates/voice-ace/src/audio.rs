@@ -182,6 +182,7 @@ impl StreamingLatentDecoder {
             let emit_slice = &self.chunk_pcm[emit_start_f * SAMPLES_PER_LATENT_F32..emit_end_f * SAMPLES_PER_LATENT_F32];
             on_pcm_chunk(emit_slice);
             self.emitted_samples += emit_slice.len();
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             self.prev_blend.clear();
             if is_last_chunk { self.finished = true; break; }
             self.prev_blend.extend_from_slice(&self.chunk_pcm[stride_end * SAMPLES_PER_LATENT_F32..save_end * SAMPLES_PER_LATENT_F32]);

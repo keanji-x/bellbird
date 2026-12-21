@@ -105,7 +105,11 @@ struct VkCtx {
 
     void destroy() noexcept {
         if (dev != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(dev);
+            const VkResult wait_res = vkDeviceWaitIdle(dev);
+            if (wait_res != VK_SUCCESS && wait_res != VK_ERROR_DEVICE_LOST) {
+                // Do not destroy resources that may still be in flight on the GPU.
+                return;
+            }
             for (const auto& p : pipes) {
                 if (p.pipe) vkDestroyPipeline(dev, p.pipe, nullptr);
                 if (p.pl) vkDestroyPipelineLayout(dev, p.pl, nullptr);
@@ -260,10 +264,10 @@ struct VkAceDecoderHandle {
 
     void recover_after_failure() noexcept {
         if (vk.dev == VK_NULL_HANDLE || vk.queue == VK_NULL_HANDLE || cb == VK_NULL_HANDLE) { poisoned = true; return; }
-        VkResult r_idle = vkQueueWaitIdle(vk.queue);
-        VkResult r_dp = vkResetDescriptorPool(vk.dev, vk.desc_pool, 0);
-        VkResult r_cb = vkResetCommandBuffer(cb, 0);
-        if (r_idle != VK_SUCCESS || r_dp != VK_SUCCESS || r_cb != VK_SUCCESS) poisoned = true;
+        if (vkQueueWaitIdle(vk.queue) != VK_SUCCESS) { poisoned = true; return; }
+        const VkResult r_dp = vkResetDescriptorPool(vk.dev, vk.desc_pool, 0);
+        const VkResult r_cb = vkResetCommandBuffer(cb, 0);
+        if (r_dp != VK_SUCCESS || r_cb != VK_SUCCESS) poisoned = true;
     }
 
     void decode(const float* latents, float* spectrum_out) {
