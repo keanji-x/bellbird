@@ -3,28 +3,11 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/app_strings.dart';
 import '../models/model_capabilities.dart';
 import '../models/model_catalog.dart';
+import '../models/model_identity.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'player_symbol.dart';
 import 'sheet_container.dart';
-
-final RegExp _safePackIdPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
-const Set<String> _officialBundledModelNames = {
-  'model.qtts',
-  'voxcpm2.qtts',
-  'voxcpm_1.5.qtts',
-};
-
-String _stemOf(String raw, String extension) {
-  final normalized = raw.trim().replaceAll('\\', '/');
-  final slash = normalized.lastIndexOf('/');
-  var base = slash >= 0 ? normalized.substring(slash + 1) : normalized;
-  final lowerExt = extension.toLowerCase();
-  if (base.toLowerCase().endsWith(lowerExt)) {
-    base = base.substring(0, base.length - lowerExt.length);
-  }
-  return base.trim().toLowerCase();
-}
 
 String _catalogDisplayName(ModelCatalogEntry entry, AppStrings s) =>
     entry.isComingSoonMusicPlaceholder ? s.modelCapMusicGen : entry.name;
@@ -37,39 +20,30 @@ String _catalogDisplayName(ModelCatalogEntry entry, AppStrings s) =>
 /// information.
 String safeModelDisplayLabel(EngineStatus status, AppStrings s) {
   final source = status.modelSourceKey.trim();
-  if (source.startsWith('bbpack:')) {
-    final parts = source.split(':');
-    if (parts.length == 3 && _safePackIdPattern.hasMatch(parts[1])) {
-      final packId = parts[1];
-      final packIdLower = packId.toLowerCase();
+  if (isBbpackSourceKey(source)) {
+    final packId = parseBbpackPackId(source, strict: true);
+    if (packId != null) {
       for (final entry in ModelCatalog.active.models) {
-        if (entry.id.trim().toLowerCase() == packIdLower) {
+        if (matchesCatalogEntryIdOrTarget(
+          candidateId: packId,
+          entryId: entry.id,
+          targetFileNames: entry.targets.values.map((t) => t.fileName),
+        )) {
           return _catalogDisplayName(entry, s);
-        }
-        for (final target in entry.targets.values) {
-          final targetStem = _stemOf(target.fileName, '.bbpack');
-          if (targetStem.isNotEmpty && targetStem == packIdLower) {
-            return _catalogDisplayName(entry, s);
-          }
         }
       }
       return packId;
     }
     return s.modelInfoLocalModelFallback;
   }
-  if (source == 'local_apk') {
-    final raw = status.modelName.trim();
-    final lastSlash = raw.lastIndexOf('/');
-    final lastBackslash = raw.lastIndexOf('\\');
-    final cut = lastSlash > lastBackslash ? lastSlash : lastBackslash;
-    final base = (cut >= 0 ? raw.substring(cut + 1) : raw).trim();
-    if (_officialBundledModelNames.contains(base)) {
-      final stem = base.endsWith('.qtts')
-          ? base.substring(0, base.length - 5)
-          : base;
-      final stemLower = stem.toLowerCase();
+  if (source == localApkSourceKey) {
+    final stem = officialBundledModelStem(status.modelName);
+    if (stem != null) {
       for (final entry in ModelCatalog.active.models) {
-        if (entry.id.trim().toLowerCase() == stemLower) {
+        if (matchesCatalogEntryIdOrTarget(
+          candidateId: stem,
+          entryId: entry.id,
+        )) {
           return _catalogDisplayName(entry, s);
         }
       }
