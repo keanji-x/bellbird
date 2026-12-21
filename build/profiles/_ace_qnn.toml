@@ -1,0 +1,38 @@
+# Internal shared template for ACE Music Flash (18-subgraph varlen HTP) QNN profiles.
+# Not directly selectable via `--profile _ace_qnn`.
+extends = "_base"
+
+[model]
+id = "ace_music"
+qtts = "target/models/ace_flash.qtts"
+asset_name = "ace_flash.qtts"
+require_voice_cloning = false
+slim_npu = false
+quantize_embed_q8 = false
+
+[accel]
+backend = "qnn"
+subgraphs = [
+    "lyrics0",
+    "lyrics1",
+    "prompt0",
+    "prompt1",
+    "music0",
+    "music1",
+    "music2",
+    "music3",
+    "music4",
+    "music5",
+    "write",
+    "head",
+    "front_cond",
+    "front_step",
+    "dit0",
+    "dit1",
+    "dit2",
+    "tail",
+]
+plugin_mode = "auto"
+ort_aar_version = "1.29.0"
+opt_mode = "3"
+max_ir_version = 10

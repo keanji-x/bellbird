@@ -232,6 +232,7 @@ def execute_jobs(
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
     *,
+    write_manifest: bool = True,
     detect_qnn_versions_fn: Optional[Callable[[], Tuple[str, Optional[str]]]] = None,
     cap_ir_version_fn: Optional[Callable[[Path, int], bool]] = None,
     stamp_onnx_metadata_fn: Optional[Callable[[Path, str, str], None]] = None,
@@ -339,7 +340,7 @@ def execute_jobs(
         )
 
     bundle: Optional[Dict[str, Any]] = None
-    if model_fp:
+    if write_manifest and model_fp:
         # `wheel_qnn_sdk_family` is ONLY a coarse wheel-family fallback (e.g. wheel 2.9.0 bundles
         # QNN 2.53.x). Extract the exact `EPContext.ep_sdk_version` from each compiled `.ctx.onnx`,
         # enforcing exact match only if user explicitly passed `--qnn-sdk-version`.

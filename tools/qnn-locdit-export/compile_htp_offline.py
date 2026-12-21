@@ -96,6 +96,8 @@ def execute_jobs(
     ir_version: int,
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
+    *,
+    write_manifest: bool = True,
 ) -> Dict[str, Any]:
     """Run offline HTP compile jobs, honoring monkeypatched hooks on this facade module."""
     return _runner.execute_jobs(
@@ -108,6 +110,7 @@ def execute_jobs(
         ir_version=ir_version,
         model_fp=model_fp,
         expected_qnn_sdk_version=expected_qnn_sdk_version,
+        write_manifest=write_manifest,
         detect_qnn_versions_fn=_detect_qnn_versions,
         cap_ir_version_fn=cap_ir_version,
         stamp_onnx_metadata_fn=stamp_onnx_metadata,

@@ -1,0 +1,23 @@
+# Bellbird ModelPack (.bbpack) Build Profile — ACE Music Flash (Hexagon v79 · Snapdragon 8 Elite)
+# Usage:
+#   python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack --doctor
+#   python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack \
+#     --model /path/to/ace_flash.qtts --graph-dir /path/to/accel_qnn \
+#     --bbpack-signing-key /path/to/bbpack_ed25519_private.pem
+extends = "_ace_qnn"
+
+[profile]
+id = "ace-npu-v79"
+name = "ACE Music Flash (Hexagon v79 · Snapdragon 8 Elite)"
+description = "18-subgraph varlen Hexagon v79 HTP bundle (text towers, 6-shard stateful LM, split DiT front/layers/tail) + Vulkan decoder .qtts."
+default_mode = "bbpack"
+release_naming = true
+release_chip_slug = "ace-sd8elite-v79"
+version_suffix = "ace-npu-v79"
+artifact_stem = "ACE-NPU-v79"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[accel]
+hexagon_arch = "v79"
+graph_dirs = ["target/ace-htp/v79"]

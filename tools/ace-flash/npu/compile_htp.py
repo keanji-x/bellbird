@@ -116,7 +116,9 @@ def main():
 
     jobs = plan_ace_compile_jobs(graph, dst, target, pairs)
     sha = digest(graph)
-    htp.execute_jobs(jobs, target, graph.parent, dst, opt_mode=args.opt_mode, intra_threads=2, ir_version=10, model_fp=sha[:32])
+    htp.execute_jobs(
+        jobs, target, graph.parent, dst, opt_mode=args.opt_mode, intra_threads=2, ir_version=10, write_manifest=False
+    )
 
     ctx = dst / f"{graph.stem}.ctx.onnx" if pairs else jobs[0].outputs[0]
     model = _assert_standalone_htp(ctx, "Primary context")

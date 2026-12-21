@@ -44,6 +44,7 @@ from .doctor import (
     emit_litert_bundle_manifest,
     find_litert_subgraph_artifacts,
     find_subgraph_artifacts,
+    validate_ace_bundle_dir,
 )
 from .profiles import plan_to_dict, resolve_bbpack_target_arch
 from .toolchains import (
@@ -613,6 +614,28 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 model_fp=qtts_info.model_fp,
                 subgraphs=plan.subgraphs,
                 litert_version=plan.litert_version,
+            )
+        elif plan.accel_backend != "none" and not is_core and plan.model_id == "ace_music":
+            assert qtts_info is not None
+            bundle_stage_dir.mkdir(parents=True, exist_ok=True)
+            found_graphs, missing_sgs = find_subgraph_artifacts(plan.graph_dirs, plan.subgraphs)
+            if missing_sgs:
+                raise FileNotFoundError(f"Missing ACE HTP subgraphs: {missing_sgs}")
+            ace_info = validate_ace_bundle_dir(
+                found_graphs=found_graphs,
+                expected_subgraphs=plan.subgraphs,
+                expected_target_tag=plan.target_tag,
+                expected_htp_arch=plan.hexagon_arch,
+                max_ir_version=plan.max_ir_version,
+                qtts_info=qtts_info,
+                verify_hashes=True,
+            )
+            bundle_dir: Path = ace_info["bundle_dir"]
+            for fname in sorted(ace_info["declared_files"]):
+                _link_or_copy(bundle_dir / fname, bundle_stage_dir / fname)
+            _link_or_copy(
+                bundle_dir / "accel_bundle_manifest.json",
+                bundle_stage_dir / "accel_bundle_manifest.json",
             )
         elif plan.accel_backend != "none" and not is_core:
             assert qtts_info is not None
