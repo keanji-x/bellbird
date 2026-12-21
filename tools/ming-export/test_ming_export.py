@@ -124,3 +124,370 @@ def test_frame_export_adds_rank1_time_squeeze(tmp_path: Path):
     assert list(loaded.graph.node[0].input) == ["time"]
     assert list(loaded.graph.node[0].output) == ["scalar_time"]
     assert np.array_equal(loaded.graph.node[1].input, ["latent", "scalar_time"])
+
+
+def test_decode_math_and_capacity_helpers():
+    import decode as decode_mod
+
+    assert decode_mod.DEFAULT_CAPACITY == 383
+    assert len(decode_mod.EXPECTED_LAYER_OPS) == 61
+
+    cos, sin = decode_mod.rope_cos_sin(154)
+    assert cos.shape == (1, 64) and sin.shape == (1, 64)
+    assert cos.dtype == np.float32 and sin.dtype == np.float32
+    np.testing.assert_allclose(cos * cos + sin * sin, 1.0, atol=1e-6)
+    np.testing.assert_array_equal(cos[0, :32], cos[0, 32:])
+    np.testing.assert_array_equal(sin[0, :32], sin[0, 32:])
+
+    mask = decode_mod.make_decode_mask(154, capacity=383)
+    assert mask.shape == (1, 1, 1, 384)
+    assert np.all(mask[0, 0, 0, :154] == 0.0)
+    assert np.all(mask[0, 0, 0, 154:383] == -10000.0)
+    assert mask[0, 0, 0, 383] == 0.0
+
+    past = np.arange(1 * 16 * 255 * 64, dtype=np.float32).reshape(1, 16, 255, 64)
+    padded = decode_mod.pad_past_kv(past, 383)
+    assert padded.shape == (1, 16, 383, 64)
+    np.testing.assert_array_equal(padded[:, :, :255, :], past)
+    assert np.all(padded[:, :, 255:, :] == 0.0)
+
+    with pytest.raises(ValueError, match="cannot shrink"):
+        decode_mod.pad_past_kv(past, 128)
+    with pytest.raises(ValueError, match="positive integer"):
+        decode_mod.validate_capacity(0)
+    with pytest.raises(ValueError, match="positive integer"):
+        decode_mod.validate_capacity(True)
+    with pytest.raises(ValueError, match="context limit"):
+        decode_mod.validate_capacity(1025)
+    with pytest.raises(ValueError, match="out of range"):
+        decode_mod.make_decode_mask(383, capacity=383)
+
+
+def test_w8a16_block_qdq_rewrite_and_decode_resize(tmp_path: Path):
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+    import decode as decode_mod
+    import htp_ops
+
+    # 1. Shared block-wise W8A16 QDQ rewrite preserves fp16_slots and splits INT8 vs UINT16.
+    rng = np.random.default_rng(7)
+    w_big = rng.standard_normal((128, 128)).astype(np.float32) * 0.1
+    b_small = np.linspace(-0.2, 0.2, 128, dtype=np.float32)
+    nodes = [
+        helper.make_node("MatMul", ["x", "w_big"], ["n0"]),
+        helper.make_node("Add", ["n0", "b_small"], ["n1"]),
+        helper.make_node("Add", ["n1", "mask"], ["n2"]),  # slot 2 kept in FP16
+        helper.make_node("Sigmoid", ["n2"], ["y"]),  # slot 3 unsigned fixed-unit
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "mini_block",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 128]),
+            helper.make_tensor_value_info("mask", TensorProto.FLOAT, [1, 128]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 128])],
+        [
+            numpy_helper.from_array(w_big, "w_big"),
+            numpy_helper.from_array(b_small, "b_small"),
+        ],
+    )
+    import copy
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    model_bad = copy.deepcopy(model)
+    htp_ops.quantize_block_w8a16_qdq(
+        model,
+        block_op_count=4,
+        core_node_count=4,
+        input_peaks={"x": 2.0},
+        node_peaks={"n0": 3.0, "n1": 3.5},
+        fp16_slots=(2,),
+        unsigned_slots=(3,),
+        fixed_unit_slots=(3,),
+    )
+    onnx.checker.check_model(model)
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    assert inits["w_big_q"].dtype == np.int8 and inits["w_big_s"].shape == (128,)
+    assert inits["b_small_q"].dtype == np.uint16
+    assert inits["x_dq_z"] == np.uint16(32768)
+    assert inits["y_z"] == np.uint16(0)
+    assert "mask_dq_z" not in inits  # mask stays FP16
+    assert any(o.domain == "com.microsoft" for o in model.opset_import)
+
+    # Missing calibration peak fails closed.
+    with pytest.raises(ValueError, match="missing activation calibration peak"):
+        htp_ops.quantize_block_w8a16_qdq(
+            model_bad,
+            block_op_count=4,
+            core_node_count=4,
+            input_peaks={"x": 2.0},
+            node_peaks={"n0": 3.0},
+        )
+
+    # 2. Build a real 4-layer decode shard at cap=255, resize to cap=383, and verify invariants.
+    def _layer() -> dict[str, np.ndarray]:
+        return {
+            "input_layernorm.weight": np.ones(896, dtype=np.float32),
+            "post_attention_layernorm.weight": np.ones(896, dtype=np.float32),
+            "self_attn.q_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "self_attn.q_proj.bias": np.zeros(896, dtype=np.float32),
+            "self_attn.k_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.k_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.v_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.v_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.o_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "mlp.gate_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.up_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.down_proj.weight": np.zeros((896, 4864), dtype=np.float32),
+        }
+
+    # Tiny check: verify shrink rejection & full resize using lightweight synthetic shard.
+    src_255 = tmp_path / "dec0.255.onnx"
+    dst_383 = tmp_path / "dec0.383.onnx"
+    decode_mod.build_decode_shard([_layer() for _ in range(4)], src_255, capacity=255)
+    decode_mod.resize_decode_capacity(src_255, dst_383, 383)
+    resized = onnx.load(str(dst_383), load_external_data=False)
+    past_inp = next(i for i in resized.graph.input if i.name == "past")
+    mask_inp = next(i for i in resized.graph.input if i.name == "mask")
+    assert [d.dim_value for d in past_inp.type.tensor_type.shape.dim] == [1, 16, 383, 64]
+    assert [d.dim_value for d in mask_inp.type.tensor_type.shape.dim] == [1, 1, 1, 384]
+    assert [o.name for o in resized.graph.output] == ["hidden", "kv"]
+    with pytest.raises(ValueError, match="cannot shrink"):
+        decode_mod.resize_decode_capacity(dst_383, tmp_path / "bad.onnx", 255)
+
+
+def test_decode_norm_weight_loading_and_validation(tmp_path: Path):
+    import decode as decode_mod
+    from qtts_packer.format import QuantDType, TensorBlob, TensorModule, write_qtts_container
+
+    good = np.linspace(0.5, 1.5, decode_mod.WIDTH, dtype=np.float32)
+    out = decode_mod._validate_norm_weight(good, "test")
+    assert out.shape == (1, decode_mod.WIDTH)
+    np.testing.assert_array_equal(out[0], good)
+
+    with pytest.raises(ValueError, match="shape"):
+        decode_mod._validate_norm_weight(np.ones(16, dtype=np.float32), "test")
+    bad = good.copy()
+    bad[10] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        decode_mod._validate_norm_weight(bad, "test")
+
+    qtts_good = tmp_path / "good.qtts"
+    write_qtts_container(
+        qtts_good,
+        {"model_arch": "ming_dense"},
+        [
+            TensorBlob(
+                decode_mod.NORM_WEIGHT_KEY,
+                TensorModule.TALKER,
+                QuantDType.F32,
+                0,
+                (decode_mod.WIDTH,),
+                good.astype("<f4").tobytes(),
+            )
+        ],
+        None,
+        [],
+        0,
+    )
+    loaded = decode_mod.load_norm_weight_from_qtts(qtts_good)
+    np.testing.assert_array_equal(loaded[0], good)
+
+    qtts_missing = tmp_path / "missing.qtts"
+    write_qtts_container(qtts_missing, {"model_arch": "ming_dense"}, [], None, [], 0)
+    with pytest.raises(ValueError, match="missing"):
+        decode_mod.load_norm_weight_from_qtts(qtts_missing)
+
+    qtts_bad_shape = tmp_path / "bad_shape.qtts"
+    write_qtts_container(
+        qtts_bad_shape,
+        {"model_arch": "ming_dense"},
+        [
+            TensorBlob(
+                decode_mod.NORM_WEIGHT_KEY,
+                TensorModule.TALKER,
+                QuantDType.F32,
+                0,
+                (16,),
+                np.ones(16, dtype="<f4").tobytes(),
+            )
+        ],
+        None,
+        [],
+        0,
+    )
+    with pytest.raises(ValueError, match="shape"):
+        decode_mod.load_norm_weight_from_qtts(qtts_bad_shape)
+
+
+def test_decode_topology_calibration_and_compile_guards(tmp_path: Path):
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper
+    import decode as decode_mod
+
+    def _layer() -> dict[str, np.ndarray]:
+        return {
+            "input_layernorm.weight": np.ones(896, dtype=np.float32),
+            "post_attention_layernorm.weight": np.ones(896, dtype=np.float32),
+            "self_attn.q_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "self_attn.q_proj.bias": np.zeros(896, dtype=np.float32),
+            "self_attn.k_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.k_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.v_proj.weight": np.zeros((128, 896), dtype=np.float32),
+            "self_attn.v_proj.bias": np.zeros(128, dtype=np.float32),
+            "self_attn.o_proj.weight": np.zeros((896, 896), dtype=np.float32),
+            "mlp.gate_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.up_proj.weight": np.zeros((4864, 896), dtype=np.float32),
+            "mlp.down_proj.weight": np.zeros((896, 4864), dtype=np.float32),
+        }
+
+    # 1. Topology guard rejects swapped K/V in trailing Concat and Slice->Concat wiring.
+    raw_path = tmp_path / "dec0.raw.onnx"
+    decode_mod.build_decode_shard([_layer() for _ in range(4)], raw_path, capacity=383)
+    raw_model = onnx.load(str(raw_path), load_external_data=False)
+    decode_mod._validate_decode_layout(raw_model, "good")
+
+    import copy
+
+    swapped_tail = copy.deepcopy(raw_model)
+    tail = swapped_tail.graph.node[-1]
+    tail.input[0], tail.input[1] = tail.input[1], tail.input[0]
+    with pytest.raises(ValueError, match="trailing KV Concat"):
+        decode_mod._validate_decode_layout(swapped_tail, "swapped_tail")
+
+    swapped_slice = copy.deepcopy(raw_model)
+    swapped_slice.graph.node[28].input[1], swapped_slice.graph.node[30].input[1] = (
+        swapped_slice.graph.node[30].input[1],
+        swapped_slice.graph.node[28].input[1],
+    )
+    with pytest.raises(ValueError, match="K Slice start"):
+        decode_mod._validate_decode_layout(swapped_slice, "swapped_slice")
+
+    # 2. Compile guard refuses stale/unquantized ONNX without --fixture-dir or --compile-existing-qdq.
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    for i in range(6):
+        (src_dir / f"ming.dec{i}.onnx").symlink_to(raw_path)
+    with pytest.raises(ValueError, match="--compile-existing-qdq"):
+        decode_mod.main(
+            [
+                "--src-dec-dir",
+                str(tmp_path),
+                "--out-dir",
+                str(src_dir),
+                "--compile-arch",
+                "v79",
+                "--compile-out-dir",
+                str(tmp_path / "out"),
+                "--model-fp",
+                "a" * 32,
+            ]
+        )
+    # Even with --compile-existing-qdq, unquantized FP32 files are rejected immediately.
+    with pytest.raises(ValueError, match="com.microsoft"):
+        decode_mod.main(
+            [
+                "--out-dir",
+                str(src_dir),
+                "--compile-arch",
+                "v79",
+                "--compile-out-dir",
+                str(tmp_path / "out"),
+                "--model-fp",
+                "a" * 32,
+                "--compile-existing-qdq",
+            ]
+        )
+
+    # 3. Single-EPContext verifier accepts single EPContext and rejects multi-partition graphs.
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    for i in range(6):
+        ep = helper.make_node("EPContext", ["x"], ["y"], domain="com.microsoft")
+        g = helper.make_graph(
+            [ep],
+            "ep",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+        )
+        onnx.save(
+            helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)], ir_version=9),
+            str(bundle_dir / f"ming.dec{i}.ctx.onnx"),
+        )
+    decode_mod.verify_single_epcontext_bundle(bundle_dir)
+    # Make shard 2 multi-partition.
+    ep2 = [
+        helper.make_node("EPContext", ["x"], ["t"], domain="com.microsoft"),
+        helper.make_node("Identity", ["t"], ["y"]),
+    ]
+    g2 = helper.make_graph(
+        ep2,
+        "ep_multi",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+    )
+    onnx.save(
+        helper.make_model(g2, opset_imports=[helper.make_opsetid("", 17)], ir_version=9),
+        str(bundle_dir / "ming.dec2.ctx.onnx"),
+    )
+    with pytest.raises(RuntimeError, match="single EPContext"):
+        decode_mod.verify_single_epcontext_bundle(bundle_dir)
+
+    # 4. Non-finite calibration input fails fast.
+    bad_feed = {
+        "x": np.full((1, 896), np.nan, dtype=np.float32),
+        "past": np.zeros((1, 16, 383, 64), dtype=np.float32),
+        "cos": np.ones((1, 64), dtype=np.float32),
+        "sin": np.zeros((1, 64), dtype=np.float32),
+        "mask": np.zeros((1, 1, 1, 384), dtype=np.float32),
+    }
+    ort = pytest.importorskip("onnxruntime")
+    with pytest.raises(ValueError, match="non-finite calibration input"):
+        decode_mod.calibrate_and_quantize_shard(
+            raw_path, tmp_path / "never.onnx", [bad_feed]
+        )
+
+    # 5. Valid quantized shard passes validate_w8a16_decode_shard and fails on wrong capacity.
+    good_feed = {
+        "x": np.zeros((1, 896), dtype=np.float32),
+        "past": np.zeros((1, 16, 383, 64), dtype=np.float32),
+        "cos": np.ones((1, 64), dtype=np.float32),
+        "sin": np.zeros((1, 64), dtype=np.float32),
+        "mask": np.zeros((1, 1, 1, 384), dtype=np.float32),
+    }
+    qdq_path = tmp_path / "ming.dec0.qdq.onnx"
+    decode_mod.calibrate_and_quantize_shard(raw_path, qdq_path, [good_feed])
+    decode_mod.validate_w8a16_decode_shard(qdq_path, capacity=383)
+    with pytest.raises(ValueError, match="expected past shape"):
+        decode_mod.validate_w8a16_decode_shard(qdq_path, capacity=255)
+
+    # 6. Per-shard kv rel_L2 gate rejects excessive KV drift even if hidden matches.
+    fix_dir = tmp_path / "fix"
+    fix_dir.mkdir()
+    np.zeros((1, 896), dtype=np.float32).tofile(fix_dir / "check.x")
+    np.zeros((6, 1, 16, 255, 64), dtype=np.float32).tofile(fix_dir / "check.cache")
+    kv_ref = np.ones((1, 16, 1, 64), dtype=np.float32)
+    fp32_ref = {"pos": 154, "y": np.zeros((1, 896), dtype=np.float32), "kv": [kv_ref] * 6}
+
+    class _FakeSession:
+        def __init__(self, path, *_args, **_kwargs):
+            self.idx = int(Path(path).stem.removeprefix("ming.dec"))
+
+        def run(self, _outputs, _feed):
+            bad_kv = kv_ref * (1.05 if self.idx == 2 else 1.0)
+            return np.zeros((1, 896), dtype=np.float32), bad_kv
+
+    orig_session = ort.InferenceSession
+    try:
+        ort.InferenceSession = _FakeSession
+        with pytest.raises(RuntimeError, match="ming.dec2 failed kv rel_L2 gate"):
+            decode_mod.verify_host_chained(
+                [tmp_path / f"ming.dec{i}.onnx" for i in range(6)],
+                fix_dir,
+                fp32_ref,
+                capacity=383,
+                max_rel_l2=0.02,
+                max_kv_rel_l2=0.03,
+            )
+    finally:
+        ort.InferenceSession = orig_session

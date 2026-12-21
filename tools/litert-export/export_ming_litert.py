@@ -52,16 +52,21 @@ PREFILL_SUBGRAPHS = (
     "ming.prefill4",
     "ming.prefill5",
 )
-ALL_SUBGRAPHS = CORE_SUBGRAPHS + PREFILL_SUBGRAPHS
+DECODE_SUBGRAPHS = tuple(f"ming.dec{i}" for i in range(6))
+ALL_SUBGRAPHS = CORE_SUBGRAPHS + PREFILL_SUBGRAPHS + DECODE_SUBGRAPHS
 
 EXPECTED_SIGNATURES: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
     "ming.dit": (("latent", "time", "condition", "previous", "guidance"), ("velocity",)),
     "ming.feedback": (("latent",), ("embedding",)),
     **{f"ming.wave{i}": (("input",), ("output",)) for i in range(6)},
     **{f"ming.prefill{i}": (("input", "past"), ("hidden", "kv")) for i in range(6)},
+    **{
+        f"ming.dec{i}": (("x", "past", "cos", "sin", "mask"), ("hidden", "kv"))
+        for i in range(6)
+    },
 }
 
-# Exact tensor shapes matching crates/voice-ming/ (`lib.rs`, `wave.rs`, `prefill.rs`).
+# Exact tensor shapes matching crates/voice-ming/ (`lib.rs`, `wave.rs`, `prefill.rs`, `decode.rs`).
 EXPECTED_SHAPES: Dict[str, Tuple[Dict[str, Tuple[int, ...]], Dict[str, Tuple[int, ...]]]] = {
     "ming.dit": (
         {
@@ -86,6 +91,19 @@ EXPECTED_SHAPES: Dict[str, Tuple[Dict[str, Tuple[int, ...]], Dict[str, Tuple[int
         f"ming.prefill{i}": (
             {"input": (128, 896), "past": (1, 16, 40, 64)},
             {"hidden": (128, 896), "kv": (1, 16, 128, 64)},
+        )
+        for i in range(6)
+    },
+    **{
+        f"ming.dec{i}": (
+            {
+                "x": (1, 896),
+                "past": (1, 16, 383, 64),
+                "cos": (1, 64),
+                "sin": (1, 64),
+                "mask": (1, 1, 1, 384),
+            },
+            {"hidden": (1, 896), "kv": (1, 16, 1, 64)},
         )
         for i in range(6)
     },
@@ -1407,6 +1425,8 @@ def verify_tflite_against_onnx(
                 feeds[inp.name] = np.array([s_idx / max(samples, 1)], dtype=np.float32)
             elif inp.name == "guidance":
                 feeds[inp.name] = np.array([1.0], dtype=np.float32)
+            elif inp.name == "mask":
+                feeds[inp.name] = _make_causal_mask(shape, s_idx)
             else:
                 feeds[inp.name] = (rng.standard_normal(shape) * 0.5).astype(np.float32)
         onnx_outs = sess.run([o.name for o in out_meta], feeds)
@@ -1473,11 +1493,30 @@ def emit_bundle_manifest(
     return out
 
 
-def resolve_onnx_source(sg: str, core_src_dir: Path, prefill_src_dir: Optional[Path]) -> Path:
+def _make_causal_mask(shape: Sequence[int], sample_idx: int) -> np.ndarray:
+    """Build causal attention mask matching `tools/ming-export/decode.py` (`0.0` active, `-10000.0` masked)."""
+    if not shape or shape[-1] < 2:
+        raise ValueError(f"Invalid causal attention mask shape: {list(shape)}")
+    cap = int(shape[-1]) - 1
+    pos = min(max(1, 40 + sample_idx * 16), cap - 1) if cap > 1 else 0
+    mask = np.zeros(shape, dtype=np.float32)
+    mask[..., pos:cap] = -10000.0
+    return mask
+
+
+def resolve_onnx_source(
+    sg: str,
+    core_src_dir: Path,
+    prefill_src_dir: Optional[Path],
+    decode_src_dir: Optional[Path] = None,
+) -> Path:
     if sg.startswith("ming.prefill"):
         if prefill_src_dir is None:
             raise FileNotFoundError(f"{sg} requested but --prefill-src-dir not supplied")
         p = prefill_src_dir / f"{sg}.onnx"
+    elif sg.startswith("ming.dec"):
+        src_dir = decode_src_dir if decode_src_dir is not None else core_src_dir
+        p = src_dir / f"{sg}.onnx"
     else:
         p = core_src_dir / f"{sg}.onnx"
     if not p.is_file():
@@ -1489,6 +1528,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export Ming 3.0 TTS 0.5B ONNX subgraphs to LiteRT (.tflite).")
     p.add_argument("--core-src-dir", type=Path, required=True, help="Dir containing ming.dit/feedback/wave0..5.onnx")
     p.add_argument("--prefill-src-dir", type=Path, default=None, help="Dir containing ming.prefill0..5.onnx")
+    p.add_argument(
+        "--decode-src-dir",
+        type=Path,
+        default=None,
+        help="Dir containing ming.dec0..5.onnx (defaults to --core-src-dir if omitted)",
+    )
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for .tflite files and manifest")
     p.add_argument("--subgraphs", nargs="+", default=list(ALL_SUBGRAPHS), help="Subgraphs to export")
     p.add_argument("--qtts", type=Path, default=None, help="Optional .qtts file to read model_fp from header")
@@ -1525,7 +1570,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for sg in args.subgraphs:
         t0 = time.monotonic()
-        onnx_path = resolve_onnx_source(sg, args.core_src_dir, args.prefill_src_dir)
+        onnx_path = resolve_onnx_source(
+            sg, args.core_src_dir, args.prefill_src_dir, args.decode_src_dir
+        )
         exp_in, exp_out = EXPECTED_SIGNATURES.get(sg, (None, None))
         exp_in_shapes, exp_out_shapes = EXPECTED_SHAPES.get(sg, (None, None))
         print(f"==> Converting {sg} ({onnx_path.stat().st_size / (1024**2):.1f} MiB ONNX, weights={args.weight_dtype})...", flush=True)

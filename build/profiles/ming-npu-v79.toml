@@ -7,7 +7,7 @@ extends = "_ming_qnn"
 [profile]
 id = "ming-npu-v79"
 name = "Ming 3.0 TTS 0.5B (Hexagon v79 · Snapdragon 8 Elite)"
-description = "Hybrid Q8_ROW CPU backbone + 14-subgraph Hexagon v79 HTP (DiT, feedback, 6-stage W8A16 AudioVAE, 6-stage NPU prefill)."
+description = "Canonical 20-subgraph Full-NPU Hexagon v79 HTP (DiT, feedback, 6-stage W8A16 AudioVAE, 6-stage FP16 prefill, 6-stage block-wise W8A16 24L decode; 40-position FP32 prefix cached on CPU)."
 version_suffix = "ming-npu-v79"
 artifact_stem = "Ming-NPU-v79"
 release_chip_slug = "ming-sd8elite-v79"

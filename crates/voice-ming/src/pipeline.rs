@@ -26,14 +26,20 @@ use voice_runtime::{
     *,
 };
 
-/// Default Perf-cluster thread cap for the B=1 dense backbone (4 Perf cores is the empirical
-/// bandwidth/power sweet spot for the ~358 MB/frame W8 GEMV on SM8750 without driving all 6
-/// Perf cores into high-frequency voltage states).
+/// Default Perf-cluster thread cap for one-shot 40-position FP32 prefix prefill and wave/ISTFT.
 const MING_LM_MAX_THREADS: usize = 4;
-/// Park background workers immediately after each single-dispatch `run_team` (24-layer step)
-/// since it is followed directly by an ~18 ms NPU acoustic phase where post-dispatch spinning
-/// only inflates Android EAS/schedutil frequency votes.
+/// Park background workers immediately after each parallel dispatch since the next phase runs
+/// on HTP where post-dispatch spinning only inflates Android EAS/schedutil frequency votes.
 const MING_NORMAL_SPIN_ITERS: usize = 0;
+
+/// Stage 1 validated `low_balanced` (`PerfHint::Eco`) sweet spot for W8A16 HTP decode while
+/// keeping auxiliary subgraphs (`dit`, `feedback`, `prefill`, `wave`) at `base_hint` (`Balanced`).
+fn decode_perf_hint(base_hint: PerfHint) -> PerfHint {
+    match base_hint {
+        PerfHint::Burst => PerfHint::Burst,
+        PerfHint::Sustained | PerfHint::Balanced | PerfHint::Eco => PerfHint::Eco,
+    }
+}
 
 fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
     residency == ResidencyState::Active && healthy
@@ -63,30 +69,90 @@ self_cell::self_cell!(
     }
 );
 
+struct ScratchSlot {
+    idle: Option<State>,
+    leased_bytes: u64,
+}
+
+impl ScratchSlot {
+    fn new() -> Self {
+        Self {
+            idle: None,
+            leased_bytes: 0,
+        }
+    }
+}
+
 struct Resident {
     step: AcousticStep,
-    prefill: Option<prefill::Prefill>,
+    prefill: prefill::Prefill,
+    decode: decode::Decode,
     wave: Arc<Wave>,
-    /// Reusable per-stream CPU scratch/KV state so consecutive System TTS requests avoid
-    /// reallocating ~13 MB of buffers; automatically freed when `Resident` is dropped on park.
-    scratch: Mutex<Option<State>>,
+    /// Reusable per-stream CPU/NPU scratch & KV state paired with the active leased byte count
+    /// under a single mutex so `memory_footprint()` never observes stale pre-growth sizes.
+    scratch: Mutex<ScratchSlot>,
+}
+
+impl Resident {
+    fn open(
+        pkg: &WeightPackage,
+        backend: &dyn AccelBackend,
+        graphs: &Path,
+        hint: PerfHint,
+    ) -> Result<Self, TtsError> {
+        let step = AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?;
+        let wave = Arc::new(Wave::open(pkg, backend, graphs, hint)?);
+        let prefill = prefill::Prefill::open(backend, graphs, pkg.model_fingerprint, hint)?;
+        let decode = decode::Decode::open(
+            backend,
+            graphs,
+            pkg.model_fingerprint,
+            decode_perf_hint(hint),
+        )?;
+        Ok(Self {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(ScratchSlot::new()),
+        })
+    }
+
+    fn scratch_heap_bytes(&self) -> u64 {
+        let guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .idle
+            .as_ref()
+            .map_or(guard.leased_bytes, State::heap_bytes)
+    }
+
+    fn mutate_scratch<R>(&self, state: &mut State, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(state);
+        guard.leased_bytes = state.heap_bytes();
+        out
+    }
+
+    fn sync_leased_scratch_bytes(&self, state: &State) {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        guard.leased_bytes = state.heap_bytes();
+    }
 }
 
 struct ScratchLease<'a> {
-    slot: &'a Mutex<Option<State>>,
+    slot: &'a Mutex<ScratchSlot>,
     state: Option<State>,
 }
 
 impl<'a> ScratchLease<'a> {
-    fn acquire(slot: &'a Mutex<Option<State>>) -> Self {
-        let mut state = slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        state.cache.reset();
+    fn acquire(resident: &'a Resident) -> Self {
+        let mut guard = resident.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = guard.idle.take().unwrap_or_default();
+        state.reset();
+        guard.leased_bytes = state.heap_bytes();
+        drop(guard);
         Self {
-            slot,
+            slot: &resident.scratch,
             state: Some(state),
         }
     }
@@ -99,8 +165,10 @@ impl<'a> ScratchLease<'a> {
 impl Drop for ScratchLease<'_> {
     fn drop(&mut self) {
         if let Some(mut state) = self.state.take() {
-            state.cache.reset();
-            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+            state.reset();
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.idle = Some(state);
+            guard.leased_bytes = 0;
         }
     }
 }
@@ -202,15 +270,7 @@ impl LoadedModel for MingPipeline {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |r| {
-                let scratch_bytes = r
-                    .scratch
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map_or(0, State::heap_bytes);
-                r.wave.heap_bytes()
-                    + r.prefill.as_ref().map_or(0, |p| p.cached_prefix_bytes())
-                    + scratch_bytes
+                r.wave.heap_bytes() + r.prefill.cached_prefix_bytes() + r.scratch_heap_bytes()
             });
         MemoryFootprint {
             mmap_bytes: self.weights.borrow_owner().file_size_bytes() as u64,
@@ -233,25 +293,12 @@ impl LoadedModel for MingPipeline {
         }
         if slot.is_none() {
             let pkg = self.weights.borrow_owner();
-            let step = AcousticStep::open(
+            *slot = Some(Arc::new(Resident::open(
+                pkg,
                 &self.backend,
                 &self.graphs,
-                pkg.model_fingerprint,
                 self.hint,
-            )?;
-            let wave = Arc::new(Wave::open(pkg, &self.backend, &self.graphs, self.hint)?);
-            let prefill = prefill::Prefill::open(
-                &self.backend,
-                &self.graphs,
-                pkg.model_fingerprint,
-                self.hint,
-            )?;
-            *slot = Some(Arc::new(Resident {
-                step,
-                wave,
-                prefill,
-                scratch: Mutex::new(None),
-            }));
+            )?));
         }
         Ok(())
     }
@@ -332,7 +379,7 @@ impl VoicePipeline for MingPipeline {
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
-                    let mut state_lease = ScratchLease::acquire(&resident.scratch);
+                    let mut state_lease = ScratchLease::acquire(&resident);
                     let mut rng = SplitMix64::new(lm.default_seed());
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
@@ -372,6 +419,11 @@ impl VoicePipeline for MingPipeline {
                             None
                         };
                         let active_hint = if eco { PerfHint::Eco } else { base_hint };
+                        let decode_hint = if eco {
+                            PerfHint::Eco
+                        } else {
+                            decode_perf_hint(base_hint)
+                        };
                         wave_frag.reset();
                         wave_frag.set_perf_hint(active_hint);
                         wave_frag.set_early_first_window(piece_idx == 0);
@@ -389,6 +441,7 @@ impl VoicePipeline for MingPipeline {
                             &piece.spoken,
                             &mut rng,
                             active_hint,
+                            decode_hint,
                             &token,
                             &mut emit_pcm,
                         )?;
@@ -445,6 +498,46 @@ impl PipelineDiagnostics for MingPipeline {
 }
 
 impl Resident {
+    /// Advance one autoregressive token using the HTP decode shards while `pos < capacity`,
+    /// exporting KV once into `state.cache` and falling back to safe sequential CPU decode
+    /// only if an ultra-long chunk reaches `decode.capacity()`.
+    #[allow(clippy::too_many_arguments)]
+    fn step_lm(
+        &self,
+        lm: &Backbone<'_>,
+        cpu: &PoolCpuBackend<'_>,
+        state: &mut State,
+        x: Hidden,
+        on_npu: &mut bool,
+        decode_hint: PerfHint,
+        token: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        let cap = self.decode.capacity();
+        if *on_npu {
+            let pos = state.decode.len();
+            if pos < cap {
+                return self
+                    .decode
+                    .step(&mut state.decode, x, pos, decode_hint, token);
+            }
+            self.mutate_scratch(state, |s| -> Result<(), TtsError> {
+                s.decode.export_to_cache(&mut s.cache)?;
+                if s.cache.len() < super::backbone::CONTEXT {
+                    s.cache.ensure_capacity(s.cache.len() + 1);
+                }
+                Ok(())
+            })?;
+            *on_npu = false;
+        }
+        let next_len = state.cache.len() + 1;
+        if next_len <= super::backbone::CONTEXT && next_len > state.cache.capacity() {
+            self.mutate_scratch(state, |s| s.cache.ensure_capacity(next_len));
+        }
+        let hidden = lm.step(cpu, state, x, token)?;
+        self.sync_leased_scratch_bytes(state);
+        Ok(hidden)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming(
         &self,
@@ -456,23 +549,47 @@ impl Resident {
         text: &str,
         rng: &mut SplitMix64,
         hint: PerfHint,
+        decode_hint: PerfHint,
         token: &CancelToken,
         on_pcm: &mut impl FnMut(&[f32]) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
         let prompt = lm.prompt_for(voice_id, text)?;
-        let mut hidden = if let Some(pre) = &self.prefill {
-            pre.run(voice_id, &prompt, lm, cpu, state, hint, token)?
-        } else {
-            // CPU-only prefill can retain the fixed prefix of this stream's IP voice.
-            state.cache.truncate(lm.prefix_len_for(voice_id)?);
-            [0.; 896]
-        };
-        // Prompts longer than the fixed window (or CPU-only 8-graph bundles) use batched GEMM
-        // prefill so weights are read once across the remaining tokens instead of per token.
+        let cap = self.decode.capacity();
+        let need_prefix_batch = !self.prefill.has_cached_prefix(voice_id);
+        self.mutate_scratch(state, |s| {
+            if need_prefix_batch {
+                s.reserve_batch(prefill::PREFIX_LEN);
+            }
+            s.reserve_prefill(
+                prefill::PREFIX_LEN,
+                prompt
+                    .len()
+                    .saturating_sub(prefill::PREFIX_LEN)
+                    .min(prefill::WINDOW_LEN),
+            );
+        });
+        let mut hidden = self
+            .prefill
+            .run(voice_id, &prompt, lm, cpu, state, hint, token)?;
+        self.sync_leased_scratch_bytes(state);
         let processed = state.cache.len();
         if processed < prompt.len() {
+            self.mutate_scratch(state, |s| {
+                s.cache.ensure_capacity(prompt.len());
+                s.reserve_batch(prompt.len() - processed);
+            });
             hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
+            self.sync_leased_scratch_bytes(state);
         }
+        let prompt_len = state.cache.len();
+        let mut on_npu = if prompt_len <= cap {
+            self.mutate_scratch(state, |s| s.decode.ensure_capacity(cap));
+            state.decode.import_from_cache(&state.cache, prompt_len)?;
+            self.sync_leased_scratch_bytes(state);
+            true
+        } else {
+            false
+        };
         let params = AccelRunParams::new(1, hint.to_abi());
         let mut prev = [0.; 64];
         for i in 0..640 {
@@ -496,12 +613,13 @@ impl Resident {
                 .step
                 .advance_feedback_with_params(&z, &params, token)?;
             prev = z;
-            hidden = lm.step(cpu, state, next, token)?;
+            hidden = self.step_lm(lm, cpu, state, next, &mut on_npu, decode_hint, token)?;
         }
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
         if !tail_pcm.is_empty() {
             on_pcm(&tail_pcm)?;
         }
+        self.sync_leased_scratch_bytes(state);
         Ok(())
     }
 }
@@ -556,5 +674,743 @@ mod tests {
             build_public_self_check_request(&[voice("", "空")]),
             Err(TtsError::InvalidModel(_))
         ));
+    }
+
+    #[test]
+    fn decode_perf_hint_selects_eco_for_default_modes() {
+        assert_eq!(decode_perf_hint(PerfHint::Balanced), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Sustained), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Eco), PerfHint::Eco);
+        assert_eq!(decode_perf_hint(PerfHint::Burst), PerfHint::Burst);
+    }
+
+    struct MockBackend {
+        health: Arc<AccelBackendHealth>,
+        opened: Mutex<Vec<(String, PerfHint)>>,
+    }
+
+    struct DummySubgraph {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+    }
+
+    impl CompiledSubgraph for DummySubgraph {
+        fn subgraph_id(&self) -> &str {
+            &self.id
+        }
+        fn backend_name(&self) -> &str {
+            "mock"
+        }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo {
+            unreachable!()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn run_raw(
+            &self,
+            _inputs: &[TensorIn],
+            _outputs: &mut [TensorOut],
+            _params: &AccelRunParams,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl AccelBackend for MockBackend {
+        fn backend_id(&self) -> &str {
+            "qnn"
+        }
+        fn target(&self) -> AccelTarget {
+            AccelTarget::from_tag("qnn:v79").unwrap()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn open_subgraph(
+            &self,
+            subgraph_id: &str,
+            _graph_dir: &Path,
+            _model_fp: [u8; 16],
+            initial_perf_hint: PerfHint,
+        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((subgraph_id.to_string(), initial_perf_hint));
+            Ok(Arc::new(DummySubgraph {
+                id: subgraph_id.to_string(),
+                health: self.health.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn canonical_20_graph_open_rejects_partial_manifests_and_tracks_scratch_bytes() {
+        let base = std::env::temp_dir().join(format!("ming-open-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_manifest = |names: &[String]| {
+            let obj = serde_json::json!({ "subgraphs": names });
+            std::fs::write(base.join("accel_bundle_manifest.json"), obj.to_string()).unwrap();
+        };
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        assert_eq!(full.len(), 20);
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+
+        // Missing prefill shard fails closed.
+        let no_prefill: Vec<String> = full
+            .iter()
+            .filter(|s| *s != "ming.prefill5")
+            .cloned()
+            .collect();
+        write_manifest(&no_prefill);
+        assert!(matches!(
+            prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced),
+            Err(TtsError::InvalidModel(msg)) if msg.contains("ming.prefill5")
+        ));
+
+        // Missing decode shard fails closed.
+        let no_decode: Vec<String> = full.iter().filter(|s| *s != "ming.dec3").cloned().collect();
+        write_manifest(&no_decode);
+        assert!(matches!(
+            decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco),
+            Err(TtsError::InvalidModel(msg)) if msg.contains("ming.dec3")
+        ));
+
+        // Full 20-graph manifest opens prefill (Balanced) and decode (Eco).
+        write_manifest(&full);
+        backend.opened.lock().unwrap().clear();
+        let _pre = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let dec =
+            decode::Decode::open(&backend, &base, [0; 16], decode_perf_hint(PerfHint::Balanced))
+                .unwrap();
+        assert_eq!(dec.capacity(), decode::CAPACITY);
+        let opened = backend.opened.lock().unwrap();
+        assert_eq!(opened.len(), 12);
+        assert!(opened[..6]
+            .iter()
+            .all(|(n, h)| n.starts_with("ming.prefill") && *h == PerfHint::Balanced));
+        assert!(opened[6..]
+            .iter()
+            .all(|(n, h)| n.starts_with("ming.dec") && *h == PerfHint::Eco));
+
+        // State::heap_bytes includes DecodeScratch past buffer (~9 MiB for cap=383).
+        let st = State::default();
+        assert!(st.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
+        assert!(st.decode.heap_bytes() >= (6 * 16 * decode::CAPACITY * 64 * 4) as u64);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resident_tracks_active_leased_scratch_bytes_and_growth() {
+        let base = std::env::temp_dir().join(format!("ming-lease-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+        let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let prefill = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let decode = decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco).unwrap();
+        let wave_dir = base.join("wave");
+        std::fs::create_dir_all(&wave_dir).unwrap();
+        let qtts_path = wave_dir.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+        let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+        let resident = Resident {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(ScratchSlot::new()),
+        };
+
+        assert_eq!(resident.scratch_heap_bytes(), 0);
+        let min_expected = (6 * 16 * decode::CAPACITY * 64 * 4) as u64;
+        let initial_bytes;
+        let grown_bytes;
+        {
+            let mut lease = ScratchLease::acquire(&resident);
+            initial_bytes = lease.state_mut().heap_bytes();
+            assert!(initial_bytes >= min_expected);
+            assert_eq!(resident.scratch_heap_bytes(), initial_bytes);
+            assert_eq!(resident.scratch.lock().unwrap().leased_bytes, initial_bytes);
+
+            grown_bytes = resident.mutate_scratch(lease.state_mut(), |s| {
+                s.decode.ensure_capacity(decode::CAPACITY + 16);
+                s.heap_bytes()
+            });
+            assert!(grown_bytes > initial_bytes);
+            assert_eq!(resident.scratch_heap_bytes(), grown_bytes);
+        }
+        assert_eq!(resident.scratch.lock().unwrap().leased_bytes, 0);
+        assert_eq!(resident.scratch_heap_bytes(), grown_bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[derive(Default)]
+    struct RecordedCalls {
+        prefill_ids: Vec<String>,
+        dec_calls: Vec<(String, usize)>,
+    }
+
+    struct RecordingBackend {
+        health: Arc<AccelBackendHealth>,
+        calls: Arc<Mutex<RecordedCalls>>,
+    }
+
+    struct RecordingSubgraph {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        calls: Arc<Mutex<RecordedCalls>>,
+    }
+
+    impl CompiledSubgraph for RecordingSubgraph {
+        fn subgraph_id(&self) -> &str {
+            &self.id
+        }
+        fn backend_name(&self) -> &str {
+            "mock-rec"
+        }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo {
+            unreachable!()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn run_raw(
+            &self,
+            inputs: &[TensorIn],
+            outputs: &mut [TensorOut],
+            _params: &AccelRunParams,
+        ) -> Result<(), String> {
+            if self.id.starts_with("ming.prefill") {
+                self.calls.lock().unwrap().prefill_ids.push(self.id.clone());
+                outputs[0].data.fill(0.0);
+                outputs[1].data.fill(0.0);
+            } else if self.id.starts_with("ming.dec") {
+                let mask = inputs[4].data;
+                let cap = mask.len() - 1;
+                let pos = mask[..cap].iter().take_while(|&&v| v == 0.0).count();
+                assert!(mask[pos..cap].iter().all(|&v| v == -10_000.0));
+                assert_eq!(mask[cap], 0.0);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .dec_calls
+                    .push((self.id.clone(), pos));
+                outputs[0].data.fill(0.0);
+                outputs[1].data.fill(0.0);
+            } else {
+                for out in outputs {
+                    out.data.fill(0.0);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl AccelBackend for RecordingBackend {
+        fn backend_id(&self) -> &str {
+            "qnn"
+        }
+        fn target(&self) -> AccelTarget {
+            AccelTarget::from_tag("qnn:v79").unwrap()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn open_subgraph(
+            &self,
+            subgraph_id: &str,
+            _graph_dir: &Path,
+            _model_fp: [u8; 16],
+            _initial_perf_hint: PerfHint,
+        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            Ok(Arc::new(RecordingSubgraph {
+                id: subgraph_id.to_string(),
+                health: self.health.clone(),
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    fn write_minimal_ming_qtts(qtts_path: &Path) {
+        let fc1_w = vec![0u8; 896 * 64 * 4];
+        let fc1_b = vec![0u8; 896 * 4];
+        let meta = serde_json::json!({
+            "model_arch": "ming_dense",
+            "model_id": "test",
+            "preset": "ming_dense",
+            "sample_rate": 44100,
+            "frame_rate_hz": 12.5,
+            "voices": [{ "voice_id": "v", "display_name": "V", "language_tag": "zh", "preview_text": "p" }]
+        });
+        let meta_bytes = meta.to_string().into_bytes();
+        let align = |n: usize| (n + 63) & !63;
+        let meta_off = 128usize;
+        let tidx_off = align(meta_off + meta_bytes.len());
+        let name_w = b"audio.decoder.fc1.weight";
+        let name_b = b"audio.decoder.fc1.bias";
+        let tidx_len = (4 + name_w.len() + 56) + (4 + name_b.len() + 56);
+        let w_off = align(tidx_off + tidx_len);
+        let b_off = align(w_off + fc1_w.len());
+        let mut buf = vec![0u8; b_off + fc1_b.len()];
+        let mut hdr = Vec::with_capacity(100);
+        hdr.extend_from_slice(b"QTTS0001");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 16]);
+        for v in [
+            meta_off as u64,
+            meta_bytes.len() as u64,
+            0,
+            0,
+            0,
+            0,
+            tidx_off as u64,
+            tidx_len as u64,
+        ] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.extend_from_slice(&2u32.to_le_bytes());
+        let crc = voice_runtime::package::crc32_ieee(&hdr);
+        buf[..100].copy_from_slice(&hdr);
+        buf[100..104].copy_from_slice(&crc.to_le_bytes());
+        buf[meta_off..meta_off + meta_bytes.len()].copy_from_slice(&meta_bytes);
+        let mut cur = tidx_off;
+        for (name, shape0, shape1, off, len) in [
+            (name_w.as_slice(), 896u64, 64u64, w_off as u64, fc1_w.len() as u64),
+            (name_b.as_slice(), 896u64, 0u64, b_off as u64, fc1_b.len() as u64),
+        ] {
+            buf[cur..cur + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            cur += 4;
+            buf[cur..cur + name.len()].copy_from_slice(name);
+            cur += name.len();
+            let ndim: u16 = if shape1 == 0 { 1 } else { 2 };
+            for h in [1u16, 0u16, 0u16, ndim] {
+                buf[cur..cur + 2].copy_from_slice(&h.to_le_bytes());
+                cur += 2;
+            }
+            for q in [shape0, shape1, 0u64, 0u64, off, len] {
+                buf[cur..cur + 8].copy_from_slice(&q.to_le_bytes());
+                cur += 8;
+            }
+        }
+        buf[w_off..w_off + fc1_w.len()].copy_from_slice(&fc1_w);
+        buf[b_off..b_off + fc1_b.len()].copy_from_slice(&fc1_b);
+        std::fs::write(qtts_path, buf).unwrap();
+    }
+
+    #[test]
+    fn long_prompt_tail_stays_on_cpu_and_tracks_scratch_reservations() {
+        let base = std::env::temp_dir().join(format!("ming-tail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+        let qtts_path = base.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+
+        let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+        let backend = RecordingBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            calls: calls.clone(),
+        };
+        let payloads = super::backbone::tests::make_zero_row_q8_payloads();
+        let embed_bytes = vec![0u8; 256 * 896 * 2];
+        // prefix(40) + 134 ASCII bytes + suffix(1) = 175 tokens (> 168 prefill window).
+        let lm = super::backbone::tests::make_synthetic_backbone_shared(
+            24,
+            &payloads,
+            &embed_bytes,
+            "v",
+            prefill::PREFIX_LEN,
+            1,
+            [0.0, 1.0],
+        );
+        let text = "a".repeat(134);
+        assert_eq!(lm.prompt_for("v", &text).unwrap().len(), 175);
+
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let cpu = PoolCpuBackend::new(&pool);
+        let cancel = CancelToken::new();
+
+        // Case 1: prompt.len() == 175 <= cap == 383.
+        // Tokens 168..175 must run on CPU prefill_batch, NOT ming.dec*; first dec call is at pos=175.
+        {
+            let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+            let prefill =
+                prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+            assert!(!prefill.has_cached_prefix("v"));
+            prefill.seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
+            assert!(prefill.has_cached_prefix("v"));
+            let decode = decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco).unwrap();
+            let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+            let resident = Resident {
+                step,
+                prefill,
+                decode,
+                wave: wave.clone(),
+                scratch: Mutex::new(ScratchSlot::new()),
+            };
+            let mut lease = ScratchLease::acquire(&resident);
+            let before = resident.scratch_heap_bytes();
+            let mut frag = Fragment::new(wave, PerfHint::Balanced);
+            let mut rng = SplitMix64::new(1);
+            resident
+                .generate_streaming(
+                    &lm,
+                    &cpu,
+                    lease.state_mut(),
+                    &mut frag,
+                    "v",
+                    &text,
+                    &mut rng,
+                    PerfHint::Balanced,
+                    PerfHint::Eco,
+                    &cancel,
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            // Prefill + tail batch reservations increased tracked leased scratch bytes immediately.
+            assert!(resident.scratch_heap_bytes() > before);
+            assert_eq!(resident.scratch_heap_bytes(), lease.state_mut().heap_bytes());
+            assert_eq!(lease.state_mut().cache.len(), 175);
+            // stop_head bias [0.0, 1.0] stops at i=4 -> 4 autoregressive step_lm calls (pos 175..=178).
+            assert_eq!(lease.state_mut().decode.len(), 179);
+
+            let rec = calls.lock().unwrap();
+            assert_eq!(rec.prefill_ids.len(), 6);
+            assert_eq!(rec.dec_calls.len(), 4 * 6);
+            let positions: Vec<usize> = rec.dec_calls.iter().map(|(_, p)| *p).collect();
+            for (step_idx, pos) in (175..=178).enumerate() {
+                assert_eq!(&positions[step_idx * 6..(step_idx + 1) * 6], &[pos; 6]);
+            }
+        }
+
+        // Case 2: prompt.len() == 175 > cap == 174 -> ming.dec* is NEVER called; CPU handles everything.
+        {
+            calls.lock().unwrap().prefill_ids.clear();
+            calls.lock().unwrap().dec_calls.clear();
+            let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+            let prefill =
+                prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+            prefill.seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
+            let decode =
+                decode::Decode::open_with_capacity(&backend, &base, [0; 16], PerfHint::Eco, 174)
+                    .unwrap();
+            let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+            let resident = Resident {
+                step,
+                prefill,
+                decode,
+                wave: wave.clone(),
+                scratch: Mutex::new(ScratchSlot::new()),
+            };
+            let mut lease = ScratchLease::acquire(&resident);
+            let mut frag = Fragment::new(wave, PerfHint::Balanced);
+            let mut rng = SplitMix64::new(1);
+            resident
+                .generate_streaming(
+                    &lm,
+                    &cpu,
+                    lease.state_mut(),
+                    &mut frag,
+                    "v",
+                    &text,
+                    &mut rng,
+                    PerfHint::Balanced,
+                    PerfHint::Eco,
+                    &cancel,
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(lease.state_mut().cache.len(), 179);
+            assert_eq!(lease.state_mut().decode.len(), 0);
+            assert_eq!(resident.scratch_heap_bytes(), lease.state_mut().heap_bytes());
+
+            let rec = calls.lock().unwrap();
+            assert_eq!(rec.prefill_ids.len(), 6);
+            assert!(
+                rec.dec_calls.is_empty(),
+                "ming.dec* must not run when prompt.len() > cap"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scratch_lease_tracks_prefill_batch_and_cpu_fallback_kv_doubling() {
+        let base = std::env::temp_dir().join(format!("ming-kvgrow-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+        let qtts_path = base.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+        let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let prefill = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let decode =
+            decode::Decode::open_with_capacity(&backend, &base, [0; 16], PerfHint::Eco, 256)
+                .unwrap();
+        let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+        let resident = Resident {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(ScratchSlot::new()),
+        };
+
+        let payloads = super::backbone::tests::make_zero_row_q8_payloads();
+        let embed_bytes = vec![0u8; 896 * 2];
+        let lm = super::backbone::tests::make_synthetic_backbone_shared(
+            24,
+            &payloads,
+            &embed_bytes,
+            "v",
+            prefill::PREFIX_LEN,
+            1,
+            [0.0, 1.0],
+        );
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let cpu = PoolCpuBackend::new(&pool);
+
+        let mut lease = ScratchLease::acquire(&resident);
+        let bytes_init = lease.state_mut().heap_bytes();
+        assert_eq!(lease.state_mut().cache.capacity(), 256);
+
+        // Reservation helpers grow State before prefill/batch execution.
+        let bytes_reserved = resident.mutate_scratch(lease.state_mut(), |s| {
+            s.reserve_prefill(prefill::PREFIX_LEN, prefill::WINDOW_LEN);
+            s.reserve_batch(prefill::PREFIX_LEN);
+            s.heap_bytes()
+        });
+        assert!(bytes_reserved > bytes_init);
+        assert_eq!(resident.scratch_heap_bytes(), bytes_reserved);
+
+        // Simulate pos == cap transition (256 -> 512) with a pre-cancelled token so we prove
+        // leased_bytes updates BEFORE lm.step returns.
+        let bytes_before_256_to_512 = resident.mutate_scratch(lease.state_mut(), |s| {
+            s.cache.set_len(256);
+            s.decode.ensure_capacity(256);
+            s.decode.import_from_cache(&s.cache, 256).unwrap();
+            s.heap_bytes()
+        });
+        let mut on_npu = true;
+        let cancel_now = CancelToken::new();
+        cancel_now.cancel();
+        let err = resident.step_lm(
+            &lm,
+            &cpu,
+            lease.state_mut(),
+            [0.0; 896],
+            &mut on_npu,
+            PerfHint::Eco,
+            &cancel_now,
+        );
+        assert!(matches!(err, Err(TtsError::Cancelled)));
+        assert!(!on_npu);
+        assert_eq!(lease.state_mut().cache.capacity(), 512);
+        let bytes_512 = lease.state_mut().heap_bytes();
+        assert_eq!(resident.scratch_heap_bytes(), bytes_512);
+        assert_eq!(
+            bytes_512 - bytes_before_256_to_512,
+            (24 * 256 * 128 * 2 * std::mem::size_of::<f32>()) as u64
+        );
+
+        // CPU fallback step crossing 512 -> 1024 also updates leased_bytes BEFORE lm.step.
+        lease.state_mut().cache.set_len(512);
+        let err2 = resident.step_lm(
+            &lm,
+            &cpu,
+            lease.state_mut(),
+            [0.0; 896],
+            &mut on_npu,
+            PerfHint::Eco,
+            &cancel_now,
+        );
+        assert!(matches!(err2, Err(TtsError::Cancelled)));
+        assert_eq!(lease.state_mut().cache.capacity(), 1024);
+        let bytes_1024 = lease.state_mut().heap_bytes();
+        assert_eq!(resident.scratch_heap_bytes(), bytes_1024);
+        assert_eq!(
+            bytes_1024 - bytes_512,
+            (24 * 512 * 128 * 2 * std::mem::size_of::<f32>()) as u64
+        );
+
+        // Normal (non-cancelled) CPU fallback step completes and keeps leased bytes exact.
+        lease.state_mut().cache.set_len(512);
+        resident
+            .step_lm(
+                &lm,
+                &cpu,
+                lease.state_mut(),
+                [0.0; 896],
+                &mut on_npu,
+                PerfHint::Eco,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(lease.state_mut().cache.len(), 513);
+        assert_eq!(resident.scratch_heap_bytes(), lease.state_mut().heap_bytes());
+
+        // Dropping the lease preserves the tracked grown heap size on Resident.
+        drop(lease);
+        assert_eq!(resident.scratch.lock().unwrap().leased_bytes, 0);
+        assert_eq!(resident.scratch_heap_bytes(), bytes_1024);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scratch_heap_bytes_blocks_during_concurrent_mutate_scratch_growth() {
+        let base = std::env::temp_dir().join(format!("ming-scratch-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+        let qtts_path = base.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+
+        let backend = MockBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        };
+        let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let prefill = prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let decode = decode::Decode::open(&backend, &base, [0; 16], PerfHint::Eco).unwrap();
+        let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+        let resident = Arc::new(Resident {
+            step,
+            prefill,
+            decode,
+            wave,
+            scratch: Mutex::new(ScratchSlot::new()),
+        });
+
+        let mut lease = ScratchLease::acquire(&resident);
+        let pre_growth = lease.state_mut().heap_bytes();
+        assert_eq!(lease.state_mut().cache.capacity(), 256);
+        let expected_post_growth =
+            pre_growth + (24 * 256 * 128 * 2 * std::mem::size_of::<f32>()) as u64;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let growth_published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let growth_published_reader = growth_published.clone();
+        let resident_reader = resident.clone();
+
+        let reader = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            // Deterministically verify that the exact ScratchSlot mutex read by
+            // `scratch_heap_bytes()` is exclusively held while KV growth is in flight.
+            assert!(
+                matches!(
+                    resident_reader.scratch.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "ScratchSlot mutex was not held during mutate_scratch KV growth"
+            );
+            blocked_tx.send(()).unwrap();
+            let observed = resident_reader.scratch_heap_bytes();
+            let published = growth_published_reader.load(Ordering::Acquire);
+            (observed, published)
+        });
+
+        resident.mutate_scratch(lease.state_mut(), |s| {
+            s.cache.ensure_capacity(512);
+            assert_eq!(s.cache.capacity(), 512);
+            assert!(s.heap_bytes() >= expected_post_growth);
+            // Signal reader after KV capacity has grown but before `mutate_scratch`
+            // publishes `guard.leased_bytes` and drops the lock.
+            entered_tx.send(()).unwrap();
+            blocked_rx.recv().unwrap();
+            growth_published.store(true, Ordering::Release);
+        });
+
+        let (observed, published) = reader.join().unwrap();
+        assert!(
+            published,
+            "concurrent reader bypassed ScratchSlot mutex before mutate_scratch finished"
+        );
+        assert!(
+            observed >= expected_post_growth,
+            "observed stale pre-growth scratch bytes: {observed} < {expected_post_growth}"
+        );
+
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

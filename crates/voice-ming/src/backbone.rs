@@ -1,7 +1,6 @@
 //! Dense Qwen2 token recurrence. New KV rows become visible only after every layer succeeds.
-mod team;
 
-use super::Hidden;
+use super::{decode::DecodeScratch, Hidden};
 use std::collections::HashMap;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ops, row_q8::RowQ8};
@@ -11,8 +10,14 @@ use voice_tokenizer::ByteLevelBpeTokenizer;
 
 const WIDTH: usize = 896;
 const FF: usize = 4864;
-const CONTEXT: usize = 1024;
+pub(super) const CONTEXT: usize = 1024;
 const LAYERS: usize = 24;
+
+fn reserve_to<T>(vec: &mut Vec<T>, target: usize) {
+    if vec.capacity() < target {
+        vec.reserve(target - vec.len());
+    }
+}
 
 fn finite_vec(name: &str, v: Vec<f32>) -> Result<Vec<f32>, TtsError> {
     if v.iter().all(|x| x.is_finite()) {
@@ -134,11 +139,37 @@ pub struct State {
     scratch: Vec<i8>,
     batch: BatchScratch,
     prefill: PrefillScratch,
+    pub(super) decode: DecodeScratch,
 }
 
 impl State {
     pub(super) fn cache_and_prefill(&mut self) -> (&mut KvCache, &mut PrefillScratch) {
         (&mut self.cache, &mut self.prefill)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.cache.reset();
+        self.decode.reset();
+    }
+
+    pub(super) fn reserve_batch(&mut self, m: usize) {
+        if m <= 1 {
+            return;
+        }
+        reserve_to(&mut self.batch.x, m * WIDTH);
+        reserve_to(&mut self.batch.h, m * WIDTH);
+        reserve_to(&mut self.batch.qkv, m * 1152);
+        reserve_to(&mut self.batch.attn, m * WIDTH);
+        reserve_to(&mut self.batch.gu, m * 2 * FF);
+        reserve_to(&mut self.batch.act, m * FF);
+    }
+
+    pub(super) fn reserve_prefill(&mut self, p: usize, n: usize) {
+        let win = super::prefill::WINDOW_LEN;
+        reserve_to(&mut self.prefill.x, win);
+        reserve_to(&mut self.prefill.y, win);
+        reserve_to(&mut self.prefill.kv, 16 * win * 64);
+        self.cache.ensure_capacity(p + n);
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
@@ -165,6 +196,7 @@ impl State {
             + self.scratch.capacity()
             + batch_f32s.saturating_mul(std::mem::size_of::<f32>())
             + prefill_bytes) as u64
+            + self.decode.heap_bytes()
     }
 }
 
@@ -175,6 +207,7 @@ impl Default for State {
             scratch: vec![0; FF * 2],
             batch: BatchScratch::default(),
             prefill: PrefillScratch::default(),
+            decode: DecodeScratch::default(),
         }
     }
 }
@@ -359,10 +392,6 @@ impl<'a> Backbone<'a> {
             return Err(TtsError::InvalidArgument("Ming KV layout or length".into()));
         }
         cache.ensure_capacity(pos + 1);
-        let pool = cpu.pool();
-        if pool.num_threads() > 1 {
-            return team::step_team(self, pool, state, x, pos, cancel);
-        }
         let mut qkv = [0.; 1152];
         let mut h = [0.; WIDTH];
         let mut attn = [0.; WIDTH];
@@ -539,11 +568,91 @@ impl<'a> Backbone<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use voice_hal::{ClusterRole, ClusterThreadPool};
     use voice_nn::PoolCpuBackend;
+
+    pub(crate) fn make_zero_row_q8_payloads() -> [Vec<u8>; 4] {
+        let make = |n: usize, k: usize| {
+            let mut bytes = vec![0u8; n * 4 + n * k];
+            for i in 0..n {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&0.001_f32.to_le_bytes());
+            }
+            bytes
+        };
+        [
+            make(1152, WIDTH),
+            make(WIDTH, WIDTH),
+            make(FF * 2, WIDTH),
+            make(WIDTH, FF),
+        ]
+    }
+
+    pub(crate) fn make_synthetic_backbone_shared<'a>(
+        n_layers: usize,
+        payloads: &'a [Vec<u8>; 4],
+        embed_bytes: &'a [u8],
+        voice_id: &str,
+        prefix_len: usize,
+        suffix_len: usize,
+        stop_bias: [f32; 2],
+    ) -> Backbone<'a> {
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            layers.push(Layer {
+                input: vec![1.0; WIDTH],
+                post: vec![1.0; WIDTH],
+                bias: vec![0.0; 1152],
+                qkv: RowQ8::from_payload(1152, WIDTH, &payloads[0]).unwrap(),
+                out: RowQ8::from_payload(WIDTH, WIDTH, &payloads[1]).unwrap(),
+                gate_up: RowQ8::from_payload(FF * 2, WIDTH, &payloads[2]).unwrap(),
+                down: RowQ8::from_payload(WIDTH, FF, &payloads[3]).unwrap(),
+            });
+        }
+        let mut vocab = serde_json::Map::new();
+        let mut n = 0u32;
+        for b in 0u32..=255 {
+            let ch = if (33..=126).contains(&b)
+                || (161..=172).contains(&b)
+                || (174..=255).contains(&b)
+            {
+                char::from_u32(b).unwrap()
+            } else {
+                let c = char::from_u32(256 + n).unwrap();
+                n += 1;
+                c
+            };
+            vocab.insert(ch.to_string(), serde_json::Value::from(b));
+        }
+        let tok_json = serde_json::to_vec(&serde_json::json!({
+            "model": { "vocab": vocab, "merges": [] }
+        }))
+        .unwrap();
+        let mut prompts = HashMap::new();
+        prompts.insert(
+            voice_id.to_string(),
+            Prompt {
+                prefix: vec![0; prefix_len],
+                suffix: vec![0; suffix_len],
+                speaker_pad: 0,
+            },
+        );
+        let vocab_rows = embed_bytes.len() / (WIDTH * 2);
+        Backbone {
+            layers,
+            rope: RopeTable::new(64, CONTEXT, 1e6),
+            norm: vec![1.0; WIDTH],
+            stop: vec![0.0; 2 * WIDTH],
+            bias: stop_bias.to_vec(),
+            tokenizer: ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&tok_json).unwrap(),
+            table: EmbeddingTable::from_bf16_bytes("embeddings", vocab_rows, WIDTH, embed_bytes)
+                .unwrap(),
+            prompts,
+            default_voice: voice_id.to_string(),
+            default_seed: DEFAULT_RNG_SEED,
+        }
+    }
 
     fn make_row_q8_payload(n: usize, k: usize, seed: u64) -> Vec<u8> {
         let mut s = seed;
@@ -623,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn step_team_and_prefill_batch_match_sequential_reference() {
+    fn prefill_batch_matches_sequential_reference_and_respects_cancel() {
         let n_layers = 2usize;
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         for l in 0..n_layers {
@@ -638,6 +747,8 @@ mod tests {
 
         let pool_serial = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
         let cpu_serial = PoolCpuBackend::new(&pool_serial);
+        let pool_batch = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let cpu_batch = PoolCpuBackend::new(&pool_batch);
         let cancel = CancelToken::new();
 
         // Build 7 deterministic token vectors (exercises 4 + 2 + 1 batch tiles).
@@ -660,158 +771,78 @@ mod tests {
             last_ref = backbone.step(&cpu_serial, &mut st_ref, *tok, &cancel).unwrap();
         }
 
-        // Exercise true multi-worker concurrency across 2, 3, and 4 workers (explicit non-empty
-        // core masks so `active_threads == n_workers`, never collapsing to 1).
-        for n_workers in [2usize, 3, 4] {
-            let cores: Vec<usize> = (0..n_workers).collect();
-            let pool_team = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, cores);
-            let observed_workers = AtomicUsize::new(0);
-            pool_team.run_team(|_, nw, barrier| {
-                observed_workers.store(nw, Ordering::Relaxed);
-                let _ = barrier.wait();
-            });
-            assert_eq!(
-                observed_workers.load(Ordering::Relaxed),
-                n_workers,
-                "run_team did not engage all {n_workers} workers"
-            );
-
-            let cpu_team = PoolCpuBackend::new(&pool_team);
-            let mut st_team = State {
-                cache: KvCache::new(n_layers, 128, 32),
-                ..State::default()
-            };
-            let mut last_team = [0.0_f32; WIDTH];
-            for tok in &tokens {
-                last_team = backbone.step(&cpu_team, &mut st_team, *tok, &cancel).unwrap();
-            }
-            let max_team_diff = last_ref
+        let mut st_batch = State {
+            cache: KvCache::new(n_layers, 128, 32),
+            ..State::default()
+        };
+        let last_batch = backbone
+            .prefill_batch(&cpu_batch, &mut st_batch, &tokens, &cancel)
+            .unwrap();
+        let max_batch_diff = last_ref
+            .iter()
+            .zip(&last_batch)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_batch_diff < 1e-5,
+            "prefill_batch diverged from serial: max_diff={max_batch_diff}"
+        );
+        assert_eq!(st_batch.cache.len(), 7);
+        for l in 0..n_layers {
+            let (kr, vr) = st_ref.cache.layer(l);
+            let (kb, vb) = st_batch.cache.layer(l);
+            let k_diff = kr
                 .iter()
-                .zip(&last_team)
+                .zip(kb)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let v_diff = vr
+                .iter()
+                .zip(vb)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
-                max_team_diff < 1e-5,
-                "step_team ({n_workers}w) diverged from serial: max_diff={max_team_diff}"
+                k_diff < 1e-5 && v_diff < 1e-5,
+                "KV batch diff layer {l}: {k_diff}/{v_diff}"
             );
-            assert_eq!(st_team.cache.len(), 7);
-            for l in 0..n_layers {
-                let (kr, vr) = st_ref.cache.layer(l);
-                let (kt, vt) = st_team.cache.layer(l);
-                let k_diff = kr
-                    .iter()
-                    .zip(kt)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f32, f32::max);
-                let v_diff = vr
-                    .iter()
-                    .zip(vt)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f32, f32::max);
-                assert!(
-                    k_diff < 1e-5 && v_diff < 1e-5,
-                    "KV team ({n_workers}w) diff layer {l}: {k_diff}/{v_diff}"
-                );
-            }
-
-            // Also verify prefill_batch under 4 real workers.
-            if n_workers == 4 {
-                let mut st_batch = State {
-                    cache: KvCache::new(n_layers, 128, 32),
-                    ..State::default()
-                };
-                let last_batch = backbone
-                    .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
-                    .unwrap();
-                let max_batch_diff = last_ref
-                    .iter()
-                    .zip(&last_batch)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f32, f32::max);
-                assert!(
-                    max_batch_diff < 1e-5,
-                    "prefill_batch diverged from serial: max_diff={max_batch_diff}"
-                );
-                assert_eq!(st_batch.cache.len(), 7);
-                for l in 0..n_layers {
-                    let (kr, vr) = st_ref.cache.layer(l);
-                    let (kb, vb) = st_batch.cache.layer(l);
-                    let k_diff = kr
-                        .iter()
-                        .zip(kb)
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0_f32, f32::max);
-                    let v_diff = vr
-                        .iter()
-                        .zip(vb)
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0_f32, f32::max);
-                    assert!(
-                        k_diff < 1e-5 && v_diff < 1e-5,
-                        "KV batch diff layer {l}: {k_diff}/{v_diff}"
-                    );
-                }
-
-                // Verify BatchScratch reuse across long -> short -> long matches fresh State.
-                st_batch.cache.reset();
-                let short_reused = backbone
-                    .prefill_batch(&cpu_team, &mut st_batch, &tokens[..3], &cancel)
-                    .unwrap();
-                let mut st_short_fresh = State {
-                    cache: KvCache::new(n_layers, 128, 32),
-                    ..State::default()
-                };
-                let short_fresh = backbone
-                    .prefill_batch(&cpu_team, &mut st_short_fresh, &tokens[..3], &cancel)
-                    .unwrap();
-                for (a, b) in short_reused.iter().zip(&short_fresh) {
-                    assert_eq!(a.to_bits(), b.to_bits());
-                }
-                st_batch.cache.reset();
-                let long_reused = backbone
-                    .prefill_batch(&cpu_team, &mut st_batch, &tokens, &cancel)
-                    .unwrap();
-                for (a, b) in long_reused.iter().zip(&last_batch) {
-                    assert_eq!(a.to_bits(), b.to_bits());
-                }
-
-                // Multi-worker cancellation (both pre-cancelled and concurrent mid-step)
-                // leaves cache.len() untouched and allows subsequent retries to succeed.
-                let cancel_now = CancelToken::new();
-                cancel_now.cancel();
-                let len_before = st_team.cache.len();
-                assert!(matches!(
-                    backbone.step(&cpu_team, &mut st_team, tokens[0], &cancel_now),
-                    Err(TtsError::Cancelled)
-                ));
-                assert_eq!(st_team.cache.len(), len_before);
-
-                // Deterministic mid-final-layer cancellation (triggered right after worker 0
-                // passes the layer-start barrier of the last layer) must reject KV commit and
-                // leave cache.len() untouched so subsequent retries succeed.
-                let mid_cancel = CancelToken::new();
-                st_team.cache.ensure_capacity(len_before + 1);
-                let mid_res = team::step_team_with_hook(
-                    &backbone,
-                    &pool_team,
-                    &mut st_team,
-                    tokens[0],
-                    len_before,
-                    &mid_cancel,
-                    &|layer_idx| {
-                        if layer_idx + 1 == n_layers {
-                            mid_cancel.cancel();
-                        }
-                    },
-                );
-                assert!(matches!(mid_res, Err(TtsError::Cancelled)));
-                assert_eq!(st_team.cache.len(), len_before);
-                backbone
-                    .step(&cpu_team, &mut st_team, tokens[0], &CancelToken::new())
-                    .unwrap();
-                assert_eq!(st_team.cache.len(), len_before + 1);
-            }
         }
+
+        // Verify BatchScratch reuse across long -> short -> long matches fresh State.
+        st_batch.cache.reset();
+        let short_reused = backbone
+            .prefill_batch(&cpu_batch, &mut st_batch, &tokens[..3], &cancel)
+            .unwrap();
+        let mut st_short_fresh = State {
+            cache: KvCache::new(n_layers, 128, 32),
+            ..State::default()
+        };
+        let short_fresh = backbone
+            .prefill_batch(&cpu_batch, &mut st_short_fresh, &tokens[..3], &cancel)
+            .unwrap();
+        for (a, b) in short_reused.iter().zip(&short_fresh) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        st_batch.cache.reset();
+        let long_reused = backbone
+            .prefill_batch(&cpu_batch, &mut st_batch, &tokens, &cancel)
+            .unwrap();
+        for (a, b) in long_reused.iter().zip(&last_batch) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Pre-cancelled step leaves cache.len() untouched and subsequent retries succeed.
+        let cancel_now = CancelToken::new();
+        cancel_now.cancel();
+        let len_before = st_ref.cache.len();
+        assert!(matches!(
+            backbone.step(&cpu_serial, &mut st_ref, tokens[0], &cancel_now),
+            Err(TtsError::Cancelled)
+        ));
+        assert_eq!(st_ref.cache.len(), len_before);
+        backbone
+            .step(&cpu_serial, &mut st_ref, tokens[0], &CancelToken::new())
+            .unwrap();
+        assert_eq!(st_ref.cache.len(), len_before + 1);
     }
 
     #[test]

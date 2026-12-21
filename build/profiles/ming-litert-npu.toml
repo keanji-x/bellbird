@@ -8,8 +8,8 @@ extends = "_base"
 
 [profile]
 id = "ming-litert-npu"
-name = "Ming 3.0 TTS 0.5B (Experimental LiteRT NPU · 14 subgraphs)"
-description = "Hybrid Q8_ROW CPU backbone + 14 stateless LiteRT .tflite subgraphs (DiT, feedback, 6-stage AudioVAE, 6-stage causal prefill) targeting litert:npu (MediaTek Dimensity / Google Pixel Tensor)."
+name = "Ming 3.0 TTS 0.5B (Experimental LiteRT NPU · 20 subgraphs)"
+description = "Full-NPU 20 stateless LiteRT .tflite subgraphs (DiT, feedback, 6-stage AudioVAE, 6-stage causal prefill, 6-stage W8A16 decode) with FP32 CPU prefix prefill targeting litert:npu (MediaTek Dimensity / Google Pixel Tensor)."
 default_mode = "bbpack"
 release_naming = true
 release_chip_slug = "ming-litert-npu"
@@ -45,6 +45,12 @@ subgraphs = [
     "ming.prefill3",
     "ming.prefill4",
     "ming.prefill5",
+    "ming.dec0",
+    "ming.dec1",
+    "ming.dec2",
+    "ming.dec3",
+    "ming.dec4",
+    "ming.dec5",
 ]
 graph_dirs = ["target/ming-litert"]
 runtime_libs_dir = "target/litert-runtime/arm64-v8a"
