@@ -3026,3 +3026,25 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
     assert ok_badaud is False
     assert "source_sha256" in next(c for c in checks_badaud if c.id == "accel_graphs").summary
     audit_path.write_text(saved_audit, encoding="utf-8")
+
+    # 10. Top-level compile_options parity with cache_identity.h (onnx_ir_version, fp16_precision, opt_mode).
+    def _assert_bad_compile_opt(mutate, needle: str) -> None:
+        m = json.loads(saved_manifest)
+        mutate(m["compile_options"])
+        manifest_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        ok_bad, checks_bad, _ = MOD.run_doctor(plan)
+        assert ok_bad is False
+        assert needle in next(c for c in checks_bad if c.id == "accel_graphs").summary
+
+    _assert_bad_compile_opt(lambda o: o.pop("onnx_ir_version"), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", True), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", 9), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", 11), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.pop("fp16_precision"), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("fp16_precision", 1), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("fp16_precision", False), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.pop("opt_mode"), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", "4"), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", 3), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", "2"), "opt_mode")
+    manifest_path.write_text(saved_manifest, encoding="utf-8")

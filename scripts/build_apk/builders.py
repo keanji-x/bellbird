@@ -628,6 +628,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 expected_target_tag=plan.target_tag,
                 expected_htp_arch=plan.hexagon_arch,
                 max_ir_version=plan.max_ir_version,
+                expected_opt_mode=plan.opt_mode,
                 qtts_info=qtts_info,
                 verify_hashes=True,
             )

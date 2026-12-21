@@ -262,6 +262,7 @@ def validate_ace_bundle_dir(
     expected_target_tag: str,
     expected_htp_arch: str,
     max_ir_version: int,
+    expected_opt_mode: Optional[str] = None,
     qtts_info: Optional[QttsInfo] = None,
     verify_hashes: bool = False,
 ) -> Dict[str, Any]:
@@ -336,6 +337,28 @@ def validate_ace_bundle_dir(
         raise ValueError(
             f"{_ACE_MANIFEST_NAME} compile_options.htp_arch={compile_opts.get('htp_arch')!r} "
             f"!= expected {expected_htp_arch!r}"
+        )
+    opt_fp16 = compile_opts.get("fp16_precision")
+    if type(opt_fp16) is not bool or opt_fp16 is not True:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.fp16_precision must be boolean true, got {opt_fp16!r}"
+        )
+    opt_mode_val = compile_opts.get("opt_mode")
+    if not isinstance(opt_mode_val, str) or opt_mode_val not in ("1", "2", "3"):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.opt_mode must be one of ('1', '2', '3'), "
+            f"got {opt_mode_val!r}"
+        )
+    if expected_opt_mode is not None and opt_mode_val != str(expected_opt_mode):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.opt_mode={opt_mode_val!r} "
+            f"!= expected profile opt_mode={str(expected_opt_mode)!r}"
+        )
+    top_ir = compile_opts.get("onnx_ir_version")
+    if type(top_ir) is not int or not (1 <= top_ir <= max_ir_version):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.onnx_ir_version must be integer in "
+            f"1..{max_ir_version}, got {top_ir!r}"
         )
 
     runtime_compat = root.get("runtime_compat")
@@ -527,12 +550,10 @@ def validate_ace_bundle_dir(
             f"Compiled ACE graph(s) exceed max_ir_version={max_ir_version}: {ir_over} "
             "(recompile with ir_version=10; auto-capping would invalidate manifest SHA-256 digests)"
         )
-    if "onnx_ir_version" in compile_opts:
-        top_ir = compile_opts["onnx_ir_version"]
-        if type(top_ir) is not int or top_ir != max(actual_irs):
-            raise ValueError(
-                f"compile_options.onnx_ir_version ({top_ir!r}) != actual max graph ir_version ({max(actual_irs)})"
-            )
+    if top_ir != max(actual_irs):
+        raise ValueError(
+            f"compile_options.onnx_ir_version ({top_ir}) != actual max graph ir_version ({max(actual_irs)})"
+        )
 
     if verify_hashes:
         for fname, exp_sha in sorted(declared.items()):
@@ -1192,6 +1213,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                         expected_target_tag=plan.target_tag,
                         expected_htp_arch=plan.hexagon_arch,
                         max_ir_version=plan.max_ir_version,
+                        expected_opt_mode=plan.opt_mode,
                         qtts_info=qtts_info,
                         verify_hashes=False,
                     )
