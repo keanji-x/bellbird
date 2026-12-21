@@ -52,12 +52,17 @@ fn slice_rms_and_peak(samples: &[f32]) -> (f32, f32) {
     let mut sum_sq = 0.0f32;
     let mut peak = 0.0f32;
     for &x in samples {
-        if x.is_finite() {
-            let ax = x.abs();
-            sum_sq += x * x;
-            if ax > peak {
-                peak = ax;
-            }
+        let ax = if x.is_finite() {
+            x.abs()
+        } else if x.is_infinite() {
+            // `f32_to_pcm16_le` clamps ±Inf to full-scale ±1.0; never classify ±Inf as silence.
+            1.0
+        } else {
+            continue;
+        };
+        sum_sq += ax * ax;
+        if ax > peak {
+            peak = ax;
         }
     }
     ((sum_sq / (samples.len() as f32)).sqrt(), peak)
@@ -67,6 +72,16 @@ fn slice_rms_and_peak(samples: &[f32]) -> (f32, f32) {
 fn is_trimmer_active(samples: &[f32]) -> bool {
     let (rms, peak) = slice_rms_and_peak(samples);
     rms >= TRIMMER_SILENCE_RMS_THRESH || peak >= TRIMMER_SILENCE_PEAK_THRESH
+}
+
+/// Returns `true` when `samples` is high-confidence low-energy silence
+/// (`rms < 0.0018 && peak < 0.0045`, approximately `-55 dBFS`).
+///
+/// Shared single source of truth for [`StreamingSilenceTrimmer`] and downstream
+/// output-side tail-silence accounting.
+#[inline]
+pub fn is_low_energy_silence(samples: &[f32]) -> bool {
+    !is_trimmer_active(samples)
 }
 
 #[cfg(test)]
@@ -166,7 +181,13 @@ fn snap_to_zero_crossing(samples: &[f32], target: usize, max_radius: usize) -> u
         if prev.is_finite() && cur.is_finite()
             && ((prev <= 0.0 && cur >= 0.0) || (prev >= 0.0 && cur <= 0.0))
         {
-            let pick = if cur.abs() <= prev.abs() { i } else { i - 1 };
+            let pick = if cur.abs() < prev.abs()
+                || (cur.abs() == prev.abs() && i.abs_diff(target) < (i - 1).abs_diff(target))
+            {
+                i
+            } else {
+                i - 1
+            };
             let pick_dist = pick.abs_diff(target);
             if pick_dist <= max_radius && best_zc.is_none_or(|(best_d, _)| pick_dist < best_d) {
                 best_zc = Some((pick_dist, pick));
@@ -186,19 +207,26 @@ fn snap_to_zero_crossing(samples: &[f32], target: usize, max_radius: usize) -> u
 /// Stateful per-sentence streaming leading & trailing air trimmer (`O(N)`, `< 0.2%` CPU).
 ///
 /// - **High-confidence silence only**: a 10 ms frame is considered silent ONLY when
-///   `rms < 0.0018` (~`-55 dBFS`) AND `peak < 0.0045`, preserving whispers and weak consonants.
-/// - **Leading trim (bounded `<= 240 ms`)**: buffers pre-trigger audio up to `240 ms`. When
-///   active speech triggers, retains a `~45 ms` pre-roll snapped to a zero crossing (`±2 ms`) with
-///   an `8 ms` cosine fade-in so plosives and low-energy voiceless fricatives (`sh/s/f/x/q`) are
-///   never swallowed and boundary clicks never occur. If the sentence ends or the `240 ms` window
-///   fills without triggering, conservatively bypasses and emits the buffered audio untouched so
-///   quiet utterances are never discarded and leading stall stays strictly bounded.
-/// - **Trailing trim (bounded `<= 180 ms` holdback)**: once active, speech streams out immediately
-///   while consecutive silent frames are held in a strictly bounded `180 ms` trailing buffer. On
-///   every `push()`, any excess beyond `180 ms` drains promptly so intra-sentence pauses never stall
-///   downstream playback; on `flush()` at sentence end, trailing silence inside the `<= 180 ms`
-///   holdback is trimmed to a `~25 ms` zero-crossing-aligned release ending with a `16 ms` cosine
-///   fade-out.
+///   [`is_low_energy_silence`] returns `true` (`rms < 0.0018`, ~`-55 dBFS`, AND `peak < 0.0045`),
+///   preserving whispers and weak consonants.
+/// - **Leading trim (bounded `45 ms` pre-roll ring, `<= 240 ms` whisper window, `1000 ms` safety cap)**:
+///   buffers pre-trigger audio up to `240 ms` so short ultra-quiet utterances (`<= 240 ms`) are
+///   still preserved untouched on `flush()`. Once leading silence exceeds `240 ms`, stops growing
+///   and maintains a rolling `45 ms` pre-roll ring instead of dumping `240 ms` of dead air. When
+///   active speech arrives, emits the zero-crossing-snapped `~45 ms` pre-roll with an `8 ms` cosine
+///   fade-in so plosives and low-energy voiceless fricatives (`sh/s/f/x/q`) are never swallowed and
+///   boundary clicks never occur. If leading silence hits `1000 ms` with no active onset, transitions
+///   into clamped-silence mode while keeping only the rolling `45 ms` ring so broken all-silent
+///   streams never stall or flood dead air.
+/// - **Trailing trim (bounded `<= 180 ms` holdback, `340 ms` continuous silence ceiling)**: once
+///   active, speech streams out immediately while consecutive silent frames are held in a strictly
+///   bounded `180 ms` trailing buffer. On every `push()`, excess beyond `180 ms` drains promptly up
+///   to `340 ms` so natural intra-sentence breaths (`<= 340 ms`) stay untouched; if continuous
+///   silence exceeds `340 ms`, smoothly terminates emission with a zero-crossing-snapped `~25 ms`
+///   release + `16 ms` cosine fade-out and rolls a `45 ms` pre-roll ring until speech resumes
+///   (re-entering with a zero-crossing-snapped `8 ms` cosine fade-in). On `flush()` while unclamped,
+///   trailing silence inside the `<= 180 ms` holdback is trimmed to a `~25 ms`
+///   zero-crossing-aligned release ending with a `16 ms` cosine fade-out.
 pub struct StreamingSilenceTrimmer {
     sample_rate: usize,
     frame_len: usize,
@@ -208,11 +236,17 @@ pub struct StreamingSilenceTrimmer {
     fade_out_len: usize,
     zc_radius: usize,
     max_leading_buf_len: usize,
+    max_leading_silence_len: usize,
     max_holdback_len: usize,
+    max_continuous_silence_len: usize,
     in_buf: Vec<f32>,
     leading_buf: Vec<f32>,
     trailing_buf: Vec<f32>,
     triggered: bool,
+    leading_silent_samples: usize,
+    leading_trimmed: bool,
+    consecutive_silence_samples: usize,
+    silence_clamped: bool,
 }
 
 impl StreamingSilenceTrimmer {
@@ -224,8 +258,10 @@ impl StreamingSilenceTrimmer {
         let release_len = ((sr * 25) / 1000).max(1); // 25 ms
         let fade_out_len = ((sr * 16) / 1000).max(1); // 16 ms smooth release taper
         let zc_radius = (sr * 2) / 1000; // ±2 ms zero-crossing alignment window
-        let max_leading_buf_len = ((sr * 240) / 1000).max(pre_roll_len); // 240 ms bounded leading window
+        let max_leading_buf_len = ((sr * 240) / 1000).max(pre_roll_len); // 240 ms short-whisper preservation window
+        let max_leading_silence_len = ((sr * 1000) / 1000).max(max_leading_buf_len); // 1000 ms broken-stream safety cap
         let max_holdback_len = ((sr * 180) / 1000).max(release_len); // 180 ms bounded trailing holdback
+        let max_continuous_silence_len = ((sr * 340) / 1000).max(max_holdback_len); // 340 ms continuous dead-air ceiling
         Self {
             sample_rate: sr,
             frame_len,
@@ -235,11 +271,17 @@ impl StreamingSilenceTrimmer {
             fade_out_len,
             zc_radius,
             max_leading_buf_len,
+            max_leading_silence_len,
             max_holdback_len,
+            max_continuous_silence_len,
             in_buf: Vec::new(),
             leading_buf: Vec::new(),
             trailing_buf: Vec::new(),
             triggered: false,
+            leading_silent_samples: 0,
+            leading_trimmed: false,
+            consecutive_silence_samples: 0,
+            silence_clamped: false,
         }
     }
 
@@ -252,27 +294,70 @@ impl StreamingSilenceTrimmer {
         self.leading_buf.clear();
         self.trailing_buf.clear();
         self.triggered = false;
+        self.leading_silent_samples = 0;
+        self.leading_trimmed = false;
+        self.consecutive_silence_samples = 0;
+        self.silence_clamped = false;
     }
 
-    fn drain_leading_with_preroll(
-        leading_buf: &mut Vec<f32>,
+    fn drain_rolling_to_len(buf: &mut Vec<f32>, keep_len: usize) {
+        if buf.len() > keep_len {
+            let drop_n = buf.len() - keep_len;
+            buf.drain(0..drop_n);
+        }
+    }
+
+    fn drain_with_preroll(
+        buf: &mut Vec<f32>,
         pre_roll_len: usize,
         fade_in_len: usize,
         zc_radius: usize,
+        force_fade_in: bool,
         out: &mut Vec<f32>,
     ) {
-        if leading_buf.is_empty() {
+        if buf.is_empty() {
             return;
         }
-        if leading_buf.len() > pre_roll_len {
-            let nominal_drop = leading_buf.len() - pre_roll_len;
-            let max_drop = leading_buf.len().saturating_sub(fade_in_len);
-            let drop_n = snap_to_zero_crossing(leading_buf, nominal_drop, zc_radius).min(max_drop);
-            leading_buf.drain(0..drop_n);
-            apply_cosine_fade_in(leading_buf, fade_in_len);
+        let needs_trim = buf.len() > pre_roll_len;
+        if needs_trim {
+            let nominal_drop = buf.len() - pre_roll_len;
+            let max_drop = buf.len().saturating_sub(fade_in_len);
+            let drop_n = snap_to_zero_crossing(buf, nominal_drop, zc_radius).min(max_drop);
+            buf.drain(0..drop_n);
+        } else if force_fade_in {
+            let max_drop = buf.len().saturating_sub(fade_in_len);
+            let drop_n = snap_to_zero_crossing(buf, 0, zc_radius).min(max_drop);
+            if drop_n > 0 {
+                buf.drain(0..drop_n);
+            }
         }
-        out.extend_from_slice(leading_buf);
-        leading_buf.clear();
+        if needs_trim || force_fade_in {
+            apply_cosine_fade_in(buf, fade_in_len);
+        }
+        out.extend_from_slice(buf);
+        buf.clear();
+    }
+
+    fn emit_faded_release(
+        trailing_buf: &[f32],
+        release_len: usize,
+        fade_out_len: usize,
+        zc_radius: usize,
+        out: &mut Vec<f32>,
+    ) {
+        if trailing_buf.is_empty() {
+            return;
+        }
+        let keep = if trailing_buf.len() > release_len {
+            let min_len = fade_out_len.min(trailing_buf.len());
+            snap_to_zero_crossing(trailing_buf, release_len, zc_radius)
+                .clamp(min_len, trailing_buf.len())
+        } else {
+            trailing_buf.len()
+        };
+        let mut release = trailing_buf[..keep].to_vec();
+        apply_cosine_fade_out(&mut release, fade_out_len);
+        out.extend_from_slice(&release);
     }
 
     /// Push streaming mono `f32` samples and receive trimmed samples.
@@ -287,39 +372,83 @@ impl StreamingSilenceTrimmer {
         while consumed + self.frame_len <= self.in_buf.len() {
             let frame = &self.in_buf[consumed..consumed + self.frame_len];
             consumed += self.frame_len;
-            let active = is_trimmer_active(frame);
+            let active = !is_low_energy_silence(frame);
 
             if !self.triggered {
                 if active {
                     self.triggered = true;
-                    Self::drain_leading_with_preroll(
+                    Self::drain_with_preroll(
                         &mut self.leading_buf,
                         self.pre_roll_len,
                         self.fade_in_len,
                         self.zc_radius,
+                        self.leading_trimmed,
                         &mut out,
                     );
                     out.extend_from_slice(frame);
                 } else {
+                    self.leading_silent_samples =
+                        self.leading_silent_samples.saturating_add(frame.len());
                     self.leading_buf.extend_from_slice(frame);
-                    if self.leading_buf.len() >= self.max_leading_buf_len {
-                        // Bounded 240 ms leading window filled without crossing threshold:
-                        // conservatively bypass and emit untouched so quiet audio is never lost
-                        // and startup wait never stalls past 240 ms.
-                        self.triggered = true;
-                        out.extend_from_slice(&self.leading_buf);
+                    if self.leading_buf.len() > self.max_leading_buf_len {
+                        // Past the 240 ms short-whisper window: roll a 45 ms pre-roll ring
+                        // instead of dumping 240 ms of dead air.
+                        self.leading_trimmed = true;
+                    }
+                    if self.leading_trimmed {
+                        Self::drain_rolling_to_len(&mut self.leading_buf, self.pre_roll_len);
+                    }
+                    if self.leading_silent_samples >= self.max_leading_silence_len {
+                        // Safety cap for broken all-silent streams: enter clamped-silence mode
+                        // retaining only the rolling 45 ms pre-roll ring without flooding dead air.
+                        self.leading_trimmed = true;
+                        Self::drain_rolling_to_len(&mut self.leading_buf, self.pre_roll_len);
+                        std::mem::swap(&mut self.trailing_buf, &mut self.leading_buf);
                         self.leading_buf.clear();
+                        self.triggered = true;
+                        self.silence_clamped = true;
+                        self.consecutive_silence_samples = self.leading_silent_samples;
                     }
                 }
             } else if active {
-                if !self.trailing_buf.is_empty() {
-                    out.extend_from_slice(&self.trailing_buf);
-                    self.trailing_buf.clear();
+                if self.silence_clamped {
+                    self.silence_clamped = false;
+                    self.consecutive_silence_samples = 0;
+                    Self::drain_with_preroll(
+                        &mut self.trailing_buf,
+                        self.pre_roll_len,
+                        self.fade_in_len,
+                        self.zc_radius,
+                        true,
+                        &mut out,
+                    );
+                } else {
+                    self.consecutive_silence_samples = 0;
+                    if !self.trailing_buf.is_empty() {
+                        out.extend_from_slice(&self.trailing_buf);
+                        self.trailing_buf.clear();
+                    }
                 }
                 out.extend_from_slice(frame);
             } else {
+                self.consecutive_silence_samples =
+                    self.consecutive_silence_samples.saturating_add(frame.len());
                 self.trailing_buf.extend_from_slice(frame);
-                if self.trailing_buf.len() > self.max_holdback_len {
+                if self.silence_clamped {
+                    Self::drain_rolling_to_len(&mut self.trailing_buf, self.pre_roll_len);
+                } else if self.consecutive_silence_samples > self.max_continuous_silence_len {
+                    // Exceeded continuous dead-air ceiling (340 ms): smoothly terminate emitted
+                    // silence with a zero-crossing cosine fade-out, then roll a 45 ms pre-roll ring.
+                    self.silence_clamped = true;
+                    Self::emit_faded_release(
+                        &self.trailing_buf,
+                        self.release_len,
+                        self.fade_out_len,
+                        self.zc_radius,
+                        &mut out,
+                    );
+                    Self::drain_rolling_to_len(&mut self.trailing_buf, self.pre_roll_len);
+                } else if self.trailing_buf.len() > self.max_holdback_len {
                     let excess = self.trailing_buf.len() - self.max_holdback_len;
                     out.extend_from_slice(&self.trailing_buf[..excess]);
                     self.trailing_buf.drain(0..excess);
@@ -331,8 +460,16 @@ impl StreamingSilenceTrimmer {
             self.in_buf.drain(0..consumed);
         }
         // Strictly cap total undelivered samples (`trailing_buf + in_buf`) to `max_holdback_len`
-        // (180 ms) after trigger, accounting for partial `< 10 ms` residual samples in `in_buf`.
-        if self.triggered && self.trailing_buf.len() + self.in_buf.len() > self.max_holdback_len {
+        // (180 ms) after trigger while unclamped and below the continuous silence ceiling,
+        // accounting for partial `< 10 ms` residual samples. Once `consecutive_silence_samples`
+        // reaches `max_continuous_silence_len`, the very next completed frame either triggers
+        // clamping or ends the silence run, so avoiding pre-drain keeps clamping bit-exact across
+        // arbitrary streaming chunk sizes (1-sample push == single-shot).
+        if self.triggered
+            && !self.silence_clamped
+            && self.consecutive_silence_samples < self.max_continuous_silence_len
+            && self.trailing_buf.len() + self.in_buf.len() > self.max_holdback_len
+        {
             let excess = (self.trailing_buf.len() + self.in_buf.len() - self.max_holdback_len)
                 .min(self.trailing_buf.len());
             if excess > 0 {
@@ -350,18 +487,38 @@ impl StreamingSilenceTrimmer {
         let mut out = Vec::new();
         if !self.triggered {
             if !self.in_buf.is_empty() && is_trimmer_active(&self.in_buf) {
-                Self::drain_leading_with_preroll(
+                Self::drain_with_preroll(
                     &mut self.leading_buf,
                     self.pre_roll_len,
                     self.fade_in_len,
                     self.zc_radius,
+                    self.leading_trimmed,
                     &mut out,
                 );
                 out.extend_from_slice(&self.in_buf);
-            } else {
-                // Entire sentence stayed below threshold inside the bounded leading window:
-                // conservatively emit buffered audio untouched so quiet utterances are preserved.
+            } else if !self.leading_trimmed
+                && self.leading_buf.len() + self.in_buf.len() <= self.max_leading_buf_len
+            {
+                // Short (<= 240 ms including partial remainder) sub-threshold clip/whisper:
+                // emit untouched so quiet utterances are preserved.
                 out.extend_from_slice(&self.leading_buf);
+                out.extend_from_slice(&self.in_buf);
+            }
+            // Otherwise (> 240 ms pure sub-threshold dead air): emit empty instead of flooding.
+            self.reset();
+            return out;
+        }
+
+        if self.silence_clamped {
+            if !self.in_buf.is_empty() && is_trimmer_active(&self.in_buf) {
+                Self::drain_with_preroll(
+                    &mut self.trailing_buf,
+                    self.pre_roll_len,
+                    self.fade_in_len,
+                    self.zc_radius,
+                    true,
+                    &mut out,
+                );
                 out.extend_from_slice(&self.in_buf);
             }
             self.reset();
@@ -1520,32 +1677,33 @@ mod tests {
         let sr = 24_000usize;
         let ms = |n: usize| (sr * n) / 1000;
 
-        // 1. Leading wait is strictly bounded <= 240 ms: two 160 ms silent chunks (320 ms total)
-        //    must trigger conservative bypass and emit audio by chunk 2.
+        // 1. Leading dead air past 240 ms rolls a 45 ms pre-roll ring instead of dumping 240 ms.
         let mut tr_lead = StreamingSilenceTrimmer::new(sr);
         let c1 = tr_lead.push(&vec![0.0f32; ms(160)]);
         let c2 = tr_lead.push(&vec![0.0f32; ms(160)]);
         assert!(c1.is_empty());
-        assert!(
-            !c2.is_empty(),
-            "leading window exceeded 240 ms without releasing buffered audio"
-        );
-        assert_eq!(c2.len(), ms(240));
-
-        // 2. After active speech, pushing consecutive 160 ms quiet chunks MUST emit audio promptly
-        //    once the bounded 180 ms holdback fills (never stalling 480–600 ms with 0 PCM).
-        let mut tr = StreamingSilenceTrimmer::new(sr);
+        assert!(c2.is_empty(), "leading dead air should stay rolled in 45 ms ring");
+        assert!(tr_lead.leading_trimmed);
+        assert_eq!(tr_lead.leading_buf.len(), ms(45));
         let active: Vec<f32> = (0..ms(200))
             .map(|i| 0.3 * (TAU * 220.0 * i as f32 / sr as f32).sin())
             .collect();
+        let onset = tr_lead.push(&active);
+        assert_eq!(onset.len(), ms(45 + 200));
+
+        // 2. After active speech, pushing consecutive 160 ms quiet chunks drains excess beyond the
+        //    180 ms holdback until the 340 ms continuous silence ceiling clamps emission cleanly.
+        let mut tr = StreamingSilenceTrimmer::new(sr);
         assert_eq!(tr.push(&active).len(), ms(200));
 
         let q1 = tr.push(&vec![0.0f32; ms(160)]); // 160 ms <= 180 ms holdback
-        let q2 = tr.push(&vec![0.0f32; ms(160)]); // 320 ms -> emits 140 ms immediately!
-        let q3 = tr.push(&vec![0.0f32; ms(160)]); // 340 ms -> emits 160 ms immediately!
+        let q2 = tr.push(&vec![0.0f32; ms(160)]); // 320 ms <= 340 ms -> emits 140 ms immediately
+        let q3 = tr.push(&vec![0.0f32; ms(160)]); // 20 ms drains to 340 ms ceiling + 25 ms faded release = 45 ms
+        let q4 = tr.push(&vec![0.0f32; ms(160)]); // clamped -> emits nothing
         assert!(q1.is_empty());
         assert_eq!(q2.len(), ms(140), "chunk 2 should drain excess over 180ms holdback");
-        assert_eq!(q3.len(), ms(160), "chunk 3 should drain excess over 180ms holdback");
+        assert_eq!(q3.len(), ms(45), "chunk 3 should drain 20ms to ceiling then clamp with 25ms release");
+        assert!(q4.is_empty(), "clamped silence must emit nothing further");
 
         // 3. N2 strict 180ms (4320 samples) total undelivered holdback including `in_buf` residue!
         for silent_len in [4321usize, 4559usize] {
@@ -1560,6 +1718,179 @@ mod tests {
             );
             assert_eq!(undelivered, ms(180));
         }
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_rolls_long_leading_dead_air_and_fades_preroll() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        for lead_ms in [350usize, 800usize] {
+            let mut input = Vec::with_capacity(ms(lead_ms + 200));
+            // Use a non-zero sub-threshold hum (-58 dBFS) so fade-in and ZC snap are verified.
+            for i in 0..ms(lead_ms) {
+                input.push(0.0012 * (TAU * 180.0 * i as f32 / sr as f32 + 0.9).sin());
+            }
+            for i in 0..ms(200) {
+                input.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+            }
+
+            let mut oneshot_tr = StreamingSilenceTrimmer::new(sr);
+            let mut oneshot = oneshot_tr.push(&input);
+            oneshot.extend_from_slice(&oneshot_tr.flush());
+
+            let expected = ms(45 + 200);
+            assert!(
+                oneshot.len().abs_diff(expected) <= ms(3),
+                "lead_ms={lead_ms}: len={} expected ~{expected}",
+                oneshot.len()
+            );
+            assert!(
+                oneshot[0].abs() < 1e-4,
+                "lead_ms={lead_ms}: missing cosine fade-in at sample 0: {}",
+                oneshot[0]
+            );
+            // Mid-preroll (after 8 ms fade-in) retains sub-threshold onset floor at unity.
+            let pre_mid = &oneshot[ms(15)..ms(35)];
+            assert!(slice_rms_and_peak(pre_mid).1 > 0.0010);
+
+            // Streamed chunks match single-shot bit-for-bit.
+            let mut stream_tr = StreamingSilenceTrimmer::new(sr);
+            let mut streamed = Vec::new();
+            for ch in input.chunks(193) {
+                streamed.extend_from_slice(&stream_tr.push(ch));
+            }
+            streamed.extend_from_slice(&stream_tr.flush());
+            assert_eq!(streamed, oneshot);
+        }
+
+        // Exact 240 ms short quiet whisper is still preserved untouched on flush().
+        let mut whisper_240 = Vec::with_capacity(ms(240));
+        for i in 0..ms(240) {
+            whisper_240.push(0.001 * (TAU * 250.0 * i as f32 / sr as f32).sin());
+        }
+        let mut tr_w = StreamingSilenceTrimmer::new(sr);
+        let mut out_w = tr_w.push(&whisper_240);
+        out_w.extend_from_slice(&tr_w.flush());
+        assert_eq!(out_w, whisper_240);
+
+        // Pure > 240 ms sub-threshold dead air (e.g. 350 ms) emits empty on flush().
+        let dead_350 = vec![0.0005f32; ms(350)];
+        let mut tr_d = StreamingSilenceTrimmer::new(sr);
+        let mut out_d = tr_d.push(&dead_350);
+        out_d.extend_from_slice(&tr_d.flush());
+        assert!(out_d.is_empty(), "350 ms dead air should emit empty, got {}", out_d.len());
+
+        // Broken > 1000 ms all-silent chunk (1500 ms) never floods dead air.
+        let dead_1500 = vec![0.0f32; ms(1500)];
+        let mut tr_broken = StreamingSilenceTrimmer::new(sr);
+        let mut out_broken = tr_broken.push(&dead_1500);
+        out_broken.extend_from_slice(&tr_broken.flush());
+        assert!(out_broken.is_empty(), "broken 1500 ms silence leaked {} samples", out_broken.len());
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_preserves_natural_breath_and_clamps_runaway_silence() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+        let tone = |len_ms: usize, freq: f32| -> Vec<f32> {
+            (0..ms(len_ms))
+                .map(|i| 0.35 * (TAU * freq * i as f32 / sr as f32).sin())
+                .collect()
+        };
+
+        // 1. Natural 220 ms intra-sentence breath is preserved 100% untouched.
+        let mut natural = tone(200, 220.0);
+        natural.extend(std::iter::repeat_n(0.0f32, ms(220)));
+        natural.extend_from_slice(&tone(200, 260.0));
+        let mut tr_nat = StreamingSilenceTrimmer::new(sr);
+        let mut out_nat = tr_nat.push(&natural);
+        out_nat.extend_from_slice(&tr_nat.flush());
+        assert_eq!(out_nat, natural, "220 ms natural breath must remain untouched");
+
+        // 2. Runaway 700 ms intra-sentence silence hole is clamped cleanly with ZC cosine fade-out
+        //    and fade-in (no step click, smooth re-entry).
+        let mut hole = tone(200, 220.0);
+        for i in 0..ms(700) {
+            hole.push(0.0012 * (TAU * 170.0 * i as f32 / sr as f32 + 0.5).sin());
+        }
+        hole.extend_from_slice(&tone(200, 260.0));
+
+        let mut tr_hole = StreamingSilenceTrimmer::new(sr);
+        let mut out_hole = tr_hole.push(&hole);
+        out_hole.extend_from_slice(&tr_hole.flush());
+
+        // Expect ~200 (speech1) + ~185 (160ms drain + ~25ms faded release) + ~45 (faded pre-roll)
+        //      + ~200 (speech2) = ~630 ms (far shorter than raw 1100 ms!).
+        let expected_hole = ms(200 + 185 + 45 + 200);
+        assert!(
+            out_hole.len().abs_diff(expected_hole) <= ms(10),
+            "hole out len={} (~{:.1}ms), expected ~{expected_hole} (~630ms)",
+            out_hole.len(),
+            out_hole.len() as f32 * 1000.0 / sr as f32
+        );
+        // Verify adjacent sample step inside the clamped gap stays tiny (zero click).
+        let gap_slice = &out_hole[ms(205)..ms(425)];
+        let max_gap_step = gap_slice
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_gap_step < 0.0005,
+            "step click detected in clamped intra-sentence gap: max_gap_step={max_gap_step}"
+        );
+        // Verify exact fade-out -> zero -> fade-in seam exists inside the gap.
+        let min_gap_amp = gap_slice
+            .iter()
+            .fold(f32::INFINITY, |acc, &x| acc.min(x.abs()));
+        assert!(min_gap_amp < 1e-4, "missing zero-tapered clamp seam: min_gap_amp={min_gap_amp}");
+
+        // Streamed chunking matches single-shot bit-for-bit on complete-frame boundaries.
+        let mut tr_hole_stream = StreamingSilenceTrimmer::new(sr);
+        let mut out_hole_stream = Vec::new();
+        for ch in hole.chunks(ms(40)) {
+            out_hole_stream.extend_from_slice(&tr_hole_stream.push(ch));
+        }
+        out_hole_stream.extend_from_slice(&tr_hole_stream.flush());
+        assert_eq!(out_hole_stream, out_hole);
+
+        // 3. Runaway 800 ms trailing silence is capped cleanly (both single-shot and odd streaming).
+        let mut tail_800 = tone(200, 220.0);
+        for i in 0..ms(800) {
+            tail_800.push(0.0012 * (TAU * 170.0 * i as f32 / sr as f32 + 0.8).sin());
+        }
+        let mut tr_tail = StreamingSilenceTrimmer::new(sr);
+        let mut out_tail = tr_tail.push(&tail_800);
+        out_tail.extend_from_slice(&tr_tail.flush());
+
+        let mut tr_tail_stream = StreamingSilenceTrimmer::new(sr);
+        let mut out_tail_stream = Vec::new();
+        for ch in tail_800.chunks(193) {
+            out_tail_stream.extend_from_slice(&tr_tail_stream.push(ch));
+        }
+        out_tail_stream.extend_from_slice(&tr_tail_stream.flush());
+
+        // Single-shot: ~200 ms speech + ~185 ms clamped tail (160 ms holdback drain + ~25 ms release).
+        let expected_tail = ms(200 + 185);
+        assert!(
+            out_tail.len().abs_diff(expected_tail) <= ms(5),
+            "tail_800 single-shot len={} expected ~{expected_tail}",
+            out_tail.len()
+        );
+        // Odd chunk streaming drains at most < 1 frame (10 ms) earlier due to the strict 180 ms holdback cap.
+        assert!(
+            out_tail_stream.len().abs_diff(expected_tail) <= ms(15),
+            "tail_800 streamed len={} expected ~{expected_tail}",
+            out_tail_stream.len()
+        );
+        assert!(
+            out_tail.last().copied().unwrap().abs() < 1e-4,
+            "runaway tail missing fade-out at EOF"
+        );
+        assert!(
+            out_tail_stream.last().copied().unwrap().abs() < 1e-4,
+            "streamed runaway tail missing fade-out at EOF"
+        );
     }
 
     #[test]
@@ -2416,5 +2747,74 @@ mod tests {
         tie_wave[10] = 0.01;
         tie_wave[11] = -0.4;
         assert_eq!(snap_to_zero_crossing(&tie_wave, 10, 2), 10);
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_clamp_is_bit_exact_across_arbitrary_chunk_sizes() {
+        for sr in [16_000usize, 24_000usize] {
+            let ms = |n: usize| (sr * n) / 1000;
+            // Speech -> 500 ms silence (crosses 340 ms clamp) -> speech -> 500 ms tail silence.
+            let mut input = Vec::with_capacity(ms(1400));
+            for i in 0..ms(200) {
+                input.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+            }
+            for i in 0..ms(500) {
+                input.push(0.0008 * (TAU * 130.0 * i as f32 / sr as f32).sin());
+            }
+            for i in 0..ms(200) {
+                input.push(0.30 * (TAU * 310.0 * i as f32 / sr as f32).sin());
+            }
+            for i in 0..ms(500) {
+                input.push(0.0008 * (TAU * 150.0 * i as f32 / sr as f32).sin());
+            }
+
+            let mut oneshot_tr = StreamingSilenceTrimmer::new(sr);
+            let mut oneshot = oneshot_tr.push(&input);
+            oneshot.extend_from_slice(&oneshot_tr.flush());
+
+            for chunk_size in [1usize, 7, 13, 159, 160, 319, 3840] {
+                let mut tr = StreamingSilenceTrimmer::new(sr);
+                let mut streamed = Vec::new();
+                for ch in input.chunks(chunk_size) {
+                    streamed.extend_from_slice(&tr.push(ch));
+                }
+                streamed.extend_from_slice(&tr.flush());
+                assert_eq!(
+                    streamed, oneshot,
+                    "chunk-size divergence at sr={sr}, chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_enforces_240ms_leading_cap_with_remainder_and_inf_not_silent() {
+        let sr = 16_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // 240 ms + 159 samples (249.94 ms > 240 ms) pure dead air must NOT bypass on flush().
+        let over_240 = vec![0.0f32; ms(240) + 159];
+        let mut tr = StreamingSilenceTrimmer::new(sr);
+        let mut out = tr.push(&over_240);
+        out.extend_from_slice(&tr.flush());
+        assert!(
+            out.is_empty(),
+            "249.94 ms pure dead air leaked {} samples on flush()",
+            out.len()
+        );
+
+        // Exact 240 ms sub-threshold clip stays preserved on flush().
+        let exact_240: Vec<f32> = (0..ms(240))
+            .map(|i| 0.001 * (TAU * 250.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut tr_ok = StreamingSilenceTrimmer::new(sr);
+        let mut out_ok = tr_ok.push(&exact_240);
+        out_ok.extend_from_slice(&tr_ok.flush());
+        assert_eq!(out_ok, exact_240);
+
+        // ±Inf clamps to full-scale ±1.0 in PCM16 and must NEVER be classified as silence.
+        assert!(!is_low_energy_silence(&[f32::INFINITY; 16]));
+        assert!(!is_low_energy_silence(&[f32::NEG_INFINITY; 16]));
+        assert!(is_low_energy_silence(&[f32::NAN; 16]));
     }
 }
