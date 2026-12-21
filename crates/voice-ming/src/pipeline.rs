@@ -6,7 +6,7 @@ use super::{
 use voice_models::{
     factory::{OutputMode, TtsFactory},
     text_frontend::{split_with_ranges_budget, ChunkBudget},
-    VoicePipeline,
+    PipelineDiagnostics, VoicePipeline,
 };
 use std::{
     any::Any,
@@ -34,6 +34,28 @@ const MING_LM_MAX_THREADS: usize = 6;
 /// Standard short spin budget (~25–50 µs, matching `ClusterThreadPool` default) so layer
 /// barriers stay lock-free without burning CPU during the ~18 ms NPU acoustic phase.
 const MING_NORMAL_SPIN_ITERS: usize = 12_000;
+/// Fixed public self-check phrase shared with VoxCPM2 diagnostics (never accepts user text).
+const PUBLIC_SELF_CHECK_TEXT: &str = "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。";
+
+fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
+    residency == ResidencyState::Active && healthy
+}
+
+fn build_public_self_check_request(
+    voices: &[voice_runtime::package::QttsVoiceMeta],
+) -> Result<SynthesisRequest, TtsError> {
+    let voice = voices
+        .first()
+        .filter(|v| !v.voice_id.is_empty())
+        .ok_or_else(|| {
+            TtsError::InvalidModel("Ming self-check requires a built-in voice".into())
+        })?;
+    Ok(SynthesisRequest {
+        text: PUBLIC_SELF_CHECK_TEXT.into(),
+        voice_id: voice.voice_id.clone(),
+        speech_rate: 1.0,
+    })
+}
 
 self_cell::self_cell!(
     struct CpuWeights {
@@ -209,6 +231,9 @@ impl VoicePipeline for MingPipeline {
     fn stream_chunk_budget(&self) -> ChunkBudget {
         READING_BUDGET
     }
+    fn diagnostics(&self) -> Option<&dyn PipelineDiagnostics> {
+        Some(self)
+    }
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,
@@ -349,6 +374,17 @@ impl VoicePipeline for MingPipeline {
     }
 }
 
+impl PipelineDiagnostics for MingPipeline {
+    fn is_htp_active(&self) -> bool {
+        is_htp_active_for_state(self.residency(), self.is_healthy())
+    }
+
+    fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
+        let req = build_public_self_check_request(&self.weights.borrow_owner().metadata.voices)?;
+        self.synthesize_stream(req, CancelToken::new(), thermal)
+    }
+}
+
 impl Resident {
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming(
@@ -411,5 +447,58 @@ impl Resident {
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
         on_pcm(&tail_pcm, true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voice_runtime::package::QttsVoiceMeta;
+
+    fn voice(id: &str, name: &str) -> QttsVoiceMeta {
+        QttsVoiceMeta {
+            voice_id: id.into(),
+            display_name: name.into(),
+            language_tag: "zh".into(),
+            preview_text: "预览".into(),
+        }
+    }
+
+    #[test]
+    fn ming_pipeline_implements_diagnostics_trait() {
+        fn assert_diag<T: VoicePipeline + PipelineDiagnostics>(
+            _: fn(&T) -> Option<&dyn PipelineDiagnostics>,
+        ) {
+        }
+        assert_diag::<MingPipeline>(<MingPipeline as VoicePipeline>::diagnostics);
+    }
+
+    #[test]
+    fn htp_active_requires_active_residency_and_healthy_backend() {
+        assert!(is_htp_active_for_state(ResidencyState::Active, true));
+        assert!(!is_htp_active_for_state(ResidencyState::Active, false));
+        assert!(!is_htp_active_for_state(ResidencyState::Parked, true));
+        assert!(!is_htp_active_for_state(ResidencyState::Parked, false));
+    }
+
+    #[test]
+    fn public_self_check_request_uses_fixed_phrase_and_first_voice() {
+        let voices = vec![voice("lingxiaorou", "灵小柔"), voice("lingkai", "灵楷")];
+        let req = build_public_self_check_request(&voices).expect("valid first voice");
+        assert_eq!(req.text, "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。");
+        assert_eq!(req.voice_id, "lingxiaorou");
+        assert!((req.speech_rate - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn public_self_check_request_rejects_empty_or_nameless_voices() {
+        assert!(matches!(
+            build_public_self_check_request(&[]),
+            Err(TtsError::InvalidModel(_))
+        ));
+        assert!(matches!(
+            build_public_self_check_request(&[voice("", "空")]),
+            Err(TtsError::InvalidModel(_))
+        ));
     }
 }
