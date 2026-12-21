@@ -51,6 +51,12 @@ def test_ort_qnn_sdk_version_mapping() -> None:
         ("85", None, None),
         ("79", "unknown", "79"),
         ("81", None, "81"),
+        ("0", "2.9.0", None),
+        ("0", "2.10.0", None),
+        ("-1", "2.9.0", None),
+        ("-1", None, None),
+        ("", "2.9.0", None),
+        ("   ", "2.10.0", None),
     ],
 )
 def test_resolve_ort_htp_arch_version_gate(

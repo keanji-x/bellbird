@@ -190,23 +190,112 @@ def test_export_shard_set_isolates_verify_outputs(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("target_name", "ort_ver", "expected_arch"),
+    ("target_name", "ort_ver", "expected_arch", "expected_soc_model"),
     [
-        ("v73", "2.4.0", "73"),
-        ("v75", "2.4.0", "75"),
-        ("v79", "2.4.0", "0"),
-        ("v79", "2.5.0", "79"),
-        ("v81", "2.4.0", "0"),
-        ("v81", "2.5.0", "81"),
-        ("v81", "2.9.0", "81"),
-        ("v85", "2.4.0", "0"),
-        ("v85", "2.9.0", "0"),
-        ("v85", "2.10.0", "85"),
+        ("v73", "2.4.0", "73", "43"),
+        ("v75", "2.4.0", "75", "57"),
+        ("v79", "2.4.0", "79", "69"),
+        ("v79", "2.5.0", "79", "69"),
+        ("v81", "2.4.0", "81", "87"),
+        ("v81", "2.5.0", "81", "87"),
+        ("v81", "2.9.0", "81", "87"),
+        ("v85", "2.4.0", "85", "113"),
+        ("v85", "2.9.0", "85", "113"),
+        ("v85", "2.10.0", "85", "113"),
     ],
 )
-def test_compile_htp_resolve_target(target_name, ort_ver, expected_arch):
+def test_compile_htp_resolve_target(target_name, ort_ver, expected_arch, expected_soc_model):
     target = compile_htp.resolve_target(target_name, ort_ver)
-    assert (target.name, target.htp_arch) == (target_name, expected_arch)
+    registry_target = compile_htp.htp.HEXAGON_TARGETS[target_name]
+    assert target == registry_target
+    assert (target.name, target.htp_arch, target.soc_model) == (
+        target_name,
+        expected_arch,
+        expected_soc_model,
+    )
+
+
+@pytest.mark.parametrize(
+    ("target_arch", "ort_ver"),
+    [("0", "2.9.0"), ("0", "2.10.0"), ("-1", "2.9.0"), ("-1", None), ("", "2.9.0"), ("   ", "2.10.0")],
+)
+def test_compile_htp_resolve_ort_htp_arch_rejects_nonpositive_and_blank(target_arch, ort_ver):
+    assert compile_htp.htp.resolve_ort_htp_arch(target_arch, ort_ver) is None
+
+
+@pytest.mark.parametrize(
+    ("target_name", "ort_qnn_ver", "sdk_ver", "expected_opt_arch", "expected_manifest_arch", "expected_soc_model"),
+    [
+        ("v85", "2.9.0", "2.53.0", None, "85", "113"),
+        ("v79", "2.4.0", "2.48.0", None, "79", "69"),
+        ("v81", "2.9.0", "2.53.0", "81", "81", "87"),
+    ],
+)
+def test_compile_htp_execute_jobs_gates_only_ort_option(
+    tmp_path, monkeypatch, target_name, ort_qnn_ver, sdk_ver, expected_opt_arch, expected_manifest_arch, expected_soc_model
+):
+    import json
+    import types
+    from pathlib import Path
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    primary = in_dir / "music0.onnx"
+    pf16 = in_dir / "music0.pf16.onnx"
+    primary.write_bytes(b"decode")
+    # Minimal ONNX with 4D residual layout metadata required by validate_pf16_inputs()
+    pf16_model = h.make_model(h.make_graph([], "pf16", [], []), ir_version=10)
+    prop = pf16_model.metadata_props.add()
+    prop.key = compile_htp.htp.layout.PF16_RESIDUAL_LAYOUT_KEY
+    prop.value = compile_htp.htp.layout.PF16_RESIDUAL_LAYOUT_VALUE
+    onnx.save(pf16_model, pf16)
+
+    target = compile_htp.resolve_target(target_name, ort_qnn_ver)
+    jobs = compile_htp.plan_ace_compile_jobs(primary, out_dir, target, [("pf16", pf16)])
+    assert len(jobs) == 1 and jobs[0].kind == "lm_weight_shared"
+
+    seen_opts = []
+
+    class FakeOptions(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            seen_opts.append(dict(opts))
+
+    def fake_session(path, sess_options):
+        Path(sess_options["ep.context_file_path"]).write_bytes(b"ctx")
+
+    fake_ort = types.SimpleNamespace(
+        __version__="test",
+        SessionOptions=FakeOptions,
+        InferenceSession=fake_session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [types.SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(compile_htp.sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(compile_htp.sys.modules, "onnxruntime_qnn", types.SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(compile_htp.htp, "_detect_qnn_versions", lambda: (ort_qnn_ver, sdk_ver))
+    monkeypatch.setattr(compile_htp.htp, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(compile_htp.htp, "stamp_onnx_metadata", lambda *_: None)
+
+    compile_htp.htp.execute_jobs(
+        jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10
+    )
+    assert len(seen_opts) == 2
+    for opts in seen_opts:
+        assert opts["soc_model"] == expected_soc_model
+        assert opts.get("htp_arch") != "0"
+        if expected_opt_arch is None:
+            assert "htp_arch" not in opts
+        else:
+            assert opts["htp_arch"] == expected_opt_arch
+
+    manifest = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["target_arch"] == target_name
+    assert manifest["htp_arch"] == expected_manifest_arch
+    assert manifest["htp_arch"] != "0"
+    assert manifest["soc_model"] == expected_soc_model
 
 
 def test_compile_htp_resolve_target_rejects_unknown():

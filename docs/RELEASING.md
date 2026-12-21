@@ -22,7 +22,7 @@ Users follow one path: **install 1 Qualcomm multi-arch Core APK → open Bellbir
 
 ## Hardware support policy
 
-- **Supported (native `W4A16`)**: `v81` (Snapdragon 8 Elite Gen 5), `v79` (Snapdragon 8 Elite), `v75` (Snapdragon 8 Gen 3), `v73` (Snapdragon 8 Gen 2). Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` until real-device `soc_id` verification passes.
+- **Supported (native `W4A16`)**: `v85` (Snapdragon 8 Elite Gen 6 / Extreme Gen 6), `v81` (Snapdragon 8 Elite Gen 5), `v79` (Snapdragon 8 Elite), `v75` (Snapdragon 8 Gen 3), `v73` (Snapdragon 8 Gen 2). Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` until real-device `soc_id` verification passes.
 - **Explicitly unsupported**: `v69` (Snapdragon 8+/8 Gen 1 and earlier, lacks native `W4A16`) and pure-CPU generic distribution buckets.
 - **MediaTek Dimensity (e.g. 9400+)**: NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; planned separately via Vulkan Compute GPU.
 

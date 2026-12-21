@@ -1010,16 +1010,25 @@ def resolve_ort_htp_arch(
 ) -> Optional[str]:
     """Return the `htp_arch` EP option to pass, or `None` to omit it and rely on `soc_model`.
 
+    - Empty/whitespace or non-positive (`<= 0`) architecture values return `None` so callers
+      never pass an unset/zero `htp_arch` option to ORT QNN EP.
     - ORT QNN EP <= 2.4.x cannot parse `htp_arch >= 79` (fails/warns).
     - ORT QNN EP <= 2.9.x `ParseHtpArchitecture()` only parses up to `"81"`; passing `"85"` emits
       a warning and ignores it, whereas omitting `htp_arch` compiles cleanly via `soc_model`.
     - Unknown/unparseable versions omit `htp_arch` conservatively for `>= 85` while preserving
       explicit `htp_arch` for `<= 81` and future `> 2.9.x` releases.
     """
+    if target_htp_arch is None:
+        return None
+    raw = str(target_htp_arch).strip()
+    if not raw:
+        return None
     try:
-        arch = int(target_htp_arch)
+        arch = int(raw)
     except (TypeError, ValueError):
         return target_htp_arch
+    if arch <= 0:
+        return None
     mm = _parse_major_minor(ort_qnn_pkg_version) if ort_qnn_pkg_version else None
     if mm is not None:
         if mm <= (2, 4) and arch >= 79:

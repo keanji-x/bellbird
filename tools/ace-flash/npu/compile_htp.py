@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import sys
-from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import List, Sequence, Tuple
@@ -21,18 +20,17 @@ def digest(path: Path) -> str:
 
 
 def resolve_target(target_name: str, ort_qnn_version: str) -> htp.HexagonTarget:
-    """Resolve a Hexagon target from `soc_registry.toml` with ORT QNN EP compatibility."""
+    """Resolve a Hexagon target from `soc_registry.toml` without mutating `htp_arch`.
+
+    ORT QNN EP compatibility gating for `qnn_opts["htp_arch"]` is applied inside
+    `compile_htp_offline.execute_jobs()` via `resolve_ort_htp_arch()`.
+    """
+    del ort_qnn_version
     if target_name not in htp.HEXAGON_TARGETS:
         raise ValueError(
             f"Unknown Hexagon target {target_name!r}; expected one of {sorted(htp.HEXAGON_TARGETS)}"
         )
-    target = htp.HEXAGON_TARGETS[target_name]
-    resolved_arch = htp.resolve_ort_htp_arch(target.htp_arch, ort_qnn_version)
-    if resolved_arch is None:
-        # Leave optional htp_arch constraint unset ("0") while keeping soc_model explicit
-        # (e.g. v79/v81 on ORT QNN EP <= 2.4.x, v85 on ORT QNN EP <= 2.9.x).
-        return replace(target, htp_arch="0")
-    return replace(target, htp_arch=resolved_arch) if resolved_arch != target.htp_arch else target
+    return htp.HEXAGON_TARGETS[target_name]
 
 
 def plan_ace_compile_jobs(
