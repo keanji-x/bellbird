@@ -227,31 +227,6 @@ bool all_finite(const float* data, size_t n) {
     return bad == 0u;
 }
 
-uint16_t f32_to_f16_bits(float value) noexcept {
-    uint32_t x = 0u; std::memcpy(&x, &value, sizeof(x));
-    const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
-    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return sign;
-        mant |= 0x00800000u;
-        const int shift = 14 - exp;
-        const uint32_t rb = 1u << (shift - 1), rem = mant & ((1u << shift) - 1u);
-        uint32_t hm = mant >> shift;
-        if (rem > rb || (rem == rb && (hm & 1u) != 0u)) ++hm;
-        return static_cast<uint16_t>(sign | hm);
-    }
-    if (exp >= 31) {
-        return static_cast<uint16_t>(sign | ((((x >> 23) & 0xFFu) == 0xFFu && mant != 0u) ? 0x7E00u : 0x7C00u));
-    }
-    uint32_t hm = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u) != 0u)) {
-        if (++hm == 0x400u) return static_cast<uint16_t>(sign | (exp + 1 >= 31 ? 0x7C00u : (static_cast<uint32_t>(exp + 1) << 10)));
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | hm);
-}
-
 float f16_bits_to_f32(uint16_t h) noexcept {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu;
     uint32_t mant = h & 0x03FFu, bits = 0u;
@@ -271,9 +246,6 @@ float f16_bits_to_f32(uint16_t h) noexcept {
     return out;
 }
 
-void convert_f32_to_f16(const float* src, uint16_t* dst, size_t n) noexcept {
-    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_f16_bits(src[i]);
-}
 void convert_f16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept {
     for (size_t i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
 }
@@ -570,15 +542,20 @@ struct QnnPluginHandle {
     std::vector<const char*> stateless_out_names;
     std::vector<Ort::Value> stateless_in_tensors;
     std::vector<Ort::Value> stateless_out_tensors;
-    // Optional weight-shared sibling stateless plan (e.g., chunked prefill `.pf16.ctx.onnx`)
-    bool has_stateless_pf = false;
-    voice_qnn::StatelessPlan stateless_pf_plan;
-    std::vector<std::vector<float>> stateless_pf_in_bufs;
-    std::vector<std::vector<float>> stateless_pf_out_bufs;
-    std::vector<const char*> stateless_pf_in_names;
-    std::vector<const char*> stateless_pf_out_names;
-    std::vector<Ort::Value> stateless_pf_in_tensors;
-    std::vector<Ort::Value> stateless_pf_out_tensors;
+    // Optional weight-shared sibling stateless plans (e.g., `.pf16.ctx.onnx`, `.v8.ctx.onnx`)
+    struct StatelessAlt {
+        Ort::Session* session = nullptr;
+        uint32_t* last_perf_hint = nullptr;
+        voice_qnn::StatelessPlan plan;
+        std::vector<std::vector<float>> in_bufs;
+        std::vector<std::vector<float>> out_bufs;
+        std::vector<const char*> in_names;
+        std::vector<const char*> out_names;
+        std::vector<Ort::Value> in_tensors;
+        std::vector<Ort::Value> out_tensors;
+    };
+    std::vector<std::unique_ptr<StatelessAlt>> stateless_alts;
+    std::vector<const voice_qnn::StatelessPlan*> stateless_plan_ptrs;
     std::vector<uint32_t> scratch_in_map;
     std::vector<uint32_t> scratch_out_map;
     std::vector<size_t> scratch_in_copy;
@@ -708,12 +685,15 @@ struct QnnPluginHandle {
         std::array<RecurrentSlot, kMaxSlots> slots;
         RecurrentBuf k_new_buf;
         RecurrentBuf v_new_buf;
+        RecurrentBuf gdn_stage_buf;
+        RecurrentBuf zero_kv_buf;
         RecurrentBuf tap_out_buf;
         RecurrentBuf trace_out_buf;
 
         ~RecurrentBank() {
             for (auto& s : slots) s.release();
-            k_new_buf.release(); v_new_buf.release(); tap_out_buf.release(); trace_out_buf.release();
+            k_new_buf.release(); v_new_buf.release(); gdn_stage_buf.release();
+            zero_kv_buf.release(); tap_out_buf.release(); trace_out_buf.release();
             release_htp_shared(shared_mem_info, shared_alloc);
         }
     };
@@ -1023,10 +1003,8 @@ int32_t run_recurrent_stateful(
                 h, VOICE_ACCEL_ERR_RUNTIME,
                 "voice_accel_run_v3: recurrent slot alloc failed");
         }
-    } else if (pos == 0u) {
-        if (g_in == nullptr) {
-            slot.gdn_buf[0].zero();
-        }
+    } else if (pos == 0u && g_in == nullptr) {
+        slot.gdn_buf[0].zero();
         slot.k_buf.zero();
         slot.v_buf.zero();
         slot.gdn_parity = 0;
@@ -1034,10 +1012,25 @@ int32_t run_recurrent_stateful(
     }
 
     try {
+        const bool is_reset = (pos == 0u);
         const int cur = slot.gdn_parity;
         const int nxt = cur ^ 1;
         if (g_in != nullptr) {
-            convert_f32_to_f16(g_in->data, slot.gdn_buf[cur].data(), gdn_elems);
+            if (!voice_qnn::convert_f32_to_f16_checked(g_in->data, bank.gdn_stage_buf.data(), gdn_elems)) {
+                return set_handle_error(
+                    h, VOICE_ACCEL_ERR_INVALID,
+                    "voice_accel_run_v3(" + h->subgraph_id + "): gdn_in overflows FP16");
+            }
+        }
+        auto* gdn_in_buf = (g_in != nullptr) ? &bank.gdn_stage_buf : &slot.gdn_buf[cur];
+        auto* k_in_buf = &slot.k_buf;
+        auto* v_in_buf = &slot.v_buf;
+        if (is_reset && g_in != nullptr && slot.valid_len > 0u) {
+            if (bank.zero_kv_buf.empty()) {
+                bank.zero_kv_buf.assign_zero(bank.shared_alloc, kv_elems);
+            }
+            k_in_buf = &bank.zero_kv_buf;
+            v_in_buf = &bank.zero_kv_buf;
         }
 
         const std::array<int64_t, 2> sh_h{static_cast<int64_t>(n), static_cast<int64_t>(spec.hidden_dim)};
@@ -1059,9 +1052,9 @@ int32_t run_recurrent_stateful(
         std::array<Ort::Value, 5> in_vals{
             Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(h_in->data), h_elems, sh_h.data(), sh_h.size()),
             Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(c_in->data), c_elems, sh_c.data(), sh_c.size()),
-            Ort::Value::CreateTensor(slot.gdn_buf[cur].mem_info(bank.shared_mem_info, cpu_mi), slot.gdn_buf[cur].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(slot.k_buf.mem_info(bank.shared_mem_info, cpu_mi), slot.k_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(slot.v_buf.mem_info(bank.shared_mem_info, cpu_mi), slot.v_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(gdn_in_buf->mem_info(bank.shared_mem_info, cpu_mi), gdn_in_buf->data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(k_in_buf->mem_info(bank.shared_mem_info, cpu_mi), k_in_buf->data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(v_in_buf->mem_info(bank.shared_mem_info, cpu_mi), v_in_buf->data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
         };
 
         std::array<const char*, 6> out_names{};
@@ -1101,24 +1094,24 @@ int32_t run_recurrent_stateful(
                 h, VOICE_ACCEL_ERR_RUNTIME,
                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite hidden_out");
         }
-        auto check_f16_out = [&](const VoiceTensorOut* req, const QnnPluginHandle::RecurrentBuf& buf, size_t elems, const char* label) -> bool {
-            if (!req) return true;
-            convert_f16_to_f32(buf.data(), req->data, elems);
-            if (!all_finite(req->data, elems)) {
-                set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite " + label);
-                return false;
-            }
-            return true;
-        };
-        if (!check_f16_out(tap_out_req, bank.tap_out_buf, tap_elems, "tap_out") ||
-            !check_f16_out(trace_out_req, bank.trace_out_buf, tr_elems, "gdn_trace") ||
-            !check_f16_out(gdn_out_req, slot.gdn_buf[nxt], gdn_elems, "gdn_out")) {
-            return VOICE_ACCEL_ERR_RUNTIME;
+        if (!voice_qnn::validate_recurrent_outputs_finite(
+                slot.gdn_buf[nxt].data(), gdn_elems,
+                bank.k_new_buf.data(), bank.v_new_buf.data(), kv_new_elems,
+                bank.tap_out_buf.data(), tap_elems,
+                bank.trace_out_buf.data(), tr_elems)) {
+            return set_handle_error(
+                h, VOICE_ACCEL_ERR_RUNTIME,
+                "voice_accel_run_v3(" + h->subgraph_id + "): non-finite FP16 recurrent output");
         }
+        if (tap_out_req) convert_f16_to_f32(bank.tap_out_buf.data(), tap_out_req->data, tap_elems);
+        if (trace_out_req) convert_f16_to_f32(bank.trace_out_buf.data(), trace_out_req->data, tr_elems);
+        if (gdn_out_req) convert_f16_to_f32(slot.gdn_buf[nxt].data(), gdn_out_req->data, gdn_elems);
 
-        // Zero-copy ping-pong of GDN state; direct-index delta write of k_new/v_new (1 KB for n=1).
-        slot.gdn_parity = nxt;
+        // Commit state only after Run() and all FP32/FP16 finiteness checks succeed.
+        if (is_reset && g_in != nullptr) {
+            slot.k_buf.zero();
+            slot.v_buf.zero();
+        }
         const size_t row_u16 = n * spec.head_dim;
         for (size_t head = 0; head < spec.kv_heads; ++head) {
             const size_t src_off = head * row_u16;
@@ -1126,6 +1119,7 @@ int32_t run_recurrent_stateful(
             std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
             std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
         }
+        slot.gdn_parity = nxt;
         slot.valid_len = pos + static_cast<uint32_t>(n);
         h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
@@ -1244,9 +1238,10 @@ int32_t run_kv_pair_stateful(
         auto& slot = bank.slots[slot_id];
         if (!voice_qnn::recurrent_pos_contiguous(pos, slot.valid_len))
             return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "non-contiguous kv_pair append pos=" + std::to_string(pos));
-        if (int32_t rc = ensure_slot(slot, pos == 0u); rc != VOICE_ACCEL_OK) return rc;
+        if (int32_t rc = ensure_slot(slot, false); rc != VOICE_ACCEL_OK) return rc;
         try {
-            convert_f32_to_f16(taps_in->data, bank.taps_f16_buf.data(), taps_elems);
+            if (!voice_qnn::convert_f32_to_f16_checked(taps_in->data, bank.taps_f16_buf.data(), taps_elems))
+                return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append taps_in overflows FP16");
             const std::array<int64_t, 2> sh_t{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.taps_dim)};
             const std::array<int64_t, 2> sh_r{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.head_dim)};
             const std::array<int64_t, 4> sh_kn{static_cast<int64_t>(a.layers), static_cast<int64_t>(a.kv_heads),
@@ -1265,6 +1260,13 @@ int32_t run_kv_pair_stateful(
             h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint),
                                 kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
             h->aux_last_perf_hint = params->perf_hint;
+            if (!voice_qnn::all_f16_finite(bank.k_new_buf.data(), kv_new_elems) ||
+                !voice_qnn::all_f16_finite(bank.v_new_buf.data(), kv_new_elems))
+                return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair append k_new/v_new");
+            if (pos == 0u) {
+                slot.k_buf.zero();
+                slot.v_buf.zero();
+            }
             const size_t row_u16 = a.seq_len * a.head_dim, rows = a.layers * a.kv_heads;
             for (size_t r = 0; r < rows; ++r) {
                 const size_t src_off = r * row_u16, dst_off = (r * spec.max_seq + pos) * a.head_dim;
@@ -1291,11 +1293,10 @@ int32_t run_stateless(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run_v3(" + h->subgraph_id + "): stateless graph requires seq_pos=0");
     }
-    const uint32_t max_b = std::max(
-        h->stateless_plan.static_batch,
-        (h->has_stateless_pf && h->lm_pf16_session != nullptr)
-            ? h->stateless_pf_plan.static_batch
-            : 1u);
+    uint32_t max_b = h->stateless_plan.static_batch;
+    for (const auto& alt : h->stateless_alts) {
+        max_b = std::max(max_b, alt->plan.static_batch);
+    }
     const uint32_t B = params->batch_size;
     if (B == 0u || B > max_b) {
         return set_handle_error(
@@ -1311,58 +1312,38 @@ int32_t run_stateless(
 
     std::lock_guard<std::mutex> lock(h->run_mu);
 
+    std::string match_err;
+    const size_t plan_idx = voice_qnn::select_stateless_plan_index(
+        h->stateless_plan_ptrs.data(), h->stateless_plan_ptrs.size(), B,
+        inputs, n_in, outputs, n_out,
+        h->scratch_in_map.data(), h->scratch_out_map.data(),
+        h->scratch_in_copy.data(), h->scratch_out_copy.data(),
+        &match_err);
+    if (plan_idx >= h->stateless_plan_ptrs.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): " + match_err);
+    }
     const voice_qnn::StatelessPlan* active_plan = &h->stateless_plan;
     Ort::Session* active_session = h->session.get();
+    uint32_t* active_last_perf_ptr = &h->session_last_perf_hint;
     auto* active_in_bufs = &h->stateless_in_bufs;
     auto* active_out_bufs = &h->stateless_out_bufs;
     auto* active_in_names = &h->stateless_in_names;
     auto* active_out_names = &h->stateless_out_names;
     auto* active_in_tensors = &h->stateless_in_tensors;
     auto* active_out_tensors = &h->stateless_out_tensors;
-
-    std::string match_err;
-    bool matched = voice_qnn::match_stateless_call(
-        *active_plan,
-        B,
-        inputs,
-        n_in,
-        outputs,
-        n_out,
-        h->scratch_in_map.data(),
-        h->scratch_out_map.data(),
-        h->scratch_in_copy.data(),
-        h->scratch_out_copy.data(),
-        &match_err);
-    if (!matched && h->has_stateless_pf && h->lm_pf16_session != nullptr &&
-        B <= h->stateless_pf_plan.static_batch) {
-        std::string pf_err;
-        if (voice_qnn::match_stateless_call(
-                h->stateless_pf_plan,
-                B,
-                inputs,
-                n_in,
-                outputs,
-                n_out,
-                h->scratch_in_map.data(),
-                h->scratch_out_map.data(),
-                h->scratch_in_copy.data(),
-                h->scratch_out_copy.data(),
-                &pf_err)) {
-            matched = true;
-            active_plan = &h->stateless_pf_plan;
-            active_session = h->lm_pf16_session.get();
-            active_in_bufs = &h->stateless_pf_in_bufs;
-            active_out_bufs = &h->stateless_pf_out_bufs;
-            active_in_names = &h->stateless_pf_in_names;
-            active_out_names = &h->stateless_pf_out_names;
-            active_in_tensors = &h->stateless_pf_in_tensors;
-            active_out_tensors = &h->stateless_pf_out_tensors;
-        }
-    }
-    if (!matched) {
-        return set_handle_error(
-            h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run_v3(" + h->subgraph_id + "): " + match_err);
+    if (plan_idx > 0u) {
+        auto& alt = *h->stateless_alts[plan_idx - 1u];
+        active_plan = &alt.plan;
+        active_session = alt.session;
+        active_last_perf_ptr = alt.last_perf_hint;
+        active_in_bufs = &alt.in_bufs;
+        active_out_bufs = &alt.out_bufs;
+        active_in_names = &alt.in_names;
+        active_out_names = &alt.out_names;
+        active_in_tensors = &alt.in_tensors;
+        active_out_tensors = &alt.out_tensors;
     }
 
     const size_t n_slots_in = active_plan->inputs.size();
@@ -1402,10 +1383,7 @@ int32_t run_stateless(
     }
 
     try {
-        uint32_t& active_last_perf =
-            (active_session == h->lm_pf16_session.get())
-                ? h->pf16_last_perf_hint
-                : h->session_last_perf_hint;
+        uint32_t& active_last_perf = *active_last_perf_ptr;
         const Ort::RunOptions& run_opts =
             select_run_opts(h, active_last_perf, params->perf_hint);
 
@@ -2560,14 +2538,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 }
             }
             try_init_htp_shared(*h->session, htp_shared_enabled, &bank->shared_mem_info, &bank->shared_alloc);
-            size_t kv_new_tmp = 0u, kv_new_cap = 0u;
+            size_t kv_new_tmp = 0u, kv_new_cap = 0u, gdn_cap = 0u;
             if (!checked_mul_size(bank->spec.kv_heads, max_n, &kv_new_tmp) ||
-                !checked_mul_size(kv_new_tmp, bank->spec.head_dim, &kv_new_cap)) {
-                set_global_error("voice_accel_open_v3(" + sg + "): recurrent kv_new size overflow");
+                !checked_mul_size(kv_new_tmp, bank->spec.head_dim, &kv_new_cap) ||
+                !checked_mul_size(bank->spec.gdn_rows, bank->spec.gdn_cols, &gdn_cap)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): recurrent buffer size overflow");
                 return VOICE_ACCEL_ERR_INVALID;
             }
             bank->k_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
             bank->v_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
+            bank->gdn_stage_buf.assign_zero(bank->shared_alloc, gdn_cap);
             if (max_tap > 0u) {
                 bank->tap_out_buf.assign_zero(bank->shared_alloc, max_tap);
             }
@@ -2626,7 +2606,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             h->static_batch = 1u;
         } else {
             h->b4.reset();
-            h->aux_session.reset();
+            if (!aux_is_v8) h->aux_session.reset();
 
             std::string plan_err;
             if (!voice_qnn::build_stateless_plan(
@@ -2684,30 +2664,42 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             size_t max_in_slots = h->stateless_plan.inputs.size();
             size_t max_out_slots = h->stateless_plan.outputs.size();
 
-            // Optionally bind weight-shared `.pf16.ctx.onnx` sibling for stateless multi-shape models
-            // (e.g. multi-shape graphs with chunked prefill).
-            if (h->lm_pf16_session != nullptr) {
+            // Bind optional weight-shared sibling plans (`.pf16.ctx.onnx`, `.v8.ctx.onnx`).
+            auto try_bind_stateless_alt = [&](Ort::Session* sess, uint32_t* perf_ptr, const char* label) -> bool {
+                if (!sess) return false;
                 try {
-                    std::vector<voice_qnn::TensorDesc> pf_in_descs;
-                    std::vector<voice_qnn::TensorDesc> pf_out_descs;
-                    reflect_session_io(*h->lm_pf16_session, &pf_in_descs, &pf_out_descs);
-                    std::string pf_err;
-                    if (voice_qnn::build_stateless_plan(
-                            pf_in_descs, pf_out_descs, kMaxBatch, &h->stateless_pf_plan, &pf_err)) {
-                        setup_stateless_buffers(
-                            h->stateless_pf_plan,
-                            h->stateless_pf_in_bufs, h->stateless_pf_in_names, h->stateless_pf_in_tensors,
-                            h->stateless_pf_out_bufs, h->stateless_pf_out_names, h->stateless_pf_out_tensors);
-                        h->has_stateless_pf = true;
-                        max_in_slots = std::max(max_in_slots, h->stateless_pf_plan.inputs.size());
-                        max_out_slots = std::max(max_out_slots, h->stateless_pf_plan.outputs.size());
-                    } else {
-                        VOICE_QNN_LOGW("%s: ignoring incompatible stateless pf sibling (%s)", sg.c_str(), pf_err.c_str());
-                        clear_lm_pf16_state(h.get());
+                    std::vector<voice_qnn::TensorDesc> alt_in_descs, alt_out_descs;
+                    reflect_session_io(*sess, &alt_in_descs, &alt_out_descs);
+                    auto alt = std::make_unique<QnnPluginHandle::StatelessAlt>();
+                    std::string alt_err;
+                    if (!voice_qnn::build_stateless_plan(alt_in_descs, alt_out_descs, kMaxBatch, &alt->plan, &alt_err)) {
+                        VOICE_QNN_LOGW("%s: ignoring incompatible stateless %s sibling (%s)", sg.c_str(), label, alt_err.c_str());
+                        return false;
                     }
+                    alt->session = sess;
+                    alt->last_perf_hint = perf_ptr;
+                    setup_stateless_buffers(alt->plan, alt->in_bufs, alt->in_names, alt->in_tensors,
+                                            alt->out_bufs, alt->out_names, alt->out_tensors);
+                    max_in_slots = std::max(max_in_slots, alt->plan.inputs.size());
+                    max_out_slots = std::max(max_out_slots, alt->plan.outputs.size());
+                    h->stateless_alts.push_back(std::move(alt));
+                    return true;
                 } catch (...) {
-                    clear_lm_pf16_state(h.get());
+                    return false;
                 }
+            };
+            if (h->lm_pf16_session != nullptr &&
+                !try_bind_stateless_alt(h->lm_pf16_session.get(), &h->pf16_last_perf_hint, "pf16")) {
+                clear_lm_pf16_state(h.get());
+            }
+            if (h->aux_session != nullptr &&
+                !try_bind_stateless_alt(h->aux_session.get(), &h->aux_last_perf_hint, "v8")) {
+                h->aux_session.reset();
+            }
+            h->stateless_plan_ptrs.reserve(1u + h->stateless_alts.size());
+            h->stateless_plan_ptrs.push_back(&h->stateless_plan);
+            for (const auto& alt : h->stateless_alts) {
+                h->stateless_plan_ptrs.push_back(&alt->plan);
             }
             h->scratch_in_map.resize(max_in_slots);
             h->scratch_in_copy.resize(max_in_slots);

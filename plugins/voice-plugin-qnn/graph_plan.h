@@ -224,7 +224,7 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
     }
     size_t total = 1u;
     for (int64_t d : shape) {
-        if (d <= 0) {
+        if (d <= 0 || static_cast<uint64_t>(d) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
         const size_t du = static_cast<size_t>(d);
@@ -234,6 +234,116 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
         total *= du;
     }
     *out_numel = total;
+    return true;
+}
+
+inline bool checked_shape_bytes(
+    const std::vector<int64_t>& shape,
+    size_t                      elem_bytes,
+    size_t*                     out_bytes
+) {
+    size_t numel = 0u;
+    if (out_bytes == nullptr || elem_bytes == 0u || !checked_shape_numel(shape, &numel) ||
+        numel > std::numeric_limits<size_t>::max() / elem_bytes) {
+        return false;
+    }
+    *out_bytes = numel * elem_bytes;
+    return true;
+}
+
+inline constexpr bool is_f16_finite_bits(uint16_t h) noexcept {
+    return (h & 0x7C00u) != 0x7C00u;
+}
+
+inline bool all_f16_finite(const uint16_t* data, size_t count) noexcept {
+    if (count > 0u && data == nullptr) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!is_f16_finite_bits(data[i])) return false;
+    }
+    return true;
+}
+
+inline uint16_t f32_to_f16_bits(float value) noexcept {
+    uint32_t x = 0u; std::memcpy(&x, &value, sizeof(x));
+    const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t rb = 1u << (shift - 1), rem = mant & ((1u << shift) - 1u);
+        uint32_t hm = mant >> shift;
+        if (rem > rb || (rem == rb && (hm & 1u) != 0u)) ++hm;
+        return static_cast<uint16_t>(sign | hm);
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | ((((x >> 23) & 0xFFu) == 0xFFu && mant != 0u) ? 0x7E00u : 0x7C00u));
+    }
+    uint32_t hm = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u) != 0u)) {
+        if (++hm == 0x400u) return static_cast<uint16_t>(sign | (exp + 1 >= 31 ? 0x7C00u : (static_cast<uint32_t>(exp + 1) << 10)));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | hm);
+}
+
+inline bool convert_f32_to_f16_checked(const float* src, uint16_t* dst, size_t n) noexcept {
+    if (n > 0u && (src == nullptr || dst == nullptr)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t h = f32_to_f16_bits(src[i]);
+        if (!is_f16_finite_bits(h)) return false;
+        dst[i] = h;
+    }
+    return true;
+}
+
+inline bool validate_recurrent_outputs_finite(
+    const uint16_t* gdn_out,   size_t gdn_elems,
+    const uint16_t* k_new,     const uint16_t* v_new, size_t kv_new_elems,
+    const uint16_t* tap_out,   size_t tap_elems,
+    const uint16_t* trace_out, size_t trace_elems
+) noexcept {
+    return all_f16_finite(gdn_out, gdn_elems) &&
+           all_f16_finite(k_new, kv_new_elems) &&
+           all_f16_finite(v_new, kv_new_elems) &&
+           (tap_elems == 0u || all_f16_finite(tap_out, tap_elems)) &&
+           (trace_elems == 0u || all_f16_finite(trace_out, trace_elems));
+}
+
+inline bool try_commit_recurrent_step(
+    int*            parity,
+    uint32_t*       valid_len,
+    uint32_t        pos,
+    uint32_t        n,
+    int             nxt,
+    const uint16_t* gdn_out,   size_t gdn_elems,
+    const uint16_t* k_new,     const uint16_t* v_new, size_t kv_new_elems,
+    const uint16_t* tap_out,   size_t tap_elems,
+    const uint16_t* trace_out, size_t trace_elems
+) noexcept {
+    if (!parity || !valid_len ||
+        !validate_recurrent_outputs_finite(
+            gdn_out, gdn_elems, k_new, v_new, kv_new_elems, tap_out, tap_elems, trace_out, trace_elems)) {
+        return false;
+    }
+    *parity = nxt;
+    *valid_len = pos + n;
+    return true;
+}
+
+inline bool try_commit_kv_pair_append_step(
+    uint32_t*       valid_len,
+    uint32_t        pos,
+    uint32_t        n_a,
+    const uint16_t* k_new,
+    const uint16_t* v_new,
+    size_t          kv_new_elems
+) noexcept {
+    if (!valid_len || !all_f16_finite(k_new, kv_new_elems) || !all_f16_finite(v_new, kv_new_elems)) {
+        return false;
+    }
+    *valid_len = pos + n_a;
     return true;
 }
 
@@ -319,18 +429,18 @@ inline bool infer_recurrent_spec(
     const int64_t cap = k_in->shape[1];
     const int64_t hd = k_in->shape[2];
     if (n <= 0 || H <= 0 || C <= 0 || gr <= 0 || gc <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 ||
-        static_cast<uint64_t>(cap) > static_cast<uint64_t>(kRecurrentSeqPosMask) ||
+        n > cap || static_cast<uint64_t>(cap) > static_cast<uint64_t>(kRecurrentSeqPosMask) ||
         c_in->shape[0] != n || k_new->shape[0] != kv_h || k_new->shape[1] != n || k_new->shape[2] != hd) {
         if (err_out) *err_out = "recurrent graph dimension mismatch";
         return false;
     }
-    size_t numel_check = 0u;
-    if (!checked_shape_numel(h_in->shape, &numel_check) ||
-        !checked_shape_numel(c_in->shape, &numel_check) ||
-        !checked_shape_numel(g_in->shape, &numel_check) ||
-        !checked_shape_numel(k_in->shape, &numel_check) ||
-        !checked_shape_numel(k_new->shape, &numel_check)) {
-        if (err_out) *err_out = "recurrent graph tensor numel overflow";
+    size_t bytes_check = 0u;
+    if (!checked_shape_bytes(h_in->shape, sizeof(float), &bytes_check) ||
+        !checked_shape_bytes(c_in->shape, sizeof(float), &bytes_check) ||
+        !checked_shape_bytes(g_in->shape, sizeof(uint16_t), &bytes_check) ||
+        !checked_shape_bytes(k_in->shape, sizeof(uint16_t), &bytes_check) ||
+        !checked_shape_bytes(k_new->shape, sizeof(uint16_t), &bytes_check)) {
+        if (err_out) *err_out = "recurrent graph tensor size overflow";
         return false;
     }
     RecurrentSpec spec{
@@ -351,14 +461,14 @@ inline bool infer_recurrent_spec(
         else if (t.name == "v_new") { if (!mark(&s_v)) return false; }
         else if (t.name == "tap_out") {
             if (!mark(&spec.has_tap_out) || !t.is_tensor || !t.is_float16 || t.shape.size() != 2u ||
-                t.shape[0] != n || t.shape[1] <= 0 || !checked_shape_numel(t.shape, &numel_check)) {
+                t.shape[0] != n || t.shape[1] <= 0 || !checked_shape_bytes(t.shape, sizeof(uint16_t), &bytes_check)) {
                 if (err_out) *err_out = "recurrent graph invalid optional output 'tap_out'";
                 return false;
             }
             spec.tap_cols = static_cast<size_t>(t.shape[1]);
         } else if (t.name == "gdn_trace") {
             if (!mark(&spec.has_gdn_trace) || !t.is_tensor || !t.is_float16 || t.shape.size() != 2u ||
-                t.shape[0] <= 0 || t.shape[1] <= 0 || !checked_shape_numel(t.shape, &numel_check)) {
+                t.shape[0] <= 0 || t.shape[1] <= 0 || !checked_shape_bytes(t.shape, sizeof(uint16_t), &bytes_check)) {
                 if (err_out) *err_out = "recurrent graph invalid optional output 'gdn_trace'";
                 return false;
             }
@@ -403,12 +513,13 @@ inline bool infer_kv_pair_spec(
     }
     const int64_t n = h_in->shape[0], H = h_in->shape[1], C = c_in->shape[1];
     const int64_t L = k_in->shape[0], kv_h = k_in->shape[1], cap = k_in->shape[2], hd = k_in->shape[3];
-    size_t numel_check = 0u;
-    if (n <= 0 || H <= 0 || C <= 0 || L <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 ||
+    size_t bytes_check = 0u;
+    if (n <= 0 || H <= 0 || C <= 0 || L <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 || n > cap ||
         static_cast<uint64_t>(cap) > static_cast<uint64_t>(kRecurrentSeqPosMask) || c_in->shape[0] != n ||
-        !checked_shape_numel(h_in->shape, &numel_check) || !checked_shape_numel(c_in->shape, &numel_check) ||
-        !checked_shape_numel(k_in->shape, &numel_check)) {
-        if (err_out) *err_out = "kv_pair graph dimension or numel error";
+        !checked_shape_bytes(h_in->shape, sizeof(float), &bytes_check) ||
+        !checked_shape_bytes(c_in->shape, sizeof(float), &bytes_check) ||
+        !checked_shape_bytes(k_in->shape, sizeof(uint16_t), &bytes_check)) {
+        if (err_out) *err_out = "kv_pair graph dimension or size error";
         return false;
     }
     *out_spec = {static_cast<size_t>(n), static_cast<size_t>(H), static_cast<size_t>(C),
@@ -446,15 +557,17 @@ inline bool infer_kv_pair_append_spec(
         return false;
     }
     const int64_t n_a = taps_in->shape[0], d_t = taps_in->shape[1];
-    size_t numel_check = 0u;
-    if (n_a <= 0 || d_t <= 0 || static_cast<size_t>(n_a) > primary.max_seq ||
+    size_t bytes_check = 0u;
+    if (primary.layers == 0u || primary.kv_heads == 0u || primary.head_dim == 0u || primary.max_seq == 0u ||
+        n_a <= 0 || d_t <= 0 || static_cast<size_t>(n_a) > primary.max_seq ||
         rope_in->shape[0] != n_a || static_cast<size_t>(rope_in->shape[1]) != primary.head_dim ||
         k_new->shape[0] != static_cast<int64_t>(primary.layers) ||
         k_new->shape[1] != static_cast<int64_t>(primary.kv_heads) ||
         k_new->shape[2] != n_a || k_new->shape[3] != static_cast<int64_t>(primary.head_dim) ||
-        !checked_shape_numel(taps_in->shape, &numel_check) || !checked_shape_numel(rope_in->shape, &numel_check) ||
-        !checked_shape_numel(k_new->shape, &numel_check)) {
-        if (err_out) *err_out = "kv_pair append graph dimension or numel error";
+        !checked_shape_bytes(taps_in->shape, sizeof(uint16_t), &bytes_check) ||
+        !checked_shape_bytes(rope_in->shape, sizeof(float), &bytes_check) ||
+        !checked_shape_bytes(k_new->shape, sizeof(uint16_t), &bytes_check)) {
+        if (err_out) *err_out = "kv_pair append graph dimension or size error";
         return false;
     }
     *out_spec = {static_cast<size_t>(n_a), static_cast<size_t>(d_t),
@@ -464,6 +577,7 @@ inline bool infer_kv_pair_append_spec(
 
 inline bool recurrent_sibling_compatible(const RecurrentSpec& primary, const RecurrentSpec& pf) {
     return pf.seq_len > 1u &&
+           pf.seq_len <= primary.max_seq &&
            pf.seq_len != primary.seq_len &&
            pf.hidden_dim == primary.hidden_dim &&
            pf.ctrl_dim == primary.ctrl_dim &&
@@ -754,6 +868,37 @@ inline bool match_stateless_call(
     return graph_plan_detail::match_stateless_side(
         plan.outputs, plan.static_batch, batch_size, out_descs, n_out, "output",
         out_slot_map, out_copy_elems, &agreed_lanes, err_out);
+}
+
+// Select the first matching stateless plan (0 = primary, 1.. = alternates) without allocation.
+inline size_t select_stateless_plan_index(
+    const StatelessPlan* const* plans,
+    size_t                      n_plans,
+    uint32_t                    batch_size,
+    const VoiceTensorIn*        in_descs,
+    uint32_t                    n_in,
+    const VoiceTensorOut*       out_descs,
+    uint32_t                    n_out,
+    uint32_t*                   in_slot_map,
+    uint32_t*                   out_slot_map,
+    size_t*                     in_copy_elems,
+    size_t*                     out_copy_elems,
+    std::string*                primary_err_out
+) {
+    for (size_t i = 0u; i < n_plans; ++i) {
+        if (!plans[i] || batch_size > plans[i]->static_batch) continue;
+        std::string alt_err;
+        if (match_stateless_call(
+                *plans[i], batch_size, in_descs, n_in, out_descs, n_out,
+                in_slot_map, out_slot_map, in_copy_elems, out_copy_elems,
+                i == 0u ? primary_err_out : &alt_err)) {
+            return i;
+        }
+    }
+    if (primary_err_out && primary_err_out->empty()) {
+        *primary_err_out = "no stateless plan matched call descriptors";
+    }
+    return n_plans;
 }
 
 inline bool infer_kv_spec(
