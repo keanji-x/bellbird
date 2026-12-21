@@ -1,7 +1,7 @@
 //! End-to-end staged ACE Music Flash pipeline (TextEnc -> LM -> Multi-Window DiT -> Streaming iSTFT).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -269,8 +269,8 @@ impl AceMusicPipeline {
                         let _ = pcm_tx.send(Err(TtsError::Cancelled));
                         break;
                     }
-                    let td = wall_ms();
                     let mut send_aborted = false;
+                    let mut send_wait_ms = 0.0f64;
                     let mut on_chunk = |chunk: &[f32]| {
                         if send_aborted { return; }
                         let slice = if remaining_skip >= chunk.len() {
@@ -283,10 +283,15 @@ impl AceMusicPipeline {
                         } else {
                             chunk
                         };
-                        if !slice.is_empty() && pcm_tx.send(Ok(slice.to_vec())).is_err() {
-                            send_aborted = true;
+                        if !slice.is_empty() {
+                            let ts = wall_ms();
+                            if pcm_tx.send(Ok(slice.to_vec())).is_err() {
+                                send_aborted = true;
+                            }
+                            send_wait_ms += wall_ms() - ts;
                         }
                     };
+                    let td = wall_ms();
                     let res = stream_dec.push_finalized_latents(
                         &finalized,
                         is_final,
@@ -294,7 +299,8 @@ impl AceMusicPipeline {
                         &worker_cancel,
                         &mut on_chunk,
                     );
-                    worker_decode_ms += wall_ms() - td;
+                    // R2 P2-3: Exclude channel backpressure wait from GPU compute decode_ms.
+                    worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
                     if let Err(err) = res {
                         let _ = pcm_tx.send(Err(err));
                         break;
@@ -308,24 +314,25 @@ impl AceMusicPipeline {
 
             let mut lat_tx_opt = Some(lat_tx);
             let mut pcm_rx_opt = Some(pcm_rx);
-            let mut emitted_samples = 0usize;
+            let emitted_cell = Cell::new(0usize);
 
             let emit_item = |item: Result<Vec<f32>, TtsError>,
-                             emitted: &mut usize,
+                             emitted: &Cell<usize>,
                              on_prog: &mut dyn FnMut(MusicProgress),
                              on_pcm: &mut dyn FnMut(&[f32])|
              -> Result<(), TtsError> {
                 let chunk = item?;
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
                 on_pcm(&chunk);
-                *emitted += chunk.len();
+                let next_emitted = emitted.get() + chunk.len();
+                emitted.set(next_emitted);
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: *emitted, total: target_samples });
+                on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: next_emitted, total: target_samples });
                 Ok(())
             };
 
             let drain_ready = |rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
-                               emitted: &mut usize,
+                               emitted: &Cell<usize>,
                                on_prog: &mut dyn FnMut(MusicProgress),
                                on_pcm: &mut dyn FnMut(&[f32])|
              -> Result<(), TtsError> {
@@ -348,13 +355,13 @@ impl AceMusicPipeline {
                     let mut pending = Some((finalized.to_vec(), is_final));
                     while let Some(msg) = pending.take() {
                         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                        drain_ready(rx, &mut emitted_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
                         match tx.try_send(msg) {
                             Ok(()) => break,
                             Err(mpsc::TrySendError::Full(returned)) => {
                                 pending = Some(returned);
                                 match rx.recv_timeout(Duration::from_millis(2)) {
-                                    Ok(item) => emit_item(item, &mut emitted_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?,
+                                    Ok(item) => emit_item(item, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?,
                                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                                         return Err(if cancel.is_cancelled() {
@@ -366,7 +373,7 @@ impl AceMusicPipeline {
                                 }
                             }
                             Err(mpsc::TrySendError::Disconnected(_)) => {
-                                drain_ready(rx, &mut emitted_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                                drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
                                 return Err(if cancel.is_cancelled() {
                                     TtsError::Cancelled
                                 } else {
@@ -375,12 +382,18 @@ impl AceMusicPipeline {
                             }
                         }
                     }
-                    drain_ready(rx, &mut emitted_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                    drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
                     Ok(())
                 };
-                flow::render_multi_window_latents_streaming(
+                let mut flow_step = || -> Result<(), TtsError> {
+                    if let Some(rx) = pcm_rx_opt.as_ref() {
+                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                    }
+                    Ok(())
+                };
+                flow::render_multi_window_latents_streaming_with_step(
                     m, &self.assets, &cfg, &prompt_proj, &lyrics_proj, &music_tokens,
-                    req.seed, effective_ref, Some(&mut flow_prog), &mut on_win, cancel,
+                    req.seed, effective_ref, Some(&mut flow_prog), Some(&mut flow_step), &mut on_win, cancel,
                 )
             });
 
@@ -401,7 +414,7 @@ impl AceMusicPipeline {
             let mut drain_err: Option<TtsError> = None;
             if let Some(rx) = pcm_rx_opt.as_ref() {
                 while let Ok(item) = rx.recv() {
-                    if let Err(err) = emit_item(item, &mut emitted_samples, &mut *on_progress, &mut *on_pcm_chunk) {
+                    if let Err(err) = emit_item(item, &emitted_cell, &mut *on_progress, &mut *on_pcm_chunk) {
                         drain_err = Some(err);
                         break;
                     }
@@ -418,6 +431,7 @@ impl AceMusicPipeline {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
+            let emitted_samples = emitted_cell.get();
             if emitted_samples != target_samples {
                 return Err(invalid(format!(
                     "decoded sample count mismatch: emitted {emitted_samples} != expected {target_samples}"

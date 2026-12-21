@@ -86,6 +86,7 @@ class ModelSelectionPage extends StatefulWidget {
 class _ModelSelectionPageState extends State<ModelSelectionPage> {
   // Isolate-wide monotonic request ID so recreated page instances never collide.
   static int _nextDownloadRequestId = 1;
+  static int _nextImportSessionSeq = 1;
   static const int _maxTrackedDownloadIds = 64;
   static final Set<int> _notifiedReadyRequestIds = <int>{};
   static final Set<int> _abortedRequestIds = <int>{};
@@ -127,8 +128,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   bool _importing = false;
   ModelDownloadStage? _importStage;
   double? _importProgress;
-  int? _activeImportSessionId;
-  int _lastCompletedImportSessionId = 0;
+  String? _activeImportSessionId;
   bool _downloading = false;
   bool _ownsActiveDownloadFuture = false;
   bool _cancelling = false;
@@ -376,14 +376,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     if (event.isLocalImport) {
       if (!_importing) return;
       final sid = event.sessionId;
-      if (sid != null) {
-        if (sid <= _lastCompletedImportSessionId) return;
-        if (_activeImportSessionId == null) {
-          _activeImportSessionId = sid;
-        } else if (_activeImportSessionId != sid) {
-          return;
-        }
-      }
+      if (sid == null || sid != _activeImportSessionId) return;
       if (event.stage != ModelDownloadStage.verifying &&
           event.stage != ModelDownloadStage.installing &&
           event.stage != ModelDownloadStage.extracting) {
@@ -410,11 +403,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
 
     if (!_downloading) {
-      if (_importing) {
-        // Active local import owns the progress footer; never let an online
-        // download snapshot hijack or hide local import progress.
-        return;
-      }
       if (event.isTerminal) {
         // Record terminal seq so an older getActiveModelDownload() response cannot resurrect it.
         if (seq != null) _lastSeenDownloadSeq = seq;
@@ -1106,14 +1094,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   Future<void> _importFromFolder() async {
     final onModelReady = widget.onModelReady;
+    final sessionId = 'imp_${_nextImportSessionSeq++}';
     setState(() {
       _importing = true;
       _importStage = null;
       _importProgress = null;
-      _activeImportSessionId = null;
+      _activeImportSessionId = sessionId;
     });
     try {
-      final res = await widget.bridge.importModelFolder();
+      final res = await widget.bridge.importModelFolder(sessionId: sessionId);
       if (res.ok && res.initialized) {
         await onModelReady?.call();
       }
@@ -1137,10 +1126,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       if (res.code == 'CANCELLED') return;
       _showSnack(s.modelErrorMessage(res.code, isImport: true));
     } finally {
-      final finishedSid = _activeImportSessionId;
-      if (finishedSid != null && finishedSid > _lastCompletedImportSessionId) {
-        _lastCompletedImportSessionId = finishedSid;
-      }
       if (mounted) {
         setState(() {
           _importing = false;
@@ -2552,11 +2537,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (_importing && _importStage != null)
+            _buildImportProgressStrip(s, pal, hairline),
           if (_downloading)
             _buildDownloadProgressFooter(s, pal, hairline)
           else if (showPrimaryCta) ...[
-            if (_importing && _importStage != null)
-              _buildImportProgressStrip(s, pal, hairline),
             if (versionUnknown) ...[
               Text(
                 s.modelVersionUnknownNotice,
@@ -2630,8 +2615,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ),
             ),
           ] else ...[
-            if (_importing && _importStage != null)
-              _buildImportProgressStrip(s, pal, hairline),
             Divider(height: 1, thickness: 0.8, color: hairline),
             TextButton(
               key: const Key('model_manage_import_btn'),

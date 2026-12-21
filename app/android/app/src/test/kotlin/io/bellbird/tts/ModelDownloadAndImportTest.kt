@@ -1787,14 +1787,14 @@ class ModelDownloadAndImportTest {
     @Test
     fun buildLocalImportProgressEventIsSanitizedAndIsolatedFromDownloadTracker() {
         val event = LocalModelImporter.buildLocalImportProgressEvent(
-            sessionId = 7L,
+            sessionId = "imp_7",
             stage = "verifying",
             progress = 0.42,
             currentFileIndex = 1,
             totalFiles = 2,
         )
         assertEquals("local_import", event["source"])
-        assertEquals(7L, event["sessionId"])
+        assertEquals("imp_7", event["sessionId"])
         assertEquals("verifying", event["state"])
         assertEquals(0.42, event["progress"] as Double, 1e-9)
         assertEquals(1, event["currentFileIndex"])
@@ -1803,6 +1803,14 @@ class ModelDownloadAndImportTest {
         assertFalse(event.containsKey("fileName"))
         assertFalse(event.containsKey("path"))
         assertFalse(event.containsKey("downloadedBytes"))
+
+        // Safe sessionId validation rejects traversal / spaces / oversized strings.
+        assertTrue(LocalModelImporter.isSafeSessionId("imp_1"))
+        assertTrue(LocalModelImporter.isSafeSessionId("abc-123_XYZ"))
+        assertFalse(LocalModelImporter.isSafeSessionId(""))
+        assertFalse(LocalModelImporter.isSafeSessionId("../bad"))
+        assertFalse(LocalModelImporter.isSafeSessionId("has space"))
+        assertFalse(LocalModelImporter.isSafeSessionId("a".repeat(65)))
 
         // ActiveDownloadTracker snapshot stays completely untouched by local import events.
         val tracker = ActiveDownloadTracker()

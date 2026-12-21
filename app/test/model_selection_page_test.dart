@@ -3561,13 +3561,15 @@ void main() {
 
         await tester.tap(find.byKey(const Key('model_manage_import_btn')));
         await tester.pump();
+        final activeSid = bridge.lastImportSessionId;
+        expect(activeSid, isNotNull);
 
         bridge.downloadProgressController.add(
-          const ModelDownloadProgress(
+          ModelDownloadProgress(
             state: 'verifying',
             progress: 0.25,
             source: 'local_import',
-            sessionId: 10,
+            sessionId: activeSid,
             currentFileIndex: 1,
             totalFiles: 1,
           ),
@@ -3578,7 +3580,7 @@ void main() {
         expect(find.text('25%'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
-        // Online download event with non-local source MUST NOT hijack active import UI.
+        // Online download event with non-local source MUST NOT hide active import strip.
         bridge.downloadProgressController.add(
           const ModelDownloadProgress(
             state: 'downloading',
@@ -3588,19 +3590,61 @@ void main() {
             progress: 0.10,
             source: 'download',
             requestId: 99,
+            seq: 10,
           ),
         );
         await tester.pump();
         expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
         expect(find.text('25%'), findsOneWidget);
 
-        // Event from a different local import session MUST be ignored.
+        // R2 P1-1: Online download terminal event arriving during local import MUST
+        // still be processed so a stale snapshot (seq <= 11) cannot reactivate it later.
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'cancelled',
+            fileName: 'other.bbpack',
+            downloadedBytes: 10,
+            totalBytes: 100,
+            progress: 0.10,
+            source: 'download',
+            requestId: 99,
+            seq: 11,
+            code: 'CANCELLED',
+          ),
+        );
+        await tester.pump();
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'downloading',
+            fileName: 'other.bbpack',
+            downloadedBytes: 5,
+            totalBytes: 100,
+            progress: 0.05,
+            source: 'download',
+            requestId: 99,
+            seq: 10,
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('model_download_progress')), findsNothing);
+        expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+
+        // R2 P2-1: Event from a different or null local import session MUST be ignored.
         bridge.downloadProgressController.add(
           const ModelDownloadProgress(
             state: 'installing',
             progress: 0.99,
             source: 'local_import',
-            sessionId: 11,
+            sessionId: 'imp_other',
+            currentFileIndex: 1,
+            totalFiles: 1,
+          ),
+        );
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'installing',
+            progress: 0.88,
+            source: 'local_import',
             currentFileIndex: 1,
             totalFiles: 1,
           ),
@@ -3609,15 +3653,16 @@ void main() {
         expect(find.text('25%'), findsOneWidget);
 
         bridge.downloadProgressController.add(
-          const ModelDownloadProgress(
+          ModelDownloadProgress(
             state: 'installing',
             progress: 0.75,
             source: 'local_import',
-            sessionId: 10,
+            sessionId: activeSid,
             currentFileIndex: 1,
             totalFiles: 1,
           ),
         );
+        await tester.pump();
         await tester.pump();
         expect(find.text(strings.modelImportInstallingLabel), findsOneWidget);
         expect(find.text('75%'), findsOneWidget);
@@ -3664,7 +3709,7 @@ void main() {
           state: 'verifying',
           progress: 0.50,
           source: 'local_import',
-          sessionId: 50,
+          sessionId: 'imp_50',
           currentFileIndex: 1,
           totalFiles: 1,
         ),
@@ -3681,7 +3726,11 @@ class _CompleterImportBridge extends FakeVoicePlatformBridge {
   final Completer<ModelImportResult> _completer;
 
   @override
-  Future<ModelImportResult> importModelFolder() => _completer.future;
+  Future<ModelImportResult> importModelFolder({String? sessionId}) {
+    importModelFolderCalls++;
+    lastImportSessionId = sessionId;
+    return _completer.future;
+  }
 }
 
 class _CancelCountingBridge extends FakeVoicePlatformBridge {

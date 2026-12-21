@@ -25,7 +25,7 @@ class _DelayedImportBridge extends FakeVoicePlatformBridge {
       Completer<ModelImportResult>();
 
   @override
-  Future<ModelImportResult> importModelFolder() {
+  Future<ModelImportResult> importModelFolder({String? sessionId}) {
     importModelFolderCalls++;
     return importCompleter.future;
   }

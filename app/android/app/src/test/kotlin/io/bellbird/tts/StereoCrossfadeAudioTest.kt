@@ -733,7 +733,7 @@ class StereoCrossfadeAudioTest {
         val seg = StreamingMusicSegment("f1", "lofi", 1L, 5_000L)
         pauseSignal.pause()
 
-        abortPlaybackFailureState(
+        val errorGen = abortPlaybackFailureState(
             activeToken = activeToken,
             prebufferToken = prebufToken,
             streamingSeg = seg,
@@ -743,7 +743,82 @@ class StereoCrossfadeAudioTest {
         assertEquals(listOf("activeCancel:11", "prebufCancel:22"), events)
         assertTrue(seg.isCancelled())
         assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen))
-        assertTrue(guard.isPlaybackCurrent(pg))
+        assertFalse(guard.isPlaybackCurrent(pg))
+        assertTrue(guard.isPlaybackCurrent(errorGen))
         assertFalse(pauseSignal.paused)
+        assertFalse(canAcceptPrebuffer(destroyed = false, state = "error"))
+        assertFalse(canAcceptPrebuffer(destroyed = false, state = "idle"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "playing"))
+    }
+
+    @Test
+    fun r2RegressionPausedPlayLoopWakesOnPostChunkErrorAndStaleCrossfadeIsNoOp() {
+        // R2 P1-2: Chunk #1 plays -> user pauses -> producer throws error ->
+        // paused playLoop wakes immediately and exits with terminal error (no hang).
+        val seg = StreamingMusicSegment("p1_2", "lofi", 1L, 5_000L)
+        val pauseSignal = PauseCrossfadeSignal()
+        val guard = MusicGenerationGuard()
+        val myGen = guard.nextPlayback()
+        val activeToken = NativeCancelTokenSlot({}, {})
+        val prebufToken = NativeCancelTokenSlot({}, {})
+        val wroteFirst = java.util.concurrent.CountDownLatch(1)
+        val loopExited = java.util.concurrent.CountDownLatch(1)
+        var terminalState = "playing"
+
+        val consumer = Thread {
+            runStreamingSegmentLoop(
+                seg = seg,
+                stepBytes = 3_840,
+                crossfadeBytes = 0,
+                isCurrent = { guard.isPlaybackCurrent(myGen) },
+                awaitIfPaused = {
+                    pauseSignal.awaitIfPaused {
+                        !guard.isPlaybackCurrent(myGen) || seg.isError() || seg.isCancelled()
+                    }
+                },
+                consumeCrossfade = { pauseSignal.consumeCrossfade() },
+                takeBufferedNext = { null },
+                writeChunk = { _, _, len -> wroteFirst.countDown(); len },
+                onProgress = { _, _ -> },
+            )
+            loopExited.countDown()
+        }
+        consumer.start()
+        seg.append(constantStereoPcm(1_000, 300, -300))
+        assertTrue(wroteFirst.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        pauseSignal.pause()
+        terminalState = "paused"
+
+        runForegroundProducer(
+            seg = seg,
+            isCurrent = { guard.isPlaybackCurrent(myGen) },
+            produce = { throw IllegalStateException("npu exploded post-chunk-1") },
+            onEof = { throw AssertionError("unexpected eof") },
+            onError = {
+                terminalState = "error"
+                abortPlaybackFailureState(activeToken, prebufToken, seg, guard, pauseSignal)
+            },
+        )
+        assertTrue("paused playLoop must wake promptly on producer error", loopExited.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("error", terminalState)
+        assertFalse(guard.isPlaybackCurrent(myGen))
+        assertFalse(pauseSignal.paused)
+
+        // R2 P1-3: Stale crossfade callback after stop / new track / destroy / pause is a strict no-op.
+        assertTrue(canTransitionCrossfadeToPlaying(true, true, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(false, true, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, false, false, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, true, false, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, false, true, "playing"))
+        assertFalse(canTransitionCrossfadeToPlaying(true, true, false, false, "paused"))
+
+        // R2 P1-4: AudioTrack.write throwing an exception converts cleanly to -1 and records error.
+        var recordedErr: String? = null
+        val ret = writeAudioSafely(
+            writeBlock = { throw IllegalStateException("track dead") },
+            onException = { recordedErr = it },
+        )
+        assertEquals(-1, ret)
+        assertEquals("AUDIO_WRITE_EXCEPTION:IllegalStateException", recordedErr)
     }
 }

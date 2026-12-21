@@ -291,7 +291,7 @@ class ModelDownloadProgress {
   final bool? initialized;
   final bool? requiresRestart;
   final String source;
-  final int? sessionId;
+  final String? sessionId;
   final int? currentFileIndex;
   final int? totalFiles;
 
@@ -308,6 +308,7 @@ class ModelDownloadProgress {
     final rawBps = (map['bytesPerSecond'] as num?)?.toInt() ?? 0;
     final rawCode = (map['code'] as String?)?.trim();
     final rawSource = (map['source'] as String?)?.trim();
+    final rawSid = map['sessionId']?.toString().trim();
     return ModelDownloadProgress(
       state: (map['state'] as String?) ?? 'downloading',
       fileName: (map['fileName'] as String?) ?? '',
@@ -327,7 +328,7 @@ class ModelDownloadProgress {
       source: (rawSource != null && rawSource.isNotEmpty)
           ? rawSource
           : 'download',
-      sessionId: (map['sessionId'] as num?)?.toInt(),
+      sessionId: (rawSid != null && rawSid.isNotEmpty) ? rawSid : null,
       currentFileIndex: (map['currentFileIndex'] as num?)?.toInt(),
       totalFiles: (map['totalFiles'] as num?)?.toInt(),
     );
@@ -403,7 +404,7 @@ abstract class VoicePlatformBridge {
   });
   Future<ModelDownloadProgress?> getActiveModelDownload();
   Future<void> cancelModelDownload();
-  Future<ModelImportResult> importModelFolder();
+  Future<ModelImportResult> importModelFolder({String? sessionId});
   Stream<ModelDownloadProgress> get modelDownloadEvents;
   Stream<EngineInitProgress> get engineInitEvents;
   Future<bool> openExternalUrl(String url);
@@ -734,10 +735,11 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<ModelImportResult> importModelFolder() async {
+  Future<ModelImportResult> importModelFolder({String? sessionId}) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'importModelFolder',
+        sessionId == null ? null : {'sessionId': sessionId},
       );
       if (raw == null) {
         return const ModelImportResult(ok: false, code: 'NO_RESULT');

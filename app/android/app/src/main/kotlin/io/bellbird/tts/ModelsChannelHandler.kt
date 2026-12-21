@@ -88,6 +88,7 @@ internal class ModelsChannelHandler(
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingImportRef = AtomicReference<PendingReply?>(null)
+    private val pendingImportSessionIdRef = AtomicReference<String?>(null)
     private val ownedDownloadToken = AtomicReference<ModelDownloadManager.CancelToken?>(null)
 
     private fun modelsDir(): File = File(appContext.filesDir, "models")
@@ -654,13 +655,19 @@ internal class ModelsChannelHandler(
                 ownedDownloadToken.get()?.let { downloader.cancel(it) }
                 result.success(null)
             }
-            "importModelFolder" -> launchImportFolder(result)
+            "importModelFolder" -> launchImportFolder(
+                result = result,
+                requestedSessionId = call.argument<String>("sessionId"),
+            )
             else -> return false
         }
         return true
     }
 
-    private fun launchImportFolder(result: MethodChannel.Result) {
+    private fun launchImportFolder(
+        result: MethodChannel.Result,
+        requestedSessionId: String? = null,
+    ) {
         val pending = registerReply(result, cancelPayload = cancelledImportPayload(initialized = false))
         if (!pendingImportRef.compareAndSet(null, pending)) {
             completeReply(
@@ -675,6 +682,9 @@ internal class ModelsChannelHandler(
             )
             return
         }
+        val cleanSid = requestedSessionId?.trim()?.takeIf(LocalModelImporter::isSafeSessionId)
+            ?: "imp_${importSessionSeq.incrementAndGet()}"
+        pendingImportSessionIdRef.set(cleanSid)
         try {
             @Suppress("DEPRECATION")
             activity.startActivityForResult(
@@ -685,6 +695,7 @@ internal class ModelsChannelHandler(
             )
         } catch (_: Exception) {
             if (pendingImportRef.compareAndSet(pending, null)) {
+                pendingImportSessionIdRef.set(null)
                 completeReply(
                     pending,
                     mapOf(
@@ -704,6 +715,7 @@ internal class ModelsChannelHandler(
         if (pendingImportRef.get() == null) return true
         val treeUri = data?.data
         if (resultCode != Activity.RESULT_OK || treeUri == null) {
+            pendingImportSessionIdRef.set(null)
             replyPendingImportOnce(
                 mapOf(
                     "ok" to false,
@@ -715,6 +727,8 @@ internal class ModelsChannelHandler(
             )
             return true
         }
+        val sessionId = pendingImportSessionIdRef.getAndSet(null)
+            ?: "imp_${importSessionSeq.incrementAndGet()}"
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
@@ -724,7 +738,6 @@ internal class ModelsChannelHandler(
                 )
             },
         ) {
-            val sessionId = importSessionSeq.incrementAndGet()
             val outcome = LocalModelImporter.importFromTreeUri(
                 resolver = activity.contentResolver,
                 treeUri = treeUri,

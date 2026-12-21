@@ -366,8 +366,13 @@ internal object LocalModelImporter {
         }
     }
 
+    internal fun isSafeSessionId(raw: String?): Boolean {
+        if (raw.isNullOrEmpty() || raw.length > 64) return false
+        return raw.all { it.isLetterOrDigit() || it == '_' || it == '-' }
+    }
+
     internal fun buildLocalImportProgressEvent(
-        sessionId: Long,
+        sessionId: String,
         stage: String,
         progress: Double,
         currentFileIndex: Int,
