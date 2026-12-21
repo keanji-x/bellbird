@@ -55,36 +55,13 @@ class ModelSelectionPage extends StatefulWidget {
 }
 
 class _ModelSelectionPageState extends State<ModelSelectionPage> {
-  static final ModelCatalog _seedCatalog = ModelCatalog(
-    schemaVersion: 1,
-    updatedAt: 'seed',
-    models: [
-      ModelCatalogEntry(
-        id: 'voxcpm2',
-        name: 'VoxCPM2 2.0B',
-        sizeBytes: 1681376732,
-        capabilities: const [ModelCapability.tts, ModelCapability.voiceClone],
-        status: ModelCatalogStatus.available,
-        targets: const {},
-      ),
-      ModelCatalogEntry(
-        id: 'music_gen',
-        name: '音乐生成',
-        sizeBytes: 0,
-        capabilities: const [ModelCapability.musicGeneration],
-        status: ModelCatalogStatus.comingSoon,
-        targets: const {},
-      ),
-    ],
-  );
-
-  ModelCatalog _bundledCatalog = _seedCatalog;
-  ModelCatalog _catalog = _seedCatalog;
+  ModelCatalog _bundledCatalog = ModelCatalog.bundled;
+  ModelCatalog _catalog = ModelCatalog.bundled;
   final Map<_ModelSource, ModelCatalog> _remoteCatalogBySource = {};
   late DeviceModelGuideInfo _guide = widget.guide;
   List<InstalledLocalModel> _installedLocal = const [];
   Map<String, ModelBenchmarkRecord> _benchmarks = const {};
-  String _selectedModelId = 'voxcpm2';
+  String _selectedModelId = '';
   String? _selectedLocalFileName;
   _ModelSource _source = _ModelSource.cn;
   bool _sourceExplicitlyChosen = false;
@@ -253,14 +230,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     );
   }
 
-  String _benchmarkStatusLabel(ModelBenchmarkRecord? record, AppStrings s) {
-    if (record == null) return s.benchmarkNotTested;
-    final tierLabel = switch (record.tier) {
-      BenchmarkTier.smooth => s.benchmarkTierSmooth,
-      BenchmarkTier.marginal => s.benchmarkTierMarginal,
-      BenchmarkTier.slow => s.benchmarkTierSlow,
-    };
-    return 'RTF ${record.rtf.toStringAsFixed(3)} · $tierLabel';
+  String _benchmarkActionLabel(ModelBenchmarkRecord? record, AppStrings s) {
+    if (record == null) return s.benchmarkTriggerAction;
+    return 'RTF ${record.rtf.toStringAsFixed(3)}';
   }
 
   Future<void> _openBenchmark({
@@ -303,18 +275,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   Future<void> _loadBundledFallback() async {
-    try {
-      final raw = await rootBundle.loadString('assets/models.json');
-      if (!mounted) return;
-      final parsed = ModelCatalog.tryParseJson(raw);
-      if (parsed != null) {
-        _bundledCatalog = parsed;
-        if (!_remoteCatalogBySource.containsKey(_source)) {
-          _applyCatalog(parsed);
-        }
-      }
-    } on Exception {
-      // Retain compiled seed catalog if bundle read fails.
+    final parsed = await ModelCatalog.ensureBundledLoaded();
+    if (!mounted) return;
+    _bundledCatalog = parsed;
+    if (!_remoteCatalogBySource.containsKey(_source)) {
+      _applyCatalog(parsed);
     }
   }
 
@@ -336,6 +301,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final parsed = ModelCatalog.tryParseJson(raw);
     if (parsed != null) {
       _remoteCatalogBySource[targetSource] = parsed;
+      ModelCatalog.updateActive(parsed, isRemote: true);
       _applyCatalog(parsed);
     } else {
       _applyCatalog(_remoteCatalogBySource[targetSource] ?? _bundledCatalog);
@@ -1001,7 +967,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   String _entryName(ModelCatalogEntry entry, AppStrings s) {
-    if (entry.id == 'music_gen') return s.modelCapMusicGen;
+    if (entry.isComingSoonMusicPlaceholder) return s.modelCapMusicGen;
     return entry.name;
   }
 
@@ -1566,13 +1532,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           benchmarkTriggerKey: const Key('model_bench_trigger'),
           title: activeName,
           subtitle: s.modelActiveTag,
-          benchmarkStatus: _benchmarkStatusLabel(bench, s),
           sizeLabel: '',
           selected: selectedLocal == null,
           isMusic: activeIsMusic,
           pal: pal,
           onTap: null,
-          benchmarkActionLabel: s.benchmarkTriggerAction,
+          benchmarkActionLabel: _benchmarkActionLabel(bench, s),
           onBenchmarkTap: () => _openBenchmark(
             modelName: activeName,
             modelSourceKey: widget.engineStatus.modelSourceKey,
@@ -1607,9 +1572,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           deleteButtonKey: Key('delete_model_btn_${item.fileName}'),
           title: _installedDisplayName(item, s),
           subtitle: subtitle,
-          benchmarkStatus: item.compatible
-              ? _benchmarkStatusLabel(bench, s)
-              : null,
           sizeLabel: _formatSize(item.sizeBytes),
           selected: isSelected,
           incompatible: !item.compatible,
@@ -1619,7 +1581,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ? () => _selectInstalledModel(item.fileName)
               : null,
           benchmarkActionLabel: item.compatible
-              ? s.benchmarkTriggerAction
+              ? _benchmarkActionLabel(bench, s)
               : null,
           onBenchmarkTap: item.compatible
               ? () => _openBenchmark(
@@ -1645,7 +1607,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     Key? deleteButtonKey,
     required String title,
     required String subtitle,
-    String? benchmarkStatus,
     required String sizeLabel,
     required bool selected,
     bool incompatible = false,
@@ -1660,13 +1621,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final content = Padding(
       padding: const EdgeInsets.symmetric(vertical: 15),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _ModalityGlyph(
-            isMusic: isMusic,
-            selected: !incompatible && selected,
-            incompatible: incompatible,
-            pal: pal,
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: _ModalityGlyph(
+              isMusic: isMusic,
+              selected: !incompatible && selected,
+              incompatible: incompatible,
+              pal: pal,
+            ),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -1674,38 +1638,24 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 2,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: incompatible
-                                  ? pal.inkSecondary
-                                  : pal.ink,
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w500,
-                            ),
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          top: deleteButtonKey != null ? 3 : 0,
+                        ),
+                        child: Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: incompatible ? pal.inkSecondary : pal.ink,
+                            fontSize: 15.5,
+                            height: 1.28,
+                            fontWeight: FontWeight.w500,
                           ),
-                          if (sizeLabel.isNotEmpty)
-                            Text(
-                              sizeLabel,
-                              style: TextStyle(
-                                color: pal.inkSecondary,
-                                fontSize: 13,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
                     ),
                     if (deleteButtonKey != null) ...[
@@ -1719,6 +1669,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                           minWidth: 32,
                           minHeight: 32,
                         ),
+                        style: const ButtonStyle(
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
                         onPressed: onDeleteTap,
                         icon: Icon(
                           Icons.delete_outline_rounded,
@@ -1729,18 +1682,19 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     ],
                   ],
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 4),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     Expanded(
                       child: Wrap(
-                        spacing: 0,
-                        runSpacing: 2,
                         crossAxisAlignment: WrapCrossAlignment.center,
+                        runSpacing: 2,
                         children: [
                           Text(
                             subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: (!incompatible && selected)
                                   ? pal.accent
@@ -1748,7 +1702,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                               fontSize: 12.5,
                             ),
                           ),
-                          if (benchmarkStatus != null)
+                          if (sizeLabel.isNotEmpty)
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -1763,7 +1717,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                                 ),
                                 Flexible(
                                   child: Text(
-                                    benchmarkStatus,
+                                    sizeLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       color: pal.inkSecondary,
                                       fontSize: 12.5,
@@ -1780,22 +1736,33 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                     ),
                     if (benchmarkActionLabel != null &&
                         onBenchmarkTap != null) ...[
-                      const SizedBox(width: 6),
-                      InkWell(
-                        key: benchmarkTriggerKey,
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: onBenchmarkTap,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 4,
-                          ),
-                          child: Text(
-                            '$benchmarkActionLabel ›',
-                            style: TextStyle(
-                              color: pal.accent,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
+                      const SizedBox(width: 8),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 132),
+                        child: InkWell(
+                          key: benchmarkTriggerKey,
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onBenchmarkTap,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 4,
+                            ),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Text(
+                                '$benchmarkActionLabel ›',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: pal.accent,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -1852,51 +1819,82 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final rowContent = Padding(
       padding: const EdgeInsets.symmetric(vertical: 16),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _ModalityGlyph(
-            isMusic: isMusic,
-            selected: showSelectedHighlight,
-            muted: isComingSoon,
-            pal: pal,
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: _ModalityGlyph(
+              isMusic: isMusic,
+              selected: showSelectedHighlight,
+              muted: isComingSoon,
+              pal: pal,
+            ),
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 2,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      _entryName(entry, s),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: titleColor,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    if (sizeText.isNotEmpty)
-                      Text(
-                        sizeText,
-                        key: Key('model_size_${entry.id}'),
-                        style: TextStyle(
-                          color: subColor,
-                          fontSize: 13.5,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                  ],
+                Text(
+                  _entryName(entry, s),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: titleColor,
+                    fontSize: 16,
+                    height: 1.25,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
-                if (subtitle.isNotEmpty) ...[
+                if (isComingSoon) ...[
                   const SizedBox(height: 4),
                   Text(
-                    subtitle,
+                    s.modelComingSoon,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: subColor, fontSize: 13),
+                  ),
+                ] else if (sizeText.isNotEmpty || subtitle.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    runSpacing: 2,
+                    children: [
+                      if (sizeText.isNotEmpty)
+                        Text(
+                          sizeText,
+                          key: Key('model_size_${entry.id}'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: subColor,
+                            fontSize: 13,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      if (subtitle.isNotEmpty)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (sizeText.isNotEmpty)
+                              Text(
+                                ' · ',
+                                style: TextStyle(
+                                  color: subColor.withValues(alpha: 0.65),
+                                  fontSize: 13,
+                                ),
+                              ),
+                            Flexible(
+                              child: Text(
+                                subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: subColor, fontSize: 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
                   ),
                 ],
               ],
@@ -1904,27 +1902,30 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           ),
           const SizedBox(width: 12),
           if (!isComingSoon)
-            if (widget.onboarding || _manageShowAcquire)
-              _RadioDot(selected: isSelected, accent: pal.accent, ink: pal.ink)
-            else
-              Flexible(
-                flex: 0,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 96),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      '${s.modelGetAction} ›',
-                      maxLines: 1,
-                      style: TextStyle(
-                        color: pal.accent,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
+            Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: (widget.onboarding || _manageShowAcquire)
+                  ? _RadioDot(
+                      selected: isSelected,
+                      accent: pal.accent,
+                      ink: pal.ink,
+                    )
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 96),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '${s.modelGetAction} ›',
+                          maxLines: 1,
+                          style: TextStyle(
+                            color: pal.accent,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                ),
-              ),
+            ),
         ],
       ),
     );

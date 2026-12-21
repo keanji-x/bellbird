@@ -46,7 +46,8 @@ void main() {
       final play = find.byKey(const Key('play_pause_btn'));
       expect(retry, findsOneWidget);
       expect(play, findsNothing);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
       expect(find.byKey(const Key('model_selection_page')), findsNothing);
 
       bridge.voices = FakeVoicePlatformBridge.sampleSpeakers();
@@ -122,7 +123,8 @@ void main() {
       expect(headerReady.htpActive, isTrue);
       expect(find.text('标准自然'), findsOneWidget);
       expect(find.byKey(const Key('header_backend_badge')), findsOneWidget);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
       expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
       // Capability-driven: style-control model never needed redundant listVoices().
       expect(bridge.listVoicesCalls, 0);
@@ -137,12 +139,14 @@ void main() {
       bridge.emit(htpActive: true);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
 
       bridge.emit(htpActive: false);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('CPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_cpu_icon')), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsNothing);
+      expect(find.text('CPU'), findsNothing);
       expect(find.text('NPU'), findsNothing);
 
       bridge.emit(completed: true, htpActive: false);
@@ -159,7 +163,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
     },
   );
 
@@ -211,7 +215,8 @@ void main() {
       expect(headerStage2.palette.key, MorandiPalette.lilacSmoke.key);
       expect(headerStage2.htpActive, isTrue);
       expect(find.text('Calm & Deep'), findsOneWidget);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
     },
   );
 
@@ -258,7 +263,8 @@ void main() {
 
       expect(bridge.listVoicesCalls, 1);
       expect(find.text('NextGen Narrator A'), findsOneWidget);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
       expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
       expect(
         bridge.cachedPaletteKey,
@@ -439,7 +445,8 @@ void main() {
 
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
     },
   );
 
@@ -512,7 +519,8 @@ void main() {
 
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
-      expect(find.text('NPU'), findsOneWidget);
+      expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
+      expect(find.text('NPU'), findsNothing);
       final restored = tester.widget<AnimatedOpacity>(
         find.ancestor(
           of: find.byType(ReadingWindow),

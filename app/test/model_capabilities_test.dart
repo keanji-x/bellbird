@@ -1,6 +1,7 @@
 import 'package:bellbird/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/models/model_capabilities.dart';
+import 'package:bellbird/models/model_catalog.dart';
 import 'package:bellbird/models/voice_models.dart';
 import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/widgets/model_info_sheet.dart';
@@ -35,6 +36,8 @@ class _SingleVoiceRoles extends FakeRoles {
 }
 
 void main() {
+  setUp(ModelCatalog.resetActiveForTest);
+
   group('EngineStatus & ModelCapabilities', () {
     test('EngineStatus parses modality safely and preserves fields in withAcceleration', () {
       expect(EngineStatus.fromMap({'ready': true}).modality, 'tts');
@@ -199,7 +202,11 @@ void main() {
       expect(unready.hasVoiceListAction, isFalse);
     });
 
-    test('safeModelDisplayLabel protects user-imported filenames and validates packId', () {
+    test('safeModelDisplayLabel protects user-imported filenames and resolves active catalog', () async {
+      addTearDown(ModelCatalog.resetActiveForTest);
+      ModelCatalog.resetActiveForTest();
+      await ModelCatalog.ensureBundledLoaded();
+
       expect(
         safeModelDisplayLabel(
           const EngineStatus(
@@ -209,7 +216,95 @@ void main() {
           ),
           AppStrings.zh,
         ),
-        'bellbird-ming-v79',
+        'Ming 3.0 TTS 0.5B',
+      );
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:bellbird-voxcpm2-v79:abc123456789',
+            modelName: 'model.qtts',
+          ),
+          AppStrings.en,
+        ),
+        'VoxCPM2 2.0B',
+      );
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:ming_dense:abc123456789',
+            modelName: 'model.qtts',
+          ),
+          AppStrings.en,
+        ),
+        'Ming 3.0 TTS 0.5B',
+      );
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:music_gen:abc123456789',
+            modelName: 'ace.qtts',
+          ),
+          AppStrings.en,
+        ),
+        AppStrings.en.modelCapMusicGen,
+      );
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:music_gen:abc123456789',
+            modelName: 'ace.qtts',
+          ),
+          AppStrings.zh,
+        ),
+        AppStrings.zh.modelCapMusicGen,
+      );
+      // Capability-based localization works even with a completely different ID.
+      ModelCatalog.updateActive(
+        ModelCatalog.tryParseJson('''
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-25",
+  "models": [
+    {
+      "id": "custom_music_placeholder",
+      "name": "Raw Name",
+      "sizeBytes": 0,
+      "capabilities": ["music_generation"],
+      "status": "coming_soon",
+      "targets": {}
+    }
+  ]
+}
+''')!,
+        isRemote: true,
+      );
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:custom_music_placeholder:abc123456789',
+            modelName: 'ace.qtts',
+          ),
+          AppStrings.en,
+        ),
+        AppStrings.en.modelCapMusicGen,
+      );
+      ModelCatalog.resetActiveForTest();
+      await ModelCatalog.ensureBundledLoaded();
+      expect(
+        safeModelDisplayLabel(
+          const EngineStatus(
+            ready: true,
+            modelSourceKey: 'bbpack:custom-safe-pack:abc123456789',
+            modelName: 'ming.qtts',
+          ),
+          AppStrings.zh,
+        ),
+        'custom-safe-pack',
       );
       expect(
         safeModelDisplayLabel(
@@ -244,9 +339,9 @@ void main() {
         ),
         'Local model',
       );
-      for (final (name, stem) in [
+      for (final (name, expected) in [
         ('model.qtts', 'model'),
-        ('voxcpm2.qtts', 'voxcpm2'),
+        ('voxcpm2.qtts', 'VoxCPM2 2.0B'),
         ('voxcpm_1.5.qtts', 'voxcpm_1.5'),
       ]) {
         expect(
@@ -258,7 +353,7 @@ void main() {
             ),
             AppStrings.en,
           ),
-          stem,
+          expected,
         );
       }
       expect(
@@ -338,12 +433,25 @@ void main() {
         expect(find.byKey(const Key('model_info_sheet')), findsOneWidget);
         expect(find.text('音色与模型信息'), findsOneWidget);
         expect(find.text('灵小柔'), findsWidgets);
-        // Safe verified packId is shown; filesystem path is never surfaced.
-        expect(find.text('bellbird-ming-v79'), findsOneWidget);
+        // Bundled catalog friendly name is shown; filesystem path is never surfaced.
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('model_info_sheet')),
+            matching: find.text('Ming 3.0 TTS 0.5B'),
+          ),
+          findsOneWidget,
+        );
         expect(find.byKey(const Key('model_info_modality_tts')), findsOneWidget);
         expect(find.byKey(const Key('model_info_modality_music')), findsNothing);
         expect(find.textContaining('/data/user'), findsNothing);
         expect(find.text('NPU'), findsWidgets);
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.text('NPU'),
+          ),
+          findsNothing,
+        );
         expect(
           find.textContaining('当前模型内置 1 个音色，不支持音色克隆'),
           findsOneWidget,
@@ -387,6 +495,22 @@ void main() {
         expect(find.byKey(const Key('voice_title_picker_trigger')), findsNothing);
         expect(find.byKey(const Key('voice_list_btn')), findsNothing);
         expect(find.byKey(const Key('model_info_btn')), findsOneWidget);
+        // Eyebrow also hides user-imported filename and uses Local model fallback.
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.textContaining('john_doe_private'),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.text(AppStrings.en.modelInfoLocalModelFallback),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('header_backend_badge')), findsNothing);
 
         await tester.tap(find.byKey(const Key('model_info_btn')));
         await tester.pumpAndSettle();
@@ -501,11 +625,46 @@ void main() {
         expect(find.byKey(const Key('enable_system_tts_bar')), findsNothing);
         expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
         expect(find.byKey(const Key('voice_list_btn')), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.byKey(const Key('header_modality_icon_music')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.byKey(const Key('header_modality_icon_tts')),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.byKey(const Key('header_backend_npu_icon')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.text('NPU'),
+          ),
+          findsNothing,
+        );
 
         // Model info sheet explains non-TTS music modality and shows safe packId.
         await tester.tap(find.byKey(const Key('model_info_btn')));
         await tester.pumpAndSettle();
-        expect(find.text('ace-flash-v79'), findsOneWidget);
+        final musicSheet = find.byKey(const Key('model_info_sheet'));
+        expect(
+          find.descendant(
+            of: musicSheet,
+            matching: find.text('ace-flash-v79'),
+          ),
+          findsOneWidget,
+        );
         expect(find.byKey(const Key('model_info_modality_music')), findsOneWidget);
         expect(find.byKey(const Key('model_info_modality_tts')), findsNothing);
         expect(find.text(AppStrings.en.modelInfoMusicNote), findsOneWidget);
@@ -629,5 +788,199 @@ void main() {
         },
       );
     }
+  });
+
+  group('VoiceHeader Refined Plan 1C eyebrow switcher & acceleration icons', () {
+    testWidgets(
+      'TTS eyebrow switches model directly while title opens voice picker, and shows icon-only NPU/CPU suffix',
+      (tester) async {
+        tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+        addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+
+        final fake = FakeVoicePlatformBridge(
+          systemDefaultTts: true,
+          engineStatus: const EngineStatus(
+            ready: true,
+            modelName: 'model.qtts',
+            modelSourceKey: 'bbpack:bellbird-voxcpm2-v79:abc123456789',
+            htpActive: true,
+            supportsStyleControl: true,
+            supportsVoiceCloning: true,
+            modality: 'tts',
+          ),
+        );
+
+        await tester.pumpWidget(
+          BellbirdApp(bridge: fake, roleApi: FakeRoles()..active = 'natural'),
+        );
+        await tester.pumpAndSettle();
+
+        final header = find.byType(VoiceHeader);
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byKey(const Key('header_modality_icon_tts')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byKey(const Key('header_modality_icon_music')),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.text('VoxCPM2 2.0B'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byKey(const Key('header_backend_npu_icon')),
+          ),
+          findsOneWidget,
+        );
+        expect(find.descendant(of: header, matching: find.text('NPU')), findsNothing);
+        expect(find.descendant(of: header, matching: find.text('CPU')), findsNothing);
+
+        // Tapping ANY part of the eyebrow (modality icon, model name, NPU icon,
+        // chevron) opens ModelSelectionPage directly without tooltip interception.
+        for (final target in [
+          find.byKey(const Key('header_modality_icon_tts')),
+          find.byKey(const Key('header_model_label')),
+          find.byKey(const Key('header_backend_npu_icon')),
+          find.descendant(
+            of: find.byKey(const Key('header_model_switcher_btn')),
+            matching: find.byIcon(Icons.chevron_right_rounded),
+          ),
+        ]) {
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('model_selection_back_btn')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('model_selection_page')), findsNothing);
+        }
+
+        // Switch backend to CPU via lifecycle resume -> icon swaps to CPU chip,
+        // still zero text, and tapping the CPU chip also opens ModelSelectionPage.
+        fake.engineStatus = fake.engineStatus.withAcceleration(false);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byKey(const Key('header_backend_cpu_icon')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: header,
+            matching: find.byKey(const Key('header_backend_npu_icon')),
+          ),
+          findsNothing,
+        );
+        expect(find.descendant(of: header, matching: find.text('CPU')), findsNothing);
+
+        await tester.tap(find.byKey(const Key('header_backend_cpu_icon')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('model_selection_back_btn')));
+        await tester.pumpAndSettle();
+
+        // Tapping the voice title opens the voice picker sheet.
+        await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('model_selection_page')), findsNothing);
+        expect(find.byKey(const Key('create_role')), findsOneWidget);
+        await tester.tapAt(const Offset(20, 40));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Remote catalog update resolves new packId in both safeModelDisplayLabel and VoiceHeader',
+      (tester) async {
+        tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+        addTearDown(() {
+          tester.platformDispatcher.clearLocaleTestValue();
+          ModelCatalog.resetActiveForTest();
+        });
+        ModelCatalog.resetActiveForTest();
+
+        final status = const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:ace-step-turbo-v79:def456789012',
+          htpActive: true,
+          modality: 'music',
+        );
+        final fake = FakeVoicePlatformBridge(
+          systemDefaultTts: false,
+          voices: const [],
+          engineStatus: status,
+        )..remoteCatalogJson = '''
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-26",
+  "models": [
+    {
+      "id": "ace_step_turbo",
+      "name": "ACE-Step Flash Music 2.0B",
+      "sizeBytes": 2147483648,
+      "capabilities": ["music_generation"],
+      "status": "available",
+      "targets": {
+        "v79": {
+          "version": "v1",
+          "fileName": "ace-step-turbo-v79.bbpack",
+          "sizeBytes": 2147483648,
+          "sha256": "",
+          "minAppVersionCode": 1,
+          "cnPath": "",
+          "intlUrl": ""
+        }
+      }
+    }
+  ]
+}
+''';
+
+        await tester.pumpWidget(BellbirdApp(bridge: fake));
+        await tester.pumpAndSettle();
+
+        // Before remote catalog fetch, falls back to validated packId.
+        expect(safeModelDisplayLabel(status, AppStrings.en), 'ace-step-turbo-v79');
+        expect(find.text('ace-step-turbo-v79'), findsOneWidget);
+
+        // Open ModelSelectionPage so it fetches & updates ModelCatalog.active.
+        await tester.tap(find.byKey(const Key('header_model_switcher_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('model_selection_back_btn')));
+        await tester.pumpAndSettle();
+
+        expect(
+          safeModelDisplayLabel(status, AppStrings.en),
+          'ACE-Step Flash Music 2.0B',
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.text('ACE-Step Flash Music 2.0B'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('ace-step-turbo-v79'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

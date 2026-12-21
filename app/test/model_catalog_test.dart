@@ -336,4 +336,71 @@ void main() {
       isNull,
     );
   });
+
+  test('ModelCatalog.active loads assets/models.json once and keeps bundled fallback isolated from remote updates', () async {
+    addTearDown(ModelCatalog.resetActiveForTest);
+    ModelCatalog.resetActiveForTest();
+    expect(ModelCatalog.active, same(ModelCatalog.empty));
+    expect(ModelCatalog.empty.models, isEmpty);
+
+    final remote = ModelCatalog.tryParseJson('''
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-25",
+  "models": [
+    {
+      "id": "ace_flash",
+      "name": "ACE-Step Flash Music 2.0B",
+      "sizeBytes": 2147483648,
+      "capabilities": ["music_generation"],
+      "status": "available",
+      "targets": {
+        "v79": {
+          "version": "v1",
+          "fileName": "ace-step-turbo-v79.bbpack",
+          "sizeBytes": 2147483648,
+          "sha256": "",
+          "minAppVersionCode": 1,
+          "cnPath": "",
+          "intlUrl": ""
+        }
+      }
+    },
+    {
+      "id": "future_music_slot",
+      "name": "Placeholder",
+      "sizeBytes": 0,
+      "capabilities": ["music_generation"],
+      "status": "coming_soon",
+      "targets": {}
+    }
+  ]
+}
+''')!;
+    // Simulate remote catalog arriving BEFORE bundled asset load finishes.
+    ModelCatalog.updateActive(remote, isRemote: true);
+    expect(ModelCatalog.active.models.first.id, 'ace_flash');
+    expect(ModelCatalog.active.models.first.isComingSoonMusicPlaceholder, isFalse);
+    expect(ModelCatalog.active.models.last.isComingSoonMusicPlaceholder, isTrue);
+
+    // ensureBundledLoaded() must strictly return assets/models.json (NOT remote)
+    // and must NOT overwrite the newer remote active catalog.
+    final loaded = await ModelCatalog.ensureBundledLoaded();
+    expect(loaded.models, hasLength(3));
+    expect(loaded.models.map((m) => m.id), [
+      'voxcpm2',
+      'ming_dense',
+      'music_gen',
+    ]);
+    expect(ModelCatalog.bundled.models.map((m) => m.id), [
+      'voxcpm2',
+      'ming_dense',
+      'music_gen',
+    ]);
+    expect(ModelCatalog.active.models.first.id, 'ace_flash');
+
+    // Subsequent bundled update still never overwrites active remote catalog.
+    ModelCatalog.updateActive(loaded);
+    expect(ModelCatalog.active.models.first.id, 'ace_flash');
+  });
 }

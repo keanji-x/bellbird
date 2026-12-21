@@ -369,7 +369,8 @@ void main() {
       expect(tester.takeException(), isNull);
 
       // 1. Home states: NPU tooltip, failed retry, resume/unknown/confirmed prompt, missing model.
-      await tester.tap(find.text('NPU'));
+      expect(find.text('NPU'), findsNothing);
+      await tester.longPress(find.byKey(const Key('header_backend_badge')));
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('Engine accelerated by NPU'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -742,7 +743,8 @@ void main() {
       expect(tester.takeException(), isNull);
 
       // 1. Home states: NPU tooltip, failed retry.
-      await tester.tap(find.text('NPU'));
+      expect(find.text('NPU'), findsNothing);
+      await tester.longPress(find.byKey(const Key('header_backend_badge')));
       await tester.pump(const Duration(milliseconds: 200));
       expect(find.text('Motor acelerado por NPU'), findsOneWidget);
       expect(tester.takeException(), isNull);
