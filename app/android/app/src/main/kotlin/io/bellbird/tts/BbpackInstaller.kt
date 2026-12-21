@@ -11,6 +11,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
@@ -118,6 +119,7 @@ internal object BbpackInstaller {
      */
     internal val packStoreLock = ReentrantReadWriteLock()
     private val activeStageDirs = ConcurrentHashMap.newKeySet<String>()
+    internal val activeTrashDirs = ConcurrentHashMap.newKeySet<String>()
 
     private const val QTTS_HEADER_BYTES = 128
     private const val COPY_BUFFER_BYTES = 64 * 1024
@@ -626,7 +628,9 @@ internal object BbpackInstaller {
         return Ed25519Verifier.verifyHexAny(manifestBytes, sigText, trustedPublicKeys)
     }
 
-    private fun safeDeleteRecursively(root: File, allowedBoundary: File): Boolean {
+    internal fun safeDeleteRecursively(root: File, allowedBoundary: File): Boolean {
+        val rootPath = root.toPath()
+        if (!Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)) return true
         if (isSymlink(root)) return false
         val rootCanon = try {
             root.canonicalFile
@@ -642,18 +646,25 @@ internal object BbpackInstaller {
             return false
         }
         if (root.isDirectory) {
-            val children = root.listFiles() ?: return false
+            val children = root.listFiles()
+                ?: return !Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)
             for (child in children) {
                 if (isSymlink(child)) {
-                    if (!child.delete()) return false
+                    if (!child.delete() && Files.exists(child.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        return false
+                    }
                 } else if (child.isDirectory) {
                     if (!safeDeleteRecursively(child, rootCanon)) return false
                 } else {
-                    if (!child.delete()) return false
+                    if (!child.delete() && Files.exists(child.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        return false
+                    }
                 }
             }
         }
-        return !root.exists() || root.delete()
+        return !Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS) ||
+            root.delete() ||
+            !Files.exists(rootPath, LinkOption.NOFOLLOW_LINKS)
     }
 
     private fun moveDirAtomic(src: File, dst: File): Boolean = try {
@@ -678,49 +689,57 @@ internal object BbpackInstaller {
      */
     fun recoverInterruptedSwaps(modelsDir: File, boundaryDir: File? = null) {
         val trashToDelete = mutableListOf<File>()
-        val modelsCanon = packStoreLock.writeLock().withLock {
-            if (LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir) || !modelsDir.isDirectory) {
-                return@withLock null
-            }
-            val entries = modelsDir.listFiles() ?: return@withLock null
-            for (entry in entries) {
-                if (isSymlink(entry) || !entry.isDirectory) continue
-                when {
-                    entry.name.startsWith(BACKUP_PREFIX) -> {
-                        val packId = entry.name.removePrefix(BACKUP_PREFIX)
-                        if (!isSafePackId(packId)) continue
-                        val target = File(modelsDir, packId)
-                        if (isSymlink(target)) continue
-                        if (!target.exists()) {
-                            moveDirAtomic(entry, target)
-                        } else if (target.isDirectory) {
+        try {
+            val modelsCanon = packStoreLock.writeLock().withLock {
+                if (LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir) || !modelsDir.isDirectory) {
+                    return@withLock null
+                }
+                val entries = modelsDir.listFiles() ?: return@withLock null
+                for (entry in entries) {
+                    if (isSymlink(entry) || !entry.isDirectory) continue
+                    when {
+                        entry.name.startsWith(BACKUP_PREFIX) -> {
+                            val packId = entry.name.removePrefix(BACKUP_PREFIX)
+                            if (!isSafePackId(packId)) continue
+                            val target = File(modelsDir, packId)
+                            if (isSymlink(target)) continue
+                            if (!target.exists()) {
+                                moveDirAtomic(entry, target)
+                            } else if (target.isDirectory) {
+                                val trashDir = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
+                                if (moveDirAtomic(entry, trashDir)) {
+                                    activeTrashDirs.add(trashDir.name)
+                                    trashToDelete.add(trashDir)
+                                }
+                            }
+                        }
+                        entry.name.startsWith(TRASH_PREFIX) -> {
+                            if (activeTrashDirs.add(entry.name)) {
+                                trashToDelete.add(entry)
+                            }
+                        }
+                        entry.name.startsWith(STAGE_PREFIX) && !activeStageDirs.contains(entry.name) -> {
                             val trashDir = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
                             if (moveDirAtomic(entry, trashDir)) {
+                                activeTrashDirs.add(trashDir.name)
                                 trashToDelete.add(trashDir)
                             }
                         }
                     }
-                    entry.name.startsWith(TRASH_PREFIX) -> {
-                        trashToDelete.add(entry)
-                    }
-                    entry.name.startsWith(STAGE_PREFIX) && !activeStageDirs.contains(entry.name) -> {
-                        val trashDir = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
-                        if (moveDirAtomic(entry, trashDir)) {
-                            trashToDelete.add(trashDir)
-                        }
-                    }
+                }
+                try {
+                    modelsDir.canonicalFile
+                } catch (_: IOException) {
+                    null
                 }
             }
-            try {
-                modelsDir.canonicalFile
-            } catch (_: IOException) {
-                null
+            if (modelsCanon != null) {
+                for (trash in trashToDelete) {
+                    safeDeleteRecursively(trash, modelsCanon)
+                }
             }
-        }
-        if (modelsCanon != null) {
-            for (trash in trashToDelete) {
-                safeDeleteRecursively(trash, modelsCanon)
-            }
+        } finally {
+            trashToDelete.forEach { activeTrashDirs.remove(it.name) }
         }
     }
 
@@ -968,52 +987,60 @@ internal object BbpackInstaller {
                 // main-thread ModelDownloadManager.cancel() (which only acquires commitLock)
                 // NEVER blocks behind an in-flight EngineBridge model load holding readLock!
                 // Delete trash/backup directories strictly OUTSIDE both locks.
-                val (result, trashToDelete) = packStoreLock.writeLock().withLock {
-                    if (commitLock != null) {
-                        synchronized(commitLock) {
-                            val published = publishStageAtomic(
+                val trashToDelete = mutableListOf<File>()
+                val result = try {
+                    val published = packStoreLock.writeLock().withLock {
+                        if (commitLock != null) {
+                            synchronized(commitLock) {
+                                val res = publishStageAtomic(
+                                    createdStage = createdStage,
+                                    modelsDir = modelsDir,
+                                    boundaryDir = boundaryDir,
+                                    manifest = manifest,
+                                    sigValid = sigValid,
+                                    isCancelled = isCancelled,
+                                    trashList = trashToDelete,
+                                )
+                                if (res.ok) {
+                                    onCommitted?.invoke()
+                                }
+                                res
+                            }
+                        } else {
+                            val res = publishStageAtomic(
                                 createdStage = createdStage,
                                 modelsDir = modelsDir,
                                 boundaryDir = boundaryDir,
                                 manifest = manifest,
                                 sigValid = sigValid,
                                 isCancelled = isCancelled,
+                                trashList = trashToDelete,
                             )
-                            if (published.first.ok) {
+                            if (res.ok) {
                                 onCommitted?.invoke()
                             }
-                            published
-                        }
-                    } else {
-                        val published = publishStageAtomic(
-                            createdStage = createdStage,
-                            modelsDir = modelsDir,
-                            boundaryDir = boundaryDir,
-                            manifest = manifest,
-                            sigValid = sigValid,
-                            isCancelled = isCancelled,
-                        )
-                        if (published.first.ok) {
-                            onCommitted?.invoke()
-                        }
-                        published
-                    }
-                }
-                if (result.ok) {
-                    activeStageDirs.remove(createdStage.name)
-                    stageDir = null
-                }
-                if (trashToDelete.isNotEmpty()) {
-                    val modelsCanon = try {
-                        modelsDir.canonicalFile
-                    } catch (_: IOException) {
-                        null
-                    }
-                    if (modelsCanon != null) {
-                        for (trash in trashToDelete) {
-                            safeDeleteRecursively(trash, modelsCanon)
+                            res
                         }
                     }
+                    if (published.ok) {
+                        activeStageDirs.remove(createdStage.name)
+                        stageDir = null
+                    }
+                    if (trashToDelete.isNotEmpty()) {
+                        val modelsCanon = try {
+                            modelsDir.canonicalFile
+                        } catch (_: IOException) {
+                            null
+                        }
+                        if (modelsCanon != null) {
+                            for (trash in trashToDelete) {
+                                safeDeleteRecursively(trash, modelsCanon)
+                            }
+                        }
+                    }
+                    published
+                } finally {
+                    trashToDelete.forEach { activeTrashDirs.remove(it.name) }
                 }
                 return result
             }
@@ -1042,33 +1069,34 @@ internal object BbpackInstaller {
         manifest: BbpackManifest,
         sigValid: Boolean,
         isCancelled: () -> Boolean,
-    ): Pair<BbpackInstallResult, List<File>> {
-        val trashList = mutableListOf<File>()
+        trashList: MutableList<File>,
+    ): BbpackInstallResult {
         if (isCancelled()) {
-            return BbpackInstallResult(false, "CANCELLED", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "CANCELLED", manifest.packId, manifest.modelFile)
         }
         if (LocalModelImporter.hasSymlinkInChain(modelsDir, boundaryDir)) {
-            return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile)
         }
         val finalDir = File(modelsDir, manifest.packId)
         if (isSymlink(finalDir)) {
-            return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile)
         }
         if (finalDir.exists() && !finalDir.isDirectory) {
-            return BbpackInstallResult(false, "CONFLICT_WITH_FILE", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "CONFLICT_WITH_FILE", manifest.packId, manifest.modelFile)
         }
 
         val backupDir = if (finalDir.exists()) {
             val candidate = File(modelsDir, "$BACKUP_PREFIX${manifest.packId}")
             if (isSymlink(candidate)) {
-                return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile) to trashList
+                return BbpackInstallResult(false, "SYMLINK_REJECTED", manifest.packId, manifest.modelFile)
             }
             if (candidate.exists()) {
                 val staleTrash = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
                 if (moveDirAtomic(candidate, staleTrash)) {
+                    activeTrashDirs.add(staleTrash.name)
                     trashList.add(staleTrash)
                 } else {
-                    return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile) to trashList
+                    return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile)
                 }
             }
             candidate
@@ -1076,20 +1104,21 @@ internal object BbpackInstaller {
             null
         }
         if (backupDir != null && !moveDirAtomic(finalDir, backupDir)) {
-            return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile)
         }
         if (!moveDirAtomic(createdStage, finalDir)) {
             if (backupDir != null) {
                 val restored = moveDirAtomic(backupDir, finalDir)
                 if (!restored) {
-                    return BbpackInstallResult(false, "ROLLBACK_FAILED", manifest.packId, manifest.modelFile) to trashList
+                    return BbpackInstallResult(false, "ROLLBACK_FAILED", manifest.packId, manifest.modelFile)
                 }
             }
-            return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile) to trashList
+            return BbpackInstallResult(false, "ATOMIC_MOVE_FAILED", manifest.packId, manifest.modelFile)
         }
         if (backupDir != null) {
             val trashDir = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
             if (moveDirAtomic(backupDir, trashDir)) {
+                activeTrashDirs.add(trashDir.name)
                 trashList.add(trashDir)
             }
         }
@@ -1100,7 +1129,7 @@ internal object BbpackInstaller {
             modelFile = manifest.modelFile,
             hasAccel = manifest.hasAccel && sigValid,
             manifest = manifest,
-        ) to trashList
+        )
     }
 
     private fun computeDirSizeBytes(dir: File): Long {
@@ -1349,9 +1378,15 @@ internal object BbpackInstaller {
             if (!moveDirAtomic(targetDir, candidateTrash)) {
                 return@withLock null to null
             }
+            activeTrashDirs.add(candidateTrash.name)
             candidateTrash to mCanon
         }
         if (trashDir == null || modelsCanon == null) return false
-        return safeDeleteRecursively(trashDir, modelsCanon)
+        try {
+            safeDeleteRecursively(trashDir, modelsCanon)
+        } finally {
+            activeTrashDirs.remove(trashDir.name)
+        }
+        return true
     }
 }

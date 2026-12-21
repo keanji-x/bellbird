@@ -1044,4 +1044,187 @@ class BbpackInstallerTest {
         assertTrue(states416.contains("extracting"))
         assertEquals("completed", states416.last())
     }
+
+    @Test
+    fun deleteInstalledPackConcurrentWithRecoverAndListAlwaysReturnsTrueAndLeavesNoTrash() {
+        val base = tempFolder.newFolder("concurrent_delete_trash")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val iterations = 20
+
+        for (i in 0 until iterations) {
+            val packId = "voxcpm2-race-$i"
+            val packDir = File(modelsDir, packId).apply { mkdirs() }
+            // Populate a multi-file, nested-directory pack to widen the concurrent delete window.
+            for (sub in listOf("accel/qnn", "voices/sub", "prosody")) {
+                val d = File(packDir, sub).apply { mkdirs() }
+                for (f in 0 until 8) {
+                    File(d, "blob_$f.bin").writeBytes(ByteArray(256) { (f + i).toByte() })
+                }
+            }
+            File(packDir, "model.qtts").writeBytes(qttsBytes())
+
+            val running = java.util.concurrent.atomic.AtomicBoolean(true)
+            val workerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+            val startLatch = java.util.concurrent.CountDownLatch(1)
+            val workers = (0 until 4).map { idx ->
+                Thread {
+                    startLatch.await()
+                    try {
+                        while (running.get()) {
+                            if (idx % 2 == 0) {
+                                BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+                            } else {
+                                BbpackInstaller.listInstalledPacks(
+                                    modelsDir = modelsDir,
+                                    boundaryDir = base,
+                                    trustedPublicKeys = TRUSTED_KEYS,
+                                    currentAppVersionCode = 10L,
+                                    deviceHexagonArch = "v79",
+                                )
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        workerError.compareAndSet(null, t)
+                    }
+                }.apply { start() }
+            }
+
+            startLatch.countDown()
+            val deleted = BbpackInstaller.deleteInstalledPack(modelsDir, packId, base)
+            running.set(false)
+            workers.forEach { it.join(5_000) }
+
+            assertNull("Worker thread threw unexpectedly: ${workerError.get()}", workerError.get())
+            assertTrue("Expected no stuck worker threads", workers.none { it.isAlive })
+            assertTrue("deleteInstalledPack must return true on iteration $i", deleted)
+            assertFalse("Target pack dir must be gone on iteration $i", packDir.exists())
+        }
+
+        BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+        val leftoverTrash = modelsDir.listFiles().orEmpty().filter {
+            it.name.startsWith(BbpackInstaller.TRASH_PREFIX)
+        }
+        assertTrue("Expected no leftover trash dirs, got $leftoverTrash", leftoverTrash.isEmpty())
+        assertTrue(
+            "activeTrashDirs must be empty after operations complete, got ${BbpackInstaller.activeTrashDirs}",
+            BbpackInstaller.activeTrashDirs.isEmpty(),
+        )
+    }
+
+    @Test
+    fun recoverInterruptedSwapsSkipsActiveTrashDirsUntilReleased() {
+        val base = tempFolder.newFolder("active_trash_skip")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val activeTrash = File(modelsDir, "${BbpackInstaller.TRASH_PREFIX}active-owned").apply { mkdirs() }
+        val activeMarker = File(activeTrash, "keep.bin").apply { writeText("in-use") }
+        val staleTrash = File(modelsDir, "${BbpackInstaller.TRASH_PREFIX}stale-orphan").apply { mkdirs() }
+        File(staleTrash, "drop.bin").writeText("orphan")
+
+        BbpackInstaller.activeTrashDirs.add(activeTrash.name)
+        try {
+            BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+            assertTrue("Active trash dir must be skipped", activeTrash.exists())
+            assertTrue("Active trash contents must stay intact", activeMarker.exists())
+            assertTrue(
+                "recoverInterruptedSwaps must not clear another owner's registration",
+                BbpackInstaller.activeTrashDirs.contains(activeTrash.name),
+            )
+            assertFalse("Unclaimed stale trash dir should be cleaned", staleTrash.exists())
+        } finally {
+            BbpackInstaller.activeTrashDirs.remove(activeTrash.name)
+        }
+
+        BbpackInstaller.recoverInterruptedSwaps(modelsDir, base)
+        assertFalse("Released trash dir should now be cleaned", activeTrash.exists())
+        assertTrue(BbpackInstaller.activeTrashDirs.isEmpty())
+    }
+
+    @Test
+    fun installAtomicReplaceWithStaleBackupClearsActiveTrashDirs() {
+        val base = tempFolder.newFolder("stale_backup_trash_registry")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val v1 = validSignedNpuZip(File(base, "v1.bbpack"), manifestJson = M1_JSON, sigHex = SIG1_HEX)
+        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+
+        val staleBackup = File(modelsDir, "${BbpackInstaller.BACKUP_PREFIX}voxcpm2-v4-v79").apply { mkdirs() }
+        File(staleBackup, "old.txt").writeText("stale")
+
+        val v2 = validSignedNpuZip(File(base, "v2.bbpack"), manifestJson = M2_JSON, sigHex = SIG2_HEX)
+        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+
+        val leftover = modelsDir.listFiles().orEmpty().filter {
+            it.name.startsWith(BbpackInstaller.TRASH_PREFIX) ||
+                it.name.startsWith(BbpackInstaller.BACKUP_PREFIX)
+        }
+        assertTrue("Expected no leftover trash/backup dirs, got $leftover", leftover.isEmpty())
+        assertTrue(BbpackInstaller.activeTrashDirs.isEmpty())
+    }
+
+    @Test
+    fun safeDeleteRecursivelyToleratesVanishedChildrenAndEnforcesSymlinkAndBoundaryRules() {
+        val base = tempFolder.newFolder("safe_delete_rules")
+        val boundary = File(base, "models").apply { mkdirs() }
+        val outside = File(base, "outside").apply { mkdirs() }
+        val outsideFile = File(outside, "secret.txt").apply { writeText("keep") }
+
+        // Already-absent root succeeds.
+        assertTrue(BbpackInstaller.safeDeleteRecursively(File(boundary, "missing"), boundary))
+
+        // Out-of-boundary directory and boundary itself must be rejected.
+        assertFalse(BbpackInstaller.safeDeleteRecursively(outside, boundary))
+        assertTrue(outsideFile.exists())
+        assertFalse(BbpackInstaller.safeDeleteRecursively(boundary, boundary))
+        assertTrue(boundary.exists())
+
+        // Live root symlink and dangling root symlink must both be rejected.
+        val liveLink = File(boundary, "live-link")
+        Files.createSymbolicLink(liveLink.toPath(), outside.toPath())
+        assertFalse(BbpackInstaller.safeDeleteRecursively(liveLink, boundary))
+        assertTrue(outsideFile.exists())
+        assertTrue(Files.isSymbolicLink(liveLink.toPath()))
+
+        val danglingRootLink = File(boundary, "dangling-root")
+        Files.createSymbolicLink(danglingRootLink.toPath(), File(base, "nonexistent-target").toPath())
+        assertFalse(BbpackInstaller.safeDeleteRecursively(danglingRootLink, boundary))
+        assertTrue(Files.isSymbolicLink(danglingRootLink.toPath()))
+
+        // Dangling symlink inside a non-writable directory cannot be deleted; NOFOLLOW_LINKS must
+        // detect it still exists and return false (unlike File.exists()).
+        val roDir = File(boundary, "readonly-trash").apply { mkdirs() }
+        val danglingChild = File(roDir, "dangling-child")
+        Files.createSymbolicLink(danglingChild.toPath(), File(base, "gone-target").toPath())
+        assertTrue("Expected read-only dir permission change to succeed", roDir.setWritable(false))
+        try {
+            assertFalse(
+                "safeDeleteRecursively must return false when dangling child symlink survives",
+                BbpackInstaller.safeDeleteRecursively(roDir, boundary),
+            )
+            assertTrue(Files.isSymbolicLink(danglingChild.toPath()))
+        } finally {
+            roDir.setWritable(true)
+            if (Files.isSymbolicLink(danglingChild.toPath())) {
+                danglingChild.delete()
+            }
+        }
+
+        // Concurrently vanished children must be tolerated and return true.
+        for (i in 0 until 20) {
+            val target = File(boundary, "vanishing-$i").apply { mkdirs() }
+            val sub = File(target, "sub").apply { mkdirs() }
+            val files = (0 until 30).map { j ->
+                File(if (j % 2 == 0) target else sub, "f_$j.bin").apply { writeText("x") }
+            }
+            val start = java.util.concurrent.CountDownLatch(1)
+            val racer = Thread {
+                start.await()
+                files.forEach { it.delete() }
+                sub.delete()
+            }.apply { start() }
+            start.countDown()
+            val ok = BbpackInstaller.safeDeleteRecursively(target, boundary)
+            racer.join(5_000)
+            assertTrue("safeDeleteRecursively must tolerate vanished children on iteration $i", ok)
+            assertFalse("Target dir must be gone after safeDeleteRecursively on iteration $i", target.exists())
+        }
+    }
 }
