@@ -292,7 +292,7 @@ impl PipelineDiagnostics for VoxCpm15Pipeline {
         resident
             .borrow_dependent()
             .execution_profile()
-            .offloads_loc_dit()
+            .uses_accel()
     }
 
     fn execution_info(&self) -> Option<PipelineExecutionInfo> {

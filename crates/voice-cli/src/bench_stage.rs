@@ -91,7 +91,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let default_policy = if opts.stage == "locdit" {
         AccelPolicy::Hybrid {
             prefer_batch4: false,
-            offload_locenc: false,
+            offload_encoder: false,
         }
     } else {
         AccelPolicy::CpuOnly

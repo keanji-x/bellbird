@@ -13,7 +13,9 @@ use voice_runtime::accel::{
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{enter, Catalog, Op, Phase};
 
-use super::super::{LmBackboneAccel, PatchDiffusionSolver, PatchEncoder, VoxCpmHtpBundle};
+use super::super::{
+    LmBackboneAccel, PatchDiffusionSolver, PatchEncoder, VoxCpmHtpBundle, VOXCPM2_OBSERVATION_OPS,
+};
 use super::{PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder};
 
 /// Resolve optional accelerator subgraph handles for VoxCPM (`locdit.b1`, plus optional
@@ -166,7 +168,8 @@ pub fn resolve_voxcpm_accel_bundle(
         // Fail closed on a present-but-invalid manifest (e.g. traversal subgraph ID, malformed
         // JSON, symlink, or oversized file), and skip candidates whose valid manifest omits
         // required `locdit.b1`, cleanly BEFORE calling `voice_accel_open_v3`.
-        let manifest_status = read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog);
+        let manifest_status =
+            read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog, VOXCPM2_OBSERVATION_OPS);
         catalog.publish();
         let (manifest_subgraphs, manifest_lm_max_seq) = match manifest_status {
             BundleManifestStatus::Invalid => {
@@ -244,7 +247,7 @@ pub fn resolve_voxcpm_accel_bundle(
     let lib = backend.library();
     let catalog = std::cell::RefCell::new(catalog);
     let open = |subgraph_id: &str| {
-        let op = Op::find(subgraph_id);
+        let op = Op::find_in(subgraph_id, VOXCPM2_OBSERVATION_OPS);
         let _phase = op.map(|op| enter(op.phase()));
         let result =
             backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
@@ -430,13 +433,13 @@ pub fn resolve_voxcpm_accel_bundle(
         }
         AccelPolicy::Hybrid {
             prefer_batch4,
-            offload_locenc,
+            offload_encoder,
         } => {
             let loc_enc_b1 =
-                try_open_loc_enc_b1(offload_locenc && in_bundle_or_unmanaged(&locenc_b1_id));
+                try_open_loc_enc_b1(offload_encoder && in_bundle_or_unmanaged(&locenc_b1_id));
             let want_dit_b4 = is_v2 && prefer_batch4 && in_bundle_or_unmanaged(&locdit_b4_id);
             let want_enc_b4 =
-                is_v2 && prefer_batch4 && offload_locenc && in_bundle_or_unmanaged(&locenc_b4_id);
+                is_v2 && prefer_batch4 && offload_encoder && in_bundle_or_unmanaged(&locenc_b4_id);
             let (dit_b4, enc_b4) = try_open_b4(want_dit_b4, want_enc_b4, loc_enc_b1.is_some());
             (ep, dit_b4, loc_enc_b1, enc_b4, None)
         }

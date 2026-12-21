@@ -38,7 +38,7 @@ fn parse_vox2_batch_config(args: &[String]) -> Result<(usize, AccelOffloadConfig
     let requested_batch = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
     let default_batch_policy = AccelPolicy::Hybrid {
         prefer_batch4: requested_batch > 1,
-        offload_locenc: true,
+        offload_encoder: true,
     };
     let accel_cfg = parse_accel_offload_config(
         args,
@@ -551,7 +551,7 @@ mod tests {
             c_b4_def.policy,
             AccelPolicy::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             }
         );
 

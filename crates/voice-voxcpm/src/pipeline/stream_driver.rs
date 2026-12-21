@@ -108,7 +108,7 @@ impl StreamJob {
         let container = &resident.borrow_owner().0;
         let eng = resident.borrow_dependent();
         let exec_profile = eng.execution_profile();
-        let htp_offloaded = exec_profile.offloads_loc_dit();
+        let htp_offloaded = exec_profile.uses_accel();
         let lm_offloaded = exec_profile.offloads_lm();
 
         let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
@@ -248,7 +248,7 @@ impl StreamJob {
     }
 
     fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
-        let htp_offloaded = exec_profile.offloads_loc_dit();
+        let htp_offloaded = exec_profile.uses_accel();
         let lm_offloaded = exec_profile.offloads_lm();
         let lvl = self.thermal_level();
         let ar_threads = self.select_ar_threads(htp_offloaded, lm_offloaded, lvl);

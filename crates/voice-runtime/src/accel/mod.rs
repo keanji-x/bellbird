@@ -83,8 +83,8 @@ pub enum ExecutionProfile {
 }
 
 impl ExecutionProfile {
-    /// Returns true when local diffusion (`LocDiT`) is offloaded to an external accelerator.
-    pub const fn offloads_loc_dit(&self) -> bool {
+    /// Returns true when any subgraph is offloaded to an external accelerator.
+    pub const fn uses_accel(&self) -> bool {
         matches!(self, Self::HybridAccel(_) | Self::FullAccel(_))
     }
 
@@ -174,7 +174,7 @@ pub enum AccelPolicy {
     /// Never load full-LM shards; open hybrid subgraphs according to policy flags.
     Hybrid {
         prefer_batch4: bool,
-        offload_locenc: bool,
+        offload_encoder: bool,
     },
     /// Attempt Full-Accel; if unavailable or any shard fails, fall back cleanly to Hybrid / CpuOnly.
     FullAccel,
@@ -187,11 +187,11 @@ impl AccelPolicy {
             "cpu" | "cpu-only" => Ok(Self::CpuOnly),
             "hybrid" | "hybrid-b1" => Ok(Self::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: true,
+                offload_encoder: true,
             }),
             "hybrid-b4" => Ok(Self::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             }),
             "full" | "full-accel" => Ok(Self::FullAccel),
             other => Err(TtsError::InvalidArgument(format!(
@@ -208,19 +208,19 @@ impl fmt::Display for AccelPolicy {
             Self::CpuOnly => f.write_str("cpu"),
             Self::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: true,
+                offload_encoder: true,
             } => f.write_str("hybrid"),
             Self::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             } => f.write_str("hybrid-b4"),
             Self::Hybrid {
                 prefer_batch4: false,
-                offload_locenc: false,
+                offload_encoder: false,
             } => f.write_str("hybrid-b1(no-locenc)"),
             Self::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: false,
+                offload_encoder: false,
             } => f.write_str("hybrid-b4(no-locenc)"),
             Self::FullAccel => f.write_str("full"),
         }

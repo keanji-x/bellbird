@@ -917,7 +917,7 @@ impl VoxCpm15Pipeline {
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
                 let exec_profile = eng.execution_profile();
-                let htp_offloaded = exec_profile.offloads_loc_dit();
+                let htp_offloaded = exec_profile.uses_accel();
                 let lm_offloaded = exec_profile.offloads_lm();
                 let lvl = ThermalLevel::from(status.load(Ordering::Acquire));
                 let ar_threads = if lm_offloaded {

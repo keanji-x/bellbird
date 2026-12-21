@@ -825,7 +825,7 @@ mod tests {
             c_custom.policy,
             AccelPolicy::Hybrid {
                 prefer_batch4: true,
-                offload_locenc: true,
+                offload_encoder: true,
             }
         );
         assert_eq!(c_custom.graph_dir.as_deref(), Some(Path::new("/g")));

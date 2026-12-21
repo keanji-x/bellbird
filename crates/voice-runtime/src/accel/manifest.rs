@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::observation::Catalog;
+use crate::observation::{Catalog, Op};
 
 /// Top-level manifest written atomically by Android `AccelAssetStaging.kt` inside `cacheDir`
 /// once all per-backend `assets/accel/<backend>/` assets have been SHA-256 verified and committed.
@@ -218,9 +218,13 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, Pa
 ///
 /// Accepts both the production object form (`"subgraphs": { "<id>": { ... } }`) emitted by
 /// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
+/// Only records manifest SDK versions when `op_bindings` is non-empty; passing `&[]` safely skips it.
 /// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs.
-pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
-    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default())
+pub fn read_bundle_manifest_subgraphs(
+    backend_cache_dir: &Path,
+    op_bindings: &[(Op, &str)],
+) -> Option<Vec<String>> {
+    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default(), op_bindings)
         .into_meta()
         .map(|m| m.subgraphs)
 }
@@ -228,16 +232,18 @@ pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<St
 /// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
 /// `64..=4096`). Legacy manifests omit this field (`None`).
 pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
-    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default())
+    read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default(), &[])
         .into_meta()
         .and_then(|m| m.lm_max_seq)
 }
 
-/// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata,
-/// explicitly distinguishing an absent manifest from an invalid/unsafe one.
+/// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata
+/// for caller-supplied `op_bindings` (skipped when empty), explicitly distinguishing an absent
+/// manifest from an invalid/unsafe one.
 pub fn read_bundle_manifest_catalog(
     backend_cache_dir: &Path,
     catalog: &mut Catalog,
+    op_bindings: &[(Op, &str)],
 ) -> BundleManifestStatus {
     use std::io::Read;
 
@@ -267,7 +273,9 @@ pub fn read_bundle_manifest_catalog(
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&buf) else {
         return BundleManifestStatus::Invalid;
     };
-    catalog.manifest(&parsed);
+    if !op_bindings.is_empty() {
+        catalog.manifest(&parsed, op_bindings);
+    }
     let Some(root) = parsed.as_object() else {
         return BundleManifestStatus::Invalid;
     };
@@ -375,9 +383,30 @@ mod tests {
         let parsed = parse_android_staged_manifest(&root).expect("valid staged manifest");
         assert_eq!(parsed, vec![("qnn".to_string(), gen_dir.clone())]);
         assert_eq!(
-            read_bundle_manifest_subgraphs(&gen_dir).unwrap(),
+            read_bundle_manifest_subgraphs(&gen_dir, &[]).unwrap(),
             vec!["demo.sg".to_string()]
         );
+        let mut empty_catalog = Catalog::default();
+        assert!(matches!(
+            read_bundle_manifest_catalog(&gen_dir, &mut empty_catalog, &[]),
+            BundleManifestStatus::Valid(_)
+        ));
+        let mut bound_catalog = Catalog::default();
+        assert!(matches!(
+            read_bundle_manifest_catalog(&gen_dir, &mut bound_catalog, &[(Op::P0, "demo.sg")]),
+            BundleManifestStatus::Valid(_)
+        ));
+        let mut empty_enc = [0.0; 128];
+        let mut bound_enc = [0.0; 128];
+        let empty_obs = crate::observation::Observation::default();
+        empty_obs.update(|f| f.catalog = empty_catalog);
+        empty_obs.encode(&mut empty_enc);
+        let bound_obs = crate::observation::Observation::default();
+        bound_obs.update(|f| f.catalog = bound_catalog);
+        bound_obs.encode(&mut bound_enc);
+        // Op::P0 row starts at offset 30; columns 2..4 are (major, minor) SDK version.
+        assert_eq!(&empty_enc[32..34], &[0.0, 0.0]);
+        assert_eq!(&bound_enc[32..34], &[2.0, 53.0]);
 
         // Stray undeclared file fails closed.
         let stray = gen_dir.join("stray.bin");
@@ -411,7 +440,7 @@ mod tests {
         .unwrap();
         assert_eq!(read_bundle_manifest_lm_max_seq(&dir), Some(512));
         assert_eq!(
-            read_bundle_manifest_subgraphs(&dir).unwrap(),
+            read_bundle_manifest_subgraphs(&dir, &[]).unwrap(),
             vec!["sg.a".to_string(), "sg.b".to_string()]
         );
 
@@ -429,7 +458,7 @@ mod tests {
             "x".repeat(MAX_BUNDLE_MANIFEST_BYTES as usize + 16)
         );
         std::fs::write(dir.join("accel_bundle_manifest.json"), oversized).unwrap();
-        assert!(read_bundle_manifest_subgraphs(&dir).is_none());
+        assert!(read_bundle_manifest_subgraphs(&dir, &[]).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -456,7 +485,7 @@ mod tests {
             r#"{"subgraphs":["../outside"]}"#,
         )
         .unwrap();
-        assert!(read_bundle_manifest_subgraphs(&sub).is_none());
+        assert!(read_bundle_manifest_subgraphs(&sub, &[]).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -468,12 +497,12 @@ mod tests {
         let gen_dir = root.join("accel").join("litert").join("gen_fedcba9876543210");
         std::fs::create_dir_all(&gen_dir).unwrap();
         let tflite_bytes = b"TFL3_MOCK_BYTES";
-        std::fs::write(gen_dir.join("voxcpm2.locdit.b1.tflite"), tflite_bytes).unwrap();
+        std::fs::write(gen_dir.join("model.stage.b1.tflite"), tflite_bytes).unwrap();
         // Without accel_bundle_manifest.json, `litert` MUST fail closed.
         std::fs::write(
             root.join("accel").join("litert").join(".accel_backend_manifest"),
             format!(
-                "stamp_lt\ngen=gen_fedcba9876543210\nvoxcpm2.locdit.b1.tflite\t{}\t{sha}\n",
+                "stamp_lt\ngen=gen_fedcba9876543210\nmodel.stage.b1.tflite\t{}\t{sha}\n",
                 tflite_bytes.len()
             ),
         )
@@ -482,12 +511,12 @@ mod tests {
         assert!(parse_android_staged_manifest(&root).is_none());
 
         // With accel_bundle_manifest.json, `litert` and `.tflite` pass.
-        let manifest_bytes = br#"{"subgraphs":{"voxcpm2.locdit.b1":{"files":{}}}}"#;
+        let manifest_bytes = br#"{"subgraphs":{"model.stage.b1":{"files":{}}}}"#;
         std::fs::write(gen_dir.join("accel_bundle_manifest.json"), manifest_bytes).unwrap();
         std::fs::write(
             root.join("accel").join("litert").join(".accel_backend_manifest"),
             format!(
-                "stamp_lt\ngen=gen_fedcba9876543210\naccel_bundle_manifest.json\t{}\t{sha}\nvoxcpm2.locdit.b1.tflite\t{}\t{sha}\n",
+                "stamp_lt\ngen=gen_fedcba9876543210\naccel_bundle_manifest.json\t{}\t{sha}\nmodel.stage.b1.tflite\t{}\t{sha}\n",
                 manifest_bytes.len(),
                 tflite_bytes.len()
             ),
@@ -495,8 +524,8 @@ mod tests {
         .unwrap();
         let parsed = parse_android_staged_manifest(&root).expect("valid litert staged manifest");
         assert_eq!(parsed, vec![("litert".to_string(), gen_dir.clone())]);
-        assert!(bundle_has_graph_file(&gen_dir, "voxcpm2.locdit.b1"));
-        assert!(!bundle_has_graph_file(&gen_dir, "../voxcpm2.locdit.b1"));
+        assert!(bundle_has_graph_file(&gen_dir, "model.stage.b1"));
+        assert!(!bundle_has_graph_file(&gen_dir, "../model.stage.b1"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -61,7 +61,7 @@ impl Prefill {
         fp: [u8; 16],
         hint: PerfHint,
     ) -> Result<Option<Self>, TtsError> {
-        let names = read_bundle_manifest_subgraphs(dir)
+        let names = read_bundle_manifest_subgraphs(dir, &[])
             .ok_or_else(|| TtsError::InvalidModel("missing Ming graph catalog".into()))?;
         if !names.iter().any(|s| s.starts_with("ming.prefill")) {
             return Ok(None);

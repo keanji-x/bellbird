@@ -6,7 +6,15 @@ use std::sync::Arc;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ClusterThreadPool;
 use voice_runtime::accel::{AccelBackendHealth, ExecutionProfile, PerfHint};
-use voice_runtime::observation::Catalog;
+use voice_runtime::observation::{Catalog, Op};
+
+pub(crate) const VOXCPM2_OBSERVATION_OPS: &[(Op, &str)] = &[
+    (Op::P0, "voxcpm2.base_lm.p0"),
+    (Op::P1, "voxcpm2.base_lm.p1"),
+    (Op::Res, "voxcpm2.res_lm"),
+    (Op::Dit, "voxcpm2.locdit.b1"),
+    (Op::Enc, "voxcpm2.locenc.b1"),
+];
 
 mod plugin;
 #[cfg(test)]
