@@ -319,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.write:
         for path, rendered in outputs.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(rendered, encoding="utf-8")
+            path.write_bytes(rendered.encode("utf-8"))
             print(f"[ok] wrote {path.relative_to(REPO_ROOT)}")
         return 0
 
@@ -330,8 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[fail] missing {rel}; run --write", file=sys.stderr)
             stale = True
             continue
-        actual = path.read_text(encoding="utf-8")
-        if actual != rendered:
+        actual_bytes = path.read_bytes()
+        expected_bytes = rendered.encode("utf-8")
+        if actual_bytes != expected_bytes:
             print(
                 f"[fail] {rel} is out of sync with {REGISTRY_PATH.relative_to(REPO_ROOT)}; "
                 "run: python3 scripts/gen_soc_arches_header.py --write",

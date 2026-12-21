@@ -34,6 +34,143 @@ def _load_codegen_module():
     return module
 
 
+def _unescape_quoted_literal(raw: str, quote: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        assert i + 1 < n, f"Trailing backslash in literal: {raw!r}"
+        nxt = raw[i + 1]
+        if nxt == "\\":
+            out.append("\\")
+            i += 2
+        elif nxt == quote:
+            out.append(quote)
+            i += 2
+        elif nxt == "$":
+            out.append("$")
+            i += 2
+        elif nxt == "n":
+            out.append("\n")
+            i += 2
+        elif nxt == "r":
+            out.append("\r")
+            i += 2
+        elif nxt == "t":
+            out.append("\t")
+            i += 2
+        elif nxt == "u":
+            hex_part = raw[i + 2 : i + 6]
+            assert len(hex_part) == 4, f"Invalid \\u escape in literal: {raw!r}"
+            out.append(chr(int(hex_part, 16)))
+            i += 6
+        else:
+            raise AssertionError(f"Unsupported escape \\{nxt} in literal: {raw!r}")
+    return "".join(out)
+
+
+def _extract_quoted_literals(expr: str, quote: str) -> list[str]:
+    pattern = re.compile(rf'{re.escape(quote)}((?:\\.|[^{re.escape(quote)}\\])*){re.escape(quote)}')
+    return [_unescape_quoted_literal(m.group(1), quote) for m in pattern.finditer(expr)]
+
+
+def _parse_generated_kotlin_seeds(kt_text: str) -> tuple[list[str], list[dict[str, object]]]:
+    w4_match = re.search(
+        r"internal val W4A16_HEXAGON_ARCHES:\s*Set<String>\s*=\s*setOf\(([^)]*)\)",
+        kt_text,
+    )
+    assert w4_match, "Missing W4A16_HEXAGON_ARCHES in SocGuideSpecsGen.kt"
+    w4_arches = _extract_quoted_literals(w4_match.group(1), '"')
+
+    list_marker = "internal val SOC_REGISTRY_SEEDS: List<SocRegistrySeed> = listOf("
+    start = kt_text.index(list_marker) + len(list_marker)
+    depth = 1
+    i = start
+    while i < len(kt_text) and depth > 0:
+        if kt_text[i] == "(":
+            depth += 1
+        elif kt_text[i] == ")":
+            depth -= 1
+        i += 1
+    assert depth == 0, "Unbalanced parentheses in SOC_REGISTRY_SEEDS"
+    block = kt_text[start : i - 1]
+
+    seeds: list[dict[str, object]] = []
+    cursor = 0
+    while True:
+        idx = block.find("SocRegistrySeed(", cursor)
+        if idx < 0:
+            break
+        body_start = idx + len("SocRegistrySeed(")
+        depth = 1
+        j = body_start
+        while j < len(block) and depth > 0:
+            if block[j] == "(":
+                depth += 1
+            elif block[j] == ")":
+                depth -= 1
+            j += 1
+        assert depth == 0, "Unbalanced parentheses in SocRegistrySeed"
+        body = block[body_start : j - 1]
+        cursor = j
+
+        def str_field(name: str) -> str:
+            m = re.search(rf'\b{name}\s*=\s*"((?:\\.|[^"\\])*)"', body)
+            assert m, f"Missing string field '{name}' in SocRegistrySeed:\n{body}"
+            return _unescape_quoted_literal(m.group(1), '"')
+
+        if re.search(r"\bmodelPrefixes\s*=\s*emptyList\(\)", body):
+            model_prefixes: list[str] = []
+        else:
+            pm = re.search(r"\bmodelPrefixes\s*=\s*listOf\(([^)]*)\)", body)
+            assert pm, f"Missing modelPrefixes in SocRegistrySeed:\n{body}"
+            model_prefixes = _extract_quoted_literals(pm.group(1), '"')
+
+        if re.search(r"\bsocIds\s*=\s*emptyList\(\)", body):
+            soc_ids: list[int] = []
+        else:
+            sm = re.search(r"\bsocIds\s*=\s*listOf\(([^)]*)\)", body)
+            assert sm, f"Missing socIds in SocRegistrySeed:\n{body}"
+            soc_ids = [int(tok.strip()) for tok in sm.group(1).split(",") if tok.strip()]
+
+        seeds.append(
+            {
+                "canonicalCode": str_field("canonicalCode"),
+                "vendor": str_field("vendor"),
+                "modelPrefixes": model_prefixes,
+                "socIds": soc_ids,
+                "marketingName": str_field("marketingName"),
+                "targetTag": str_field("targetTag"),
+                "hexagonArch": str_field("hexagonArch"),
+                "supportTier": str_field("supportTier"),
+                "chipQueryParam": str_field("chipQueryParam"),
+            }
+        )
+    return w4_arches, seeds
+
+
+def _parse_generated_dart_sets(dart_text: str) -> tuple[list[str], list[str]]:
+    arch_match = re.search(
+        r"const Set<String> kW4a16HexagonArches\s*=\s*\{([^}]*)\};",
+        dart_text,
+    )
+    assert arch_match, "Missing kW4a16HexagonArches in soc_arches_gen.dart"
+    tag_match = re.search(
+        r"const Set<String> kW4a16TargetTags\s*=\s*\{([^}]*)\};",
+        dart_text,
+    )
+    assert tag_match, "Missing kW4a16TargetTags in soc_arches_gen.dart"
+    return (
+        _extract_quoted_literals(arch_match.group(1), "'"),
+        _extract_quoted_literals(tag_match.group(1), "'"),
+    )
+
+
 def test_generated_soc_artifacts_match_soc_registry_strictly() -> None:
     codegen = _load_codegen_module()
     outputs = codegen.rendered_outputs(SOC_REGISTRY_PATH)
@@ -48,11 +185,85 @@ def test_generated_soc_artifacts_match_soc_registry_strictly() -> None:
     for path, rendered in outputs.items():
         rel = path.relative_to(REPO_ROOT)
         assert path.is_file(), f"Missing generated file: {rel}"
-        actual = path.read_text(encoding="utf-8")
-        assert actual == rendered, (
-            f"{rel} is out of sync with soc_registry.toml; "
+        actual_bytes = path.read_bytes()
+        expected_bytes = rendered.encode("utf-8")
+        assert actual_bytes == expected_bytes, (
+            f"{rel} is out of sync (byte mismatch) with soc_registry.toml; "
             "run: python3 scripts/gen_soc_arches_header.py --write"
         )
+
+
+def test_generated_kotlin_and_dart_semantics_independently_match_toml() -> None:
+    codegen = _load_codegen_module()
+    registry = tomllib.loads(SOC_REGISTRY_PATH.read_text(encoding="utf-8"))
+
+    sorted_w4 = sorted(
+        (entry for entry in registry["hexagon_arch"] if entry["native_w4a16"]),
+        key=lambda e: e["arch"],
+    )
+    expected_w4_arches = [f"v{entry['arch']}" for entry in sorted_w4]
+    expected_w4_tags = [entry["target_tag"] for entry in sorted_w4]
+
+    kt_text = codegen.KOTLIN_GEN_PATH.read_bytes().decode("utf-8")
+    kt_w4_arches, kt_seeds = _parse_generated_kotlin_seeds(kt_text)
+    assert kt_w4_arches == expected_w4_arches, (
+        f"SocGuideSpecsGen.kt W4A16_HEXAGON_ARCHES drift: {kt_w4_arches} != {expected_w4_arches}"
+    )
+
+    expected_seeds: list[dict[str, object]] = []
+    for reg in registry["soc"]:
+        soc_id = reg["id"].lower()
+        vendor = reg["vendor"]
+        hex_arch = reg["hexagon_arch"]
+        arch_str = f"v{hex_arch}" if hex_arch > 0 else ""
+        status = reg["status"]
+        if vendor == "mediatek":
+            chip_query_param = soc_id
+        elif vendor == "qualcomm" and (status in {"verified", "compat"} or hex_arch == 69):
+            chip_query_param = arch_str
+        else:
+            chip_query_param = "other"
+        expected_seeds.append(
+            {
+                "canonicalCode": soc_id.upper(),
+                "vendor": vendor,
+                "modelPrefixes": list(reg["model_tokens"]),
+                "socIds": list(reg["soc_ids"]),
+                "marketingName": reg["marketing_name"],
+                "targetTag": reg["target_tag"],
+                "hexagonArch": arch_str,
+                "supportTier": status,
+                "chipQueryParam": chip_query_param,
+            }
+        )
+
+    assert len(kt_seeds) == len(expected_seeds), "SocRegistrySeed count mismatch"
+    assert kt_seeds == expected_seeds, "SocGuideSpecsGen.kt entries drift from soc_registry.toml"
+
+    dart_text = codegen.DART_GEN_PATH.read_bytes().decode("utf-8")
+    dart_w4_arches, dart_w4_tags = _parse_generated_dart_sets(dart_text)
+    assert dart_w4_arches == expected_w4_arches, (
+        f"soc_arches_gen.dart kW4a16HexagonArches drift: {dart_w4_arches} != {expected_w4_arches}"
+    )
+    assert dart_w4_tags == expected_w4_tags, (
+        f"soc_arches_gen.dart kW4a16TargetTags drift: {dart_w4_tags} != {expected_w4_tags}"
+    )
+
+
+def test_codegen_check_rejects_crlf_byte_drift(monkeypatch, tmp_path: Path) -> None:
+    codegen = _load_codegen_module()
+    outputs = codegen.rendered_outputs(SOC_REGISTRY_PATH)
+    target = tmp_path / "soc_arches_gen.dart"
+    expected_text = outputs[codegen.DART_GEN_PATH]
+    target.write_bytes(expected_text.replace("\n", "\r\n").encode("utf-8"))
+
+    monkeypatch.setattr(codegen, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(codegen, "REGISTRY_PATH", tmp_path / "soc_registry.toml")
+    monkeypatch.setattr(codegen, "rendered_outputs", lambda _path: {target: expected_text})
+    assert codegen.main(["--check"]) == 1
+
+    target.write_bytes(expected_text.encode("utf-8"))
+    assert codegen.main(["--check"]) == 0
 
 
 def test_soc_registry_core_invariants() -> None:

@@ -110,6 +110,14 @@ void main() {
       // Surrogate pair starting at code-point 65 must be excluded cleanly.
       final emojiAt65 = '${'a' * RoleLimits.maxPromptChars}😀';
       expect(sanitizeRolePrompt(emojiAt65), 'a' * RoleLimits.maxPromptChars);
+
+      // U+FEFF (BOM / ZWNBSP) is NOT whitespace in Rust or Kotlin and must be
+      // preserved; at code-point 64 it occupies the final slot and truncates 'b'.
+      final feffAt64 = '${'a' * (RoleLimits.maxPromptChars - 1)}\uFEFFb';
+      final cappedFeff = sanitizeRolePrompt(feffAt64);
+      expect(cappedFeff.runes.length, RoleLimits.maxPromptChars);
+      expect(cappedFeff, '${'a' * (RoleLimits.maxPromptChars - 1)}\uFEFF');
+      expect(sanitizeRolePrompt('\uFEFFhello\uFEFF'), '\uFEFFhello\uFEFF');
     });
 
     test('BuiltinDefaultBacking invariants', () {
