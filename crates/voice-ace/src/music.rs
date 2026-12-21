@@ -1,0 +1,295 @@
+//! Stateful Music LM generation aligned with `ExecMode::RecurrentStateful`.
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use voice_contract::{CancelToken, TtsError};
+
+use crate::{
+    config::{AceConfig, LM_VOCAB, LM_WIDTH},
+    invalid, load_f32, save_f32, wall_ms, Flash,
+};
+
+const SHARD_IDS: [&str; 8] = [
+    "music0", "music1", "music2", "music3", "music4", "music5", "write", "head",
+];
+
+/// Read and validate `expected_tokens` whitespace-separated music token IDs in `[0, LM_VOCAB)`.
+pub fn read_ids(path: &Path, expected_tokens: usize) -> Result<Vec<usize>, TtsError> {
+    if expected_tokens == 0 { return Err(invalid("expected_tokens must be > 0")); }
+    let text = std::fs::read_to_string(path).map_err(|e| invalid(format!("read {}: {e}", path.display())))?;
+    let ids: Vec<usize> = text.split_whitespace().map(str::parse).collect::<Result<_, _>>()
+        .map_err(|e| invalid(format!("parse {}: {e}", path.display())))?;
+    if ids.len() != expected_tokens || ids.iter().any(|&i| i >= LM_VOCAB) {
+        return Err(invalid(format!("invalid sequence in {}: got {}, expected {expected_tokens}", path.display(), ids.len())));
+    }
+    Ok(ids)
+}
+
+/// Infer and validate `prefix_len` from the byte size of `lm.prefix`.
+pub fn infer_prefix_len(prefix_path: &Path, capacity: usize, tokens: usize) -> Result<usize, TtsError> {
+    let meta = std::fs::metadata(prefix_path).map_err(|e| invalid(format!("stat {}: {e}", prefix_path.display())))?;
+    let row_bytes = (LM_WIDTH * 4) as u64;
+    if meta.len() == 0 || meta.len() % row_bytes != 0 {
+        return Err(invalid(format!("{} must be a non-empty multiple of {row_bytes} bytes", prefix_path.display())));
+    }
+    let prefix_len = usize::try_from(meta.len() / row_bytes).map_err(|_| invalid("prefix_len overflow"))?;
+    let total = prefix_len.checked_add(tokens).ok_or_else(|| invalid("prefix_len + tokens overflow"))?;
+    if total > capacity {
+        return Err(invalid(format!("prefix_len ({prefix_len}) + tokens ({tokens}) > capacity ({capacity})")));
+    }
+    Ok(prefix_len)
+}
+
+/// Build direct-indexed RoPE + causal mask control rows matching `cache_graph.controls`.
+pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usize) -> Result<Vec<f32>, TtsError> {
+    let end = start.checked_add(n).ok_or_else(|| invalid("control span overflow"))?;
+    let required_w = 64usize.checked_add(capacity).and_then(|v| v.checked_add(n)).ok_or_else(|| invalid("control width overflow"))?;
+    if n == 0 || end > capacity || ctrl_w < required_w {
+        return Err(invalid(format!("invalid control args: start={start}, n={n}, cap={capacity}, ctrl_w={ctrl_w}")));
+    }
+    let mut buf = vec![0.0f32; n.checked_mul(ctrl_w).ok_or_else(|| invalid("control buffer overflow"))?];
+    for i in 0..n {
+        let pos = start + i;
+        let row = &mut buf[i * ctrl_w..(i + 1) * ctrl_w];
+        for j in 0..32 {
+            let theta = pos as f64 * 1e7_f64.powf(-(j as f64) / 32.0);
+            (row[j], row[j + 32]) = (theta.cos() as f32, theta.sin() as f32);
+        }
+        if start < capacity { row[64 + start..64 + capacity].fill(-10000.0); }
+        if i + 1 < n { row[64 + capacity + i + 1..64 + capacity + n].fill(-10000.0); }
+    }
+    Ok(buf)
+}
+
+/// Exact FP32 orthogonal loop injection on CPU (avoids extra FastRPC roundtrips per token).
+pub fn ortho_inject_cpu(state: &mut [f32], update: &[f32], decay: &[f32], rows: usize) {
+    for r in 0..rows {
+        let s = &mut state[r * LM_WIDTH..(r + 1) * LM_WIDTH];
+        let u = &update[r * LM_WIDTH..(r + 1) * LM_WIDTH];
+        let mut max_abs = 0.01f32;
+        for i in 0..LM_WIDTH {
+            s[i] *= decay[i];
+            max_abs = max_abs.max(u[i].abs());
+        }
+        let inv = 1.0 / max_abs;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for i in 0..LM_WIDTH {
+            let sc = (u[i] * inv) as f64;
+            num += (s[i] as f64) * sc;
+            den += sc * sc;
+        }
+        let eps = (0.001 * inv) as f64;
+        let factor = (num / (den + eps * eps)) as f32;
+        for i in 0..LM_WIDTH {
+            s[i] = (s[i] - u[i] * inv * factor) + u[i];
+        }
+    }
+}
+
+/// Sampling parameters for the Music LM head.
+#[derive(Debug, Clone, Copy)]
+pub struct SampleParams { pub temperature: f32, pub top_k: usize, pub top_p: f32, pub rep_penalty: f32, pub rep_window: usize }
+
+impl Default for SampleParams {
+    fn default() -> Self { Self { temperature: 1.0, top_k: 100, top_p: 0.95, rep_penalty: 1.2, rep_window: 50 } }
+}
+
+/// Official ACE Music sampling with repetition penalty, top-k, top-p, and temperature.
+pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, seed: &mut u64) -> usize {
+    if scores.is_empty() { return 0; }
+    let pen = params.rep_penalty.max(1e-6);
+    for &i in history.iter().rev().take(params.rep_window) {
+        if let Some(v) = scores.get_mut(i) { *v = if *v < 0.0 { *v * pen } else { *v / pen }; }
+    }
+    if params.temperature <= 0.0 {
+        return scores.iter().enumerate().max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i))).map(|(i, _)| i).unwrap_or(0);
+    }
+    let k = params.top_k.clamp(1, scores.len());
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    if k < order.len() {
+        order.select_nth_unstable_by(k, |&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
+        order.truncate(k);
+    }
+    order.sort_unstable_by(|&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
+    let (max, mut total, mut sum) = (scores[order[0]], 0.0f32, 0.0f32);
+    for &i in &order { scores[i] = ((scores[i] - max) / params.temperature).exp(); total += scores[i]; }
+    for &i in &order { sum += scores[i]; if sum >= total * params.top_p { break; } }
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut draw = ((*seed >> 40) as f32 / 16_777_216.0) * sum;
+    for &i in &order { draw -= scores[i]; if draw < 0.0 { return i; } }
+    order[0]
+}
+
+pub fn shard_ids() -> &'static [&'static str] { &SHARD_IDS }
+
+/// Logical `(shard_index, slot_id)` execution schedule for `loop_depth` 1 or 2.
+pub fn visit_schedule(loop_depth: usize) -> Result<Vec<(usize, u8)>, TtsError> {
+    match loop_depth {
+        1 => Ok(vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]),
+        2 => Ok(vec![(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (4, 0), (5, 0)]),
+        _ => Err(invalid(format!("unsupported loop_depth {loop_depth}"))),
+    }
+}
+
+pub struct LmRequest<'a> {
+    pub cfg: &'a AceConfig, pub data_dir: &'a Path, pub out_dir: &'a Path,
+    pub seed: u64, pub replay_ids: Option<&'a Path>, pub sample_params: SampleParams,
+}
+
+fn check_write_len(actual: usize, n: usize) -> Result<(), TtsError> {
+    let expected = n.checked_mul(LM_WIDTH).ok_or_else(|| invalid("write size overflow"))?;
+    if actual != expected {
+        return Err(invalid(format!("write output len {actual} != expected {expected}")));
+    }
+    Ok(())
+}
+
+/// Run stateful Music LM prefill and token generation on an activated [`Flash`] group.
+pub fn generate_stateful(
+    model: &Flash,
+    req: &LmRequest<'_>,
+    cancel: &CancelToken,
+) -> Result<Vec<usize>, TtsError> {
+    req.cfg.validate()?;
+    let cfg = req.cfg;
+    let ctrl_w = cfg.ctrl_width()?;
+    let prefix_path = req.data_dir.join("lm.prefix");
+    let prefix_len = infer_prefix_len(&prefix_path, cfg.capacity, cfg.tokens)?;
+    let prefix = load_f32(&prefix_path, prefix_len * LM_WIDTH)?;
+    let initial = load_f32(&req.data_dir.join("loop_initial"), cfg.capacity * LM_WIDTH)?;
+    let decay = load_f32(&req.data_dir.join("loop_decay"), LM_WIDTH)?;
+    let mut table = File::open(req.data_dir.join("music_emb"))
+        .map_err(|e| invalid(format!("open music_emb: {e}")))?;
+    let fixed = req.replay_ids.map(|p| read_ids(p, cfg.tokens)).transpose()?;
+    let visits = visit_schedule(cfg.loop_depth)?;
+    for &(idx, _) in &visits {
+        model.verify_recurrent_shard(SHARD_IDS[idx], cfg.capacity, LM_WIDTH, ctrl_w)?;
+    }
+    let pf_chunk = visits
+        .iter()
+        .map(|&(idx, _)| SHARD_IDS[idx])
+        .chain(std::iter::once("write"))
+        .try_fold(cfg.prefill, |acc, id| model.effective_prefill_chunk(id).map(|c| acc.min(c)))?;
+    let out_name = if fixed.is_some() { "replay.ids" } else { "sample.ids" };
+    let mut output = File::create(req.out_dir.join(out_name)).map_err(|e| invalid(format!("create {out_name}: {e}")))?;
+
+    let t_start = wall_ms();
+    let (mut x, mut next_x) = (vec![0.0f32; pf_chunk * LM_WIDTH], vec![0.0f32; pf_chunk * LM_WIDTH]);
+    let mut write = Vec::new();
+    let mut advance = |hidden: &mut Vec<f32>, pos: usize, n: usize| -> Result<(), TtsError> {
+        let ctrl = control_rows_direct(pos, n, cfg.capacity, ctrl_w)?;
+        next_x.resize(n * LM_WIDTH, 0.0);
+        for (step_idx, &(shard_idx, slot_id)) in visits.iter().enumerate() {
+            if shard_idx == 2 {
+                if step_idx == 2 {
+                    write = model.run("write", hidden, cancel)?;
+                    check_write_len(write.len(), n)?;
+                    hidden.copy_from_slice(&initial[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
+                }
+                ortho_inject_cpu(hidden, &write, &decay, n);
+            }
+            model.run_recurrent_slot(SHARD_IDS[shard_idx], hidden, &ctrl, n, slot_id, pos, &mut next_x[..n * LM_WIDTH], cancel)?;
+            std::mem::swap(hidden, &mut next_x);
+        }
+        Ok(())
+    };
+
+    let (mut pos, mut step_x) = (0usize, vec![0.0f32; LM_WIDTH]);
+    while pos < prefix_len {
+        let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
+        x.resize(n * LM_WIDTH, 0.0);
+        x.copy_from_slice(&prefix[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
+        advance(&mut x, pos, n)?;
+        if pos + n == prefix_len {
+            step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
+        }
+        pos += n;
+    }
+    let t_prefill = wall_ms();
+    let (mut seed, mut history, mut emb_buf) = (req.seed, Vec::with_capacity(cfg.tokens), vec![0u8; LM_WIDTH * 4]);
+    for step in 0..cfg.tokens {
+        let logits = model.run("head", &step_x, cancel)?;
+        if logits.len() != LM_VOCAB {
+            return Err(invalid(format!("bad logit len {}", logits.len())));
+        }
+        let id = if let Some(ref ids) = fixed {
+            save_f32(&req.out_dir.join(format!("scores{step}.f32")), &logits)?;
+            ids[step]
+        } else {
+            choose(logits, &history, &req.sample_params, &mut seed)
+        };
+        history.push(id);
+        writeln!(output, "{id}").map_err(|e| invalid(format!("write {out_name}: {e}")))?;
+        if step + 1 == cfg.tokens {
+            break;
+        }
+        table
+            .seek(SeekFrom::Start((id * LM_WIDTH * 4) as u64))
+            .and_then(|_| table.read_exact(&mut emb_buf))
+            .map_err(|e| invalid(format!("read music_emb[{id}]: {e}")))?;
+        for (dst, &chunk) in step_x.iter_mut().zip(emb_buf.as_chunks::<4>().0.iter()) {
+            *dst = f32::from_le_bytes(chunk);
+        }
+        advance(&mut step_x, prefix_len + step, 1)?;
+    }
+    let decode_ms = wall_ms() - t_prefill;
+    println!(
+        "music_stateful depth={} pf={} prefix={} tokens={} prefill_ms={:.1} decode_ms={:.1} ms_per_tok={:.2} decode_rtf={:.3}",
+        cfg.loop_depth, pf_chunk, prefix_len, cfg.tokens, t_prefill - t_start,
+        decode_ms, decode_ms / (cfg.tokens as f64), (decode_ms / 1000.0) / cfg.window_secs(),
+    );
+    Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ctrl_width;
+
+    #[test]
+    fn control_rows_direct_matches_reference_across_capacities() {
+        for (cap, start, n) in [(328, 0, 16), (328, 200, 1), (1104, 317, 8), (1104, 317, 16)] {
+            let cw = ctrl_width(cap, 16).unwrap();
+            let buf = control_rows_direct(start, n, cap, cw).unwrap();
+            assert_eq!(buf.len(), n * cw);
+            for i in 0..n {
+                let row = &buf[i * cw..(i + 1) * cw];
+                for j in 0..32 {
+                    let theta = (start + i) as f64 * 1e7_f64.powf(-(j as f64) / 32.0);
+                    assert!((row[j] - theta.cos() as f32).abs() < 1e-6);
+                    assert!((row[j + 32] - theta.sin() as f32).abs() < 1e-6);
+                }
+                assert!(row[64..64 + start].iter().all(|&v| v == 0.0));
+                assert!(row[64 + start..64 + cap].iter().all(|&v| v == -10000.0));
+                assert!(row[64 + cap..=64 + cap + i].iter().all(|&v| v == 0.0));
+                if i + 1 < n {
+                    assert!(row[64 + cap + i + 1..64 + cap + n].iter().all(|&v| v == -10000.0));
+                }
+            }
+        }
+        assert!(control_rows_direct(320, 16, 328, 512).is_err());
+        assert!(control_rows_direct(0, 1, 328, 300).is_err());
+    }
+
+    #[test]
+    fn visit_schedule_and_sampling_invariants() {
+        assert_eq!(visit_schedule(1).unwrap(), vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]);
+        let d2 = visit_schedule(2).unwrap();
+        assert_eq!((d2.len(), d2[2], d2[4], d2[3], d2[5]), (8, (2, 0), (2, 1), (3, 0), (3, 1)));
+        assert!(visit_schedule(3).is_err());
+
+        let mut values = vec![-100.0f32; LM_VOCAB];
+        values[50] = 100.0;
+        assert_eq!(choose(values, &[], &SampleParams::default(), &mut 43), 50);
+
+        let (mut state, mut update, decay) = (vec![0.0; LM_WIDTH], vec![0.0; LM_WIDTH], vec![1.0; LM_WIDTH]);
+        (state[0], state[1], update[0]) = (3.0, 4.0, 2.0);
+        ortho_inject_cpu(&mut state, &update, &decay, 1);
+        assert!((state[0] - 2.0).abs() < 1e-3 && (state[1] - 4.0).abs() < 1e-3);
+        assert!(check_write_len(LM_WIDTH, 1).is_ok() && check_write_len(LM_WIDTH - 1, 1).is_err() && check_write_len(0, usize::MAX).is_err());
+    }
+}
