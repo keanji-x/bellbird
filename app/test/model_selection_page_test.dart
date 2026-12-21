@@ -1267,6 +1267,7 @@ void main() {
         expect(find.byKey(const Key('model_source_cn')), findsNothing);
         expect(find.text('暂不支持此芯片'), findsOneWidget);
         expect(find.textContaining(c.expectedSnippet), findsOneWidget);
+        expect(find.textContaining('8 Elite Gen 6 (v85)'), findsOneWidget);
         expect(find.textContaining('8 Elite Gen 5 (v81)'), findsOneWidget);
 
         // Browser open failure falls back to copying link + snackbar.
@@ -1298,7 +1299,7 @@ void main() {
   );
 
   testWidgets(
-    'Onboarding shows needs_adaptation guidance for detect_only SM8635 and unknown SM8950 with zero PII copy',
+    'Onboarding shows needs_adaptation guidance for detect_only SM8635 and unknown SM9999 with zero PII copy',
     (tester) async {
       String? copiedClipboard;
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -1336,10 +1337,10 @@ void main() {
         ),
         (
           guide: const DeviceModelGuideInfo(
-            socModel: 'SM8950',
+            socModel: 'SM9999',
             hardware: 'qcom',
             board: 'canoe',
-            displaySocCode: 'SM8950',
+            displaySocCode: 'SM9999',
             vendor: '',
             targetTag: 'unknown',
             hexagonArch: '',
@@ -1479,6 +1480,39 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('chip_guidance_needs_adaptation')), findsNothing);
       expect(find.text('SM8850 · v81'), findsOneWidget);
+      expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
+
+      // Update to supported SM8950 (v85) with derived chipSupportState.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  socModel: 'SM8950',
+                  hardware: 'qcom',
+                  displaySocCode: 'SM8950',
+                  chipNameZh: '骁龙 8 至尊版 Gen 6',
+                  chipNameEn: 'Snapdragon 8 Elite Gen 6',
+                  vendor: 'qualcomm',
+                  targetTag: 'qnn:v85',
+                  hexagonArch: 'v85',
+                  supportTier: 'compat',
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chip_guidance_needs_adaptation')), findsNothing);
+      expect(find.text('SM8950 · v85'), findsOneWidget);
       expect(find.byKey(const Key('model_source_cn')), findsOneWidget);
 
       // Update to supported SM8750 (v79).
@@ -3291,7 +3325,7 @@ void main() {
         litertPluginBundled: true,
       );
       const qcomUnknown = DeviceModelGuideInfo(
-        socModel: 'SM8950',
+        socModel: 'SM9999',
         hardware: 'qcom',
         vendor: 'qualcomm',
         targetTag: 'unknown',

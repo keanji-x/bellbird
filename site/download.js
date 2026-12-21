@@ -1,4 +1,8 @@
 const CHIP_ALIASES = new Map([
+  ["sd8eliteg6", "v85"],
+  ["8elitegen6", "v85"],
+  ["sm8950", "v85"],
+  ["sm8975", "v85"],
   ["sd8eliteg5", "v81"],
   ["8elitegen5", "v81"],
   ["sm8850", "v81"],
@@ -127,8 +131,8 @@ function makeActionLink(href, text, className) {
 
 function supportedSummary() {
   return tr(
-    "当前支持范围：骁龙 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)",
-    "Supported range: Snapdragon 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)",
+    "当前支持范围：骁龙 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)",
+    "Supported range: Snapdragon 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)",
   );
 }
 
@@ -255,7 +259,7 @@ if (en) {
     "In-place downgrade may be unavailable. Open Bellbird after installing to download a matching model. ";
   get("notes").textContent = "Release notes ↗";
   get("boundary-note").textContent =
-    "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned via Vulkan GPU.";
+    "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned via Vulkan GPU.";
   get("help-prefix").textContent = "Unsure about your chipset?";
   get("detect-link").textContent = "Download Bellbird-Detect.apk";
   get("issue-link").textContent = "File device report ↗";

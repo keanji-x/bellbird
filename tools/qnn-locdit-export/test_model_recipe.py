@@ -207,5 +207,8 @@ def test_registered_soc_resolves_without_reusing_arch_default():
     from qnn_targets import resolve_target
     assert resolve_target("v69", "voxcpm2-npu-sm8450").soc_model == "36"
     assert resolve_target("v69").soc_model == "42"
+    assert resolve_target("v85").soc_model == "113"
+    assert resolve_target("v85", "voxcpm2-npu-sm8950").soc_model == "113"
+    assert resolve_target("v85", "voxcpm2-npu-sm8975").soc_model == "103"
     with pytest.raises(ValueError):
         resolve_target("v81", "voxcpm2-npu-sm8750")

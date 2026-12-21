@@ -67,7 +67,7 @@ class DeviceModelGuideInfo {
   final int appVersionCode;
   final bool litertPluginBundled;
 
-  static const Set<String> _w4a16Arches = {'v73', 'v75', 'v79', 'v81'};
+  static const Set<String> _w4a16Arches = {'v73', 'v75', 'v79', 'v81', 'v85'};
   static const Set<String> _litertNpuSelfProbeVendors = {'mediatek', 'google'};
 
   /// Effective chipset support classification, falling back to derivation from
@@ -117,7 +117,8 @@ class DeviceModelGuideInfo {
         cleanTag == 'qnn:v73' ||
         cleanTag == 'qnn:v75' ||
         cleanTag == 'qnn:v79' ||
-        cleanTag == 'qnn:v81';
+        cleanTag == 'qnn:v81' ||
+        cleanTag == 'qnn:v85';
     if (isW4a16 && (cleanTier == 'verified' || cleanTier == 'compat')) {
       return ChipSupportState.supported;
     }

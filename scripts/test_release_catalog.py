@@ -47,6 +47,7 @@ def manifest():
         "devices": [
             {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
             {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8950", "also": ["sm8975"]},
             {"soc": "sm8850"},
             {"soc": "sm8550"},
             {"soc": "mt6991", "unsupported": True},
@@ -323,10 +324,11 @@ def test_active_channel_does_not_rewrite_partial_history(manifest):
 def test_chip_table_without_phones(manifest):
     public, _ = catalog(manifest)
     assert "phones" not in public
-    assert set(public["chips"]) == {"v81", "v79", "v75", "v73", "v69", "mt6991"}
+    assert set(public["chips"]) == {"v85", "v81", "v79", "v75", "v73", "v69", "mt6991"}
     assert "previewUrl" not in public["chips"]["v79"]
     for lang in ("zh", "en"):
         text = table(public, lang)
+        assert "| `v85` |" in text
         assert "| `v81` |" in text
         assert "| `v79` |" in text
         assert "| `v75` |" in text
@@ -357,7 +359,7 @@ def test_verified_device_is_explicit(manifest):
 
 def test_supported_and_unsupported_reasons(manifest):
     public, _ = catalog(manifest)
-    for key in ("v81", "v79", "v75", "v73"):
+    for key in ("v85", "v81", "v79", "v75", "v73"):
         chip = public["chips"][key]
         assert chip["supported"] and not chip["unsupported"]
         assert chip["core"] == "core_qcom"
@@ -684,6 +686,7 @@ def archive_manifest():
         "devices": [
             {"soc": "sm8750", "device": {"zh": "小米 15", "en": "Xiaomi 15", "verified": True}},
             {"soc": "sm8650", "device": {"zh": "联想 TB710FU", "en": "Lenovo TB710FU", "issue": 17}},
+            {"soc": "sm8950", "also": ["sm8975"]},
             {"soc": "sm8850"},
             {"soc": "sm8550"},
             {"soc": "mt6991", "unsupported": True},

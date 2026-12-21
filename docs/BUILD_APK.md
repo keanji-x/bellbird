@@ -28,7 +28,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 
 | Profile ID | Target Hardware | Offload Mode | Bundled Artifacts |
 | :--- | :--- | :--- | :--- |
-| `voxcpm2-core-qcom` | Supported Qualcomm native `W4A16` NPU tiers (`v73`/`v75`/`v79`/`v81`) | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with Ed25519-signed `.bbpack` model archives |
+| `voxcpm2-core-qcom` | Supported Qualcomm native `W4A16` NPU tiers (`v73`/`v75`/`v79`/`v81`/`v85`) | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with Ed25519-signed `.bbpack` model archives |
 | `voxcpm2-npu-v79` (**default**) | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Full-NPU Slim (`slim_npu=true`, 5 subgraphs) | Slim `voxcpm2.qtts` (`~490 MiB`, keeps voice cloning, strips 1.41 GiB duplicate CPU weights) + compressed `v79` graphs + ABI v3 QNN plugin (`~1.72 GiB`) |
 | `voxcpm2-npu-v75` | Snapdragon 8 Gen 3 (`SM8650` / Hexagon `v75`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v75` graphs + ABI v3 QNN plugin |
 | `voxcpm2-npu-v81` | Snapdragon 8 Elite Gen 5 (`SM8850` / Hexagon `v81`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v81` graphs + ABI v3 QNN plugin |
@@ -102,12 +102,12 @@ Official `v0.4.0+` releases split distribution cleanly across three channels (le
 
 | Track | Standardized Asset Name (`--release-naming`) | Typical Size | Permissions & Release Gates | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, signed (configure `tools/detect-app/android/key.properties` for release signing) | Identifies SoC / `soc_id` and Hexagon ISA (`v73`/`v75`/`v79`/`v81`; flags `v69` & non-Qualcomm chips) |
+| **1. Detect (Hardware Probe)** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` permissions, 16 KB aligned, signed (configure `tools/detect-app/android/key.properties` for release signing) | Identifies SoC / `soc_id` and Hexagon ISA (`v73`/`v75`/`v79`/`v81`/`v85`; flags `v69` & non-Qualcomm chips) |
 | **2. Core (Qualcomm Main App)** | `bellbird-<ver>-qcom-arm64.apk` | `~35–65 MB` | `0` `QUERY_ALL_PACKAGES` (`INTERNET` strictly for `models.json` and `.bbpack` downloads; 100% offline inference, zero telemetry), `0` `.qtts` / `0` `.ctx.onnx`, 16 KB aligned, release-signed | Single Qualcomm arm64-v8a app bundling ABI v3 `libvoice_plugin_qnn.so` + common & multi-arch Hexagon Stub/Skel runtime libs |
 | **3. `.bbpack` (Signed Model Archive)** | `bellbird-model-<ver>-<release_slug>.bbpack` (from `build-apk.py --release-naming`; `models.json` may reference hosted filenames such as `bellbird-voxcpm2-v79.bbpack`) | Per-model / SoC tier | Ed25519-signed `pack_manifest.json` + SHA-256 per file, `ZIP_STORED` `.qtts` | Pure-data `.qtts` + `accel/qnn/*` + `accel_bundle_manifest.json` downloaded in-app (ModelScope / HF) or imported via Local Folder |
 
 > **Hardware Support & Platform Roadmap**:
-> - **Supported (native `W4A16`)**: `v81` (8 Elite Gen 5), `v79` (8 Elite), `v75` (8 Gen 3), `v73` (8 Gen 2; 8s Gen 3/4 and 7+ Gen 3 are `detect_only` pending real-device `soc_id` verification).
+> - **Supported (native `W4A16`)**: `v85` (8 Elite Gen 6 / Extreme Gen 6), `v81` (8 Elite Gen 5), `v79` (8 Elite), `v75` (8 Gen 3), `v73` (8 Gen 2; 8s Gen 3/4 and 7+ Gen 3 are `detect_only` pending real-device `soc_id` verification).
 > - **Unsupported**: `v69` (8+/8 Gen 1 and earlier, lacks native `W4A16`) and pure-CPU generic distribution buckets.
 > - **MediaTek Dimensity (e.g., 9400+)**: NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
 
@@ -123,10 +123,10 @@ Official `v0.4.0+` releases split distribution cleanly across three channels (le
 
 Prepare a flat runtime library directory (for example `target/qnn-runtime/qcom/`, regular files only — symlinks are refused):
 - **Required common libs** (`required_runtime_libs`): `libonnxruntime.so`, `libQnnHtp.so`, `libQnnSystem.so`
-- **Multi-arch optional pairs** (`optional_arch_runtime_libs`): `libQnnHtpV{69,73,75,79,81}{Stub,Skel}.so`
+- **Multi-arch optional pairs** (`optional_arch_runtime_libs`): `libQnnHtpV{69,73,75,79,81,85}{Stub,Skel}.so`
   - Every complete `(Stub, Skel)` pair present in `runtime_libs_dir` is safely staged, audited in the final signed Core APK ZIP, and recorded under `bundled_hexagon_arches` in `build-receipt.json`.
   - Half-pairs (Stub without Skel or vice versa), zero present arch pairs, or symlinks fail closed; stray unlisted `.so` files in `runtime_libs_dir` are never staged.
-  - Official `v0.4.0+` releases target the supported native `W4A16` tiers (`v73`, `v75`, `v79`, `v81`).
+  - Official `v0.4.0+` releases target the supported native `W4A16` tiers (`v73`, `v75`, `v79`, `v81`, `v85`).
 
 **Automatic monotonic `versionCode` derivation (`v0.4.0+`)**:
 

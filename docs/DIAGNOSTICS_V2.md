@@ -25,7 +25,7 @@ For external analysis, parse the fenced report by lines, accepting appended fiel
 | Fields | Meaning |
 | --- | --- |
 | core_code, sdk, process_bits, page_bytes | APK code, Android API level, process width and runtime page size |
-| target, cdsp_visible | Registry tier V69/V73/V75/V79/V81 or UNKNOWN and visibility of a CDSP node. Visibility alone does not establish offload |
+| target, cdsp_visible | Registry tier V69/V73/V75/V79/V81/V85 or UNKNOWN and visibility of a CDSP node. Visibility alone does not establish offload |
 | previous_exit, previous_stage, stage_count | Android's latest package exit (UNKNOWN, CRASH, CRASH_NATIVE, LOW_MEMORY, ANR, USER, OTHER), saved phase and transition count. One 8-byte shared word in noBackupFilesDir is consumed once before init. The count survives reset. No signal handler or synchronous hot-path file writes. Power loss and repeated crashes can erase evidence |
 | pack, signature_rejected, pack_code, pack_init | Discovery trust state, rejected signatures, version and last companion attempt, preserved across local fallback |
 | source, qnn_plugin, accel_stage, init | Winning or attempted source tier, QNN presence, staging verification and initialization result |

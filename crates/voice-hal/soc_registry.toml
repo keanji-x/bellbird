@@ -61,6 +61,14 @@ native_w4a16 = true
 preferred_weight_bits = 4
 example_socs = "SM8850 (Snapdragon 8 Elite Gen 5)"
 
+[[hexagon_arch]]
+arch = 85
+target_tag = "qnn:v85"
+default_qnn_soc_model = 113
+native_w4a16 = true
+preferred_weight_bits = 4
+example_socs = "SM8950 (Snapdragon 8 Elite Gen 6)"
+
 # --- Real-silicon verified Qualcomm Snapdragon flagship SoCs ---
 
 [[soc]]
@@ -142,6 +150,32 @@ qnn_soc_model = 87
 backend = "qnn"
 target_tag = "qnn:v81"
 hexagon_arch = 81
+status = "compat"
+
+[[soc]]
+id = "sm8950"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Elite Gen 6"
+# Linux qcom,ids.h: 735=SM8950. QAIRT 2.53.0 soc_model=113 (8 MB VTCM).
+model_tokens = ["SM8950"]
+soc_ids = [735]
+qnn_soc_model = 113
+backend = "qnn"
+target_tag = "qnn:v85"
+hexagon_arch = 85
+status = "compat"
+
+[[soc]]
+id = "sm8975"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Elite Extreme Gen 6"
+# Linux qcom,ids.h: 707=SM8975. QAIRT 2.53.0 soc_model=103 (12 MB VTCM).
+model_tokens = ["SM8975"]
+soc_ids = [707]
+qnn_soc_model = 103
+backend = "qnn"
+target_tag = "qnn:v85"
+hexagon_arch = 85
 status = "compat"
 
 # --- Newly registered Snapdragon 8s / 7-series (detect_only until community verification) ---

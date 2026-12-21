@@ -48,7 +48,7 @@ def _make_fake_qtts(path: Path, fp_hex: str, *, encoder_stripped: bool = False, 
 def test_list_profiles_includes_npu_buckets_and_shell():
     profs = MOD.list_profiles()
     ids = {p["id"] for p in profs}
-    assert {"voxcpm2-npu-v79", "voxcpm2-npu-v75", "voxcpm2-npu-v81", "voxcpm2-npu-v69", "shell"} <= ids
+    assert {"voxcpm2-npu-v79", "voxcpm2-npu-v75", "voxcpm2-npu-v81", "voxcpm2-npu-v85", "voxcpm2-npu-v69", "shell"} <= ids
     for p in profs:
         assert "error" not in p
 
@@ -1023,6 +1023,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
         "voxcpm2-npu-v75",
         "voxcpm2-npu-v79",
         "voxcpm2-npu-v81",
+        "voxcpm2-npu-v85",
     }
     by_id = {p["id"]: p for p in profs}
     assert by_id["voxcpm2-core-litert"]["target_tag"] == "litert:npu"
@@ -1035,6 +1036,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert by_id["voxcpm2-npu-v75"]["target_tag"] == "qnn:v75"
     assert by_id["voxcpm2-npu-v79"]["target_tag"] == "qnn:v79"
     assert by_id["voxcpm2-npu-v81"]["target_tag"] == "qnn:v81"
+    assert by_id["voxcpm2-npu-v85"]["target_tag"] == "qnn:v85"
     assert by_id["shell"]["target_tag"] == ""
 
     # Direct selection of internal `_` templates MUST be rejected.
@@ -1072,7 +1074,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert p_v69.require_16kb_align is True
     assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(p_v69.forbid_permissions)
 
-    # Verify exact resolved fields for Full-NPU v75 / v79 / v81
+    # Verify exact resolved fields for Full-NPU v75 / v79 / v81 / v85
     expected_full_sgs = [
         "voxcpm2.base_lm.p0",
         "voxcpm2.base_lm.p1",
@@ -1080,7 +1082,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
         "voxcpm2.locdit.b1",
         "voxcpm2.locenc.b1",
     ]
-    for arch_num in (75, 79, 81):
+    for arch_num in (75, 79, 81, 85):
         pid = f"voxcpm2-npu-v{arch_num}"
         p = MOD.resolve_plan(MOD.parse_args(["--profile", pid, "--no-local-config"]))
         assert p.profile_id == pid
@@ -1518,6 +1520,8 @@ def test_qcom_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path: Pat
         "libQnnHtpV79Skel.so",
         "libQnnHtpV81Stub.so",
         "libQnnHtpV81Skel.so",
+        "libQnnHtpV85Stub.so",
+        "libQnnHtpV85Skel.so",
     ]
     assert plan.require_16kb_align is True
     assert plan.require_release_keystore is True
@@ -1882,6 +1886,7 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
         ("voxcpm2-npu-v75", "bellbird-model-v1-sd8gen3-v75.bbpack"),
         ("voxcpm2-npu-v69", "bellbird-model-v1-sd8g1-v69.bbpack"),
         ("voxcpm2-npu-v81", "bellbird-model-v1-sd8eliteg5-v81.bbpack"),
+        ("voxcpm2-npu-v85", "bellbird-model-v1-sd8eliteg6-v85.bbpack"),
     ]
     for prof_id, expected_name in expected_pack_names:
         p_pack_rel = MOD.resolve_plan(

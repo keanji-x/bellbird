@@ -13,10 +13,12 @@ import compile_htp_offline as cho
 
 
 def test_hexagon_target_table_matches_w4a16_boundary() -> None:
-    assert set(cho.HEXAGON_TARGETS.keys()) == {"v69", "v73", "v75", "v79", "v81"}
+    assert set(cho.HEXAGON_TARGETS.keys()) == {"v69", "v73", "v75", "v79", "v81", "v85"}
     assert cho.HEXAGON_TARGETS["v69"].native_w4a16 is False
-    for arch in ("v73", "v75", "v79", "v81"):
+    for arch in ("v73", "v75", "v79", "v81", "v85"):
         assert cho.HEXAGON_TARGETS[arch].native_w4a16 is True
+    # VTCM safety invariant: v85 default must be SM8950 (113, 8 MB VTCM), not SM8975 (103, 12 MB).
+    assert cho.HEXAGON_TARGETS["v85"].soc_model == "113"
 
 
 def test_ort_qnn_sdk_version_mapping() -> None:
@@ -26,6 +28,91 @@ def test_ort_qnn_sdk_version_mapping() -> None:
     assert cho.map_ort_qnn_to_sdk_version("2.9.0") == "2.53.0"
     assert cho.map_ort_qnn_to_sdk_version("9.9.0") is None
     assert cho.map_ort_qnn_to_sdk_version(None) is None
+
+
+@pytest.mark.parametrize(
+    ("target_arch", "ort_ver", "expected"),
+    [
+        ("73", "2.4.0", "73"),
+        ("75", "2.4.0", "75"),
+        ("79", "2.4.0", None),
+        ("81", "2.4.0", None),
+        ("85", "2.4.0", None),
+        ("79", "2.5.0", "79"),
+        ("81", "2.5.0", "81"),
+        ("85", "2.5.0", None),
+        ("79", "2.9.0", "79"),
+        ("81", "2.9.0", "81"),
+        ("85", "2.9.0", None),
+        ("85", "2.9.3", None),
+        ("85", "2.10.0", "85"),
+        ("85", "3.0.0", "85"),
+        ("85", "unknown", None),
+        ("85", None, None),
+        ("79", "unknown", "79"),
+        ("81", None, "81"),
+        ("0", "2.9.0", None),
+        ("0", "2.10.0", None),
+        ("-1", "2.9.0", None),
+        ("-1", None, None),
+        ("", "2.9.0", None),
+        ("   ", "2.10.0", None),
+    ],
+)
+def test_resolve_ort_htp_arch_version_gate(
+    target_arch: str, ort_ver: str | None, expected: str | None
+) -> None:
+    assert cho.resolve_ort_htp_arch(target_arch, ort_ver) == expected
+
+
+def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    (in_dir / "voxcpm2.base_lm.p0.onnx").write_bytes(b"m1")
+    (in_dir / "voxcpm2.base_lm.p0.pf16.onnx").write_bytes(
+        _make_minimal_onnx(
+            {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+        )
+    )
+    target = cho.HEXAGON_TARGETS["v85"]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.base_lm.p0"])
+    seen_opts: list[dict[str, str]] = []
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            seen_opts.append(dict(opts))
+
+    expected_outputs = list(jobs[0].outputs)
+
+    def session(path, sess_options):
+        ctx = expected_outputs.pop(0)
+        shared = "voxcpm2.base_lm.p0.ctx_qnn.bin"
+        (out_dir / shared).write_bytes(b"shared")
+        ctx.write_bytes(_make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801"))
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=Options,
+        InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+    cho.execute_jobs(jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10)
+    assert len(seen_opts) == 2
+    for opts in seen_opts:
+        assert opts["soc_model"] == "113"
+        assert "htp_arch" not in opts
 
 
 def test_plan_compile_jobs_enforces_lm_guards_including_standalone_pf16(tmp_path: Path) -> None:

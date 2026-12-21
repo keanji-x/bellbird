@@ -158,7 +158,7 @@ impl AccelAuthPolicy {
     }
 }
 
-/// Look up a `HexagonArchSpec` by numeric Hexagon generation (e.g. `69`, `73`, `75`, `79`, `81`).
+/// Look up a `HexagonArchSpec` by numeric Hexagon generation (e.g. `69`, `73`, `75`, `79`, `81`, `85`).
 pub fn find_hexagon_arch(arch: u16) -> Option<&'static HexagonArchSpec> {
     HEXAGON_ARCH_SPECS.iter().find(|spec| spec.arch == arch)
 }
@@ -824,6 +824,62 @@ mod tests {
         assert_eq!(
             authorize_accel(&conflict),
             AccelAuthPolicy::Denied {
+                reason: "soc_id_model_conflict"
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_sm8950_and_sm8975_on_hexagon_v85_with_8mb_vtcm_default() {
+        let arch85 = find_hexagon_arch(85).expect("hexagon arch 85 must exist");
+        assert_eq!(arch85.target_tag, "qnn:v85");
+        assert_eq!(arch85.default_qnn_soc_model, 113);
+        assert!(arch85.native_w4a16);
+        assert_eq!(arch85.preferred_weight_bits, 4);
+
+        let sm8950 = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM8950"),
+            soc_id: Some("735"),
+            ..Default::default()
+        });
+        assert_eq!(
+            authorize_accel(&sm8950),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "sm8950",
+                backend_id: "qnn",
+                target_tag: "qnn:v85",
+                hexagon_arch: 85,
+                native_w4a16: true,
+            }
+        );
+
+        let sm8975 = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("Qualcomm"),
+            soc_model: Some("SM8975"),
+            soc_id: Some("707"),
+            ..Default::default()
+        });
+        assert_eq!(
+            authorize_accel(&sm8975),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "sm8975",
+                backend_id: "qnn",
+                target_tag: "qnn:v85",
+                hexagon_arch: 85,
+                native_w4a16: true,
+            }
+        );
+
+        let mismatch = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM8950"),
+            soc_id: Some("707"),
+            ..Default::default()
+        });
+        assert_eq!(
+            mismatch,
+            SocIdentityResolution::Conflict {
                 reason: "soc_id_model_conflict"
             }
         );

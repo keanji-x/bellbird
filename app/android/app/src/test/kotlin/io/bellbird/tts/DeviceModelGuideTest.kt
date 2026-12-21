@@ -214,9 +214,9 @@ class DeviceModelGuideTest {
         )
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, numericOnly.chipSupportState)
 
-        // Unknown Qualcomm SM8950 on a board containing gs101_dev MUST stay Qualcomm needs_adaptation, not Google.
+        // Unknown Qualcomm SM9999 on a board containing gs101_dev MUST stay Qualcomm needs_adaptation, not Google.
         val qcomBoardNotGoogle = resolveDeviceModelGuideInfo(
-            socModel = "SM8950",
+            socModel = "SM9999",
             hardware = "qcom",
             board = "gs101_dev",
         )
@@ -314,6 +314,26 @@ class DeviceModelGuideTest {
 
     @Test
     fun resolvesOtherSupportedFlagshipSocs() {
+        val sm8950 = resolveDeviceModelGuideInfo(socModel = "SM8950", hardware = "qcom", board = "", sysfsSocId = 735)
+        assertEquals("qualcomm", sm8950.vendor)
+        assertEquals("qnn:v85", sm8950.targetTag)
+        assertEquals("v85", sm8950.hexagonArch)
+        assertEquals("compat", sm8950.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, sm8950.chipSupportState)
+        assertEquals("", sm8950.unsupportedReason)
+        assertEquals("", sm8950.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v85", sm8950.downloadUrl)
+
+        val sm8975 = resolveDeviceModelGuideInfo(socModel = "SM8975", hardware = "qcom", board = "", sysfsSocId = 707)
+        assertEquals("qualcomm", sm8975.vendor)
+        assertEquals("qnn:v85", sm8975.targetTag)
+        assertEquals("v85", sm8975.hexagonArch)
+        assertEquals("compat", sm8975.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, sm8975.chipSupportState)
+        assertEquals("", sm8975.unsupportedReason)
+        assertEquals("", sm8975.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v85", sm8975.downloadUrl)
+
         val v81 = resolveDeviceModelGuideInfo(socModel = "SM8850", hardware = "qcom", board = "")
         assertEquals("qualcomm", v81.vendor)
         assertEquals("qnn:v81", v81.targetTag)
@@ -419,7 +439,7 @@ class DeviceModelGuideTest {
         }
 
         val unknownSm = resolveDeviceModelGuideInfo(
-            socModel = "SM8950",
+            socModel = "SM9999",
             hardware = "qcom",
             board = "pineapple_next",
         )
@@ -428,7 +448,7 @@ class DeviceModelGuideTest {
         assertEquals("unknown", unknownSm.supportTier)
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, unknownSm.chipSupportState)
         assertEquals("", unknownSm.unsupportedReason)
-        assertEquals("SM8950", unknownSm.displaySocCode)
+        assertEquals("SM9999", unknownSm.displaySocCode)
         assertEquals(MODEL_GUIDE_OTHER_URL, unknownSm.downloadUrl)
 
         val emptyProps = resolveDeviceModelGuideInfo(
@@ -576,7 +596,7 @@ class DeviceModelGuideTest {
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, detectOnly.chipSupportState)
 
         val unknownQcom = resolveDeviceModelGuideInfo(
-            socModel = "SM8950",
+            socModel = "SM9999",
             hardware = "qcom",
             board = "pineapple_next",
             litertPluginBundled = true,
@@ -620,6 +640,7 @@ class DeviceModelGuideTest {
     @Test
     fun externalUrlAllowlistPermitsOnlyBellbirdHttpsUrls() {
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v85"))
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v81"))
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v79"))
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v75"))
