@@ -1,6 +1,9 @@
 //! ACE Music Flash adapter for Bellbird's `EngineRuntime` and ABI v3 plugins.
 
+pub mod assets;
 pub mod config;
+pub mod flow;
+pub mod frontend;
 pub mod music;
 
 pub use config::AceConfig;
@@ -56,17 +59,57 @@ struct Spec {
 pub(crate) struct Shape { name: CString, rank: u32, dims: [u32; 4], len: usize }
 
 impl Shape {
-    pub(crate) fn parse(map: &BTreeMap<String, Vec<u32>>) -> Result<Self, TtsError> {
-        let (name, d) = map.first_key_value().ok_or_else(|| invalid("missing tensor"))?;
-        if map.len() != 1 || !(1..=4).contains(&d.len()) || d.contains(&0) {
+    pub(crate) fn parse_one(name: &str, d: &[u32]) -> Result<Self, TtsError> {
+        if !(1..=4).contains(&d.len()) || d.contains(&0) {
             return Err(invalid("unsupported shape"));
         }
         let len = d.iter().try_fold(1usize, |a, &v| a.checked_mul(v as usize))
             .filter(|&l| l <= MAX_TENSOR_LEN).ok_or_else(|| invalid("oversize tensor shape"))?;
         let mut dims = [0; 4];
         dims[..d.len()].copy_from_slice(d);
-        Ok(Self { name: CString::new(name.as_str()).map_err(|_| invalid("invalid tensor name"))?, rank: d.len() as u32, dims, len })
+        Ok(Self { name: CString::new(name).map_err(|_| invalid("invalid tensor name"))?, rank: d.len() as u32, dims, len })
     }
+
+    pub(crate) fn parse(map: &BTreeMap<String, Vec<u32>>) -> Result<Self, TtsError> {
+        let (name, d) = map.first_key_value().ok_or_else(|| invalid("missing tensor"))?;
+        if map.len() != 1 {
+            return Err(invalid("unsupported shape"));
+        }
+        Self::parse_one(name, d)
+    }
+
+    pub(crate) fn parse_all(map: &BTreeMap<String, Vec<u32>>) -> Result<Vec<Self>, TtsError> {
+        if map.is_empty() {
+            return Err(invalid("missing input tensor"));
+        }
+        map.iter().map(|(n, d)| Self::parse_one(n, d)).collect()
+    }
+}
+
+/// Strictly match caller `(name, slice)` pairs against declared graph input shapes (order-independent).
+fn build_multi_tensor_ins<'a>(
+    declared: &'a [Shape],
+    provided: &[(&str, &'a [f32])],
+) -> Result<Vec<TensorIn<'a>>, TtsError> {
+    if provided.len() != declared.len() {
+        return Err(invalid(format!("expected {} inputs, got {}", declared.len(), provided.len())));
+    }
+    let mut matched = vec![false; declared.len()];
+    let mut out = Vec::with_capacity(declared.len());
+    for &(name, data) in provided {
+        let idx = declared.iter().position(|s| s.name.to_str().ok() == Some(name))
+            .ok_or_else(|| invalid(format!("unexpected input tensor: {name:?}")))?;
+        if matched[idx] {
+            return Err(invalid(format!("duplicate input tensor: {name:?}")));
+        }
+        let s = &declared[idx];
+        if data.len() != s.len {
+            return Err(invalid(format!("input {name:?} length {} != expected {}", data.len(), s.len)));
+        }
+        matched[idx] = true;
+        out.push(TensorIn::new(&s.name, data, s.rank, s.dims));
+    }
+    Ok(out)
 }
 
 /// Return the effective prefill chunk aligned with the QNN plugin's `.pf16.ctx.onnx` auto-loader.
@@ -188,7 +231,7 @@ fn parse_stateless_pfs(s: &Spec) -> Result<Vec<(Shape, Shape)>, TtsError> {
 }
 
 struct Graph {
-    input: Option<Shape>, output: Option<Shape>, pfs: Vec<(Shape, Shape)>,
+    inputs: Vec<Shape>, output: Option<Shape>, pfs: Vec<(Shape, Shape)>,
     recurrent: Option<RecurrentSpec>, effective_prefill: usize, handle: Arc<dyn CompiledSubgraph>,
 }
 
@@ -205,6 +248,8 @@ pub fn perf_hint_from_env() -> PerfHint {
 pub struct Flash {
     backend: Arc<dyn AccelBackend>,
     root: PathBuf,
+    flat_layout: bool,
+    cfg_model_fp: Option<[u8; 16]>,
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: PerfHint,
@@ -213,7 +258,8 @@ pub struct Flash {
 
 impl Flash {
     pub fn open(root: &Path, ids: &[&str], arch: u16) -> Result<Self, TtsError> {
-        Self::open_inner(root, ids, arch, perf_hint_from_env(), None)
+        let flat = ids.first().is_some_and(|id| root.join(format!("{id}.audit.json")).is_file());
+        Self::open_inner(root, ids, arch, perf_hint_from_env(), None, flat, None)
     }
 
     pub fn open_with_config(root: &Path, ids: &[&str], cfg: &AceConfig) -> Result<Self, TtsError> {
@@ -222,10 +268,13 @@ impl Flash {
             capacity: cfg.capacity, hidden: config::LM_WIDTH,
             ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill,
         };
-        Self::open_inner(root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected))
+        Self::open_inner(root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
     }
 
-    fn open_inner(root: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>) -> Result<Self, TtsError> {
+    fn open_inner(
+        root: &Path, ids: &[&str], arch: u16, perf: PerfHint,
+        expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>,
+    ) -> Result<Self, TtsError> {
         let library = AccelPluginLibrary::load_qnn_for_arch(root, arch).map_err(TtsError::Internal)?;
         let target = AccelTarget::from_tag(&format!("qnn:v{arch}"))
             .ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
@@ -233,13 +282,21 @@ impl Flash {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
-            let bytes = std::fs::read(root.join(id).join("audit.json"))
-                .map_err(|e| invalid(format!("read {id}/audit.json: {e}")))?;
+            let audit_path = if flat_layout {
+                root.join(format!("{id}.audit.json"))
+            } else {
+                root.join(id).join("audit.json")
+            };
+            let bytes = std::fs::read(&audit_path)
+                .map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
             let spec: Spec = serde_json::from_slice(&bytes)
-                .map_err(|e| invalid(format!("parse {id}/audit.json: {e}")))?;
+                .map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?;
             catalog.insert(id.to_string(), spec);
         }
-        Ok(Self { backend: Arc::new(backend), root: root.to_owned(), catalog, expected_recurrent, perf, graphs: Mutex::new(None) })
+        Ok(Self {
+            backend: Arc::new(backend), root: root.to_owned(), flat_layout, cfg_model_fp,
+            catalog, expected_recurrent, perf, graphs: Mutex::new(None),
+        })
     }
 
     /// Verify that an active recurrent shard matches the caller's `(capacity, hidden, ctrl_w)`.
@@ -266,7 +323,10 @@ impl Flash {
     pub fn run_into(&self, id: &str, x: &[f32], y: &mut Vec<f32>, offset: usize, cancel: &CancelToken) -> Result<(), TtsError> {
         let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
         let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
-        let (gi, go) = g.input.as_ref().zip(g.output.as_ref()).ok_or_else(|| invalid("graph requires run_recurrent_slot"))?;
+        if g.inputs.len() != 1 {
+            return Err(invalid(if g.inputs.is_empty() { "graph requires run_recurrent_slot" } else { "graph requires run_multi" }));
+        }
+        let (gi, go) = (&g.inputs[0], g.output.as_ref().ok_or_else(|| invalid("missing output shape"))?);
         let (i, o) = if x.len() == gi.len {
             (gi, go)
         } else {
@@ -280,6 +340,23 @@ impl Flash {
             &mut [TensorOut::new(&o.name, &mut y[offset..], o.rank, o.dims)],
             &AccelRunParams::new(1, self.perf.to_abi()), cancel,
         )
+    }
+
+    /// Execute a multi-input stateless graph (e.g. masked varlen `dit0/1/2` and `tail`).
+    pub fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        if g.recurrent.is_some() {
+            return Err(invalid("recurrent graph requires run_recurrent_slot"));
+        }
+        let go = g.output.as_ref().ok_or_else(|| invalid("missing output shape"))?;
+        let ins = build_multi_tensor_ins(&g.inputs, inputs)?;
+        let mut out = vec![0.0f32; go.len];
+        g.handle.run_guarded(
+            id, &ins, &mut [TensorOut::new(&go.name, &mut out, go.rank, go.dims)],
+            &AccelRunParams::new(1, self.perf.to_abi()), cancel,
+        )?;
+        Ok(out)
     }
 
     /// Execute a `RecurrentStateful` shard on an explicit logical `slot` and sequence `pos`.
@@ -331,21 +408,27 @@ impl LoadedModel for Flash {
         if guard.is_some() { return Ok(()); }
         let mut graphs = BTreeMap::new();
         for (name, s) in &self.catalog {
-            let fp = parse_digest(&s.source_sha256)?;
-            let dir = self.root.join(name);
+            let fp = match self.cfg_model_fp {
+                Some(fp) => fp,
+                None => parse_digest(&s.source_sha256)?,
+            };
+            let dir = if self.flat_layout { self.root.clone() } else { self.root.join(name) };
             let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
             let cfg_pf = self.expected_recurrent.map_or(1, |e| e.prefill);
             let is_rec = ["gdn_in", "k_in", "v_in"].iter().all(|k| s.inputs.contains_key(*k));
-            let (input, output, pfs, recurrent, effective_prefill) = if is_rec {
+            let (inputs, output, pfs, recurrent, effective_prefill) = if is_rec {
                 let eff_pf = resolve_prefill_chunk(has_pf16, pf_seq_len(s.pf_inputs.as_ref(), Some("hidden_in")), cfg_pf);
                 let exp = self.expected_recurrent.ok_or_else(|| invalid("recurrent graph requires AceConfig"))?;
-                (None, None, Vec::new(), Some(validate_recurrent_spec(s, exp.capacity, exp.hidden, exp.ctrl_w, eff_pf)?), eff_pf)
+                (Vec::new(), None, Vec::new(), Some(validate_recurrent_spec(s, exp.capacity, exp.hidden, exp.ctrl_w, eff_pf)?), eff_pf)
             } else {
                 let eff_pf = resolve_prefill_chunk(has_pf16, pf_seq_len(s.pf_inputs.as_ref(), None), cfg_pf);
-                (Some(Shape::parse(&s.inputs)?), Some(Shape::parse(&s.outputs)?), parse_stateless_pfs(s)?, None, eff_pf)
+                let parsed_in = Shape::parse_all(&s.inputs)?;
+                let parsed_out = Shape::parse(&s.outputs)?;
+                let pfs = if parsed_in.len() == 1 { parse_stateless_pfs(s)? } else { Vec::new() };
+                (parsed_in, Some(parsed_out), pfs, None, eff_pf)
             };
             let handle = self.backend.open_subgraph(name, &dir, fp, self.perf)?;
-            graphs.insert(name.clone(), Graph { input, output, pfs, recurrent, effective_prefill, handle });
+            graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, effective_prefill, handle });
         }
         *guard = Some(graphs);
         Ok(())
@@ -424,5 +507,15 @@ mod tests {
             r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf_inputs":{{"x":[16,2048]}}}}"#
         )).unwrap();
         assert!(parse_stateless_pfs(&half).is_err());
+
+        // Multi-input stateless matching (order-independent, rejects missing/extra/dup/bad len).
+        let multi = BTreeMap::from([("x".into(), vec![4, 2]), ("valid_mask".into(), vec![4, 1])]);
+        let shapes = Shape::parse_all(&multi).unwrap();
+        let (x, m) = (vec![0.0f32; 8], vec![1.0f32; 4]);
+        assert!(build_multi_tensor_ins(&shapes, &[("valid_mask", &m), ("x", &x)]).is_ok());
+        assert!(build_multi_tensor_ins(&shapes, &[("x", &x)]).is_err());
+        assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("x", &x)]).is_err());
+        assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("other", &m)]).is_err());
+        assert!(build_multi_tensor_ins(&shapes, &[("x", &x[..7]), ("valid_mask", &m)]).is_err());
     }
 }
