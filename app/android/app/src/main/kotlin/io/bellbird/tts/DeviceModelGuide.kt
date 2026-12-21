@@ -281,6 +281,8 @@ private val QCOM_VENDOR_REGEX = Regex(
     "(?<![A-Z0-9])(QCOM|QUALCOMM|QTI|SM\\d{4}[A-Z]?|QCS\\d{4}|QCM\\d{4}|SDM\\d{3}|APQ\\d{4}|MSM\\d{4})(?![A-Z0-9])",
 )
 
+private val LITERT_NPU_SELF_PROBE_VENDORS = setOf("mediatek", "google")
+
 private val NON_QUALCOMM_VENDOR_RULES: List<NonQualcommVendorRule> = listOf(
     NonQualcommVendorRule(
         vendor = "mediatek",
@@ -608,6 +610,8 @@ internal fun resolveDeviceModelGuideInfo(
 
     if (nonQcomRule != null) {
         val chipParam = if (nonQcomRule.vendor == "mediatek") "mt6991" else "other"
+        val allowLiteRtSelfProbe =
+            litertPluginBundled && nonQcomRule.vendor in LITERT_NPU_SELF_PROBE_VENDORS
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
             hardware = cleanHardware,
@@ -618,13 +622,13 @@ internal fun resolveDeviceModelGuideInfo(
             vendor = nonQcomRule.vendor,
             targetTag = "unknown",
             hexagonArch = "",
-            supportTier = if (litertPluginBundled) "self_probe" else "unsupported",
-            chipSupportState = if (litertPluginBundled) {
+            supportTier = if (allowLiteRtSelfProbe) "self_probe" else "unsupported",
+            chipSupportState = if (allowLiteRtSelfProbe) {
                 CHIP_SUPPORT_SUPPORTED
             } else {
                 CHIP_SUPPORT_UNSUPPORTED
             },
-            unsupportedReason = if (litertPluginBundled) "" else nonQcomRule.unsupportedReason,
+            unsupportedReason = if (allowLiteRtSelfProbe) "" else nonQcomRule.unsupportedReason,
             recommendedPackFilename = "",
             downloadUrl = "$MODEL_GUIDE_BASE_URL?chip=$chipParam",
             installedPackCount = installedPackCount,

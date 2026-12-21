@@ -515,6 +515,40 @@ class DeviceModelGuideTest {
         assertEquals(CHIP_SUPPORT_SUPPORTED, tensor.chipSupportState)
         assertTrue(tensor.litertPluginBundled)
 
+        // Non-Qualcomm vendors without a LiteRT NPU runtime (Kirin / Exynos / UNISOC)
+        // MUST stay unsupported even when litertPluginBundled=true so users never
+        // download a 1.93 GiB litert_npu bbpack that fails closed at runtime.
+        val kirin = resolveDeviceModelGuideInfo(
+            socModel = "kirin9010",
+            hardware = "",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("hisilicon", kirin.vendor)
+        assertEquals("unsupported", kirin.supportTier)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, kirin.chipSupportState)
+        assertEquals(UNSUPPORTED_REASON_NON_QUALCOMM_NPU, kirin.unsupportedReason)
+
+        val exynos = resolveDeviceModelGuideInfo(
+            socModel = "Exynos2400",
+            hardware = "",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("samsung", exynos.vendor)
+        assertEquals("unsupported", exynos.supportTier)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, exynos.chipSupportState)
+
+        val unisoc = resolveDeviceModelGuideInfo(
+            socModel = "UMS9620",
+            hardware = "unisoc",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("unisoc", unisoc.vendor)
+        assertEquals("unsupported", unisoc.supportTier)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, unisoc.chipSupportState)
+
         // Qualcomm v69 / legacy / detect_only / unknown / conflict MUST stay fail-closed.
         val v69 = resolveDeviceModelGuideInfo(
             socModel = "SM8475",

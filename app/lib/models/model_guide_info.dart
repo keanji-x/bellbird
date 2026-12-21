@@ -68,6 +68,7 @@ class DeviceModelGuideInfo {
   final bool litertPluginBundled;
 
   static const Set<String> _w4a16Arches = {'v73', 'v75', 'v79', 'v81'};
+  static const Set<String> _litertNpuSelfProbeVendors = {'mediatek', 'google'};
 
   /// Effective chipset support classification, falling back to derivation from
   /// `vendor` / `hexagonArch` / `targetTag` / `supportTier` /
@@ -101,7 +102,9 @@ class DeviceModelGuideInfo {
     if (cleanVendor.isNotEmpty && cleanVendor != 'qualcomm') {
       if (litertPluginBundled &&
           cleanArch.isEmpty &&
-          cleanTier != 'detect_only') {
+          cleanTier != 'detect_only' &&
+          (cleanTag == 'litert:npu' ||
+              _litertNpuSelfProbeVendors.contains(cleanVendor))) {
         return ChipSupportState.supported;
       }
       return ChipSupportState.unsupported;
@@ -122,9 +125,10 @@ class DeviceModelGuideInfo {
   }
 
   /// True when this non-Qualcomm device is eligible to match `litert_npu`
-  /// catalog targets (matching Rust HAL `Authoritative(litert)` and
-  /// `AllowSelfProbe` policies, while strictly failing closed for Qualcomm
-  /// `v69`, `detect_only`, and conflicting/unknown identities).
+  /// catalog targets (matching registered `litert:npu` targets and LiteRT
+  /// NPU self-probe vendors `mediatek` / `google`, while strictly failing
+  /// closed for Kirin/Exynos/UNISOC, Qualcomm `v69`, `detect_only`, and
+  /// conflicting/unknown identities).
   bool get isLiteRtEligible {
     final cleanVendor = vendor.trim().toLowerCase();
     final cleanArch = hexagonArch.trim().toLowerCase();
@@ -136,7 +140,9 @@ class DeviceModelGuideInfo {
     if (cleanTag == 'litert:npu' && cleanTier != 'detect_only') {
       return true;
     }
-    return litertPluginBundled && cleanTier != 'detect_only';
+    return litertPluginBundled &&
+        cleanTier != 'detect_only' &&
+        _litertNpuSelfProbeVendors.contains(cleanVendor);
   }
 
   /// True when this device maps to a verified or compat W4A16 NPU target.

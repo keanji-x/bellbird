@@ -3371,6 +3371,34 @@ void main() {
       expect(tensor.litertPluginBundled, isTrue);
       expect(resolveCatalogTargetForDevice(entryLitertOnly, tensor), litertArtifact);
       expect(tensor.chipSupportState, ChipSupportState.supported);
+
+      // Non-Qualcomm vendors without a LiteRT NPU dispatch runtime (Kirin /
+      // Exynos / UNISOC) MUST stay unsupported and MUST NOT match litert_npu.
+      for (final (soc, hw, vendor) in const [
+        ('Kirin9010', 'kirin', 'hisilicon'),
+        ('Exynos2400', 'exynos', 'samsung'),
+        ('UMS9620', 'unisoc', 'unisoc'),
+      ]) {
+        final unsupportedVendor = DeviceModelGuideInfo(
+          socModel: soc,
+          hardware: hw,
+          vendor: vendor,
+          targetTag: 'unknown',
+          hexagonArch: '',
+          supportTier: 'unsupported',
+          litertPluginBundled: true,
+        );
+        expect(
+          resolveCatalogTargetForDevice(entryLitertOnly, unsupportedVendor),
+          isNull,
+          reason: '$vendor should not match litert_npu',
+        );
+        expect(
+          unsupportedVendor.chipSupportState,
+          ChipSupportState.unsupported,
+          reason: '$vendor should stay unsupported even with LiteRT plugin',
+        );
+      }
     },
   );
 
