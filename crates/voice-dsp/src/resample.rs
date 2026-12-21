@@ -345,7 +345,7 @@ mod tests {
 
     fn f32_sample_to_pcm16(sample: f32) -> i16 {
         let mut bytes = [0u8; 2];
-        voice_hal::f32_to_pcm16_le(&[sample], &mut bytes);
+        crate::sonic::f32_to_pcm16_le(&[sample], &mut bytes);
         i16::from_le_bytes(bytes)
     }
 

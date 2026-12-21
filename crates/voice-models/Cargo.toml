@@ -13,6 +13,7 @@ unicode-properties = "0.1"
 unicode-segmentation = "1.14"
 voice-align = { path = "../voice-align" }
 voice-contract = { path = "../voice-contract" }
+voice-dsp = { path = "../voice-dsp" }
 voice-hal = { path = "../voice-hal" }
 voice-nn = { path = "../voice-nn" }
 voice-runtime = { path = "../voice-runtime" }

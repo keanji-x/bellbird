@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 voice-contract = { path = "../voice-contract" }
+voice-dsp = { path = "../voice-dsp" }
 voice-hal = { path = "../voice-hal", features = ["device-probe"] }
 voice-models = { path = "../voice-models" }
 voice-runtime = { path = "../voice-runtime" }

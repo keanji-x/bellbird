@@ -5,6 +5,7 @@ members = [
     "crates/voice-tokenizer",
     "crates/voice-align",
     "crates/voice-hal",
+    "crates/voice-dsp",
     "crates/voice-nn",
     "crates/voice-runtime",
     "crates/voice-models",

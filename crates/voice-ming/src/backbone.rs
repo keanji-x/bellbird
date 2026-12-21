@@ -5,7 +5,7 @@ use super::Hidden;
 use std::collections::HashMap;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ops, row_q8::RowQ8};
-use voice_nn::{gqa_attend_single, ComputeBackend, CpuBackend, EmbeddingTable, KvCache, RopeTable};
+use voice_nn::{gqa_attend_single, ComputeBackend, EmbeddingTable, KvCache, PoolCpuBackend, RopeTable};
 use voice_runtime::package::WeightPackage;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 
@@ -322,7 +322,7 @@ impl<'a> Backbone<'a> {
 
     pub fn step(
         &self,
-        cpu: &CpuBackend<'_>,
+        cpu: &PoolCpuBackend<'_>,
         state: &mut State,
         mut x: Hidden,
         cancel: &CancelToken,
@@ -381,7 +381,7 @@ impl<'a> Backbone<'a> {
     /// prompt instead of reading 358 MB per token. Returns the final token's hidden state.
     pub fn prefill_batch(
         &self,
-        cpu: &CpuBackend<'_>,
+        cpu: &PoolCpuBackend<'_>,
         state: &mut State,
         tokens: &[Hidden],
         cancel: &CancelToken,
@@ -493,7 +493,7 @@ impl<'a> Backbone<'a> {
 
     pub fn condition(
         &self,
-        cpu: &CpuBackend<'_>,
+        cpu: &PoolCpuBackend<'_>,
         mut x: Hidden,
     ) -> Result<(Hidden, bool), TtsError> {
         cpu.rmsnorm_inplace(&mut x, &self.norm, 1e-6);
@@ -517,7 +517,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use voice_hal::{ClusterRole, ClusterThreadPool};
-    use voice_nn::CpuBackend;
+    use voice_nn::PoolCpuBackend;
 
     fn make_row_q8_payload(n: usize, k: usize, seed: u64) -> Vec<u8> {
         let mut s = seed;
@@ -611,7 +611,7 @@ mod tests {
         let backbone = make_synthetic_backbone(n_layers, &payloads, &embed_bytes);
 
         let pool_serial = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
-        let cpu_serial = CpuBackend::pool_only(&pool_serial);
+        let cpu_serial = PoolCpuBackend::new(&pool_serial);
         let cancel = CancelToken::new();
 
         // Build 7 deterministic token vectors (exercises 4 + 2 + 1 batch tiles).
@@ -650,7 +650,7 @@ mod tests {
                 "run_team did not engage all {n_workers} workers"
             );
 
-            let cpu_team = CpuBackend::pool_only(&pool_team);
+            let cpu_team = PoolCpuBackend::new(&pool_team);
             let mut st_team = State {
                 cache: KvCache::new(n_layers, 128, 32),
                 ..State::default()
@@ -794,7 +794,7 @@ mod tests {
         let mut backbone = make_synthetic_backbone(0, &[], &embed_bytes);
         backbone.bias = vec![0.0, f32::NAN];
         let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
-        let cpu = CpuBackend::pool_only(&pool);
+        let cpu = PoolCpuBackend::new(&pool);
         assert!(matches!(
             backbone.condition(&cpu, [1.0; WIDTH]),
             Err(TtsError::Internal(_))

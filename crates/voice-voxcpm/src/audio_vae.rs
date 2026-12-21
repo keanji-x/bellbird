@@ -1162,12 +1162,6 @@ impl<'a> AudioVaeDecoder<'a> {
     }
 }
 
-// ============================================================================
-// 7. Stateful Windowed-Sinc 44.1 kHz -> 24 kHz Resampler (for frozen C-ABI)
-// ============================================================================
-
-pub use voice_nn::resample::StreamingResampler;
-
 /// Stateful VoxCPM `AudioVAE` stage implementing `voice_runtime::decoder::StreamingDecoder`.
 pub struct AudioVaeStage<'a> {
     model: &'a AudioVaeDecoder<'a>,

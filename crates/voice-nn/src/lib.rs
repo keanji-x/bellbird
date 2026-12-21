@@ -5,16 +5,14 @@ pub mod attention;
 pub mod backend;
 pub mod conv;
 pub mod embedding;
-pub mod istft;
 pub mod kv_cache;
-pub mod resample;
 pub mod linear;
 pub mod prng;
 pub mod rope;
 pub mod tensor;
 
 pub use attention::{axpy_128_bf16, axpy_128_f32, dot_128_bf16, dot_128_f32, gqa_attend_single};
-pub use backend::{ComputeBackend, CpuBackend};
+pub use backend::{ComputeBackend, CpuBackend, PoolCpuBackend, Q4ComputeBackend};
 pub use conv::{
     extract_trans_conv1d_tap_f16, snake_beta_inplace_time_major, snake_beta_time_major,
     DepthwiseCausalConv1d, Snake1dParams,
@@ -176,11 +174,20 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "requires KleidiCpuBackend and StaticArena")]
-    fn cpu_backend_pool_only_panics_on_q4_matmul() {
+    fn pool_cpu_backend_executes_pool_ops_and_cpu_backend_adds_q4() {
         let profile = DeviceProfile::probe();
         let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
-        let backend = CpuBackend::pool_only(&pool);
+        let pool_backend = PoolCpuBackend::new(&pool);
+
+        // PoolCpuBackend executes Q8/FP/norm/activation ops without KleidiAI or StaticArena.
+        let mut x = [1.0f32, -2.0, 3.0, -4.0];
+        pool_backend.rmsnorm_inplace(&mut x, &[1.0; 4], 1e-5);
+        assert!(x.iter().all(|v| v.is_finite()));
+
+        // Full CpuBackend implements Q4ComputeBackend without Option/panic indirection.
+        let kleidi = KleidiCpuBackend::new(profile.isa_tier);
+        let arena = StaticArena::new(1024 * 1024);
+        let full_backend = CpuBackend::new(&kleidi, &pool, &arena);
         let q4 = RepackedQ4Matrix::quantize_and_repack(
             profile.isa_tier,
             &vec![0.1f32; 32 * 32],
@@ -190,7 +197,8 @@ mod tests {
         )
         .unwrap();
         let mut dst = vec![0.0f32; 32];
-        backend.matmul_q4_g32(1, &[0.1f32; 32], q4.as_view(), &mut dst);
+        full_backend.matmul_q4_g32(1, &[0.1f32; 32], q4.as_view(), &mut dst);
+        assert!(dst.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -471,10 +479,10 @@ mod tests {
     }
 
     #[test]
-    fn cpu_backend_pool_only_ops_match_reference() {
+    fn pool_cpu_backend_ops_match_reference() {
         let profile = DeviceProfile::probe();
         let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
-        let backend = CpuBackend::pool_only(&pool);
+        let backend = PoolCpuBackend::new(&pool);
 
         let mut x = [1.0f32, -2.0, 3.0, -4.0];
         let w = [1.0f32; 4];
@@ -538,5 +546,42 @@ mod tests {
             assert_eq!(u, v);
             assert!((1e-12..=1.0 - 1e-12).contains(&u));
         }
+    }
+
+    #[test]
+    fn splitmix64_normal_f32_is_deterministic_finite_and_standard_normal() {
+        const N: usize = 8192;
+        let mut a = SplitMix64::new(12345);
+        let mut b = SplitMix64::new(12345);
+        let mut buf_a = vec![0.0f32; N];
+        let mut buf_b = vec![0.0f32; N];
+        a.fill_normal_f32(&mut buf_a);
+        for pair in buf_b.as_chunks_mut::<2>().0 {
+            *pair = b.next_normal_pair_f32();
+        }
+        assert_eq!(buf_a, buf_b);
+        assert!(buf_a.iter().all(|v| v.is_finite()));
+
+        // Verify odd-length fill matches the first element of the next pair.
+        let mut c = SplitMix64::new(99);
+        let mut d = SplitMix64::new(99);
+        let mut odd = [0.0f32; 5];
+        c.fill_normal_f32(&mut odd);
+        let p0 = d.next_normal_pair_f32();
+        let p1 = d.next_normal_pair_f32();
+        let p2 = d.next_normal_pair_f32();
+        assert_eq!(odd, [p0[0], p0[1], p1[0], p1[1], p2[0]]);
+
+        let mean = buf_a.iter().map(|&v| v as f64).sum::<f64>() / (N as f64);
+        let var = buf_a
+            .iter()
+            .map(|&v| {
+                let diff = (v as f64) - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            / (N as f64);
+        assert!(mean.abs() < 0.05, "unexpected mean {mean}");
+        assert!((0.9..=1.1).contains(&var), "unexpected variance {var}");
     }
 }

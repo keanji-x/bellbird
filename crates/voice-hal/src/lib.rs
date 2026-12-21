@@ -6,11 +6,10 @@
 //! - Canonical-to-device weight layout online repack cache (`RepackCache`, `.qtts` -> `.repack`)
 //! - Arm KleidiAI v1.34.0 C/ASM static microkernel bridge (`SME2 -> i8mm -> sdot -> portable`)
 //! - Core Voice operator primitives (`StaticArena`, `RMSNorm`, `RoPE`, `SwiGLU`, `L<=16 GQA`,
-//!   `CausalConv1D`, `Snake`, `SonicTimeScaler`).
+//!   `CausalConv1D`, `Snake`).
 
 pub mod adpf;
 pub mod arena;
-pub mod dsp;
 pub mod kleidiai;
 pub mod neon_attn;
 pub mod ops;
@@ -26,7 +25,6 @@ pub mod topology;
 
 pub use adpf::{query_thermal_headroom, AdpfHintSession, ThermalHeadroom};
 pub use arena::StaticArena;
-pub use dsp::{f32_to_pcm16_le, SonicTimeScaler};
 pub use kleidiai::{has_arm_kleidiai_kernels, KleidiCpuBackend, RepackedQ4Matrix, RepackedQ4View};
 pub use quant::{CanonicalQ4G32, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
 pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};

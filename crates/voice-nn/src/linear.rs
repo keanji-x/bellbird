@@ -4,7 +4,7 @@ use voice_contract::TtsError;
 use voice_hal::kleidiai::RepackedQ4View;
 use voice_hal::quant::CanonicalQ8G32View;
 
-use crate::backend::ComputeBackend;
+use crate::backend::Q4ComputeBackend;
 
 /// Zero-copy linear weight dispatch (`Q4_0_G32` repacked or `Q8_0_G32` canonical).
 #[derive(Clone, Copy)]
@@ -36,7 +36,7 @@ impl<'a> LinearWeight<'a> {
     }
 
     #[inline]
-    pub fn matmul<B: ComputeBackend + ?Sized>(
+    pub fn matmul<B: Q4ComputeBackend + ?Sized>(
         &self,
         backend: &B,
         m: usize,
@@ -69,7 +69,7 @@ impl<'a> BiasedLinear<'a> {
     }
 
     #[inline]
-    pub fn forward<B: ComputeBackend + ?Sized>(
+    pub fn forward<B: Q4ComputeBackend + ?Sized>(
         &self,
         backend: &B,
         m: usize,

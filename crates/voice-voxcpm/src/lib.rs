@@ -62,7 +62,7 @@ use accel::{
     encode_patches_checked, solve_patches_checked, LmBackboneAccel, LmBackboneSession,
     PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, VoxCpmHtpBundle,
 };
-pub use audio_vae::{AudioVaeDecoder, AudioVaeStage, AudioVaeStreamState, StreamingResampler};
+pub use audio_vae::{AudioVaeDecoder, AudioVaeStage, AudioVaeStreamState};
 pub use voice_nn::{LongRopeTable, Snake1dParams};
 pub use local_modules::{
     cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,

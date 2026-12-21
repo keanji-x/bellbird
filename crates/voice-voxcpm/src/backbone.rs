@@ -2,7 +2,7 @@
 
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::RepackCache;
-use voice_nn::{gqa_attend_single, ComputeBackend, KvCache, LinearWeight, LongRopeTable};
+use voice_nn::{gqa_attend_single, KvCache, LinearWeight, LongRopeTable, Q4ComputeBackend};
 
 use voice_runtime::observation::{Op, Probe};
 use voice_runtime::package::QttsContainer;
@@ -187,7 +187,7 @@ impl<'a> MiniCpmBackbone<'a> {
         mut attend: F,
     ) -> Result<(), TtsError>
     where
-        B: ComputeBackend + ?Sized,
+        B: Q4ComputeBackend + ?Sized,
         F: FnMut(usize, &mut [f32], &mut [f32], &[f32], &mut [f32], &mut [f32]),
     {
         let h = self.hidden_size;
@@ -255,7 +255,7 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_prefill_causal(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
         seq_len: usize,
@@ -331,7 +331,7 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_step_causal(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         input: &[f32],
         pos: usize,
@@ -365,7 +365,7 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_step_batch(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         active_lanes: &[usize],
         inputs: &[f32],
@@ -481,7 +481,7 @@ impl<'a> MiniCpmBackbone<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_bidirectional(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
         batch: usize,

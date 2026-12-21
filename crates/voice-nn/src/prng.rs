@@ -30,4 +30,26 @@ impl SplitMix64 {
         let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
         u.clamp(1e-12, 1.0 - 1e-12)
     }
+
+    /// Draw a Box-Muller pair `[z0, z1]` of standard normal `N(0, 1)` samples as `(cos, sin)`.
+    #[inline]
+    pub fn next_normal_pair_f32(&mut self) -> [f32; 2] {
+        let u1 = self.next_uniform_open();
+        let u2 = self.next_uniform_open();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let (s, c) = (std::f64::consts::TAU * u2).sin_cos();
+        [(r * c) as f32, (r * s) as f32]
+    }
+
+    /// Fill `dst` with Box-Muller standard normal `N(0, 1)` samples drawn in `[cos, sin]` pairs.
+    #[inline]
+    pub fn fill_normal_f32(&mut self, dst: &mut [f32]) {
+        let (pairs, rem) = dst.as_chunks_mut::<2>();
+        for pair in pairs {
+            *pair = self.next_normal_pair_f32();
+        }
+        if let Some(last) = rem.first_mut() {
+            *last = self.next_normal_pair_f32()[0];
+        }
+    }
 }

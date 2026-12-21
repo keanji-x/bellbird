@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
-use voice_hal::dsp::{
-    f32_to_pcm16_le_with_gain_limit, SonicStreamScaler, StreamingSilenceTrimmer,
+use voice_dsp::{
+    f32_to_pcm16_le_with_gain_limit, SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool};
 
@@ -13,7 +13,7 @@ use super::anchor::VoiceAnchorMode;
 use super::custom_voices::resolve_custom_voice_prompt;
 use super::resident::ensure_prompt_embeds_cached;
 use super::super::{
-    scheduler, BatchPatchEvent, StreamingResampler, VoxCpmGenerateConfig, VoxCpmVoicePrompt,
+    scheduler, BatchPatchEvent, VoxCpmGenerateConfig, VoxCpmVoicePrompt,
     VOCODER_JOB_QUEUE_CAPACITY,
 };
 use super::super::audio_vae::AudioVaeStage;
