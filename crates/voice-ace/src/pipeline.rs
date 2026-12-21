@@ -12,6 +12,40 @@ use crate::{
 };
 
 const FLOW_SHARDS: [&str; 6] = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
+pub const ROLLING_REDO_FRAMES: usize = 16;
+
+/// Clamp or drop `initial_reference_latents` against the actual LM token count `total_frames`
+/// and window width `window_frames` so early EOS never fails flow rendering and at least 50%
+/// of each segment is fresh audio.
+///
+/// Always retains a contiguous trailing suffix of the previous segment's tail.
+pub fn resolve_effective_reference(
+    initial_reference: Option<&[f32]>,
+    total_frames: usize,
+    window_frames: usize,
+    redo_frames: usize,
+) -> Option<(&[f32], usize)> {
+    let ref_lat = initial_reference?;
+    if ref_lat.is_empty() || !ref_lat.len().is_multiple_of(crate::config::LATENT_DIM) {
+        return None;
+    }
+    if ref_lat.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    if window_frames <= 1 {
+        return None;
+    }
+    // Unconditionally cap reference latents to <= 50% of actual LM tokens and < window width,
+    // guaranteeing at least half of emitted PCM is fresh audio (never 1 frame / 40 ms).
+    let max_ref = (total_frames / 2).min(window_frames.saturating_sub(1));
+    if max_ref == 0 || max_ref <= redo_frames {
+        return None;
+    }
+    let ref_frames = ref_lat.len() / crate::config::LATENT_DIM;
+    let keep_frames = ref_frames.min(max_ref);
+    let start_elem = (ref_frames - keep_frames) * crate::config::LATENT_DIM;
+    Some((&ref_lat[start_elem..], keep_frames))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MusicStage { EncodingText, ComposingLm, RenderingFlow, DecodingAudio }
@@ -145,26 +179,61 @@ impl AceMusicPipeline {
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
         // Stage 3: RenderingFlow + incremental DecodingAudio (48 kHz Stereo iSTFT).
+        // Resolve/clamp Rolling Latent reference AFTER LM completes so early EOS never fails.
+        let redo_frames = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
+        let (effective_ref, skip_frames) = match resolve_effective_reference(
+            req.initial_reference_latents.as_deref(),
+            music_tokens.len(),
+            cfg.frames,
+            redo_frames,
+        ) {
+            Some((slice, frames)) => (Some(slice), frames),
+            None => (None, 0),
+        };
+        let samples_per_latent_f32 = ACE_SAMPLES_PER_LATENT
+            .checked_mul(ACE_CHANNELS)
+            .ok_or_else(|| invalid("samples_per_latent overflow"))?;
+        let mut remaining_skip_samples = skip_frames
+            .checked_mul(samples_per_latent_f32)
+            .ok_or_else(|| invalid("skip_samples overflow"))?;
+        let mut emitted_samples = 0usize;
         let (t_flow_wall, mut decode_ms) = (wall_ms(), 0.0f64);
         let mut stream_dec = StreamingLatentDecoder::new(self.decoder.clone());
         let target_samples = music_tokens.len()
-            .checked_mul(ACE_SAMPLES_PER_LATENT)
-            .and_then(|n| n.checked_mul(ACE_CHANNELS))
+            .checked_sub(skip_frames)
+            .and_then(|n| n.checked_mul(samples_per_latent_f32))
             .ok_or_else(|| invalid("target_samples overflow"))?;
         let latents = self.with_group(&cfg, &FLOW_SHARDS, cancel, |m| {
             let prog_cell = RefCell::new(&mut *on_progress);
             let mut flow_prog = |cur, tot| (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
             let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
                 let td = wall_ms();
-                stream_dec.push_finalized_latents(finalized, is_final, |f, dst| self.assets.silence_latent_row(f, dst), cancel, on_pcm_chunk)?;
+                let mut filtered_pcm = |chunk: &[f32]| {
+                    if remaining_skip_samples >= chunk.len() {
+                        remaining_skip_samples -= chunk.len();
+                        return;
+                    }
+                    let slice = if remaining_skip_samples > 0 {
+                        let s = &chunk[remaining_skip_samples..];
+                        remaining_skip_samples = 0;
+                        s
+                    } else {
+                        chunk
+                    };
+                    if !slice.is_empty() {
+                        on_pcm_chunk(slice);
+                        emitted_samples += slice.len();
+                    }
+                };
+                stream_dec.push_finalized_latents(finalized, is_final, |f, dst| self.assets.silence_latent_row(f, dst), cancel, &mut filtered_pcm)?;
                 decode_ms += wall_ms() - td;
                 if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::DecodingAudio, current: stream_dec.emitted_samples(), total: target_samples });
+                (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::DecodingAudio, current: emitted_samples, total: target_samples });
                 Ok(())
             };
             flow::render_multi_window_latents_streaming(
                 m, &self.assets, &cfg, &prompt_proj, &lyrics_proj, &music_tokens,
-                req.seed, req.initial_reference_latents.as_deref(), Some(&mut flow_prog), &mut on_win, cancel,
+                req.seed, effective_ref, Some(&mut flow_prog), &mut on_win, cancel,
             )
         })?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -172,7 +241,7 @@ impl AceMusicPipeline {
         let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
         Ok(GeneratedSongInfo {
             sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
-            total_samples: stream_dec.emitted_samples(), music_tokens, latents, timings, resolved_language: prepared.resolved_language,
+            total_samples: emitted_samples, music_tokens, latents, timings, resolved_language: prepared.resolved_language,
         })
     }
 
@@ -318,5 +387,120 @@ mod tests {
         assert!(huge_p.validate().is_err());
         let mut huge_l = cfg; huge_l.lyrics_max = usize::MAX / 2;
         assert!(huge_l.validate().is_err());
+    }
+
+    #[test]
+    fn resolve_effective_reference_handles_early_eos_and_trailing_clamp() {
+        let mut ref_60 = vec![0.0f32; 60 * LATENT_DIM];
+        for f in 0..60 {
+            ref_60[f * LATENT_DIM] = f as f32;
+        }
+        // Normal fit: ref (60) < total (120) and < window (72).
+        let (s, n) = resolve_effective_reference(Some(&ref_60), 120, 72, 16).unwrap();
+        assert_eq!((n, s[0]), (60, 0.0));
+
+        // Early EOS: total=80, ref=100 (>= total) -> clamp to trailing allowed = min(80/2, 71) = 40.
+        let mut ref_100 = vec![0.0f32; 100 * LATENT_DIM];
+        for f in 0..100 {
+            ref_100[f * LATENT_DIM] = f as f32;
+        }
+        let (s2, n2) = resolve_effective_reference(Some(&ref_100), 80, 72, 16).unwrap();
+        assert_eq!((n2, s2[0]), (40, 60.0));
+
+        // R2 P1-3: t = ref_frames + 1 (129 vs 128) MUST clamp unconditionally to t / 2 = 64
+        // (never keep 128 frames leaving only 1 frame / 40 ms of fresh audio).
+        let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
+        for f in 0..128 {
+            ref_128[f * LATENT_DIM] = f as f32;
+        }
+        let (s3, n3) = resolve_effective_reference(Some(&ref_128), 129, 768, 16).unwrap();
+        assert_eq!((n3, s3[0]), (64, 64.0));
+        assert!(129 - n3 >= 129 / 2);
+
+        // When t = ref_frames + 1 yields max_ref <= redo (e.g. t = 33, max_ref = 16 == redo), drop.
+        assert!(resolve_effective_reference(Some(&ref_128[..32 * LATENT_DIM]), 33, 768, 16).is_none());
+
+        // Early EOS where allowed (32/2 = 16) <= redo (16) -> drop reference.
+        assert!(resolve_effective_reference(Some(&ref_100), 32, 72, 16).is_none());
+        // Very short EOS (total <= redo + 1) -> drop reference.
+        assert!(resolve_effective_reference(Some(&ref_60), 17, 72, 16).is_none());
+        // Non-finite reference -> drop cleanly.
+        ref_60[3] = f32::NAN;
+        assert!(resolve_effective_reference(Some(&ref_60), 120, 72, 16).is_none());
+    }
+
+    #[test]
+    fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_generation() {
+        let tmp = crate::TempTestDir::new("pipe_roll");
+        let (cap, frames, pmax, lmax, budget, fp) = (512, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        };
+        write_audits(&tmp.0, &cfg);
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+
+        // 1. 5.5s (137 tokens) with 30-frame reference -> emits exact (137 - 30) frames PCM,
+        //    progress reaches target_samples, and info.latents keeps all 137 frames.
+        let mut ref_30 = vec![0.0f32; 30 * LATENT_DIM];
+        for (i, v) in ref_30.iter_mut().enumerate() {
+            *v = (i % 7) as f32 * 0.01;
+        }
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_30),
+        };
+        let (mut streamed, mut last_dec) = (Vec::new(), None);
+        let info = pipe.generate_streaming(
+            &req,
+            &CancelToken::new(),
+            &mut |p| if p.stage == MusicStage::DecodingAudio { last_dec = Some((p.current, p.total)); },
+            &mut |c| streamed.extend_from_slice(c),
+        ).unwrap();
+        let expected_emitted = (137 - 30) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+        assert_eq!(info.frames, 137);
+        assert_eq!(info.latents.len(), 137 * LATENT_DIM);
+        assert_eq!(info.total_samples, expected_emitted);
+        assert_eq!(streamed.len(), expected_emitted);
+        assert_eq!(last_dec, Some((expected_emitted, expected_emitted)));
+
+        // 2. Short generation (2.0s -> 50 tokens) with oversized 60-frame reference -> clamps to
+        //    trailing 25 frames (> redo=16), succeeds cleanly, emits exact (50 - 25) frames PCM!
+        let ref_60 = vec![0.05f32; 60 * LATENT_DIM];
+        let short_req = MusicRequest {
+            prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 8, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_60),
+        };
+        let mut short_pcm = Vec::new();
+        let short_info = pipe.generate_streaming(&short_req, &CancelToken::new(), &mut |_| {}, &mut |c| short_pcm.extend_from_slice(c)).unwrap();
+        let expected_short = (50 - 25) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+        assert_eq!(short_info.frames, 50);
+        assert_eq!(short_info.total_samples, expected_short);
+        assert_eq!(short_pcm.len(), expected_short);
+
+        // 3. R2 P1-3 end-to-end: t = ref_frames + 1 (50 tokens vs 49-frame ref) MUST clamp to
+        //    t / 2 = 25 frames, emitting 25 fresh frames (>= 50%), never 1 frame / 40 ms.
+        let ref_49 = vec![0.05f32; 49 * LATENT_DIM];
+        let tight_req = MusicRequest {
+            prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_49),
+        };
+        let mut tight_pcm = Vec::new();
+        let tight_info = pipe.generate_streaming(&tight_req, &CancelToken::new(), &mut |_| {}, &mut |c| tight_pcm.extend_from_slice(c)).unwrap();
+        assert_eq!(tight_info.frames, 50);
+        assert_eq!(tight_info.total_samples, expected_short);
+        assert_eq!(tight_pcm.len(), expected_short);
     }
 }

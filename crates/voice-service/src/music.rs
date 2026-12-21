@@ -14,8 +14,69 @@ pub const MUSIC_FRAME_BYTES: usize = 4; // 2 channels * 2 bytes (PCM16 LE)
 pub const MAX_MUSIC_REQUEST_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_DIT_STEPS: usize = 64;
 pub const MUSIC_CHANNEL_DEPTH: usize = 8;
+pub const ROLLING_REF_FRAMES: usize = 128;
+pub const ROLLING_LATENT_DIM: usize = 128;
+pub const MAX_ROLLING_SESSION_ID_BYTES: usize = 128;
 pub const SELF_CHECK_CAPTION: &str =
     "warm ambient lofi piano, soft vinyl crackle, relaxing study beat";
+
+/// Lightweight trailing latent anchor cached across segments for Rolling Latent continuation.
+/// At most `ROLLING_REF_FRAMES * ROLLING_LATENT_DIM` floats (64 KiB).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollingLatentAnchor {
+    pub session_id: String,
+    pub latents: Vec<f32>,
+    pub frames: usize,
+}
+
+impl RollingLatentAnchor {
+    pub fn is_valid(&self) -> bool {
+        self.frames > 0
+            && self.frames <= ROLLING_REF_FRAMES
+            && self.latents.len() == self.frames.saturating_mul(ROLLING_LATENT_DIM)
+            && self.latents.iter().all(|v| v.is_finite())
+    }
+}
+
+/// Trailing latent slice returned by a [`MusicRunner`] after a successful generation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RollingLatentTail {
+    pub(crate) latents: Vec<f32>,
+    pub(crate) frames: usize,
+}
+
+#[cfg(any(feature = "kleidiai-backend", test))]
+impl RollingLatentTail {
+    pub(crate) fn from_full_latents(
+        latents: &[f32],
+        info_frames: usize,
+        window_frames: Option<usize>,
+    ) -> Option<Self> {
+        if !latents.len().is_multiple_of(ROLLING_LATENT_DIM) || info_frames == 0 {
+            return None;
+        }
+        let available_frames = (latents.len() / ROLLING_LATENT_DIM).min(info_frames);
+        let max_by_window = window_frames.map_or(ROLLING_REF_FRAMES, |wf| wf / 2);
+        let keep_frames = ROLLING_REF_FRAMES.min(available_frames).min(max_by_window);
+        if keep_frames == 0 {
+            return None;
+        }
+        let start_elem = (available_frames - keep_frames).checked_mul(ROLLING_LATENT_DIM)?;
+        let end_elem = available_frames.checked_mul(ROLLING_LATENT_DIM)?;
+        let tail = latents.get(start_elem..end_elem)?;
+        if tail.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            latents: tail.to_vec(),
+            frames: keep_frames,
+        })
+    }
+}
+
+fn normalized_rolling_session_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
 
 pub const MUSIC_STAGE_ENCODING_TEXT: u8 = 0;
 pub const MUSIC_STAGE_COMPOSING_LM: u8 = 1;
@@ -66,6 +127,10 @@ pub struct MusicRequestParams {
     pub dit_cache: Option<u32>,
     #[serde(default)]
     pub loop_depth: Option<usize>,
+    #[serde(default)]
+    pub continue_rolling: bool,
+    #[serde(default)]
+    pub rolling_session_id: Option<String>,
 }
 
 impl MusicRequestParams {
@@ -109,6 +174,13 @@ impl MusicRequestParams {
                 return Err(TtsError::InvalidArgument("loop_depth must be 1 or 2".into()));
             }
         }
+        if let Some(sid) = &self.rolling_session_id {
+            if sid.len() > MAX_ROLLING_SESSION_ID_BYTES {
+                return Err(TtsError::InvalidArgument(format!(
+                    "rolling_session_id exceeds {MAX_ROLLING_SESSION_ID_BYTES} bytes"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -129,6 +201,8 @@ impl MusicRequestParams {
             dit_steps: None,
             dit_cache: None,
             loop_depth: None,
+            continue_rolling: false,
+            rolling_session_id: None,
         }
     }
 }
@@ -166,10 +240,11 @@ pub(crate) trait MusicRunner: Send + Sync {
     fn run_streaming(
         &self,
         params: &MusicRequestParams,
+        initial_reference: Option<&[f32]>,
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(u8, u32, u32),
         on_pcm_f32: &mut dyn FnMut(&[f32]),
-    ) -> Result<(), TtsError>;
+    ) -> Result<Option<RollingLatentTail>, TtsError>;
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -180,10 +255,11 @@ impl MusicRunner for AceRunnerAdapter {
     fn run_streaming(
         &self,
         params: &MusicRequestParams,
+        initial_reference: Option<&[f32]>,
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(u8, u32, u32),
         on_pcm_f32: &mut dyn FnMut(&[f32]),
-    ) -> Result<(), TtsError> {
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
         let mut sample_params = voice_ace::music::SampleParams::default();
         if let Some(t) = params.temperature {
             sample_params.temperature = t;
@@ -197,6 +273,19 @@ impl MusicRunner for AceRunnerAdapter {
         if let Some(r) = params.rep_penalty {
             sample_params.rep_penalty = r;
         }
+        let window_frames = self.0.window_frames();
+        // Forward valid bounded references straight to AceMusicPipeline, which validates and
+        // clamps against actual post-LM token count (handling early EOS cleanly).
+        let validated_ref = initial_reference.and_then(|ref_lat| {
+            if !ref_lat.len().is_multiple_of(ROLLING_LATENT_DIM) || ref_lat.is_empty() {
+                return None;
+            }
+            let ref_frames = ref_lat.len() / ROLLING_LATENT_DIM;
+            if ref_frames > ROLLING_REF_FRAMES || ref_lat.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            Some(ref_lat.to_vec())
+        });
         let req = voice_ace::MusicRequest {
             prompt: voice_ace::frontend::SongPrompt {
                 caption: params.caption.clone(),
@@ -212,7 +301,7 @@ impl MusicRunner for AceRunnerAdapter {
             dit_steps: params.dit_steps,
             dit_cache: params.dit_cache,
             loop_depth: params.loop_depth,
-            initial_reference_latents: None,
+            initial_reference_latents: validated_ref,
         };
         let mut prog_cb = |p: voice_ace::MusicProgress| {
             let code = match p.stage {
@@ -227,20 +316,37 @@ impl MusicRunner for AceRunnerAdapter {
                 u32::try_from(p.total).unwrap_or(u32::MAX),
             );
         };
-        self.0
+        let info = self
+            .0
             .generate_streaming(&req, cancel, &mut prog_cb, on_pcm_f32)?;
-        Ok(())
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let tail = if normalized_rolling_session_id(params.rolling_session_id.as_deref()).is_some()
+        {
+            RollingLatentTail::from_full_latents(&info.latents, info.frames, window_frames)
+        } else {
+            None
+        };
+        Ok(tail)
     }
+}
+
+enum RollingAnchorUpdate {
+    Preserve,
+    Clear,
+    Set(RollingLatentAnchor),
 }
 
 enum MusicStreamMsg {
     Pcm(Vec<u8>),
     Err(TtsError),
-    Eof,
+    Eof(RollingAnchorUpdate),
 }
 
 struct MusicReaderState {
     rx: Option<Receiver<MusicStreamMsg>>,
+    rolling_anchor: Option<Arc<Mutex<Option<RollingLatentAnchor>>>>,
     pending: Vec<u8>,
     pending_off: usize,
     finished: bool,
@@ -263,13 +369,34 @@ impl MusicStreamHandle {
         runner: Arc<dyn MusicRunner>,
         params: MusicRequestParams,
         cancel: CancelToken,
+        rolling_anchor: Option<Arc<Mutex<Option<RollingLatentAnchor>>>>,
         lease: Option<NpuLeaseGuard>,
     ) -> Result<Self, TtsError> {
         let (tx, rx) = mpsc::sync_channel::<MusicStreamMsg>(MUSIC_CHANNEL_DEPTH);
         let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
         let worker_progress = Arc::clone(&progress);
         let worker_cancel = cancel.clone();
+        let active_sid = normalized_rolling_session_id(params.rolling_session_id.as_deref())
+            .map(str::to_owned);
+        let clear_on_eof =
+            rolling_anchor.is_some() && !params.continue_rolling && active_sid.is_none();
+        // P1-4: Read-only snapshot in spawn(); NEVER clear or mutate rolling_anchor until
+        // read_pcm_into() cleanly consumes Eof without cancellation.
+        let initial_reference = if params.continue_rolling {
+            match (&rolling_anchor, active_sid.as_deref()) {
+                (Some(anchor_arc), Some(sid)) => anchor_arc.lock().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .filter(|a| a.session_id == sid && a.is_valid())
+                        .map(|a| a.latents.clone())
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
+        let worker_has_anchor = rolling_anchor.is_some();
         let worker = std::thread::Builder::new()
             .name("bellbird-music".into())
             .spawn(move || {
@@ -303,21 +430,40 @@ impl MusicStreamHandle {
                 };
                 let res = runner.run_streaming(
                     &params,
+                    initial_reference.as_deref(),
                     &worker_cancel,
                     &mut on_progress,
                     &mut on_pcm_f32,
                 );
                 match res {
-                    Ok(()) if !worker_cancel.is_cancelled() => {
+                    Ok(tail_opt) if !worker_cancel.is_cancelled() => {
+                        let update = if !worker_has_anchor {
+                            RollingAnchorUpdate::Preserve
+                        } else if clear_on_eof {
+                            RollingAnchorUpdate::Clear
+                        } else if let (Some(sid), Some(tail)) = (&active_sid, tail_opt) {
+                            let candidate = RollingLatentAnchor {
+                                session_id: sid.clone(),
+                                latents: tail.latents,
+                                frames: tail.frames,
+                            };
+                            if candidate.is_valid() {
+                                RollingAnchorUpdate::Set(candidate)
+                            } else {
+                                RollingAnchorUpdate::Preserve
+                            }
+                        } else {
+                            RollingAnchorUpdate::Preserve
+                        };
                         if let Ok(mut guard) = worker_progress.lock() {
                             guard.stage = MUSIC_STAGE_DONE;
                             if guard.total > 0 {
                                 guard.current = guard.total;
                             }
                         }
-                        let _ = tx.send(MusicStreamMsg::Eof);
+                        let _ = tx.send(MusicStreamMsg::Eof(update));
                     }
-                    Ok(()) => {
+                    Ok(_) => {
                         let _ = tx.send(MusicStreamMsg::Err(TtsError::Cancelled));
                     }
                     Err(err) => {
@@ -330,6 +476,7 @@ impl MusicStreamHandle {
         Ok(Self {
             reader: Mutex::new(MusicReaderState {
                 rx: Some(rx),
+                rolling_anchor,
                 pending: Vec::new(),
                 pending_off: 0,
                 finished: false,
@@ -410,8 +557,29 @@ impl MusicStreamHandle {
                     reader.finished = true;
                     return Err(err);
                 }
-                Ok(MusicStreamMsg::Eof) => {
+                Ok(MusicStreamMsg::Eof(update)) => {
                     reader.finished = true;
+                    if self.cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    // P1-4: Commit rolling anchor mutation strictly upon clean EOF consumption.
+                    if let Some(anchor_arc) = reader.rolling_anchor.as_ref() {
+                        match update {
+                            RollingAnchorUpdate::Preserve => {}
+                            RollingAnchorUpdate::Clear => {
+                                if let Ok(mut guard) = anchor_arc.lock() {
+                                    *guard = None;
+                                }
+                            }
+                            RollingAnchorUpdate::Set(candidate) => {
+                                if candidate.is_valid() {
+                                    if let Ok(mut guard) = anchor_arc.lock() {
+                                        *guard = Some(candidate);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Ok(None);
                 }
                 Err(_) => {
@@ -490,16 +658,20 @@ mod tests {
         chunk_frames: usize,
         wait_cancel: bool,
         seen_caption: Mutex<String>,
+        seen_ref: Mutex<Option<Vec<f32>>>,
+        emit_tail: Option<RollingLatentTail>,
     }
     impl MusicRunner for FakeMusicRunner {
         fn run_streaming(
             &self,
             params: &MusicRequestParams,
+            initial_reference: Option<&[f32]>,
             cancel: &CancelToken,
             on_progress: &mut dyn FnMut(u8, u32, u32),
             on_pcm_f32: &mut dyn FnMut(&[f32]),
-        ) -> Result<(), TtsError> {
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
             *self.seen_caption.lock().unwrap() = params.caption.clone();
+            *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
             on_progress(MUSIC_STAGE_ENCODING_TEXT, 2, 2);
             on_progress(MUSIC_STAGE_COMPOSING_LM, 1, 4);
             if self.wait_cancel {
@@ -516,7 +688,7 @@ mod tests {
                 on_progress(MUSIC_STAGE_DECODING_AUDIO, (i + 1) as u32, self.chunks as u32);
                 on_pcm_f32(&buf);
             }
-            Ok(())
+            Ok(self.emit_tail.clone())
         }
     }
 
@@ -534,6 +706,16 @@ mod tests {
         assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"loop_depth":3}"#).is_err());
         let huge = format!(r#"{{"caption":"{}","duration_secs":10.0}}"#, "a".repeat(MAX_MUSIC_REQUEST_JSON_BYTES));
         assert!(parse_music_request_json(&huge).is_err());
+        let long_sid = format!(
+            r#"{{"caption":"lofi","duration_secs":10.0,"rolling_session_id":"{}"}}"#,
+            "s".repeat(MAX_ROLLING_SESSION_ID_BYTES + 1)
+        );
+        assert!(parse_music_request_json(&long_sid).is_err());
+        let ok_sid = format!(
+            r#"{{"caption":"lofi","duration_secs":10.0,"continue_rolling":true,"rolling_session_id":"{}"}}"#,
+            "s".repeat(MAX_ROLLING_SESSION_ID_BYTES)
+        );
+        assert!(parse_music_request_json(&ok_sid).is_ok());
 
         let mut out = Vec::new();
         // Includes clipping bounds, NaN safety, and dangling odd sample drop.
@@ -564,6 +746,8 @@ mod tests {
             chunk_frames: 6,
             wait_cancel: false,
             seen_caption: Mutex::new(String::new()),
+            seen_ref: Mutex::new(None),
+            emit_tail: None,
         });
         {
             let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
@@ -571,6 +755,7 @@ mod tests {
                 protected,
                 model: Arc::clone(&model) as Arc<dyn LoadedModel>,
                 runner: Arc::clone(&runner) as Arc<dyn MusicRunner>,
+                rolling_anchor: Arc::new(Mutex::new(None)),
                 thermal: runtime().thermal().clone(),
                 source: ModelSourceKey::Path("ace_test.qtts".into()),
             });
@@ -645,6 +830,8 @@ mod tests {
             chunk_frames: 4,
             wait_cancel: true,
             seen_caption: Mutex::new(String::new()),
+            seen_ref: Mutex::new(None),
+            emit_tail: None,
         });
         {
             let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
@@ -652,6 +839,7 @@ mod tests {
                 protected: cancel_prot,
                 model: cancel_model,
                 runner: cancel_runner,
+                rolling_anchor: Arc::new(Mutex::new(None)),
                 thermal: runtime().thermal().clone(),
                 source: ModelSourceKey::Path("ace_cancel.qtts".into()),
             });
@@ -708,6 +896,7 @@ mod tests {
         adapter
             .run_streaming(
                 &params,
+                None,
                 &CancelToken::new(),
                 &mut |st, cur, tot| seen_stage = Some((st, cur, tot)),
                 &mut |pcm| seen_pcm += pcm.len(),
@@ -724,10 +913,11 @@ mod tests {
             fn run_streaming(
                 &self,
                 _params: &MusicRequestParams,
+                _initial_reference: Option<&[f32]>,
                 _cancel: &CancelToken,
                 _on_progress: &mut dyn FnMut(u8, u32, u32),
                 _on_pcm_f32: &mut dyn FnMut(&[f32]),
-            ) -> Result<(), TtsError> {
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
                 panic!("simulated worker crash");
             }
         }
@@ -735,6 +925,7 @@ mod tests {
             Arc::new(PanicRunner),
             MusicRequestParams::self_check(),
             CancelToken::new(),
+            None,
             None,
         )
         .unwrap();
@@ -750,17 +941,18 @@ mod tests {
             fn run_streaming(
                 &self,
                 _params: &MusicRequestParams,
+                _initial_reference: Option<&[f32]>,
                 _cancel: &CancelToken,
                 on_progress: &mut dyn FnMut(u8, u32, u32),
                 on_pcm_f32: &mut dyn FnMut(&[f32]),
-            ) -> Result<(), TtsError> {
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
                 let pcm = vec![0.25f32; 8 * 2];
                 for i in 0..6u32 {
                     on_progress(MUSIC_STAGE_DECODING_AUDIO, i + 1, 6);
                     on_pcm_f32(&pcm);
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Ok(())
+                Ok(None)
             }
         }
         let handle = Arc::new(
@@ -768,6 +960,7 @@ mod tests {
                 Arc::new(SlowChunkRunner),
                 MusicRequestParams::self_check(),
                 CancelToken::new(),
+                None,
                 None,
             )
             .unwrap(),
@@ -796,6 +989,246 @@ mod tests {
         assert_eq!(total_bytes, 6 * 8 * MUSIC_FRAME_BYTES);
         assert_eq!(final_prog.stage, MUSIC_STAGE_DONE);
         assert_eq!(final_prog.emitted_samples, (6 * 8 * 2) as u64);
+    }
+
+    #[test]
+    fn rolling_latent_anchor_reuses_same_session_isolates_switch_self_check_and_unload() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tts = {
+            let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+        };
+        let prev_music = {
+            let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+        };
+
+        let anchor_arc = Arc::new(Mutex::new(None));
+        let model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });
+        let protected = runtime()
+            .register_protected(Arc::clone(&model) as Arc<dyn LoadedModel>)
+            .unwrap();
+        let handle_id = protected.handle();
+        let tail_latents = vec![0.25f32; 4 * ROLLING_LATENT_DIM];
+        let runner = Arc::new(FakeMusicRunner {
+            chunks: 1,
+            chunk_frames: 4,
+            wait_cancel: false,
+            seen_caption: Mutex::new(String::new()),
+            seen_ref: Mutex::new(None),
+            emit_tail: Some(RollingLatentTail {
+                latents: tail_latents.clone(),
+                frames: 4,
+            }),
+        });
+        {
+            let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(DefaultMusicBinding {
+                protected,
+                model: Arc::clone(&model) as Arc<dyn LoadedModel>,
+                runner: Arc::clone(&runner) as Arc<dyn MusicRunner>,
+                rolling_anchor: Arc::clone(&anchor_arc),
+                thermal: runtime().thermal().clone(),
+                source: ModelSourceKey::Path("ace_rolling.qtts".into()),
+            });
+        }
+
+        let drain = |handle: MusicStreamHandle| {
+            let mut buf = [0u8; 64];
+            while handle.read_pcm_into(&mut buf).unwrap().is_some() {}
+        };
+
+        // 1. Segment 1 with rolling_session_id = "s1", continue_rolling = false: no input ref, saves tail.
+        let p1 = parse_music_request_json(
+            r#"{"caption":"lofi","duration_secs":10.0,"continue_rolling":false,"rolling_session_id":"s1"}"#,
+        )
+        .unwrap();
+        drain(crate::open_music_stream(p1, CancelToken::new()).unwrap());
+        assert!(runner.seen_ref.lock().unwrap().is_none());
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| (a.session_id.as_str(), a.frames)),
+            Some(("s1", 4))
+        );
+
+        // 2. Segment 2 with same session_id = "s1" & continue_rolling = true: receives tail.
+        let p2 = parse_music_request_json(
+            r#"{"caption":"lofi","duration_secs":10.0,"continue_rolling":true,"rolling_session_id":"s1"}"#,
+        )
+        .unwrap();
+        drain(crate::open_music_stream(p2, CancelToken::new()).unwrap());
+        assert_eq!(runner.seen_ref.lock().unwrap().as_deref(), Some(tail_latents.as_slice()));
+
+        // 3. Self-check never reads nor mutates RollingLatentAnchor.
+        drain(crate::open_music_self_check(CancelToken::new()).unwrap());
+        assert!(runner.seen_ref.lock().unwrap().is_none());
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            Some("s1")
+        );
+
+        // 4. Switching rolling_session_id to "s2" with continue_rolling=true does NOT reuse "s1".
+        let p3 = parse_music_request_json(
+            r#"{"caption":"jazz","duration_secs":10.0,"continue_rolling":true,"rolling_session_id":"s2"}"#,
+        )
+        .unwrap();
+        drain(crate::open_music_stream(p3, CancelToken::new()).unwrap());
+        assert!(runner.seen_ref.lock().unwrap().is_none());
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            Some("s2")
+        );
+
+        // 5. continue_rolling=false and empty session_id clears anchor immediately.
+        let p4 = parse_music_request_json(r#"{"caption":"folk","duration_secs":10.0}"#).unwrap();
+        drain(crate::open_music_stream(p4, CancelToken::new()).unwrap());
+        assert!(runner.seen_ref.lock().unwrap().is_none());
+        assert!(anchor_arc.lock().unwrap().is_none());
+
+        // 6. P1-4: Cancelled non-rolling request must NOT clear existing anchor, and
+        //    cancelled/dropped rolling request before reading EOF must NOT overwrite anchor.
+        let p_seed = parse_music_request_json(
+            r#"{"caption":"ambient","duration_secs":10.0,"rolling_session_id":"s3"}"#,
+        )
+        .unwrap();
+        drain(crate::open_music_stream(p_seed, CancelToken::new()).unwrap());
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            Some("s3")
+        );
+
+        let cancel_clear = CancelToken::new();
+        cancel_clear.cancel();
+        let p_cancel_clear = parse_music_request_json(
+            r#"{"caption":"folk","duration_secs":10.0}"#,
+        )
+        .unwrap();
+        let h_cc = crate::open_music_stream(p_cancel_clear, cancel_clear).unwrap();
+        let mut tmp_buf = [0u8; 16];
+        assert_eq!(h_cc.read_pcm_into(&mut tmp_buf).unwrap_err(), TtsError::Cancelled);
+        drop(h_cc);
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            Some("s3")
+        );
+
+        // Early drop before consuming EOF must preserve "s3".
+        let p_drop = parse_music_request_json(
+            r#"{"caption":"synth","duration_secs":10.0,"rolling_session_id":"s4"}"#,
+        )
+        .unwrap();
+        let h_drop = crate::open_music_stream(p_drop, CancelToken::new()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(h_drop);
+        assert_eq!(
+            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            Some("s3")
+        );
+
+        // 7. Unload clears anchor cleanly.
+        unload_model(handle_id).unwrap();
+        assert!(anchor_arc.lock().unwrap().is_none());
+
+        if let Some(binding) = prev_music {
+            *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+        }
+        if let Some(binding) = prev_tts {
+            *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+        }
+    }
+
+    #[test]
+    fn rolling_tail_clamps_to_128_and_half_window_and_rejects_non_finite() {
+        let mut big = vec![0.0f32; 200 * ROLLING_LATENT_DIM];
+        for f in 0..200 {
+            big[f * ROLLING_LATENT_DIM] = f as f32;
+        }
+        let tail = RollingLatentTail::from_full_latents(&big, 200, Some(768)).unwrap();
+        assert_eq!(tail.frames, ROLLING_REF_FRAMES);
+        assert_eq!(tail.latents[0], (200 - 128) as f32);
+
+        let half_capped = RollingLatentTail::from_full_latents(&big, 200, Some(80)).unwrap();
+        assert_eq!(half_capped.frames, 40);
+        assert_eq!(half_capped.latents[0], 160.0);
+
+        big[199 * ROLLING_LATENT_DIM] = f32::NAN;
+        assert!(RollingLatentTail::from_full_latents(&big, 200, Some(768)).is_none());
+    }
+
+    #[test]
+    fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
+        struct RefCaptureAce {
+            seen_ref_len: Mutex<Option<usize>>,
+        }
+        impl voice_ace::AceMusicRunner for RefCaptureAce {
+            fn window_frames(&self) -> Option<usize> {
+                Some(72)
+            }
+            fn generate_streaming(
+                &self,
+                req: &voice_ace::MusicRequest,
+                _cancel: &CancelToken,
+                _on_progress: &mut dyn FnMut(voice_ace::MusicProgress),
+                _on_pcm_chunk: &mut dyn FnMut(&[f32]),
+            ) -> Result<voice_ace::GeneratedSongInfo, TtsError> {
+                *self.seen_ref_len.lock().unwrap() =
+                    req.initial_reference_latents.as_ref().map(|v| v.len());
+                Ok(voice_ace::GeneratedSongInfo {
+                    sample_rate: MUSIC_SAMPLE_RATE,
+                    channels: 2,
+                    frames: 80,
+                    total_samples: 0,
+                    music_tokens: vec![],
+                    latents: vec![0.5f32; 80 * ROLLING_LATENT_DIM],
+                    timings: voice_ace::StageTimings::default(),
+                    resolved_language: "en".into(),
+                })
+            }
+        }
+        let ace = Arc::new(RefCaptureAce {
+            seen_ref_len: Mutex::new(None),
+        });
+        let adapter = AceRunnerAdapter(Arc::clone(&ace) as Arc<dyn voice_ace::AceMusicRunner>);
+        let params = parse_music_request_json(
+            r#"{"caption":"lofi","duration_secs":10.0,"continue_rolling":true,"rolling_session_id":"s1"}"#,
+        )
+        .unwrap();
+
+        // Reference > ROLLING_REF_FRAMES (129) is dropped safely at adapter boundary.
+        let huge_ref = vec![0.1f32; (ROLLING_REF_FRAMES + 1) * ROLLING_LATENT_DIM];
+        let tail = adapter
+            .run_streaming(&params, Some(&huge_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
+            .unwrap()
+            .unwrap();
+        assert!(ace.seen_ref_len.lock().unwrap().is_none());
+        // Captured tail clamped to window_frames / 2 = 36.
+        assert_eq!(tail.frames, 36);
+
+        // Valid finite reference within ROLLING_REF_FRAMES is forwarded to pipeline
+        // (pipeline clamps against actual post-LM token count and window_frames).
+        let ok_ref = vec![0.2f32; 36 * ROLLING_LATENT_DIM];
+        adapter
+            .run_streaming(&params, Some(&ok_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
+            .unwrap();
+        assert_eq!(*ace.seen_ref_len.lock().unwrap(), Some(36 * ROLLING_LATENT_DIM));
+
+        // 60-frame reference on short duration (2.0s) is forwarded to pipeline for post-LM clamping.
+        let short_params = parse_music_request_json(
+            r#"{"caption":"lofi","duration_secs":2.0,"continue_rolling":true,"rolling_session_id":"s1"}"#,
+        )
+        .unwrap();
+        let ref_60 = vec![0.2f32; 60 * ROLLING_LATENT_DIM];
+        adapter
+            .run_streaming(&short_params, Some(&ref_60), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
+            .unwrap();
+        assert_eq!(*ace.seen_ref_len.lock().unwrap(), Some(60 * ROLLING_LATENT_DIM));
+
+        // Non-finite reference is dropped cleanly.
+        let mut nan_ref = vec![0.2f32; 16 * ROLLING_LATENT_DIM];
+        nan_ref[3] = f32::NAN;
+        adapter
+            .run_streaming(&params, Some(&nan_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
+            .unwrap();
+        assert!(ace.seen_ref_len.lock().unwrap().is_none());
     }
 
     #[test]

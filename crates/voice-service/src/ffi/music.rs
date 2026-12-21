@@ -7,10 +7,9 @@ use voice_contract::CancelToken;
 
 use super::{cstr_to_string, map_err, VoiceChunkMeta, VoiceStatus};
 use crate::music::{
-    parse_music_request_json, BellbirdMusicProgress, MusicRequestParams, MusicStreamHandle,
-    MUSIC_FRAME_BYTES,
+    parse_music_request_json, BellbirdMusicProgress, MusicStreamHandle, MUSIC_FRAME_BYTES,
 };
-use crate::{active_modality, open_music_stream};
+use crate::{active_modality, open_music_self_check, open_music_stream};
 
 /// Return the active model modality: `0 = Unknown`, `1 = Tts`, `2 = Music`.
 #[no_mangle]
@@ -82,7 +81,7 @@ pub unsafe extern "C" fn bellbird_music_open_self_check(
         Some(t) => t.clone(),
         None => CancelToken::new(),
     };
-    match open_music_stream(MusicRequestParams::self_check(), tok) {
+    match open_music_self_check(tok) {
         Ok(handle) => {
             *out_handle = Box::into_raw(Box::new(handle));
             VoiceStatus::Ok

@@ -120,6 +120,7 @@ class MusicTuneConfig {
     this.bpm,
     this.keyscale,
     this.durationSecs = 30.0,
+    this.rollingContinuation = false,
   });
 
   final String presetId;
@@ -131,6 +132,10 @@ class MusicTuneConfig {
   final int? bpm;
   final String? keyscale;
   final double durationSecs;
+
+  /// When enabled, carries trailing latent motifs across segments in the same
+  /// channel session (`continue_rolling` + `rolling_session_id`).
+  final bool rollingContinuation;
 
   RadioPreset get preset => RadioPreset.byId(presetId);
 
@@ -160,7 +165,14 @@ class MusicTuneConfig {
   bool get hasCustomBpm => bpm != null;
 
   /// Serializes parameters matching Rust `MusicRequestParams` in `voice-service/src/music.rs`.
-  String toRequestJson({required int seed}) {
+  String toRequestJson({
+    required int seed,
+    String? rollingSessionId,
+    bool? continueRolling,
+  }) {
+    final sid = rollingSessionId?.trim() ?? '';
+    final shouldContinue =
+        (continueRolling ?? rollingContinuation) && sid.isNotEmpty;
     final payload = <String, Object?>{
       'caption': effectiveCaption,
       'lyrics': effectiveLyrics,
@@ -170,6 +182,8 @@ class MusicTuneConfig {
       'timesignature': preset.timesignature,
       'language': preset.language,
       'seed': seed < 0 ? 0 : seed,
+      'continue_rolling': shouldContinue,
+      if (sid.isNotEmpty) 'rolling_session_id': sid,
     };
     return jsonEncode(payload);
   }
@@ -184,6 +198,7 @@ class MusicTuneConfig {
     String? keyscale,
     bool clearKeyscale = false,
     double? durationSecs,
+    bool? rollingContinuation,
   }) {
     return MusicTuneConfig(
       presetId: presetId ?? this.presetId,
@@ -194,6 +209,7 @@ class MusicTuneConfig {
       bpm: clearBpm ? null : (bpm ?? this.bpm),
       keyscale: clearKeyscale ? null : (keyscale ?? this.keyscale),
       durationSecs: durationSecs ?? this.durationSecs,
+      rollingContinuation: rollingContinuation ?? this.rollingContinuation,
     );
   }
 
@@ -206,7 +222,8 @@ class MusicTuneConfig {
           other.customLyrics == customLyrics &&
           other.bpm == bpm &&
           other.keyscale == keyscale &&
-          other.durationSecs == durationSecs;
+          other.durationSecs == durationSecs &&
+          other.rollingContinuation == rollingContinuation;
 
   @override
   int get hashCode => Object.hash(
@@ -216,6 +233,7 @@ class MusicTuneConfig {
     bpm,
     keyscale,
     durationSecs,
+    rollingContinuation,
   );
 }
 
@@ -282,6 +300,14 @@ class MusicPlaybackEvent {
     this.segmentId = '',
     this.seed = 0,
     this.presetId = '',
+    this.thermalLevel = 'normal',
+    this.remoteAction,
+    this.remoteHandled = false,
+    this.remoteActionSeq = 0,
+    this.prebufferCancelled = false,
+    this.prebufferSegmentId = '',
+    this.bufferingPaused = false,
+    this.reason,
     this.error,
   });
 
@@ -297,6 +323,14 @@ class MusicPlaybackEvent {
   final String segmentId;
   final int seed;
   final String presetId;
+  final String thermalLevel;
+  final String? remoteAction;
+  final bool remoteHandled;
+  final int remoteActionSeq;
+  final bool prebufferCancelled;
+  final String prebufferSegmentId;
+  final bool bufferingPaused;
+  final String? reason;
   final String? error;
 
   factory MusicPlaybackEvent.fromMap(Map<dynamic, dynamic> map) {
@@ -314,6 +348,21 @@ class MusicPlaybackEvent {
       }
       return 0.0;
     }
+
+    String parseThermal(Object? raw) => switch ((raw as String?)?.trim().toLowerCase()) {
+      'moderate' => 'moderate',
+      'severe' => 'severe',
+      'critical' => 'critical',
+      _ => 'normal',
+    };
+
+    String? parseRemoteAction(Object? raw) => switch ((raw as String?)?.trim().toLowerCase()) {
+      'skip_next' => 'skip_next',
+      'play' => 'play',
+      'pause' => 'pause',
+      'stop' => 'stop',
+      _ => null,
+    };
 
     final rawError = map['error'];
     final error = rawError is String && rawError.trim().isNotEmpty
@@ -333,6 +382,14 @@ class MusicPlaybackEvent {
       segmentId: (map['segmentId'] as String?)?.trim() ?? '',
       seed: parseInt(map['seed']),
       presetId: (map['presetId'] as String?)?.trim() ?? '',
+      thermalLevel: parseThermal(map['thermalLevel']),
+      remoteAction: parseRemoteAction(map['remoteAction']),
+      remoteHandled: map['remoteHandled'] == true,
+      remoteActionSeq: parseInt(map['remoteActionSeq']),
+      prebufferCancelled: map['prebufferCancelled'] == true,
+      prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
+      bufferingPaused: map['bufferingPaused'] == true,
+      reason: (map['reason'] as String?)?.trim(),
       error: error,
     );
   }

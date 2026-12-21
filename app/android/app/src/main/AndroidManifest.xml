@@ -6,6 +6,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Standard audio playback CPU wake lock to prevent screen-off Doze throttling -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Foreground media playback & lockscreen controls for Infinity FM (zero network/telemetry) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Optional microphone capture requested dynamically only when the user records a custom voice character -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
@@ -112,6 +115,12 @@
             android:name=".ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Infinity FM foreground media playback service (Android Framework MediaSession, zero extra deps) -->
+        <service
+            android:name=".MusicPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- Android System TTS Settings voice-data & sample-text protocol helpers -->
         <activity

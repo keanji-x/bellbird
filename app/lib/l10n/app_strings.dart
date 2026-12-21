@@ -2244,6 +2244,36 @@ class AppStrings {
     es: 'Aplicar y componer',
     zh: '应用并编曲',
   );
+  String get radioTuneRollingLabel => _pick(
+    en: 'Endless single track',
+    es: 'Continuación continua',
+    zh: '无限单曲续写',
+  );
+  String get radioTuneRollingHint => _pick(
+    en: 'Carry trailing musical motif into the next segment',
+    es: 'Enlaza el motivo final al siguiente tramo',
+    zh: '衔接上一段尾音潜变量，延续同一旋律',
+  );
+  String radioStatusRollingBuffered(int bufferedSecs) => _pick(
+    en: '∞ Rolling track · Buffered +${bufferedSecs}s',
+    es: '∞ Pista continua · Búfer +${bufferedSecs}s',
+    zh: '∞ 单曲续写中 · 已预缓冲 +${bufferedSecs}s',
+  );
+  String get radioStatusRollingPreparing => _pick(
+    en: '∞ Rolling track · Continuing motif…',
+    es: '∞ Pista continua · Continuando…',
+    zh: '∞ 单曲续写中 · 正在续写下一段…',
+  );
+  String get radioThermalSevereHint => _pick(
+    en: 'Device warm · pacing next segment gently',
+    es: 'Dispositivo tibio · preparando con calma',
+    zh: '机身偏热 · 已放缓下一段预缓冲',
+  );
+  String get radioThermalCriticalHint => _pick(
+    en: 'Device hot · prebuffer paused to cool down',
+    es: 'Dispositivo caliente · búfer pausado para enfriar',
+    zh: '机身过热 · 已暂停自动预缓冲以散热',
+  );
   String get radioLibrarySheetTitle => _pick(
     en: 'Stations & Favorites',
     es: 'Emisoras y favoritos',

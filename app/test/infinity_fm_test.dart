@@ -81,6 +81,32 @@ void main() {
         RadioPreset.byId('lofi_piano').caption,
       );
       expect(fallbackJson['bpm'], 84);
+      expect(fallbackJson['continue_rolling'], isFalse);
+      expect(fallbackJson.containsKey('rolling_session_id'), isFalse);
+
+      const rollingTune = MusicTuneConfig(
+        presetId: 'lofi_piano',
+        rollingContinuation: true,
+      );
+      final seg1Json =
+          jsonDecode(
+                rollingTune.toRequestJson(
+                  seed: 1,
+                  rollingSessionId: 'roll_7',
+                  continueRolling: false,
+                ),
+              )
+              as Map<String, dynamic>;
+      expect(seg1Json['continue_rolling'], isFalse);
+      expect(seg1Json['rolling_session_id'], 'roll_7');
+
+      final seg2Json =
+          jsonDecode(
+                rollingTune.toRequestJson(seed: 2, rollingSessionId: 'roll_7'),
+              )
+              as Map<String, dynamic>;
+      expect(seg2Json['continue_rolling'], isTrue);
+      expect(seg2Json['rolling_session_id'], 'roll_7');
     });
 
     test('MusicPlaybackEvent parses M2 snake_case stages and clamps invalid values', () {
@@ -97,6 +123,10 @@ void main() {
         'segmentId': 'seg_7',
         'seed': 777,
         'presetId': 'lofi_piano',
+        'thermalLevel': 'SEVERE',
+        'remoteAction': 'skip_next',
+        'remoteHandled': false,
+        'remoteActionSeq': 5,
         'error': '',
       });
       expect(ev.state, MusicPlaybackState.generating);
@@ -108,7 +138,18 @@ void main() {
       expect(ev.amplitude, 1.0);
       expect(ev.segmentId, 'seg_7');
       expect(ev.seed, 777);
+      expect(ev.thermalLevel, 'severe');
+      expect(ev.remoteAction, 'skip_next');
+      expect(ev.remoteHandled, isFalse);
+      expect(ev.remoteActionSeq, 5);
       expect(ev.error, isNull);
+
+      final unknownThermal = MusicPlaybackEvent.fromMap(const {
+        'thermalLevel': 'unknown_level',
+        'remoteAction': 'bogus',
+      });
+      expect(unknownThermal.thermalLevel, 'normal');
+      expect(unknownThermal.remoteAction, isNull);
     });
 
     test('MusicTuneConfig distinguishes null vs explicit empty customLyrics', () {
@@ -830,6 +871,721 @@ void main() {
       // Never replayed from disk when toggling active favorite.
       expect(fake.musicPlayedFavoriteIds.length, 1);
     });
+
+    test('M4: rollingContinuation reuses session ID on prebuffer and resets on skip/preset/tune', () async {
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano', rollingContinuation: true),
+      );
+      await ctrl.togglePlayPause();
+      final req1 = jsonDecode(fake.musicStartCalls.first.requestJson) as Map<String, dynamic>;
+      final sid1 = req1['rolling_session_id'] as String?;
+      expect(sid1, isNotNull);
+      expect(sid1, isNotEmpty);
+      expect(req1['continue_rolling'], isFalse);
+
+      // Crossing 30% auto-prebuffers with continue_rolling=true and SAME session ID.
+      final seg1 = fake.musicStartCalls.first.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 10000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final prebufReq = jsonDecode(fake.musicPrebufferCalls.first.requestJson) as Map<String, dynamic>;
+      expect(prebufReq['continue_rolling'], isTrue);
+      expect(prebufReq['rolling_session_id'], sid1);
+
+      // Manual skipNext resets session ID and starts a fresh non-continuing motif.
+      await ctrl.skipNext();
+      final reqSkip = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
+      final sid2 = reqSkip['rolling_session_id'] as String?;
+      expect(sid2, isNot(sid1));
+      expect(reqSkip['continue_rolling'], isFalse);
+
+      // Switching channel resets session ID and keeps rollingContinuation enabled.
+      await ctrl.selectPreset('rainy_jazz');
+      final reqPreset = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
+      final sid3 = reqPreset['rolling_session_id'] as String?;
+      expect(sid3, isNot(sid2));
+      expect(reqPreset['continue_rolling'], isFalse);
+
+      // Disabling rollingContinuation clears rolling_session_id.
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'rainy_jazz', rollingContinuation: false),
+      );
+      final reqOff = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
+      expect(reqOff['continue_rolling'], isFalse);
+      expect(reqOff.containsKey('rolling_session_id'), isFalse);
+    });
+
+    test('M4: thermalLevel adapts prebuffer ratios (30%/50%/70%/paused) and critical blocks prebuffer', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Moderate -> 50% (40% does not trigger, 50% triggers).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'moderate',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.thermalLevel, 'moderate');
+      expect(ctrl.prebufferTriggerRatio, 0.50);
+      expect(fake.musicPrebufferCalls, isEmpty);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'moderate',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Severe -> 70% threshold.
+      await ctrl.skipNext();
+      final seg2 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 18000, // 60%
+          durationMs: 30000,
+          segmentId: seg2,
+          thermalLevel: 'severe',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebufferTriggerRatio, 0.70);
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 21000, // 70%
+          durationMs: 30000,
+          segmentId: seg2,
+          thermalLevel: 'severe',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      // Critical -> pauses auto-prebuffer even at 90%.
+      await ctrl.skipNext();
+      final seg3 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 27000, // 90%
+          durationMs: 30000,
+          segmentId: seg3,
+          thermalLevel: 'critical',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.allowAutoPrebuffer, isFalse);
+      expect(fake.musicPrebufferCalls.length, 2);
+    });
+
+    test('M4: remoteAction skip_next triggers skip once and respects remoteHandled & seq dedupe', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+      expect(fake.musicStartCalls.length, 1);
+
+      // remoteHandled=true -> Flutter must NOT double-skip.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          remoteAction: 'skip_next',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+
+      // remoteHandled=false with fresh seq=2 -> triggers skipNext().
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          remoteAction: 'skip_next',
+          remoteHandled: false,
+          remoteActionSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 2);
+
+      // Duplicate seq=2 -> ignored.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: fake.musicStartCalls.last.segmentId,
+          remoteAction: 'skip_next',
+          remoteHandled: false,
+          remoteActionSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 2);
+    });
+
+    test('M4 fix P1-1: remote stop clears continuous radio and never auto-continues on idle', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.continuousRadioActive, isTrue);
+
+      // Remote stop emitted with idle state must stop cleanly and NOT auto-continue.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          remoteAction: 'stop',
+          remoteHandled: true,
+          remoteActionSeq: 10,
+        ),
+      );
+      // Trailing idle snapshot must also stay idle.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.continuousRadioActive, isFalse);
+      expect(ctrl.bufferedNext, isFalse);
+      expect(fake.musicStartCalls.length, 1);
+      expect(fake.musicCrossfadeCount, 0);
+
+      // Remote pause & resume keep state synced cleanly.
+      await ctrl.togglePlayPause();
+      final seg2 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg2,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 11,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.continuousRadioActive, isFalse);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg2,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 12,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.continuousRadioActive, isTrue);
+    });
+
+    test('M4 fix P1-6: critical prebuffer cancellation clears state and retries promptly after cooldown', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> starts prebuffer #1.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final prebufSeg1 = fake.musicPrebufferCalls.first.segmentId;
+      expect(ctrl.prebuffering, isTrue);
+
+      // Thermal escalates to critical -> native emits prebufferCancelled receipt.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'critical',
+          prebufferCancelled: true,
+          prebufferSegmentId: prebufSeg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isFalse);
+      expect(ctrl.bufferedNext, isFalse);
+      expect(ctrl.thermalLevel, 'critical');
+
+      // While still critical, progress past threshold must NOT retry prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 24000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'critical',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Device cools back down to normal -> retries prebuffer promptly!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 25000,
+          durationMs: 30000,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+    });
+
+    test('M4 fix P1-7: remote skip_next with buffered rolling segment rotates session ID with zero double-skip', () async {
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano', rollingContinuation: true),
+      );
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+      final req1 = jsonDecode(fake.musicStartCalls.first.requestJson) as Map<String, dynamic>;
+      final sid1 = req1['rolling_session_id'] as String?;
+
+      // Buffered rolling segment is already present.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 18000,
+          durationMs: 30000,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Remote skip_next arrives delegated from native (remoteHandled=false).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          remoteAction: 'skip_next',
+          remoteHandled: false,
+          remoteActionSeq: 20,
+        ),
+      );
+      await pumpEventQueue();
+      // Must NOT crossfade stale rolling buffer; must start a fresh segment with rotated session ID.
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 2);
+      final req2 = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
+      expect(req2['rolling_session_id'], isNot(sid1));
+      expect(req2['continue_rolling'], isFalse);
+    });
+
+    test('R2 P1-2: remote pause during late prebuffer stays paused when buffer arrives and resumes on remote play', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> prebuffer in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      // Natural segment end while prebuffer is still running -> waitingForLatePrebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Remote pause while waiting (Android emits explicit bufferingPaused: true).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 30,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.state, MusicPlaybackState.paused);
+
+      // Late prebuffer completes while paused -> stores bufferedNext and MUST stay paused!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferedNext, isTrue);
+      expect(fake.musicCrossfadeCount, 0);
+
+      // R3 P1-2: Remote play resumes natively -> Android consumes bufferedNext ONCE;
+      // Flutter issues ZERO extra crossfadeToNext() or startSegment() calls!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          bufferedNext: false,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 31,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('R3 P1-3: remote pause during active playing with background prebuffer keeps bufferingPaused false and resumes current track', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Normal active playback triggers background prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      // Remote pause during active playback: Android reports bufferingPaused=false.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 40,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, MusicPlaybackState.paused);
+
+      // Remote play resumes current track without skipping or crossfading.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 41,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('R3 P2-2: prebuffer error receipt allows at most one automatic retry per segment', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Initial prebuffer attempt #1.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 10000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final p1 = fake.musicPrebufferCalls.first.segmentId;
+
+      // Error #1 allows 1 retry.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 11000,
+          durationMs: 30000,
+          segmentId: seg1,
+          prebufferCancelled: true,
+          prebufferSegmentId: p1,
+          reason: 'error',
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+      final p2 = fake.musicPrebufferCalls.last.segmentId;
+
+      // Error #2 stops retrying on the same segment (no tight loop).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 13000,
+          durationMs: 30000,
+          segmentId: seg1,
+          prebufferCancelled: true,
+          prebufferSegmentId: p2,
+          reason: 'error',
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+    });
+
+    testWidgets('R2 P1-4: sustained critical thermal suppresses 45s timeout and resumes promptly after cooling', (
+      tester,
+    ) async {
+      final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final localCtrl = MusicRadioController(
+        bridge: localFake,
+        latePrebufferTimeout: const Duration(seconds: 45),
+      );
+      await localCtrl.activate();
+      await localCtrl.togglePlayPause();
+      final seg1 = localFake.musicStartCalls.first.segmentId;
+
+      // Natural idle under critical thermal -> enters thermal recovery wait (NO 45s timer armed!).
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          thermalLevel: 'critical',
+        ),
+      );
+      await tester.pump();
+      expect(localCtrl.waitingThermalRecovery, isTrue);
+      expect(localFake.musicStartCalls.length, 1);
+
+      // Advance well past 45 s (60 s) under sustained critical -> ZERO new generation!
+      await tester.pump(const Duration(seconds: 60));
+      await tester.pump();
+      expect(localFake.musicStartCalls.length, 1);
+      expect(localCtrl.waitingThermalRecovery, isTrue);
+
+      // Device cools down to normal -> promptly retries prebuffer!
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+        ),
+      );
+      await tester.pump();
+      expect(localCtrl.waitingThermalRecovery, isFalse);
+      expect(localFake.musicPrebufferCalls.length, 1);
+
+      localCtrl.dispose();
+    });
+
+    testWidgets('R4 P1-1: main-screen resume from bufferingPaused clears native flag and transitions to playing when buffer arrives', (
+      tester,
+    ) async {
+      final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final localCtrl = MusicRadioController(
+        bridge: localFake,
+        latePrebufferTimeout: const Duration(seconds: 45),
+      );
+      await localCtrl.activate();
+      await localCtrl.togglePlayPause();
+      final seg1 = localFake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> prebuffer in flight.
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await tester.pump();
+      final prebufSeg = localFake.musicPrebufferCalls.first.segmentId;
+
+      // Natural segment end while prebuffer is still running -> remote pause (bufferingPaused: true).
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 50,
+          bufferingPaused: true,
+        ),
+      );
+      await tester.pump();
+      expect(localCtrl.bufferingPaused, isTrue);
+      expect(localCtrl.state, MusicPlaybackState.paused);
+
+      // User taps Play on main screen BEFORE prebuffer completes -> calls musicResume(),
+      // clears bufferingPaused, leaves paused state, and re-arms wait timer.
+      await localCtrl.togglePlayPause();
+      await tester.pump();
+      expect(localFake.musicResumeCount, 1);
+      expect(localCtrl.bufferingPaused, isFalse);
+      expect(localCtrl.state, MusicPlaybackState.generating);
+      expect(localCtrl.waitingForLatePrebuffer, isTrue);
+
+      // Prebuffer completes and native playback starts -> UI cleanly transitions to playing.
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 500,
+          durationMs: 30000,
+          segmentId: prebufSeg,
+          bufferingPaused: false,
+        ),
+      );
+      await tester.pump();
+      expect(localCtrl.state, MusicPlaybackState.playing);
+      expect(localCtrl.bufferingPaused, isFalse);
+      expect(localCtrl.waitingForLatePrebuffer, isFalse);
+
+      localCtrl.dispose();
+    });
+
+    testWidgets('R4 P1-2: remote play into late prebuffer re-arms 45s wait timer and recovers from idle prebuffer error', (
+      tester,
+    ) async {
+      final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final localCtrl = MusicRadioController(
+        bridge: localFake,
+        latePrebufferTimeout: const Duration(seconds: 45),
+      );
+      await localCtrl.activate();
+      await localCtrl.togglePlayPause();
+      final seg1 = localFake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> prebuffer #1.
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await tester.pump();
+      final p1 = localFake.musicPrebufferCalls.first.segmentId;
+
+      // Natural idle -> remote pause -> remote play while prebuffer #1 is still running.
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 60,
+          bufferingPaused: true,
+        ),
+      );
+      await tester.pump();
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: seg1,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 61,
+          bufferingPaused: false,
+        ),
+      );
+      await tester.pump();
+      expect(localCtrl.waitingForLatePrebuffer, isTrue);
+
+      // Prebuffer #1 fails with reason=error while idle/waiting -> retries once (prebuffer #2).
+      localFake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          prebufferCancelled: true,
+          prebufferSegmentId: p1,
+          reason: 'error',
+        ),
+      );
+      await tester.pump();
+      expect(localFake.musicPrebufferCalls.length, 2);
+
+      // If prebuffer #2 stalls with no further event, the re-armed 45 s timer fires recovery!
+      await tester.pump(const Duration(seconds: 45));
+      await tester.pump();
+      expect(localFake.musicStartCalls.length, 2);
+
+      localCtrl.dispose();
+    });
   });
 
   group('Infinity FM BraunVoiceHome UI & aesthetic rules', () {
@@ -955,6 +1711,13 @@ void main() {
         // Explicitly clear indie_vocal default lyrics -> pure instrumental override.
         await tester.enterText(find.byKey(const Key('radio_tune_lyrics_field')), '');
         await tester.pump();
+        // Enable Rolling Latent continuation switch inside tune drawer (never on main screen).
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_rolling_switch')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_rolling_switch')));
+        await tester.pump();
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_apply_btn')),
         );
@@ -967,6 +1730,35 @@ void main() {
             jsonDecode(fake.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;
         expect(appliedReq['lyrics'], '');
+        expect(appliedReq['rolling_session_id'], isNotEmpty);
+
+        // Rolling continuation status & thermal backoff hint render gently in existing status band.
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            stage: MusicGenStage.done,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: fake.musicStartCalls.last.segmentId,
+            thermalLevel: 'normal',
+          ),
+        );
+        await tester.pump();
+        expect(find.text('∞ 单曲续写中 · 正在续写下一段…'), findsOneWidget);
+
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            stage: MusicGenStage.done,
+            positionMs: 14000,
+            durationMs: 30000,
+            segmentId: fake.musicStartCalls.last.segmentId,
+            thermalLevel: 'critical',
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('music_thermal_hint')), findsOneWidget);
+        expect(find.text('机身过热 · 已暂停自动预缓冲以散热'), findsOneWidget);
 
         // Open library sheet via bottom-right button, switch to Favorites, toggle pause/resume, delete.
         await tester.tap(find.byKey(const Key('music_library_btn')));
@@ -1076,11 +1868,15 @@ void main() {
           await tester.pump(const Duration(milliseconds: 200));
           expect(tester.takeException(), isNull);
 
-          // Tune sheet
+          // Tune sheet (scroll down to verify Rolling Latent switch too)
           await tester.tap(find.byKey(const Key('music_tune_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_rolling_switch')),
+          );
+          await tester.pump();
           expect(tester.takeException(), isNull);
           Navigator.of(
             tester.element(find.byKey(const Key('radio_tune_sheet'))),
