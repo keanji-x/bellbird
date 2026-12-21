@@ -119,7 +119,7 @@ class CachedGraph(Graph):
 
 def controls_direct(start, n, capacity=CAPACITY):
     """Rotary factors, then direct-indexed causal bias for [k_hist(0..cap), k_new(0..n)]."""
-    if n not in (1, 8, 16) or start < 0 or start + n > capacity:
+    if n not in (1, 8, 9, 16) or start < 0 or start + n > capacity:
         raise ValueError("Invalid attention span")
     ctrl_w = layout(capacity)[0]
     if 64 + capacity + n > ctrl_w:
@@ -137,17 +137,37 @@ def controls_direct(start, n, capacity=CAPACITY):
     return result
 
 
+# Default DSpark tap layer (0-indexed physical layer) per 4-layer shard:
+# depth=2 visits [1, 6, 23, 26, 29] and depth=1 visits [1, 6, 15, 18, 21] both map to:
+#   music0 -> layer 1, music1 -> layer 6, music3 -> layer 15 (already hidden_out),
+#   music4 -> layer 18, music5 -> layer 21.
+DSPARK_SHARD_TAP_LAYER = {0: 1, 1: 6, 2: None, 3: None, 4: 18, 5: 21}
+
+
 class StatefulCachedGraph(Graph):
     """Plugin-resident FP16 state + Delta-Only KV graph (2.3x less FastRPC traffic)."""
 
-    def __init__(self, weights, n, capacity=CAPACITY, layers=4, quant=None, calib=None):
+    def __init__(
+        self,
+        weights,
+        n,
+        capacity=CAPACITY,
+        layers=4,
+        quant=None,
+        calib=None,
+        tap_layer=None,
+        emit_gdn_trace=False,
+    ):
         super().__init__(weights, "lm", n, quant=quant, calib=calib)
         if layers != 4:
             raise ValueError("StatefulCachedGraph requires layers=4 (zero-spill V79 shard)")
+        if emit_gdn_trace and n not in (8, 9):
+            raise ValueError("emit_gdn_trace is defined for verify block n=8 or n=9")
         self.capacity = capacity
+        # Always reserve room for max sibling chunk (16) so n=1, n=9, and n=16 share identical ctrl_width.
         self.ctrl_width = layout(capacity)[0]
-        if 64 + capacity + n > self.ctrl_width:
-            self.ctrl_width = ((capacity + n + 64 + 127) // 128) * 128
+        if 64 + capacity + max(n, 16) > self.ctrl_width:
+            self.ctrl_width = ((capacity + max(n, 16) + 64 + 127) // 128) * 128
         self.gdn_rows = 3 * (3 * 48 + 16 * 128)  # 6576 rows x 128 = 841,728 fp16 (1.68 MB)
         self.gdn_f32 = self.op("Cast", "gdn_in", to=onnx.TensorProto.FLOAT)
         self.k_hist_f32 = self.op("Cast", "k_in", to=onnx.TensorProto.FLOAT)
@@ -157,6 +177,9 @@ class StatefulCachedGraph(Graph):
         self.k_new_out = None
         self.v_new_out = None
         self.control = "ctrl_in"
+        self.tap_layer = tap_layer
+        self.emit_gdn_trace = emit_gdn_trace
+        self.gdn_trace_parts = []
 
     def read_gdn(self, *dims):
         rows, rem = divmod(int(np.prod(dims)), WIDTH)
@@ -172,12 +195,32 @@ class StatefulCachedGraph(Graph):
     def conv_window(self, projected):
         window = self.op("Concat", self.read_gdn(3, 6144), projected, axis=0)
         self.write_gdn(self.cut(window, 0, self.n, self.n + 3))
+        if self.emit_gdn_trace:
+            # First 8 projected rows (zero-slice when n==8!) allow exact conv_state rollback for m in 1..(n-1).
+            p8 = projected if self.n == 8 else self.cut(projected, 0, 0, 8)
+            self.gdn_trace_parts.append(self.op("Reshape", p8, [-1, WIDTH]))
         return window, [0, 0, 0, 0], self.n + 3
 
     def recurrence(self, q, k, v, b, rate, heads=16):
         state = self.read_gdn(heads, 128, 128)
-        y, updated = self.delta_block(q, k, v, b, rate, state, self.n, heads=heads)
+        tr = [] if self.emit_gdn_trace else None
+        y, updated = self.delta_block(q, k, v, b, rate, state, self.n, heads=heads, trace_out=tr)
         self.write_gdn(updated)
+        if tr:
+            k_t, u_t, d_t, w_t = tr[0]
+            # Exact row counts (width=128): k=128, u=128, d=1, w=8 -> 265 rows (+ 384 conv = 649 rows/layer).
+            # When n==8, all four tensors already have length 8 -> ZERO Slice nodes!
+            if self.n == 8:
+                self.gdn_trace_parts.append(self.op("Reshape", k_t, [-1, WIDTH]))
+                self.gdn_trace_parts.append(self.op("Reshape", u_t, [-1, WIDTH]))
+                self.gdn_trace_parts.append(self.op("Reshape", d_t, [-1, WIDTH]))
+                self.gdn_trace_parts.append(self.op("Reshape", w_t, [-1, WIDTH]))
+            else:
+                self.gdn_trace_parts.append(self.op("Reshape", self.cut(k_t, 1, 0, 8), [-1, WIDTH]))
+                self.gdn_trace_parts.append(self.op("Reshape", self.cut(u_t, 1, 0, 8), [-1, WIDTH]))
+                self.gdn_trace_parts.append(self.op("Reshape", self.cut(d_t, 1, 0, 8), [-1, WIDTH]))
+                w_sub = self.cut(self.cut(w_t, 1, 0, 8), 2, 0, 8)
+                self.gdn_trace_parts.append(self.op("Reshape", w_sub, [-1, WIDTH]))
         return y
 
     def rotary_factors(self):
@@ -204,10 +247,15 @@ class StatefulCachedGraph(Graph):
     def shard(self, index, path):
         n = self.n
         x = "hidden_in"
+        tapped = None
         for i in range(4 * index, 4 * index + 4):
             x = self.layer(x, i)
+            if self.tap_layer is not None and i == self.tap_layer:
+                tapped = self.op("Cast", x, to=onnx.TensorProto.FLOAT16)
         if self.cursor != self.gdn_rows or len(self.gdn_updates) != 6 or self.k_new_out is None:
             raise ValueError("Invalid stateful cache layout")
+        if self.tap_layer is not None and tapped is None:
+            raise ValueError(f"tap_layer={self.tap_layer} not in shard {index}")
         gdn_out_f32 = self.op("Concat", *self.gdn_updates, axis=0)
         gdn_out = self.op("Cast", gdn_out_f32, to=onnx.TensorProto.FLOAT16)
         # Rename terminal outputs cleanly.
@@ -235,6 +283,20 @@ class StatefulCachedGraph(Graph):
             onnx.helper.make_tensor_value_info("k_new", TP.FLOAT16, [2, n, 256]),
             onnx.helper.make_tensor_value_info("v_new", TP.FLOAT16, [2, n, 256]),
         ]
+        if tapped is not None:
+            tap_id = self.op("Identity", tapped)
+            self.nodes[-1].output[0] = "tap_out"
+            _ = tap_id
+            outputs.append(onnx.helper.make_tensor_value_info("tap_out", TP.FLOAT16, [n, 2048]))
+        if self.emit_gdn_trace:
+            if len(self.gdn_trace_parts) != 15:
+                raise ValueError(f"Expected 15 trace parts (3 GDN layers x 5), got {len(self.gdn_trace_parts)}")
+            tr_cat = self.op("Concat", *self.gdn_trace_parts, axis=0)
+            tr_fp16 = self.op("Cast", tr_cat, to=onnx.TensorProto.FLOAT16)
+            tr_id = self.op("Identity", tr_fp16)
+            self.nodes[-1].output[0] = "gdn_trace"
+            _ = tr_id
+            outputs.append(onnx.helper.make_tensor_value_info("gdn_trace", TP.FLOAT16, [3 * 649, WIDTH]))
         graph = onnx.helper.make_graph(
             self.nodes, f"ace_lm_stateful_{index}", inputs, outputs, list(self.params.values())
         )
@@ -250,7 +312,19 @@ class StatefulCachedGraph(Graph):
         onnx.save(model, path)
 
 
-def build(weights, name, path, n, capacity=CAPACITY, layers=4, quant=None, calib=None, stateful=False):
+def build(
+    weights,
+    name,
+    path,
+    n,
+    capacity=CAPACITY,
+    layers=4,
+    quant=None,
+    calib=None,
+    stateful=False,
+    tap_layer=None,
+    emit_gdn_trace=False,
+):
     if name in ("write", "inject"):
         export(weights, name, path, rows=n, quant=quant, calib=calib)
     else:
@@ -258,7 +332,16 @@ def build(weights, name, path, n, capacity=CAPACITY, layers=4, quant=None, calib
         if index not in range(24 // layers):
             raise ValueError("Invalid shard")
         if stateful:
-            StatefulCachedGraph(weights, n, capacity, layers=layers, quant=quant, calib=calib).shard(index, path)
+            StatefulCachedGraph(
+                weights,
+                n,
+                capacity,
+                layers=layers,
+                quant=quant,
+                calib=calib,
+                tap_layer=tap_layer,
+                emit_gdn_trace=emit_gdn_trace,
+            ).shard(index, path)
         else:
             CachedGraph(weights, n, capacity, layers=layers, quant=quant, calib=calib).shard(index, path)
 

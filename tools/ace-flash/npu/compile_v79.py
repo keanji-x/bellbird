@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
     parser.add_argument("--pair-pf16", type=Path, default=None,
                         help="Optional prefill sibling ONNX (e.g. lm0.pf16.onnx) to weight-share")
+    parser.add_argument("--pair", action="append", default=[],
+                        help="Repeatable sibling ONNX to weight-share in tag=path form (e.g. pf16=a.onnx --pair v9=b.onnx)")
     args = parser.parse_args()
     if version("onnxruntime-qnn") != "2.4.0":
         parser.error("Use the Flash experiment pin onnxruntime-qnn==2.4.0")
@@ -42,13 +44,23 @@ def main():
         flush=True,
     )
     sha = digest(graph)
+    pairs = []
     if args.pair_pf16 is not None:
-        pf = args.pair_pf16.resolve(strict=True)
-        # Compile the larger prefill graph FIRST in weight-sharing so QNN HTP lays out
-        # shared W4A16 weights cleanly without spilling the n=1 decode graph.
-        out_main = dst / f"{graph.stem}.ctx.onnx"
-        out_pf = dst / f"{graph.stem}.pf16.ctx.onnx"
-        jobs = [htp.CompileJob(graph.stem, "lm_weight_shared", False, (pf, graph), (out_pf, out_main))]
+        pairs.append(("pf16", args.pair_pf16.resolve(strict=True)))
+    for item in args.pair:
+        if "=" not in item:
+            parser.error(f"--pair must be tag=path, got {item!r}")
+        tag, raw_path = item.split("=", 1)
+        pairs.append((tag.strip(), Path(raw_path).resolve(strict=True)))
+
+    if pairs:
+        # Compile larger sequence-length sibling graphs FIRST in weight-sharing so QNN HTP
+        # lays out shared W4A16/W8A16 weights cleanly without spilling the primary decode graph.
+        in_graphs = tuple(p for _, p in pairs) + (graph,)
+        out_graphs = tuple(dst / f"{graph.stem}.{tag}.ctx.onnx" for tag, _ in pairs) + (
+            dst / f"{graph.stem}.ctx.onnx",
+        )
+        jobs = [htp.CompileJob(graph.stem, "lm_weight_shared", False, in_graphs, out_graphs)]
     else:
         jobs = htp.plan_compile_jobs(graph.parent, dst, target, [graph.stem])
     htp.execute_jobs(
@@ -61,12 +73,7 @@ def main():
         ir_version=10,
         model_fp=sha[:32],
     )
-    if args.pair_pf16 is not None:
-        ctx = dst / f"{graph.stem}.ctx.onnx"
-        pf_ctx = dst / f"{graph.stem}.pf16.ctx.onnx"
-    else:
-        ctx = jobs[0].outputs[0]
-        pf_ctx = None
+    ctx = dst / f"{graph.stem}.ctx.onnx" if pairs else jobs[0].outputs[0]
     model = onnx.load(ctx, load_external_data=False)
     if not model.graph.node or any(n.op_type != "EPContext" for n in model.graph.node):
         raise ValueError(
@@ -89,11 +96,15 @@ def main():
         result[name] = {
             v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in values
         }
-    if pf_ctx is not None:
-        pf_model = onnx.load(pf_ctx, load_external_data=False)
+    for tag, _ in pairs:
+        sib_ctx = dst / f"{graph.stem}.{tag}.ctx.onnx"
+        sib_model = onnx.load(sib_ctx, load_external_data=False)
+        if not sib_model.graph.node or any(n.op_type != "EPContext" for n in sib_model.graph.node):
+            raise ValueError(f"Sibling {sib_ctx.name} has residual CPU nodes")
+        prefix = "pf" if tag == "pf16" else tag
         for name, values in (
-            ("pf_inputs", pf_model.graph.input),
-            ("pf_outputs", pf_model.graph.output),
+            (f"{prefix}_inputs", sib_model.graph.input),
+            (f"{prefix}_outputs", sib_model.graph.output),
         ):
             result[name] = {
                 v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in values

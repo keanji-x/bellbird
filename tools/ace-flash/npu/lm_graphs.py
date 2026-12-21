@@ -42,6 +42,12 @@ def export(weights, tag, path, rows=N, quant=None, calib=None):
         x = g.norm(x, "norm")
         rows_w = weights[g.prefix + "embed_tokens.weight"].data[FIRST : FIRST + 32768].astype(np.float32)
         x = g._quant_linear(x, rows_w, g.prefix + "head")
+    elif tag == "head_raw":
+        g.prefix = "lm/model.language_model."
+        dims = [rows, 2048]
+        out_shape = [rows, 32768]
+        rows_w = weights[g.prefix + "embed_tokens.weight"].data[FIRST : FIRST + 32768].astype(np.float32)
+        x = g._quant_linear(x, rows_w, g.prefix + "head")
     else:
         raise ValueError(tag)
     g.save(src, x, dims, out_shape, path)

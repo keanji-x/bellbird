@@ -249,7 +249,7 @@ class Graph:
             q0 = op("Gather", q0, np.arange(n)[::-1], axis=1)
         return out, q0
 
-    def delta_block(self, q, k, v, b, rate, state, m, heads=16):
+    def delta_block(self, q, k, v, b, rate, state, m, heads=16, trace_out=None):
         """Exact causal delta recurrence over a chunk of length m <= chunk_size."""
         op = self.op
         if m == 1:
@@ -299,6 +299,10 @@ class Graph:
                 op("MatMul", op("MatMul", inverse, cross_coeff), inverse),
             )
         updates = op("MatMul", inverse, rhs)
+        if trace_out is not None:
+            # Record exact WY rollback factors for prefix lengths 1..(m-1):
+            #   S(p) = S(0) * damping[:, p-1] + (k[:, :p]^T * weights[:, p-1, :p]) @ updates[:, :p]
+            trace_out.append((k, updates, damping, weights))
         att = op("Mul", op("MatMul", q, kt), weights)
         if state is None:
             out = op("MatMul", att, updates)

@@ -550,10 +550,54 @@ struct QnnPluginHandle {
     std::vector<Ort::Value> lm_pf16_out_tensors;
 
     // Optional multi-slot FP16 recurrent+KV state bank (ExecMode::RecurrentStateful)
+    struct RecurrentBuf {
+        OrtAllocator* alloc = nullptr;
+        uint16_t* ptr = nullptr;
+        size_t count = 0u;
+        std::vector<uint16_t> fallback;
+
+        RecurrentBuf() = default;
+        RecurrentBuf(const RecurrentBuf&) = delete;
+        RecurrentBuf& operator=(const RecurrentBuf&) = delete;
+        ~RecurrentBuf() { release(); }
+
+        void assign_zero(OrtAllocator* a, size_t elems) {
+            release();
+            count = elems;
+            if (a != nullptr && elems > 0u) {
+                void* p = a->Alloc(a, elems * sizeof(uint16_t));
+                if (p != nullptr) {
+                    alloc = a;
+                    ptr = reinterpret_cast<uint16_t*>(p);
+                    std::memset(ptr, 0, elems * sizeof(uint16_t));
+                    return;
+                }
+            }
+            fallback.assign(elems, 0u);
+            ptr = fallback.data();
+        }
+        void zero() {
+            if (ptr != nullptr && count > 0u) {
+                std::memset(ptr, 0, count * sizeof(uint16_t));
+            }
+        }
+        bool empty() const { return count == 0u; }
+        uint16_t* data() { return ptr; }
+        const uint16_t* data() const { return ptr; }
+        void release() {
+            if (alloc != nullptr && ptr != nullptr) {
+                alloc->Free(alloc, ptr);
+            }
+            alloc = nullptr;
+            ptr = nullptr;
+            count = 0u;
+            fallback.clear();
+        }
+    };
     struct RecurrentSlot {
-        std::vector<uint16_t> gdn_buf[2];
-        std::vector<uint16_t> k_buf;
-        std::vector<uint16_t> v_buf;
+        RecurrentBuf gdn_buf[2];
+        RecurrentBuf k_buf;
+        RecurrentBuf v_buf;
         int gdn_parity = 0;
         uint32_t valid_len = 0u;
     };
@@ -561,9 +605,31 @@ struct QnnPluginHandle {
         static constexpr size_t kMaxSlots = 4u;
         voice_qnn::RecurrentSpec spec;
         size_t pf_seq_len = 0u;
+        OrtMemoryInfo* shared_mem_info = nullptr;
+        OrtAllocator* shared_alloc = nullptr;
         std::array<RecurrentSlot, kMaxSlots> slots;
-        std::vector<uint16_t> k_new_buf;
-        std::vector<uint16_t> v_new_buf;
+        RecurrentBuf k_new_buf;
+        RecurrentBuf v_new_buf;
+
+        ~RecurrentBank() {
+            for (auto& s : slots) {
+                s.gdn_buf[0].release();
+                s.gdn_buf[1].release();
+                s.k_buf.release();
+                s.v_buf.release();
+            }
+            k_new_buf.release();
+            v_new_buf.release();
+            const OrtApi& api = Ort::GetApi();
+            if (shared_alloc != nullptr) {
+                api.ReleaseAllocator(shared_alloc);
+                shared_alloc = nullptr;
+            }
+            if (shared_mem_info != nullptr) {
+                api.ReleaseMemoryInfo(shared_mem_info);
+                shared_mem_info = nullptr;
+            }
+        }
     };
     std::unique_ptr<RecurrentBank> recurrent;
 };
@@ -754,23 +820,24 @@ int32_t run_recurrent_stateful(
     const size_t gdn_elems = spec.gdn_rows * spec.gdn_cols;
     const size_t kv_elems = spec.kv_heads * spec.max_seq * spec.head_dim;
     if (slot.gdn_buf[0].empty()) {
-        slot.gdn_buf[0].assign(gdn_elems, 0u);
-        slot.gdn_buf[1].assign(gdn_elems, 0u);
-        slot.k_buf.assign(kv_elems, 0u);
-        slot.v_buf.assign(kv_elems, 0u);
+        slot.gdn_buf[0].assign_zero(bank.shared_alloc, gdn_elems);
+        slot.gdn_buf[1].assign_zero(bank.shared_alloc, gdn_elems);
+        slot.k_buf.assign_zero(bank.shared_alloc, kv_elems);
+        slot.v_buf.assign_zero(bank.shared_alloc, kv_elems);
         slot.gdn_parity = 0;
         slot.valid_len = 0u;
     }
     if (pos == 0u) {
-        std::memset(slot.gdn_buf[0].data(), 0, gdn_elems * sizeof(uint16_t));
-        std::memset(slot.k_buf.data(), 0, kv_elems * sizeof(uint16_t));
-        std::memset(slot.v_buf.data(), 0, kv_elems * sizeof(uint16_t));
+        slot.gdn_buf[0].zero();
+        slot.k_buf.zero();
+        slot.v_buf.zero();
         slot.gdn_parity = 0;
         slot.valid_len = 0u;
-    } else if (pos > slot.valid_len) {
+    } else if (pos != slot.valid_len) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run_v3(" + h->subgraph_id + "): non-monotonic recurrent pos");
+            "voice_accel_run_v3(" + h->subgraph_id + "): non-contiguous recurrent pos=" +
+                std::to_string(pos) + " expected=" + std::to_string(slot.valid_len));
     }
 
     try {
@@ -792,18 +859,23 @@ int32_t run_recurrent_stateful(
         static constexpr const char* kInNames[5] = {"hidden_in", "ctrl_in", "gdn_in", "k_in", "v_in"};
         static constexpr const char* kOutNames[4] = {"hidden_out", "gdn_out", "k_new", "v_new"};
 
+        const OrtMemoryInfo* state_mi =
+            (bank.shared_alloc != nullptr && bank.shared_mem_info != nullptr)
+                ? bank.shared_mem_info
+                : static_cast<const OrtMemoryInfo*>(h->mem_info);
+
         std::array<Ort::Value, 5> in_vals{
             Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(h_in->data), h_elems, sh_h.data(), sh_h.size()),
             Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(c_in->data), c_elems, sh_c.data(), sh_c.size()),
-            Ort::Value::CreateTensor(h->mem_info, slot.gdn_buf[cur].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(h->mem_info, slot.k_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(h->mem_info, slot.v_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, slot.gdn_buf[cur].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, slot.k_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, slot.v_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
         };
         std::array<Ort::Value, 4> out_vals{
             Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), sh_h.size()),
-            Ort::Value::CreateTensor(h->mem_info, slot.gdn_buf[nxt].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(h->mem_info, bank.k_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(h->mem_info, bank.v_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, slot.gdn_buf[nxt].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, bank.k_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
+            Ort::Value::CreateTensor(state_mi, bank.v_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
         };
 
         uint32_t& active_last_perf =
@@ -1708,6 +1780,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             qnn_opts["htp_performance_mode"] = init_perf;
             qnn_opts["htp_graph_finalization_optimization_mode"] = "3";
             qnn_opts["enable_htp_fp16_precision"] = "1";
+            qnn_opts["enable_htp_shared_memory_allocator"] = "1";
             qnn_opts["qnn_context_priority"] = "high";
             opts.AppendExecutionProvider("QNN", qnn_opts);
             return opts;
@@ -2006,9 +2079,30 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     clear_lm_pf16_state(h.get());
                 }
             }
+            // Attempt zero-copy QnnHtpShared allocator for recurrent FP16 state buffers;
+            // falls back transparently to CPU heap buffers if unavailable on older drivers.
+            {
+                const OrtApi& api = Ort::GetApi();
+                OrtMemoryInfo* smi = nullptr;
+                OrtStatus* st = api.CreateMemoryInfo(
+                    "QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &smi);
+                if (st == nullptr && smi != nullptr) {
+                    OrtAllocator* salloc = nullptr;
+                    st = api.CreateAllocator(*h->session, smi, &salloc);
+                    if (st == nullptr && salloc != nullptr) {
+                        bank->shared_mem_info = smi;
+                        bank->shared_alloc = salloc;
+                    } else {
+                        if (st != nullptr) api.ReleaseStatus(st);
+                        api.ReleaseMemoryInfo(smi);
+                    }
+                } else if (st != nullptr) {
+                    api.ReleaseStatus(st);
+                }
+            }
             const size_t kv_new_cap = bank->spec.kv_heads * max_n * bank->spec.head_dim;
-            bank->k_new_buf.assign(kv_new_cap, 0u);
-            bank->v_new_buf.assign(kv_new_cap, 0u);
+            bank->k_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
+            bank->v_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
             h->recurrent = std::move(bank);
             h->static_batch = 1u;
         } else {
