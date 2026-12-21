@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import '../models/music_radio_models.dart';
+
 /// Encapsulates Infinity FM double-buffered preloading, late-prebuffer wait
 /// timers, thermal recovery suppression, and per-segment retry tracking.
 class MusicPrebufferState {
@@ -15,6 +17,10 @@ class MusicPrebufferState {
   bool _prebuffering = false;
   bool _bufferedNext = false;
   int _bufferedMs = 0;
+  MusicGenStage _prebufferStage = MusicGenStage.none;
+  int _prebufferStageCurrent = 0;
+  int _prebufferStageTotal = 0;
+  final Map<MusicGenStage, int> _stageHighWater = <MusicGenStage, int>{};
 
   /// Segment ID allocated for the latest in-flight/ready background prebuffer.
   String? _prebufferedSegmentId;
@@ -45,6 +51,9 @@ class MusicPrebufferState {
   bool get prebuffering => _prebuffering;
   bool get bufferedNext => _bufferedNext;
   int get bufferedMs => _bufferedMs;
+  MusicGenStage get prebufferStage => _prebufferStage;
+  int get prebufferStageCurrent => _prebufferStageCurrent;
+  int get prebufferStageTotal => _prebufferStageTotal;
   String? get prebufferedSegmentId => _prebufferedSegmentId;
   String? get awaitingStartSegmentId => _awaitingStartSegmentId;
   String? get continuingForSegmentId => _continuingForSegmentId;
@@ -74,6 +83,36 @@ class MusicPrebufferState {
     _prebufferErrorRetries.clear();
   }
 
+  void resetPrebufferProgress() {
+    _prebufferStage = MusicGenStage.none;
+    _prebufferStageCurrent = 0;
+    _prebufferStageTotal = 0;
+    _stageHighWater.clear();
+  }
+
+  /// Records a prebuffer progress heartbeat using an independent high-water mark
+  /// per non-idle stage so interleaved multi-window `renderingFlow` and
+  /// `decodingAudio` updates both refresh the stall watchdog without masking
+  /// each other. Duplicates, regressions, and total-only jitter return `false`.
+  bool recordPrebufferProgress({
+    required MusicGenStage stage,
+    required int current,
+    required int total,
+  }) {
+    if (stage == MusicGenStage.none) {
+      return false;
+    }
+    final prevHigh = _stageHighWater[stage];
+    if (prevHigh != null && current <= prevHigh) {
+      return false;
+    }
+    _stageHighWater[stage] = current;
+    _prebufferStage = stage;
+    _prebufferStageCurrent = current;
+    _prebufferStageTotal = total;
+    return true;
+  }
+
   void syncBufferedSnapshot({
     required bool bufferedNext,
     required int bufferedMs,
@@ -82,6 +121,7 @@ class MusicPrebufferState {
     _bufferedMs = bufferedMs;
     if (bufferedNext) {
       _prebuffering = false;
+      resetPrebufferProgress();
     }
   }
 
@@ -90,6 +130,7 @@ class MusicPrebufferState {
     _bufferedNext = true;
     _bufferedMs = bufferedMs;
     _prebuffering = false;
+    resetPrebufferProgress();
   }
 
   /// Begins tracking a new background prebuffer and returns its generation ID.
@@ -100,6 +141,7 @@ class MusicPrebufferState {
     _prebufferedForSegments.add(forSegmentId);
     _prebuffering = true;
     _prebufferedSegmentId = nextSegmentId;
+    resetPrebufferProgress();
     return ++_prebufferGen;
   }
 
@@ -110,6 +152,7 @@ class MusicPrebufferState {
     }
     _prebufferErrorRetries.clear();
     _prebuffering = false;
+    resetPrebufferProgress();
   }
 
   /// True when an automatic crossfade continuation is already waiting for [segmentId].
@@ -135,6 +178,7 @@ class MusicPrebufferState {
   void failInFlightPrebuffer() {
     _prebuffering = false;
     _prebufferedSegmentId = null;
+    resetPrebufferProgress();
   }
 
   /// Marks that `musicCrossfadeToNext()` returned `ok: true` while intentionally
@@ -143,6 +187,7 @@ class MusicPrebufferState {
     _bufferedNext = false;
     _bufferedMs = 0;
     _prebuffering = false;
+    resetPrebufferProgress();
     _prebufferGen++;
   }
 
@@ -163,6 +208,7 @@ class MusicPrebufferState {
       _bufferedMs = 0;
       _prebufferGen++;
       _prebufferedSegmentId = null;
+      resetPrebufferProgress();
       if (currentSegmentId.isNotEmpty) {
         if (reason == 'error') {
           // R3 P2-2: Allow at most maxPrebufferErrorRetries automatic retry per segment.
@@ -240,6 +286,7 @@ class MusicPrebufferState {
     _waitingThermalRecovery = false;
     _continuingForSegmentId = null;
     _awaitingStartSegmentId = null;
+    _stageHighWater.clear();
     cancelTimer();
   }
 
@@ -250,6 +297,7 @@ class MusicPrebufferState {
     _bufferedMs = 0;
     _prebuffering = false;
     _prebufferedSegmentId = null;
+    resetPrebufferProgress();
     _prebufferedForSegments.clear();
     _prebufferErrorRetries.clear();
   }

@@ -1592,8 +1592,12 @@ void main() {
     testWidgets(
       'keeps naked 48px TransportKey, 5 buttons >=48dp, zero mode switch, and full tune/library flow',
       (tester) async {
+        tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
         tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-        addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+        addTearDown(() {
+          tester.platformDispatcher.clearLocalesTestValue();
+          tester.platformDispatcher.clearLocaleTestValue();
+        });
 
         final fake = FakeVoicePlatformBridge(
           voices: const [],
@@ -1862,10 +1866,52 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
 
-          // Generating state
+          // Generating state (with active percentage in en/es/zh @ 320dp x 1.35x)
           await tester.tap(find.byKey(const Key('music_play_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 200));
+          expect(tester.takeException(), isNull);
+          fake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.generating,
+              stage: MusicGenStage.composingLm,
+              stageCurrent: 360,
+              stageTotal: 750,
+              segmentId: fake.musicStartCalls.first.segmentId,
+              seed: 1001,
+              presetId: 'lofi_piano',
+            ),
+          );
+          await tester.pump();
+          expect(find.textContaining('48%'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          fake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.generating,
+              stage: MusicGenStage.renderingFlow,
+              stageCurrent: 4,
+              stageTotal: 8,
+              segmentId: fake.musicStartCalls.first.segmentId,
+              seed: 1001,
+              presetId: 'lofi_piano',
+            ),
+          );
+          await tester.pump();
+          expect(find.textContaining('50%'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          fake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.generating,
+              stage: MusicGenStage.decodingAudio,
+              stageCurrent: 7,
+              stageTotal: 8,
+              segmentId: fake.musicStartCalls.first.segmentId,
+              seed: 1001,
+              presetId: 'lofi_piano',
+            ),
+          );
+          await tester.pump();
+          expect(find.textContaining('87%'), findsOneWidget);
           expect(tester.takeException(), isNull);
 
           // Tune sheet (scroll down to verify Rolling Latent switch too)
@@ -2005,5 +2051,491 @@ void main() {
       expect(find.textContaining('实时可生成'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+  });
+
+  group('Prebuffer progress heartbeat watchdog', () {
+    testWidgets(
+      'default timeout is 60s and advancing heartbeats sustain prebuffer past 3x timeout',
+      (tester) async {
+        final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+        final defaultCtrl = MusicRadioController(bridge: localFake);
+        expect(defaultCtrl.latePrebufferTimeout, const Duration(seconds: 60));
+        defaultCtrl.dispose();
+
+        final localCtrl = MusicRadioController(
+          bridge: localFake,
+          latePrebufferTimeout: const Duration(seconds: 10),
+        );
+        await localCtrl.activate();
+        await localCtrl.togglePlayPause();
+        final seg1 = localFake.musicStartCalls.first.segmentId;
+
+        // Play past 30% -> launches prebuffer for seg_2.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+          ),
+        );
+        await tester.pump();
+        expect(localFake.musicPrebufferCalls.length, 1);
+
+        // Segment 1 finishes while seg_2 is still in LM -> enters late wait.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferStage: MusicGenStage.composingLm,
+            prebufferStageCurrent: 100,
+            prebufferStageTotal: 750,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.waitingForLatePrebuffer, isTrue);
+        expect(localCtrl.prebufferStage, MusicGenStage.composingLm);
+        expect(localCtrl.prebufferStageCurrent, 100);
+        expect(localCtrl.prebufferStageTotal, 750);
+
+        // Send advancing heartbeats every 7s across 35s (> 3x 10s timeout).
+        for (int i = 1; i <= 5; i++) {
+          await tester.pump(const Duration(seconds: 7));
+          localFake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.idle,
+              segmentId: seg1,
+              prebufferStage: MusicGenStage.composingLm,
+              prebufferStageCurrent: 100 + i * 100,
+              prebufferStageTotal: 750,
+            ),
+          );
+          await tester.pump();
+          expect(localFake.musicStartCalls.length, 1);
+          expect(localCtrl.waitingForLatePrebuffer, isTrue);
+        }
+
+        // Advance into renderingFlow too -> still alive past 42s!
+        await tester.pump(const Duration(seconds: 7));
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferStage: MusicGenStage.renderingFlow,
+            prebufferStageCurrent: 4,
+            prebufferStageTotal: 8,
+          ),
+        );
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 1);
+        expect(localCtrl.prebufferStage, MusicGenStage.renderingFlow);
+
+        // Duplicate unchanged heartbeats MUST NOT starve the watchdog.
+        await tester.pump(const Duration(seconds: 6));
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferStage: MusicGenStage.renderingFlow,
+            prebufferStageCurrent: 4,
+            prebufferStageTotal: 8,
+          ),
+        );
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 1);
+
+        // Remaining 4s elapse -> watchdog fires and restarts cleanly!
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 2);
+        expect(localCtrl.waitingForLatePrebuffer, isFalse);
+
+        localCtrl.dispose();
+      },
+    );
+
+    testWidgets(
+      'silent stall triggers recovery after latePrebufferTimeout and canvas shows prebuffer percentage',
+      (tester) async {
+        tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+        tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+        addTearDown(() {
+          tester.platformDispatcher.clearLocalesTestValue();
+          tester.platformDispatcher.clearLocaleTestValue();
+        });
+
+        final fake = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: _musicStatus(),
+        );
+        await tester.pumpWidget(BellbirdApp(bridge: fake));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('music_play_btn')));
+        await tester.pump();
+        final seg1 = fake.musicStartCalls.first.segmentId;
+
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+          ),
+        );
+        await tester.pump();
+        expect(fake.musicPrebufferCalls.length, 1);
+
+        // End segment 1 with active prebuffer heartbeat -> canvas shows stepper with 48%.
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferStage: MusicGenStage.composingLm,
+            prebufferStageCurrent: 360,
+            prebufferStageTotal: 750,
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('music_stage_stepper')), findsOneWidget);
+        expect(find.text('编曲 48%'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Total silence for 60s -> default watchdog fires and restarts segment.
+        await tester.pump(const Duration(seconds: 59));
+        await tester.pump();
+        expect(fake.musicStartCalls.length, 1);
+
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(fake.musicStartCalls.length, 2);
+      },
+    );
+
+    testWidgets(
+      'single-window DiT NFE progress past 3x 60s timeout stays alive and rejects foreign prebufferSegmentId',
+      (tester) async {
+        final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+        final localCtrl = MusicRadioController(bridge: localFake);
+        await localCtrl.activate();
+        await localCtrl.togglePlayPause();
+        final seg1 = localFake.musicStartCalls.first.segmentId;
+
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+          ),
+        );
+        await tester.pump();
+        final pendingPrebufId = localFake.musicPrebufferCalls.first.segmentId;
+
+        // End seg_1 as single-window DiT begins: RenderingFlow (0, 16)
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferSegmentId: pendingPrebufId,
+            prebufferStage: MusicGenStage.renderingFlow,
+            prebufferStageCurrent: 0,
+            prebufferStageTotal: 16,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.waitingForLatePrebuffer, isTrue);
+
+        // Emit 16 NFE steps spaced 15s apart (240s = 4x default 60s timeout!) -> ZERO restart!
+        for (int nfe = 1; nfe <= 16; nfe++) {
+          await tester.pump(const Duration(seconds: 15));
+          localFake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.idle,
+              segmentId: seg1,
+              prebufferSegmentId: pendingPrebufId,
+              prebufferStage: MusicGenStage.renderingFlow,
+              prebufferStageCurrent: nfe,
+              prebufferStageTotal: 16,
+            ),
+          );
+          await tester.pump();
+          expect(localFake.musicStartCalls.length, 1);
+          expect(localCtrl.prebufferStageCurrent, nfe);
+        }
+
+        // Foreign stale prebufferSegmentId heartbeat must NOT advance state or reset watchdog.
+        await tester.pump(const Duration(seconds: 30));
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferSegmentId: 'seg_stale_old',
+            prebufferStage: MusicGenStage.decodingAudio,
+            prebufferStageCurrent: 8,
+            prebufferStageTotal: 8,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.prebufferStage, MusicGenStage.renderingFlow);
+        expect(localCtrl.prebufferStageCurrent, 16);
+
+        // Remaining 30s expire on schedule -> watchdog recovers cleanly.
+        await tester.pump(const Duration(seconds: 30));
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 2);
+        expect(localCtrl.waitingForLatePrebuffer, isFalse);
+
+        localCtrl.dispose();
+      },
+    );
+
+    testWidgets(
+      'interleaved multi-window flow and decode progress keeps watchdog alive past 2x timeout and rejects stale eventSeq',
+      (tester) async {
+        final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+        final localCtrl = MusicRadioController(
+          bridge: localFake,
+          latePrebufferTimeout: const Duration(seconds: 20),
+        );
+        await localCtrl.activate();
+        await localCtrl.togglePlayPause();
+        final seg1 = localFake.musicStartCalls.first.segmentId;
+
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 1,
+          ),
+        );
+        await tester.pump();
+        final prebufId = localFake.musicPrebufferCalls.first.segmentId;
+
+        // End seg_1 with eventSeq=11 -> enters late wait with 20s watchdog.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferSegmentId: prebufId,
+            eventSeq: 11,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.waitingForLatePrebuffer, isTrue);
+
+        // Late out-of-order playing heartbeat (eventSeq=10 <= 11) MUST be dropped
+        // and MUST NOT cancel waitingForLatePrebuffer or flip state back to playing.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 29500,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 10,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.state, MusicPlaybackState.idle);
+        expect(localCtrl.waitingForLatePrebuffer, isTrue);
+
+        var seq = 12;
+        // Window 1 DiT: renderingFlow 1..16 (spaced 2s -> 32s)
+        for (int nfe = 1; nfe <= 16; nfe++) {
+          await tester.pump(const Duration(seconds: 2));
+          localFake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.idle,
+              segmentId: seg1,
+              prebufferSegmentId: prebufId,
+              prebufferStage: MusicGenStage.renderingFlow,
+              prebufferStageCurrent: nfe,
+              prebufferStageTotal: 32,
+              eventSeq: seq++,
+            ),
+          );
+          await tester.pump();
+          expect(localFake.musicStartCalls.length, 1);
+        }
+
+        // Concurrent GPU decode reports decodingAudio 192000
+        await tester.pump(const Duration(seconds: 2));
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferSegmentId: prebufId,
+            prebufferStage: MusicGenStage.decodingAudio,
+            prebufferStageCurrent: 192000,
+            prebufferStageTotal: 1920000,
+            eventSeq: seq++,
+          ),
+        );
+        await tester.pump();
+
+        // Window 2 DiT: renderingFlow 17..32 (another 32s -> total 66s > 3x 20s timeout!)
+        for (int nfe = 17; nfe <= 32; nfe++) {
+          await tester.pump(const Duration(seconds: 2));
+          localFake.emitMusicEvent(
+            MusicPlaybackEvent(
+              state: MusicPlaybackState.idle,
+              segmentId: seg1,
+              prebufferSegmentId: prebufId,
+              prebufferStage: MusicGenStage.renderingFlow,
+              prebufferStageCurrent: nfe,
+              prebufferStageTotal: 32,
+              eventSeq: seq++,
+            ),
+          );
+          await tester.pump();
+          expect(localFake.musicStartCalls.length, 1);
+          expect(localCtrl.prebufferStage, MusicGenStage.renderingFlow);
+          expect(localCtrl.prebufferStageCurrent, nfe);
+        }
+
+        // Regressed/total-jitter heartbeats MUST NOT reset watchdog.
+        await tester.pump(const Duration(seconds: 10));
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            prebufferSegmentId: prebufId,
+            prebufferStage: MusicGenStage.renderingFlow,
+            prebufferStageCurrent: 30,
+            prebufferStageTotal: 33,
+            eventSeq: seq++,
+          ),
+        );
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 1);
+
+        // Remaining 10s expire -> watchdog recovers cleanly.
+        await tester.pump(const Duration(seconds: 10));
+        await tester.pump();
+        expect(localFake.musicStartCalls.length, 2);
+        expect(localCtrl.waitingForLatePrebuffer, isFalse);
+
+        localCtrl.dispose();
+      },
+    );
+
+    testWidgets(
+      'one-shot remoteAction and prebufferCancelled bypass state eventSeq gate while late regular playing is dropped',
+      (tester) async {
+        final localFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+        final localCtrl = MusicRadioController(
+          bridge: localFake,
+          latePrebufferTimeout: const Duration(seconds: 20),
+        );
+        await localCtrl.activate();
+        await localCtrl.togglePlayPause();
+        final seg1 = localFake.musicStartCalls.first.segmentId;
+
+        // Pause playback so _continuousRadioActive == false.
+        await localCtrl.togglePlayPause();
+        expect(localCtrl.continuousRadioActive, isFalse);
+
+        // A newer regular state snapshot (eventSeq=11) arrives BEFORE a one-shot
+        // remoteAction='play' event (carrying stale eventSeq=10).
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 11,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.continuousRadioActive, isFalse);
+
+        // One-shot remoteAction='play' MUST NOT be dropped by _lastStateEventSeq=11!
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 12000,
+            durationMs: 30000,
+            segmentId: seg1,
+            remoteAction: 'play',
+            remoteHandled: true,
+            remoteActionSeq: 1,
+            eventSeq: 10,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.continuousRadioActive, isTrue);
+
+        // Next in-segment progress snapshot (eventSeq=12) triggers auto-prebuffer p1.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 13000,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 12,
+          ),
+        );
+        await tester.pump();
+        expect(localFake.musicPrebufferCalls.length, 1);
+        final p1 = localFake.musicPrebufferCalls.first.segmentId;
+
+        // Regular snapshot (eventSeq=13) overtakes one-shot prebufferCancelled (eventSeq=10).
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 14000,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 13,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.prebuffering, isTrue);
+
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 14000,
+            durationMs: 30000,
+            segmentId: seg1,
+            prebufferCancelled: true,
+            prebufferSegmentId: p1,
+            reason: 'thermal_critical',
+            thermalLevel: 'critical',
+            eventSeq: 10,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.prebuffering, isFalse);
+        expect(localCtrl.thermalLevel, 'critical');
+
+        // Late regular playing snapshot (eventSeq=11) arriving after idle (eventSeq=14)
+        // MUST still be strictly dropped and never revert state to playing.
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: seg1,
+            thermalLevel: 'normal',
+            eventSeq: 14,
+          ),
+        );
+        await tester.pump();
+        localFake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            positionMs: 29900,
+            durationMs: 30000,
+            segmentId: seg1,
+            eventSeq: 11,
+          ),
+        );
+        await tester.pump();
+        expect(localCtrl.state, isNot(MusicPlaybackState.playing));
+
+        localCtrl.dispose();
+      },
+    );
   });
 }

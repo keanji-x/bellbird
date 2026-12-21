@@ -4,6 +4,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.ceil
 
 internal const val MAX_ZERO_WRITE_RETRIES = 20
 
@@ -11,16 +12,18 @@ internal fun bytesToDurationMs(bytes: Long): Long =
     bytes.coerceAtLeast(0L) * 1000L /
         (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)
 
+private fun parseRequestObject(requestJson: String): Map<String, Any?>? = runCatching {
+    StrictJsonParser(
+        requestJson,
+        allowDuplicateKeys = true,
+        maxDepth = 32,
+        overflowIntToDouble = true,
+        countContainerDepthOnly = true,
+    ).parseRootObject()
+}.getOrNull()
+
 internal fun parseEstimatedDurationMs(requestJson: String): Long {
-    val obj = runCatching {
-        StrictJsonParser(
-            requestJson,
-            allowDuplicateKeys = true,
-            maxDepth = 32,
-            overflowIntToDouble = true,
-            countContainerDepthOnly = true,
-        ).parseRootObject()
-    }.getOrNull() ?: return 0L
+    val obj = parseRequestObject(requestJson) ?: return 0L
     val raw = obj["duration_secs"]
     val secs = when (raw) {
         is Number -> raw.toDouble()
@@ -29,6 +32,15 @@ internal fun parseEstimatedDurationMs(requestJson: String): Long {
     } ?: return 0L
     if (!secs.isFinite() || secs <= 0.0) return 0L
     return (secs * 1000.0).toLong().coerceIn(1_000L, 600_000L)
+}
+
+internal fun parseContinueRolling(requestJson: String): Boolean {
+    val obj = parseRequestObject(requestJson) ?: return false
+    return when (val raw = obj["continue_rolling"]) {
+        is Boolean -> raw
+        is String -> raw.equals("true", ignoreCase = true)
+        else -> false
+    }
 }
 
 /** R2 P1-3: Guard crossfade state transition with gen, track identity, destroy, and pause. */
@@ -70,16 +82,23 @@ internal fun evaluatePrebufferAdmission(
     else -> PrebufferAdmissionResult.ACCEPT
 }
 
-/** R3 P2-2: Re-check generation, destroy, and optional generating state on main-thread dispatch. */
+/** R3 P2-2: Re-check generation, destroy, optional generating/prebuffer state, and state-only eventSeq on main-thread dispatch. */
 internal fun shouldDispatchSnapshot(
     capturedPlaybackGen: Long,
     currentPlaybackGen: Long,
     destroyed: Boolean,
     onlyIfGenerating: Boolean,
     currentState: String,
+    capturedPrebufferGen: Long? = null,
+    currentPrebufferGen: Long? = null,
+    eventSeq: Long? = null,
+    lastDispatchedSeq: Long = 0L,
 ): Boolean {
     if (onlyIfGenerating && currentState != "generating") return false
-    return !destroyed && capturedPlaybackGen == currentPlaybackGen
+    if (destroyed || capturedPlaybackGen != currentPlaybackGen) return false
+    if (capturedPrebufferGen != null && capturedPrebufferGen != currentPrebufferGen) return false
+    if (eventSeq != null && eventSeq <= lastDispatchedSeq) return false
+    return true
 }
 
 /** R3 P2-1: Execute crossfade state update and track.play() together under the caller's lock. */
@@ -101,6 +120,104 @@ internal fun shouldResumeOnCrossfade(pauseSignal: PauseCrossfadeSignal, currentS
     !pauseSignal.paused && currentState != "paused"
 
 /**
+ * Adaptive start-of-playback buffer watermark gate for streaming stereo music.
+ * Single-window non-rolling requests (`<= singleWindowMaxMs`) model discrete
+ * stride-96 output blocks (after the 104-frame / 4,160 ms first block) and full
+ * 128-frame final-block decode cost so AudioTrack never underruns. Multi-window
+ * requests and rolling continuations (variable leading trim) wait for EOF.
+ */
+internal class StreamingStartGate(
+    private val estimatedDurationMs: Long,
+    private val hasRollingReference: Boolean = false,
+    private val singleWindowMaxMs: Long = DEFAULT_SINGLE_WINDOW_MAX_MS,
+) {
+    private var opened = false
+    private var firstBlockLatched = false
+    private var firstBlockEndMs = 0L
+    private var firstBlockAudioMs = 0L
+
+    val isOpened: Boolean
+        get() = opened
+
+    fun onReadResult(
+        readStartMs: Long,
+        readEndMs: Long,
+        appendedTotalMs: Long,
+        eof: Boolean,
+    ): Boolean {
+        if (opened) return false
+
+        if (eof && appendedTotalMs > 0L) {
+            opened = true
+            return true
+        }
+        if (appendedTotalMs <= 0L) {
+            return false
+        }
+        if (hasRollingReference || estimatedDurationMs > singleWindowMaxMs) {
+            return false
+        }
+
+        if (!firstBlockLatched) {
+            if (appendedTotalMs >= FIRST_BLOCK_LATCH_MS) {
+                firstBlockLatched = true
+                firstBlockEndMs = readEndMs
+                firstBlockAudioMs = appendedTotalMs
+            }
+            return false
+        }
+
+        val postFirstAudioMs = appendedTotalMs - firstBlockAudioMs
+        if (postFirstAudioMs < POST_FIRST_MEASURE_MIN_MS) {
+            return false
+        }
+
+        val elapsedMs = (readEndMs - firstBlockEndMs).coerceAtLeast(0L)
+        val decodeRtf = elapsedMs.toDouble() / postFirstAudioMs.toDouble()
+        val blockTimeMs = decodeRtf * STRIDE_AUDIO_MS * DECODE_RTF_HEADROOM
+        val requiredBufferMs = if (estimatedDurationMs > 0L) {
+            val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
+            val remBlocks = if (remMs == 0L) 0 else ceil(remMs / STRIDE_AUDIO_MS).toInt()
+            if (remBlocks == 0) {
+                0L
+            } else if (decodeRtf <= FAST_DECODE_RTF_THRESHOLD) {
+                ceil(blockTimeMs).toLong() + SAFETY_MARGIN_MS
+            } else {
+                var maxDeficitMs = 0.0
+                for (k in 1..remBlocks) {
+                    val deficit = k * blockTimeMs - (k - 1) * STRIDE_AUDIO_MS
+                    if (deficit > maxDeficitMs) maxDeficitMs = deficit
+                }
+                ceil(maxDeficitMs).toLong() + SAFETY_MARGIN_MS
+            }
+        } else if (decodeRtf <= UNKNOWN_FAST_DECODE_RTF_THRESHOLD) {
+            ceil(blockTimeMs).toLong() + SAFETY_MARGIN_MS
+        } else {
+            UNKNOWN_DURATION_BUFFER_MS
+        }
+
+        if (appendedTotalMs >= requiredBufferMs) {
+            opened = true
+            return true
+        }
+        return false
+    }
+
+    companion object {
+        const val DEFAULT_SINGLE_WINDOW_MAX_MS = 30_720L
+        const val SINGLE_WINDOW_MAX_MS = DEFAULT_SINGLE_WINDOW_MAX_MS
+        const val FIRST_BLOCK_LATCH_MS = 4_000L
+        const val STRIDE_AUDIO_MS = 3_840.0
+        const val POST_FIRST_MEASURE_MIN_MS = 3_800L
+        const val FAST_DECODE_RTF_THRESHOLD = 0.85
+        const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90
+        const val DECODE_RTF_HEADROOM = 1.15
+        const val SAFETY_MARGIN_MS = 1_500L
+        const val UNKNOWN_DURATION_BUFFER_MS = 16_000L
+    }
+}
+
+/**
  * Thread-safe streaming PCM16 stereo queue enabling immediate playback on chunk #1.
  * P1-3: [pollOrStatus] checks available bytes and EOF/error/cancelled atomically under
  * the same lock so a final tail chunk appended before `markEof()` can never be skipped.
@@ -110,6 +227,7 @@ internal class StreamingMusicSegment(
     val presetId: String,
     val seed: Long,
     val estimatedDurationMs: Long = 0L,
+    val hasRollingReference: Boolean = false,
 ) {
     sealed class PollResult {
         data class Data(val bytes: Int) : PollResult()

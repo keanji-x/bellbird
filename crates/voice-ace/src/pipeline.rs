@@ -894,4 +894,38 @@ mod tests {
         let err = fail_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("gpu boom"), "got: {err}");
     }
+
+    #[test]
+    fn single_window_dit_reports_monotonic_per_nfe_progress() {
+        let tmp = crate::TempTestDir::new("pipe_nfe_prog");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 4, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        };
+        write_audits(&tmp.0, &cfg);
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        // 2.0s -> 50 tokens <= 72 frame window -> exactly 1 window, dit_steps=4 -> 5 NFE steps (incl. RK2 midpoint).
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let mut flow_prog = Vec::new();
+        pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::RenderingFlow {
+                flow_prog.push((p.current, p.total));
+            }
+        }).unwrap();
+        assert_eq!(flow_prog, vec![(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    }
 }

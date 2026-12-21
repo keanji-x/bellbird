@@ -20,6 +20,12 @@ class InfinityFmCanvas extends StatefulWidget {
     required this.tune,
     required this.state,
     required this.stage,
+    this.stageCurrent = 0,
+    this.stageTotal = 0,
+    this.waitingForLatePrebuffer = false,
+    this.prebufferStage = MusicGenStage.none,
+    this.prebufferStageCurrent = 0,
+    this.prebufferStageTotal = 0,
     required this.positionMs,
     required this.durationMs,
     required this.bufferedNext,
@@ -40,6 +46,12 @@ class InfinityFmCanvas extends StatefulWidget {
   final MusicTuneConfig tune;
   final MusicPlaybackState state;
   final MusicGenStage stage;
+  final int stageCurrent;
+  final int stageTotal;
+  final bool waitingForLatePrebuffer;
+  final MusicGenStage prebufferStage;
+  final int prebufferStageCurrent;
+  final int prebufferStageTotal;
   final int positionMs;
   final int durationMs;
   final bool bufferedNext;
@@ -285,9 +297,30 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
       );
     }
 
+    final showPrebufferStepper =
+        widget.waitingForLatePrebuffer &&
+        (widget.state == MusicPlaybackState.idle ||
+            widget.state == MusicPlaybackState.generating) &&
+        widget.prebufferStage != MusicGenStage.none;
+    if (showPrebufferStepper) {
+      return _buildStageStepper(
+        s,
+        pal,
+        stage: widget.prebufferStage,
+        stageCurrent: widget.prebufferStageCurrent,
+        stageTotal: widget.prebufferStageTotal,
+      );
+    }
+
     switch (widget.state) {
       case MusicPlaybackState.generating:
-        return _buildStageStepper(s, pal);
+        return _buildStageStepper(
+          s,
+          pal,
+          stage: widget.stage,
+          stageCurrent: widget.stageCurrent,
+          stageTotal: widget.stageTotal,
+        );
       case MusicPlaybackState.playing:
         final thermalHint = widget.thermalLevel == 'critical'
             ? s.radioThermalCriticalHint
@@ -376,16 +409,29 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
     }
   }
 
-  Widget _buildStageStepper(AppStrings s, MorandiPalette pal) {
-    final activeStep = widget.stage.uiStepIndex.clamp(0, 2);
+  Widget _buildStageStepper(
+    AppStrings s,
+    MorandiPalette pal, {
+    required MusicGenStage stage,
+    required int stageCurrent,
+    required int stageTotal,
+  }) {
+    final activeStep = stage.uiStepIndex.clamp(0, 2);
     final steps = [
       s.radioStageArrange,
       s.radioStageRender,
       s.radioStageDecode,
     ];
+    final int? activePct = stageTotal > 0
+        ? ((stageCurrent * 100) ~/ stageTotal).clamp(0, 100)
+        : null;
+    final showPct = activePct != null && activePct >= 1 && activePct <= 100;
+    String stepLabel(int i) =>
+        i == activeStep && showPct ? '${steps[i]} $activePct%' : steps[i];
+    final labels = [for (int i = 0; i < steps.length; i++) stepLabel(i)];
     return Semantics(
       liveRegion: true,
-      label: steps.join(' → '),
+      label: labels.join(' → '),
       child: FittedBox(
         key: const Key('music_stage_stepper'),
         fit: BoxFit.scaleDown,
@@ -394,11 +440,12 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
           children: [
             for (int i = 0; i < steps.length; i++) ...[
               Text(
-                steps[i],
+                labels[i],
                 key: Key('music_stage_step_$i'),
                 style: TextStyle(
                   fontSize: 12.5,
                   letterSpacing: 0.25,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                   fontWeight: i == activeStep
                       ? FontWeight.w600
                       : FontWeight.w400,

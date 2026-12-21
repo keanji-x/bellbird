@@ -274,7 +274,10 @@ pub(crate) fn render_multi_window_latents_streaming_with_step(
     let (pad_left, max_overlap, null_tok) = (cfg.text_budget - (p_len + l_len), (frames / 2).min(256), assets.dit_null_token());
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let mut win_idx = 0usize;
+    let nfe_per_window = cfg.dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))?;
+    let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
+    let mut done_nfe_steps = 0usize;
+    if let Some(cb) = on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
     while rendered < total_frames {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -311,12 +314,13 @@ pub(crate) fn render_multi_window_latents_streaming_with_step(
             let h2 = model.run_multi("dit2", &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = model.run_multi("tail", &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
+            done_nfe_steps += 1;
+            if let Some(cb) = on_progress.as_deref_mut() { cb(done_nfe_steps, total_nfe_steps); }
             if let Some(cb) = on_step.as_deref_mut() { cb()?; }
             Ok(v)
         })?;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
-        rendered = end; win_idx += 1;
-        if let Some(cb) = on_progress.as_deref_mut() { cb(win_idx, total_windows); }
+        rendered = end;
         let is_final = end == total_frames;
         let finalized_frames = if is_final { total_frames } else { end.saturating_sub(16) };
         if is_final || finalized_frames > 0 {

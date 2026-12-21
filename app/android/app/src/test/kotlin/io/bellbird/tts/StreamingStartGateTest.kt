@@ -1,0 +1,459 @@
+package io.bellbird.tts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StreamingStartGateTest {
+    @Test
+    fun fastGpuOpensImmediatelyAfterFirstPostFirstMeasurementAndOnlyOnce() {
+        val gate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        // First 104f finalized block (4.16s) latches baseline without opening yet.
+        assertFalse(gate.onReadResult(readStartMs = 0L, readEndMs = 1_600L, appendedTotalMs = 4_160L, eof = false))
+        assertFalse(gate.isOpened)
+
+        // Second stride-96 block (3.84s) decodes in 1.80s (decodeRtf = 0.469 <= 0.85) -> opens immediately.
+        assertTrue(gate.onReadResult(readStartMs = 1_600L, readEndMs = 3_400L, appendedTotalMs = 8_000L, eof = false))
+        assertTrue(gate.isOpened)
+
+        // Subsequent reads and EOF never re-trigger opening.
+        assertFalse(gate.onReadResult(readStartMs = 3_400L, readEndMs = 5_200L, appendedTotalMs = 11_840L, eof = false))
+        assertFalse(gate.onReadResult(readStartMs = 5_200L, readEndMs = 6_000L, appendedTotalMs = 14_000L, eof = true))
+    }
+
+    @Test
+    fun fastGpuMockWithZeroElapsedTimeOpensPromptly() {
+        val gate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        assertFalse(gate.onReadResult(readStartMs = 100L, readEndMs = 100L, appendedTotalMs = 4_160L, eof = false))
+        assertTrue(gate.onReadResult(readStartMs = 100L, readEndMs = 100L, appendedTotalMs = 8_000L, eof = false))
+        assertFalse(gate.onReadResult(readStartMs = 100L, readEndMs = 100L, appendedTotalMs = 11_840L, eof = false))
+    }
+
+    @Test
+    fun xiaomi15HotDevice17sDiscreteTimelineWithFullFinalBlockHasZeroUnderruns() {
+        // Real audio.rs output: 104f (4,160ms) first block, then stride-96 (3,840ms) blocks,
+        // and even the final short tail (1,320ms) pays a full 128-frame Vulkan decode (5,750ms).
+        val totalDurationMs = 17_000L
+        val firstBlockAudioMs = 4_160L
+        val strideAudioMs = 3_840L
+        val firstBlockDecodeMs = 4_900L
+        val fullBlockDecodeMs = 5_750L
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs)
+
+        data class BlockArrival(val readyMs: Long, val audioMs: Long)
+
+        val arrivals = mutableListOf<BlockArrival>()
+        var clockMs = firstBlockDecodeMs
+        var appendedMs = firstBlockAudioMs
+        arrivals.add(BlockArrival(clockMs, appendedMs))
+
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        if (gate.onReadResult(0L, clockMs, appendedMs, eof = false)) {
+            openCount++
+            openTimeMs = clockMs
+            openAudioMs = appendedMs
+        }
+
+        while (appendedMs < totalDurationMs) {
+            val readStart = clockMs
+            // Full 128f decode time even on the final partial block.
+            clockMs += fullBlockDecodeMs
+            appendedMs = (appendedMs + strideAudioMs).coerceAtMost(totalDurationMs)
+            val eof = appendedMs >= totalDurationMs
+            arrivals.add(BlockArrival(clockMs, appendedMs))
+            if (gate.onReadResult(readStart, clockMs, appendedMs, eof)) {
+                openCount++
+                openTimeMs = clockMs
+                openAudioMs = appendedMs
+            }
+        }
+
+        assertEquals(1, openCount)
+        assertTrue("Gate must open before EOF on 17s hot device stream", openTimeMs > 0L)
+        assertTrue("Must buffer >= 11,840ms before playing (got $openAudioMs)", openAudioMs >= 11_840L)
+
+        // Verify zero underruns at every discrete block arrival through the full 128f final block.
+        var availableBeforeBlock = openAudioMs
+        for (arrival in arrivals) {
+            if (arrival.readyMs <= openTimeMs) continue
+            val consumedMs = arrival.readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${arrival.readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = arrival.audioMs
+        }
+        val totalConsumedAtEof = arrivals.last().readyMs - openTimeMs
+        assertTrue("EOF must arrive before playback ends: $totalConsumedAtEof < $totalDurationMs", totalConsumedAtEof < totalDurationMs)
+    }
+
+    @Test
+    fun xiaomi15HotDevice30sDiscreteSimulationHasZeroUnderruns() {
+        val totalDurationMs = 30_000L
+        val firstBlockAudioMs = 4_160L
+        val strideAudioMs = 3_840L
+        val firstBlockDecodeMs = 4_900L
+        val fullBlockDecodeMs = 5_750L
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs)
+
+        data class BlockArrival(val readyMs: Long, val audioMs: Long)
+
+        val arrivals = mutableListOf<BlockArrival>()
+        var clockMs = firstBlockDecodeMs
+        var appendedMs = firstBlockAudioMs
+        arrivals.add(BlockArrival(clockMs, appendedMs))
+
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        if (gate.onReadResult(0L, clockMs, appendedMs, eof = false)) {
+            openTimeMs = clockMs
+            openAudioMs = appendedMs
+        }
+
+        while (appendedMs < totalDurationMs) {
+            val readStart = clockMs
+            clockMs += fullBlockDecodeMs
+            appendedMs = (appendedMs + strideAudioMs).coerceAtMost(totalDurationMs)
+            val eof = appendedMs >= totalDurationMs
+            arrivals.add(BlockArrival(clockMs, appendedMs))
+            if (gate.onReadResult(readStart, clockMs, appendedMs, eof)) {
+                openTimeMs = clockMs
+                openAudioMs = appendedMs
+            }
+        }
+
+        assertTrue("Gate must open during hot 30s stream", openTimeMs > 0L)
+        assertTrue("Discrete max-deficit gate must buffer >= 19,520ms (got $openAudioMs)", openAudioMs >= 19_520L)
+
+        var availableBeforeBlock = openAudioMs
+        for (arrival in arrivals) {
+            if (arrival.readyMs <= openTimeMs) continue
+            val consumedMs = arrival.readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${arrival.readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = arrival.audioMs
+        }
+        assertTrue(arrivals.last().readyMs - openTimeMs < totalDurationMs)
+    }
+
+    @Test
+    fun xiaomi15HotDevice200msSliceDeliveryPreventsUnderruns() {
+        val totalDurationMs = 30_000L
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs)
+        val blockSizes = listOf(4_160L, 3_840L, 3_840L, 3_840L, 3_840L, 3_840L, 3_840L, 2_800L)
+        val blockTimes = listOf(4_900L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L)
+
+        var clockMs = 0L
+        var appendedMs = 0L
+        var openedAtMs = -1L
+        var openCount = 0
+
+        for (i in blockSizes.indices) {
+            val blockTarget = (appendedMs + blockSizes[i]).coerceAtMost(totalDurationMs)
+            val blockReady = clockMs + blockTimes[i]
+            var firstSlice = true
+            while (appendedMs < blockTarget) {
+                val readStart = if (firstSlice) clockMs else blockReady
+                val readEnd = blockReady
+                firstSlice = false
+                appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
+                val eof = appendedMs >= totalDurationMs
+                if (gate.onReadResult(readStart, readEnd, appendedMs, eof)) {
+                    openCount++
+                    openedAtMs = readEnd
+                }
+            }
+            clockMs = blockReady
+            if (openedAtMs > 0L && i < blockSizes.lastIndex) {
+                val consumedBeforeNext = (clockMs + blockTimes[i + 1]) - openedAtMs
+                assertTrue(
+                    "Underrun before block ${i + 1}: consumed=${consumedBeforeNext}ms >= appended=${appendedMs}ms",
+                    consumedBeforeNext < appendedMs,
+                )
+            }
+        }
+        assertEquals(1, openCount)
+    }
+
+    @Test
+    fun nearRealtimeDecodeWithHeadroomUsesDiscreteMaxDeficit() {
+        // decodeRtf = 0.88 -> blockTimeMs = 0.88 * 3840 * 1.15 = 3,886.08ms (> 3,840ms stride!)
+        // Wait at least 3,886 + 1,500 margin; check zero underruns on 30s stream.
+        val gate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        assertFalse(gate.onReadResult(0L, 3_500L, 4_160L, eof = false))
+        // 3.84s * 0.88 = 3,379ms. At 8,000ms: rem=22,000ms, remBlocks=6,
+        // maxDeficit = 6*3886.08 - 5*3840 = 4,116.48ms, req = 4,117 + 1,500 = 5,617ms <= 8,000ms -> opens!
+        assertTrue(gate.onReadResult(3_500L, 6_879L, 8_000L, eof = false))
+    }
+
+    @Test
+    fun slowGpuRtf3BuffersUntilDiscreteMaxDeficitFitsAndShortClipWaitsForEof() {
+        val rtf3Gate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        // decodeRtf = 3.0 -> blockTimeMs = 3.0 * 3840 * 1.15 = 13,248ms
+        assertFalse(rtf3Gate.onReadResult(0L, 10_000L, 4_160L, eof = false))
+        assertFalse(rtf3Gate.onReadResult(10_000L, 21_520L, 8_000L, eof = false))   // rem=6 blocks
+        assertFalse(rtf3Gate.onReadResult(21_520L, 33_040L, 11_840L, eof = false)) // rem=5 blocks
+        assertFalse(rtf3Gate.onReadResult(33_040L, 44_560L, 15_680L, eof = false)) // rem=4 blocks
+        assertFalse(rtf3Gate.onReadResult(44_560L, 56_080L, 19_520L, eof = false)) // rem=3 blocks, req=33,564
+        // At 23,360ms: rem=6,640ms -> 2 blocks, maxDeficit = 2*13248 - 3840 = 22,656ms, req = 24,156ms > 23,360 -> WAIT!
+        assertFalse(rtf3Gate.onReadResult(56_080L, 67_600L, 23_360L, eof = false))
+        // At 27,200ms: rem=2,800ms -> 1 block, maxDeficit = 13,248ms, req = 14,748ms <= 27,200 -> OPEN!
+        assertTrue(rtf3Gate.onReadResult(67_600L, 79_120L, 27_200L, eof = false))
+        assertFalse(rtf3Gate.onReadResult(79_120L, 90_640L, 30_000L, eof = true))
+
+        // On a 11.84s clip with decodeRtf = 3.0, non-EOF chunks stay below watermark until EOF.
+        val eofGate = StreamingStartGate(estimatedDurationMs = 11_840L)
+        assertFalse(eofGate.onReadResult(0L, 10_000L, 4_160L, eof = false))
+        assertFalse(eofGate.onReadResult(10_000L, 21_520L, 8_000L, eof = false)) // rem=1 block, req=14,748 > 8,000
+        assertTrue(eofGate.onReadResult(21_520L, 33_040L, 11_840L, eof = true))
+        assertFalse(eofGate.onReadResult(33_040L, 33_040L, 11_840L, eof = true))
+    }
+
+    @Test
+    fun short4160msClipOpensImmediatelyOnEof() {
+        val gate = StreamingStartGate(estimatedDurationMs = 4_160L)
+        assertTrue(gate.onReadResult(0L, 4_900L, 4_160L, eof = true))
+        assertFalse(gate.onReadResult(4_900L, 4_900L, 4_160L, eof = true))
+
+        val emptyGate = StreamingStartGate(estimatedDurationMs = 4_160L)
+        assertFalse(emptyGate.onReadResult(0L, 500L, 0L, eof = true))
+    }
+
+    @Test
+    fun multiWindow32sWaitsForEofAcrossWindow2DitGap() {
+        val gate = StreamingStartGate(estimatedDurationMs = 32_000L)
+        // Even with a very fast GPU (0.5x RTF), window 1 ends at 27.20s and window 2 DiT takes 56s.
+        assertFalse(gate.onReadResult(0L, 1_500L, 4_160L, eof = false))
+        assertFalse(gate.onReadResult(1_500L, 3_420L, 8_000L, eof = false))
+        assertFalse(gate.onReadResult(3_420L, 5_340L, 11_840L, eof = false))
+        assertFalse(gate.onReadResult(5_340L, 7_260L, 15_680L, eof = false))
+        assertFalse(gate.onReadResult(7_260L, 9_180L, 19_520L, eof = false))
+        assertFalse(gate.onReadResult(9_180L, 11_100L, 23_360L, eof = false))
+        // End of window 1 (27.20s), still waiting for window 2 (56s DiT gap).
+        assertFalse(gate.onReadResult(11_100L, 13_020L, 27_200L, eof = false))
+        assertFalse(gate.onReadResult(13_020L, 69_020L, 31_040L, eof = false))
+        assertFalse(gate.isOpened)
+        // Opens strictly on EOF with zero cross-window underruns.
+        assertTrue(gate.onReadResult(69_020L, 70_940L, 32_000L, eof = true))
+        assertTrue(gate.isOpened)
+        assertFalse(gate.onReadResult(70_940L, 70_940L, 32_000L, eof = true))
+    }
+
+    @Test
+    fun inBlockSchedulingStallDoesNotFalseLatchOrOpenEarly() {
+        // Hot GPU (5.75s per 3.84s block): block 1 delivers 200ms slices with 300ms and 500ms
+        // scheduler stalls mid-block. Gate MUST NOT latch until appendedTotalMs >= 4,000ms.
+        val gate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        assertFalse(gate.onReadResult(0L, 4_900L, 200L, eof = false))
+        assertFalse(gate.onReadResult(4_900L, 5_200L, 400L, eof = false)) // 300ms stall inside block 1
+        assertFalse(gate.onReadResult(5_200L, 5_700L, 600L, eof = false)) // 500ms stall inside block 1
+        // Remaining slices of block 1 drain immediately to 4,160ms -> latches here.
+        var appended = 600L
+        while (appended < 4_160L) {
+            appended = (appended + 200L).coerceAtMost(4_160L)
+            assertFalse(gate.onReadResult(5_700L, 5_700L, appended, eof = false))
+        }
+        // Real slow block 2 (5.75s for 3.84s audio) -> stays closed and measures real RTF ~ 1.50.
+        assertFalse(gate.onReadResult(5_700L, 11_450L, 8_000L, eof = false))
+        assertFalse(gate.onReadResult(11_450L, 17_200L, 11_840L, eof = false))
+        assertFalse(gate.onReadResult(17_200L, 22_950L, 15_680L, eof = false))
+        // At 19,520ms (rem=10,480ms -> 3 blocks, req=13,658ms <= 19,520) -> opens safely.
+        assertTrue(gate.onReadResult(22_950L, 28_700L, 19_520L, eof = false))
+        assertFalse(gate.onReadResult(28_700L, 34_450L, 23_360L, eof = false))
+    }
+
+    @Test
+    fun rollingTrimmedFirstBlockLatchesAt4000msAndMeasuresNextBlockCleanly() {
+        // Without time heuristics, a trimmed 1.28s first block naturally latches when cumulative
+        // audio reaches 5.12s (>= 4,000ms), and block 3 (5.12s -> 8.96s) measures exact decodeRtf.
+        val slowGate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        assertFalse(slowGate.onReadResult(0L, 4_900L, 1_280L, eof = false))
+        assertFalse(slowGate.onReadResult(4_900L, 10_650L, 5_120L, eof = false)) // latches at (10650, 5120)
+        assertFalse(slowGate.onReadResult(10_650L, 16_400L, 8_960L, eof = false)) // req=21,975
+        assertFalse(slowGate.onReadResult(16_400L, 22_150L, 12_800L, eof = false)) // req=19,203
+        assertTrue(slowGate.onReadResult(22_150L, 27_900L, 16_640L, eof = false)) // req=16,430 <= 16,640 -> OPEN
+        assertFalse(slowGate.onReadResult(27_900L, 33_650L, 20_480L, eof = false))
+        // Fast GPU rolling trimmed: latches at 5.12s, opens immediately on block 3 (8.96s).
+        val fastRollingGate = StreamingStartGate(estimatedDurationMs = 30_000L)
+        assertFalse(fastRollingGate.onReadResult(0L, 1_800L, 1_280L, eof = false))
+        assertFalse(fastRollingGate.onReadResult(1_800L, 3_300L, 5_120L, eof = false))
+        assertTrue(fastRollingGate.onReadResult(3_300L, 4_800L, 8_960L, eof = false))
+        assertFalse(fastRollingGate.onReadResult(4_800L, 6_300L, 12_800L, eof = false))
+    }
+
+    @Test
+    fun unknownDurationSlowGpuUsesFallback16sBuffer() {
+        val gate = StreamingStartGate(estimatedDurationMs = 0L)
+        assertFalse(gate.onReadResult(0L, 4_900L, 4_160L, eof = false))
+        assertFalse(gate.onReadResult(4_900L, 10_650L, 8_000L, eof = false))
+        assertFalse(gate.onReadResult(10_650L, 16_400L, 11_840L, eof = false))
+        assertFalse(gate.onReadResult(16_400L, 22_150L, 15_680L, eof = false))
+        assertTrue(gate.onReadResult(22_150L, 27_900L, 19_520L, eof = false))
+    }
+
+    @Test
+    fun shouldDispatchSnapshotChecksPrebufferGenerationWhenProvided() {
+        assertTrue(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 3L,
+                currentPlaybackGen = 3L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                capturedPrebufferGen = 7L,
+                currentPrebufferGen = 7L,
+            ),
+        )
+        assertFalse(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 3L,
+                currentPlaybackGen = 3L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                capturedPrebufferGen = 7L,
+                currentPrebufferGen = 8L,
+            ),
+        )
+        assertTrue(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 3L,
+                currentPlaybackGen = 3L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "playing",
+                capturedPrebufferGen = null,
+                currentPrebufferGen = 8L,
+            ),
+        )
+    }
+
+    @Test
+    fun parseContinueRollingParsesBooleanAndStringAndDefaultsFalse() {
+        assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":true}"""))
+        assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":"true"}"""))
+        assertFalse(parseContinueRolling("""{"duration_secs":30,"continue_rolling":false}"""))
+        assertFalse(parseContinueRolling("""{"duration_secs":30}"""))
+        assertFalse(parseContinueRolling("""invalid json"""))
+    }
+
+    @Test
+    fun rollingContinuation200msSlicesWaitsForEofWithZeroUnderruns() {
+        // 128-frame rolling reference trims block 1 down to 2,880ms, followed by
+        // stride-96 (3,840ms) blocks taking 5.75s each. With hasRollingReference = true,
+        // the gate MUST wait conservatively for EOF instead of latching mid-block at 4,080ms.
+        val totalDurationMs = 24_880L
+        val blockSizes = listOf(2_880L, 3_840L, 3_840L, 3_840L, 3_840L, 3_840L, 2_800L)
+        val blockTimes = listOf(4_900L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L)
+        val gate = StreamingStartGate(
+            estimatedDurationMs = totalDurationMs,
+            hasRollingReference = true,
+        )
+
+        var clockMs = 0L
+        var appendedMs = 0L
+        var openedOnEof = false
+        for (i in blockSizes.indices) {
+            val blockTarget = (appendedMs + blockSizes[i]).coerceAtMost(totalDurationMs)
+            val blockReady = clockMs + blockTimes[i]
+            var firstSlice = true
+            while (appendedMs < blockTarget) {
+                val readStart = if (firstSlice) clockMs else blockReady
+                val readEnd = blockReady
+                firstSlice = false
+                appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
+                val eof = appendedMs >= totalDurationMs
+                val opened = gate.onReadResult(readStart, readEnd, appendedMs, eof)
+                if (!eof) {
+                    assertFalse("Rolling continuation must never open before EOF (appended=$appendedMs)", opened)
+                } else {
+                    assertTrue(opened)
+                    openedOnEof = true
+                }
+            }
+            clockMs = blockReady
+        }
+        assertTrue(openedOnEof)
+    }
+
+    @Test
+    fun customSingleWindowMaxMsAppliesToShortWindowModels() {
+        // E.g. 256-frame short window = 10,240ms.
+        val shortWindowMs = 10_240L
+        // 12s exceeds 10.24s -> must wait for EOF even on a fast GPU.
+        val multiWinGate = StreamingStartGate(
+            estimatedDurationMs = 12_000L,
+            hasRollingReference = false,
+            singleWindowMaxMs = shortWindowMs,
+        )
+        assertFalse(multiWinGate.onReadResult(0L, 1_000L, 4_160L, eof = false))
+        assertFalse(multiWinGate.onReadResult(1_000L, 2_000L, 8_000L, eof = false))
+        assertFalse(multiWinGate.onReadResult(2_000L, 3_000L, 11_840L, eof = false))
+        assertTrue(multiWinGate.onReadResult(3_000L, 3_500L, 12_000L, eof = true))
+
+        // 10s fits within 10.24s -> uses discrete fast watermark and opens before EOF.
+        val singleWinGate = StreamingStartGate(
+            estimatedDurationMs = 10_000L,
+            hasRollingReference = false,
+            singleWindowMaxMs = shortWindowMs,
+        )
+        assertFalse(singleWinGate.onReadResult(0L, 1_000L, 4_160L, eof = false))
+        assertTrue(singleWinGate.onReadResult(1_000L, 2_000L, 8_000L, eof = false))
+    }
+
+    @Test
+    fun shouldDispatchSnapshotDropsOutOfOrderSameGenEventSeq() {
+        // Same generation: idle (seq=11) dispatched first, late playing heartbeat (seq=10) dropped.
+        assertTrue(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 4L,
+                currentPlaybackGen = 4L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                eventSeq = 11L,
+                lastDispatchedSeq = 9L,
+            ),
+        )
+        assertFalse(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 4L,
+                currentPlaybackGen = 4L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                eventSeq = 10L,
+                lastDispatchedSeq = 11L,
+            ),
+        )
+        assertFalse(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 4L,
+                currentPlaybackGen = 4L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                eventSeq = 11L,
+                lastDispatchedSeq = 11L,
+            ),
+        )
+        // One-shot commands (remoteAction / prebufferCancelled) pass eventSeq = null
+        // and MUST never be dropped by higher regular state eventSeq values.
+        assertTrue(
+            shouldDispatchSnapshot(
+                capturedPlaybackGen = 4L,
+                currentPlaybackGen = 4L,
+                destroyed = false,
+                onlyIfGenerating = false,
+                currentState = "idle",
+                eventSeq = null,
+                lastDispatchedSeq = 100L,
+            ),
+        )
+    }
+}

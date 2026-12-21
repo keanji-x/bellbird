@@ -296,6 +296,9 @@ class MusicPlaybackEvent {
     this.durationMs = 0,
     this.bufferedNext = false,
     this.bufferedMs = 0,
+    this.prebufferStage = MusicGenStage.none,
+    this.prebufferStageCurrent = 0,
+    this.prebufferStageTotal = 0,
     this.amplitude = 0.0,
     this.segmentId = '',
     this.seed = 0,
@@ -304,6 +307,7 @@ class MusicPlaybackEvent {
     this.remoteAction,
     this.remoteHandled = false,
     this.remoteActionSeq = 0,
+    this.eventSeq = 0,
     this.prebufferCancelled = false,
     this.prebufferSegmentId = '',
     this.bufferingPaused = false,
@@ -319,6 +323,9 @@ class MusicPlaybackEvent {
   final int durationMs;
   final bool bufferedNext;
   final int bufferedMs;
+  final MusicGenStage prebufferStage;
+  final int prebufferStageCurrent;
+  final int prebufferStageTotal;
   final double amplitude;
   final String segmentId;
   final int seed;
@@ -327,6 +334,7 @@ class MusicPlaybackEvent {
   final String? remoteAction;
   final bool remoteHandled;
   final int remoteActionSeq;
+  final int eventSeq;
   final bool prebufferCancelled;
   final String prebufferSegmentId;
   final bool bufferingPaused;
@@ -378,6 +386,9 @@ class MusicPlaybackEvent {
       durationMs: parseInt(map['durationMs']),
       bufferedNext: map['bufferedNext'] == true,
       bufferedMs: parseInt(map['bufferedMs']),
+      prebufferStage: MusicGenStage.fromWire(map['prebufferStage'] as String?),
+      prebufferStageCurrent: parseInt(map['prebufferStageCurrent']),
+      prebufferStageTotal: parseInt(map['prebufferStageTotal']),
       amplitude: parseAmp(map['amplitude']),
       segmentId: (map['segmentId'] as String?)?.trim() ?? '',
       seed: parseInt(map['seed']),
@@ -386,6 +397,7 @@ class MusicPlaybackEvent {
       remoteAction: parseRemoteAction(map['remoteAction']),
       remoteHandled: map['remoteHandled'] == true,
       remoteActionSeq: parseInt(map['remoteActionSeq']),
+      eventSeq: parseInt(map['eventSeq']),
       prebufferCancelled: map['prebufferCancelled'] == true,
       prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
       bufferingPaused: map['bufferingPaused'] == true,
