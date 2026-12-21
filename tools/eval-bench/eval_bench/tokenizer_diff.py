@@ -1,14 +1,14 @@
 """Layer 1. IDs in the report are original embedding IDs on both sides."""
 
+import importlib.util
 import itertools
 import json
 import struct
-import zlib
 from difflib import SequenceMatcher
 
 import regex
 
-from . import MODELS, QWEN, corpus, report
+from . import MODELS, QWEN, ROOT, corpus, report
 
 HF = MODELS / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
 HF_PATTERN = regex.compile(
@@ -77,18 +77,32 @@ class Official:
         return output
 
 
+_QTTS_HEADER_MOD = None
+
+
+def _read_qtts_header(path):
+    global _QTTS_HEADER_MOD
+    try:
+        from qtts_packer.header import read_qtts_header
+    except ImportError:
+        if _QTTS_HEADER_MOD is None:
+            header_path = ROOT / "tools" / "qtts-packer" / "qtts_packer" / "header.py"
+            spec = importlib.util.spec_from_file_location("_eval_bench_qtts_header", header_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load canonical QTTS header parser from {header_path}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _QTTS_HEADER_MOD = mod
+        read_qtts_header = _QTTS_HEADER_MOD.read_qtts_header
+    return read_qtts_header(path, verify_crc=True, error_cls=ValueError)
+
+
 def load_vocab(path):
+    info = _read_qtts_header(path)
+    offset, size = info["vocab_offset"], info["vocab_size"]
+    if size < 16 or offset + size > info["file_size"] or size > 64 * 1024**2:
+        raise ValueError("bad vocab bounds")
     with path.open("rb") as f:
-        h = f.read(128)
-        if (
-            len(h) != 128
-            or h[:8] != b"QTTS0001"
-            or zlib.crc32(h[:100]) != struct.unpack_from("<I", h, 100)[0]
-        ):
-            raise ValueError("bad QTTS header")
-        offset, size = struct.unpack_from("<QQ", h, 48)
-        if size < 16 or offset + size > path.stat().st_size or size > 64 * 1024**2:
-            raise ValueError("bad vocab bounds")
         f.seek(offset)
         count, _, length = struct.unpack("<III4x", f.read(16))
         if 16 + count * 4 + length > size:

@@ -13,26 +13,38 @@ This tool streams a canonical QTTS v1 container into a slim NPU-only `.qtts` (~4
   and Section 3 (`prefix_kv`).
 - Strips ONLY the 6 Full-NPU-offloaded prefixes.
 - Stamps `model_config.npu_only = true`, recomputes canonical 128-bit SHA-256 fingerprint
-  and header IEEE CRC32, and writes atomically with zero third-party dependencies.
+  and header IEEE CRC32, and writes atomically using stdlib-only `qtts_packer/header.py`
+  (lazy-importing `qtts_packer.quant` / `numpy` only when `--quantize-embed-q8` is enabled).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import struct
-import sys
 import tempfile
 import zlib
 from pathlib import Path
 from typing import Any
 
-QTTS_MAGIC = b"QTTS0001"
-QTTS_VERSION = 1
-QTTS_HEADER_LEN = 128
-DTYPE_F16 = 1
-DTYPE_Q8_0G32 = 3
+
+def _load_qtts_header_module():
+    header_path = Path(__file__).resolve().parent / "qtts_packer" / "header.py"
+    spec = importlib.util.spec_from_file_location("_prune_npu_slim_qtts_header", header_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load canonical QTTS header module from {header_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HEADER_MOD = _load_qtts_header_module()
+QTTS_MAGIC: bytes = _HEADER_MOD.QTTS_MAGIC
+QTTS_VERSION: int = _HEADER_MOD.QTTS_VERSION
+QTTS_HEADER_LEN: int = _HEADER_MOD.QTTS_HEADER_LEN
+read_qtts_header = _HEADER_MOD.read_qtts_header
 
 FULL_NPU_PRUNE_PREFIXES: tuple[str, ...] = (
     "base_lm.layers.",
@@ -60,22 +72,10 @@ def _quantize_f16_embed_to_q8_g32(raw_f16: bytes, rows: int, dim: int, group_siz
     """Convert an F16 [rows, dim] embedding tensor into canonical Q8_0_G32 bytes."""
     import numpy as np
 
+    from qtts_packer.quant import quantize_q8_0_g32
+
     w_f32 = np.frombuffer(raw_f16, dtype="<f2").reshape(rows, dim).astype(np.float32)
-    blocks = w_f32.reshape(rows, dim // group_size, group_size)
-    amax = np.max(np.abs(blocks), axis=-1)
-    scales_f32 = amax / np.float32(127.0)
-    # IEEE round-to-nearest-even F32 -> BF16 uint16 (matches qtts_packer.quant.f32_to_bf16_u16)
-    bits = np.ascontiguousarray(scales_f32, dtype=np.float32).view(np.uint32)
-    lsb = (bits >> np.uint32(16)) & np.uint32(1)
-    scales_bf16 = ((bits + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
-    scales_eff = (scales_bf16.astype(np.uint32) << np.uint32(16)).view(np.float32)[..., None]
-
-    inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
-    q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(rows, dim)
-
-    scales_bytes = scales_bf16.astype("<u2").tobytes()
-    pad_len = align_up(len(scales_bytes), 64) - len(scales_bytes)
-    return scales_bytes + (b"\x00" * pad_len) + q_i8.tobytes()
+    return quantize_q8_0_g32(w_f32, group_size=group_size)
 
 
 def prune_qtts_for_full_npu(
@@ -90,36 +90,28 @@ def prune_qtts_for_full_npu(
     if not src_path.is_file():
         raise FileNotFoundError(f"Source .qtts not found: {src_path}")
 
+    header_info = read_qtts_header(src_path, verify_crc=True, error_cls=ValueError)
+    flags = int(header_info["flags"])
+    metadata: dict[str, Any] = dict(header_info["metadata"])
+    vocab_off = int(header_info["vocab_offset"])
+    vocab_len = int(header_info["vocab_size"])
+    prefix_off = int(header_info["prefix_kv_offset"])
+    prefix_len = int(header_info["prefix_kv_size"])
+    index_off = int(header_info["index_offset"])
+    index_len = int(header_info["index_size"])
+    tensor_count = int(header_info["tensor_count"])
+
+    dtype_f16: int | None = None
+    dtype_q8_0g32: int | None = None
+    if quantize_embed_q8:
+        from qtts_packer.format import QuantDType
+
+        dtype_f16 = int(QuantDType.F16)
+        dtype_q8_0g32 = int(QuantDType.Q8_0G32)
+
     with open(src_path, "rb") as fin:
-        hdr = fin.read(QTTS_HEADER_LEN)
-        if len(hdr) != QTTS_HEADER_LEN or hdr[:8] != QTTS_MAGIC:
-            raise ValueError(f"{src_path}: invalid QTTS magic/header")
-        version, flags = struct.unpack_from("<II", hdr, 8)
-        if version != QTTS_VERSION:
-            raise ValueError(f"{src_path}: unsupported QTTS version {version}")
-        expected_crc = struct.unpack_from("<I", hdr, 100)[0]
-        actual_crc = zlib.crc32(hdr[:100]) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
-            raise ValueError(
-                f"{src_path}: header CRC32 mismatch (0x{actual_crc:08x} != 0x{expected_crc:08x})"
-            )
-
-        (
-            meta_off,
-            meta_len,
-            vocab_off,
-            vocab_len,
-            prefix_off,
-            prefix_len,
-            index_off,
-            index_len,
-            tensor_count,
-        ) = struct.unpack_from("<QQQQQQQQI", hdr, 32)
-
-        # Section 1: metadata JSON
-        fin.seek(meta_off)
-        meta_raw = fin.read(meta_len)
-        metadata: dict[str, Any] = json.loads(meta_raw.decode("utf-8"))
+        if os.fstat(fin.fileno()).st_size != header_info["file_size"]:
+            raise ValueError(f"{src_path}: file size changed while reading QTTS header")
 
         # Section 2: vocab
         if vocab_len > 0:
@@ -168,8 +160,10 @@ def prune_qtts_for_full_npu(
                 pruned_bytes += d_len
             elif (
                 quantize_embed_q8
+                and dtype_f16 is not None
+                and dtype_q8_0g32 is not None
                 and name == "base_lm.embed_tokens.weight"
-                and fields[1] == DTYPE_F16
+                and fields[1] == dtype_f16
                 and fields[3] == 2
                 and fields[5] > 0
                 and (fields[5] % 32) == 0
@@ -178,7 +172,7 @@ def prune_qtts_for_full_npu(
                 fin.seek(d_off)
                 raw_f16 = fin.read(d_len)
                 q8_bytes = _quantize_f16_embed_to_q8_g32(raw_f16, rows, dim, group_size=32)
-                new_head8 = (fields[0], DTYPE_Q8_0G32, 32, fields[3], fields[4], fields[5], fields[6], fields[7])
+                new_head8 = (fields[0], dtype_q8_0g32, 32, fields[3], fields[4], fields[5], fields[6], fields[7])
                 kept_tensors.append((name, name_bytes, new_head8, None, len(q8_bytes), q8_bytes))
                 embed_quantized = True
             else:

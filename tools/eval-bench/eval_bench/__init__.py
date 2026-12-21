@@ -6,8 +6,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 REPORTS = ROOT / "target/eval-reports"
 MODELS = ROOT / "target/models"
+DEFAULT_MODEL = "voxcpm2.qtts"
+VOX = DEFAULT_MODEL
+# Legacy Qwen3-TTS asset paired strictly with HF Qwen3-TTS-12Hz-1.7B-CustomVoice in tokenizer_diff.
 QWEN = "qwen3_tts_1.7b_customvoice.qtts"
-VOX = "voxcpm_1.5.qtts"
 
 
 def corpus():
