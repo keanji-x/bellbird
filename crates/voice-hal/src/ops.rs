@@ -292,6 +292,32 @@ pub fn silu_mul_parallel(pool: &ClusterThreadPool, gate: &[f32], up: &[f32], out
     });
 }
 
+/// Apply NeoX-style half-split RoPE in-place to `n_heads` contiguous heads using `cos`/`sin`
+/// tables of length `head_dim / 2`.
+#[inline]
+pub fn apply_rope_inplace(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    cos: &[f32],
+    sin: &[f32],
+) {
+    assert!(head_dim > 0 && head_dim.is_multiple_of(2));
+    let half = head_dim / 2;
+    assert_eq!(cos.len(), half);
+    assert_eq!(sin.len(), half);
+    assert_eq!(x.len(), elements(n_heads, head_dim));
+    for h in 0..n_heads {
+        let head = &mut x[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos[i] - x1 * sin[i];
+            head[i + half] = x1 * cos[i] + x0 * sin[i];
+        }
+    }
+}
+
 /// Precomputed Rotary Positional Embedding (RoPE) cos/sin table for positions `[0, max_seq)`.
 #[derive(Debug, Clone)]
 pub struct RopeTable {
@@ -330,18 +356,9 @@ impl RopeTable {
         assert!(pos < self.max_seq && self.head_dim > 0 && self.head_dim.is_multiple_of(2));
         assert_eq!(self.cos.len(), elements(self.max_seq, half));
         assert_eq!(self.sin.len(), self.cos.len());
-        assert_eq!(vec.len(), elements(num_heads, self.head_dim));
         let c = &self.cos[pos * half..(pos + 1) * half];
         let s = &self.sin[pos * half..(pos + 1) * half];
-        for h in 0..num_heads {
-            let head = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
-            for i in 0..half {
-                let x0 = head[i];
-                let x1 = head[i + half];
-                head[i] = x0 * c[i] - x1 * s[i];
-                head[i + half] = x1 * c[i] + x0 * s[i];
-            }
-        }
+        apply_rope_inplace(vec, num_heads, self.head_dim, c, s);
     }
 }
 
