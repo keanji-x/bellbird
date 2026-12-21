@@ -68,6 +68,7 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
   -ffile-prefix-map="${REPO_ROOT}=/src" \
   -ffile-prefix-map="${HOME}=/home" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
+  -I"$REPO_ROOT/crates/voice-service/include" \
   "$REPO_ROOT/app/android/app/src/main/cpp/voice_jni.c" \
   -L"$JNILIBS_DIR" -lvoice_engine -llog \
   -Wl,-z,max-page-size=16384 \
