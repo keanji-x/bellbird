@@ -13,11 +13,12 @@ use crate::{
     assets::AceAssets,
     audio::{LatentDecoder, StreamingLatentDecoder, ACE_CHANNELS, ACE_SAMPLE_RATE, ACE_SAMPLES_PER_LATENT},
     config::{AceConfig, DIT_HIDDEN_DIM, LM_WIDTH},
-    flow, frontend::{prepare_song, SongPrompt}, invalid,
+    dspark::DSPARK_BLOCK_SIZE,
+    dspark_flash,
+    flow::{self, FlowShards}, frontend::{prepare_song, SongPrompt}, invalid,
     music::{self, SampleParams}, perf_hint_from_env, vk_decoder::VkAceDecoder, wall_ms, ExpectedRecurrent, Flash,
 };
 
-const FLOW_SHARDS: [&str; 6] = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
 const TEXT_COND_CACHE_CAP: usize = 4;
 pub const ROLLING_REDO_FRAMES: usize = 16;
 
@@ -219,23 +220,57 @@ impl AceMusicPipeline {
         };
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
-        // Stage 2: ComposingLm (music0..5 + write + head).
+        // Stage 2: ComposingLm (DSpark v8 when declared & fits capacity, else ace-v1 stateful LM).
         let t_lm = wall_ms();
-        let music_tokens = self.with_group(&cfg, music::shard_ids(), cancel, |m| {
-            let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-            music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
-        })?;
+        let music_tokens = if cfg.dspark.is_some() {
+            let markov = self.assets.dspark_markov()
+                .ok_or_else(|| invalid("bundle declares dspark but .qtts is missing ace.dspark.markov_blob"))?;
+            if prepared.lm_prefix_ids.len().checked_add(DSPARK_BLOCK_SIZE).is_some_and(|n| n <= cfg.capacity) {
+                self.with_group(&cfg, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
+                    let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                    dspark_flash::generate_dspark_flash(m, &self.assets, &cfg, markov, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+                })?.tokens
+            } else {
+                self.with_group(&cfg, music::shard_ids(), cancel, |m| {
+                    let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                    music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+                })?
+            }
+        } else {
+            self.with_group(&cfg, music::shard_ids(), cancel, |m| {
+                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+            })?
+        };
         let lm_ms = wall_ms() - t_lm;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
         // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
-        // Resolve/clamp Rolling Latent reference AFTER LM completes so early EOS never fails.
-        let redo_frames = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
+        // Select short_dit shard group when sequence and optional reference fit within short window.
+        let use_short_dit = cfg.short_dit.as_ref().is_some_and(|sd| {
+            if sd.frames < 4 || music_tokens.len() > sd.frames {
+                return false;
+            }
+            if req.initial_reference_latents.is_none() {
+                return true;
+            }
+            let sd_redo = (sd.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
+            let long_redo = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
+            let short_ref = resolve_effective_reference(req.initial_reference_latents.as_deref(), music_tokens.len(), sd.frames, sd_redo);
+            let long_ref = resolve_effective_reference(req.initial_reference_latents.as_deref(), music_tokens.len(), cfg.frames, long_redo);
+            matches!((short_ref, long_ref), (None, None)) || matches!((short_ref, long_ref), (Some((_, sn)), Some((_, ln))) if sn == ln)
+        });
+        let (flow_shards, flow_frames) = match (&cfg.short_dit, use_short_dit) {
+            (Some(sd), true) => (FlowShards::short(sd.frames), sd.frames),
+            _ => (FlowShards::long(), cfg.frames),
+        };
+        let flow_shard_refs = flow_shards.as_refs();
+        let redo_frames = (flow_frames / 2).min(256).min(ROLLING_REDO_FRAMES);
         let (effective_ref, skip_frames) = match resolve_effective_reference(
             req.initial_reference_latents.as_deref(),
             music_tokens.len(),
-            cfg.frames,
+            flow_frames,
             redo_frames,
         ) {
             Some((slice, frames)) => (Some(slice), frames),
@@ -343,7 +378,7 @@ impl AceMusicPipeline {
             };
 
             let t_flow_only = wall_ms();
-            let flow_res = self.with_group(&cfg, &FLOW_SHARDS, cancel, |m| {
+            let flow_res = self.with_group(&cfg, &flow_shard_refs, cancel, |m| {
                 let prog_cell = RefCell::new(&mut *on_progress);
                 let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
                 let mut flow_prog = |cur, tot| {
@@ -391,9 +426,10 @@ impl AceMusicPipeline {
                     }
                     Ok(())
                 };
-                flow::render_multi_window_latents_streaming_with_step(
+                flow::render_multi_window_latents_streaming_with_shards(
                     m, &self.assets, &cfg, &prompt_proj, &lyrics_proj, &music_tokens,
-                    req.seed, effective_ref, Some(&mut flow_prog), Some(&mut flow_step), &mut on_win, cancel,
+                    req.seed, effective_ref, Some(&mut flow_prog), Some(&mut flow_step), &mut on_win,
+                    use_short_dit, &flow_shards, cancel,
                 )
             });
 
@@ -504,6 +540,16 @@ mod tests {
         }
     }
 
+    fn write_flow_audits(dir: &Path, frames: usize, dit_seq: usize, suffix: &str) {
+        let put = |id: &str, body: String| std::fs::write(dir.join(format!("{id}{suffix}.audit.json")), body).unwrap();
+        put("front_cond", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{},128]}},"outputs":{{"y":[{frames},{DIT_HIDDEN_DIM}]}}}}"#, frames * 37));
+        put("front_step", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{},128]}},"outputs":{{"y":[{},{DIT_HIDDEN_DIM}]}}}}"#, frames + 2, frames + 1));
+        for id in ["dit0", "dit1", "dit2"] {
+            put(id, format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{dit_seq},{DIT_HIDDEN_DIM}],"valid_mask":[{dit_seq},1]}},"outputs":{{"y":[{dit_seq},{DIT_HIDDEN_DIM}]}}}}"#));
+        }
+        put("tail", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{dit_seq},{DIT_HIDDEN_DIM}],"valid_mask":[{dit_seq},1]}},"outputs":{{"y":[{frames},{LATENT_DIM}]}}}}"#));
+    }
+
     fn write_audits(dir: &Path, cfg: &AceConfig) {
         let (cw, f, ds, pmax, lmax) = (cfg.ctrl_width().unwrap(), cfg.frames, cfg.dit_seq, cfg.prompt_max, cfg.lyrics_max);
         let put = |id: &str, body: String| std::fs::write(dir.join(format!("{id}.audit.json")), body).unwrap();
@@ -516,12 +562,7 @@ mod tests {
         }
         put("write", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}}}"#));
         put("head", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}}}}"#));
-        put("front_cond", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{},128]}},"outputs":{{"y":[{f},{DIT_HIDDEN_DIM}]}}}}"#, f * 37));
-        put("front_step", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{},128]}},"outputs":{{"y":[{},{DIT_HIDDEN_DIM}]}}}}"#, f + 2, f + 1));
-        for id in ["dit0", "dit1", "dit2"] {
-            put(id, format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{ds},{DIT_HIDDEN_DIM}],"valid_mask":[{ds},1]}},"outputs":{{"y":[{ds},{DIT_HIDDEN_DIM}]}}}}"#));
-        }
-        put("tail", format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{ds},{DIT_HIDDEN_DIM}],"valid_mask":[{ds},1]}},"outputs":{{"y":[{f},{LATENT_DIM}]}}}}"#));
+        write_flow_audits(dir, f, ds, "");
     }
 
     #[test]
@@ -928,5 +969,100 @@ mod tests {
             }
         }).unwrap();
         assert_eq!(flow_prog, vec![(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    }
+
+    #[test]
+    fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_markov() {
+        let tmp = crate::TempTestDir::new("pipe_v2");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let (sd_frames, sd_seq) = (56usize, budget + 2 + 56);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
+            short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq }),
+        };
+        write_audits(&tmp.0, &cfg);
+        write_flow_audits(&tmp.0, sd_frames, sd_seq, &format!("_s{sd_frames}"));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let mk_req = |dur: f32| MusicRequest {
+            prompt: SongPrompt { caption: "short vs long".into(), lyrics: "".into(), duration_secs: dur, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        // 2.0s -> 50 tokens <= sd_frames (56) -> picks *_s56 shards.
+        pipe.generate_song(&mk_req(2.0), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == &format!("dit0_s{sd_frames}")));
+        assert!(!opened.lock().unwrap().iter().any(|s| s == "dit0"));
+
+        // 2.6s -> 65 tokens > sd_frames (56) -> picks long shards.
+        opened.lock().unwrap().clear();
+        pipe.generate_song(&mk_req(2.6), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == "dit0"));
+        assert!(!opened.lock().unwrap().iter().any(|s| s == &format!("dit0_s{sd_frames}")));
+
+        // cfg.dspark.is_some() without ace.dspark.markov_blob fails fast before loading LM shards.
+        let ds_cfg = AceConfig {
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            ..cfg.clone()
+        };
+        opened.lock().unwrap().clear();
+        let ds_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), ds_cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let err = ds_pipe.generate_song(&mk_req(2.0), &CancelToken::new(), &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("markov_blob"), "got: {err}");
+        assert!(!opened.lock().unwrap().iter().any(|s| s == "music0"));
+
+        // Short-window with non-empty initial_reference_latents selects *_s56 and emits exact trimmed PCM.
+        let ref_20 = vec![0.02f32; 20 * LATENT_DIM];
+        let mut ref_req = mk_req(2.0); // 50 tokens <= sd_frames (56), ref_20 <= 50/2=25 (> redo=16)
+        ref_req.initial_reference_latents = Some(ref_20);
+        opened.lock().unwrap().clear();
+        let ref_song = pipe.generate_song(&ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == &format!("dit0_s{sd_frames}")));
+        assert!(!opened.lock().unwrap().iter().any(|s| s == "dit0"));
+        assert_eq!(ref_song.frames, 50);
+        assert_eq!(ref_song.pcm_stereo.len(), (50 - 20) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+
+        // prefix_len + 8 > capacity (with valid Markov blob) falls back cleanly to standard stateful LM ("head").
+        let fb_dir = tmp.0.join("fb");
+        std::fs::create_dir_all(&fb_dir).unwrap();
+        let fb_frames = 16usize;
+        let probe_prompt = SongPrompt { caption: "hi".into(), lyrics: "".into(), duration_secs: 0.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+        let probe = prepare_song(&probe_prompt, assets.tokenizer(), assets.special_tokens(), &cfg, fb_frames).unwrap();
+        let tight_cap = probe.lm_prefix_ids.len() + probe.target_frames; // fits target_frames (5), fails prefix + 8
+        assert!(tight_cap > fb_frames && probe.lm_prefix_ids.len() + DSPARK_BLOCK_SIZE > tight_cap);
+        let mk_bytes = [crate::dspark::MARKOV_MAGIC.as_slice(), &4u32.to_le_bytes(), &2u32.to_le_bytes(), &[0u8; 32]].concat();
+        let fb_assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(&fb_dir.join("fb.qtts"), tight_cap, fb_frames, pmax, lmax, budget, fp, Some(&mk_bytes)));
+        let fb_cfg = AceConfig {
+            capacity: tight_cap,
+            frames: fb_frames,
+            dit_seq: budget + 2 + fb_frames,
+            tokens: fb_frames,
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+            ..cfg
+        };
+        write_audits(&fb_dir, &fb_cfg);
+        opened.lock().unwrap().clear();
+        let fb_pipe = AceMusicPipeline::with_backend_and_decoder(
+            fb_assets, fb_dir, fb_cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None }, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(fb_song.frames, probe.target_frames);
+        let fb_opened = opened.lock().unwrap();
+        assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
     }
 }

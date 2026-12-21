@@ -43,7 +43,7 @@ fn is_f16_finite(bits: u16) -> bool { (bits & 0x7C00) != 0x7C00 }
 
 /// Round-trip every element through binary16, rejecting non-finite values and FP16 overflow
 /// (`|v| >= 65520.0`, matching `voice_plugin_qnn.cpp::convert_f32_to_f16_checked`).
-fn roundtrip_f16_vec(vals: &mut [f32]) -> Result<(), TtsError> {
+pub(crate) fn roundtrip_f16_vec(vals: &mut [f32]) -> Result<(), TtsError> {
     for v in vals.iter_mut() {
         if !v.is_finite() || v.abs() >= 65_520.0 {
             return Err(invalid("GDN state non-finite or overflows FP16"));
@@ -287,7 +287,20 @@ fn target_row_with_eos(base: &[f32], step: usize, eos: (f32, f32)) -> Result<Vec
 #[allow(clippy::too_many_arguments)]
 pub fn generate_dspark_in_memory(
     backend: &mut dyn DsparkBackend, markov: &MarkovHead, prefix_len: usize, first_token: usize,
-    mut prev_gdn: Vec<Vec<f32>>, max_tokens: usize, seed: u64, params: SampleParams,
+    prev_gdn: Vec<Vec<f32>>, max_tokens: usize, seed: u64, params: SampleParams,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
+) -> Result<DsparkResult, TtsError> {
+    generate_dspark_in_memory_with_override(
+        backend, markov, prefix_len, first_token, prev_gdn, false, max_tokens, seed, params, on_progress, cancel,
+    )
+}
+
+/// Run lossless DSpark speculative decoding with an explicit initial GDN override flag
+/// (required when a non-multiple-of-8 prefix rolled back the final `.v8` prefill block).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_dspark_in_memory_with_override(
+    backend: &mut dyn DsparkBackend, markov: &MarkovHead, prefix_len: usize, first_token: usize,
+    mut prev_gdn: Vec<Vec<f32>>, initial_has_override: bool, max_tokens: usize, seed: u64, params: SampleParams,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
 ) -> Result<DsparkResult, TtsError> {
     params.validate()?;
@@ -308,7 +321,7 @@ pub fn generate_dspark_in_memory(
     let mut history = Vec::with_capacity(max_tokens);
     history.push(first_token);
     if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
-    let (mut stats, mut rng, mut has_override) = (DsparkStats::default(), seed, false);
+    let (mut stats, mut rng, mut has_override) = (DsparkStats::default(), seed, initial_has_override);
     let mut gdn_scratch: Vec<Vec<f32>> = vec![vec![0.0f32; exp_gdn]; n_visits];
 
     while history.len() < max_tokens {

@@ -1,0 +1,128 @@
+"""Unit tests for optional ACMK0001 DSpark Markov blob packing in pack_ace_qtts.py."""
+
+import json
+import struct
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+for _p in (str(HERE), str(REPO_ROOT / "tools" / "qtts-packer")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+def _ensure_optional_import_stubs() -> None:
+    """Allow importing pack_ace_qtts pure helpers when gguf/onnx are absent in minimal test envs."""
+    if "gguf" not in sys.modules:
+        try:
+            import gguf  # noqa: F401
+        except ModuleNotFoundError:
+            g = types.ModuleType("gguf")
+            g.GGUFReader = object
+            g.GGUFValueType = types.SimpleNamespace(ARRAY=9, UINT8=0)
+            sys.modules["gguf"] = g
+    if "onnx" not in sys.modules:
+        try:
+            import onnx  # noqa: F401
+        except ModuleNotFoundError:
+            o = types.ModuleType("onnx")
+            o.TensorProto = object
+            o.numpy_helper = types.ModuleType("onnx.numpy_helper")
+            o.helper = types.ModuleType("onnx.helper")
+            sys.modules["onnx"] = o
+
+
+_ensure_optional_import_stubs()
+
+import pack_ace_qtts as paq  # noqa: E402
+from qtts_packer.format import QuantDType, inspect_qtts_container  # noqa: E402
+
+
+def _make_markov_blob(vocab: int, dim: int, val: float = 0.25) -> bytes:
+    header = b"ACMK0001" + struct.pack("<II", vocab, dim)
+    w = np.full((2, vocab, dim), val, dtype="<f2")
+    return header + w.tobytes()
+
+
+def _minimal_tok_bytes() -> bytes:
+    return json.dumps({
+        "version": "1.0",
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]},
+    }).encode("utf-8")
+
+
+def _build_minimal(tmp_path: Path, name: str, markov_blob: bytes | None) -> Path:
+    out = tmp_path / name
+    vk = b"ACEDEC01" + b"\x00" * (256 - 8)
+    paq.build_ace_qtts(
+        out,
+        prompt_emb=np.zeros((2, 32), dtype=np.float32),
+        lyrics_emb=np.zeros((2, 32), dtype=np.float32),
+        lm_text_emb=np.zeros((2, 32), dtype=np.float32),
+        lm_music_emb=np.zeros((2, 32), dtype=np.float32),
+        lm_norm_w=np.zeros((32,), dtype=np.float32),
+        loop_initial=np.zeros((64, 32), dtype=np.float32),
+        loop_decay=np.ones((32,), dtype=np.float32),
+        dit_music_emb=np.zeros((2, 16), dtype=np.float32),
+        dit_mask_emb=np.zeros((2, 32), dtype=np.float32),
+        dit_time_emb=np.zeros((4, 32), dtype=np.float32),
+        dit_null_token=np.zeros((32,), dtype=np.float32),
+        dit_silence_latents=np.zeros((4, 128), dtype=np.float32),
+        vk_blob=vk,
+        tokenizer_bytes=_minimal_tok_bytes(),
+        dspark_markov_blob=markov_blob,
+        capacity=64,
+        frames=4,
+        prompt_max=4,
+        lyrics_max=4,
+        text_budget=8,
+    )
+    return out
+
+
+def test_validate_dspark_markov_blob_accepts_valid_and_rejects_malformed():
+    good = _make_markov_blob(4, 3, 0.5)
+    assert paq.validate_dspark_markov_blob(good) == (4, 3)
+
+    bad_magic = b"BADMAGIC" + good[8:]
+    zero_vocab = b"ACMK0001" + struct.pack("<II", 0, 3)
+    zero_dim = b"ACMK0001" + struct.pack("<II", 4, 0)
+    truncated = good[:-2]
+    odd_len = good + b"\x00"
+    nan_blob = bytearray(good)
+    nan_blob[16:18] = struct.pack("<H", 0x7E00)  # FP16 NaN
+    inf_blob = bytearray(good)
+    inf_blob[16:18] = struct.pack("<H", 0x7C00)  # FP16 +Inf
+
+    for case in (b"", bad_magic, zero_vocab, zero_dim, truncated, odd_len, bytes(nan_blob), bytes(inf_blob)):
+        with pytest.raises(ValueError):
+            paq.validate_dspark_markov_blob(case)
+
+
+def test_build_ace_qtts_optional_dspark_markov_tensor(tmp_path: Path):
+    qtts_v1 = _build_minimal(tmp_path, "v1.qtts", None)
+    rb_v1 = inspect_qtts_container(qtts_v1)
+    assert "ace.decoder.vk_blob" in rb_v1.tensors
+    assert "ace.dspark.markov_blob" not in rb_v1.tensors
+
+    markov = _make_markov_blob(2, 2, -0.5)
+    qtts_v2 = _build_minimal(tmp_path, "v2.qtts", markov)
+    rb_v2 = inspect_qtts_container(qtts_v2)
+    assert "ace.dspark.markov_blob" in rb_v2.tensors
+    entry = rb_v2.tensors["ace.dspark.markov_blob"]
+    assert entry["dtype"] == QuantDType.F16
+    assert entry["shape"] == (len(markov) // 2,)
+    with qtts_v2.open("rb") as fp:
+        fp.seek(entry["data_offset"])
+        assert fp.read(entry["data_len"]) == markov
+
+    with pytest.raises(ValueError):
+        _build_minimal(tmp_path, "bad.qtts", markov[:-2])
+    # Well-formed ACMK0001 blob whose vocab (4) mismatches lm_music_emb.shape[0] (2).
+    with pytest.raises(ValueError, match="vocab"):
+        _build_minimal(tmp_path, "bad_vocab.qtts", _make_markov_blob(4, 2, 0.25))
