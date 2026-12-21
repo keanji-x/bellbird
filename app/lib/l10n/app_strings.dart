@@ -2059,4 +2059,287 @@ class AppStrings {
     es: 'Error al eliminar: $error',
     zh: '删除失败：$error',
   );
+
+  // --- Infinity FM Radio & Favorites ---
+  String radioPresetName(String id) => switch (id) {
+    'lofi_piano' => _pick(
+      en: 'Late-Night Piano · Lo-Fi',
+      es: 'Piano nocturno · Lo-Fi',
+      zh: '深夜钢琴 · Lo-Fi',
+    ),
+    'rainy_jazz' => _pick(
+      en: 'Rainy Night Jazz · Jazz',
+      es: 'Jazz de lluvia · Jazz',
+      zh: '雨夜爵士 · Jazz',
+    ),
+    'morning_folk' => _pick(
+      en: 'Morning Guitar · Folk',
+      es: 'Guitarra matinal · Folk',
+      zh: '晨光木吉他 · Folk',
+    ),
+    'focus_ambient' => _pick(
+      en: 'Deep Focus · Ambient',
+      es: 'Enfoque sereno · Ambient',
+      zh: '专注白噪 · Ambient',
+    ),
+    'city_pop' => _pick(
+      en: 'Sunset Synth · City Pop',
+      es: 'Sinte al ocaso · City Pop',
+      zh: '日落合成器 · City Pop',
+    ),
+    'tea_chamber' => _pick(
+      en: 'Tea Room Strings · Chamber',
+      es: 'Cuerdas de té · Chamber',
+      zh: '茶室弦乐 · Chamber',
+    ),
+    'indie_vocal' => _pick(
+      en: 'Twilight Hum · Vocal',
+      es: 'Murmullo indie · Vocal',
+      zh: '轻吟民谣 · Vocal',
+    ),
+    _ => _pick(
+      en: 'Infinity FM',
+      es: 'Infinity FM',
+      zh: 'Infinity FM',
+    ),
+  };
+
+  String get radioChooseChannelHint => _pick(
+    en: 'Choose radio channel or favorites',
+    es: 'Elegir emisora o favoritos',
+    zh: '选择电台频道或收藏',
+  );
+  String get radioStageArrange => _pick(
+    en: 'Arrange',
+    es: 'Componer',
+    zh: '编曲',
+  );
+  String get radioStageRender => _pick(
+    en: 'Render',
+    es: 'Renderizar',
+    zh: '渲染',
+  );
+  String get radioStageDecode => _pick(
+    en: 'Decode',
+    es: 'Decodificar',
+    zh: '解码',
+  );
+  String get radioStatusIdle => _pick(
+    en: 'Tap play to start endless radio',
+    es: 'Pulsa reproducir para iniciar la radio infinita',
+    zh: '轻触播放 · 开启无尽电台',
+  );
+  String get radioStatusPaused => _pick(
+    en: 'Paused · tap to resume',
+    es: 'En pausa · pulsa para continuar',
+    zh: '已暂停 · 点击继续',
+  );
+  String radioStatusPlayingBuffered(int bufferedSecs) => _pick(
+    en: '∞ Endless mode · Buffered +${bufferedSecs}s',
+    es: '∞ Modo infinito · Búfer +${bufferedSecs}s',
+    zh: '∞ 无极续写中 · 已预缓冲 +${bufferedSecs}s',
+  );
+  String get radioStatusPlayingPreparing => _pick(
+    en: '∞ Endless mode · Preparing next…',
+    es: '∞ Modo infinito · Preparando siguiente…',
+    zh: '∞ 无极续写中 · 正在准备下一段…',
+  );
+  String get radioStatusPlayingFavorite => _pick(
+    en: 'Playing saved WAV clip',
+    es: 'Reproduciendo clip WAV guardado',
+    zh: '正在播放本地收藏片段',
+  );
+  String get radioStatusSavedClip => _pick(
+    en: 'Saved latest 30s to local WAV',
+    es: 'Últimos 30 s guardados en WAV local',
+    zh: '已收藏当下 30s 至本地 WAV',
+  );
+  String get radioStatusSaveFailed => _pick(
+    en: 'No audio buffered to save yet',
+    es: 'Aún no hay audio para guardar',
+    zh: '暂无可收藏的音频缓冲',
+  );
+  String get radioStatusError => _pick(
+    en: 'Generation paused · tap play to retry',
+    es: 'Generación pausada · pulsa para reintentar',
+    zh: '生成异常 · 点击播放重试',
+  );
+  String get radioTuneTooltip => _pick(
+    en: 'Tune frequency',
+    es: 'Afinar frecuencia',
+    zh: '调频',
+  );
+  String get radioSkipTooltip => _pick(
+    en: 'Next segment',
+    es: 'Siguiente tramo',
+    zh: '换一段',
+  );
+  String get radioPlayTooltip => _pick(
+    en: 'Play radio',
+    es: 'Reproducir radio',
+    zh: '播放电台',
+  );
+  String get radioPauseTooltip => _pick(
+    en: 'Pause radio',
+    es: 'Pausar radio',
+    zh: '暂停电台',
+  );
+  String get radioStopGeneratingTooltip => _pick(
+    en: 'Cancel generation',
+    es: 'Cancelar generación',
+    zh: '取消生成',
+  );
+  String get radioFavoriteTooltip => _pick(
+    en: 'Save last 30s as WAV',
+    es: 'Guardar últimos 30 s en WAV',
+    zh: '收藏当下 30s',
+  );
+  String get radioLibraryTooltip => _pick(
+    en: 'Stations & favorites',
+    es: 'Emisoras y favoritos',
+    zh: '收藏与电台',
+  );
+  String get radioTuneSheetTitle => _pick(
+    en: 'Tune Frequency',
+    es: 'Afinar frecuencia',
+    zh: '调频设置',
+  );
+  String get radioTunePresetsLabel => _pick(
+    en: 'Quick channels',
+    es: 'Canales rápidos',
+    zh: '精选频道',
+  );
+  String get radioTunePromptLabel => _pick(
+    en: 'Style prompt (optional)',
+    es: 'Estilo (opcional)',
+    zh: '风格描述词（选填）',
+  );
+  String get radioTunePromptHint => _pick(
+    en: 'Leave blank to use channel curation',
+    es: 'Déjalo vacío para usar el estilo del canal',
+    zh: '留空沿用当前频道精选提示词',
+  );
+  String get radioTuneBpmLabel => _pick(
+    en: 'Tempo (BPM)',
+    es: 'Tempo (BPM)',
+    zh: '速度（BPM）',
+  );
+  String get radioTuneBpmAuto => _pick(
+    en: 'Auto',
+    es: 'Auto',
+    zh: '自动',
+  );
+  String get radioTuneLyricsLabel => _pick(
+    en: 'Lyrics (optional)',
+    es: 'Letra (opcional)',
+    zh: '歌词（选填，留空为纯器乐）',
+  );
+  String get radioTuneLyricsHint => _pick(
+    en: 'Leave blank for pure instrumental',
+    es: 'Déjalo vacío para música instrumental',
+    zh: '留空将自动生成纯器乐',
+  );
+  String get radioTuneApplyBtn => _pick(
+    en: 'Apply & Arrange',
+    es: 'Aplicar y componer',
+    zh: '应用并编曲',
+  );
+  String get radioLibrarySheetTitle => _pick(
+    en: 'Stations & Favorites',
+    es: 'Emisoras y favoritos',
+    zh: '电台与收藏',
+  );
+  String get radioTabChannels => _pick(
+    en: 'Radio Channels',
+    es: 'Emisoras',
+    zh: '电台频道',
+  );
+  String get radioTabFavorites => _pick(
+    en: 'Saved WAVs',
+    es: 'WAV guardados',
+    zh: '本地收藏 WAV',
+  );
+  String get radioFavoritesEmptyTitle => _pick(
+    en: 'No saved clips yet',
+    es: 'Aún no hay clips guardados',
+    zh: '还没有收藏的片段',
+  );
+  String get radioFavoritesEmptyHint => _pick(
+    en: 'Tap the heart while listening to save the last 30s as local WAV.',
+    es: 'Pulsa el corazón al escuchar para guardar los últimos 30 s en WAV.',
+    zh: '听歌时轻触爱心按钮，即可把当下 30 秒存为本地 WAV。',
+  );
+  String get radioDeleteFavoriteTooltip => _pick(
+    en: 'Delete saved clip',
+    es: 'Eliminar clip guardado',
+    zh: '删除收藏片段',
+  );
+  String get radioFavoritePlayFailed => _pick(
+    en: 'Could not play saved clip',
+    es: 'No se pudo reproducir el clip',
+    zh: '无法播放该收藏片段',
+  );
+  String get radioActiveTag => _pick(
+    en: 'Active',
+    es: 'Activo',
+    zh: '当前',
+  );
+  String radioClipMeta({required String duration, int? bpm, required int seed}) {
+    final bpmPart = bpm != null ? '$bpm BPM · ' : '';
+    return '$duration · ${bpmPart}Seed $seed';
+  }
+  String radioTotalSegments(int count) => _pick(
+    en: 'Segment $count',
+    es: 'Tramo $count',
+    zh: '第 $count 段',
+  );
+
+  // --- Music RTF Benchmark Copy ---
+  String get benchmarkMusicIdleHeading => _pick(
+    en: 'Measure music flow on device',
+    es: 'Mide la música en tu móvil',
+    zh: '测试端侧音乐续写速度',
+  );
+  String get benchmarkMusicRtfDefinition => _pick(
+    en: 'Music RTF: seconds to generate 1 second of 48 kHz stereo audio. With 30% double-buffering, ≤ 0.70 enables seamless endless radio playback on this device.',
+    es: 'RTF musical: segundos para generar 1 s de audio estéreo a 48 kHz. Con doble búfer al 30%, ≤ 0.70 permite radio infinita sin cortes.',
+    zh: '音乐 RTF（实时率）：生成 1 秒 48 kHz 立体声音频耗时。配合 30% 双缓冲策略，≤ 0.70 即可在本机无极无缝续写。',
+  );
+  String get benchmarkMusicIdleMeta => _pick(
+    en: 'Runs a public 10s instrumental preset · Offline',
+    es: 'Usa una muestra instrumental de 10 s · Sin conexión',
+    zh: '采用公开 10 秒纯器乐测试预设 · 仅本机运行',
+  );
+  String get benchmarkMusicTierSmoothDesc => _pick(
+    en: 'Seamless endless radio',
+    es: 'Radio infinita sin cortes',
+    zh: '端侧无极无缝续写',
+  );
+  String get benchmarkMusicTierMarginalDesc => _pick(
+    en: 'Real-time capable',
+    es: 'Generación en tiempo real',
+    zh: '实时可生成',
+  );
+  String get benchmarkMusicTierSlowDesc => _pick(
+    en: 'Offline generation',
+    es: 'Generación sin conexión',
+    zh: '离线生成',
+  );
+  String benchmarkMusicResultExplain(String rtfText, double rtf) => _pick(
+    en: rtf <= 0.70
+        ? 'Generates 1 second of stereo music in $rtfText seconds. Ready for seamless endless radio with 30% prebuffering.'
+        : rtf <= 1.0
+        ? 'Generates 1 second of stereo music in $rtfText seconds. Real-time capable; brief waits may occur between segments.'
+        : 'Generates 1 second of stereo music in $rtfText seconds. Best suited for offline generation with prebuffer pauses.',
+    es: rtf <= 0.70
+        ? 'Genera 1 s de música estéreo en $rtfText s. Listo para radio infinita sin cortes con doble búfer al 30%.'
+        : rtf <= 1.0
+        ? 'Genera 1 s de música estéreo en $rtfText s. Generación en tiempo real; pueden haber breves pausas.'
+        : 'Genera 1 s de música estéreo en $rtfText s. Orientado a generación sin conexión con pausas de búfer.',
+    zh: rtf <= 0.70
+        ? '生成 1 秒立体声音乐仅需 $rtfText 秒，配合 30% 双缓冲可在本机无极无缝续写。'
+        : rtf <= 1.0
+        ? '生成 1 秒立体声音乐需 $rtfText 秒，实时可生成，段间可能出现轻微等待。'
+        : '生成 1 秒立体声音乐需 $rtfText 秒，适合离线生成（段间需等待缓冲）。',
+  );
 }

@@ -23,6 +23,7 @@ class VoiceHeader extends StatelessWidget {
     this.modelLabel,
     this.isMusic = false,
     this.onSwitchModel,
+    this.titleOverride,
   });
 
   final MorandiPalette palette;
@@ -38,6 +39,7 @@ class VoiceHeader extends StatelessWidget {
   final String? modelLabel;
   final bool isMusic;
   final VoidCallback? onSwitchModel;
+  final String? titleOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -290,11 +292,15 @@ class VoiceHeader extends StatelessWidget {
   }
 
   Widget _title(AppStrings s) {
-    final displayTitle = s.voiceTitle(voice);
+    final override = titleOverride?.trim();
+    final hasOverride = override != null && override.isNotEmpty;
+    final displayTitle = hasOverride ? override : s.voiceTitle(voice);
     return Semantics(
       button: onSelect != null,
       hint: onSelect == null
           ? null
+          : isMusic
+          ? s.radioChooseChannelHint
           : voice.style != null
           ? s.chooseRoleHint
           : s.chooseVoiceHint,
@@ -318,7 +324,11 @@ class VoiceHeader extends StatelessWidget {
                   duration: const Duration(milliseconds: 240),
                   child: Text(
                     displayTitle,
-                    key: ValueKey('voice_title_${voice.voiceId}'),
+                    key: ValueKey(
+                      hasOverride
+                          ? 'voice_title_override_$override'
+                          : 'voice_title_${voice.voiceId}',
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(

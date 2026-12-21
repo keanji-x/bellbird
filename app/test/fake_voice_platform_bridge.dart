@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bellbird/models/diagnostic_snapshot.dart';
 import 'package:bellbird/models/model_benchmark.dart';
 import 'package:bellbird/models/model_guide_info.dart';
+import 'package:bellbird/models/music_radio_models.dart';
 import 'package:bellbird/models/prosody_models.dart';
 import 'package:bellbird/models/reading_setup.dart';
 import 'package:bellbird/models/voice_models.dart';
@@ -487,4 +488,150 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<ProsodyActionResult> deleteProsodyModel(String modelPath) async =>
       ProsodyActionResult(ok: true, status: prosodyStatus);
+
+  // --- Controllable Infinity FM music radio fakes ---
+  final StreamController<MusicPlaybackEvent> musicEventsController =
+      StreamController<MusicPlaybackEvent>.broadcast();
+  final List<({String requestJson, String segmentId, String presetId, int seed})>
+  musicStartCalls = [];
+  final List<({String requestJson, String segmentId, String presetId, int seed})>
+  musicPrebufferCalls = [];
+  final List<String> musicDeletedFavoriteIds = [];
+  final List<String> musicPlayedFavoriteIds = [];
+  int musicCrossfadeCount = 0;
+  int musicPauseCount = 0;
+  int musicResumeCount = 0;
+  int musicStopCount = 0;
+  int musicSaveFavoriteCount = 0;
+  bool musicStartResult = true;
+  bool musicPrebufferResult = true;
+  ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
+  ({bool ok, String code}) musicPlayFavoriteResult = (ok: true, code: 'OK');
+  bool musicSaveFavoriteOk = true;
+  String musicSaveFavoriteCode = 'OK';
+  Completer<void>? musicSaveFavoriteGate;
+  Completer<bool>? musicStartGate;
+  Completer<bool>? musicPrebufferGate;
+  Completer<({bool ok, String code})>? musicPlayFavoriteGate;
+  MusicPlaybackEvent? musicState;
+  List<MusicFavorite> musicFavorites = [];
+
+  void emitMusicEvent(MusicPlaybackEvent event) {
+    musicState = event;
+    musicEventsController.add(event);
+  }
+
+  @override
+  Stream<MusicPlaybackEvent> musicEvents() => musicEventsController.stream;
+
+  @override
+  Future<bool> musicStartSegment({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  }) async {
+    musicStartCalls.add((
+      requestJson: requestJson,
+      segmentId: segmentId,
+      presetId: presetId,
+      seed: seed,
+    ));
+    final gate = musicStartGate;
+    if (gate != null) return gate.future;
+    return musicStartResult;
+  }
+
+  @override
+  Future<bool> musicPrebufferNext({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  }) async {
+    musicPrebufferCalls.add((
+      requestJson: requestJson,
+      segmentId: segmentId,
+      presetId: presetId,
+      seed: seed,
+    ));
+    final gate = musicPrebufferGate;
+    if (gate != null) return gate.future;
+    return musicPrebufferResult;
+  }
+
+  @override
+  Future<({bool ok, String code})> musicCrossfadeToNext() async {
+    musicCrossfadeCount++;
+    return musicCrossfadeResult;
+  }
+
+  @override
+  Future<void> musicPause() async {
+    musicPauseCount++;
+  }
+
+  @override
+  Future<void> musicResume() async {
+    musicResumeCount++;
+  }
+
+  @override
+  Future<void> musicStop() async {
+    musicStopCount++;
+  }
+
+  @override
+  Future<MusicPlaybackEvent?> musicGetState() async => musicState;
+
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicSaveFavoriteWav({
+    required String title,
+    required String presetId,
+    required int seed,
+    int? bpm,
+    required String caption,
+    int seconds = 30,
+  }) async {
+    musicSaveFavoriteCount++;
+    final gate = musicSaveFavoriteGate;
+    if (gate != null) await gate.future;
+    if (!musicSaveFavoriteOk) {
+      return (ok: false, code: musicSaveFavoriteCode, favorite: null);
+    }
+    final fav = MusicFavorite(
+      id: 'fav_$musicSaveFavoriteCount',
+      title: title,
+      presetId: presetId,
+      seed: seed,
+      bpm: bpm,
+      caption: caption,
+      durationMs: seconds * 1000,
+      sizeBytes: seconds * 48000 * 4 + 44,
+      createdAtMs: 1700000000000 + musicSaveFavoriteCount,
+    );
+    musicFavorites = [fav, ...musicFavorites];
+    return (ok: true, code: 'OK', favorite: fav);
+  }
+
+  @override
+  Future<List<MusicFavorite>> musicListFavorites() async =>
+      List<MusicFavorite>.unmodifiable(musicFavorites);
+
+  @override
+  Future<bool> musicDeleteFavorite(String id) async {
+    musicDeletedFavoriteIds.add(id);
+    final before = musicFavorites.length;
+    musicFavorites = musicFavorites.where((f) => f.id != id).toList();
+    return musicFavorites.length != before;
+  }
+
+  @override
+  Future<({bool ok, String code})> musicPlayFavorite(String id) async {
+    musicPlayedFavoriteIds.add(id);
+    final gate = musicPlayFavoriteGate;
+    if (gate != null) return gate.future;
+    return musicPlayFavoriteResult;
+  }
 }

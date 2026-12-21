@@ -20,6 +20,11 @@ enum PlayerSymbol {
   globe,
   back,
   trash,
+  sliders,
+  skipNext,
+  heart,
+  heartFilled,
+  musicList,
 }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
@@ -333,6 +338,82 @@ class _SymbolPainter extends CustomPainter {
         );
         line(10.2, 10.5, 10.5, 16.1);
         line(13.8, 10.5, 13.5, 16.1);
+      case PlayerSymbol.sliders:
+        stroke.strokeWidth = 1.5;
+        // Top track + knob
+        line(4.0, 6.5, 7.6, 6.5);
+        canvas.drawCircle(const Offset(9.8, 6.5), 2.1, stroke);
+        line(12.0, 6.5, 20.0, 6.5);
+        // Middle track + knob
+        line(4.0, 12.0, 12.8, 12.0);
+        canvas.drawCircle(const Offset(15.0, 12.0), 2.1, stroke);
+        line(17.2, 12.0, 20.0, 12.0);
+        // Bottom track + knob
+        line(4.0, 17.5, 6.3, 17.5);
+        canvas.drawCircle(const Offset(8.5, 17.5), 2.1, stroke);
+        line(10.7, 17.5, 20.0, 17.5);
+      case PlayerSymbol.skipNext:
+        stroke.strokeWidth = 1.5;
+        canvas.drawPath(
+          Path()
+            ..moveTo(6.2, 6.0)
+            ..quadraticBezierTo(6.2, 4.9, 7.2, 5.5)
+            ..lineTo(15.3, 11.1)
+            ..quadraticBezierTo(16.1, 12.0, 15.3, 12.9)
+            ..lineTo(7.2, 18.5)
+            ..quadraticBezierTo(6.2, 19.1, 6.2, 18.0)
+            ..close(),
+          stroke,
+        );
+        line(18.2, 6.0, 18.2, 18.0);
+      case PlayerSymbol.heart:
+        stroke.strokeWidth = 1.5;
+        canvas.drawPath(
+          Path()
+            ..moveTo(12.0, 19.5)
+            ..cubicTo(6.0, 15.4, 3.6, 12.1, 3.6, 8.7)
+            ..cubicTo(3.6, 6.0, 5.7, 4.2, 8.1, 4.2)
+            ..cubicTo(9.8, 4.2, 11.2, 5.1, 12.0, 6.4)
+            ..cubicTo(12.8, 5.1, 14.2, 4.2, 15.9, 4.2)
+            ..cubicTo(18.3, 4.2, 20.4, 6.0, 20.4, 8.7)
+            ..cubicTo(20.4, 12.1, 18.0, 15.4, 12.0, 19.5)
+            ..close(),
+          stroke,
+        );
+      case PlayerSymbol.heartFilled:
+        canvas.drawPath(
+          Path()
+            ..moveTo(12.0, 19.5)
+            ..cubicTo(6.0, 15.4, 3.6, 12.1, 3.6, 8.7)
+            ..cubicTo(3.6, 6.0, 5.7, 4.2, 8.1, 4.2)
+            ..cubicTo(9.8, 4.2, 11.2, 5.1, 12.0, 6.4)
+            ..cubicTo(12.8, 5.1, 14.2, 4.2, 15.9, 4.2)
+            ..cubicTo(18.3, 4.2, 20.4, 6.0, 20.4, 8.7)
+            ..cubicTo(20.4, 12.1, 18.0, 15.4, 12.0, 19.5)
+            ..close(),
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.fill,
+        );
+      case PlayerSymbol.musicList:
+        stroke.strokeWidth = 1.5;
+        // Single eighth note on the left
+        canvas.save();
+        canvas.translate(6.6, 16.5);
+        canvas.rotate(-0.32);
+        canvas.drawOval(const Rect.fromLTWH(-2.4, -1.7, 4.8, 3.4), stroke);
+        canvas.restore();
+        canvas.drawPath(
+          Path()
+            ..moveTo(8.9, 16.2)
+            ..lineTo(8.9, 6.5)
+            ..lineTo(12.2, 7.6),
+          stroke,
+        );
+        // Three crisp list lines on the right
+        line(13.8, 10.6, 20.4, 10.6);
+        line(13.8, 14.6, 20.4, 14.6);
+        line(13.8, 18.6, 20.4, 18.6);
     }
     canvas.restore();
   }

@@ -8,6 +8,7 @@ import '../l10n/app_strings.dart';
 import '../models/diagnostic_snapshot.dart';
 import '../models/model_benchmark.dart';
 import '../models/model_guide_info.dart';
+import '../models/music_radio_models.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
@@ -394,6 +395,36 @@ abstract class VoicePlatformBridge {
   });
   Future<ProsodyActionResult> importProsodyModel();
   Future<ProsodyActionResult> deleteProsodyModel(String modelPath);
+  Stream<MusicPlaybackEvent> musicEvents();
+  Future<bool> musicStartSegment({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  });
+  Future<bool> musicPrebufferNext({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  });
+  Future<({bool ok, String code})> musicCrossfadeToNext();
+  Future<void> musicPause();
+  Future<void> musicResume();
+  Future<void> musicStop();
+  Future<MusicPlaybackEvent?> musicGetState();
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicSaveFavoriteWav({
+    required String title,
+    required String presetId,
+    required int seed,
+    int? bpm,
+    required String caption,
+    int seconds = 30,
+  });
+  Future<List<MusicFavorite>> musicListFavorites();
+  Future<bool> musicDeleteFavorite(String id);
+  Future<({bool ok, String code})> musicPlayFavorite(String id);
 }
 
 class AndroidVoicePlatformBridge implements VoicePlatformBridge {
@@ -409,10 +440,14 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   static const EventChannel _engineInitEventChannel = EventChannel(
     BellbirdChannels.engineInitEvents,
   );
+  static const EventChannel _musicEventChannel = EventChannel(
+    BellbirdChannels.musicEvents,
+  );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
   Stream<ModelDownloadProgress>? _cachedDownloadStream;
   Stream<EngineInitProgress>? _cachedEngineInitStream;
+  Stream<MusicPlaybackEvent>? _cachedMusicStream;
   AppLanguage _cachedLanguage = AppLanguage.system;
 
   AppStrings get _strings => AppStrings.fromPreference(
@@ -943,6 +978,198 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         ok: false,
         error: _strings.prosodyDeleteException(e),
       );
+    }
+  }
+
+  @override
+  Stream<MusicPlaybackEvent> musicEvents() {
+    _cachedMusicStream ??= _musicEventChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => MusicPlaybackEvent.fromMap(event as Map));
+    return _cachedMusicStream!;
+  }
+
+  @override
+  Future<bool> musicStartSegment({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicStartSegment',
+        {
+          'requestJson': requestJson,
+          'segmentId': segmentId,
+          'presetId': presetId,
+          'seed': seed,
+        },
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> musicPrebufferNext({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicPrebufferNext',
+        {
+          'requestJson': requestJson,
+          'segmentId': segmentId,
+          'presetId': presetId,
+          'seed': seed,
+        },
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicCrossfadeToNext() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicCrossfadeToNext',
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<void> musicPause() async {
+    try {
+      await _channel.invokeMethod<void>('musicPause');
+    } on Exception {
+      // Best-effort pause.
+    }
+  }
+
+  @override
+  Future<void> musicResume() async {
+    try {
+      await _channel.invokeMethod<void>('musicResume');
+    } on Exception {
+      // Best-effort resume.
+    }
+  }
+
+  @override
+  Future<void> musicStop() async {
+    try {
+      await _channel.invokeMethod<void>('musicStop');
+    } on Exception {
+      // Best-effort stop.
+    }
+  }
+
+  @override
+  Future<MusicPlaybackEvent?> musicGetState() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicGetState',
+      );
+      return raw == null ? null : MusicPlaybackEvent.fromMap(raw);
+    } on Exception {
+      return null;
+    }
+  }
+
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicSaveFavoriteWav({
+    required String title,
+    required String presetId,
+    required int seed,
+    int? bpm,
+    required String caption,
+    int seconds = 30,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicSaveFavoriteWav',
+        {
+          'title': title,
+          'presetId': presetId,
+          'seed': seed,
+          'bpm': bpm,
+          'caption': caption,
+          'seconds': seconds.clamp(1, 30),
+        },
+      );
+      if (raw == null) {
+        return (ok: false, code: 'NO_RESULT', favorite: null);
+      }
+      final favMap = raw['favorite'];
+      final favorite = favMap is Map ? MusicFavorite.fromMap(favMap) : null;
+      return (
+        ok: raw['ok'] == true,
+        code: (raw['code'] as String?) ?? 'UNKNOWN',
+        favorite: favorite,
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR', favorite: null);
+    }
+  }
+
+  @override
+  Future<List<MusicFavorite>> musicListFavorites() async {
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'musicListFavorites',
+      );
+      if (raw == null) return const [];
+      return raw
+          .whereType<Map<dynamic, dynamic>>()
+          .map(MusicFavorite.fromMap)
+          .where((fav) => fav.id.isNotEmpty)
+          .toList(growable: false);
+    } on Exception {
+      return const [];
+    }
+  }
+
+  @override
+  Future<bool> musicDeleteFavorite(String id) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicDeleteFavorite',
+        {'id': id},
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicPlayFavorite(String id) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicPlayFavorite',
+        {'id': id},
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
     }
   }
 }
