@@ -242,4 +242,161 @@ class StereoCrossfadeAudioTest {
         destroyed.set(true)
         assertFalse(submitIfNotDestroyed(destroyed, exec) {})
     }
+
+    @Test
+    fun musicGenerationAdmissionSerializesCleanupBeforeRelease() {
+        val gate = PlaybackAdmission(1_500)
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val active = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+        val firstEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+
+        val tokenSlot = NativeCancelTokenSlot(
+            cancelFn = { p -> events.add("cancel:$p") },
+            freeFn = { p -> events.add("freeToken:$p") },
+        )
+        val streamSlot = ActiveStreamSlot(
+            freeFn = { p -> events.add("freeStream:$p") },
+        )
+
+        val musicThread = Thread {
+            gate.withPermit(enabled = true, cancelled = { false }) {
+                val c = active.incrementAndGet()
+                maxConcurrent.accumulateAndGet(c, ::maxOf)
+                events.add("music:enter")
+                try {
+                    tokenSlot.publish(101L)
+                    streamSlot.publish(202L)
+                    firstEntered.countDown()
+                    assertTrue(releaseFirst.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+                } finally {
+                    streamSlot.detachAndFree()
+                    tokenSlot.detachAndFree()
+                    events.add("music:cleanupDone")
+                    active.decrementAndGet()
+                }
+            }
+        }
+
+        val ttsThread = Thread {
+            gate.withPermit(enabled = true, cancelled = { false }) {
+                val c = active.incrementAndGet()
+                maxConcurrent.accumulateAndGet(c, ::maxOf)
+                events.add("tts:enter")
+                active.decrementAndGet()
+            }
+        }
+
+        musicThread.start()
+        assertTrue(firstEntered.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+        ttsThread.start()
+        Thread.sleep(30L)
+        releaseFirst.countDown()
+        musicThread.join(2_000L)
+        ttsThread.join(2_000L)
+
+        assertFalse(musicThread.isAlive)
+        assertFalse(ttsThread.isAlive)
+        assertEquals(1, maxConcurrent.get())
+        // Stream and token must be freed in order BEFORE music exits and BEFORE TTS enters.
+        assertEquals(
+            listOf("music:enter", "freeStream:202", "freeToken:101", "music:cleanupDone", "tts:enter"),
+            events,
+        )
+    }
+
+    @Test
+    fun musicGenerationCancelAndTimeoutSkipTokenAndStreamAllocation() {
+        val gate = PlaybackAdmission(60)
+        val cancelledDuringWait = java.util.concurrent.atomic.AtomicBoolean(false)
+        val waiterStarted = java.util.concurrent.CountDownLatch(1)
+        val timeoutFired = java.util.concurrent.atomic.AtomicBoolean(false)
+        val allocated = java.util.concurrent.atomic.AtomicInteger(0)
+
+        assertTrue(gate.enter { false })
+        try {
+            // Cancelled while waiting -> exits early, no onTimeout, no native token/stream allocation.
+            val t = Thread {
+                val res = gate.withPermit(
+                    enabled = true,
+                    cancelled = {
+                        waiterStarted.countDown()
+                        cancelledDuringWait.get()
+                    },
+                    onTimeout = { timeoutFired.set(true) },
+                ) {
+                    allocated.incrementAndGet()
+                }
+                assertNull(res)
+            }
+            t.start()
+            assertTrue(waiterStarted.await(2L, java.util.concurrent.TimeUnit.SECONDS))
+            cancelledDuringWait.set(true)
+            t.join(1_000L)
+            assertFalse(t.isAlive)
+            assertFalse(timeoutFired.get())
+            assertEquals(0, allocated.get())
+
+            // Uncancelled timeout -> invokes onTimeout (NPU_BUSY) with zero native allocation.
+            var lastError: String? = null
+            val res = gate.withPermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { lastError = "NPU_BUSY" },
+            ) {
+                allocated.incrementAndGet()
+            }
+            assertNull(res)
+            assertEquals("NPU_BUSY", lastError)
+            assertEquals(0, allocated.get())
+        } finally {
+            gate.leave()
+        }
+    }
+
+    @Test
+    fun musicGenerationSlotCleansUpTokenOnStreamOpenFailureAndException() {
+        val gate = PlaybackAdmission(500)
+        val events = mutableListOf<String>()
+        val tokenSlot = NativeCancelTokenSlot(
+            cancelFn = { p -> events.add("cancel:$p") },
+            freeFn = { p -> events.add("freeToken:$p") },
+        )
+        val streamSlot = ActiveStreamSlot(
+            freeFn = { p -> events.add("freeStream:$p") },
+        )
+
+        // Simulated openMusicStream failure returning 0L after token publish.
+        val openFailResult = gate.withPermit(enabled = true, cancelled = { false }) {
+            tokenSlot.publish(7L)
+            try {
+                null
+            } finally {
+                streamSlot.detachAndFree()
+                tokenSlot.detachAndFree()
+            }
+        }
+        assertNull(openFailResult)
+        assertEquals(listOf("freeToken:7"), events)
+
+        // Simulated exception while stream is active frees stream before token and releases permit.
+        events.clear()
+        val threw = runCatching {
+            gate.withPermit(enabled = true, cancelled = { false }) {
+                tokenSlot.publish(8L)
+                try {
+                    streamSlot.publish(18L)
+                    throw IllegalStateException("read exploded")
+                } finally {
+                    streamSlot.detachAndFree()
+                    tokenSlot.detachAndFree()
+                }
+            }
+        }.isFailure
+        assertTrue(threw)
+        assertEquals(listOf("freeStream:18", "freeToken:8"), events)
+        assertTrue(gate.enter { false })
+        gate.leave()
+    }
 }
