@@ -18,11 +18,7 @@ use std::time::Instant;
 
 use voice_contract::{
     CancelToken, ModelSource, ProsodyControlIntent, ProsodyRequest, ProsodyResolver,
-    SynthesisRequest, ThermalLevel, TtsError, VoiceInfo, AUDIO_BYTES_PER_SAMPLE,
-    AUDIO_SAMPLE_RATE,
-};
-use voice_hal::dsp::{
-    f32_to_pcm16_le_with_gain_limit, scale_pause_ms, SonicStreamScaler, StreamingSilenceTrimmer,
+    SynthesisRequest, ThermalLevel, TtsError, VoiceInfo, AUDIO_SAMPLE_RATE,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
 
@@ -42,7 +38,7 @@ use super::audio_vae::AudioVaeStage;
 use super::audio_vae_encoder::AudioVaeEncoder;
 use super::voice_cache::save_vcache;
 use super::{
-    prompt_cache_key, StreamingResampler, VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig,
+    prompt_cache_key, VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig,
     VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
 };
 use voice_runtime::accel::{
@@ -61,7 +57,8 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadConfig, ModelLoadRequest, NpuPolicy,
     ResidencyState, VocoderPrecision, INTER_SENTENCE_PAUSE_MS,
 };
-use crate::text_frontend::{split_with_ranges_budget, ChunkBudget};
+use crate::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
+use crate::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget};
 use crate::voice_store::{
     is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_builtin_anchor_wav, now_epoch_ms,
     sanitize_voice_display_name, save_builtin_anchor_wav_atomic, AnchorOrigin, AnchorTranscript,
@@ -994,62 +991,54 @@ impl VoxCpm15Pipeline {
                             audio_vae.hop_length,
                             Stage::AudioVae,
                         )?;
-                        let mut resample = StageTimer::new(Stage::Resample, "cpu");
-                        let mut sonic = StageTimer::new(Stage::Sonic, "cpu");
+                        struct StageObserver {
+                            resample: StageTimer,
+                            sonic: StageTimer,
+                        }
+                        impl BoundaryObserver for StageObserver {
+                            fn measure_resample<R>(&mut self, f: impl FnOnce() -> R) -> R {
+                                self.resample.measure(f)
+                            }
+                            fn measure_sonic<R>(&mut self, f: impl FnOnce() -> R) -> R {
+                                self.sonic.measure(f)
+                            }
+                        }
+
+                        let mut obs = StageObserver {
+                            resample: StageTimer::new(Stage::Resample, "cpu"),
+                            sonic: StageTimer::new(Stage::Sonic, "cpu"),
+                        };
                         let mut send = StageTimer::new(Stage::PcmSend, "cpu");
-                        let mut resampler =
-                            StreamingResampler::new(native_sr, output_hz);
-                        let mut trimmer = StreamingSilenceTrimmer::new(output_hz as usize);
-                        let mut scaler = SonicStreamScaler::new(output_hz as usize);
-                        let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
+                        let mut boundary =
+                            AudioBoundaryAssembler::new(native_sr, output_hz, speech_rate);
                         let mut active_gain_db = 0.0f32;
                         let mut emitted_first = false;
 
                         let mut batch_buf: Vec<f32> = Vec::new();
 
                         let mut first_send = true;
-                        let mut emit_pcm = |samples: &[f32], gain_db: f32| -> bool {
-                            if samples.is_empty() {
-                                return true;
+                        let mut emit_bytes = |bytes: Vec<u8>| -> Result<(), TtsError> {
+                            if bytes.is_empty() {
+                                return Ok(());
                             }
-                            let mut bytes =
-                                vec![0u8; samples.len() * AUDIO_BYTES_PER_SAMPLE];
-                            let n = f32_to_pcm16_le_with_gain_limit(samples, gain_db, &mut bytes);
-                            bytes.truncate(n);
                             if first_send {
                                 first_send = false;
-                                voc_trace.update(|s| s.first_emit_ms = Some(started.elapsed().as_secs_f64() * 1000.));
+                                voc_trace.update(|s| {
+                                    s.first_emit_ms = Some(started.elapsed().as_secs_f64() * 1000.)
+                                });
                             }
-                            send.measure(|| {
+                            if send.measure(|| {
                                 send_item_cancellable(
                                     &tx_voc,
                                     StreamItem::PcmBytes(bytes),
                                     &cancel_voc,
                                 )
-                            })
+                            }) {
+                                Ok(())
+                            } else {
+                                Err(TtsError::Cancelled)
+                            }
                         };
-
-                        let flush_tail =
-                            |resampler: &mut StreamingResampler,
-                             resample: &mut StageTimer,
-                             trimmer: &mut StreamingSilenceTrimmer,
-                             scaler: &mut SonicStreamScaler,
-                             sonic: &mut StageTimer,
-                             gain_db: f32,
-                             emit_pcm: &mut dyn FnMut(&[f32], f32) -> bool|
-                             -> bool {
-                                let tail = resample.measure(|| resampler.convert(&[], true));
-                                let mut trimmed_tail = trimmer.push(&tail);
-                                trimmed_tail.extend_from_slice(&trimmer.flush());
-                                let out_tail = if use_rate {
-                                    let mut s = sonic.measure(|| scaler.push(&trimmed_tail, speech_rate));
-                                    s.extend_from_slice(&sonic.measure(|| scaler.flush(speech_rate)));
-                                    s
-                                } else {
-                                    trimmed_tail
-                                };
-                                emit_pcm(&out_tail, gain_db)
-                            };
 
                         while let Ok(msg) = patch_rx.recv() {
                             if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
@@ -1116,45 +1105,24 @@ impl VoxCpm15Pipeline {
                                     voc_trace.update(|s| s.vae += ms);
                                     drop(phase);
                                     let pcm_native = decoded?;
-                                    let pcm = resample.measure(|| resampler.convert(&pcm_native, false));
-                                    let trimmed = trimmer.push(&pcm);
-                                    let scaled = if use_rate {
-                                        sonic.measure(|| scaler.push(&trimmed, speech_rate))
-                                    } else {
-                                        trimmed
-                                    };
-                                    if !emit_pcm(&scaled, active_gain_db) {
-                                        return Err(TtsError::Cancelled);
-                                    }
+                                    boundary.push_native(
+                                        &pcm_native,
+                                        active_gain_db,
+                                        &mut obs,
+                                        &mut emit_bytes,
+                                    )?;
                                     emitted_first = true;
                                 }
                             }
                             if let Some((pause_ms, scale_rate)) = break_pause {
-                                let clamped_ms = (pause_ms as usize).min(1500);
-                                let scaled_ms = scale_pause_ms(clamped_ms, scale_rate);
-                                let pause_samples = (output_hz as usize * scaled_ms) / 1000;
-                                let silence = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
-                                if !flush_tail(
-                                    &mut resampler,
-                                    &mut resample,
-                                    &mut trimmer,
-                                    &mut scaler,
-                                    &mut sonic,
+                                boundary.finish_chunk_with_pause_ms(
+                                    pause_ms,
+                                    scale_rate,
                                     active_gain_db,
-                                    &mut emit_pcm,
-                                ) || (!silence.is_empty()
-                                    && !send_item_cancellable(
-                                        &tx_voc,
-                                        StreamItem::PcmBytes(silence),
-                                        &cancel_voc,
-                                    ))
-                                {
-                                    return Err(TtsError::Cancelled);
-                                }
+                                    &mut obs,
+                                    &mut emit_bytes,
+                                )?;
                                 decoder.reset();
-                                resampler.reset();
-                                trimmer.reset();
-                                scaler.reset();
                                 active_gain_db = 0.0;
                             }
                             if let Some(g) = next_gain_db {
@@ -1162,15 +1130,13 @@ impl VoxCpm15Pipeline {
                             }
                         }
 
-                        let _ = flush_tail(
-                            &mut resampler,
-                            &mut resample,
-                            &mut trimmer,
-                            &mut scaler,
-                            &mut sonic,
+                        boundary.finish_chunk(
+                            BreakKind::End,
+                            speech_rate,
                             active_gain_db,
-                            &mut emit_pcm,
-                        );
+                            &mut obs,
+                            &mut emit_bytes,
+                        )?;
                         voc_trace.update(|s| s.total = Some(started.elapsed().as_secs_f64() * 1000.));
                         // Extra decode is confined to explicit public checks, after the last
                         // output. Never forward the anchor waveform to the PCM channel.

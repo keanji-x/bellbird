@@ -5,9 +5,12 @@ import 'voice_models.dart';
 class PassageTimeline {
   PassageTimeline(this.passage) : text = passage.fullText {
     var offset = 0;
-    for (final line in passage.lines) {
+    for (var i = 0; i < passage.lines.length; i++) {
       _starts.add(offset);
-      offset += line.length + 1;
+      offset += passage.lines[i].length;
+      if (i < passage.lines.length - 1) {
+        offset += passage.separatorAfter(i).length;
+      }
     }
   }
 

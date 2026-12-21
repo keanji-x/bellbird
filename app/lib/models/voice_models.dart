@@ -276,6 +276,7 @@ class SamplePassage {
     required this.id,
     required this.title,
     required this.lines,
+    this.lineSeparators,
     this.joinOpening = false,
     this.isCustom = false,
     this.languageCode = 'zh',
@@ -284,6 +285,9 @@ class SamplePassage {
   final String id;
   final String title;
   final List<String> lines;
+  /// Optional per-boundary separator after `lines[i]` (`0 <= i < lines.length - 1`).
+  /// When null, defaults to `'\n'` (with `joinOpening` turning boundary 0 into `'，'`).
+  final List<String>? lineSeparators;
   final bool joinOpening;
   final bool isCustom;
   final String languageCode;
@@ -291,54 +295,119 @@ class SamplePassage {
   bool get isEnglish => languageCode == 'en';
   bool get isSpanish => languageCode == 'es';
 
-  // A comma occupies one UTF-16 unit like the display newline, so line seeks
-  // stay aligned while the opening is synthesized as one continuous phrase.
-  String get fullText {
-    final text = lines.join('\n');
-    return joinOpening ? text.replaceFirst('\n', '，') : text;
+  String separatorAfter(int index) {
+    final seps = lineSeparators;
+    if (seps != null) return seps[index];
+    return (joinOpening && index == 0) ? '，' : '\n';
   }
 
-  /// Split user-edited free text cleanly into readable lyric lines.
+  // A comma occupies one UTF-16 unit like the display newline, so line seeks
+  // stay aligned while the opening is synthesized as one continuous phrase.
+  // Custom wrapped paragraphs use '' (or original whitespace) instead of fake '\n'.
+  String get fullText {
+    if (lines.isEmpty) return '';
+    final buf = StringBuffer(lines.first);
+    for (var i = 1; i < lines.length; i++) {
+      buf.write(separatorAfter(i - 1));
+      buf.write(lines[i]);
+    }
+    return buf.toString();
+  }
+
+  /// Split user-edited free text cleanly into readable lyric lines without
+  /// injecting synthetic `\n` breaks into [fullText].
   factory SamplePassage.custom(String rawText, {String title = '自定义试听'}) {
     final cleaned = rawText.trim();
     if (cleaned.isEmpty) {
       return curatedPassages.first;
     }
 
-    final rawLines = cleaned
-        .split(RegExp(r'\r?\n'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
+    final splitLines = cleaned.split(RegExp(r'\r?\n'));
+    final rawLines = <String>[];
+    final rawLineSeps = <String>[];
+    var sawBlankLine = false;
+    for (final raw in splitLines) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) {
+        if (rawLines.isNotEmpty) {
+          sawBlankLine = true;
+        }
+        continue;
+      }
+      if (rawLines.isNotEmpty) {
+        rawLineSeps.add(sawBlankLine ? '\n\n' : '\n');
+      }
+      rawLines.add(trimmed);
+      sawBlankLine = false;
+    }
 
     final expanded = <String>[];
-    for (final line in rawLines) {
+    final separators = <String>[];
+    void appendLine(String text, {required String sepBefore}) {
+      if (expanded.isNotEmpty) {
+        separators.add(sepBefore);
+      }
+      expanded.add(text);
+    }
+
+    final clausePattern = RegExp(r'[^，。！？；,.!?;]+[，。！？；,.!?;]*|[，。！？；,.!?;]+');
+    for (var lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+      final line = rawLines[lineIdx];
+      final lineSep = lineIdx == 0 ? '\n' : rawLineSeps[lineIdx - 1];
       if (line.length <= 18) {
-        expanded.add(line);
-      } else {
-        // Split gently at Chinese/English punctuation for clean vertical reading cadence
-        final parts = line.split(RegExp(r'(?<=[，。！？；,.!?;])'));
-        var buf = StringBuffer();
-        for (final part in parts) {
-          final p = part.trim();
-          if (p.isEmpty) continue;
-          if (buf.length + p.length > 18 && buf.isNotEmpty) {
-            expanded.add(buf.toString());
-            buf = StringBuffer(p);
-          } else {
-            buf.write(p);
+        appendLine(line, sepBefore: lineSep);
+        continue;
+      }
+
+      // Wrap gently at Chinese/English punctuation for clean vertical reading cadence
+      // while preserving the original gap ('' or ' ') between wrapped display lines.
+      final matches = clausePattern.allMatches(line).toList();
+      var buf = StringBuffer();
+      var pendingWrapSep = '';
+      var firstInRawLine = true;
+      for (final m in matches) {
+        final rawSlice = m.group(0)!;
+        final leadWsLen = rawSlice.length - rawSlice.trimLeft().length;
+        final p = rawSlice.trim();
+        if (p.isEmpty) continue;
+        final gapBefore = leadWsLen > 0 ? ' ' : '';
+
+        if (buf.isNotEmpty && buf.length + gapBefore.length + p.length > 18) {
+          appendLine(
+            buf.toString(),
+            sepBefore: firstInRawLine ? lineSep : pendingWrapSep,
+          );
+          firstInRawLine = false;
+          pendingWrapSep = gapBefore;
+          buf = StringBuffer(p);
+        } else {
+          if (buf.isNotEmpty && gapBefore.isNotEmpty) {
+            buf.write(gapBefore);
           }
-        }
-        if (buf.isNotEmpty) {
-          expanded.add(buf.toString());
+          buf.write(p);
         }
       }
+      final tail = buf.toString();
+      if (tail.isNotEmpty) {
+        appendLine(tail, sepBefore: firstInRawLine ? lineSep : pendingWrapSep);
+      }
+    }
+
+    if (expanded.isEmpty) {
+      return SamplePassage(
+        id: 'custom_text',
+        title: title,
+        lines: [cleaned],
+        lineSeparators: const [],
+        isCustom: true,
+      );
     }
 
     return SamplePassage(
       id: 'custom_text',
       title: title,
-      lines: expanded.isEmpty ? [cleaned] : expanded,
+      lines: expanded,
+      lineSeparators: separators,
       isCustom: true,
     );
   }

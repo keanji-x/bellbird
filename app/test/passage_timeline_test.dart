@@ -41,4 +41,72 @@ void main() {
     expect(single.seekAtSlider(0.75), 0.75);
     expect(single.sliderAt(0, 0.75), 0.75);
   });
+
+  test('Wrapped custom Chinese paragraph emits zero fake newlines and keeps seeks exact', () {
+    const raw = '清晨的薄雾还未散去，街角很安静。风从巷口吹过。灯笼轻轻晃动。';
+    final wrapped = SamplePassage.custom(raw);
+    expect(wrapped.lines.length, greaterThan(1));
+    expect(wrapped.fullText, raw);
+    expect(wrapped.fullText.contains('\n'), isFalse);
+
+    final tl = PassageTimeline(wrapped);
+    for (var i = 0; i < wrapped.lines.length; i++) {
+      final p = tl.startOf(i);
+      final offset = (tl.text.length * p).floor();
+      expect(tl.text.substring(offset), startsWith(wrapped.lines[i]));
+      expect(tl.lineAt(p), i);
+    }
+  });
+
+  test('Wrapped custom English paragraph preserves spaces without fake newlines', () {
+    const raw =
+        'Across the quiet harbor at dawn, the first morning light touched the sails.';
+    final wrapped = SamplePassage.custom(raw);
+    expect(wrapped.lines.length, greaterThan(1));
+    expect(wrapped.fullText, raw);
+    expect(wrapped.fullText.contains('\n'), isFalse);
+
+    final tl = PassageTimeline(wrapped);
+    for (var i = 0; i < wrapped.lines.length; i++) {
+      final p = tl.startOf(i);
+      final offset = (tl.text.length * p).floor();
+      expect(tl.text.substring(offset), startsWith(wrapped.lines[i]));
+      expect(tl.lineAt(p), i);
+    }
+  });
+
+  test('Mixed real newlines and wrapped paragraphs preserve exact boundaries', () {
+    const raw = '清晨的薄雾还未散去，街角很安静。风从巷口吹过。灯笼轻轻晃动。\n下一段开始了。';
+    final wrapped = SamplePassage.custom(raw);
+    expect(wrapped.fullText, raw);
+    expect('\n'.allMatches(wrapped.fullText).length, 1);
+
+    final tl = PassageTimeline(wrapped);
+    for (var i = 0; i < wrapped.lines.length; i++) {
+      final p = tl.startOf(i);
+      final offset = (tl.text.length * p).floor();
+      expect(tl.text.substring(offset), startsWith(wrapped.lines[i]));
+      expect(tl.lineAt(p), i);
+    }
+  });
+
+  test('Blank-line paragraph breaks stay preserved as double newlines with exact seeks', () {
+    final para = SamplePassage.custom('甲\n\n乙');
+    expect(para.fullText, '甲\n\n乙');
+    expect(para.lines, ['甲', '乙']);
+    final tl = PassageTimeline(para);
+    for (var i = 0; i < para.lines.length; i++) {
+      final p = tl.startOf(i);
+      final offset = (tl.text.length * p).floor();
+      expect(tl.text.substring(offset), startsWith(para.lines[i]));
+      expect(tl.lineAt(p), i);
+    }
+
+    final wsBlank = SamplePassage.custom('第一段\n   \n\n第二段');
+    expect(wsBlank.fullText, '第一段\n\n第二段');
+    final wsTl = PassageTimeline(wsBlank);
+    final secondOffset = (wsTl.text.length * wsTl.startOf(1)).floor();
+    expect(wsTl.text.substring(secondOffset), startsWith('第二段'));
+    expect(wsTl.lineAt(wsTl.startOf(1)), 1);
+  });
 }
