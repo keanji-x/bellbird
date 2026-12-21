@@ -1031,4 +1031,22 @@ class StereoCrossfadeAudioTest {
         assertTrue(prebuffer("natural_eof_retry"))
         assertEquals(1, npuCalls)
     }
+
+    @Test
+    fun parseEstimatedDurationMsMatchesStrictJsonRulesAndClamps() {
+        // String numeric value & clamping bounds [1_000, 600_000].
+        assertEquals(15_000L, parseEstimatedDurationMs("""{"duration_secs":"15.0"}"""))
+        assertEquals(1_000L, parseEstimatedDurationMs("""{"duration_secs":0.2}"""))
+        assertEquals(600_000L, parseEstimatedDurationMs("""{"duration_secs":999.0}"""))
+        // Duplicate key keeps last value (matches allowDuplicateKeys = true).
+        assertEquals(20_000L, parseEstimatedDurationMs("""{"duration_secs":5,"duration_secs":20}"""))
+        // Non-positive, non-numeric, or malformed JSON returns 0L.
+        assertEquals(0L, parseEstimatedDurationMs("""{"duration_secs":0}"""))
+        assertEquals(0L, parseEstimatedDurationMs("""{"duration_secs":-5}"""))
+        assertEquals(0L, parseEstimatedDurationMs("""{"duration_secs":"abc"}"""))
+        assertEquals(0L, parseEstimatedDurationMs("""{"duration_secs":[]}"""))
+        assertEquals(0L, parseEstimatedDurationMs("""{"duration_secs":null}"""))
+        // Large integer overflows to Double cleanly and clamps to max 600_000 ms.
+        assertEquals(600_000L, parseEstimatedDurationMs("""{"duration_secs":99999999999999999999999}"""))
+    }
 }
