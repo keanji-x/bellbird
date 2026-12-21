@@ -421,6 +421,8 @@ mod tests {
         draft_first_vals: Vec<Vec<f32>>,
         write_lens: Vec<usize>,
         head_lens: Vec<usize>,
+        head_first_vals: Vec<(usize, f32)>,
+        first_gdn_override: Option<(usize, [f32; 4])>, // (pos, [conv0, conv1, conv2, state0])
     }
 
     struct MockSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, state: Arc<Mutex<TraceState>> }
@@ -430,16 +432,29 @@ mod tests {
         fn info(&self) -> &AccelInfo { &self.info }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
         fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            use crate::dspark::{DSPARK_BLOCK_SIZE as B, DSPARK_CONV_KERN_TAPS as CT, DSPARK_CONV_WIDTH as CW, DSPARK_GDN_HEADS as GH};
+            const CE: usize = CT * CW;
+            const PE: usize = B * CW;
+            const KU: usize = GH * B * DSPARK_GDN_HEAD_DIM;
+            const DE: usize = GH * B;
             let mut st = self.state.lock().unwrap();
-            let has_gdn_in = ins.iter().any(|i| i.name.to_str() == Ok("gdn_in"));
+            let gdn_in = ins.iter().find(|i| i.name.to_str() == Ok("gdn_in"));
             let has_tap = outs.iter().any(|o| o.name.to_str() == Ok("tap_out"));
-            st.calls.push((self.id.clone(), params.seq_pos, ins[0].data.len(), has_gdn_in, has_tap));
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            st.calls.push((self.id.clone(), params.seq_pos, ins[0].data.len(), gdn_in.is_some(), has_tap));
+            if self.id == "music0" && st.first_gdn_override.is_none() {
+                if let Some(g) = gdn_in {
+                    st.first_gdn_override = Some((pos, [g.data[0], g.data[CW], g.data[2 * CW], g.data[CE]]));
+                }
+            }
             if self.id == "write" {
                 st.write_lens.push(ins[0].data.len() / LM_WIDTH);
             } else if self.id == "head_raw" {
-                st.head_lens.push(ins[0].data.len() / LM_WIDTH);
+                let rows = ins[0].data.len() / LM_WIDTH;
+                st.head_lens.push(rows);
+                st.head_first_vals.push((rows, ins[0].data[0]));
             } else if self.id == "dspark_draft" && outs.is_empty() {
-                st.appended.push(((params.seq_pos & 0x00FF_FFFF) as usize, ins[0].data.to_vec()));
+                st.appended.push((pos, ins[0].data.to_vec()));
                 return Ok(());
             } else if self.id == "dspark_draft" {
                 st.draft_first_vals.push(ins[0].data.as_chunks::<LM_WIDTH>().0.iter().map(|r| r[0]).collect());
@@ -452,8 +467,24 @@ mod tests {
                         o.data.fill(tag);
                     }
                     "hidden_out" if self.id == "music3" => {
-                        let slot = params.seq_pos >> 24;
-                        o.data.fill(30.0 + slot as f32);
+                        o.data.fill(30.0 + (params.seq_pos >> 24) as f32);
+                    }
+                    "hidden_out" if self.id == "music5" => {
+                        o.data.fill(4.0); // Target LM outputs 4.0 -> CPU rms_norm turns this into 1.0
+                    }
+                    "hidden_out" if self.id == "dspark_draft" => {
+                        o.data.fill(7.0); // Drafter already normed -> head_raw must see raw 7.0
+                    }
+                    "gdn_out" if self.id == "music0" && pos == 0 => {
+                        for r in 0..CT { o.data[r * CW] = 100.0 + r as f32; }
+                        o.data[CE] = 2.0;
+                    }
+                    "gdn_trace" if self.id == "music0" => {
+                        for t in 0..B { o.data[t * CW] = 1.0 + t as f32; }
+                        let (ko, uo, doff, wo) = (PE, PE + KU, PE + 2 * KU, PE + 2 * KU + DE);
+                        o.data[ko] = 1.0;
+                        o.data[uo] = 0.25;
+                        for p in 0..B { o.data[doff + p] = 0.5; o.data[wo + p * B] = 1.0; }
                     }
                     "y" if self.id == "head_raw" => {
                         let rows = o.data.len() / LM_VOCAB;
@@ -501,11 +532,13 @@ mod tests {
 
     #[test]
     fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw() {
-        for (depth, prefix_len, write_has_v8, expected_tap2) in [
-            (1usize, 11usize, false, 30.0f32), // depth=1, non-mult-of-8 prefix, write n=1 fallback
-            (2usize, 11usize, true, 31.0f32),  // depth=2, non-mult-of-8 prefix, write.v8 n=8
+        for (depth, prefix_len, write_has_v8, expected_tap2, exp_override) in [
+            (1usize, 11usize, false, 30.0f32, Some([1.0, 2.0, 3.0, 1.25])),   // depth=1, keep=3, prev_state=2.0 -> 2*0.5+0.25
+            (2usize, 10usize, true, 31.0f32, Some([102.0, 1.0, 2.0, 1.25])),  // depth=2, keep=2 -> conv[0] pulls prev_conv[2]=102
+            (1usize, 8usize, true, 30.0f32, None),                             // exact multiple of 8 -> no initial override
+            (1usize, 3usize, true, 30.0f32, Some([1.0, 2.0, 3.0, 0.25])),     // prefix < 8 -> rollback from zero state
         ] {
-            let tmp = crate::TempTestDir::new(&format!("dsf_d{depth}"));
+            let tmp = crate::TempTestDir::new(&format!("dsf_d{depth}_p{prefix_len}"));
             let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x33; 16]);
             let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
             let cfg = AceConfig {
@@ -535,23 +568,26 @@ mod tests {
             ).unwrap();
             assert_eq!(res.tokens, vec![2; 9]);
             let st = state.lock().unwrap();
-            // First 11 prefix rows appended via append_kv_pair_rows with exact tap order [10, 20, 30|31, 40, 50].
-            assert_eq!(st.appended[0].0, 0);
-            assert_eq!(st.appended[10].0, 10);
+            assert_eq!((st.appended[0].0, st.appended[prefix_len - 1].0), (0, prefix_len - 1));
             for (pos, row) in &st.appended[..prefix_len] {
                 for (slot, exp_v) in [(0, 10.0), (1, 20.0), (2, expected_tap2), (3, 40.0), (4, 50.0)] {
-                    assert_eq!(row[slot * LM_WIDTH], exp_v, "d={depth} pos={pos} slot={slot}");
+                    assert_eq!(row[slot * LM_WIDTH], exp_v, "d={depth} p={prefix_len} pos={pos} slot={slot}");
                 }
             }
-            // Non-multiple-of-8 prefix sets gdn_override=true on the very first verify round (pos=11).
             let first_verify = st.calls.iter().find(|c| c.0 == "music0" && (c.1 & 0x00FF_FFFF) == prefix_len as u32).unwrap();
-            assert!(first_verify.3, "expected gdn_in override on verify round 0 after partial prefix");
-            // Draft block used raw anchor_emb (4.25 for token 2) + mask_emb (0.0 for token 0).
+            assert_eq!(first_verify.3, exp_override.is_some(), "d={depth} p={prefix_len}");
+            if let Some(exp_vals) = exp_override {
+                assert_eq!(st.first_gdn_override, Some((prefix_len, exp_vals)), "d={depth} p={prefix_len}");
+            } else {
+                assert!(st.first_gdn_override.is_none());
+            }
             assert_eq!(st.draft_first_vals[0], vec![4.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            // write dispatch matches .v8 availability.
             if write_has_v8 { assert!(st.write_lens.iter().all(|&l| l == 8)); } else { assert!(st.write_lens.iter().all(|&l| l == 1)); }
-            // head_raw served both n=1 (initial token) and n=8 (draft/verify).
-            assert!(st.head_lens.contains(&1) && st.head_lens.contains(&8));
+            // head_raw sequence: [0] initial target n=1 (normed 4.0 -> 1.0), [1] draft n=8 (raw 7.0), [2] verify n=8 (normed 4.0 -> 1.0).
+            assert_eq!(st.head_lens, vec![1, 8, 8]);
+            assert!((st.head_first_vals[0].1 - 1.0).abs() < 1e-4);
+            assert!((st.head_first_vals[1].1 - 7.0).abs() < 1e-5);
+            assert!((st.head_first_vals[2].1 - 1.0).abs() < 1e-4);
         }
     }
 }

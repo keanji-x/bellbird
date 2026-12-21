@@ -362,7 +362,12 @@ def build_ace_qtts(
         TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob),
     ]
     if dspark_markov_blob is not None:
-        validate_dspark_markov_blob(dspark_markov_blob)
+        markov_vocab, _ = validate_dspark_markov_blob(dspark_markov_blob)
+        expected_vocab = int(lm_music_emb.shape[0])
+        if markov_vocab != expected_vocab:
+            raise ValueError(
+                f"ace.dspark.markov_blob vocab ({markov_vocab}) != lm_music_emb rows ({expected_vocab})"
+            )
         blobs.append(
             TensorBlob(
                 "ace.dspark.markov_blob",
@@ -457,7 +462,11 @@ def pack_ace_gguf_to_qtts(
     blobs.append(TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob))
     if dspark_markov_path is not None:
         markov_blob = dspark_markov_path.read_bytes()
-        validate_dspark_markov_blob(markov_blob)
+        markov_vocab, _ = validate_dspark_markov_blob(markov_blob)
+        if markov_vocab != LM_MUSIC_COUNT:
+            raise ValueError(
+                f"ace.dspark.markov_blob vocab ({markov_vocab}) != LM_MUSIC_COUNT ({LM_MUSIC_COUNT})"
+            )
         blobs.append(
             TensorBlob(
                 "ace.dspark.markov_blob",

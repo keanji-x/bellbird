@@ -249,7 +249,7 @@ impl AceMusicPipeline {
         // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
         // Select short_dit shard group when sequence and optional reference fit within short window.
         let use_short_dit = cfg.short_dit.as_ref().is_some_and(|sd| {
-            if music_tokens.len() > sd.frames {
+            if sd.frames < 4 || music_tokens.len() > sd.frames {
                 return false;
             }
             if req.initial_reference_latents.is_none() {
@@ -1011,16 +1011,58 @@ mod tests {
         // cfg.dspark.is_some() without ace.dspark.markov_blob fails fast before loading LM shards.
         let ds_cfg = AceConfig {
             dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-            ..cfg
+            ..cfg.clone()
         };
         opened.lock().unwrap().clear();
         let ds_pipe = AceMusicPipeline::with_backend_and_decoder(
-            assets, tmp.0.clone(), ds_cfg,
+            assets.clone(), tmp.0.clone(), ds_cfg,
             Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
             Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
         );
         let err = ds_pipe.generate_song(&mk_req(2.0), &CancelToken::new(), &mut |_| {}).unwrap_err();
         assert!(err.to_string().contains("markov_blob"), "got: {err}");
         assert!(!opened.lock().unwrap().iter().any(|s| s == "music0"));
+
+        // Short-window with non-empty initial_reference_latents selects *_s56 and emits exact trimmed PCM.
+        let ref_20 = vec![0.02f32; 20 * LATENT_DIM];
+        let mut ref_req = mk_req(2.0); // 50 tokens <= sd_frames (56), ref_20 <= 50/2=25 (> redo=16)
+        ref_req.initial_reference_latents = Some(ref_20);
+        opened.lock().unwrap().clear();
+        let ref_song = pipe.generate_song(&ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(opened.lock().unwrap().iter().any(|s| s == &format!("dit0_s{sd_frames}")));
+        assert!(!opened.lock().unwrap().iter().any(|s| s == "dit0"));
+        assert_eq!(ref_song.frames, 50);
+        assert_eq!(ref_song.pcm_stereo.len(), (50 - 20) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+
+        // prefix_len + 8 > capacity (with valid Markov blob) falls back cleanly to standard stateful LM ("head").
+        let fb_dir = tmp.0.join("fb");
+        std::fs::create_dir_all(&fb_dir).unwrap();
+        let fb_frames = 16usize;
+        let probe_prompt = SongPrompt { caption: "hi".into(), lyrics: "".into(), duration_secs: 0.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+        let probe = prepare_song(&probe_prompt, assets.tokenizer(), assets.special_tokens(), &cfg, fb_frames).unwrap();
+        let tight_cap = probe.lm_prefix_ids.len() + probe.target_frames; // fits target_frames (5), fails prefix + 8
+        assert!(tight_cap > fb_frames && probe.lm_prefix_ids.len() + DSPARK_BLOCK_SIZE > tight_cap);
+        let mk_bytes = [crate::dspark::MARKOV_MAGIC.as_slice(), &4u32.to_le_bytes(), &2u32.to_le_bytes(), &[0u8; 32]].concat();
+        let fb_assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(&fb_dir.join("fb.qtts"), tight_cap, fb_frames, pmax, lmax, budget, fp, Some(&mk_bytes)));
+        let fb_cfg = AceConfig {
+            capacity: tight_cap,
+            frames: fb_frames,
+            dit_seq: budget + 2 + fb_frames,
+            tokens: fb_frames,
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+            ..cfg
+        };
+        write_audits(&fb_dir, &fb_cfg);
+        opened.lock().unwrap().clear();
+        let fb_pipe = AceMusicPipeline::with_backend_and_decoder(
+            fb_assets, fb_dir, fb_cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None }, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(fb_song.frames, probe.target_frames);
+        let fb_opened = opened.lock().unwrap();
+        assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
     }
 }

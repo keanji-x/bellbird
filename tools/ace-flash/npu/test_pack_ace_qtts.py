@@ -110,7 +110,7 @@ def test_build_ace_qtts_optional_dspark_markov_tensor(tmp_path: Path):
     assert "ace.decoder.vk_blob" in rb_v1.tensors
     assert "ace.dspark.markov_blob" not in rb_v1.tensors
 
-    markov = _make_markov_blob(4, 2, -0.5)
+    markov = _make_markov_blob(2, 2, -0.5)
     qtts_v2 = _build_minimal(tmp_path, "v2.qtts", markov)
     rb_v2 = inspect_qtts_container(qtts_v2)
     assert "ace.dspark.markov_blob" in rb_v2.tensors
@@ -123,3 +123,6 @@ def test_build_ace_qtts_optional_dspark_markov_tensor(tmp_path: Path):
 
     with pytest.raises(ValueError):
         _build_minimal(tmp_path, "bad.qtts", markov[:-2])
+    # Well-formed ACMK0001 blob whose vocab (4) mismatches lm_music_emb.shape[0] (2).
+    with pytest.raises(ValueError, match="vocab"):
+        _build_minimal(tmp_path, "bad_vocab.qtts", _make_markov_blob(4, 2, 0.25))

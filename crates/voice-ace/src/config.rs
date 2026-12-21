@@ -75,8 +75,8 @@ pub struct ShortDitMeta {
 
 impl ShortDitMeta {
     pub fn validate(&self, cfg: &AceConfig) -> Result<(), TtsError> {
-        if self.frames == 0 || self.frames > cfg.frames {
-            return Err(invalid(format!("short_dit.frames={} out of range 1..={}", self.frames, cfg.frames)));
+        if self.frames < 4 || self.frames > cfg.frames {
+            return Err(invalid(format!("short_dit.frames={} out of range 4..={}", self.frames, cfg.frames)));
         }
         let expected = if cfg.varlen {
             cfg.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
@@ -544,9 +544,12 @@ mod tests {
         ] {
             assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
         }
-        // Fixed (non-varlen) short_dit requires exact 2 + prompt_len + lyrics_len + frames.
+        // Fixed (non-varlen) short_dit requires exact 2 + prompt_len + lyrics_len + frames and frames >= 4.
         let fixed_ok = r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"dit_seq":160}}"#;
         assert!(AceConfig::from_manifest_json(fixed_ok).is_ok());
         assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"dit_seq\":160", "\"dit_seq\":159")).is_err());
+        assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":4,\"dit_seq\":36")).is_ok());
+        assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":3,\"dit_seq\":35")).is_err());
+        assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":2,\"dit_seq\":34")).is_err());
     }
 }
