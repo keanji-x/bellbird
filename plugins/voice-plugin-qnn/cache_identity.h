@@ -11,6 +11,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1 << 6)
+#endif
+#define VOICE_QNN_ARM64_SHA2_SUPPORT 1
+#else
+#define VOICE_QNN_ARM64_SHA2_SUPPORT 0
+#endif
 
 #include <algorithm>
 #include <array>
@@ -99,13 +110,14 @@ public:
             buf_len_ += take;
             off += take;
             if (buf_len_ == 64) {
-                compress(buf_);
+                compress_blocks(buf_, 1);
                 buf_len_ = 0;
             }
         }
-        while (off + 64 <= len) {
-            compress(data + off);
-            off += 64;
+        const size_t full_blocks = (len - off) / 64;
+        if (full_blocks > 0) {
+            compress_blocks(data + off, full_blocks);
+            off += full_blocks * 64;
         }
         if (off < len) {
             buf_len_ = len - off;
@@ -207,17 +219,80 @@ public:
 private:
     static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
 
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+
+#if VOICE_QNN_ARM64_SHA2_SUPPORT
+    static bool arm64_has_sha2() {
+        static const bool supported = (::getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+        return supported;
+    }
+
+    __attribute__((target("crypto")))
+    void compress_blocks_arm64_sha2(const uint8_t* data, size_t nblocks) {
+        uint32x4_t state0 = vld1q_u32(&state_[0]);
+        uint32x4_t state1 = vld1q_u32(&state_[4]);
+        for (size_t blk = 0; blk < nblocks; ++blk, data += 64) {
+            uint32x4_t abcd = state0;
+            uint32x4_t efgh = state1;
+            uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 0)));
+            uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));
+            uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));
+            uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));
+            uint32x4_t t, prev;
+#define VOICE_SHA256_ROUND4(m, r)                     \
+    do {                                              \
+        t = vaddq_u32((m), vld1q_u32(&kK[(r)]));      \
+        prev = abcd;                                  \
+        abcd = vsha256hq_u32(abcd, efgh, t);          \
+        efgh = vsha256h2q_u32(efgh, prev, t);         \
+    } while (0)
+            VOICE_SHA256_ROUND4(m0, 0);  m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            VOICE_SHA256_ROUND4(m1, 4);  m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            VOICE_SHA256_ROUND4(m2, 8);  m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            VOICE_SHA256_ROUND4(m3, 12); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            VOICE_SHA256_ROUND4(m0, 16); m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            VOICE_SHA256_ROUND4(m1, 20); m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            VOICE_SHA256_ROUND4(m2, 24); m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            VOICE_SHA256_ROUND4(m3, 28); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            VOICE_SHA256_ROUND4(m0, 32); m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+            VOICE_SHA256_ROUND4(m1, 36); m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+            VOICE_SHA256_ROUND4(m2, 40); m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+            VOICE_SHA256_ROUND4(m3, 44); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+            VOICE_SHA256_ROUND4(m0, 48);
+            VOICE_SHA256_ROUND4(m1, 52);
+            VOICE_SHA256_ROUND4(m2, 56);
+            VOICE_SHA256_ROUND4(m3, 60);
+#undef VOICE_SHA256_ROUND4
+            state0 = vaddq_u32(state0, abcd);
+            state1 = vaddq_u32(state1, efgh);
+        }
+        vst1q_u32(&state_[0], state0);
+        vst1q_u32(&state_[4], state1);
+    }
+#endif
+
+    void compress_blocks(const uint8_t* data, size_t nblocks) {
+#if VOICE_QNN_ARM64_SHA2_SUPPORT
+        if (arm64_has_sha2()) {
+            compress_blocks_arm64_sha2(data, nblocks);
+            return;
+        }
+#endif
+        for (size_t i = 0; i < nblocks; ++i) {
+            compress(data + i * 64);
+        }
+    }
+
     void compress(const uint8_t block[64]) {
-        static constexpr uint32_t kK[64] = {
-            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-        };
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
             w[i] = (static_cast<uint32_t>(block[4 * i]) << 24) |

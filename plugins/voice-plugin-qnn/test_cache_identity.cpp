@@ -911,6 +911,295 @@ int main() {
                 assert(!voice_qnn::infer_kv_spec(ins, outs, 1u, 64u, 4096u, &kv_bad, &err));
             }
         }
+
+        // RecurrentStateful reflection & sibling compatibility
+        {
+            auto td16 = [](const char* name, std::vector<int64_t> shape) {
+                voice_qnn::TensorDesc d;
+                d.name = name;
+                d.is_tensor = true;
+                d.is_float32 = false;
+                d.is_float16 = true;
+                d.shape = std::move(shape);
+                return d;
+            };
+            auto make_rec = [&](int64_t n, int64_t cap) {
+                std::vector<voice_qnn::TensorDesc> ins = {
+                    td("hidden_in", {n, 2048}),
+                    td("ctrl_in", {n, 512}),
+                    td16("gdn_in", {6576, 128}),
+                    td16("k_in", {2, cap, 256}),
+                    td16("v_in", {2, cap, 256}),
+                };
+                std::vector<voice_qnn::TensorDesc> outs = {
+                    td("hidden_out", {n, 2048}),
+                    td16("gdn_out", {6576, 128}),
+                    td16("k_new", {2, n, 256}),
+                    td16("v_new", {2, n, 256}),
+                };
+                return std::make_pair(std::move(ins), std::move(outs));
+            };
+            auto [in1, out1] = make_rec(1, 328);
+            auto [in16, out16] = make_rec(16, 328);
+            assert(voice_qnn::classify_exec_mode(in1) == voice_qnn::ExecMode::RecurrentStateful);
+            voice_qnn::RecurrentSpec s1{}, s16{}, s_bad{};
+            std::string rerr;
+            assert(voice_qnn::infer_recurrent_spec(in1, out1, &s1, &rerr));
+            assert(voice_qnn::infer_recurrent_spec(in16, out16, &s16, &rerr));
+            assert(s1.seq_len == 1u && s1.max_seq == 328u && s1.gdn_rows == 6576u);
+            assert(voice_qnn::recurrent_sibling_compatible(s1, s16));
+            // Sibling must have seq_len > 1 and matching state dimensions.
+            assert(!voice_qnn::recurrent_sibling_compatible(s1, s1));
+            {
+                auto s_same = s16;
+                s_same.seq_len = s1.seq_len;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_same));
+                auto s_h = s16; s_h.hidden_dim += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_h));
+                auto s_c = s16; s_c.ctrl_dim += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_c));
+                auto s_gr = s16; s_gr.gdn_rows += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_gr));
+                auto s_gc = s16; s_gc.gdn_cols += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_gc));
+                auto s_kv = s16; s_kv.kv_heads += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_kv));
+                auto s_ms = s16; s_ms.max_seq += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_ms));
+                auto s_hd = s16; s_hd.head_dim += 1u;
+                assert(!voice_qnn::recurrent_sibling_compatible(s1, s_hd));
+            }
+            // Wrong dtype on gdn_in must fail
+            {
+                auto bad = in1;
+                bad[2].is_float16 = false;
+                bad[2].is_float32 = true;
+                assert(!voice_qnn::infer_recurrent_spec(bad, out1, &s_bad, &rerr));
+            }
+            // Missing required tensor name, wrong count, non-tensor, or shape mismatch must fail
+            {
+                auto bad_in = in1;
+                bad_in[0].name = "wrong_name";
+                assert(!voice_qnn::infer_recurrent_spec(bad_in, out1, &s_bad, &rerr));
+                auto extra_in = in1;
+                extra_in.push_back(td("extra", {1, 1}));
+                assert(!voice_qnn::infer_recurrent_spec(extra_in, out1, &s_bad, &rerr));
+                auto bad_nt = in1;
+                bad_nt[1].is_tensor = false;
+                assert(!voice_qnn::infer_recurrent_spec(bad_nt, out1, &s_bad, &rerr));
+                auto bad_sh = out1;
+                bad_sh[2].shape = {2, 2, 256};
+                assert(!voice_qnn::infer_recurrent_spec(in1, bad_sh, &s_bad, &rerr));
+                auto bad_cap = make_rec(1, static_cast<int64_t>(voice_qnn::kRecurrentSeqPosMask) + 1);
+                assert(!voice_qnn::infer_recurrent_spec(bad_cap.first, bad_cap.second, &s_bad, &rerr));
+                auto partial_in = std::vector<voice_qnn::TensorDesc>{in1[0], in1[1], in1[2]};
+                assert(voice_qnn::classify_exec_mode(partial_in) == voice_qnn::ExecMode::Stateless);
+                // All-FP32 or non-tensor inputs sharing recurrent names must stay Stateless.
+                auto fp32_named = std::vector<voice_qnn::TensorDesc>{
+                    td("gdn_in", {4, 4}), td("k_in", {1, 4, 4}), td("v_in", {1, 4, 4})};
+                assert(voice_qnn::classify_exec_mode(fp32_named) == voice_qnn::ExecMode::Stateless);
+                auto non_tensor_fp16 = std::vector<voice_qnn::TensorDesc>{
+                    td16("gdn_in", {4, 4}), td16("k_in", {1, 4, 4}), td16("v_in", {1, 4, 4})};
+                non_tensor_fp16[0].is_tensor = false;
+                assert(voice_qnn::classify_exec_mode(non_tensor_fp16) == voice_qnn::ExecMode::Stateless);
+            }
+            // seq_pos slot-packing helpers & strict contiguity contract
+            {
+                uint32_t packed = 0xDEADBEEFu;
+                assert(voice_qnn::pack_recurrent_seq_pos(0u, 0u, &packed));
+                assert(voice_qnn::recurrent_slot_id(packed) == 0u);
+                assert(voice_qnn::recurrent_seq_pos(packed) == 0u);
+                assert(voice_qnn::pack_recurrent_seq_pos(3u, 127u, &packed));
+                assert(voice_qnn::recurrent_slot_id(packed) == 3u);
+                assert(voice_qnn::recurrent_seq_pos(packed) == 127u);
+                assert(voice_qnn::pack_recurrent_seq_pos(
+                    static_cast<uint32_t>(voice_qnn::kRecurrentMaxSlots - 1u),
+                    voice_qnn::kRecurrentSeqPosMask,
+                    &packed));
+                assert(voice_qnn::recurrent_slot_id(packed) == voice_qnn::kRecurrentMaxSlots - 1u);
+                assert(voice_qnn::recurrent_seq_pos(packed) == voice_qnn::kRecurrentSeqPosMask);
+                // Out-of-range slot_id, pos, or nullptr must fail without mutating out_packed.
+                packed = 0x12345678u;
+                assert(!voice_qnn::pack_recurrent_seq_pos(4u, 0u, &packed));
+                assert(packed == 0x12345678u);
+                assert(!voice_qnn::pack_recurrent_seq_pos(0u, voice_qnn::kRecurrentSeqPosMask + 1u, &packed));
+                assert(packed == 0x12345678u);
+                assert(!voice_qnn::pack_recurrent_seq_pos(0u, 0u, nullptr));
+                // Strict contiguity: pos==0 resets; otherwise must equal valid_len exactly.
+                assert(voice_qnn::recurrent_pos_contiguous(0u, 0u));
+                assert(voice_qnn::recurrent_pos_contiguous(0u, 16u));
+                assert(voice_qnn::recurrent_pos_contiguous(16u, 16u));
+                assert(!voice_qnn::recurrent_pos_contiguous(1u, 0u));
+                assert(!voice_qnn::recurrent_pos_contiguous(8u, 16u));
+                assert(!voice_qnn::recurrent_pos_contiguous(17u, 16u));
+            }
+            // Strong exception safety on 4-buffer recurrent slot init & clean retry
+            {
+                struct MockBuf {
+                    uint16_t* ptr = nullptr;
+                    size_t count = 0u;
+                    std::vector<uint16_t> storage;
+                    void assign(size_t n, bool fail) {
+                        release();
+                        if (fail) throw std::bad_alloc();
+                        storage.assign(n, 0u);
+                        ptr = storage.data();
+                        count = n;
+                    }
+                    void release() {
+                        storage.clear();
+                        ptr = nullptr;
+                        count = 0u;
+                    }
+                };
+                struct MockSlot {
+                    MockBuf bufs[4];
+                    bool ready = false;
+                    void release() {
+                        for (auto& b : bufs) b.release();
+                        ready = false;
+                    }
+                } slot;
+                auto attempt = [&](int fail_idx) {
+                    voice_qnn::init_recurrent_slot_strong(
+                        &slot.ready,
+                        [&]() {
+                            for (int i = 0; i < 4; ++i) {
+                                slot.bufs[i].assign(8u, i == fail_idx);
+                            }
+                        },
+                        [&]() { slot.release(); });
+                };
+                bool caught = false;
+                try {
+                    attempt(2);  // fails on 3rd buffer after 2 succeeded
+                } catch (const std::bad_alloc&) {
+                    caught = true;
+                }
+                assert(caught && !slot.ready);
+                for (int i = 0; i < 4; ++i) {
+                    assert(slot.bufs[i].ptr == nullptr && slot.bufs[i].count == 0u);
+                }
+                // Retry succeeds cleanly with all 4 buffers non-null.
+                attempt(-1);
+                assert(slot.ready);
+                for (int i = 0; i < 4; ++i) {
+                    assert(slot.bufs[i].ptr != nullptr && slot.bufs[i].count == 8u);
+                }
+            }
+            // ORT 1.29 ep_context_model_graph_map semantics for open_shared_session_group
+            {
+                using Role = voice_qnn::SharedSessionRole;
+                struct FakeSess { Role role; bool htp; };
+                struct Faults {
+                    bool m1_pre_s = false, m1_pre_c = false;
+                    bool pf_pre_s = false, pf_post_s = false, pf_post_c = false;
+                    bool b4_pre_s = false, b4_post_s = false;
+                };
+                auto run_case = [&](bool has_pf, bool has_b4, Faults fl, std::vector<std::string>* gmap,
+                                    int* m1_opens, int* warnings, bool* last_b4_stop) {
+                    auto has_g = [&](const std::string& k) {
+                        return std::find(gmap->begin(), gmap->end(), k) != gmap->end();
+                    };
+                    auto reg_g = [&](const std::string& k) {
+                        if (has_g(k)) throw std::runtime_error("dup graph " + k);
+                        gmap->push_back(k);
+                    };
+                    auto pop_g = [&](const std::string& k) {
+                        auto it = std::find(gmap->begin(), gmap->end(), k);
+                        if (it == gmap->end()) throw std::runtime_error("missing graph " + k);
+                        gmap->erase(it);
+                    };
+                    return voice_qnn::open_shared_session_group(
+                        has_pf, has_b4,
+                        [&](Role r, bool share, bool stop, bool htp) -> std::unique_ptr<FakeSess> {
+                            if (r == Role::Primary) {
+                                ++(*m1_opens);
+                                if ((htp && fl.m1_pre_s) || (!htp && fl.m1_pre_c))
+                                    throw std::runtime_error("m1 pre");
+                                if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
+                            } else if (r == Role::Prefill) {
+                                if (htp && fl.pf_pre_s) throw std::runtime_error("pf pre");
+                                pop_g("pf");
+                                if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c))
+                                    throw std::runtime_error("pf post");
+                            } else {
+                                if (stop) *last_b4_stop = true;  // stop_share does NOT clear unconsumed graphs
+                                if (htp && fl.b4_pre_s) throw std::runtime_error("b4 pre");
+                                pop_g("b4");
+                                if (htp && fl.b4_post_s) throw std::runtime_error("b4 post");
+                            }
+                            return std::make_unique<FakeSess>(FakeSess{r, htp});
+                        },
+                        [&](const char*) { ++(*warnings); });
+                };
+                // 1. Normal (m1, pf16, b4) + consecutive 2nd open
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    auto g1 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g1.m1 && g1.pf16 && g1.b4 && g1.htp_shared_enabled && m1 == 1 && w == 0 && b4s && gm.empty());
+                    auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g2.m1 && g2.pf16 && g2.b4 && g2.htp_shared_enabled && m1 == 2 && gm.empty());
+                }
+                // 2. Standalone m1 htp_shared=true fails -> fallback false
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    auto g = run_case(false, false, Faults{true}, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && !g.pf16 && !g.b4 && !g.htp_shared_enabled && !g.m1->htp && m1 == 2 && w == 0);
+                }
+                // 3. m1 fails before register (shared) -> full group false + 2nd open
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    auto g = run_case(true, true, Faults{true}, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && g.pf16 && g.b4 && !g.htp_shared_enabled && !g.m1->htp && m1 == 2 && w == 0 && gm.empty());
+                    auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
+                }
+                // 4. pf16 fails before consume (shared) -> retry pf16(false)+b4(false) + 2nd open
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    Faults fl; fl.pf_pre_s = true;
+                    auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && g.pf16 && g.b4 && !g.htp_shared_enabled && !g.pf16->htp && !g.b4->htp && m1 == 1 && w == 0 && gm.empty());
+                    auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
+                }
+                // 5. pf16 fails after consume / both fail -> no m1 reopen, b4 still runs w/ stop_share=true
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    Faults fl; fl.pf_post_s = true; fl.pf_post_c = true;
+                    auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && !g.pf16 && g.b4 && !g.htp_shared_enabled && m1 == 1 && w == 1 && b4s && gm.empty());
+                }
+                // 6. b4 fails before consume (shared) -> retry b4(false) + 2nd open
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    Faults fl; fl.b4_pre_s = true;
+                    auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && g.pf16 && g.b4 && !g.htp_shared_enabled && !g.b4->htp && m1 == 1 && w == 0 && gm.empty());
+                    auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
+                }
+                // 7. b4 fails after consume -> no m1 reopen, keep m1+pf16 + 2nd open
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    Faults fl; fl.b4_post_s = true;
+                    auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
+                    assert(g.m1 && g.pf16 && !g.b4 && !g.htp_shared_enabled && m1 == 1 && w == 1 && gm.empty());
+                    auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
+                    assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
+                }
+                // 8. m1 fails twice -> throws, graph map untouched
+                {
+                    std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
+                    Faults fl; fl.m1_pre_s = true; fl.m1_pre_c = true;
+                    bool threw = false;
+                    try { (void)run_case(true, true, fl, &gm, &m1, &w, &b4s); }
+                    catch (const std::runtime_error&) { threw = true; }
+                    assert(threw && m1 == 2 && gm.empty());
+                }
+            }
+        }
     }
 
     // Cleanup temp files
