@@ -3,7 +3,7 @@
 # Use only fixed CLI test paragraphs. No playback or system-setting changes.
 set -eu
 seconds=${1:-3600}
-model=${2:-qwen3_tts_1.7b_customvoice.qtts}
+model=${2:-voxcpm2.qtts}
 [ "$seconds" -gt 0 ] && [ "$seconds" -le 7200 ] || exit 2
 [ -r "$model" ] && [ -x ./voice-cli ] || exit 2
 uptime_sec() { read -r t rest < /proc/uptime; echo "${t%%.*}"; }
