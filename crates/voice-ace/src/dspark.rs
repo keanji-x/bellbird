@@ -195,7 +195,7 @@ pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize
 #[derive(Debug, Clone)]
 pub struct VerifyOutput { pub logits: Vec<f32>, pub eos_logits: Vec<(f32, f32)>, pub taps: Vec<f32>, pub gdn_outs: Vec<Vec<f32>>, pub gdn_traces: Vec<Vec<f32>> }
 #[derive(Debug, Clone)]
-pub struct VerifySingleOutput { pub logits: Vec<f32>, pub eos_logit: (f32, f32), pub taps: Vec<f32>, pub gdn_outs: Vec<Vec<f32>> }
+pub struct VerifySingleOutput { pub logits: Vec<f32>, pub eos_logit: (f32, f32), pub gdn_outs: Vec<Vec<f32>> }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DsparkStats { pub rounds: usize, pub drafted: usize, pub accepted: usize, pub rollbacks: usize, pub tail_steps: usize }
 #[derive(Debug, Clone)]
@@ -316,19 +316,20 @@ pub fn generate_dspark_in_memory(
         let pos = prefix_len + history.len() - 1;
         let anchor = *history.last().unwrap();
         let ov: Vec<Option<&[f32]>> = if has_override { prev_gdn.iter().map(|s| Some(s.as_slice())).collect() } else { vec![None; n_visits] };
-        // Single-step tail when remaining capacity < block_size (avoids premature truncation).
+        // Single-step tail when remaining capacity < block_size (target-only, no taps/append_kv).
         if pos + b > cap {
             let single = backend.verify_single(pos, anchor, &ov, cancel)?;
-            if single.logits.len() != v || single.gdn_outs.len() != n_visits || single.gdn_outs.iter().any(|o| o.len() != exp_gdn) || single.taps.is_empty() {
+            if single.logits.len() != v || single.gdn_outs.len() != n_visits || single.gdn_outs.iter().any(|o| o.len() != exp_gdn) {
                 return Err(invalid("verify_single returned malformed tensor dimensions"));
             }
-            ensure_finite("single taps", &single.taps)?;
+            ensure_finite("single logits", &single.logits)?;
+            if !single.eos_logit.0.is_finite() || !single.eos_logit.1.is_finite() { return Err(invalid("non-finite single eos_logit")); }
+            for (dst, src) in gdn_scratch.iter_mut().zip(single.gdn_outs.iter()) { dst.copy_from_slice(src); roundtrip_f16_vec(dst)?; }
             let p = sampling_probs(target_row_with_eos(&single.logits, history.len(), single.eos_logit)?, &history, &params)?;
             let next = sample_weights(&p, 1.0, &mut rng);
             stats.tail_steps += 1;
-            for (dst, src) in prev_gdn.iter_mut().zip(single.gdn_outs.iter()) { dst.copy_from_slice(src); roundtrip_f16_vec(dst)?; }
+            std::mem::swap(&mut prev_gdn, &mut gdn_scratch);
             has_override = false;
-            backend.append_kv(pos, &single.taps, 1, cancel)?;
             if next >= v { break; }
             history.push(next);
             if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
@@ -355,7 +356,12 @@ pub fn generate_dspark_in_memory(
         {
             return Err(invalid("verify_block returned malformed tensor dimensions"));
         }
+        // Validate every raw verify tensor before acceptance, progress callbacks, or append_kv.
+        ensure_finite("verify logits", &verify.logits)?;
+        if verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
         ensure_finite("verify taps", &verify.taps)?;
+        for o in &verify.gdn_outs { ensure_finite("verify gdn_out", o)?; }
+        for t in &verify.gdn_traces { ensure_finite("verify gdn_trace", t)?; }
         let taps_dim = verify.taps.len() / b;
         stats.rounds += 1;
         stats.drafted += b - 1;
@@ -513,11 +519,11 @@ mod tests {
         draft_ov: Option<Vec<Vec<f32>>>, target_ov: Option<Vec<Vec<f32>>>, eos_ov: Option<Vec<(f32, f32)>>,
         cancel_after: Option<usize>, cancel: CancelToken, rounds: usize, single_calls: usize,
         appended: Vec<(usize, usize)>, saw_override: Vec<bool>, seen_ov_val: Vec<f32>,
-        trace_val: f32, init_val: f32,
+        trace_val: f32, init_val: f32, nan_mode: u8,
     }
     impl FakeDspark {
         fn new(b: usize, v: usize, cap: usize, visits: usize, prefix_len: usize, target: Vec<usize>, draft: Vec<usize>) -> Self {
-            Self { b, v, cap, visits, prefix_len, kv_valid: prefix_len, target_seq: target, draft_seq: draft, eos_at: None, draft_ov: None, target_ov: None, eos_ov: None, cancel_after: None, cancel: CancelToken::new(), rounds: 0, single_calls: 0, appended: Vec::new(), saw_override: Vec::new(), seen_ov_val: Vec::new(), trace_val: 0.0, init_val: 0.0 }
+            Self { b, v, cap, visits, prefix_len, kv_valid: prefix_len, target_seq: target, draft_seq: draft, eos_at: None, draft_ov: None, target_ov: None, eos_ov: None, cancel_after: None, cancel: CancelToken::new(), rounds: 0, single_calls: 0, appended: Vec::new(), saw_override: Vec::new(), seen_ov_val: Vec::new(), trace_val: 0.0, init_val: 0.0, nan_mode: 0 }
         }
     }
     impl DsparkBackend for FakeDspark {
@@ -554,14 +560,22 @@ mod tests {
                 for p in 0..DSPARK_BLOCK_SIZE { tr[doff + p] = 1.0; tr[wo + p * DSPARK_BLOCK_SIZE] = 1.0; }
             }
             let mut go = vec![0.0f32; GDN_LAYER_ELEMS]; go[CONV_ELEMS] = self.init_val;
+            match self.nan_mode {
+                1 => tr[0] = f32::NAN,
+                2 => go[0] = f32::NAN,
+                3 => logits[(self.b - 1) * self.v] = f32::NAN,
+                4 => eos[self.b - 1].0 = f32::NAN,
+                _ => {}
+            }
             Ok(VerifyOutput { logits, eos_logits: eos, taps: vec![1.0; self.b * 4], gdn_outs: vec![go; self.visits], gdn_traces: vec![tr; self.visits] })
         }
-        fn verify_single(&mut self, pos: usize, _t: usize, _ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+        fn verify_single(&mut self, pos: usize, _t: usize, ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
             self.single_calls += 1;
+            self.saw_override.push(ov.iter().any(Option::is_some));
             let mut logits = vec![-10.0f32; self.v];
             let step = pos - self.prefix_len + 1;
             logits[self.target_seq.get(step).copied().unwrap_or(0) % self.v] = 10.0;
-            Ok(VerifySingleOutput { logits, eos_logit: (-10.0, -10.0), taps: vec![1.0; 4], gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]; self.visits] })
+            Ok(VerifySingleOutput { logits, eos_logit: (-10.0, -10.0), gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]; self.visits] })
         }
         fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, _c: &CancelToken) -> Result<(), TtsError> {
             assert_eq!(taps.len(), m * 4);
@@ -602,13 +616,21 @@ mod tests {
             assert_eq!(f.kv_valid, 4 + 9);
             if m < 8 { assert!(f.seen_ov_val.iter().all(|&v| v == 1.0)); }
         }
-        // Capacity tail fallback: prefix=8, cap=16, b=8, max_tokens=8 with m=1 never truncates at 2!
+        // Capacity tail fallback: prefix=8, cap=16, b=8, max_tokens=8 with m=1 never truncates and skips append_kv during tail.
         let t_tail = vec![0, 1, 2, 3, 4, 5, 6, 7];
         let mut d_tail = t_tail.clone(); d_tail[1] = 7; // force m=1 at pos=8
         let mut ft = FakeDspark::new(8, 8, 16, 6, 8, t_tail.clone(), d_tail);
         let ct = ft.cancel.clone();
         let rt = generate_dspark_in_memory(&mut ft, &mh, 8, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 8, 5, greedy, None, &ct).unwrap();
-        assert_eq!((rt.tokens, rt.stats.tail_steps > 0), (t_tail, true));
+        assert_eq!((rt.tokens, rt.stats.tail_steps, ft.appended.as_slice(), ft.saw_override.as_slice()), (t_tail, 6, [(8, 1)].as_slice(), [false, true, false, false, false, false, false].as_slice()));
+        // Branch-independent finiteness: NaN in unchosen trace/out/later-slot fails before progress/append.
+        for (nm, dr) in [(1, target.clone()), (2, draft.clone()), (3, draft.clone()), (4, draft.clone())] {
+            let mut fnan = FakeDspark::new(8, 8, 64, 6, 4, target.clone(), dr);
+            fnan.nan_mode = nm;
+            let (cn, mut pc) = (fnan.cancel.clone(), 0usize);
+            assert!(generate_dspark_in_memory(&mut fnan, &mh, 4, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 10, 1, greedy, Some(&mut |_, _| pc += 1), &cn).is_err());
+            assert_eq!((pc, fnan.appended.len()), (1, 0), "nan_mode={nm} leaked progress/append");
+        }
         // max_tokens = usize::MAX fails fast before allocation.
         let mut fo = FakeDspark::new(8, 8, 16, 6, 8, vec![0], vec![0]);
         let co = fo.cancel.clone();
@@ -624,21 +646,32 @@ mod tests {
         let cc = fc.cancel.clone();
         assert_eq!(generate_dspark_in_memory(&mut fc, &mh, 4, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], target.len(), 7, greedy, None, &cc).unwrap_err(), TtsError::Cancelled);
 
-        // Controlled 2-support stochastic rejection: rep_penalty=1.5 + EOS-only residual mass + sampling_probs guards.
+        // Genuine 2-support stochastic rejection: overlapping logits, rep_penalty sensitivity, and residual != direct p.
         let mh2 = MarkovHead::from_bytes(&mk_markov(&[0.0; 4], &[0.0; 4], 2, 2)).unwrap();
         let stoch = SampleParams { temperature: 1.0, top_k: 2, top_p: 1.0, rep_penalty: 1.5, rep_window: 4 };
         assert!(sampling_probs(vec![f32::NAN, 0.0], &[], &stoch).is_err());
         assert!(sampling_probs(vec![f32::NEG_INFINITY, f32::NEG_INFINITY], &[], &stoch).is_err());
-        let p_masked = sampling_probs(vec![0.0, f32::NEG_INFINITY], &[], &stoch).unwrap();
-        assert_eq!(p_masked, vec![1.0, 0.0]);
+        assert_eq!(sampling_probs(vec![0.0, f32::NEG_INFINITY], &[], &stoch).unwrap(), vec![1.0, 0.0]);
+        let p_nopen = sampling_probs(vec![1.2, 0.4], &[0], &SampleParams { rep_penalty: 1.0, ..stoch }).unwrap();
+        let q_ov = sampling_probs(vec![1.2, 0.4], &[0], &stoch).unwrap();
+        let p_ov = sampling_probs(vec![0.1, 1.4, -20.0, -20.0], &[0], &stoch).unwrap();
+        assert!(q_ov.iter().filter(|&&x| x > 0.05).count() >= 2 && p_ov.iter().filter(|&&x| x > 0.05).count() >= 2);
+        assert!((q_ov[0] - p_nopen[0]).abs() > 0.05); // rep_penalty=1.5 measurably shifts distribution
+        let dis_seed = (0u64..1024).find(|&s| {
+            let (mut s1, mut s2) = (s, s);
+            sample_weights(&p_ov, 1.0, &mut s1) != sample_residual(&p_ov, &q_ov, &mut s2)
+        }).expect("expected seed where direct p and residual(p-q) disagree");
+        let (mut s1, mut s2) = (dis_seed, dis_seed);
+        assert_ne!(sample_weights(&p_ov, 1.0, &mut s1), sample_residual(&p_ov, &q_ov, &mut s2));
+        // EOS-only residual mass: target adds EOS mass where draft has 0; stop cleanly and verify exact (pos, m) appends.
         let mut fs = FakeDspark::new(8, 2, 32, 6, 4, vec![0; 10], vec![0; 10]);
-        fs.draft_ov = Some(vec![vec![20.0, -20.0]; 7]); // draft always picks token 0 (q=[1,0])
-        fs.target_ov = Some(vec![vec![-20.0, -20.0]; 8]); // target puts ~all mass on EOS (residual = EOS)
+        fs.draft_ov = Some(vec![vec![1.2, 0.4]; 7]);
+        fs.target_ov = Some(vec![vec![1.2, 0.4]; 8]);
         fs.eos_ov = Some(vec![(-20.0, -20.0), (20.0, -20.0), (20.0, -20.0), (20.0, -20.0), (20.0, -20.0), (20.0, -20.0), (20.0, -20.0), (20.0, -20.0)]);
-        fs.target_ov.as_mut().unwrap()[0] = vec![20.0, -20.0]; // step 1 accepts 0 (EOS masked at step < 2)
+        fs.target_ov.as_mut().unwrap()[1] = vec![-20.0, -20.0];
         let cs = fs.cancel.clone();
         let rs = generate_dspark_in_memory(&mut fs, &mh2, 4, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 6, 3, stoch, None, &cs).unwrap();
-        assert_eq!(rs.tokens, vec![0, 0]);
+        assert!(rs.tokens.len() == 2 && rs.tokens[0] == 0);
         assert_eq!(fs.appended, vec![(4, 1), (5, 1)]);
     }
 }

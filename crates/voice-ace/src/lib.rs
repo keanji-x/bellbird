@@ -286,8 +286,8 @@ fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: boo
     if s.inputs.len() != 4 || s.outputs.len() != 1 || h.len() != 2 || c.len() != 2 || k.len() != 4 || v != k || h_out != h || h[0] != c[0] {
         return Err(invalid("invalid kv_pair tensor rank/shape"));
     }
-    if h[0] == 0 || h[1] == 0 || c[1] == 0 || k[0] == 0 || k[1] == 0 || k[2] == 0 || k[3] == 0 {
-        return Err(invalid("zero dimension in kv_pair tensor"));
+    if h[0] == 0 || h[1] == 0 || c[1] == 0 || k[0] != 5 || k[1] != 2 || k[2] == 0 || k[3] as usize != dspark::DSPARK_HEAD_DIM {
+        return Err(invalid("kv_pair must match supported DSpark shape [layers=5, kv_heads=2, cap, head_dim=256]"));
     }
     if let Some(cap) = expected_cap {
         if k[2] as usize != cap {
@@ -300,12 +300,15 @@ fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: boo
     let append = if has_append_ctx {
         match (&s.append_inputs, &s.append_outputs) {
             (Some(ai), Some(ao)) => {
+                if ai.len() != 2 || ao.len() != 2 {
+                    return Err(invalid("kv_pair append must have exactly 2 inputs and 2 outputs"));
+                }
                 let (t, r) = (ai.get("taps_in").ok_or_else(|| invalid("missing taps_in"))?, ai.get("rope_in").ok_or_else(|| invalid("missing rope_in"))?);
                 let (kn, vn) = (ao.get("k_new").ok_or_else(|| invalid("missing k_new"))?, ao.get("v_new").ok_or_else(|| invalid("missing v_new"))?);
-                if t.len() != 2 || r.len() != 2 || kn.len() != 4 || vn != kn || t[0] == 0 || t[0] != r[0] || t[1] == 0 || r[1] != k[3] || kn[0] != k[0] || kn[1] != k[1] || kn[2] != t[0] || kn[3] != k[3] || t[0] > k[2] {
-                    return Err(invalid("invalid kv_pair append tensor shape"));
+                if t.len() != 2 || r.len() != 2 || kn.len() != 4 || vn != kn || t[0] != 1 || r[0] != 1 || t[1] == 0 || r[1] != k[3] || kn[0] != k[0] || kn[1] != k[1] || kn[2] != 1 || kn[3] != k[3] || t[0] > k[2] {
+                    return Err(invalid("invalid kv_pair append tensor shape (requires seq_len=1, head_dim=256)"));
                 }
-                Some(KvPairAppendSpec { seq_len: t[0] as usize, taps_dim: t[1] as usize, head_dim: r[1] as usize })
+                Some(KvPairAppendSpec { seq_len: 1, taps_dim: t[1] as usize, head_dim: r[1] as usize })
             }
             _ => None,
         }
@@ -891,7 +894,7 @@ mod tests {
             r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,4],"ctrl_in":[1,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"outputs":{{"hidden_out":[1,4],"gdn_out":[2,4],"k_new":[2,1,4],"v_new":[2,1,4]}},"v8_inputs":{{"hidden_in":[8,4],"ctrl_in":[8,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"v8_outputs":{{"hidden_out":[8,4],"gdn_out":[2,4],"k_new":[2,8,4],"v_new":[2,8,4],"tap_out":[8,4],"gdn_trace":[3,4]}}}}"#
         )).unwrap();
         let kp_audit = format!(
-            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,4],"ctrl_in":[8,384],"k_in":[1,2,16,256],"v_in":[1,2,16,256]}},"outputs":{{"hidden_out":[8,4]}},"append_inputs":{{"taps_in":[1,8],"rope_in":[1,256]}},"append_outputs":{{"k_new":[1,2,1,256],"v_new":[1,2,1,256]}}}}"#
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,4],"ctrl_in":[8,384],"k_in":[5,2,16,256],"v_in":[5,2,16,256]}},"outputs":{{"hidden_out":[8,4]}},"append_inputs":{{"taps_in":[1,8],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
         );
         std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
         std::fs::write(kp_dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
@@ -910,13 +913,29 @@ mod tests {
         let mut dho = vec![0.0; 32];
         flash.run_kv_pair_draft("dspark_draft", &[0.0; 32], &[0.0; 8 * 384], 0, 5, &mut dho, &CancelToken::new()).unwrap();
         assert_eq!(lo.lock().unwrap().len(), 1);
-        flash.append_kv_pair_rows("dspark_draft", 0, 5, &[0.0; 24], 3, &CancelToken::new()).unwrap();
-        assert!(lo.lock().unwrap().is_empty());
-        assert_eq!(*sp.lock().unwrap(), config::pack_recurrent_seq_pos(0, 7).unwrap());
-        // Negative: missing append file, .v8 shadowing append, and capacity mismatch fail before FFI.
+        for m in 1..=8 {
+            let c0 = *calls.lock().unwrap();
+            let taps = vec![0.0f32; m * 8];
+            flash.append_kv_pair_rows("dspark_draft", 0, 0, &taps, m, &CancelToken::new()).unwrap();
+            assert!(lo.lock().unwrap().is_empty());
+            assert_eq!((*calls.lock().unwrap() - c0, *sp.lock().unwrap()), (m, config::pack_recurrent_seq_pos(0, m - 1).unwrap()));
+        }
+        // Negative: bad append_seq/head_dim/extra I/O, missing/shadowed append, and capacity mismatch fail before FFI.
         let calls_before = *calls.lock().unwrap();
         assert!(flash.run_kv_pair_append("dspark_draft", &[0.0; 16], &[0.0; 512], 2, 0, 5, &CancelToken::new()).is_err());
         assert_eq!(*calls.lock().unwrap(), calls_before);
+        for bad_kp in [
+            kp_audit.replace(",256]", ",128]"),
+            kp_audit.replace("[1,8]", "[8,8]").replace("[1,256]", "[8,256]").replace("[5,2,1,256]", "[5,2,8,256]"),
+            kp_audit.replace(r#""rope_in":[1,256]"#, r#""rope_in":[1,256],"extra":[1,1]"#),
+            kp_audit.replace(r#""v_new":[5,2,1,256]"#, r#""v_new":[5,2,1,256],"extra":[1,1]"#),
+        ] {
+            std::fs::write(kp_dir.join("audit.json"), &bad_kp).unwrap();
+            let fb = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+            assert!(fb.activate_npu().is_err(), "expected reject: {bad_kp}");
+        }
+        assert_eq!(*calls.lock().unwrap(), calls_before);
+        std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
         std::fs::write(kp_dir.join("dspark_draft.v8.ctx.onnx"), b"shadow").unwrap();
         let f_sh = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
         f_sh.activate_npu().unwrap();
