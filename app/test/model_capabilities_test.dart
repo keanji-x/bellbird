@@ -603,10 +603,15 @@ void main() {
         await tester.pumpWidget(BellbirdApp(bridge: fake));
         await tester.pumpAndSettle();
 
-        // Music slots & global settings are present.
+        // Music slots & global settings are present (5-button Infinity FM deck).
         expect(find.byKey(const Key('music_canvas_slot')), findsOneWidget);
         expect(find.byKey(const Key('music_controls_slot')), findsOneWidget);
-        expect(find.byKey(const Key('model_info_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_tune_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_skip_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_play_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_favorite_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_library_btn')), findsOneWidget);
+        expect(find.byKey(const Key('model_info_btn')), findsNothing);
         expect(
           find.descendant(
             of: find.byType(VoiceHeader),
@@ -655,7 +660,17 @@ void main() {
         );
 
         // Model info sheet explains non-TTS music modality and shows safe packId.
-        await tester.tap(find.byKey(const Key('model_info_btn')));
+        final homeContext = tester.element(find.byKey(const Key('music_canvas_slot')));
+        showModelInfoSheet(
+          context: homeContext,
+          palette: VoiceItem.placeholder.palette,
+          voice: VoiceItem.placeholder,
+          engineStatus: fake.engineStatus,
+          capabilities: ModelCapabilities.resolve(
+            status: fake.engineStatus,
+            voiceCount: 0,
+          ),
+        );
         await tester.pumpAndSettle();
         final musicSheet = find.byKey(const Key('model_info_sheet'));
         expect(

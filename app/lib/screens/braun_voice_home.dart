@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../controllers/home_playback_controller.dart';
+import '../controllers/music_radio_controller.dart';
 import '../l10n/app_strings.dart';
 import '../models/model_capabilities.dart';
 import '../models/model_catalog.dart';
@@ -14,9 +15,11 @@ import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
+import '../widgets/infinity_fm_canvas.dart';
 import '../widgets/model_info_sheet.dart';
 import '../widgets/player_controls.dart';
-import '../widgets/player_symbol.dart';
+import '../widgets/radio_library_sheet.dart';
+import '../widgets/radio_tune_sheet.dart';
 import '../widgets/reading_settings_sheet.dart';
 import '../widgets/reading_window.dart';
 import '../widgets/role_menu.dart';
@@ -44,6 +47,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   late final RoleApi? _roleApi =
       widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
   late final HomePlaybackController _ctrl;
+  late final MusicRadioController _musicCtrl;
   AppLanguageController? _ownedLanguageController;
   AppLanguageController? _languageController;
   bool _managingRole = false;
@@ -65,6 +69,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onSelectionHaptic: HapticFeedback.selectionClick,
       onUnavailableHaptic: HapticFeedback.lightImpact,
     )..addListener(_onControllerChanged);
+    _musicCtrl = MusicRadioController(bridge: _bridge)
+      ..addListener(_onControllerChanged);
   }
 
   AppLanguageController get _effectiveLanguageController {
@@ -96,6 +102,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _onControllerChanged() {
+    final isMusic =
+        _ctrl.engineStatus.ready &&
+        _ctrl.capabilities.modality == ModelModality.music;
+    if (isMusic && !_musicCtrl.active) {
+      unawaited(_musicCtrl.activate());
+    } else if (!isMusic && _musicCtrl.active) {
+      unawaited(_musicCtrl.deactivate());
+    }
     if (mounted) setState(() {});
   }
 
@@ -122,6 +136,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _ownedLanguageController?.dispose();
     _ctrl.removeListener(_onControllerChanged);
     _ctrl.dispose();
+    _musicCtrl.removeListener(_onControllerChanged);
+    _musicCtrl.dispose();
     super.dispose();
   }
 
@@ -365,6 +381,47 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
   }
 
+  Future<void> _openRadioTuneSheet() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final nextTune = await showRadioTuneSheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      currentTune: _musicCtrl.tune,
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || nextTune == null) return;
+    await _musicCtrl.applyTune(nextTune);
+  }
+
+  Future<void> _openRadioLibrarySheet({int initialTab = 0}) async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await _musicCtrl.loadFavorites();
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await showRadioStationLibrarySheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      activePresetId: _musicCtrl.preset.id,
+      favorites: _musicCtrl.favorites,
+      playingFavoriteId: _musicCtrl.playingFavoriteId,
+      playbackState: _musicCtrl.state,
+      initialTab: initialTab,
+      languageController: _effectiveLanguageController,
+      onSelectPreset: (presetId) => unawaited(_musicCtrl.selectPreset(presetId)),
+      onPlayFavorite: (id) async {
+        final ok = await _musicCtrl.playOrToggleFavorite(id);
+        if (!ok && mounted && _musicCtrl.errorMessage != null) {
+          _showSnack(AppStrings.of(context).radioFavoritePlayFailed);
+        }
+      },
+      onDeleteFavorite: _musicCtrl.deleteFavorite,
+    );
+  }
+
+  Future<void> _saveCurrentRadioClip() async {
+    final s = AppStrings.of(context);
+    await _musicCtrl.saveCurrentClip(title: _musicCtrl.preset.localizedName(s));
+  }
+
   void _openExcerptSheet() {
     showExcerptEditorSheet(
       context: context,
@@ -474,10 +531,20 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   Widget build(BuildContext context) {
     final showMissingModel = _ctrl.missingModel;
-    final targetPalette = _ctrl.currentVoice.palette;
+    final isMusic =
+        !showMissingModel &&
+        _ctrl.engineStatus.ready &&
+        _ctrl.capabilities.modality == ModelModality.music;
+    final targetPalette = isMusic
+        ? _musicCtrl.palette
+        : _ctrl.currentVoice.palette;
+    final fromPalette = isMusic ? _musicCtrl.fromPalette : _ctrl.fromPalette;
+    final paletteEpoch = isMusic
+        ? 'music_${_musicCtrl.paletteEpoch}'
+        : 'tts_${_ctrl.paletteEpoch}';
     final content = TweenAnimationBuilder<MorandiPalette>(
-      key: ValueKey(_ctrl.paletteEpoch),
-      tween: MorandiPaletteTween(begin: _ctrl.fromPalette, end: targetPalette),
+      key: ValueKey(paletteEpoch),
+      tween: MorandiPaletteTween(begin: fromPalette, end: targetPalette),
       duration: const Duration(milliseconds: 450),
       curve: Curves.easeOutCubic,
       builder: (context, pal, _) => _buildSurfaceScaffold(
@@ -584,18 +651,26 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final modelLabel = _ctrl.engineStatus.ready
         ? safeModelDisplayLabel(_ctrl.engineStatus, s)
         : null;
+    final isMusic = capabilities.modality == ModelModality.music;
     return VoiceHeader(
       palette: pal,
       voice: _ctrl.currentVoice,
+      titleOverride: isMusic ? _musicCtrl.preset.localizedName(s) : null,
       modelLabel: modelLabel,
-      isMusic: capabilities.modality == ModelModality.music,
+      isMusic: isMusic,
       onSwitchModel: _openModelSelectionPage,
       htpActive: _ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null,
       showLoadingBadge: _ctrl.loading && _ctrl.showLoadingHint && !initTerminal,
       compact: compact,
-      playing: _ctrl.phase == PreviewPhase.playing,
-      amplitude: _ctrl.amplitude,
-      onSelect: capabilities.hasVoiceListAction ? _openVoiceSheet : null,
+      playing: isMusic
+          ? _musicCtrl.isPlaying
+          : _ctrl.phase == PreviewPhase.playing,
+      amplitude: isMusic ? _musicCtrl.amplitude : _ctrl.amplitude,
+      onSelect: isMusic
+          ? _openRadioLibrarySheet
+          : capabilities.hasVoiceListAction
+          ? _openVoiceSheet
+          : null,
       onCreate: capabilities.canCreateRole && _ctrl.catalog != null
           ? () => _manageRole(null)
           : null,
@@ -613,49 +688,25 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         duration: const Duration(milliseconds: 240),
         child: _buildReader(pal, capabilities),
       ),
-      ModelModality.music => _buildMusicCanvasPlaceholder(pal),
-    };
-  }
-
-  Widget _buildMusicCanvasPlaceholder(MorandiPalette pal) {
-    final s = AppStrings.of(context);
-    return Center(
-      key: const Key('music_canvas_slot'),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            PlayerIcon(
-              PlayerSymbol.waveform,
-              size: 40,
-              color: pal.accent.withValues(alpha: 0.85),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              s.musicCanvasTitle,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: pal.ink,
-                fontSize: 18,
-                fontWeight: FontWeight.w500,
-                letterSpacing: -0.2,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              s.musicCanvasSubtitle,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: pal.inkSecondary,
-                fontSize: 13.5,
-                height: 1.5,
-              ),
-            ),
-          ],
-        ),
+      ModelModality.music => InfinityFmCanvas(
+        palette: pal,
+        preset: _musicCtrl.preset,
+        tune: _musicCtrl.tune,
+        state: _musicCtrl.state,
+        stage: _musicCtrl.stage,
+        positionMs: _musicCtrl.positionMs,
+        durationMs: _musicCtrl.durationMs,
+        bufferedNext: _musicCtrl.bufferedNext,
+        bufferedMs: _musicCtrl.bufferedMs,
+        amplitude: _musicCtrl.amplitude,
+        playingFavoriteId: _musicCtrl.playingFavoriteId,
+        savedBannerActive: _musicCtrl.savedBannerActive,
+        saveFailedBanner: _musicCtrl.saveFailedBanner,
+        segmentsPlayed: _musicCtrl.segmentsPlayed,
+        errorMessage: _musicCtrl.errorMessage,
+        onOpenTune: _openRadioTuneSheet,
       ),
-    );
+    };
   }
 
   Widget _buildControlsSlot(
@@ -665,7 +716,18 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     ModelCapabilities capabilities,
   ) {
     if (capabilities.modality == ModelModality.music) {
-      return _buildMusicControlsSlot(pal, compact);
+      return InfinityFmControls(
+        palette: pal,
+        compact: compact,
+        state: _musicCtrl.state,
+        isFavorited: _musicCtrl.isCurrentSegmentFavorited,
+        savingFavorite: _musicCtrl.savingFavorite,
+        onTune: _openRadioTuneSheet,
+        onSkip: () => unawaited(_musicCtrl.skipNext()),
+        onPlayPause: () => unawaited(_musicCtrl.togglePlayPause()),
+        onFavorite: () => unawaited(_saveCurrentRadioClip()),
+        onLibrary: _openRadioLibrarySheet,
+      );
     }
     return PlayerControls(
       palette: pal,
@@ -690,59 +752,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       },
       onVoices: _openVoiceSheet,
       onModelInfo: _openModelInfoSheet,
-    );
-  }
-
-  Widget _buildMusicControlsSlot(MorandiPalette pal, bool compact) {
-    final s = AppStrings.of(context);
-    return Padding(
-      key: const Key('music_controls_slot'),
-      padding: EdgeInsets.symmetric(
-        horizontal: 24,
-        vertical: compact ? 8 : 12,
-      ),
-      child: Center(
-        child: SizedBox(
-          height: 52,
-          child: TextButton(
-            key: const Key('model_info_btn'),
-            onPressed: _openModelInfoSheet,
-            style: TextButton.styleFrom(
-              foregroundColor: pal.ink,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-              shape: StadiumBorder(
-                side: BorderSide(
-                  color: pal.ink.withValues(alpha: 0.16),
-                  width: 0.8,
-                ),
-              ),
-            ),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.layers_outlined,
-                    size: 19,
-                    color: pal.inkSecondary,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    s.modelInfoTooltip,
-                    maxLines: 1,
-                    style: TextStyle(
-                      color: pal.ink,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 

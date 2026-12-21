@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../l10n/app_strings.dart';
 import '../models/model_benchmark.dart';
 import '../models/model_capabilities.dart';
+import '../models/model_catalog.dart';
 import '../models/model_guide_info.dart';
 import '../models/voice_models.dart';
 import '../services/tts_platform_channel.dart';
@@ -252,6 +253,51 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         _selectedModelName,
         localFileStamp: _selectedLocalFileStamp,
       );
+
+  bool get _isMusicSelected {
+    if (_isSelectedModelActive) {
+      return ModelCapabilities.resolve(
+            status: _engineStatus,
+            voiceCount: 0,
+          ).modality ==
+          ModelModality.music;
+    }
+    // For inactive saved benchmarks, resolve modality strictly via catalog
+    // capabilities (zero hardcoded model IDs).
+    final catalog = ModelCatalog.active;
+    if (catalog.models.isEmpty) return false;
+    final candidateIds = <String>{};
+    for (final item in _localModels) {
+      if (item.isBbpack &&
+          item.sourceKey?.trim() == _selectedSourceKey.trim() &&
+          item.effectiveModelName == _selectedModelName.trim()) {
+        final modelId = item.modelId?.trim();
+        if (modelId != null && modelId.isNotEmpty) candidateIds.add(modelId);
+        final packId = item.packId?.trim();
+        if (packId != null && packId.isNotEmpty) candidateIds.add(packId);
+      }
+    }
+    if (_selectedSourceKey.startsWith('bbpack:')) {
+      final parts = _selectedSourceKey.split(':');
+      if (parts.length >= 2 && parts[1].isNotEmpty) {
+        candidateIds.add(parts[1]);
+      }
+    }
+    for (final entry in catalog.models) {
+      if (candidateIds.contains(entry.id) &&
+          entry.capabilities.contains(ModelCapability.musicGeneration)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  BenchmarkTier _effectiveTier(double rtf) {
+    if (!_isMusicSelected) return BenchmarkTier.fromRtf(rtf);
+    if (rtf <= 0.70) return BenchmarkTier.smooth;
+    if (rtf <= 1.0) return BenchmarkTier.marginal;
+    return BenchmarkTier.slow;
+  }
 
   Future<void> _hydrateModelsAndBenchmarks() async {
     final (local, saved) = await (
@@ -573,12 +619,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
                           alignment: Alignment.centerLeft,
                           child: _ModelPill(
                             modelName: modelName,
-                            symbol:
-                                _isSelectedModelActive &&
-                                    ModelModality.fromRaw(
-                                          _engineStatus.modality,
-                                        ) ==
-                                        ModelModality.music
+                            symbol: _isMusicSelected
                                 ? PlayerSymbol.music
                                 : PlayerSymbol.broadcast,
                             pal: pal,
@@ -681,11 +722,12 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     MorandiPalette pal,
     Color hairline,
   ) {
+    final isMusic = _isMusicSelected;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          s.benchmarkIdleHeading,
+          isMusic ? s.benchmarkMusicIdleHeading : s.benchmarkIdleHeading,
           style: TextStyle(
             color: pal.ink,
             fontSize: 26,
@@ -696,7 +738,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         ),
         const SizedBox(height: 10),
         Text(
-          s.benchmarkRtfDefinition,
+          isMusic ? s.benchmarkMusicRtfDefinition : s.benchmarkRtfDefinition,
           style: TextStyle(
             color: pal.inkSecondary,
             fontSize: 14,
@@ -708,16 +750,20 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         _CriteriaRow(
           dotColor: _smoothColor,
           label: s.benchmarkTierSmooth,
-          range: '< 0.8',
-          description: s.benchmarkTierSmoothDesc,
+          range: isMusic ? '≤ 0.7' : '< 0.8',
+          description: isMusic
+              ? s.benchmarkMusicTierSmoothDesc
+              : s.benchmarkTierSmoothDesc,
           pal: pal,
         ),
         Divider(height: 1, thickness: 0.8, color: hairline),
         _CriteriaRow(
           dotColor: _marginalColor,
           label: s.benchmarkTierMarginal,
-          range: '0.8 – 1.0',
-          description: s.benchmarkTierMarginalDesc,
+          range: isMusic ? '0.7 – 1.0' : '0.8 – 1.0',
+          description: isMusic
+              ? s.benchmarkMusicTierMarginalDesc
+              : s.benchmarkTierMarginalDesc,
           pal: pal,
         ),
         Divider(height: 1, thickness: 0.8, color: hairline),
@@ -725,13 +771,15 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
           dotColor: _slowColor,
           label: s.benchmarkTierSlow,
           range: '> 1.0',
-          description: s.benchmarkTierSlowDesc,
+          description: isMusic
+              ? s.benchmarkMusicTierSlowDesc
+              : s.benchmarkTierSlowDesc,
           pal: pal,
         ),
         Divider(height: 1, thickness: 0.8, color: hairline),
         const SizedBox(height: 18),
         Text(
-          s.benchmarkIdleMeta,
+          isMusic ? s.benchmarkMusicIdleMeta : s.benchmarkIdleMeta,
           style: TextStyle(
             color: pal.inkSecondary.withValues(alpha: 0.78),
             fontSize: 12.5,
@@ -747,7 +795,8 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     MorandiPalette pal,
     Color hairline,
   ) {
-    final tier = record.tier;
+    final isMusic = _isMusicSelected;
+    final tier = _effectiveTier(record.rtf);
     final verdictColor = _tierColor(tier);
     final verdictLabel = _tierLabel(tier, s);
     final rtfText = record.rtf.toStringAsFixed(3);
@@ -784,7 +833,9 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         ),
         const SizedBox(height: 6),
         Text(
-          s.benchmarkResultExplain(rtfText),
+          isMusic
+              ? s.benchmarkMusicResultExplain(rtfText, record.rtf)
+              : s.benchmarkResultExplain(rtfText),
           style: TextStyle(
             color: pal.inkSecondary,
             fontSize: 13.5,
@@ -794,6 +845,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         const SizedBox(height: 28),
         _RtfRuler(
           rtf: record.rtf,
+          threshold: isMusic ? 0.7 : 0.8,
           smoothLabel: s.benchmarkTierSmooth,
           marginalLabel: s.benchmarkTierMarginal,
           slowLabel: s.benchmarkTierSlow,
@@ -1128,6 +1180,7 @@ class _CriteriaRow extends StatelessWidget {
 class _RtfRuler extends StatelessWidget {
   const _RtfRuler({
     required this.rtf,
+    this.threshold = 0.8,
     required this.smoothLabel,
     required this.marginalLabel,
     required this.slowLabel,
@@ -1138,6 +1191,7 @@ class _RtfRuler extends StatelessWidget {
   static const double _maxScale = 1.5;
 
   final double rtf;
+  final double threshold;
   final String smoothLabel;
   final String marginalLabel;
   final String slowLabel;
@@ -1148,6 +1202,9 @@ class _RtfRuler extends StatelessWidget {
   Widget build(BuildContext context) {
     final clamped = rtf.clamp(0.0, _maxScale);
     final fraction = clamped / _maxScale;
+    final smoothFlex = (threshold * 10).round();
+    final marginalFlex = ((1.0 - threshold) * 10).round();
+    final midMarginal = (threshold + 1.0) / 2.0;
     final captionStyle = TextStyle(
       color: pal.inkSecondary.withValues(alpha: 0.85),
       fontSize: 11.5,
@@ -1160,7 +1217,7 @@ class _RtfRuler extends StatelessWidget {
         LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
-            final center09 = width * (0.9 / _maxScale);
+            final centerMid = width * (midMarginal / _maxScale);
             return SizedBox(
               height: 18,
               child: Stack(
@@ -1173,7 +1230,7 @@ class _RtfRuler extends StatelessWidget {
                     ),
                   ),
                   Positioned(
-                    left: (center09 - 40).clamp(0.0, width - 80),
+                    left: (centerMid - 40).clamp(0.0, width - 80),
                     width: 80,
                     child: Text(
                       marginalLabel,
@@ -1208,7 +1265,7 @@ class _RtfRuler extends StatelessWidget {
                   Row(
                     children: [
                       Expanded(
-                        flex: 8,
+                        flex: smoothFlex,
                         child: Container(
                           height: 6,
                           decoration: const BoxDecoration(
@@ -1221,7 +1278,7 @@ class _RtfRuler extends StatelessWidget {
                       ),
                       const SizedBox(width: 1.5),
                       Expanded(
-                        flex: 2,
+                        flex: marginalFlex,
                         child: Container(
                           height: 6,
                           color: const Color(0x66F0D1A0),
@@ -1267,7 +1324,7 @@ class _RtfRuler extends StatelessWidget {
         LayoutBuilder(
           builder: (context, constraints) {
             final width = constraints.maxWidth;
-            final x08 = width * (0.8 / _maxScale);
+            final xThresh = width * (threshold / _maxScale);
             final x10 = width * (1.0 / _maxScale);
             return SizedBox(
               height: 18,
@@ -1278,8 +1335,8 @@ class _RtfRuler extends StatelessWidget {
                     child: Text('0', style: captionStyle),
                   ),
                   Positioned(
-                    left: (x08 - 10).clamp(0.0, width - 24),
-                    child: Text('0.8', style: captionStyle),
+                    left: (xThresh - 10).clamp(0.0, width - 24),
+                    child: Text(threshold.toStringAsFixed(1), style: captionStyle),
                   ),
                   Positioned(
                     left: (x10 - 10).clamp(0.0, width - 24),
