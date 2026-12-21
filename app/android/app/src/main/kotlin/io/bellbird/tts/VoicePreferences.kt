@@ -244,6 +244,7 @@ object VoicePreferences {
                 allowDuplicateKeys = true,
                 maxDepth = 32,
                 overflowIntToDouble = true,
+                countContainerDepthOnly = true,
             ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyList()
@@ -328,6 +329,7 @@ object VoicePreferences {
             allowDuplicateKeys = true,
             maxDepth = 32,
             overflowIntToDouble = true,
+            countContainerDepthOnly = true,
         ).parseRootObject()
 
     private fun getCustomStylePresetsLocked(context: Context): List<StylePresetEntry> =
@@ -615,7 +617,7 @@ object VoicePreferences {
             is Int -> raw.toLong().takeIf { it >= 0L }
             is Number -> {
                 val d = raw.toDouble()
-                if (d.isFinite() && d >= 0.0 && d <= Long.MAX_VALUE.toDouble() && d % 1.0 == 0.0) {
+                if (d.isFinite() && d >= 0.0 && d < Long.MAX_VALUE.toDouble() && d % 1.0 == 0.0) {
                     d.toLong()
                 } else {
                     null
@@ -703,6 +705,7 @@ object VoicePreferences {
                 allowDuplicateKeys = true,
                 maxDepth = 32,
                 overflowIntToDouble = true,
+                countContainerDepthOnly = true,
             ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyMap()

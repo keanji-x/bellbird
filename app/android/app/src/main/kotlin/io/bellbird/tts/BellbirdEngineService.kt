@@ -1170,10 +1170,10 @@ class BellbirdEngineService : Service() {
             },
         ) {
             try {
-                val rawToken = EngineBridge.nativeCancelTokenNew()
                 val statusBuf = IntArray(1)
                 val metaBuf = IntArray(2)
                 val directBuf = ByteBuffer.allocateDirect(taskSnap.chunkBytes)
+                val rawToken = EngineBridge.nativeCancelTokenNew()
                 cancelToken.useStream(
                     token = rawToken,
                     open = {

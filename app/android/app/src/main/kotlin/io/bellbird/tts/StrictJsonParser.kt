@@ -16,12 +16,13 @@ internal class StrictJsonParser(
     private val allowDuplicateKeys: Boolean = false,
     private val maxDepth: Int = 16,
     private val overflowIntToDouble: Boolean = false,
+    private val countContainerDepthOnly: Boolean = false,
 ) {
     private var pos = 0
 
     fun parseRootObject(): Map<String, Any?> {
         skipWs()
-        val obj = parseObject(depth = 1)
+        val obj = parseObject(depth = 0)
         skipWs()
         if (pos != text.length) {
             throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
@@ -31,7 +32,7 @@ internal class StrictJsonParser(
 
     fun parseRootArray(): List<Any?> {
         skipWs()
-        val arr = parseArray(depth = 1)
+        val arr = parseArray(depth = 0)
         skipWs()
         if (pos != text.length) {
             throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
@@ -39,11 +40,53 @@ internal class StrictJsonParser(
         return arr
     }
 
-    fun parseRootArrayOfObjects(): List<Map<String, Any?>> =
-        parseRootArray().mapNotNull { elem ->
-            @Suppress("UNCHECKED_CAST")
-            if (elem is Map<*, *>) elem as Map<String, Any?> else null
+    fun parseRootArrayOfObjects(): List<Map<String, Any?>> {
+        if (!countContainerDepthOnly) {
+            return parseRootArray().mapNotNull { elem ->
+                @Suppress("UNCHECKED_CAST")
+                if (elem is Map<*, *>) elem as Map<String, Any?> else null
+            }
         }
+        // Match legacy SimpleJsonParser: the outer root array wrapper does not consume depth.
+        skipWs()
+        if (pos >= text.length || text[pos] != '[') {
+            throw IllegalArgumentException("Expected '[' at $pos")
+        }
+        pos += 1
+        skipWs()
+        val out = mutableListOf<Map<String, Any?>>()
+        if (pos < text.length && text[pos] == ']') {
+            pos += 1
+            skipWs()
+            if (pos != text.length) {
+                throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
+            }
+            return out
+        }
+        while (true) {
+            skipWs()
+            val elem = parseValue(depth = 0)
+            @Suppress("UNCHECKED_CAST")
+            if (elem is Map<*, *>) {
+                out.add(elem as Map<String, Any?>)
+            }
+            skipWs()
+            if (pos >= text.length) throw IllegalArgumentException("Unterminated JSON array")
+            when (text[pos]) {
+                ',' -> pos += 1
+                ']' -> {
+                    pos += 1
+                    break
+                }
+                else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
+            }
+        }
+        skipWs()
+        if (pos != text.length) {
+            throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
+        }
+        return out
+    }
 
     private fun skipWs() {
         while (pos < text.length) {
@@ -55,12 +98,14 @@ internal class StrictJsonParser(
     }
 
     private fun parseValue(depth: Int): Any? {
-        if (depth > maxDepth) throw IllegalArgumentException("JSON nesting too deep")
+        if (!countContainerDepthOnly && depth > maxDepth) {
+            throw IllegalArgumentException("JSON nesting too deep")
+        }
         skipWs()
         if (pos >= text.length) throw IllegalArgumentException("Unexpected end of JSON")
         return when (val ch = text[pos]) {
-            '{' -> parseObject(depth)
-            '[' -> parseArray(depth)
+            '{' -> parseObject(if (countContainerDepthOnly) depth else depth + 1)
+            '[' -> parseArray(if (countContainerDepthOnly) depth else depth + 1)
             '"' -> parseString()
             't' -> parseLiteral("true", true)
             'f' -> parseLiteral("false", false)
@@ -79,7 +124,8 @@ internal class StrictJsonParser(
     }
 
     private fun parseObject(depth: Int): Map<String, Any?> {
-        if (depth > maxDepth) throw IllegalArgumentException("JSON nesting too deep")
+        val curDepth = if (countContainerDepthOnly) depth + 1 else depth
+        if (curDepth > maxDepth) throw IllegalArgumentException("JSON nesting too deep")
         if (pos >= text.length || text[pos] != '{') {
             throw IllegalArgumentException("Expected '{' at $pos")
         }
@@ -104,7 +150,7 @@ internal class StrictJsonParser(
                 throw IllegalArgumentException("Expected ':' after key '$key' at $pos")
             }
             pos += 1
-            out[key] = parseValue(depth + 1)
+            out[key] = parseValue(if (countContainerDepthOnly) curDepth else curDepth + 1)
             skipWs()
             if (pos >= text.length) throw IllegalArgumentException("Unterminated JSON object")
             when (text[pos]) {
@@ -119,7 +165,8 @@ internal class StrictJsonParser(
     }
 
     private fun parseArray(depth: Int): List<Any?> {
-        if (depth > maxDepth) throw IllegalArgumentException("JSON nesting too deep")
+        val curDepth = if (countContainerDepthOnly) depth + 1 else depth
+        if (curDepth > maxDepth) throw IllegalArgumentException("JSON nesting too deep")
         if (pos >= text.length || text[pos] != '[') {
             throw IllegalArgumentException("Expected '[' at $pos")
         }
@@ -131,7 +178,7 @@ internal class StrictJsonParser(
             return out
         }
         while (true) {
-            out.add(parseValue(depth + 1))
+            out.add(parseValue(if (countContainerDepthOnly) curDepth else curDepth + 1))
             skipWs()
             if (pos >= text.length) throw IllegalArgumentException("Unterminated JSON array")
             when (text[pos]) {
