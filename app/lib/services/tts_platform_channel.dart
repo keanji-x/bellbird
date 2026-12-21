@@ -275,6 +275,44 @@ class ModelDownloadProgress {
   }
 }
 
+/// Cold-start engine initialization stage emitted on [BellbirdChannels.engineInitEvents].
+enum EngineInitStage {
+  discovering,
+  verifying,
+  loadingEngine,
+  ready,
+  missing,
+  failed;
+
+  static EngineInitStage fromWire(String? raw) => switch (raw?.trim()) {
+    'discovering' => EngineInitStage.discovering,
+    'verifying' => EngineInitStage.verifying,
+    'loading_engine' => EngineInitStage.loadingEngine,
+    'ready' => EngineInitStage.ready,
+    'missing' => EngineInitStage.missing,
+    'failed' => EngineInitStage.failed,
+    _ => EngineInitStage.discovering,
+  };
+}
+
+/// Snapshot emitted on [BellbirdChannels.engineInitEvents] during cold start.
+class EngineInitProgress {
+  const EngineInitProgress({
+    required this.stage,
+    this.modelName = '',
+  });
+
+  final EngineInitStage stage;
+  final String modelName;
+
+  factory EngineInitProgress.fromMap(Map<dynamic, dynamic> map) {
+    return EngineInitProgress(
+      stage: EngineInitStage.fromWire(map['stage'] as String?),
+      modelName: (map['modelName'] as String?)?.trim() ?? '',
+    );
+  }
+}
+
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
@@ -305,6 +343,7 @@ abstract class VoicePlatformBridge {
   Future<void> cancelModelDownload();
   Future<ModelImportResult> importModelFolder();
   Stream<ModelDownloadProgress> get modelDownloadEvents;
+  Stream<EngineInitProgress> get engineInitEvents;
   Future<bool> openExternalUrl(String url);
   Future<List<VoiceItem>> listVoices();
   Future<ReadingSetup> readingSetup();
@@ -348,9 +387,13 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   static const EventChannel _modelDownloadEventChannel = EventChannel(
     BellbirdChannels.modelDownloadEvents,
   );
+  static const EventChannel _engineInitEventChannel = EventChannel(
+    BellbirdChannels.engineInitEvents,
+  );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
   Stream<ModelDownloadProgress>? _cachedDownloadStream;
+  Stream<EngineInitProgress>? _cachedEngineInitStream;
   AppLanguage _cachedLanguage = AppLanguage.system;
 
   AppStrings get _strings => AppStrings.fromPreference(
@@ -603,6 +646,15 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         .where((event) => event is Map)
         .map((event) => ModelDownloadProgress.fromMap(event as Map));
     return _cachedDownloadStream!;
+  }
+
+  @override
+  Stream<EngineInitProgress> get engineInitEvents {
+    _cachedEngineInitStream ??= _engineInitEventChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => EngineInitProgress.fromMap(event as Map));
+    return _cachedEngineInitStream!;
   }
 
   @override

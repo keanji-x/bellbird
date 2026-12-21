@@ -6,6 +6,7 @@ import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/services/role_api.dart';
 import 'package:bellbird/services/tts_platform_channel.dart';
 import 'package:bellbird/theme/morandi_palettes.dart';
+import 'package:bellbird/widgets/reading_window.dart';
 import 'package:bellbird/widgets/voice_header.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -367,6 +368,201 @@ void main() {
       expect(status.htpActive, isTrue);
       expect(status.supportsStyleControl, isTrue);
       expect(status.supportsVoiceCloning, isTrue);
+    },
+  );
+
+  test('EngineInitProgress parses all wire stages and trims modelName', () {
+    expect(
+      EngineInitProgress.fromMap({'stage': 'discovering'}).stage,
+      EngineInitStage.discovering,
+    );
+    final verifying = EngineInitProgress.fromMap({
+      'stage': 'verifying',
+      'modelName': '  bellbird-ming-v79  ',
+    });
+    expect(verifying.stage, EngineInitStage.verifying);
+    expect(verifying.modelName, 'bellbird-ming-v79');
+    expect(
+      EngineInitProgress.fromMap({'stage': 'loading_engine'}).stage,
+      EngineInitStage.loadingEngine,
+    );
+    expect(
+      EngineInitProgress.fromMap({'stage': 'ready'}).stage,
+      EngineInitStage.ready,
+    );
+    expect(
+      EngineInitProgress.fromMap({'stage': 'missing'}).stage,
+      EngineInitStage.missing,
+    );
+    expect(
+      EngineInitProgress.fromMap({'stage': 'failed'}).stage,
+      EngineInitStage.failed,
+    );
+    expect(
+      EngineInitProgress.fromMap({'stage': 'unknown_future_stage'}).stage,
+      EngineInitStage.discovering,
+    );
+  });
+
+  testWidgets(
+    'Fast cold start (<300ms) never flickers loading stepper or loading badge',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+      );
+      final roles = _BlockingRoles(nativeInit.future, active: 'natural');
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      final opacity = tester.widget<AnimatedOpacity>(
+        find.ancestor(
+          of: find.byType(ReadingWindow),
+          matching: find.byType(AnimatedOpacity),
+        ),
+      );
+      expect(opacity.opacity, 1.0);
+
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      expect(find.text('NPU'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Slow cold start (>=300ms) shows loading badge, dims reader to 0.45, advances stepper stages, and clears on ready',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          htpActive: true,
+          supportsStyleControl: true,
+        ),
+      );
+      final roles = _BlockingRoles(nativeInit.future, active: 'natural');
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
+      await tester.pump();
+
+      // Emit discovering before the 300ms anti-flicker window elapses.
+      bridge.emitEngineInitProgress(EngineInitStage.discovering);
+      await tester.pump(const Duration(milliseconds: 299));
+      expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+
+      // Cross 300ms threshold.
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
+      expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+      expect(find.text('装载中'), findsOneWidget);
+      expect(find.text('正在扫描本地模型…'), findsOneWidget);
+
+      final dimmed = tester.widget<AnimatedOpacity>(
+        find.ancestor(
+          of: find.byType(ReadingWindow),
+          matching: find.byType(AnimatedOpacity),
+        ),
+      );
+      expect(dimmed.opacity, 0.45);
+
+      // Advance to verifying.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.verifying,
+        modelName: 'bellbird-ming-v79',
+      );
+      await tester.pump();
+      expect(find.text('正在校验模型…（bellbird-ming-v79）'), findsOneWidget);
+
+      // Advance to loading_engine.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.loadingEngine,
+        modelName: 'bellbird-ming-v79',
+      );
+      await tester.pump();
+      expect(find.text('正在装载模型引擎…（bellbird-ming-v79）'), findsOneWidget);
+
+      // Complete initialization and verify all loading chrome clears cleanly.
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      expect(find.text('NPU'), findsOneWidget);
+      final restored = tester.widget<AnimatedOpacity>(
+        find.ancestor(
+          of: find.byType(ReadingWindow),
+          matching: find.byType(AnimatedOpacity),
+        ),
+      );
+      expect(restored.opacity, 1.0);
+    },
+  );
+
+  testWidgets(
+    'Terminal missing and failed init events hide stepper and loading badge',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      for (final stage in [EngineInitStage.missing, EngineInitStage.failed]) {
+        final nativeInit = Completer<void>();
+        final bridge = FakeVoicePlatformBridge(
+          initialization: nativeInit.future,
+          autoPlay: false,
+          engineStatus: const EngineStatus(ready: false),
+        );
+
+        await tester.pumpWidget(
+          BellbirdApp(
+            key: ValueKey('terminal_${stage.name}'),
+            bridge: bridge,
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
+        expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+
+        bridge.emitEngineInitProgress(stage);
+        await tester.pump();
+
+        expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+        expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+        expect(find.text('正在扫描本地模型…'), findsNothing);
+
+        nativeInit.complete();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      }
     },
   );
 }

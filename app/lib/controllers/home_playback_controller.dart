@@ -34,6 +34,8 @@ class HomePlaybackController extends ChangeNotifier {
     _timeline = PassageTimeline(SamplePassage.defaultForLanguage());
     _recomputeEstimatedSeconds();
     _subscribePlayback();
+    _subscribeEngineInit();
+    _startLoadingHintTimer();
     _voiceLoad = _hydrateFromNative();
   }
 
@@ -51,6 +53,7 @@ class HomePlaybackController extends ChangeNotifier {
   RoleCatalog? _catalog;
   bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
+  StreamSubscription<EngineInitProgress>? _engineInitSub;
 
   List<VoiceItem> _voices = const [];
   final ValueNotifier<VoicePlayback> playback = ValueNotifier<VoicePlayback>((
@@ -64,6 +67,9 @@ class HomePlaybackController extends ChangeNotifier {
   bool _loading = true;
   bool _showWaitHint = false;
   Timer? _hintTimer;
+  EngineInitProgress? _initProgress;
+  bool _showLoadingHint = false;
+  Timer? _loadingHintTimer;
   VoiceItem? _pendingVoice;
   int _selectionRevision = 0;
   late Future<void> _voiceLoad;
@@ -93,6 +99,8 @@ class HomePlaybackController extends ChangeNotifier {
   int get requestId => _requestId;
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
+  EngineInitProgress? get initProgress => _initProgress;
+  bool get showLoadingHint => _showLoadingHint;
   bool get configuring => _configuring;
   Future<void> get voiceLoad => _voiceLoad;
   EngineStatus get engineStatus => _engineStatus;
@@ -207,6 +215,34 @@ class HomePlaybackController extends ChangeNotifier {
     );
   }
 
+  void _startLoadingHintTimer() {
+    _loadingHintTimer?.cancel();
+    _showLoadingHint = false;
+    _loadingHintTimer = Timer(const Duration(milliseconds: 300), () {
+      if (!_disposed && _loading) {
+        _showLoadingHint = true;
+        _notify();
+      }
+    });
+  }
+
+  void _stopLoadingHintTimer() {
+    _loadingHintTimer?.cancel();
+    _loadingHintTimer = null;
+    _showLoadingHint = false;
+  }
+
+  void _subscribeEngineInit() {
+    _engineInitSub = bridge.engineInitEvents.listen(
+      (progress) {
+        if (_disposed) return;
+        _initProgress = progress;
+        if (_loading) _notify();
+      },
+      onError: (_) {},
+    );
+  }
+
   void _subscribePlayback() {
     _playbackSub = bridge.playbackEvents.listen(
       (event) {
@@ -285,6 +321,7 @@ class HomePlaybackController extends ChangeNotifier {
       }
       _catalog = null;
       _voices = const [];
+      _stopLoadingHintTimer();
       _loading = false;
       _fromPalette = MorandiPalette.defaultSurface;
       _paletteEpoch++;
@@ -319,6 +356,7 @@ class HomePlaybackController extends ChangeNotifier {
     }
     _catalog = catalog;
     _voices = voices;
+    _stopLoadingHintTimer();
     _loading = false;
     _fromPalette = activeVoice.palette;
     playback.value = (
@@ -370,6 +408,8 @@ class HomePlaybackController extends ChangeNotifier {
     if (_loading) return;
     ++_refreshRevision;
     _loading = true;
+    _initProgress = null;
+    _startLoadingHintTimer();
     _setPreview(PreviewPhase.loading);
     _notify();
     _voiceLoad = _hydrateFromNative();
@@ -670,6 +710,8 @@ class HomePlaybackController extends ChangeNotifier {
     _disposed = true;
     _confirmationTimer?.cancel();
     _hintTimer?.cancel();
+    _loadingHintTimer?.cancel();
+    _engineInitSub?.cancel();
     _playbackSub?.cancel();
     playback.dispose();
     unawaited(bridge.stopPreview());

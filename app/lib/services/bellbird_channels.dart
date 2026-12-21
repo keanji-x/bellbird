@@ -7,4 +7,5 @@ abstract final class BellbirdChannels {
       'io.bellbird.tts/voice_recording_events';
   static const String modelDownloadEvents =
       'io.bellbird.tts/model_download_events';
+  static const String engineInitEvents = 'io.bellbird.tts/engine_init_events';
 }

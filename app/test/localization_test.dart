@@ -1014,4 +1014,100 @@ void main() {
       });
     },
   );
+
+  testWidgets(
+    'Cold-start loading badge, stepper, and queued hint have zero overflow in EN, ES, and ZH on 320dp at 1.35x text scale',
+    (tester) async {
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+        tester.view.reset();
+      });
+
+      for (final (locale, badgeText, verifyingText, loadingText, queuedText)
+          in const [
+            (
+              Locale('en', 'US'),
+              'Loading',
+              'Verifying model… (bellbird-ming-v79)',
+              'Loading model engine… (bellbird-ming-v79)',
+              'Will start playing once engine is ready…',
+            ),
+            (
+              Locale('es', 'MX'),
+              'Cargando',
+              'Verificando modelo… (bellbird-ming-v79)',
+              'Cargando motor del modelo… (bellbird-ming-v79)',
+              'Se reproducirá en cuanto el motor esté listo…',
+            ),
+            (
+              Locale('zh', 'CN'),
+              '装载中',
+              '正在校验模型…（bellbird-ming-v79）',
+              '正在装载模型引擎…（bellbird-ming-v79）',
+              '引擎就绪后将自动开始朗读…',
+            ),
+          ]) {
+        tester.platformDispatcher.localesTestValue = [locale];
+        tester.platformDispatcher.localeTestValue = locale;
+        tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
+        tester.view.devicePixelRatio = 2.0;
+
+        final nativeInit = Completer<void>();
+        final bridge = FakeVoicePlatformBridge(
+          initialization: nativeInit.future,
+          autoPlay: false,
+        );
+        final roles = FakeRoles()..active = 'natural';
+
+        await tester.pumpWidget(
+          MediaQuery(
+            key: ValueKey('cold_start_${locale.languageCode}'),
+            data: const MediaQueryData(
+              size: Size(320, 640),
+              padding: EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: BellbirdApp(bridge: bridge, roleApi: roles),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+        expect(find.text(badgeText), findsOneWidget);
+        expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        bridge.emitEngineInitProgress(
+          EngineInitStage.verifying,
+          modelName: 'bellbird-ming-v79',
+        );
+        await tester.pump();
+        expect(find.text(verifyingText), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        bridge.emitEngineInitProgress(
+          EngineInitStage.loadingEngine,
+          modelName: 'bellbird-ming-v79',
+        );
+        await tester.pump();
+        expect(find.text(loadingText), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Tap Play while still loading -> queued reassurance hint.
+        await tester.tap(find.byKey(const Key('play_pause_btn')));
+        await tester.pump();
+        expect(find.byKey(const Key('queued_playback_hint')), findsOneWidget);
+        expect(find.text(queuedText), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Cancel queued preview and finish init cleanly.
+        await tester.tap(find.byKey(const Key('play_pause_btn')));
+        await tester.pump();
+        nativeInit.complete();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
 }
