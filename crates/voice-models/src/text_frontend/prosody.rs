@@ -166,7 +166,9 @@ fn unwrap_lenticular_brackets(s: &str) -> String {
 }
 
 /// Fold compatibility punctuation, repeated punctuation bursts, and audiobook long-pause symbols.
-fn normalize_punctuation(s: &str, chinese: bool) -> String {
+/// When `allow_terminal_pause` is `false` (mid-sentence `BreakKind::Clause` split), trailing
+/// pause symbols (`……`/`——`/`～`/`。。。`/`...`) downgrade to `'，'` instead of `'。'`.
+fn normalize_punctuation(s: &str, chinese: bool, allow_terminal_pause: bool) -> String {
     let mut expanded = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -190,7 +192,7 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
     let push_downgraded_pause = |out: &mut String, rest: &[char]| {
         if is_at_sentence_start(out) {
             // L0: leading `——` / `……` before any speech -> drop to avoid dead air at start.
-        } else if is_at_sentence_end(rest) {
+        } else if is_at_sentence_end(rest) && allow_terminal_pause {
             if !out.ends_with(['。', '！', '？', '!', '?']) {
                 out.push('。');
             }
@@ -400,8 +402,11 @@ fn strip_empty_pairs(s: &str) -> String {
     }
 }
 
-/// Pass 3: finalize a segmented sentence chunk into clean NFC spoken text for Qwen3 / VoxCPM.
-pub(crate) fn finalize_spoken(raw: &str) -> String {
+/// Pass 3: finalize a segmented sentence chunk into clean NFC spoken text for Qwen3 / VoxCPM / Ming.
+///
+/// Synthetic terminal `'。'` is only appended on natural sentence endings
+/// (`break_after != BreakKind::Clause`), never on forced mid-sentence clause splits.
+pub(crate) fn finalize_spoken(raw: &str, break_after: super::BreakKind) -> String {
     let nfc: String = raw.nfc().collect();
     let unwrapped = unwrap_inline_markdown(&nfc);
     let compact = clean_whitespace_and_newlines(&unwrapped);
@@ -415,7 +420,8 @@ pub(crate) fn finalize_spoken(raw: &str) -> String {
     } else {
         shells
     };
-    let punct = normalize_punctuation(&unbracketed, chinese);
+    let allow_terminal_pause = break_after != super::BreakKind::Clause;
+    let punct = normalize_punctuation(&unbracketed, chinese, allow_terminal_pause);
     let shells = strip_empty_pairs(&punct);
     let trimmed = shells
         .trim()
@@ -425,7 +431,7 @@ pub(crate) fn finalize_spoken(raw: &str) -> String {
         return String::new();
     }
     let mut out = trimmed.to_string();
-    if out.ends_with(is_cjk) {
+    if allow_terminal_pause && out.ends_with(is_cjk) {
         out.push('。');
     }
     out

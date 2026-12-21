@@ -125,17 +125,20 @@ impl AcousticStep {
     }
 }
 
-/// A long text prompt can fit in the KV cache and still suffer acoustic drift.
+/// Compact linguistic reading budget for Ming 0.5B dense acoustic recurrence:
+/// preserves whole natural sentences up to 48 linguistic units (72 raw chars for NPU prefill
+/// `S=128`), packing short sentences only when the entire next sentence fits `<= 34` units.
 pub const READING_BUDGET: voice_models::text_frontend::ChunkBudget =
-    voice_models::text_frontend::ChunkBudget::Short(
-        voice_models::text_frontend::ShortChunks::new(8, 16, 24, 32).unwrap(),
+    voice_models::text_frontend::ChunkBudget::Window(
+        voice_models::text_frontend::SynthesisWindow::COMPACT,
     );
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use voice_models::text_frontend::{
-        plan_alignment_for_spoken_with_budget, split_with_ranges_budget, ShortChunks,
+        plan_alignment_for_spoken_with_budget, split_with_ranges_budget, SynthesisWindow,
+        WeightMode,
     };
 
     #[test]
@@ -154,10 +157,11 @@ mod tests {
     }
 
     #[test]
-    fn short_budget_keeps_tokens_and_validates_limits() {
-        assert!(ShortChunks::new(0, 1, 2, 3).is_none());
-        assert!(ShortChunks::new(8, 25, 24, 32).is_none());
-        let s = format!("{}AndroidStudio。", "甲".repeat(29));
+    fn compact_budget_keeps_tokens_and_validates_limits() {
+        assert!(SynthesisWindow::new(0, 1, 2, 3, 4, WeightMode::Linguistic).is_none());
+        assert!(SynthesisWindow::new(8, 25, 24, 32, 48, WeightMode::Linguistic).is_none());
+        assert!(SynthesisWindow::new(14, 18, 34, 48, 0, WeightMode::Linguistic).is_none());
+        let s = format!("{}AndroidStudio。", "甲".repeat(65));
         assert!(split_with_ranges_budget(&s, READING_BUDGET)
             .iter()
             .any(|c| c.spoken.contains("AndroidStudio")));

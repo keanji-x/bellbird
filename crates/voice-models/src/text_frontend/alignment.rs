@@ -285,7 +285,7 @@ mod tests {
         );
         assert_eq!(
             crate::voxcpm15::batch_alignment_segments(&text),
-            [format!("{}。", "甲".repeat(63)), "甲。".into()]
+            ["甲".repeat(63), "甲。".into()]
         );
         for batch in [false, true] {
             let mapped = spans(&text, 3, batch);

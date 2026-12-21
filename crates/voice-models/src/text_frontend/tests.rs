@@ -11,7 +11,7 @@ fn preserves_prose_and_lyrics() {
     );
     assert_eq!(
         split_sentences(&"山".repeat(65)),
-        [format!("{}。", "山".repeat(64)), "山。".into()]
+        ["山".repeat(64), "山。".into()]
     );
 }
 
@@ -497,4 +497,141 @@ fn extended_kv512_chunk_budget_packs_wider_breath_groups_with_fast_start_and_ali
     // Alignment trace stays 100% reliable with the matching Extended budget.
     let plan = plan_alignment_for_spoken_with_budget(autumn, 0, false, ChunkBudget::Extended);
     assert!(plan.reliable);
+}
+
+#[test]
+fn compact_window_preserves_whole_sentences_balanced_splits_and_no_synthetic_clause_period() {
+    let compact = ChunkBudget::Window(SynthesisWindow::COMPACT);
+
+    // 1. Short sentence (< 8 chars) before a 30-char sentence MUST stay cleanly bounded —
+    //    never skip past the period to glue onto the first half of the next sentence.
+    let short_then_long =
+        "那是你外公啊。每逢大雾天，他就提着灯，沿着河岸走到渡口，等最后一班船回来。";
+    let parts = split_with_ranges_budget(short_then_long, compact);
+    assert_eq!(
+        parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
+        [
+            "那是你外公啊。",
+            "每逢大雾天，他就提着灯，沿着河岸走到渡口，等最后一班船回来。",
+        ]
+    );
+    assert_eq!(parts[0].break_after, BreakKind::Sentence);
+    assert_eq!(parts[1].break_after, BreakKind::End);
+
+    // 2. Oversized sentence (> 48 units) splits near the midpoint at highest-priority boundary,
+    //    marking internal cut as BreakKind::Clause and never appending synthetic '。'.
+    let long_clauses = "甲".repeat(20)
+        + "，"
+        + &"乙".repeat(12)
+        + "，"
+        + &"丙".repeat(26)
+        + "。";
+    let clause_parts = split_with_ranges_budget(&long_clauses, compact);
+    assert_eq!(clause_parts.len(), 2);
+    assert_eq!(clause_parts[0].break_after, BreakKind::Clause);
+    assert_eq!(clause_parts[1].break_after, BreakKind::End);
+    assert_eq!(clause_parts[0].spoken.chars().count(), 34); // 20 + '，' + 12 + '，'
+    assert!(!clause_parts[0].spoken.ends_with('。'));
+
+    // Semicolon is a natural Sentence boundary; colon strictly beats comma inside an oversized sentence.
+    let semi_break = "甲".repeat(18)
+        + "；"
+        + &"乙".repeat(16)
+        + "，"
+        + &"丙".repeat(24)
+        + "。";
+    let semi_parts = split_with_ranges_budget(&semi_break, compact);
+    assert_eq!(semi_parts.len(), 2);
+    assert!(semi_parts[0].spoken.ends_with('；'));
+    assert_eq!(semi_parts[0].break_after, BreakKind::Sentence);
+
+    let colon_vs_comma = "甲".repeat(18)
+        + "："
+        + &"乙".repeat(16)
+        + "，"
+        + &"丙".repeat(24)
+        + "。";
+    let colon_parts = split_with_ranges_budget(&colon_vs_comma, compact);
+    assert_eq!(colon_parts.len(), 2);
+    assert!(colon_parts[0].spoken.ends_with('：'));
+    assert_eq!(colon_parts[0].break_after, BreakKind::Clause);
+
+    // Hard split without punctuation MUST NOT append a synthetic '。' to the Clause slice.
+    let unpunctuated = "甲".repeat(52);
+    let hard_parts = split_with_ranges_budget(&unpunctuated, compact);
+    assert_eq!(hard_parts.len(), 2);
+    assert_eq!(hard_parts[0].spoken, "甲".repeat(48));
+    assert_eq!(hard_parts[0].break_after, BreakKind::Clause);
+    assert_eq!(hard_parts[1].spoken, "甲甲甲甲。");
+    assert_eq!(hard_parts[1].break_after, BreakKind::End);
+
+    // 3. Chinese enumeration comma `、` acts as a graceful fallback before a hard cut.
+    let enum_list = "甲".repeat(28) + "、" + &"乙".repeat(28) + "。";
+    let enum_parts = split_with_ranges_budget(&enum_list, compact);
+    assert_eq!(enum_parts.len(), 2);
+    assert_eq!(enum_parts[0].spoken, format!("{}、", "甲".repeat(28)));
+    assert_eq!(enum_parts[0].break_after, BreakKind::Clause);
+
+    // 4. English sentences stay intact under linguistic weighting (instead of chopping every 4-5 words).
+    let en_sentence = "The quiet river curved slowly past the old stone bridge in the morning light.";
+    assert!(en_sentence.len() > 72);
+    let en_long_split = split_with_ranges_budget(en_sentence, compact);
+    assert_eq!(en_long_split.len(), 2);
+    assert_eq!(en_long_split[0].break_after, BreakKind::Clause);
+    assert!(plan_alignment_for_spoken_with_budget(en_sentence, 0, false, compact).reliable);
+
+    let en_fit = "She walked slowly through the quiet garden after the rain.";
+    let en_fit_parts = split_with_ranges_budget(en_fit, compact);
+    assert_eq!(en_fit_parts.len(), 1);
+    assert_eq!(en_fit_parts[0].spoken, en_fit);
+    assert!(plan_alignment_for_spoken_with_budget(en_fit, 0, false, compact).reliable);
+
+    // 5. P1 regression: Compact split at trailing `……` MUST downgrade to `，`, NEVER `。`.
+    let ellipsis_split = format!("{}……{}", "甲".repeat(24), "乙".repeat(24));
+    let ell_parts = split_with_ranges_budget(&ellipsis_split, compact);
+    assert_eq!(ell_parts.len(), 2);
+    assert_eq!(ell_parts[0].break_after, BreakKind::Clause);
+    assert!(ell_parts[0].spoken.ends_with('，'), "got {:?}", ell_parts[0].spoken);
+    assert!(!ell_parts[0].spoken.ends_with('。'));
+    assert_eq!(ell_parts[1].break_after, BreakKind::End);
+
+    // 6. P1 regression: inline footnote `走！[1]` followed by a long sentence (with or without
+    //    commas) preserves the Expressive boundary right after `走！[1]` instead of cutting mid-sentence.
+    let footnote_compact = format!("走！[1]{}", "甲".repeat(50));
+    let fn_parts = split_with_ranges_budget(&footnote_compact, compact);
+    assert_eq!(fn_parts[0].spoken, "走！[1]");
+    assert_eq!(fn_parts[0].break_after, BreakKind::Expressive);
+
+    let footnote_with_comma = format!("走！[1]{}，{}", "甲".repeat(25), "乙".repeat(24));
+    let fn_comma_parts = split_with_ranges_budget(&footnote_with_comma, compact);
+    assert_eq!(fn_comma_parts[0].spoken, "走！[1]");
+    assert_eq!(fn_comma_parts[0].break_after, BreakKind::Expressive);
+
+    let footnote_std = format!("走！[1]{}。", "甲".repeat(60));
+    let fn_std_parts = split_with_ranges(&footnote_std);
+    assert_eq!(fn_std_parts.len(), 2);
+    assert_eq!(fn_std_parts[0].spoken, "走！[1]");
+    assert_eq!(fn_std_parts[0].break_after, BreakKind::Expressive);
+    assert_eq!(fn_std_parts[1].spoken, format!("{}。", "甲".repeat(60)));
+
+    // 7. P2 regression: Linguistic mode measures expanded readings (e.g. `1%` -> `百分之一`, 4 chars)
+    //    and keeps combining marks attached to their base character.
+    let pct_run = format!("值{}", "1%".repeat(13)); // 27 raw chars, 53 spoken chars (`值` + `百分之一` * 13) > 48 units
+    let pct_parts = split_with_ranges_budget(&pct_run, compact);
+    assert_eq!(pct_parts.len(), 2);
+    assert_eq!(pct_parts[0].break_after, BreakKind::Clause);
+
+    let combining = format!("{}e\u{0301}乙", "甲".repeat(47));
+    let comb_parts = split_with_ranges_budget(&combining, compact);
+    assert_eq!(comb_parts.len(), 2);
+    assert_eq!(comb_parts[0].spoken, "甲".repeat(47));
+    assert_eq!(comb_parts[1].spoken, "é乙。");
+    assert!(plan_alignment_for_spoken_with_budget(&combining, 0, false, compact).reliable);
+
+    // 8. P2 regression: SynthesisWindow getters expose validated fields while preventing bypass.
+    let w = SynthesisWindow::COMPACT;
+    assert_eq!(
+        (w.first_target(), w.pack_min(), w.pack_soft_max(), w.max_units(), w.max_chars(), w.weight()),
+        (14, 18, 34, 48, 72, WeightMode::Linguistic)
+    );
 }
