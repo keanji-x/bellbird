@@ -239,7 +239,12 @@ object VoicePreferences {
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
         val items = try {
-            StrictJsonParser(raw, allowDuplicateKeys = true, maxDepth = 32).parseRootArrayOfObjects()
+            StrictJsonParser(
+                raw,
+                allowDuplicateKeys = true,
+                maxDepth = 32,
+                overflowIntToDouble = true,
+            ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyList()
         }
@@ -318,7 +323,12 @@ object VoicePreferences {
     }
 
     internal fun parseJsonObject(src: String): Map<String, Any?> =
-        StrictJsonParser(src, allowDuplicateKeys = true, maxDepth = 32).parseRootObject()
+        StrictJsonParser(
+            src,
+            allowDuplicateKeys = true,
+            maxDepth = 32,
+            overflowIntToDouble = true,
+        ).parseRootObject()
 
     private fun getCustomStylePresetsLocked(context: Context): List<StylePresetEntry> =
         parseCustomStylePresetsJson(prefs(context).getString(KEY_CUSTOM_STYLE_PRESETS_JSON, null))
@@ -688,7 +698,12 @@ object VoicePreferences {
     internal fun decodeBenchmarkRecordsJson(raw: String?): Map<String, Map<String, Any?>> {
         if (raw.isNullOrBlank()) return emptyMap()
         val items = try {
-            StrictJsonParser(raw, allowDuplicateKeys = true, maxDepth = 32).parseRootArrayOfObjects()
+            StrictJsonParser(
+                raw,
+                allowDuplicateKeys = true,
+                maxDepth = 32,
+                overflowIntToDouble = true,
+            ).parseRootArrayOfObjects()
         } catch (_: Exception) {
             return emptyMap()
         }

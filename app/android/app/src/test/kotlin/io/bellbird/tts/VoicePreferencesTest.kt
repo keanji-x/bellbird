@@ -3,6 +3,7 @@ package io.bellbird.tts
 import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -346,5 +347,38 @@ class VoicePreferencesTest {
         VoicePreferences.saveLastUiAppearance(prefs, "   ", "")
         assertNull(VoicePreferences.getLastUiPalette(prefs))
         assertNull(VoicePreferences.getLastUiTitle(prefs))
+    }
+
+    @Test
+    fun legacyPreferencesJson_toleratesOverflowIntsAndDepthUpTo32WhileStrictDefaultRejectsThem() {
+        val deepNested = "{\"x\":".repeat(20) + "1" + "}".repeat(20)
+        val mixedBenchmarks = """
+            [
+              {"modelName":"bad_overflow","modelSourceKey":"private_files","rtf":1.0,"testedAtMs":99999999999999999999999999999,"extra":$deepNested},
+              {"modelName":"good_model.qtts","modelSourceKey":"private_files","rtf":0.75,"testedAtMs":123456}
+            ]
+        """.trimIndent()
+        val decoded = VoicePreferences.decodeBenchmarkRecordsJson(mixedBenchmarks)
+        assertEquals(1, decoded.size)
+        val good = decoded["private_files:good_model.qtts"]
+        assertNotNull(good)
+        assertEquals(123456L, good?.get("testedAtMs"))
+
+        // Strict defaults MUST reject both oversized integers (> Long.MAX_VALUE) and depth > 16.
+        var rejectedOverflow = false
+        try {
+            StrictJsonParser("""{"n":99999999999999999999999999999}""").parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedOverflow = true
+        }
+        assertTrue("StrictJsonParser default must reject integer overflow", rejectedOverflow)
+
+        var rejectedDepth = false
+        try {
+            StrictJsonParser(deepNested).parseRootObject()
+        } catch (_: IllegalArgumentException) {
+            rejectedDepth = true
+        }
+        assertTrue("StrictJsonParser default must reject nesting deeper than 16", rejectedDepth)
     }
 }

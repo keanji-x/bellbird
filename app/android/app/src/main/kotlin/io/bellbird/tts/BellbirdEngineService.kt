@@ -953,7 +953,6 @@ class BellbirdEngineService : Service() {
                             )
                         }
                     }
-                    if (!request.hasExplicitPausePolicy) startSingle()
 
                     var uttSamples = 0L
                     val scanner = if (request.detectPauses) RmsPauseScanner(sessionOutputHz) else null
@@ -1170,45 +1169,48 @@ class BellbirdEngineService : Service() {
                 Log.w(TAG, "Voice warmup waiting for NPU permit timed out for voice=$voiceId")
             },
         ) {
-            val rawToken = EngineBridge.nativeCancelTokenNew()
-            if (!cancelToken.install(rawToken)) {
-                return@withPermit false
-            }
-            val statusBuf = IntArray(1)
-            val metaBuf = IntArray(2)
-            val directBuf = ByteBuffer.allocateDirect(taskSnap.chunkBytes)
-            var streamHandle = 0L
             try {
-                streamHandle = EngineBridge.openSynthesizeStream(
-                    WARMUP_ANCHOR_TRIGGER_TEXT,
-                    voiceId,
-                    1.0f,
-                    rawToken,
-                    statusBuf,
-                    expectedGeneration = taskStartGen,
-                )
-                if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
-                    return@withPermit false
-                }
-                while (!cancelToken.isCancelled()) {
-                    val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
-                    if (readStatus != EngineBridge.STATUS_OK) {
-                        return@withPermit false
+                val rawToken = EngineBridge.nativeCancelTokenNew()
+                val statusBuf = IntArray(1)
+                val metaBuf = IntArray(2)
+                val directBuf = ByteBuffer.allocateDirect(taskSnap.chunkBytes)
+                cancelToken.useStream(
+                    token = rawToken,
+                    open = {
+                        EngineBridge.openSynthesizeStream(
+                            WARMUP_ANCHOR_TRIGGER_TEXT,
+                            voiceId,
+                            1.0f,
+                            rawToken,
+                            statusBuf,
+                            expectedGeneration = taskStartGen,
+                        )
+                    },
+                    free = EngineBridge::nativeStreamFree,
+                ) { streamHandle ->
+                    if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                        return@useStream false
                     }
-                    if (metaBuf[1] != 0) {
-                        markVoiceWarmedIfGenerationMatches(taskStartGen, voiceId)
-                        Log.i(TAG, "Anchored canonical built-in voice on cold start for voice=$voiceId")
-                        return@withPermit true
+                    while (!cancelToken.isCancelled()) {
+                        val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
+                        if (readStatus != EngineBridge.STATUS_OK) {
+                            return@useStream false
+                        }
+                        if (metaBuf[1] != 0) {
+                            markVoiceWarmedIfGenerationMatches(taskStartGen, voiceId)
+                            Log.i(TAG, "Anchored canonical built-in voice on cold start for voice=$voiceId")
+                            return@useStream true
+                        }
                     }
-                }
-                false
+                    false
+                } ?: false
             } catch (e: Exception) {
                 Log.w(TAG, "Voice warmup failed: ${e.message}")
                 false
             } finally {
-                EngineBridge.refreshRuntimeCapabilities(expectedGeneration = taskStartGen)
-                if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
-                cancelToken.release(rawToken)
+                runCatching {
+                    EngineBridge.refreshRuntimeCapabilities(expectedGeneration = taskStartGen)
+                }
             }
         }
         return completed == true

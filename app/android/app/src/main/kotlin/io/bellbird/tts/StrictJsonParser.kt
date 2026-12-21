@@ -15,12 +15,13 @@ internal class StrictJsonParser(
     private val text: String,
     private val allowDuplicateKeys: Boolean = false,
     private val maxDepth: Int = 16,
+    private val overflowIntToDouble: Boolean = false,
 ) {
     private var pos = 0
 
     fun parseRootObject(): Map<String, Any?> {
         skipWs()
-        val obj = parseObject(depth = 0)
+        val obj = parseObject(depth = 1)
         skipWs()
         if (pos != text.length) {
             throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
@@ -30,7 +31,7 @@ internal class StrictJsonParser(
 
     fun parseRootArray(): List<Any?> {
         skipWs()
-        val arr = parseArray(depth = 0)
+        val arr = parseArray(depth = 1)
         skipWs()
         if (pos != text.length) {
             throw IllegalArgumentException("Unexpected trailing JSON content at index $pos")
@@ -58,8 +59,8 @@ internal class StrictJsonParser(
         skipWs()
         if (pos >= text.length) throw IllegalArgumentException("Unexpected end of JSON")
         return when (val ch = text[pos]) {
-            '{' -> parseObject(depth + 1)
-            '[' -> parseArray(depth + 1)
+            '{' -> parseObject(depth)
+            '[' -> parseArray(depth)
             '"' -> parseString()
             't' -> parseLiteral("true", true)
             'f' -> parseLiteral("false", false)
@@ -241,8 +242,14 @@ internal class StrictJsonParser(
             if (!d.isFinite()) throw IllegalArgumentException("Non-finite JSON float: $token")
             d
         } else {
-            token.toLongOrNull()
-                ?: throw IllegalArgumentException("Invalid JSON integer: $token")
+            token.toLongOrNull() ?: if (overflowIntToDouble) {
+                val d = token.toDoubleOrNull()
+                    ?: throw IllegalArgumentException("Invalid JSON integer: $token")
+                if (!d.isFinite()) throw IllegalArgumentException("Non-finite JSON integer: $token")
+                d
+            } else {
+                throw IllegalArgumentException("Invalid JSON integer: $token")
+            }
         }
     }
 }
