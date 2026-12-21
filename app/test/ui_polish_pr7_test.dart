@@ -546,19 +546,18 @@ void main() {
           await tester.tap(importFinder);
           await tester.pump();
           expect(bridge.importModelFolderCalls, 1);
-          final busyBtn = tester.widget<TextButton>(importFinder);
-          expect(busyBtn.onPressed, isNull);
-          expect(find.text(strings.modelImportingLabel), findsOneWidget);
-          expect(
-            tester.getSize(importFinder).height,
-            greaterThanOrEqualTo(44.0),
-          );
+          // Unified 3-stage progress card replaces bottom import buttons while active.
+          expect(importFinder, findsNothing);
+          expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+          expect(find.byKey(const Key('model_import_stage_bar')), findsOneWidget);
+          expect(find.byKey(const Key('model_cancel_import_btn')), findsOneWidget);
           expect(tester.takeException(), isNull);
 
           bridge.importCompleter.complete(
             const ModelImportResult(ok: false, code: 'CANCELLED'),
           );
           await tester.pumpAndSettle();
+          expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
           final restoredBtn = tester.widget<TextButton>(importFinder);
           expect(restoredBtn.onPressed, isNotNull);
           expect(find.text('${strings.modelImportFolderBtn} ›'), findsOneWidget);

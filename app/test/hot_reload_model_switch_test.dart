@@ -317,23 +317,11 @@ void main() {
       await tester.tap(find.byKey(const Key('installed_model_row_ming.qtts')));
       await tester.pumpAndSettle();
 
-      // Active badge updates inside ModelSelectionPage without needing to pop first.
-      final mingRow = find.byKey(const Key('installed_model_row_ming.qtts'));
-      final voxRow = find.byKey(const Key('installed_model_row_voxcpm2.qtts'));
-      expect(
-        find.descendant(of: mingRow, matching: find.text('当前使用')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: voxRow, matching: find.text('当前使用')),
-        findsNothing,
-      );
-
-      // Popping back to BraunVoiceHome rechecks and displays the new model's voice.
-      await tester.tap(find.byKey(const Key('model_selection_back_btn')));
-      await tester.pumpAndSettle();
+      // Hot-reload activation automatically pops manage page back to home and
+      // displays the new model's voice + confirmation snackbar.
       expect(find.byKey(const Key('model_selection_page')), findsNothing);
       expect(find.text('明音一号'), findsOneWidget);
+      expect(find.text('已切换模型'), findsOneWidget);
     },
   );
 

@@ -417,9 +417,9 @@ class AppStrings {
     zh: '国际站',
   );
   String get modelSourceLocal => _pick(
-    en: 'Local Folder',
-    es: 'Carpeta local',
-    zh: '本地文件夹',
+    en: 'Local File',
+    es: 'Archivo local',
+    zh: '本地文件',
   );
   String get modelSourceCnHint => _pick(
     en: 'ModelScope China · modelscope.cn',
@@ -432,9 +432,9 @@ class AppStrings {
     zh: 'Hugging Face · huggingface.co',
   );
   String get modelSourceLocalHint => _pick(
-    en: 'Pick a folder containing .bbpack or .qtts files, no network needed',
-    es: 'Elige una carpeta con archivos .bbpack o .qtts sin conexión',
-    zh: '选择手机中已有的 .bbpack 或 .qtts 文件夹，无需联网',
+    en: 'Pick a .bbpack or .qtts file (including Downloads), or batch import a folder',
+    es: 'Elige un archivo .bbpack o .qtts (incl. Descargas), o importa una carpeta',
+    zh: '直接选择手机中的 .bbpack / .qtts 文件（支持 Download 目录），或从文件夹导入',
   );
   String get modelCtaCn => _pick(
     en: 'Download from CN Mirror',
@@ -447,9 +447,19 @@ class AppStrings {
     zh: '从国际站下载',
   );
   String get modelCtaLocal => _pick(
-    en: 'Choose Folder & Import',
-    es: 'Elegir carpeta e importar',
-    zh: '选择文件夹并导入',
+    en: 'Choose Model File (.bbpack / .qtts)',
+    es: 'Elegir archivo (.bbpack / .qtts)',
+    zh: '选择模型文件 (.bbpack / .qtts)',
+  );
+  String get modelImportFileBtn => _pick(
+    en: 'Import Model File (.bbpack / .qtts)',
+    es: 'Importar archivo (.bbpack / .qtts)',
+    zh: '导入模型文件 (.bbpack / .qtts)',
+  );
+  String get modelImportFolderSecondaryBtn => _pick(
+    en: 'Or batch import from folder',
+    es: 'O importar carpeta por lotes',
+    zh: '或从文件夹批量导入',
   );
   String get modelImportFolderBtn => _pick(
     en: 'Import Model from Folder',
@@ -530,6 +540,31 @@ class AppStrings {
     en: 'Cancel',
     es: 'Cancelar',
     zh: '取消下载',
+  );
+  String get modelImportStageRead => _pick(
+    en: 'Read Import',
+    es: 'Leer archivo',
+    zh: '读取导入',
+  );
+  String get modelImportStageVerifyExtract => _pick(
+    en: 'Verify & Extract',
+    es: 'Verificar y extraer',
+    zh: '校验解压',
+  );
+  String get modelImportFailedStatus => _pick(
+    en: 'Import failed',
+    es: 'Error al importar',
+    zh: '导入失败',
+  );
+  String get modelImportCancelledStatus => _pick(
+    en: 'Import cancelled',
+    es: 'Importación cancelada',
+    zh: '已取消导入',
+  );
+  String get modelCancelImportBtn => _pick(
+    en: 'Cancel Import',
+    es: 'Cancelar importación',
+    zh: '取消导入',
   );
   String get modelImportingLabel => _pick(
     en: 'Importing…',

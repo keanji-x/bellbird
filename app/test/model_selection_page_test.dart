@@ -128,16 +128,23 @@ void main() {
       expect(ctaButton.onPressed, isNull);
       expect(bridge.openedExternalUrls, isEmpty);
 
-      // Switch to Local Folder.
+      // Switch to Local File (primary single-file SAF + secondary folder import).
       await tester.tap(find.byKey(const Key('model_source_local')));
       await tester.pumpAndSettle();
-      expect(find.text('选择手机中已有的 .bbpack 或 .qtts 文件夹，无需联网'), findsOneWidget);
-      expect(find.text('选择文件夹并导入'), findsOneWidget);
+      expect(
+        find.text('直接选择手机中的 .bbpack / .qtts 文件（支持 Download 目录），或从文件夹导入'),
+        findsOneWidget,
+      );
+      expect(find.text('选择模型文件 (.bbpack / .qtts)'), findsOneWidget);
+      expect(
+        find.byKey(const Key('model_import_folder_secondary_btn')),
+        findsOneWidget,
+      );
     },
   );
 
   testWidgets(
-    'Local folder import handles cancel, empty error, and success transition to ready reader',
+    'Local file import handles cancel, empty error, and success transition to ready reader; secondary button invokes folder import',
     (tester) async {
       tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
@@ -157,18 +164,29 @@ void main() {
       await tester.tap(find.byKey(const Key('model_source_local')));
       await tester.pumpAndSettle();
 
-      // 1. Cancel returns quietly without error snack.
+      // Secondary button still routes to folder import.
       bridge.importModelFolderResult = const ModelImportResult(
+        ok: false,
+        code: 'CANCELLED',
+      );
+      await tester.tap(
+        find.byKey(const Key('model_import_folder_secondary_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(bridge.importModelFolderCalls, 1);
+
+      // 1. Cancel returns quietly without error snack.
+      bridge.importModelFileResult = const ModelImportResult(
         ok: false,
         code: 'CANCELLED',
       );
       await tester.tap(find.byKey(const Key('model_primary_cta')));
       await tester.pumpAndSettle();
-      expect(bridge.importModelFolderCalls, 1);
+      expect(bridge.importModelFileCalls, 1);
       expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
 
-      // 2. Empty folder shows concise snackbar.
-      bridge.importModelFolderResult = const ModelImportResult(
+      // 2. Empty error shows concise snackbar.
+      bridge.importModelFileResult = const ModelImportResult(
         ok: false,
         code: 'NO_QTTS_FOUND',
       );
@@ -177,7 +195,7 @@ void main() {
       expect(find.text('文件夹中未找到可用的 .bbpack 或 .qtts 模型'), findsOneWidget);
 
       // 3. Success imports & transitions cleanly into ready reader.
-      bridge.importModelFolderResult = const ModelImportResult(
+      bridge.importModelFileResult = const ModelImportResult(
         ok: true,
         importedFiles: ['voxcpm2.qtts'],
         initialized: true,
@@ -542,7 +560,7 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         voices: const [],
         engineStatus: const EngineStatus(ready: false),
-      )..importModelFolderResult = const ModelImportResult(
+      )..importModelFileResult = const ModelImportResult(
           ok: true,
           importedFiles: ['saved.qtts'],
           initialized: false,
