@@ -2590,7 +2590,7 @@ def test_litert_core_and_hybrid_profiles_doctor_manifest_and_zip_audit(tmp_path:
 
 
 def test_ming_litert_npu_profile_and_dual_plugin_core_apk(tmp_path: Path):
-    # 1. ming-litert-npu profile resolves cleanly as 14-subgraph LiteRT bbpack
+    # 1. ming-litert-npu profile resolves cleanly as 20-subgraph LiteRT bbpack
     args_ming = MOD.parse_args(
         ["--profile", "ming-litert-npu", "--version", "v0.2.0-exp.1", "--no-local-config"]
     )
@@ -2599,9 +2599,9 @@ def test_ming_litert_npu_profile_and_dual_plugin_core_apk(tmp_path: Path):
     assert p_ming.accel_backend == "litert"
     assert p_ming.target_tag == "litert:npu"
     assert p_ming.model_id == "ming_dense"
-    assert len(p_ming.subgraphs) == 14
+    assert len(p_ming.subgraphs) == 20
     assert p_ming.subgraphs[0] == "ming.dit"
-    assert p_ming.subgraphs[-1] == "ming.prefill5"
+    assert p_ming.subgraphs[-1] == "ming.dec5"
 
     # 2. --with-litert-sdk is rejected on non-core or non-qnn profiles
     sdk_dir = tmp_path / "litert-sdk"

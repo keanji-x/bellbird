@@ -179,3 +179,60 @@ def test_normalize_slice_bounds_handles_negative_indices():
     )
     assert begin == [0, 0, 0, 54]
     assert size == [1, 16, 128, 8]
+
+
+def test_canonical_20_subgraphs_decode_contract_and_source_resolution(tmp_path: Path):
+    assert len(MOD.ALL_SUBGRAPHS) == 20
+    assert MOD.ALL_SUBGRAPHS[0] == "ming.dit"
+    assert MOD.ALL_SUBGRAPHS[-6:] == tuple(f"ming.dec{i}" for i in range(6))
+
+    decode_rs = (
+        Path(__file__).resolve().parents[2] / "crates" / "voice-ming" / "src" / "decode.rs"
+    ).read_text(encoding="utf-8")
+    assert "pub(super) const CAPACITY: usize = 383;" in decode_rs
+    assert "const HEADS: usize = 16;" in decode_rs
+    assert "const HEAD_DIM: usize = 64;" in decode_rs
+    assert "const WIDTH: usize = 896;" in decode_rs
+
+    for i in range(6):
+        sg = f"ming.dec{i}"
+        assert MOD.EXPECTED_SIGNATURES[sg] == (
+            ("x", "past", "cos", "sin", "mask"),
+            ("hidden", "kv"),
+        )
+        in_shapes, out_shapes = MOD.EXPECTED_SHAPES[sg]
+        assert in_shapes == {
+            "x": (1, 896),
+            "past": (1, 16, 383, 64),
+            "cos": (1, 64),
+            "sin": (1, 64),
+            "mask": (1, 1, 1, 384),
+        }
+        assert out_shapes == {"hidden": (1, 896), "kv": (1, 16, 1, 64)}
+
+    core_dir = tmp_path / "core"
+    dec_dir = tmp_path / "dec"
+    core_dir.mkdir()
+    dec_dir.mkdir()
+    # Missing from both raises clearly.
+    with pytest.raises(FileNotFoundError, match="ming.dec0.onnx"):
+        MOD.resolve_onnx_source("ming.dec0", core_dir, None, None)
+    # Fallback to core_src_dir when --decode-src-dir omitted.
+    fallback = core_dir / "ming.dec0.onnx"
+    fallback.write_bytes(b"core")
+    assert MOD.resolve_onnx_source("ming.dec0", core_dir, None, None) == fallback
+    # Explicit --decode-src-dir takes precedence over --core-src-dir.
+    explicit = dec_dir / "ming.dec0.onnx"
+    explicit.write_bytes(b"dec")
+    assert MOD.resolve_onnx_source("ming.dec0", core_dir, None, dec_dir) == explicit
+    # Missing inside explicit --decode-src-dir raises clearly instead of silently falling back.
+    with pytest.raises(FileNotFoundError, match="ming.dec1.onnx"):
+        MOD.resolve_onnx_source("ming.dec1", core_dir, None, dec_dir)
+
+    # Causal mask matches decode.py: active slots 0.0, masked slots -10000.0, trailing current slot 0.0.
+    mask0 = MOD._make_causal_mask((1, 1, 1, 384), 0)
+    assert mask0.dtype == np.float32
+    assert mask0.shape == (1, 1, 1, 384)
+    assert np.all(mask0[..., :40] == 0.0)
+    assert np.all(mask0[..., 40:383] == -10000.0)
+    assert mask0[0, 0, 0, 383] == 0.0
