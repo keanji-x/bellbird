@@ -524,7 +524,7 @@ def main():
     p.add_argument("--dec-quant", choices=["w8a8", "w8a16", "mixed_w8", "mixed_b7u16"], default="mixed_b7u16")
     p.add_argument("--decoder-npz", type=Path, default=None, help="Optional QNN decoder weights (default: Vulkan decoder)")
     p.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
-    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--workers", type=int, default=2)
     p.add_argument("--only", nargs="+", default=None, help="Compile selected tags into out_root/partial without touching main bundle")
     a = p.parse_args()
 
@@ -576,6 +576,8 @@ def main():
     import onnxruntime_qnn as oq
 
     env = os.environ.copy()
+    env.setdefault("OPENBLAS_NUM_THREADS", "2")
+    env.setdefault("OMP_NUM_THREADS", "2")
     env["LD_LIBRARY_PATH"] = f"{Path(oq.__file__).resolve().parent}:{env.get('LD_LIBRARY_PATH', '')}"
     compiled_staging = compiled_dir.with_name(compiled_dir.name + ".staging")
     if compiled_staging.exists():

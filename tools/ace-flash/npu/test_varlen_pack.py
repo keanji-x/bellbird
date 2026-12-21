@@ -24,6 +24,7 @@ import build_fast_bundle as bfb  # noqa: E402
 import condition as cond  # noqa: E402
 import pack_ace_qtts as paq  # noqa: E402
 from qtts_packer.format import QuantDType, inspect_qtts_container  # noqa: E402
+from qtts_packer.quant import quantize_q8_0_g32  # noqa: E402
 from tower import PREFIX, Graph  # noqa: E402
 
 
@@ -449,3 +450,28 @@ def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.Capt
     verified = bbpack.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
     assert verified["ok"] is True and verified["signatureVerified"] is True
     assert verified["modelFp"] == fp.hex()
+
+
+def test_quantize_q8_0_g32_chunked_matches_full_and_rejects_bad():
+    """Chunked Q8_0_G32 (non-divisible row_chunk and row_slice) is byte-identical and checks finiteness/shapes."""
+    rng = np.random.default_rng(314)
+    arr = rng.normal(scale=1.5, size=(13, 64)).astype(np.float32)
+    arr[0, :32] = 0.0  # zero group edge case
+    ref_full = quantize_q8_0_g32(arr, group_size=32)
+    assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "full", row_chunk=5) == ref_full
+    assert paq._quantize_q8_0_g32_chunked(_FakeTensor(arr), (13, 64), "fake", row_chunk=5) == ref_full
+
+    ref_slice = quantize_q8_0_g32(arr[2:11], group_size=32)
+    assert paq._quantize_q8_0_g32_chunked(arr, (13, 64), "slice", row_slice=(2, 11), row_chunk=5) == ref_slice
+    assert paq._quantize_q8_0_g32_chunked(_FakeTensor(arr), (13, 64), "slice_t", row_slice=(2, 11), row_chunk=5) == ref_slice
+
+    bad_arr = arr.copy()
+    bad_arr[8, 17] = np.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        paq._quantize_q8_0_g32_chunked(bad_arr, (13, 64), "bad_nan", row_chunk=5)
+    with pytest.raises(ValueError, match="expected shape"):
+        paq._quantize_q8_0_g32_chunked(arr, (14, 64), "bad_shape", row_chunk=5)
+    with pytest.raises(ValueError, match="K%32"):
+        paq._quantize_q8_0_g32_chunked(arr[:, :60], (13, 60), "bad_k", row_chunk=5)
+    with pytest.raises(ValueError, match="out of bounds"):
+        paq._quantize_q8_0_g32_chunked(arr, (13, 64), "bad_slice", row_slice=(2, 14), row_chunk=5)

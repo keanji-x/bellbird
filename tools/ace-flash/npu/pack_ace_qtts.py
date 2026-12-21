@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import struct
 import sys
@@ -36,7 +37,7 @@ from qtts_packer.format import (  # noqa: E402
     TensorModule,
     write_qtts_container,
 )
-from qtts_packer.quant import quantize_q8_0_g32  # noqa: E402
+from qtts_packer.quant import align_up, bf16_u16_to_f32, f32_to_bf16_u16, quantize_q8_0_g32  # noqa: E402
 from qtts_packer.vocab_prune import PrunedVocab  # noqa: E402
 
 TOKENIZER_ENTRY = "dit/tokenizer/tokenizer.json"
@@ -171,6 +172,72 @@ def extract_embedded_tokenizer(gguf_path: Path, entry_name: str = TOKENIZER_ENTR
     return tok_bytes
 
 
+def _tensor_shape(t: Any) -> tuple[int, ...]:
+    if hasattr(t, "tensor_type"):
+        if hasattr(t, "shape"):
+            return tuple(int(x) for x in t.shape[::-1])
+        if t.data.dtype == np.uint8:
+            return tuple(int(x) for x in gguf.quants.quant_shape_from_byte_shape(t.data.shape, t.tensor_type))
+        return tuple(int(x) for x in t.data.shape)
+    return tuple(int(x) for x in (t.shape if isinstance(t, np.ndarray) else np.asarray(t).shape))
+
+
+def _dequant_slice_f32(t: Any, start: int, end: int, name: str) -> np.ndarray:
+    if hasattr(t, "tensor_type"):
+        chunk = gguf.dequantize(t.data[start:end], t.tensor_type).astype(np.float32, copy=False)
+    else:
+        chunk = np.asarray(t[start:end], dtype=np.float32)
+    if not np.all(np.isfinite(chunk)):
+        raise ValueError(f"Non-finite values in tensor {name!r} rows [{start}:{end}]")
+    return np.ascontiguousarray(chunk, dtype=np.float32)
+
+
+def _quantize_q8_0_g32_chunked(
+    tensor_or_arr: Any,
+    expected_shape: tuple[int, int],
+    name: str,
+    row_slice: tuple[int, int] | None = None,
+    row_chunk: int = 4096,
+) -> bytes:
+    """Quantize a 2D [N, K] tensor/array to canonical Q8_0_G32 bytes in bounded row chunks."""
+    if not isinstance(expected_shape, tuple) or len(expected_shape) != 2:
+        raise ValueError(f"{name}: Q8_0_G32 requires 2D expected_shape (N, K), got {expected_shape!r}")
+    exp_n, exp_k = expected_shape
+    if exp_n <= 0 or exp_k <= 0 or exp_k % 32 != 0:
+        raise ValueError(f"{name}: invalid Q8_0_G32 shape {expected_shape!r} (need N>0, K>0, K%32==0)")
+    if not _is_strict_int(row_chunk) or int(row_chunk) <= 0:
+        raise ValueError(f"{name}: row_chunk must be a positive integer, got {row_chunk!r}")
+    row_chunk = int(row_chunk)
+    actual_shape = _tensor_shape(tensor_or_arr)
+    if actual_shape != expected_shape:
+        raise ValueError(f"{name}: expected shape {expected_shape}, got {actual_shape}")
+    if row_slice is None:
+        r_start, r_end = 0, exp_n
+    else:
+        if len(row_slice) != 2 or any(not _is_strict_int(v) for v in row_slice):
+            raise ValueError(f"{name}: invalid row_slice {row_slice!r}")
+        r_start, r_end = int(row_slice[0]), int(row_slice[1])
+        if not (0 <= r_start < r_end <= exp_n):
+            raise ValueError(f"{name}: row_slice ({r_start}, {r_end}) out of bounds for N={exp_n}")
+    n, blocks_per_row = r_end - r_start, exp_k // 32
+    scales_row_bytes = blocks_per_row * 2
+    quants_off = align_up(n * scales_row_bytes, 64)
+    out = bytearray(quants_off + n * exp_k)
+    for s in range(r_start, r_end, row_chunk):
+        e = min(s + row_chunk, r_end)
+        rows = e - s
+        blocks = _dequant_slice_f32(tensor_or_arr, s, e, name).reshape(rows, blocks_per_row, 32)
+        amax = np.max(np.abs(blocks), axis=-1)
+        scales_bf16 = f32_to_bf16_u16(amax / np.float32(127.0))
+        scales_eff = bf16_u16_to_f32(scales_bf16)[..., None]
+        inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
+        q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(rows, exp_k)
+        os_idx, oe_idx = s - r_start, e - r_start
+        out[os_idx * scales_row_bytes : oe_idx * scales_row_bytes] = scales_bf16.astype("<u2").tobytes()
+        out[quants_off + os_idx * exp_k : quants_off + oe_idx * exp_k] = q_i8.tobytes()
+    return bytes(out)
+
+
 def _dequant_f32(weights: Mapping[str, Any], name: str) -> np.ndarray:
     if name not in weights:
         raise ValueError(f"Missing required ACE GGUF tensor: {name!r}")
@@ -254,7 +321,6 @@ def build_ace_qtts(
         pruned_to_orig_ids=np.arange(vocab_count, dtype=np.uint32),
         pruned_tokenizer_json=tokenizer_bytes,
     )
-    vk_f16 = np.frombuffer(vk_blob, dtype=np.float16).copy()
     blobs = [
         _quant_blob("ace.prompt.embed_tokens", prompt_emb, TensorModule.TEXT_EMBEDDING, embed_quant),
         _quant_blob("ace.lyrics.embed_tokens", lyrics_emb, TensorModule.TEXT_EMBEDDING, embed_quant),
@@ -268,7 +334,7 @@ def build_ace_qtts(
         _typed_blob("ace.dit.time_embed", dit_time_emb, TensorModule.CODE_PREDICTOR, QuantDType.F16),
         _typed_blob("ace.dit.null_token", dit_null_token, TensorModule.CODE_PREDICTOR, QuantDType.F32),
         _typed_blob("ace.dit.silence_latents", dit_silence_latents, TensorModule.CODE_PREDICTOR, QuantDType.F32),
-        TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_f16),), vk_blob),
+        TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob),
     ]
     metadata = {
         "model_arch": "ace_music",
@@ -301,56 +367,64 @@ def pack_ace_gguf_to_qtts(
     lyrics_max: int = DEFAULT_LYRICS_MAX,
     text_budget: int = DEFAULT_TEXT_BUDGET,
 ) -> tuple[bytes, int]:
-    """Extract, strictly validate shapes, quantize embeddings, and write ACE `.qtts`."""
+    """Extract, strictly validate shapes, stream-quantize embeddings, and write ACE `.qtts`."""
+    if embed_quant != "q8":
+        raise ValueError(f"Unsupported embed_quant {embed_quant!r}; only 'q8' (Q8_0G32) is supported by QttsContainer")
+    if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
+        raise ValueError("frames, prompt_max, lyrics_max, and text_budget must all be > 0")
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity <= frames:
+        raise ValueError(f"capacity ({capacity}) must be in [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}] and > frames ({frames})")
     tok_bytes = extract_embedded_tokenizer(gguf_path)
+    vocab_count = _validate_tokenizer_bytes(tok_bytes)
+    vocab = PrunedVocab(vocab_count, np.arange(vocab_count, dtype=np.uint32), tok_bytes)
     reader = WeightsOnly(gguf_path)
-    names = reader.fields["audiocpp.tensor_names"].contents()
-    weights = dict(zip(names, reader.tensors, strict=True))
+    weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
 
-    prompt_emb = _assert_shape(_dequant_f32(weights, "dit/prompt_encoder.embed_tokens.weight"), (TEXT_VOCAB_ROWS, 1024), "ace.prompt.embed_tokens")
-    lyrics_emb = _assert_shape(_dequant_f32(weights, "dit/lyrics_encoder.embed_tokens.weight"), (TEXT_VOCAB_ROWS, 1024), "ace.lyrics.embed_tokens")
-    lm_emb = _assert_shape(_dequant_f32(weights, "lm/model.language_model.embed_tokens.weight"), (LM_TOTAL_ROWS, 2048), "lm.embed_tokens")
-    lm_norm_w = _assert_shape(_dequant_f32(weights, "lm/model.language_model.norm.weight"), (2048,), "ace.lm.norm.weight")
-    loop_init_full = _dequant_f32(weights, "loop/initial_state")
-    if loop_init_full.ndim != 2 or loop_init_full.shape[1] != 2048 or capacity > loop_init_full.shape[0]:
-        raise ValueError(f"Invalid loop/initial_state shape {loop_init_full.shape} for capacity={capacity}")
-    loop_decay = _assert_shape(_dequant_f32(weights, "loop/decay"), (2048,), "ace.lm.loop_decay")
-    dit_music_emb = _assert_shape(_dequant_f32(weights, "dit/model.embeddings.ace_music_token_embed.weight"), (LM_MUSIC_COUNT, 512), "ace.dit.music_token_embed")
-    dit_mask_emb = _assert_shape(_dequant_f32(weights, "dit/model.embeddings.mask_embed.weight"), (2, 2048), "ace.dit.mask_embed")
-    dit_time_emb = _assert_shape(_dequant_f32(weights, "dit/model.embeddings.time_embed.weight"), (4096, 2048), "ace.dit.time_embed")
-    dit_null_token = _assert_shape(_dequant_f32(weights, "dit/model.vocal_ref_encoder.null_token"), (2048,), "ace.dit.null_token")
-    dit_silence = _assert_shape(_dequant_f32(weights, "dit/silence_latents"), (10000, 128), "ace.dit.silence_latents")
+    def _req(k: str) -> Any:
+        if k not in weights:
+            raise ValueError(f"Missing required ACE GGUF tensor: {k!r}")
+        return weights[k]
 
-    dec_weights = {
-        k.removeprefix("decoder/"): _dequant_f32(weights, k)
-        for k in weights
-        if k.startswith("decoder/")
-    }
+    def _q8(blob_name: str, key: str, shape: tuple[int, int], sl: tuple[int, int] | None = None) -> TensorBlob:
+        rows = shape[0] if sl is None else (sl[1] - sl[0])
+        return TensorBlob(blob_name, TensorModule.TEXT_EMBEDDING, QuantDType.Q8_0G32, 32, (rows, shape[1]), _quantize_q8_0_g32_chunked(_req(key), shape, blob_name, row_slice=sl))
+
+    blobs = [
+        _q8("ace.prompt.embed_tokens", "dit/prompt_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
+        _q8("ace.lyrics.embed_tokens", "dit/lyrics_encoder.embed_tokens.weight", (TEXT_VOCAB_ROWS, 1024)),
+        _q8("ace.lm.text_embed_tokens", "lm/model.language_model.embed_tokens.weight", (LM_TOTAL_ROWS, 2048), (0, LM_MUSIC_FIRST)),
+        _typed_blob("ace.lm.music_embed_tokens", _dequant_slice_f32(_req("lm/model.language_model.embed_tokens.weight"), LM_MUSIC_FIRST, LM_TOTAL_ROWS, "ace.lm.music_embed_tokens"), TensorModule.TALKER, QuantDType.F16),
+        _typed_blob("ace.lm.norm.weight", _assert_shape(_dequant_f32(weights, "lm/model.language_model.norm.weight"), (2048,), "ace.lm.norm.weight"), TensorModule.TALKER, QuantDType.F32),
+    ]
+    loop_init_t = _req("loop/initial_state")
+    loop_shape = _tensor_shape(loop_init_t)
+    if len(loop_shape) != 2 or loop_shape[1] != 2048 or capacity > loop_shape[0]:
+        raise ValueError(f"Invalid loop/initial_state shape {loop_shape} for capacity={capacity}")
+    blobs += [
+        _typed_blob("ace.lm.loop_initial", _dequant_slice_f32(loop_init_t, 0, capacity, "ace.lm.loop_initial"), TensorModule.TALKER, QuantDType.F16),
+        _typed_blob("ace.lm.loop_decay", _assert_shape(_dequant_f32(weights, "loop/decay"), (2048,), "ace.lm.loop_decay"), TensorModule.TALKER, QuantDType.F32),
+        _typed_blob("ace.dit.music_token_embed", _assert_shape(_dequant_f32(weights, "dit/model.embeddings.ace_music_token_embed.weight"), (LM_MUSIC_COUNT, 512), "ace.dit.music_token_embed"), TensorModule.CODE_PREDICTOR, QuantDType.F16),
+        _typed_blob("ace.dit.mask_embed", _assert_shape(_dequant_f32(weights, "dit/model.embeddings.mask_embed.weight"), (2, 2048), "ace.dit.mask_embed"), TensorModule.CODE_PREDICTOR, QuantDType.F32),
+        _typed_blob("ace.dit.time_embed", _assert_shape(_dequant_f32(weights, "dit/model.embeddings.time_embed.weight"), (4096, 2048), "ace.dit.time_embed"), TensorModule.CODE_PREDICTOR, QuantDType.F16),
+        _typed_blob("ace.dit.null_token", _assert_shape(_dequant_f32(weights, "dit/model.vocal_ref_encoder.null_token"), (2048,), "ace.dit.null_token"), TensorModule.CODE_PREDICTOR, QuantDType.F32),
+        _typed_blob("ace.dit.silence_latents", _assert_shape(_dequant_f32(weights, "dit/silence_latents"), (10000, 128), "ace.dit.silence_latents"), TensorModule.CODE_PREDICTOR, QuantDType.F32),
+    ]
+    dec_weights = {k.removeprefix("decoder/"): _dequant_f32(weights, k) for k in weights if k.startswith("decoder/")}
     vk_blob = pack_weights_dict(dec_weights)
-
-    return build_ace_qtts(
-        output_path,
-        prompt_emb=prompt_emb,
-        lyrics_emb=lyrics_emb,
-        lm_text_emb=lm_emb[:LM_MUSIC_FIRST],
-        lm_music_emb=lm_emb[LM_MUSIC_FIRST:LM_TOTAL_ROWS],
-        lm_norm_w=lm_norm_w,
-        loop_initial=loop_init_full[:capacity],
-        loop_decay=loop_decay,
-        dit_music_emb=dit_music_emb,
-        dit_mask_emb=dit_mask_emb,
-        dit_time_emb=dit_time_emb,
-        dit_null_token=dit_null_token,
-        dit_silence_latents=dit_silence,
-        vk_blob=vk_blob,
-        tokenizer_bytes=tok_bytes,
-        embed_quant=embed_quant,
-        capacity=capacity,
-        frames=frames,
-        prompt_max=prompt_max,
-        lyrics_max=lyrics_max,
-        text_budget=text_budget,
-    )
+    del dec_weights
+    gc.collect()
+    if not vk_blob or len(vk_blob) % 256 != 0:
+        raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
+    blobs.append(TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob))
+    metadata = {
+        "model_arch": "ace_music", "model_id": "ace_music_flash", "preset": "v1_flash",
+        "sample_rate": 48000, "frame_rate_hz": 25.0,
+        "model_config": {
+            **SPECIAL_TOKENS, "embed_quant": embed_quant, "capacity": int(capacity), "frames": int(frames),
+            "prompt_max": int(prompt_max), "lyrics_max": int(lyrics_max), "text_budget": int(text_budget),
+        },
+    }
+    return write_qtts_container(output_path, metadata, blobs, vocab, prefix_kvs=[], flags=0), output_path.stat().st_size
 
 
 def main() -> None:
