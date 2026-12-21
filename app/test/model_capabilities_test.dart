@@ -340,6 +340,8 @@ void main() {
         expect(find.text('灵小柔'), findsWidgets);
         // Safe verified packId is shown; filesystem path is never surfaced.
         expect(find.text('bellbird-ming-v79'), findsOneWidget);
+        expect(find.byKey(const Key('model_info_modality_tts')), findsOneWidget);
+        expect(find.byKey(const Key('model_info_modality_music')), findsNothing);
         expect(find.textContaining('/data/user'), findsNothing);
         expect(find.text('NPU'), findsWidgets);
         expect(
@@ -504,6 +506,8 @@ void main() {
         await tester.tap(find.byKey(const Key('model_info_btn')));
         await tester.pumpAndSettle();
         expect(find.text('ace-flash-v79'), findsOneWidget);
+        expect(find.byKey(const Key('model_info_modality_music')), findsOneWidget);
+        expect(find.byKey(const Key('model_info_modality_tts')), findsNothing);
         expect(find.text(AppStrings.en.modelInfoMusicNote), findsOneWidget);
         Navigator.of(
           tester.element(find.byKey(const Key('model_info_sheet'))),

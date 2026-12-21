@@ -357,9 +357,9 @@ class AppStrings {
     zh: '已安装',
   );
   String get modelAvailableSection => _pick(
-    en: 'Models',
-    es: 'Modelos',
-    zh: '模型',
+    en: 'Available',
+    es: 'Disponibles',
+    zh: '可获取',
   );
   String get modelCapTts => _pick(
     en: 'Text to speech',

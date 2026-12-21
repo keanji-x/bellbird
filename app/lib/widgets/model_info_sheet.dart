@@ -84,7 +84,35 @@ Future<bool?> showModelInfoSheet({
               ],
               _InfoRow(
                 label: s.modelInfoActiveModelLabel,
-                value: modelDisplay,
+                valueWidget: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    PlayerIcon(
+                      isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast,
+                      key: Key(
+                        isMusic
+                            ? 'model_info_modality_music'
+                            : 'model_info_modality_tts',
+                      ),
+                      size: 14,
+                      color: palette.accent,
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        modelDisplay,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: const TextStyle(
+                          color: sheetInk,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
               if (htpActive != null) ...[
                 _hairline(),

@@ -5,11 +5,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/model_benchmark.dart';
+import '../models/model_capabilities.dart';
 import '../models/model_catalog.dart';
 import '../models/model_guide_info.dart';
 import '../models/voice_models.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
+import '../widgets/player_symbol.dart';
 import 'benchmark_page.dart';
 
 enum _ModelSource { cn, intl, local }
@@ -118,6 +120,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         _selectedLocalFileName = parts[1];
       }
     }
+    _syncSelectionWithVisibleCatalog();
     _downloadSub = widget.bridge.modelDownloadEvents.listen(_onDownloadEvent);
     unawaited(_loadInitialData());
   }
@@ -132,6 +135,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           _downloading) {
         _abortDownloadForUnsupportedChip();
       }
+    }
+    if (widget.engineStatus != oldWidget.engineStatus) {
+      _syncSelectionWithVisibleCatalog();
     }
   }
 
@@ -339,20 +345,150 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   Future<void> _refreshInstalledLocal() async {
     final items = await widget.bridge.listInstalledLocalModels();
     if (!mounted) return;
-    setState(() => _installedLocal = items);
+    setState(() {
+      _installedLocal = items;
+      _syncSelectionWithVisibleCatalog();
+    });
   }
 
   void _applyCatalog(ModelCatalog next) {
-    final available = next.models
-        .where((m) => m.status == ModelCatalogStatus.available)
-        .toList(growable: false);
     setState(() {
       _catalog = next;
-      if (available.isNotEmpty &&
-          !available.any((m) => m.id == _selectedModelId)) {
-        _selectedModelId = available.first.id;
-      }
+      _syncSelectionWithVisibleCatalog();
     });
+  }
+
+  bool get _hasExternalActiveRow {
+    final activeName = widget.engineStatus.modelName.trim();
+    final activeSource = widget.engineStatus.modelSourceKey.trim();
+    if (!widget.engineStatus.ready || activeName.isEmpty) return false;
+    // `private_files` and `bbpack:*` live strictly inside `filesDir/models/`,
+    // which `_installedLocal` authoritatively enumerates. Once deleted, a
+    // stale `engineStatus` snapshot must never resurrect a ghost active row
+    // or exclude the catalog entry from Available.
+    if (activeSource == 'private_files' || activeSource.startsWith('bbpack:')) {
+      return false;
+    }
+    return !_installedLocal.any(
+      (item) => item.matchesActiveEngine(widget.engineStatus),
+    );
+  }
+
+  /// True when a `.bbpack` was upgraded in place on disk (same `packId`,
+  /// different `sourceKey`) while the previous version stays loaded in memory.
+  /// Keeps the running version visibly separate without resurrecting deleted
+  /// packs or masking catalog availability.
+  bool get _hasSupersededActiveBbpackRow {
+    final activeName = widget.engineStatus.modelName.trim();
+    final activeSource = widget.engineStatus.modelSourceKey.trim();
+    if (!widget.engineStatus.ready ||
+        activeName.isEmpty ||
+        !activeSource.startsWith('bbpack:')) {
+      return false;
+    }
+    final parts = activeSource.split(':');
+    if (parts.length < 2 || parts[1].isEmpty) return false;
+    final activePackId = parts[1];
+    if (_installedLocal.any(
+      (item) => item.matchesActiveEngine(widget.engineStatus),
+    )) {
+      return false;
+    }
+    return _installedLocal.any(
+      (item) => item.isBbpack && item.packId == activePackId,
+    );
+  }
+
+  static String _stemOf(String raw, String extension) {
+    final normalized = raw.trim().replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    var base = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+    final lowerExt = extension.toLowerCase();
+    if (base.toLowerCase().endsWith(lowerExt)) {
+      base = base.substring(0, base.length - lowerExt.length);
+    }
+    return base.trim().toLowerCase();
+  }
+
+  bool _installedItemMatchesCatalogEntry(
+    InstalledLocalModel item,
+    ModelCatalogEntry entry,
+  ) {
+    final entryId = entry.id.trim().toLowerCase();
+    if (entryId.isEmpty) return false;
+    if (item.isBbpack) {
+      final modelId = item.modelId?.trim().toLowerCase();
+      if (modelId != null && modelId.isNotEmpty && modelId == entryId) {
+        return true;
+      }
+      final packId = item.packId?.trim().toLowerCase();
+      if (packId != null && packId.isNotEmpty) {
+        for (final target in entry.targets.values) {
+          final targetStem = _stemOf(target.fileName, '.bbpack');
+          if (targetStem.isNotEmpty && packId == targetStem) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    final qttsStem = _stemOf(item.fileName, '.qtts');
+    return qttsStem.isNotEmpty && qttsStem == entryId;
+  }
+
+  ModelCatalogEntry? _catalogEntryForInstalledItem(InstalledLocalModel item) {
+    for (final entry in _catalog.models) {
+      if (entry.status == ModelCatalogStatus.comingSoon) continue;
+      if (_installedItemMatchesCatalogEntry(item, entry)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  String _installedDisplayName(InstalledLocalModel item, AppStrings s) {
+    if (!item.isBbpack) return item.fileName;
+    final match = _catalogEntryForInstalledItem(item);
+    return match != null ? _entryName(match, s) : item.packId!;
+  }
+
+  bool _isCatalogEntryInstalled(ModelCatalogEntry entry) {
+    if (entry.status == ModelCatalogStatus.comingSoon) return false;
+    for (final item in _installedLocal) {
+      if (!item.compatible) continue;
+      if (_installedItemMatchesCatalogEntry(item, entry)) {
+        return true;
+      }
+    }
+    if (_hasExternalActiveRow) {
+      final activeStem = _stemOf(widget.engineStatus.modelName, '.qtts');
+      final entryId = entry.id.trim().toLowerCase();
+      if (activeStem.isNotEmpty && activeStem == entryId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  List<ModelCatalogEntry> get _visibleCatalogModels {
+    if (widget.onboarding) return _catalog.models;
+    return _catalog.models
+        .where((e) => !_isCatalogEntryInstalled(e))
+        .toList(growable: false);
+  }
+
+  void _syncSelectionWithVisibleCatalog() {
+    final available = _visibleCatalogModels
+        .where((m) => m.status == ModelCatalogStatus.available)
+        .toList(growable: false);
+    if (available.isEmpty) {
+      _selectedModelId = '';
+      if (!widget.onboarding) {
+        _manageShowAcquire = false;
+      }
+    } else if (!available.any((m) => m.id == _selectedModelId)) {
+      _selectedModelId = available.first.id;
+    }
   }
 
   void _selectSource(_ModelSource next) {
@@ -382,7 +518,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   ModelCatalogEntry? get _selectedEntry {
-    for (final entry in _catalog.models) {
+    for (final entry in _visibleCatalogModels) {
       if (entry.id == _selectedModelId &&
           entry.status == ModelCatalogStatus.available) {
         return entry;
@@ -462,7 +598,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }) async {
     if (_downloading || _importing) return;
     final s = AppStrings.of(context);
-    final displayName = item.isBbpack ? item.packId! : item.fileName;
+    final displayName = _installedDisplayName(item, s);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -601,6 +737,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               : ModelDownloadStage.failed;
           _downloadProgress = 1.0;
           _bytesPerSecond = 0;
+          if (!widget.onboarding) {
+            _manageShowAcquire = false;
+          }
         });
         await Future.wait([_refreshInstalledLocal(), _refreshBenchmarks()]);
         if (!mounted ||
@@ -866,14 +1005,27 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     return entry.name;
   }
 
+  bool _isMusicEntry(ModelCatalogEntry? entry) =>
+      entry != null &&
+      entry.capabilities.contains(ModelCapability.musicGeneration);
+
+  bool _isMusicInstalledItem(InstalledLocalModel item) {
+    final match = _catalogEntryForInstalledItem(item);
+    if (match != null) return _isMusicEntry(match);
+    if (item.matchesActiveEngine(widget.engineStatus)) {
+      return ModelModality.fromRaw(widget.engineStatus.modality) ==
+          ModelModality.music;
+    }
+    return false;
+  }
+
   String _capabilitiesLabel(ModelCatalogEntry entry, AppStrings s) {
     final labels = <String>[];
     for (final cap in entry.capabilities) {
       switch (cap) {
-        case ModelCapability.tts:
-          labels.add(s.modelCapTts);
         case ModelCapability.voiceClone:
           labels.add(s.modelCapVoiceClone);
+        case ModelCapability.tts:
         case ModelCapability.musicGeneration:
         case ModelCapability.unknown:
           break;
@@ -893,6 +1045,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final hairline = pal.ink.withValues(alpha: 0.11);
+    final visibleCatalog = _visibleCatalogModels;
+    final showInstalledSection =
+        !widget.onboarding &&
+        (_installedLocal.isNotEmpty || _hasExternalActiveRow);
+    final showAvailableSection = widget.onboarding || visibleCatalog.isNotEmpty;
     final body = widget.onboarding && !_isChipSupported
         ? _buildChipGuidanceBody(s, pal, hairline)
         : Column(
@@ -927,25 +1084,29 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                         ),
                       ),
                       const SizedBox(height: 22),
-                      if (!widget.onboarding &&
-                          (_installedLocal.isNotEmpty ||
-                              widget.engineStatus.ready)) ...[
+                      if (showInstalledSection) ...[
                         _buildSectionLabel(s.modelInstalledSection, pal),
                         const SizedBox(height: 4),
                         Divider(height: 1, thickness: 0.8, color: hairline),
                         ..._buildInstalledRows(s, pal, hairline),
-                        const SizedBox(height: 24),
+                        if (showAvailableSection) const SizedBox(height: 24),
+                      ],
+                      if (showInstalledSection && showAvailableSection) ...[
                         _buildSectionLabel(s.modelAvailableSection, pal),
                         const SizedBox(height: 4),
                       ],
                       if (!widget.onboarding && !_isChipSupported) ...[
+                        if (!showAvailableSection && showInstalledSection)
+                          const SizedBox(height: 24),
                         _buildManageChipNotice(s, pal, hairline),
-                        const SizedBox(height: 16),
+                        if (showAvailableSection) const SizedBox(height: 16),
                       ],
-                      Divider(height: 1, thickness: 0.8, color: hairline),
-                      for (final entry in _catalog.models) ...[
-                        _buildCatalogRow(entry, s, pal),
+                      if (showAvailableSection) ...[
                         Divider(height: 1, thickness: 0.8, color: hairline),
+                        for (final entry in visibleCatalog) ...[
+                          _buildCatalogRow(entry, s, pal),
+                          Divider(height: 1, thickness: 0.8, color: hairline),
+                        ],
                       ],
                       if (widget.onboarding || _manageShowAcquire) ...[
                         const SizedBox(height: 24),
@@ -1390,14 +1551,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     final activeName = widget.engineStatus.modelName.trim();
     final selectedLocal = _selectedLocalFileName;
     final showExternalActiveRow =
-        widget.engineStatus.ready &&
-        activeName.isNotEmpty &&
-        !_installedLocal.any((item) => item.matchesActiveEngine(widget.engineStatus));
+        _hasExternalActiveRow || _hasSupersededActiveBbpackRow;
     if (showExternalActiveRow) {
       final bench = _benchmarkForModel(
         sourceKey: widget.engineStatus.modelSourceKey,
         modelName: activeName,
       );
+      final activeIsMusic =
+          ModelModality.fromRaw(widget.engineStatus.modality) ==
+          ModelModality.music;
       rows.add(
         _buildInstalledRow(
           rowKey: const Key('installed_active_pack_row'),
@@ -1407,6 +1569,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           benchmarkStatus: _benchmarkStatusLabel(bench, s),
           sizeLabel: '',
           selected: selectedLocal == null,
+          isMusic: activeIsMusic,
           pal: pal,
           onTap: null,
           benchmarkActionLabel: s.benchmarkTriggerAction,
@@ -1442,7 +1605,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ? const Key('model_bench_trigger')
               : Key('model_bench_trigger_${item.fileName}'),
           deleteButtonKey: Key('delete_model_btn_${item.fileName}'),
-          title: item.isBbpack ? item.packId! : item.fileName,
+          title: _installedDisplayName(item, s),
           subtitle: subtitle,
           benchmarkStatus: item.compatible
               ? _benchmarkStatusLabel(bench, s)
@@ -1450,6 +1613,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           sizeLabel: _formatSize(item.sizeBytes),
           selected: isSelected,
           incompatible: !item.compatible,
+          isMusic: _isMusicInstalledItem(item),
           pal: pal,
           onTap: item.compatible
               ? () => _selectInstalledModel(item.fileName)
@@ -1485,6 +1649,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     required String sizeLabel,
     required bool selected,
     bool incompatible = false,
+    bool isMusic = false,
     required MorandiPalette pal,
     required VoidCallback? onTap,
     String? benchmarkActionLabel,
@@ -1497,61 +1662,142 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Icon(
-            incompatible
-                ? Icons.error_outline_rounded
-                : (selected
-                    ? Icons.check_circle_rounded
-                    : Icons.inventory_2_outlined),
-            size: 19,
-            color: incompatible
-                ? pal.inkSecondary.withValues(alpha: 0.72)
-                : (selected ? pal.accent : pal.inkSecondary),
+          _ModalityGlyph(
+            isMusic: isMusic,
+            selected: !incompatible && selected,
+            incompatible: incompatible,
+            pal: pal,
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: incompatible ? pal.inkSecondary : pal.ink,
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 2,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Text(
-                      subtitle,
-                      style: TextStyle(
-                        color: (!incompatible && selected)
-                            ? pal.accent
-                            : pal.inkSecondary,
-                        fontSize: 12.5,
+                    Expanded(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: incompatible
+                                  ? pal.inkSecondary
+                                  : pal.ink,
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          if (sizeLabel.isNotEmpty)
+                            Text(
+                              sizeLabel,
+                              style: TextStyle(
+                                color: pal.inkSecondary,
+                                fontSize: 13,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                        ],
                       ),
                     ),
-                    if (benchmarkStatus != null) ...[
-                      Text(
-                        '·',
-                        style: TextStyle(
-                          color: pal.inkSecondary.withValues(alpha: 0.55),
-                          fontSize: 12.5,
+                    if (deleteButtonKey != null) ...[
+                      const SizedBox(width: 4),
+                      IconButton(
+                        key: deleteButtonKey,
+                        tooltip: deleteTooltip,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.all(6),
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
+                        onPressed: onDeleteTap,
+                        icon: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 18,
+                          color: pal.inkSecondary.withValues(alpha: 0.72),
                         ),
                       ),
-                      Text(
-                        benchmarkStatus,
-                        style: TextStyle(
-                          color: pal.inkSecondary,
-                          fontSize: 12.5,
-                          fontFeatures: const [FontFeature.tabularFigures()],
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Wrap(
+                        spacing: 0,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            subtitle,
+                            style: TextStyle(
+                              color: (!incompatible && selected)
+                                  ? pal.accent
+                                  : pal.inkSecondary,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          if (benchmarkStatus != null)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  ' · ',
+                                  style: TextStyle(
+                                    color: pal.inkSecondary.withValues(
+                                      alpha: 0.55,
+                                    ),
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                                Flexible(
+                                  child: Text(
+                                    benchmarkStatus,
+                                    style: TextStyle(
+                                      color: pal.inkSecondary,
+                                      fontSize: 12.5,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (benchmarkActionLabel != null &&
+                        onBenchmarkTap != null) ...[
+                      const SizedBox(width: 6),
+                      InkWell(
+                        key: benchmarkTriggerKey,
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: onBenchmarkTap,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            '$benchmarkActionLabel ›',
+                            style: TextStyle(
+                              color: pal.accent,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -1560,52 +1806,6 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ],
             ),
           ),
-          if (sizeLabel.isNotEmpty) ...[
-            const SizedBox(width: 8),
-            Text(
-              sizeLabel,
-              style: TextStyle(
-                color: pal.inkSecondary,
-                fontSize: 13,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-          ],
-          if (benchmarkActionLabel != null && onBenchmarkTap != null) ...[
-            const SizedBox(width: 6),
-            InkWell(
-              key: benchmarkTriggerKey,
-              borderRadius: BorderRadius.circular(8),
-              onTap: onBenchmarkTap,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                child: Text(
-                  '$benchmarkActionLabel ›',
-                  style: TextStyle(
-                    color: pal.accent,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-            ),
-          ],
-          if (deleteButtonKey != null) ...[
-            const SizedBox(width: 2),
-            IconButton(
-              key: deleteButtonKey,
-              tooltip: deleteTooltip,
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.all(6),
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              onPressed: onDeleteTap,
-              icon: Icon(
-                Icons.delete_outline_rounded,
-                size: 18,
-                color: pal.inkSecondary.withValues(alpha: 0.72),
-              ),
-            ),
-          ],
         ],
       ),
     );
@@ -1631,12 +1831,17 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     MorandiPalette pal,
   ) {
     final isComingSoon = entry.status == ModelCatalogStatus.comingSoon;
+    final isMusic = _isMusicEntry(entry);
     final isSelected = !isComingSoon && _selectedModelId == entry.id;
+    final showSelectedHighlight =
+        isSelected && (widget.onboarding || _manageShowAcquire);
     final target = _targetForDevice(entry);
     final displayBytes =
         (target != null && target.sizeBytes > 0) ? target.sizeBytes : entry.sizeBytes;
     final sizeText = isComingSoon ? '' : _formatSize(displayBytes);
-    final caps = isComingSoon ? '' : _capabilitiesLabel(entry, s);
+    final subtitle = isComingSoon
+        ? s.modelComingSoon
+        : _capabilitiesLabel(entry, s);
     final titleColor = isComingSoon
         ? pal.inkSecondary.withValues(alpha: 0.48)
         : pal.ink;
@@ -1649,26 +1854,33 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
+          _ModalityGlyph(
+            isMusic: isMusic,
+            selected: showSelectedHighlight,
+            muted: isComingSoon,
+            pal: pal,
+          ),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Flexible(
-                      child: Text(
-                        _entryName(entry, s),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: titleColor,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w500,
-                        ),
+                    Text(
+                      _entryName(entry, s),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: titleColor,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
-                    if (sizeText.isNotEmpty) ...[
-                      const SizedBox(width: 10),
+                    if (sizeText.isNotEmpty)
                       Text(
                         sizeText,
                         key: Key('model_size_${entry.id}'),
@@ -1678,14 +1890,15 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
-                    ],
                   ],
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  isComingSoon ? s.modelComingSoon : caps,
-                  style: TextStyle(color: subColor, fontSize: 13),
-                ),
+                if (subtitle.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitle,
+                    style: TextStyle(color: subColor, fontSize: 13),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1694,12 +1907,22 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
             if (widget.onboarding || _manageShowAcquire)
               _RadioDot(selected: isSelected, accent: pal.accent, ink: pal.ink)
             else
-              Text(
-                '${s.modelGetAction} ›',
-                style: TextStyle(
-                  color: pal.accent,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
+              Flexible(
+                flex: 0,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 96),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '${s.modelGetAction} ›',
+                      maxLines: 1,
+                      style: TextStyle(
+                        color: pal.accent,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
                 ),
               ),
         ],
@@ -2086,6 +2309,62 @@ class _DownloadStageBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ModalityGlyph extends StatelessWidget {
+  const _ModalityGlyph({
+    required this.isMusic,
+    required this.pal,
+    this.selected = false,
+    this.muted = false,
+    this.incompatible = false,
+  });
+
+  final bool isMusic;
+  final MorandiPalette pal;
+  final bool selected;
+  final bool muted;
+  final bool incompatible;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = incompatible
+        ? pal.ink.withValues(alpha: 0.05)
+        : selected
+        ? pal.accent.withValues(alpha: 0.14)
+        : muted
+        ? pal.ink.withValues(alpha: 0.04)
+        : pal.ink.withValues(alpha: 0.06);
+    final fg = incompatible
+        ? pal.inkSecondary.withValues(alpha: 0.72)
+        : selected
+        ? pal.accent
+        : muted
+        ? pal.inkSecondary.withValues(alpha: 0.42)
+        : pal.inkSecondary;
+
+    return Container(
+      width: 30,
+      height: 30,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: incompatible
+          ? Icon(Icons.error_outline_rounded, size: 17, color: fg)
+          : PlayerIcon(
+              isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast,
+              key: Key(
+                isMusic
+                    ? 'model_modality_icon_music'
+                    : 'model_modality_icon_tts',
+              ),
+              size: 17,
+              color: fg,
+            ),
     );
   }
 }
