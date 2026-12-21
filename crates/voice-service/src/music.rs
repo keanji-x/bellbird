@@ -144,6 +144,9 @@ impl MusicRequestParams {
                 self.duration_secs
             )));
         }
+        if self.bpm == Some(0) {
+            return Err(TtsError::InvalidArgument("bpm must be > 0".into()));
+        }
         if let Some(t) = self.temperature {
             if !t.is_finite() || t < 0.0 {
                 return Err(TtsError::InvalidArgument("invalid temperature".into()));
@@ -695,6 +698,8 @@ mod tests {
     #[test]
     fn request_json_validation_and_pcm_conversion() {
         assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0}"#).is_ok());
+        assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"bpm":90}"#).is_ok());
+        assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"bpm":0}"#).is_err());
         assert!(parse_music_request_json(r#"{"caption":"  ","duration_secs":10.0}"#).is_err());
         assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":1.9}"#).is_err());
         assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":120.1}"#).is_err());

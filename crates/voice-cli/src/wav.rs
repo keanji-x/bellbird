@@ -1,6 +1,6 @@
 //! Shared PCM16 WAV writers (mono & streaming mono/stereo) and PCM quality metrics for `voice-cli`.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -104,9 +104,11 @@ pub(crate) struct StreamingWavWriter {
 }
 
 impl StreamingWavWriter {
-    pub(crate) fn create(path: &Path, sample_rate: u32, channels: u16) -> io::Result<Self> {
+    /// Create a new WAV file exclusively (`O_CREAT | O_EXCL`), refusing to overwrite any existing file.
+    pub(crate) fn create_exclusive(path: &Path, sample_rate: u32, channels: u16) -> io::Result<Self> {
         let (block_align, _) = validate_wav_format(sample_rate, channels)?;
-        let mut writer = BufWriter::new(File::create(path)?);
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut writer = BufWriter::new(file);
         write_wav_header_with_channels(&mut writer, sample_rate, channels, 0)?;
         Ok(Self {
             writer,
@@ -273,11 +275,12 @@ mod tests {
     #[test]
     fn streaming_wav_writer_supports_mono_and_stereo_chunked_writes() {
         let dir = std::env::temp_dir().join(format!("voice_cli_stream_wav_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
 
         // Mono chunked write
         let mono_path = dir.join("mono.wav");
-        let mut mono = StreamingWavWriter::create(&mono_path, 24_000, 1).unwrap();
+        let mut mono = StreamingWavWriter::create_exclusive(&mono_path, 24_000, 1).unwrap();
         let c1 = [1i16.to_le_bytes(), (-2i16).to_le_bytes()].concat();
         let c2 = [32767i16.to_le_bytes()].concat();
         mono.write_pcm16_bytes(&c1).unwrap();
@@ -298,7 +301,7 @@ mod tests {
 
         // Stereo chunked write (48 kHz, num_channels=2, block_align=4, byte_rate=192000)
         let stereo_path = dir.join("stereo.wav");
-        let mut stereo = StreamingWavWriter::create(&stereo_path, 48_000, 2).unwrap();
+        let mut stereo = StreamingWavWriter::create_exclusive(&stereo_path, 48_000, 2).unwrap();
         let s1 = [100i16, -100, 200, -200].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
         let s2 = [300i16, -300].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
         stereo.write_pcm16_bytes(&s1).unwrap();
@@ -322,9 +325,9 @@ mod tests {
         assert_eq!(&sb[52..56], &s2);
 
         // Invalid formats rejected
-        assert_eq!(StreamingWavWriter::create(&dir.join("bad0.wav"), 48_000, 0).err().unwrap().kind(), ErrorKind::InvalidInput);
-        assert_eq!(StreamingWavWriter::create(&dir.join("bad3.wav"), 48_000, 3).err().unwrap().kind(), ErrorKind::InvalidInput);
-        assert_eq!(StreamingWavWriter::create(&dir.join("bad_sr.wav"), 0, 2).err().unwrap().kind(), ErrorKind::InvalidInput);
+        assert_eq!(StreamingWavWriter::create_exclusive(&dir.join("bad0.wav"), 48_000, 0).err().unwrap().kind(), ErrorKind::InvalidInput);
+        assert_eq!(StreamingWavWriter::create_exclusive(&dir.join("bad3.wav"), 48_000, 3).err().unwrap().kind(), ErrorKind::InvalidInput);
+        assert_eq!(StreamingWavWriter::create_exclusive(&dir.join("bad_sr.wav"), 0, 2).err().unwrap().kind(), ErrorKind::InvalidInput);
 
         // RIFF u32 overflow protection on append
         assert_eq!(checked_chunk_append(u32::MAX - 36, 0, 4).unwrap(), u32::MAX - 36);

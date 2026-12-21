@@ -1,7 +1,8 @@
 //! `voice-cli music` subcommand: drives music generation strictly through `voice-service`
 //! (`voice_engine`), sharing the exact same runtime kernel as the Android app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use voice_contract::{CancelToken, ModelSource};
@@ -14,7 +15,7 @@ use voice_runtime::ModelLoadConfig;
 
 use crate::wav::StreamingWavWriter;
 
-pub(crate) const USAGE: &str = "voice-cli music --qtts <file.qtts> --out <out.wav> [--cache-dir <dir>] [--accel-dir <dir>] [--self-check | --request-json <json> | [--prompt <str>] [--lyrics <str>] [--bpm <f32>] [--key <str>] [--duration-secs <f32>] [--seed <u64>]]";
+pub(crate) const USAGE: &str = "voice-cli music --qtts <file.qtts> --out <out.wav> [--cache-dir <dir>] [--accel-dir <dir>] [--self-check | --request-json <json> | [--prompt <str>] [--lyrics <str>] [--bpm <u16>] [--key <str>] [--duration-secs <f32>] [--seed <u64>]]";
 
 const DEFAULT_DURATION_SECS: f32 = 10.0;
 const DEFAULT_SEED: u64 = 42;
@@ -44,6 +45,149 @@ impl Drop for EngineResetGuard {
     }
 }
 
+struct TempOutputGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn canonical_target_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let file_name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::canonicalize(parent).ok().map(|p| p.join(file_name))
+}
+
+fn validate_output_target(qtts_path: &Path, out_wav: &Path) -> Result<(), String> {
+    if out_wav.as_os_str().is_empty()
+        || out_wav.file_name().is_none()
+        || out_wav.to_string_lossy().ends_with(std::path::is_separator)
+    {
+        return Err(format!("invalid --out path `{}`", out_wav.display()));
+    }
+    if out_wav.is_dir() {
+        return Err(format!(
+            "--out `{}` is a directory, expected a WAV file path",
+            out_wav.display()
+        ));
+    }
+    if out_wav == qtts_path {
+        return Err(format!(
+            "--out `{}` must not point to the same file as --qtts",
+            out_wav.display()
+        ));
+    }
+    #[cfg(unix)]
+    if let (Ok(qm), Ok(om)) = (std::fs::metadata(qtts_path), std::fs::metadata(out_wav)) {
+        use std::os::unix::fs::MetadataExt;
+        if qm.dev() == om.dev() && qm.ino() == om.ino() {
+            return Err(format!(
+                "--out `{}` refers to the same inode as --qtts `{}`",
+                out_wav.display(),
+                qtts_path.display()
+            ));
+        }
+    }
+    if let (Some(qc), Some(oc)) = (canonical_target_path(qtts_path), canonical_target_path(out_wav)) {
+        if qc == oc {
+            return Err(format!(
+                "--out `{}` resolves to the same path as --qtts `{}`",
+                out_wav.display(),
+                qtts_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_atomic_temp_wav(
+    out_wav: &Path,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<(StreamingWavWriter, TempOutputGuard), String> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let parent = out_wav
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.exists() && !parent.is_dir() {
+        return Err(format!(
+            "output parent `{}` is not a directory",
+            parent.display()
+        ));
+    }
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
+    let file_name = out_wav
+        .file_name()
+        .ok_or_else(|| format!("invalid --out path `{}`", out_wav.display()))?
+        .to_string_lossy();
+    let pid = std::process::id();
+
+    for _ in 0..32 {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match StreamingWavWriter::create_exclusive(&tmp_path, sample_rate, channels) {
+            Ok(writer) => {
+                return Ok((
+                    writer,
+                    TempOutputGuard {
+                        path: tmp_path,
+                        active: true,
+                    },
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("create temp WAV {}: {err}", tmp_path.display()));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp WAV next to `{}`",
+        out_wav.display()
+    ))
+}
+
+fn stream_to_atomic_wav<F>(
+    qtts_path: &Path,
+    out_wav: &Path,
+    sample_rate: u32,
+    channels: u16,
+    write_chunks: F,
+) -> Result<u32, String>
+where
+    F: FnOnce(&mut StreamingWavWriter) -> Result<(), String>,
+{
+    validate_output_target(qtts_path, out_wav)?;
+    let (mut wav, mut tmp_guard) = create_atomic_temp_wav(out_wav, sample_rate, channels)?;
+    write_chunks(&mut wav)?;
+    let data_bytes = wav
+        .finish()
+        .map_err(|e| format!("finalize {}: {e}", tmp_guard.path.display()))?;
+    std::fs::rename(&tmp_guard.path, out_wav).map_err(|e| {
+        format!(
+            "rename {} -> {}: {e}",
+            tmp_guard.path.display(),
+            out_wav.display()
+        )
+    })?;
+    tmp_guard.active = false;
+    Ok(data_bytes)
+}
+
 fn take_value<'a>(
     args: &'a [String],
     idx: &mut usize,
@@ -55,6 +199,9 @@ fn take_value<'a>(
     };
     if !allow_empty && val.trim().is_empty() {
         return Err(format!("{flag} requires a non-empty value"));
+    }
+    if val.starts_with("--") {
+        return Err(format!("missing value for {flag} (got option `{val}`)"));
     }
     *idx += 2;
     Ok(val)
@@ -69,16 +216,16 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String>
 }
 
 fn parse_bpm_flag(raw: &str) -> Result<u16, String> {
-    let val: f32 = raw
+    let val: u16 = raw
         .parse()
-        .map_err(|_| format!("invalid --bpm `{raw}` (expected positive integer BPM)"))?;
-    if !val.is_finite() || val < 1.0 || val > f32::from(u16::MAX) || val.fract() != 0.0 {
+        .map_err(|_| format!("invalid --bpm `{raw}` (expected integer in 1..={})", u16::MAX))?;
+    if val == 0 {
         return Err(format!(
-            "invalid --bpm `{raw}` (expected finite integer in 1..={})",
+            "invalid --bpm `{raw}` (expected integer in 1..={})",
             u16::MAX
         ));
     }
-    Ok(val as u16)
+    Ok(val)
 }
 
 fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
@@ -217,6 +364,9 @@ fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
 }
 
 fn execute(cli: MusicCliArgs) -> Result<(), String> {
+    // Fail-Fast before initializing any multi-GB model: never clobber --qtts or write to a directory.
+    validate_output_target(&cli.qtts_path, &cli.out_wav)?;
+
     let source = ModelSource::FilePath(cli.qtts_path.to_string_lossy().into_owned());
     let cache_dir_str = cli.cache_dir.to_string_lossy().into_owned();
     let t_init = Instant::now();
@@ -244,11 +394,6 @@ fn execute(cli: MusicCliArgs) -> Result<(), String> {
         return Err("active music engine reported sample_rate = 0".into());
     }
 
-    if let Some(parent) = cli.out_wav.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
-    }
-
     let cancel = CancelToken::new();
     let t_req = Instant::now();
     let handle = match cli.mode {
@@ -257,42 +402,39 @@ fn execute(cli: MusicCliArgs) -> Result<(), String> {
     }
     .map_err(|e| format!("open music stream failed: {e}"))?;
 
-    let mut wav = StreamingWavWriter::create(&cli.out_wav, sample_rate, MUSIC_CHANNELS)
-        .map_err(|e| format!("create {}: {e}", cli.out_wav.display()))?;
     let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut ttfa_ms: Option<f64> = None;
 
-    let stream_res = (|| -> Result<u32, String> {
-        while let Some(meta) = handle
-            .read_pcm_into(&mut chunk_buf)
-            .map_err(|e| format!("read_pcm_into failed: {e}"))?
-        {
-            let n = meta.bytes_written as usize;
-            if n > 0 {
-                if ttfa_ms.is_none() {
-                    ttfa_ms = Some(t_req.elapsed().as_secs_f64() * 1000.0);
+    let stream_res = stream_to_atomic_wav(
+        &cli.qtts_path,
+        &cli.out_wav,
+        sample_rate,
+        MUSIC_CHANNELS,
+        |wav| {
+            while let Some(meta) = handle
+                .read_pcm_into(&mut chunk_buf)
+                .map_err(|e| format!("read_pcm_into failed: {e}"))?
+            {
+                let n = meta.bytes_written as usize;
+                if n > 0 {
+                    if ttfa_ms.is_none() {
+                        ttfa_ms = Some(t_req.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    wav.write_pcm16_bytes(&chunk_buf[..n])
+                        .map_err(|e| format!("write {}: {e}", cli.out_wav.display()))?;
                 }
-                wav.write_pcm16_bytes(&chunk_buf[..n])
-                    .map_err(|e| format!("write {}: {e}", cli.out_wav.display()))?;
+                if meta.is_final {
+                    break;
+                }
             }
-            if meta.is_final {
-                break;
-            }
-        }
-        wav.finish()
-            .map_err(|e| format!("finalize {}: {e}", cli.out_wav.display()))
-    })();
+            Ok(())
+        },
+    );
 
     // Ensure the music stream handle (and its exclusive NPU lease) drops before `_reset_guard`.
     drop(handle);
 
-    let data_bytes = match stream_res {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = std::fs::remove_file(&cli.out_wav);
-            return Err(err);
-        }
-    };
+    let data_bytes = stream_res?;
 
     let wall_ms = t_req.elapsed().as_secs_f64() * 1000.0;
     let bytes_per_sec = f64::from(sample_rate) * f64::from(MUSIC_CHANNELS) * 2.0;
@@ -405,6 +547,8 @@ mod tests {
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "121.0"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "NaN"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "0"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "120.0"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "120.4"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "120.5"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "99999"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--seed", "-1"][..],
@@ -412,10 +556,16 @@ mod tests {
             &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", "{bad json"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", r#"{"caption":" ","duration_secs":8}"#][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", r#"{"caption":"ok","duration_secs":0.5}"#][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", r#"{"caption":"ok","duration_secs":8,"bpm":0}"#][..],
             // Mutually exclusive flags
             &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", r#"{"caption":"ok","duration_secs":8}"#, "--prompt", "x"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--self-check", "--prompt", "x"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--self-check", "--request-json", r#"{"caption":"ok","duration_secs":8}"#][..],
+            // Option token consumed as value
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "--self-check"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "ok", "--lyrics", "--self-check"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "ok", "--key", "--bpm", "90"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--request-json", "--self-check"][..],
             // Duplicate / unknown / missing value
             &["--qtts", "m.qtts", "--qtts", "m2.qtts", "--out", "o.wav", "--self-check"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--self-check", "--bogus"][..],
@@ -424,5 +574,71 @@ mod tests {
         ] {
             assert!(parse_args(&svec(bad)).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn atomic_wav_output_preserves_existing_target_on_failure_and_rejects_qtts_collision() {
+        let dir = std::env::temp_dir().join(format!("voice_cli_music_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let qtts = dir.join("model.qtts");
+        let out = dir.join("song.wav");
+        std::fs::write(&qtts, b"MODEL_BYTES").unwrap();
+        std::fs::write(&out, b"EXISTING_SONG").unwrap();
+
+        // 1. Direct --out == --qtts collision rejected without touching model.
+        assert!(validate_output_target(&qtts, &qtts).is_err());
+        assert!(validate_output_target(&qtts, &dir).is_err());
+
+        // 2. Unix hardlink and symlink aliasing --qtts rejected.
+        #[cfg(unix)]
+        {
+            let hard = dir.join("hard.qtts");
+            std::fs::hard_link(&qtts, &hard).unwrap();
+            assert!(validate_output_target(&qtts, &hard).is_err());
+            let sym = dir.join("sym.wav");
+            std::os::unix::fs::symlink(&qtts, &sym).unwrap();
+            assert!(validate_output_target(&qtts, &sym).is_err());
+        }
+
+        // 3. Mid-stream error preserves existing --out and leaves no temp file behind.
+        let err = stream_to_atomic_wav(&qtts, &out, 48_000, 2, |wav| {
+            wav.write_pcm16_bytes(&[1u8; 8]).unwrap();
+            Err("simulated failure".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("simulated failure"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"EXISTING_SONG");
+        assert_eq!(std::fs::read(&qtts).unwrap(), b"MODEL_BYTES");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // 4. Successful stream atomically replaces --out with valid WAV and leaves no temp file.
+        let payload = [10i16, -10, 20, -20]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let written = stream_to_atomic_wav(&qtts, &out, 48_000, 2, |wav| {
+            wav.write_pcm16_bytes(&payload).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(written, payload.len() as u32);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), payload.len() as u32);
+        assert_eq!(&bytes[44..], payload.as_slice());
+        assert_eq!(std::fs::read(&qtts).unwrap(), b"MODEL_BYTES");
+        let leftovers_ok: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers_ok.is_empty(), "leftover temp files: {leftovers_ok:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

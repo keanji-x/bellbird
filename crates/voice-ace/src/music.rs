@@ -392,6 +392,9 @@ pub fn generate_stateful(
     let fixed = req.replay_ids.map(|p| read_ids(p, cfg.tokens)).transpose()?;
     let visits = visit_schedule(cfg.loop_depth)?;
     let pf_chunk = prepare_recurrent_prefill(model, cfg, &visits, ctrl_w)?;
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
     let out_name = if fixed.is_some() { "replay.ids" } else { "sample.ids" };
     let mut output = File::create(req.out_dir.join(out_name)).map_err(|e| invalid(format!("create {out_name}: {e}")))?;
 
@@ -617,7 +620,9 @@ mod tests {
             cfg: &cfg, data_dir: &data_dir, out_dir: &out_dir, seed: 42, replay_ids: None, sample_params: SampleParams::default(),
         };
 
-        // 1. Pre-cancelled token exits before running any shard.
+        // 1. Pre-cancelled token exits before running any shard AND never truncates existing .ids.
+        let sample_ids_path = out_dir.join("sample.ids");
+        std::fs::write(&sample_ids_path, "KEEP_ME\n").unwrap();
         let pre_cancel = CancelToken::new();
         pre_cancel.cancel();
         let (head_pre, total_pre) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -629,6 +634,7 @@ mod tests {
         flash_pre.activate_npu().unwrap();
         assert_eq!(generate_stateful(&flash_pre, &req, &pre_cancel).unwrap_err(), TtsError::Cancelled);
         assert_eq!(total_pre.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read_to_string(&sample_ids_path).unwrap(), "KEEP_ME\n");
 
         // 2. Cancelled at the end of prefill ("music5") exits at the top of the token loop before "head".
         let mid_cancel = CancelToken::new();
@@ -642,5 +648,17 @@ mod tests {
         assert_eq!(generate_stateful(&flash_mid, &req, &mid_cancel).unwrap_err(), TtsError::Cancelled);
         assert!(total_mid.load(Ordering::Relaxed) > 0);
         assert_eq!(head_mid.load(Ordering::Relaxed), 0);
+
+        // 3. Cancelled during step-0 "head" stops cleanly before any step-1 "head" inference.
+        let step0_cancel = CancelToken::new();
+        let (head_s0, total_s0) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let be_s0 = Arc::new(CancelBackend {
+            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: Some("head".into()), cancel: step0_cancel.clone(),
+            head_calls: head_s0.clone(), total_calls: total_s0.clone(),
+        });
+        let flash_s0 = Flash::from_backend(be_s0, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
+        flash_s0.activate_npu().unwrap();
+        assert_eq!(generate_stateful(&flash_s0, &req, &step0_cancel).unwrap_err(), TtsError::Cancelled);
+        assert_eq!(head_s0.load(Ordering::Relaxed), 1);
     }
 }
