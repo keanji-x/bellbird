@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 
 import '../l10n/app_strings.dart';
+import '../models/model_capabilities.dart';
 import '../models/model_guide_info.dart';
 import '../models/passage_timeline.dart';
 import '../models/reading_setup.dart';
@@ -104,6 +105,11 @@ class HomePlaybackController extends ChangeNotifier {
   bool get configuring => _configuring;
   Future<void> get voiceLoad => _voiceLoad;
   EngineStatus get engineStatus => _engineStatus;
+  ModelCapabilities get capabilities => ModelCapabilities.resolve(
+    status: _engineStatus,
+    voiceCount: _voices.length,
+    roleCatalogAvailable: _catalog != null,
+  );
   DeviceModelGuideInfo? get modelGuideInfo => _modelGuideInfo;
   bool get recheckingModel => _recheckingModel;
   PassageTimeline get timeline => _timeline;

@@ -238,6 +238,66 @@ class AppStrings {
     es: 'Ajustes de voz y sistema',
     zh: '系统语音与息屏设置',
   );
+  String get modelInfoTooltip => _pick(
+    en: 'Voice & model info',
+    es: 'Info de voz y modelo',
+    zh: '音色与模型信息',
+  );
+  String get modelInfoTitle => _pick(
+    en: 'Voice & Model Info',
+    es: 'Info de voz y modelo',
+    zh: '音色与模型信息',
+  );
+  String get modelInfoActiveVoiceLabel => _pick(
+    en: 'Active voice',
+    es: 'Voz activa',
+    zh: '当前音色',
+  );
+  String get modelInfoActiveModelLabel => _pick(
+    en: 'Active model',
+    es: 'Modelo activo',
+    zh: '当前模型',
+  );
+  String get modelInfoLocalModelFallback => _pick(
+    en: 'Local model',
+    es: 'Modelo local',
+    zh: '本地模型',
+  );
+  String get modelInfoBackendLabel => _pick(
+    en: 'Compute backend',
+    es: 'Motor de cálculo',
+    zh: '计算后端',
+  );
+  String get modelInfoSingleVoiceNote => _pick(
+    en: 'This model includes 1 built-in voice and does not support voice cloning. Switch to another model for multiple roles and cloning.',
+    es: 'Este modelo incluye 1 voz integrada y no admite clonación. Cambia a otro modelo para usar varios roles y clonación.',
+    zh: '当前模型内置 1 个音色，不支持音色克隆。可切换至其他模型体验多角色与克隆。',
+  );
+  String get modelInfoSingleVoiceCloningUnavailableNote => _pick(
+    en: 'This model includes 1 built-in voice. Role management is currently unavailable for this session; switch models or retry later.',
+    es: 'Este modelo incluye 1 voz integrada. La gestión de roles no está disponible en esta sesión; cambia de modelo o inténtalo más tarde.',
+    zh: '当前模型内置 1 个音色，当前会话暂不可管理自定义角色。可切换模型或稍后重试。',
+  );
+  String get modelInfoMusicNote => _pick(
+    en: 'This model generates music offline and cannot be set as a system TTS engine.',
+    es: 'Este modelo genera música sin conexión y no puede usarse como motor TTS del sistema.',
+    zh: '当前模型用于离线音乐生成，不支持设为系统朗读引擎。',
+  );
+  String get modelInfoSwitchModelBtn => _pick(
+    en: 'Switch Model',
+    es: 'Cambiar modelo',
+    zh: '切换模型',
+  );
+  String get musicCanvasTitle => _pick(
+    en: 'Music Studio',
+    es: 'Estudio musical',
+    zh: '音乐创作台',
+  );
+  String get musicCanvasSubtitle => _pick(
+    en: 'Adaptive canvas ready for on-device music models.',
+    es: 'Lienzo adaptable listo para modelos musicales locales.',
+    zh: '自适应画布已就绪，接入端侧音乐模型后在此呈现波形与词曲。',
+  );
   String get chooseRoleHint => _pick(
     en: 'Choose role',
     es: 'Elegir rol',
