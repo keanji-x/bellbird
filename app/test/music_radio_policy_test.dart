@@ -1,5 +1,6 @@
 import 'package:bellbird/controllers/music_prebuffer_state.dart';
 import 'package:bellbird/controllers/music_radio_policy.dart';
+import 'package:bellbird/models/music_radio_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -340,6 +341,174 @@ void main() {
       expect(state.prebufferedSegmentId, isNull);
       expect(state.prebuffering, isFalse);
       expect(state.errorRetryCountFor('seg_1'), 0);
+    });
+
+    test('recordPrebufferProgress advances monotonically and ignores duplicates/regressions', () {
+      final state = MusicPrebufferState(
+        latePrebufferTimeout: const Duration(seconds: 60),
+      );
+      addTearDown(state.dispose);
+
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.none,
+          current: 5,
+          total: 10,
+        ),
+        isFalse,
+      );
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.encodingText,
+          current: 0,
+          total: 1,
+        ),
+        isTrue,
+      );
+      // Duplicate heartbeat must NOT count as advancement.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.encodingText,
+          current: 0,
+          total: 1,
+        ),
+        isFalse,
+      );
+      // Moving to composingLm advances.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 10,
+          total: 750,
+        ),
+        isTrue,
+      );
+      // Regression inside same stage must NOT count as advancement.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 9,
+          total: 750,
+        ),
+        isFalse,
+      );
+      // Independent per-stage high-water: encodingText 1 > 0 advances, repeat 0 or 1 rejected.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.encodingText,
+          current: 1,
+          total: 1,
+        ),
+        isTrue,
+      );
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.encodingText,
+          current: 0,
+          total: 1,
+        ),
+        isFalse,
+      );
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.encodingText,
+          current: 1,
+          total: 1,
+        ),
+        isFalse,
+      );
+      // Forward progress inside composingLm advances.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 100,
+          total: 750,
+        ),
+        isTrue,
+      );
+      // P2-3: Regressed current with higher total (100/750 -> 90/751 -> 100/750)
+      // and total-only jitter (100/751) MUST NOT reset the watchdog.
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 90,
+          total: 751,
+        ),
+        isFalse,
+      );
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 100,
+          total: 750,
+        ),
+        isFalse,
+      );
+      expect(
+        state.recordPrebufferProgress(
+          stage: MusicGenStage.composingLm,
+          current: 100,
+          total: 751,
+        ),
+        isFalse,
+      );
+      expect(state.prebufferStage, MusicGenStage.composingLm);
+      expect(state.prebufferStageCurrent, 100);
+      expect(state.prebufferStageTotal, 750);
+
+      // Completed prebuffer snapshot resets tracked signature.
+      state.syncBufferedSnapshot(bufferedNext: true, bufferedMs: 30000);
+      expect(state.prebufferStage, MusicGenStage.none);
+      expect(state.prebufferStageCurrent, 0);
+      expect(state.prebufferStageTotal, 0);
+    });
+
+    test('independent stage high-water allows interleaved multi-window flow and decode progress', () {
+      final state = MusicPrebufferState(
+        latePrebufferTimeout: const Duration(seconds: 60),
+      );
+      addTearDown(state.dispose);
+
+      // Window 1 DiT steps 1..16
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 1, total: 32), isTrue);
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 16, total: 32), isTrue);
+      // Concurrent GPU decode reports chunk #1
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.decodingAudio, current: 192000, total: 1920000), isTrue);
+      // Window 2 DiT steps 17..32 MUST still advance despite earlier decodingAudio report
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 17, total: 32), isTrue);
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 32, total: 32), isTrue);
+      // Stale/regressed values on either stage must NOT advance
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 16, total: 32), isFalse);
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.decodingAudio, current: 192000, total: 1920000), isFalse);
+      // Clearing wait resets stage high-water map
+      state.cancelWait();
+      expect(state.recordPrebufferProgress(stage: MusicGenStage.renderingFlow, current: 1, total: 16), isTrue);
+    });
+  });
+
+  group('MusicPlaybackEvent prebuffer progress compatibility', () {
+    test('defaults missing prebufferStage/eventSeq fields cleanly and parses new ones', () {
+      final legacy = MusicPlaybackEvent.fromMap({
+        'state': 'idle',
+        'segmentId': 'seg_1',
+      });
+      expect(legacy.prebufferStage, MusicGenStage.none);
+      expect(legacy.prebufferStageCurrent, 0);
+      expect(legacy.prebufferStageTotal, 0);
+      expect(legacy.eventSeq, 0);
+
+      final withHeartbeat = MusicPlaybackEvent.fromMap({
+        'state': 'idle',
+        'segmentId': 'seg_1',
+        'prebufferStage': 'composing_lm',
+        'prebufferStageCurrent': 360,
+        'prebufferStageTotal': 750,
+        'eventSeq': 42,
+      });
+      expect(withHeartbeat.prebufferStage, MusicGenStage.composingLm);
+      expect(withHeartbeat.prebufferStageCurrent, 360);
+      expect(withHeartbeat.prebufferStageTotal, 750);
+      expect(withHeartbeat.eventSeq, 42);
     });
   });
 }

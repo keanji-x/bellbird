@@ -108,6 +108,8 @@ internal class MusicGenerationGuard {
 
     fun currentPlayback(): Long = synchronized(lock) { playbackGen }
 
+    fun currentPrebuffer(): Long = synchronized(lock) { prebufferGen }
+
     fun isPlaybackCurrent(gen: Long): Boolean = synchronized(lock) { gen == playbackGen }
 
     fun isPrebufferCurrent(playGen: Long, prebufGen: Long): Boolean = synchronized(lock) {
