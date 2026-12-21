@@ -747,7 +747,9 @@ class StereoCrossfadeAudioTest {
         assertTrue(guard.isPlaybackCurrent(errorGen))
         assertFalse(pauseSignal.paused)
         assertFalse(canAcceptPrebuffer(destroyed = false, state = "error"))
-        assertFalse(canAcceptPrebuffer(destroyed = false, state = "idle"))
+        assertFalse(canAcceptPrebuffer(destroyed = true, state = "playing"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle"))
+        assertTrue(canAcceptPrebuffer(destroyed = false, state = "paused"))
         assertTrue(canAcceptPrebuffer(destroyed = false, state = "playing"))
     }
 
@@ -820,5 +822,128 @@ class StereoCrossfadeAudioTest {
         )
         assertEquals(-1, ret)
         assertEquals("AUDIO_WRITE_EXCEPTION:IllegalStateException", recordedErr)
+    }
+
+    @Test
+    fun r3RegressionPrebufferAdmissionCrossfadeLockAndPollerDispatchGuard() {
+        // R3 P1: Allow idle/paused/playing recovery, reject only destroyed or error with explicit reason.
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "idle", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "paused", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "playing", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.REJECT_ERROR, evaluatePrebufferAdmission(false, "error", thermalAllowed = true))
+        assertEquals(PrebufferAdmissionResult.REJECT_THERMAL, evaluatePrebufferAdmission(false, "idle", thermalAllowed = false))
+        assertEquals(PrebufferAdmissionResult.REJECT_DESTROYED, evaluatePrebufferAdmission(true, "playing", thermalAllowed = true))
+
+        // R3 P1: Exercise prebuffer submission emission contract on idle accept vs error reject.
+        val emitted = mutableListOf<Map<String, Any?>>()
+        fun simulatePrebuffer(destroyed: Boolean, state: String, segmentId: String, submitOk: Boolean = true): Boolean {
+            return when (evaluatePrebufferAdmission(destroyed, state, thermalAllowed = true)) {
+                PrebufferAdmissionResult.REJECT_DESTROYED -> false
+                PrebufferAdmissionResult.REJECT_ERROR -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "error",
+                        ),
+                    )
+                    false
+                }
+                PrebufferAdmissionResult.REJECT_THERMAL -> {
+                    emitted.add(
+                        linkedMapOf(
+                            "prebufferCancelled" to true,
+                            "prebufferSegmentId" to segmentId,
+                            "bufferedNext" to false,
+                            "reason" to "thermal_critical",
+                        ),
+                    )
+                    false
+                }
+                PrebufferAdmissionResult.ACCEPT -> {
+                    if (!submitOk) {
+                        emitted.add(
+                            linkedMapOf(
+                                "prebufferCancelled" to true,
+                                "prebufferSegmentId" to segmentId,
+                                "bufferedNext" to false,
+                                "reason" to "error",
+                            ),
+                        )
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        }
+        assertTrue(simulatePrebuffer(destroyed = false, state = "idle", segmentId = "seg_idle_retry"))
+        assertTrue(emitted.isEmpty())
+        assertFalse(simulatePrebuffer(destroyed = false, state = "error", segmentId = "seg_err"))
+        assertEquals(1, emitted.size)
+        assertEquals(true, emitted[0]["prebufferCancelled"])
+        assertEquals("seg_err", emitted[0]["prebufferSegmentId"])
+        assertEquals(false, emitted[0]["bufferedNext"])
+        assertEquals("error", emitted[0]["reason"])
+        assertFalse(simulatePrebuffer(destroyed = false, state = "playing", segmentId = "seg_exec_reject", submitOk = false))
+        assertEquals(2, emitted.size)
+        assertEquals("seg_exec_reject", emitted[1]["prebufferSegmentId"])
+        assertEquals("error", emitted[1]["reason"])
+
+        // R3 P2-1: Crossfade track.play() executes under the same lock as pause()/stop(),
+        // so concurrent pause/stop prevents track.play() from running afterward.
+        val lock = Any()
+        var currentState = "playing"
+        var paused = false
+        val started = java.util.concurrent.CountDownLatch(1)
+        val allowFinish = java.util.concurrent.CountDownLatch(1)
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val playThread = Thread {
+            val ran = startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = { !paused && currentState != "paused" && currentState != "idle" },
+                onStart = {
+                    order.add("play_begin")
+                    started.countDown()
+                    assertTrue(allowFinish.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+                    order.add("play_end")
+                },
+            )
+            assertTrue(ran)
+        }
+        playThread.start()
+        assertTrue(started.await(1L, java.util.concurrent.TimeUnit.SECONDS))
+        val pauseThread = Thread {
+            synchronized(lock) {
+                paused = true
+                currentState = "paused"
+                order.add("pause")
+            }
+        }
+        pauseThread.start()
+        Thread.sleep(25L)
+        allowFinish.countDown()
+        playThread.join(2_000L)
+        pauseThread.join(2_000L)
+        assertEquals(listOf("play_begin", "play_end", "pause"), order)
+        // Once paused, subsequent crossfade start is strictly rejected.
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = { !paused && currentState != "paused" },
+                onStart = { order.add("illegal_play") },
+            ),
+        )
+        assertEquals(listOf("play_begin", "play_end", "pause"), order)
+
+        // R3 P2-2: Queued poller snapshots are dropped on main-thread dispatch once state leaves "generating".
+        assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "playing"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "paused"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = true, currentState = "idle"))
+        assertFalse(shouldDispatchSnapshot(5L, 6L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
+        assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = true, onlyIfGenerating = false, currentState = "playing"))
+        assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = false, currentState = "playing"))
     }
 }
