@@ -1047,17 +1047,18 @@ inline int manifest_declares_subgraph(const std::string& bundle_dir, const std::
 // Enforces:
 //   - non-symlink regular files via O_NOFOLLOW for manifest, `.ctx.onnx`, `.pf16.ctx.onnx`, and all external weights;
 //   - model_fp, backend_id, target_tag, runtime_abi==3, strict compile_options (htp_arch, fp16_precision==true, opt_mode in 1..3, onnx_ir_version in 1..10), runtime_compat, subgraph_id;
-//   - full SHA-256 of EVERY listed file AND every external reference parsed via zero-copy mmap out of `.ctx.onnx` / `.pf16.ctx.onnx` (including nested subgraphs, attribute tensors, and sparse initializers)!
+//   - full SHA-256 of EVERY listed file AND every external reference parsed via zero-copy mmap out of `.ctx.onnx` / `.pf16.ctx.onnx` / extra sibling contexts (including nested subgraphs, attribute tensors, and sparse initializers)!
 inline bool verify_precompiled_bundle_manifest(
-    const std::string& bundle_dir,
-    const uint8_t      model_fp[16],
-    const std::string& expected_backend_id,
-    const std::string& expected_target_tag,
-    const std::string& subgraph_id,
-    const std::string& primary_ctx_filename,
-    const std::string& optional_pf16_filename,
-    std::string*       err_out,
-    size_t*            out_manifest_lm_max_seq = nullptr
+    const std::string&              bundle_dir,
+    const uint8_t                   model_fp[16],
+    const std::string&              expected_backend_id,
+    const std::string&              expected_target_tag,
+    const std::string&              subgraph_id,
+    const std::string&              primary_ctx_filename,
+    const std::string&              optional_pf16_filename,
+    std::string*                    err_out,
+    size_t*                         out_manifest_lm_max_seq = nullptr,
+    const std::vector<std::string>& extra_optional_filenames = {}
 ) {
     if (out_manifest_lm_max_seq != nullptr) {
         *out_manifest_lm_max_seq = 0u;
@@ -1184,11 +1185,22 @@ inline bool verify_precompiled_bundle_manifest(
         if (err_out) *err_out = "accel_bundle_manifest.json: sibling pf16 context '" + optional_pf16_filename + "' not listed";
         return false;
     }
+    for (const auto& extra_fname : extra_optional_filenames) {
+        if (extra_fname.empty()) continue;
+        if (!is_safe_manifest_filename(extra_fname) || files->get(extra_fname) == nullptr) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: sibling context '" + extra_fname + "' not listed";
+            return false;
+        }
+    }
 
     // 1. Inspect the actual ONNX protobuf(s) via zero-copy mmap to verify REAL ir_version,
     //    REAL normalized EPContext.ep_sdk_version, AND EVERY external weight/context reference!
     std::set<std::string> required_external_refs;
+    std::set<std::string> inspected_ctx_files;
     auto inspect_and_bind = [&](const std::string& ctx_fname) -> bool {
+        if (!inspected_ctx_files.insert(ctx_fname).second) {
+            return true;
+        }
         OnnxCtxMetadata meta;
         if (!inspect_onnx_ctx_file(join_path_simple(bundle_dir, ctx_fname), &meta, err_out)) {
             return false;
@@ -1231,6 +1243,11 @@ inline bool verify_precompiled_bundle_manifest(
     }
     if (!optional_pf16_filename.empty() && !inspect_and_bind(optional_pf16_filename)) {
         return false;
+    }
+    for (const auto& extra_fname : extra_optional_filenames) {
+        if (!extra_fname.empty() && !inspect_and_bind(extra_fname)) {
+            return false;
+        }
     }
     for (const auto& ext_ref : required_external_refs) {
         if (!is_safe_manifest_filename(ext_ref)) {

@@ -912,12 +912,17 @@ impl AccelSubgraphHandle {
             .run_lock
             .lock()
             .map_err(|_| "accelerator handle mutex poisoned".to_string())?;
+        let out_ptr = if outputs.is_empty() {
+            std::ptr::null()
+        } else {
+            outputs.as_ptr()
+        };
         let rc = (self.lib.fn_run)(
             self.raw,
             params as *const AccelRunParams,
             inputs.as_ptr(),
             inputs.len() as u32,
-            outputs.as_ptr(),
+            out_ptr,
             outputs.len() as u32,
         );
         if rc != VOICE_ACCEL_OK {
@@ -1029,9 +1034,6 @@ pub(crate) fn with_checked_raw_descriptors<R>(
     if inputs.is_empty() {
         return Err("voice_accel_run_v3 requires at least one input tensor".to_string());
     }
-    if outputs.is_empty() {
-        return Err("voice_accel_run_v3 requires at least one output tensor".to_string());
-    }
     if inputs.len() <= MAX_STACK_TENSORS && outputs.len() <= MAX_STACK_TENSORS {
         let mut raw_in = [EMPTY_RAW_IN; MAX_STACK_TENSORS];
         let mut in_names: [&[u8]; MAX_STACK_TENSORS] = [&[]; MAX_STACK_TENSORS];
@@ -1099,9 +1101,6 @@ pub(crate) fn validate_run_descriptors(
     validate_run_params(params)?;
     if inputs.is_empty() {
         return Err("voice_accel_run_v3 requires at least one input tensor".to_string());
-    }
-    if outputs.is_empty() {
-        return Err("voice_accel_run_v3 requires at least one output tensor".to_string());
     }
     for (idx, t) in inputs.iter().enumerate() {
         if t.name.is_null() {
@@ -1508,10 +1507,18 @@ mod tests {
 
         let good_params = AccelRunParams::new(1, AccelPerfHint::Balanced);
         assert!(validate_run_descriptors(&good_params, &[good_in], &[good_out]).is_ok());
+        assert!(validate_run_descriptors(&good_params, &[good_in], &[]).is_ok());
 
         // Duplicate input tensor name rejected in safe wrapper
         let in_data = [1.0f32; 4];
         let mut out_data = [0.0f32; 4];
+        let empty_out_ok = with_checked_raw_descriptors(
+            &good_params,
+            &[TensorIn::new(&cname, &in_data, 2, [1, 4, 0, 0])],
+            &mut [],
+            |ri, ro| Ok((ri.len(), ro.len())),
+        );
+        assert_eq!(empty_out_ok.unwrap(), (1, 0));
         let dup_err = with_checked_raw_descriptors(
             &good_params,
             &[
