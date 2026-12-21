@@ -14,3 +14,4 @@ voice-hal = { path = "../voice-hal" }
 voice-models = { path = "../voice-models" }
 voice-nn = { path = "../voice-nn" }
 voice-runtime = { path = "../voice-runtime" }
+voice-tokenizer = { path = "../voice-tokenizer" }

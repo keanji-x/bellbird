@@ -405,6 +405,7 @@ dependencies = [
  "voice-models",
  "voice-nn",
  "voice-runtime",
+ "voice-tokenizer",
 ]
 
 [[package]]
