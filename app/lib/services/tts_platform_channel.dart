@@ -217,6 +217,28 @@ class ModelSelectResult {
       );
 }
 
+/// High-level stage reported during model download, verification, extraction, and engine init.
+enum ModelDownloadStage {
+  downloading,
+  verifying,
+  extracting,
+  initializing,
+  completed,
+  cancelled,
+  failed;
+
+  static ModelDownloadStage fromWire(String? raw) => switch (raw?.trim()) {
+    'downloading' => ModelDownloadStage.downloading,
+    'verifying' => ModelDownloadStage.verifying,
+    'extracting' => ModelDownloadStage.extracting,
+    'initializing' => ModelDownloadStage.initializing,
+    'completed' => ModelDownloadStage.completed,
+    'cancelled' => ModelDownloadStage.cancelled,
+    'failed' => ModelDownloadStage.failed,
+    _ => ModelDownloadStage.downloading,
+  };
+}
+
 /// Throttled download progress emitted on [BellbirdChannels.modelDownloadEvents].
 class ModelDownloadProgress {
   const ModelDownloadProgress({
@@ -225,6 +247,8 @@ class ModelDownloadProgress {
     required this.downloadedBytes,
     required this.totalBytes,
     required this.progress,
+    this.bytesPerSecond = 0,
+    this.requestId,
   });
 
   final String state;
@@ -232,15 +256,23 @@ class ModelDownloadProgress {
   final int downloadedBytes;
   final int totalBytes;
   final double progress;
+  final int bytesPerSecond;
+  final int? requestId;
 
-  factory ModelDownloadProgress.fromMap(Map<dynamic, dynamic> map) =>
-      ModelDownloadProgress(
-        state: (map['state'] as String?) ?? 'downloading',
-        fileName: (map['fileName'] as String?) ?? '',
-        downloadedBytes: (map['downloadedBytes'] as num?)?.toInt() ?? 0,
-        totalBytes: (map['totalBytes'] as num?)?.toInt() ?? -1,
-        progress: ((map['progress'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
-      );
+  ModelDownloadStage get stage => ModelDownloadStage.fromWire(state);
+
+  factory ModelDownloadProgress.fromMap(Map<dynamic, dynamic> map) {
+    final rawBps = (map['bytesPerSecond'] as num?)?.toInt() ?? 0;
+    return ModelDownloadProgress(
+      state: (map['state'] as String?) ?? 'downloading',
+      fileName: (map['fileName'] as String?) ?? '',
+      downloadedBytes: (map['downloadedBytes'] as num?)?.toInt() ?? 0,
+      totalBytes: (map['totalBytes'] as num?)?.toInt() ?? -1,
+      progress: ((map['progress'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
+      bytesPerSecond: rawBps > 0 ? rawBps : 0,
+      requestId: (map['requestId'] as num?)?.toInt(),
+    );
+  }
 }
 
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
@@ -268,6 +300,7 @@ abstract class VoicePlatformBridge {
     required String fileName,
     required String expectedSha256,
     int? expectedBytes,
+    int? requestId,
   });
   Future<void> cancelModelDownload();
   Future<ModelImportResult> importModelFolder();
@@ -516,6 +549,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String fileName,
     required String expectedSha256,
     int? expectedBytes,
+    int? requestId,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -526,6 +560,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
           'expectedSha256': expectedSha256,
           if (expectedBytes != null && expectedBytes > 0)
             'sizeBytes': expectedBytes,
+          'requestId': ?requestId,
         },
       );
       if (raw == null) {

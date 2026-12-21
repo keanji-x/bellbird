@@ -412,7 +412,15 @@ void main() {
       await tester.pump();
       expect(find.byKey(const Key('model_download_progress')), findsOneWidget);
 
-      // Premature terminal EventChannel event must NOT clear busy state.
+      // Tapping cancel keeps busy state until downloadModel() settles.
+      await tester.tap(find.byKey(const Key('model_cancel_download_btn')));
+      await tester.pump();
+      expect(bridge.cancelModelDownloadCalls, 1);
+      expect(find.byKey(const Key('model_download_progress')), findsOneWidget);
+      expect(find.byKey(const Key('model_primary_cta')), findsNothing);
+
+      // Premature terminal EventChannel event must NOT clear busy state
+      // (it only transitions the footer into terminal state and hides cancel).
       bridge.downloadProgressController.add(
         const ModelDownloadProgress(
           state: 'cancelled',
@@ -424,13 +432,7 @@ void main() {
       );
       await tester.pump();
       expect(find.byKey(const Key('model_download_progress')), findsOneWidget);
-      expect(find.byKey(const Key('model_primary_cta')), findsNothing);
-
-      // Tapping cancel keeps busy state until downloadModel() settles.
-      await tester.tap(find.byKey(const Key('model_cancel_download_btn')));
-      await tester.pump();
-      expect(bridge.cancelModelDownloadCalls, 1);
-      expect(find.byKey(const Key('model_download_progress')), findsOneWidget);
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsNothing);
       expect(find.byKey(const Key('model_primary_cta')), findsNothing);
 
       // Settling future finally clears busy state.
@@ -1642,6 +1644,495 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(readyCalls, 0);
+    },
+  );
+
+  test('ModelDownloadStage.fromWire and ModelDownloadProgress.fromMap parse telemetry safely', () {
+    expect(ModelDownloadStage.fromWire('downloading'), ModelDownloadStage.downloading);
+    expect(ModelDownloadStage.fromWire('verifying'), ModelDownloadStage.verifying);
+    expect(ModelDownloadStage.fromWire('extracting'), ModelDownloadStage.extracting);
+    expect(ModelDownloadStage.fromWire('initializing'), ModelDownloadStage.initializing);
+    expect(ModelDownloadStage.fromWire('completed'), ModelDownloadStage.completed);
+    expect(ModelDownloadStage.fromWire('cancelled'), ModelDownloadStage.cancelled);
+    expect(ModelDownloadStage.fromWire('failed'), ModelDownloadStage.failed);
+    expect(ModelDownloadStage.fromWire('unknown_value'), ModelDownloadStage.downloading);
+    expect(ModelDownloadStage.fromWire(null), ModelDownloadStage.downloading);
+
+    final parsed = ModelDownloadProgress.fromMap({
+      'state': 'extracting',
+      'fileName': 'bellbird-ming-v79.bbpack',
+      'downloadedBytes': 1100000000,
+      'totalBytes': 1720000000,
+      'progress': 1.4,
+      'bytesPerSecond': -50,
+      'requestId': 7,
+    });
+    expect(parsed.stage, ModelDownloadStage.extracting);
+    expect(parsed.downloadedBytes, 1100000000);
+    expect(parsed.totalBytes, 1720000000);
+    expect(parsed.progress, 1.0);
+    expect(parsed.bytesPerSecond, 0);
+    expect(parsed.requestId, 7);
+  });
+
+  testWidgets(
+    '3-stage download footer displays downloading telemetry, verifying, extracting bytes, and hides cancel during initializing',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      final downloadCompleter = Completer<ModelTransferResult>();
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+      )
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"ming","name":"Ming 3.0","sizeBytes":1846835937,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1846835937,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-ming-v79.bbpack","intlUrl":""}}}]}
+'''
+        ..onDownloadModel = () => downloadCompleter.future;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  displaySocCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pump();
+
+      expect(find.byKey(const Key('model_download_stage_bar')), findsOneWidget);
+      expect(find.text('下载'), findsOneWidget);
+      expect(find.text('解压校验'), findsOneWidget);
+      expect(find.text('装载引擎'), findsOneWidget);
+
+      // 1a. Downloading with known bytes and speed telemetry.
+      final totalGb = (1.72 * 1024 * 1024 * 1024).round();
+      final dlGb = (1.17 * 1024 * 1024 * 1024).round();
+      final speed = (18.4 * 1024 * 1024).round();
+      bridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'downloading',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: dlGb,
+          totalBytes: totalGb,
+          progress: 0.68,
+          bytesPerSecond: speed,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在下载模型包 (1/3)'), findsOneWidget);
+      expect(find.text('68% · 1.17 / 1.72 GB · 18.4 MB/s'), findsOneWidget);
+      var bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('model_download_progress')),
+      );
+      expect(bar.value, closeTo(0.68, 0.001));
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsOneWidget);
+
+      // 1b. Downloading with unknown total and zero speed omits total/speed cleanly.
+      bridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'downloading',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 5 * 1024 * 1024,
+          totalBytes: -1,
+          progress: 0.0,
+          bytesPerSecond: 0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('5.0 MB'), findsOneWidget);
+
+      // 2a. Verifying shows indeterminate progress bar and keeps cancel visible.
+      bridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'verifying',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 0.0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在校验完整性… (2/3)'), findsOneWidget);
+      expect(find.byKey(const Key('model_download_telemetry')), findsNothing);
+      bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('model_download_progress')),
+      );
+      expect(bar.value, isNull);
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsOneWidget);
+
+      // 2b. Extracting shows determinate progress with extracted byte telemetry.
+      final exGb = (1.10 * 1024 * 1024 * 1024).round();
+      bridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'extracting',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: exGb,
+          totalBytes: totalGb,
+          progress: 0.64,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在解压并校验 (2/3)'), findsOneWidget);
+      expect(find.text('64% · 1.10 / 1.72 GB'), findsOneWidget);
+      bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('model_download_progress')),
+      );
+      expect(bar.value, closeTo(0.64, 0.001));
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsOneWidget);
+
+      // 3. Initializing shows indeterminate bar and hides cancel button cleanly.
+      bridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'initializing',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 1.0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在装载引擎… (3/3)'), findsOneWidget);
+      bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('model_download_progress')),
+      );
+      expect(bar.value, isNull);
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsNothing);
+
+      // 3b. Failed init after initializing never shows "正在装载引擎…" or Cancel.
+      bridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'failed',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 1.0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在装载引擎… (3/3)'), findsNothing);
+      expect(find.text('引擎装载失败'), findsOneWidget);
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsNothing);
+
+      // 4. Completed shows all checked, "已完成", 100%, and hides Cancel.
+      bridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'completed',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 1.0,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在装载引擎… (3/3)'), findsNothing);
+      expect(find.text('已完成'), findsOneWidget);
+      expect(find.text('100%'), findsOneWidget);
+      bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('model_download_progress')),
+      );
+      expect(bar.value, 1.0);
+      expect(find.byKey(const Key('model_cancel_download_btn')), findsNothing);
+
+      downloadCompleter.complete(
+        const ModelTransferResult(ok: true, code: 'OK', initialized: true),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_download_stage_bar')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Stale progress events from an older requestId or mismatched fileName are ignored after retry',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      var attempt = 0;
+      final firstCompleter = Completer<ModelTransferResult>();
+      final secondCompleter = Completer<ModelTransferResult>();
+      final bridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: false),
+      )
+        ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"ming","name":"Ming 3.0","sizeBytes":1846835937,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"bellbird-ming-v79.bbpack","sizeBytes":1846835937,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/bellbird-ming-v79.bbpack","intlUrl":""}}}]}
+'''
+        ..onDownloadModel = () {
+          attempt++;
+          return attempt == 1 ? firstCompleter.future : secondCompleter.future;
+        };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.slateMist,
+                guide: const DeviceModelGuideInfo(
+                  displaySocCode: 'SM8750',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  appVersionCode: 400,
+                ),
+                engineStatus: const EngineStatus(ready: false),
+                onboarding: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Attempt 1 starts with requestId=1, then fails.
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pump();
+      final firstRequestId = bridge.lastDownloadRequestId!;
+      firstCompleter.complete(
+        const ModelTransferResult(ok: false, code: 'NETWORK_ERROR'),
+      );
+      await tester.pumpAndSettle();
+      ScaffoldMessenger.of(
+        tester.element(find.byKey(const Key('model_primary_cta'))),
+      ).clearSnackBars();
+      await tester.pumpAndSettle();
+
+      // Retry starts attempt 2 with requestId=2.
+      await tester.tap(find.byKey(const Key('model_primary_cta')));
+      await tester.pump();
+      final secondRequestId = bridge.lastDownloadRequestId!;
+      expect(secondRequestId, greaterThan(firstRequestId));
+
+      // Fresh event for attempt 2 updates UI.
+      bridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'downloading',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 500 * 1024 * 1024,
+          totalBytes: 1000 * 1024 * 1024,
+          progress: 0.50,
+          bytesPerSecond: 10 * 1024 * 1024,
+          requestId: secondRequestId,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在下载模型包 (1/3)'), findsOneWidget);
+      expect(find.textContaining('50%'), findsOneWidget);
+
+      // Stale event with attempt 1 requestId MUST be ignored.
+      bridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'initializing',
+          fileName: 'bellbird-ming-v79.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 1.0,
+          requestId: firstRequestId,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在装载引擎… (3/3)'), findsNothing);
+      expect(find.text('正在下载模型包 (1/3)'), findsOneWidget);
+
+      // Event for a different fileName MUST also be ignored.
+      bridge.downloadProgressController.add(
+        ModelDownloadProgress(
+          state: 'verifying',
+          fileName: 'other-model.bbpack',
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 0.0,
+          requestId: secondRequestId,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在校验完整性… (2/3)'), findsNothing);
+      expect(find.text('正在下载模型包 (1/3)'), findsOneWidget);
+
+      secondCompleter.complete(
+        const ModelTransferResult(ok: false, code: 'CANCELLED'),
+      );
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    '3-stage download footer renders en/es/zh labels cleanly at 360px phone width with 1.4x text scale',
+    (tester) async {
+      addTearDown(() => tester.view.resetPhysicalSize());
+      addTearDown(() => tester.view.resetDevicePixelRatio());
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(360, 780);
+
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      for (final (lang, stage1, stage2, stage3) in const [
+        (AppLanguage.en, 'Download', 'Verify & Extract', 'Load Engine'),
+        (AppLanguage.es, 'Descargar', 'Verificar y extraer', 'Cargar motor'),
+        (AppLanguage.zh, '下载', '解压校验', '装载引擎'),
+      ]) {
+        final completer = Completer<ModelTransferResult>();
+        final bridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+        )
+          ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"vox","name":"VoxCPM2","sizeBytes":1000000,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"vox.bbpack","sizeBytes":1000000,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/vox.bbpack","intlUrl":"https://github.com/keanji-x/bellbird/releases/download/v1/vox.bbpack"}}}]}
+'''
+          ..onDownloadModel = () => completer.future;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 780),
+                textScaler: TextScaler.linear(1.4),
+              ),
+              child: AppLanguageScope(
+                controller: AppLanguageController(lang),
+                child: Scaffold(
+                  body: ModelSelectionPage(
+                    bridge: bridge,
+                    palette: MorandiPalette.slateMist,
+                    guide: const DeviceModelGuideInfo(
+                      displaySocCode: 'SM8750',
+                      hexagonArch: 'v79',
+                      supportTier: 'verified',
+                      appVersionCode: 400,
+                    ),
+                    engineStatus: const EngineStatus(ready: false),
+                    onboarding: true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('model_primary_cta')));
+        await tester.pump();
+        bridge.downloadProgressController.add(
+          ModelDownloadProgress(
+            state: 'downloading',
+            fileName: 'vox.bbpack',
+            downloadedBytes: (1.17 * 1024 * 1024 * 1024).round(),
+            totalBytes: (1.72 * 1024 * 1024 * 1024).round(),
+            progress: 0.68,
+            bytesPerSecond: (18.4 * 1024 * 1024).round(),
+            requestId: bridge.lastDownloadRequestId,
+          ),
+        );
+        await tester.pump();
+        expect(find.text(stage1), findsOneWidget);
+        expect(find.text(stage2), findsOneWidget);
+        expect(find.text(stage3), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        completer.complete(const ModelTransferResult(ok: false, code: 'CANCELLED'));
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'Cancelled and non-init failed progress events enter terminal footer state and hide cancel button',
+    (tester) async {
+      const validSha =
+          'cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3';
+      for (final (terminalState, expectedLabel, resultCode) in const [
+        ('cancelled', '已取消下载', 'CANCELLED'),
+        ('failed', '下载失败', 'NETWORK_ERROR'),
+      ]) {
+        final completer = Completer<ModelTransferResult>();
+        final bridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+        )
+          ..remoteCatalogJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-21","models":[{"id":"vox","name":"VoxCPM2","sizeBytes":1000000,"capabilities":["tts"],"status":"available","targets":{"v79":{"version":"v1","fileName":"vox.bbpack","sizeBytes":1000000,"sha256":"$validSha","minAppVersionCode":1,"cnPath":"v1/vox.bbpack","intlUrl":""}}}]}
+'''
+          ..onDownloadModel = () => completer.future;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: AppLanguageScope(
+              controller: AppLanguageController(AppLanguage.zh),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  key: ValueKey(terminalState),
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: const DeviceModelGuideInfo(
+                    displaySocCode: 'SM8750',
+                    hexagonArch: 'v79',
+                    supportTier: 'verified',
+                    appVersionCode: 400,
+                  ),
+                  engineStatus: const EngineStatus(ready: false),
+                  onboarding: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('model_primary_cta')));
+        await tester.pump();
+        final reqId = bridge.lastDownloadRequestId;
+
+        bridge.downloadProgressController.add(
+          ModelDownloadProgress(
+            state: 'extracting',
+            fileName: 'vox.bbpack',
+            downloadedBytes: 500000,
+            totalBytes: 1000000,
+            progress: 0.5,
+            requestId: reqId,
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('model_cancel_download_btn')), findsOneWidget);
+
+        bridge.downloadProgressController.add(
+          ModelDownloadProgress(
+            state: terminalState,
+            fileName: 'vox.bbpack',
+            downloadedBytes: 500000,
+            totalBytes: 1000000,
+            progress: 0.5,
+            requestId: reqId,
+          ),
+        );
+        await tester.pump();
+        expect(find.text(expectedLabel), findsOneWidget);
+        expect(find.byKey(const Key('model_cancel_download_btn')), findsNothing);
+        final bar = tester.widget<LinearProgressIndicator>(
+          find.byKey(const Key('model_download_progress')),
+        );
+        expect(bar.value, closeTo(0.5, 0.001));
+
+        completer.complete(ModelTransferResult(ok: false, code: resultCode));
+        await tester.pumpAndSettle();
+      }
     },
   );
 }

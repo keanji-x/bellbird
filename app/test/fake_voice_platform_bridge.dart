@@ -111,6 +111,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String? lastDownloadFileName;
   String? lastDownloadSha256;
   int? lastDownloadExpectedBytes;
+  int? lastDownloadRequestId;
   int cancelModelDownloadCalls = 0;
   ModelImportResult importModelFolderResult = const ModelImportResult(
     ok: false,
@@ -298,12 +299,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String fileName,
     required String expectedSha256,
     int? expectedBytes,
+    int? requestId,
   }) async {
     downloadModelCalls++;
     lastDownloadUrl = url;
     lastDownloadFileName = fileName;
     lastDownloadSha256 = expectedSha256;
     lastDownloadExpectedBytes = expectedBytes;
+    lastDownloadRequestId = requestId;
     final handler = onDownloadModel;
     if (handler != null) return handler();
     return downloadModelResult;
