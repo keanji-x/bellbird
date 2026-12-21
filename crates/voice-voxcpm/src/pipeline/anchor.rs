@@ -242,40 +242,52 @@ pub(super) enum ColdAnchorPolicy {
     RequireHealthy,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared execution environment for cold-start anchor synthesis and normalization.
+pub(super) struct ColdAnchorEnv<'a, 'b> {
+    pub(super) container: &'a QttsContainer,
+    pub(super) has_audio_encoder: bool,
+    pub(super) eng: &'a VoxCpm15Engine<'b>,
+    pub(super) ar_pool: &'a ClusterThreadPool,
+    pub(super) encode_gate: &'a BuiltinAnchorGate,
+    pub(super) perf_hint: PerfHint,
+    pub(super) thermal_status: Option<&'a AtomicU8>,
+}
+
+/// Request parameters for [`synthesize_and_normalize_cold_anchor`].
+pub(super) struct ColdAnchorRequest<'a> {
+    pub(super) ref_text: &'a str,
+    pub(super) style_control: Option<&'a str>,
+    pub(super) policy: ColdAnchorPolicy,
+    pub(super) base_seed: u64,
+    pub(super) max_lock_patches: usize,
+}
+
 pub(super) fn prepare_design_anchor(
     voice: &VoiceInfo,
     control: &str,
-    container: &QttsContainer,
-    has_encoder: bool,
-    eng: &VoxCpm15Engine,
-    pool: &ClusterThreadPool,
-    gate: &BuiltinAnchorGate,
-    hint: PerfHint,
-    status: &AtomicU8,
+    env: &ColdAnchorEnv<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<(VoxCpmVoicePrompt, Option<DesignAudio>), TtsError> {
+    let text = canonical_anchor_text(voice);
     let anchor = synthesize_and_normalize_cold_anchor(
-        &canonical_anchor_text(voice),
-        Some(control),
-        ColdAnchorPolicy::RequireHealthy,
-        CANONICAL_BUILTIN_ANCHOR_SEED,
-        VOXCPM2_REF_PREFIX_MAX_PATCHES,
-        container,
-        has_encoder,
-        eng,
-        pool,
-        gate,
-        hint,
-        Some(status),
+        &ColdAnchorRequest {
+            ref_text: &text,
+            style_control: Some(control),
+            policy: ColdAnchorPolicy::RequireHealthy,
+            base_seed: CANONICAL_BUILTIN_ANCHOR_SEED,
+            max_lock_patches: VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        },
+        env,
         cancel,
     )?;
-    if has_encoder && (!anchor.encoder_normalized || anchor.pcm_i16.is_none()) {
+    if env.has_audio_encoder && (!anchor.encoder_normalized || anchor.pcm_i16.is_none()) {
         return Err(TtsError::Internal(
             "voice design anchor failed encoder verification".into(),
         ));
     }
-    let embeds = eng.preencode_prompt_patches(pool, &anchor.patches, hint, cancel)?;
+    let embeds = env
+        .eng
+        .preencode_prompt_patches(env.ar_pool, &anchor.patches, env.perf_hint, cancel)?;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
@@ -296,14 +308,18 @@ pub(super) struct ColdAnchorCandidate {
     pub(super) encoder_normalized: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Configuration for [`select_cold_anchor_candidate_with`].
+pub(super) struct ColdAnchorSelection {
+    pub(super) is_v2: bool,
+    pub(super) pd: usize,
+    pub(super) base_seed: u64,
+    pub(super) max_lock_patches: usize,
+    pub(super) policy: ColdAnchorPolicy,
+    pub(super) use_encoder: bool,
+}
+
 pub(super) fn select_cold_anchor_candidate_with<FGen, FDec, FEnc>(
-    is_v2: bool,
-    pd: usize,
-    base_seed: u64,
-    max_lock_patches: usize,
-    policy: ColdAnchorPolicy,
-    use_encoder: bool,
+    spec: &ColdAnchorSelection,
     cancel: &CancelToken,
     mut generate_fn: FGen,
     mut decode_fn: FDec,
@@ -314,6 +330,14 @@ where
     FDec: FnMut(&[Vec<f32>]) -> Result<Vec<f32>, TtsError>,
     FEnc: FnMut(&[f32]) -> Result<Option<Vec<Vec<f32>>>, TtsError>,
 {
+    let ColdAnchorSelection {
+        is_v2,
+        pd,
+        base_seed,
+        max_lock_patches,
+        policy,
+        use_encoder,
+    } = *spec;
     let mut best_candidate: Option<ColdAnchorCandidate> = None;
     let mut last_invalid_detail = String::new();
 
@@ -478,30 +502,19 @@ pub(super) struct ColdAnchorOutput {
 /// Synthesize a cold-start acoustic anchor with up to 3 deterministic seed attempts, checking
 /// decoded waveform acoustic health (`assess_anchor_waveform_health`) and aligning VoxCPM2
 /// anchors into `-20 dBFS` `AudioVaeEncoder` latent space when encoder weights are bundled.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn synthesize_and_normalize_cold_anchor(
-    ref_text: &str,
-    style_control: Option<&str>,
-    policy: ColdAnchorPolicy,
-    base_seed: u64,
-    max_lock_patches: usize,
-    container: &QttsContainer,
-    has_audio_encoder: bool,
-    eng: &VoxCpm15Engine,
-    ar_pool: &ClusterThreadPool,
-    encode_gate: &BuiltinAnchorGate,
-    perf_hint: PerfHint,
-    thermal_status: Option<&AtomicU8>,
+    req: &ColdAnchorRequest<'_>,
+    env: &ColdAnchorEnv<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<ColdAnchorOutput, TtsError> {
-    let pd = eng.dims.patch_size * eng.dims.feat_dim;
+    let pd = env.eng.dims.patch_size * env.eng.dims.feat_dim;
     // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
     // never wastes AR steps on tail patches that would be truncated anyway. On VoxCPM 1.5 the
     // prompt pairs `ref_text` with full utterance latents, so allow `+1` to detect overflow.
-    let lock_max_len = if eng.dims.is_v2 {
-        max_lock_patches
+    let lock_max_len = if env.eng.dims.is_v2 {
+        req.max_lock_patches
     } else {
-        max_lock_patches + 1
+        req.max_lock_patches + 1
     };
 
     let ColdAnchorCandidate {
@@ -511,42 +524,46 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
         stopped,
         encoder_normalized,
     } = select_cold_anchor_candidate_with(
-        eng.dims.is_v2,
-        pd,
-        base_seed,
-        max_lock_patches,
-        policy,
-        has_audio_encoder,
+        &ColdAnchorSelection {
+            is_v2: env.eng.dims.is_v2,
+            pd,
+            base_seed: req.base_seed,
+            max_lock_patches: req.max_lock_patches,
+            policy: req.policy,
+            use_encoder: env.has_audio_encoder,
+        },
         cancel,
         |seed| {
             let lock_cfg = VoxCpmGenerateConfig {
-                text: ref_text.to_owned(),
+                text: req.ref_text.to_owned(),
                 max_len: lock_max_len,
                 retry_badcase: false,
                 seed,
                 prompt: None,
-                perf_hint,
-                style_control: style_control.map(str::to_owned),
+                perf_hint: env.perf_hint,
+                style_control: req.style_control.map(str::to_owned),
                 ..Default::default()
             };
-            let mut ref_patches: Vec<Vec<f32>> = Vec::with_capacity(max_lock_patches);
+            let mut ref_patches: Vec<Vec<f32>> = Vec::with_capacity(req.max_lock_patches);
             let mut emitted_patches = 0usize;
-            let (_latents, stopped, _tok_n, _pre_ms, _ar_ms) = eng.generate_latents_with_thermal(
-                ar_pool,
-                &lock_cfg,
-                cancel,
-                thermal_status,
-                |_idx, patch| {
-                    if cancel.is_cancelled() {
-                        return Err(TtsError::Cancelled);
-                    }
-                    emitted_patches += 1;
-                    if ref_patches.len() < max_lock_patches {
-                        ref_patches.push(patch.to_vec());
-                    }
-                    Ok(())
-                },
-            )?;
+            let (_latents, stopped, _tok_n, _pre_ms, _ar_ms) = env
+                .eng
+                .generate_latents_with_thermal(
+                    env.ar_pool,
+                    &lock_cfg,
+                    cancel,
+                    env.thermal_status,
+                    |_idx, patch| {
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        emitted_patches += 1;
+                        if ref_patches.len() < req.max_lock_patches {
+                            ref_patches.push(patch.to_vec());
+                        }
+                        Ok(())
+                    },
+                )?;
             Ok((ref_patches, emitted_patches, stopped))
         },
         |ref_patches| {
@@ -554,16 +571,18 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
             for p in ref_patches {
                 flat.extend_from_slice(p);
             }
-            let t_frames = ref_patches.len() * eng.dims.patch_size;
-            eng.audio_vae.decode_full(ar_pool, &flat, t_frames, cancel)
+            let t_frames = ref_patches.len() * env.eng.dims.patch_size;
+            env.eng
+                .audio_vae
+                .decode_full(env.ar_pool, &flat, t_frames, cancel)
         },
         |pcm_native| {
             try_reencode_anchor_waveform(
                 pcm_native,
-                container,
-                &eng.dims,
-                ar_pool,
-                encode_gate,
+                env.container,
+                &env.eng.dims,
+                env.ar_pool,
+                env.encode_gate,
                 cancel,
             )
         },

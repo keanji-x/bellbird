@@ -11,12 +11,29 @@ use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::thermal;
 
-use crate::accel::PatchSolveInput;
-use crate::backbone::MiniCpmScratch;
+use crate::accel::{LmDecodeLanes, PatchSolveInput};
+use crate::backbone::{BatchDecodeCtx, MiniCpmScratch};
 use crate::local_modules::{LocDiTBuffers, RngState};
 use crate::scheduler;
 
-use super::{effective_patch_diffusion_steps, VoxCpm15Engine, VoxCpmGenerateConfig};
+use super::prefill::PrefillCtx;
+use super::{
+    effective_patch_diffusion_steps, DitWorkspace, EncodePatchesCtx, VoxCpm15Engine,
+    VoxCpmGenerateConfig,
+};
+
+/// Optional thermal/runway controls for batched latent generation.
+pub(crate) struct BatchThermalOpts<'a> {
+    pub(crate) thermal_status: Option<&'a AtomicU8>,
+    pub(crate) feedback: Option<&'a scheduler::PlaybackRunway>,
+}
+
+/// Request options for [`VoxCpm15Engine::generate_latents_sentences_batch_with_thermal`].
+pub(crate) struct BatchGenRequest<'a> {
+    pub(crate) batch_size: usize,
+    pub(crate) cfg: &'a VoxCpmGenerateConfig,
+    pub(crate) thermal: BatchThermalOpts<'a>,
+}
 
 impl<'a> VoxCpm15Engine<'a> {
 
@@ -40,31 +57,34 @@ impl<'a> VoxCpm15Engine<'a> {
         self.generate_latents_sentences_batch_with_thermal(
             ar_pool,
             sentences,
-            batch_size,
-            cfg,
+            &BatchGenRequest {
+                batch_size,
+                cfg,
+                thermal: BatchThermalOpts {
+                    thermal_status: None,
+                    feedback: None,
+                },
+            },
             cancel,
-            None,
-            None,
             on_event,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate_latents_sentences_batch_with_thermal<F>(
         &self,
         ar_pool: &ClusterThreadPool,
         sentences: &[String],
-        batch_size: usize,
-        cfg: &VoxCpmGenerateConfig,
+        req: &BatchGenRequest<'_>,
         cancel: &CancelToken,
-        thermal_status: Option<&AtomicU8>,
-        feedback: Option<&scheduler::PlaybackRunway>,
         mut on_event: F,
     ) -> Result<(f64, f64, f64, f64, Vec<usize>), TtsError>
     where
         F: FnMut(BatchPatchEvent) -> Result<(), TtsError>,
     {
-        let batch_size = batch_size.clamp(1, 4);
+        let cfg = req.cfg;
+        let thermal_status = req.thermal.thermal_status;
+        let feedback = req.thermal.feedback;
+        let batch_size = req.batch_size.clamp(1, 4);
         let h = self.dims.hidden_size;
         let enc_h = self.dims.enc_hidden_size;
         let dit_h = self.dims.dit_hidden_size;
@@ -157,15 +177,17 @@ impl<'a> VoxCpm15Engine<'a> {
                 lane_rngs.push(RngState::new(cfg.seed.wrapping_add(global_idx as u64)));
 
                 let Some(pre) = self.prefill_sentence(
-                    ar_pool,
-                    &arena,
+                    &mut PrefillCtx {
+                        pool: ar_pool,
+                        arena: &arena,
+                        ext_lm: lm_session.as_deref_mut(),
+                        enc_seq: &mut enc_seq_single,
+                        fsq_latent: &mut fsq_single,
+                        scratch: &mut scratch,
+                    },
                     sentence,
                     active_prompt,
                     cfg,
-                    lm_session.as_deref_mut(),
-                    &mut enc_seq_single,
-                    &mut fsq_single,
-                    &mut scratch,
                     cancel,
                 )?
                 else {
@@ -311,12 +333,15 @@ impl<'a> VoxCpm15Engine<'a> {
                     use_cfg_zero_star: cfg.use_cfg_zero_star,
                     perf_hint: active_perf_hint,
                 };
+                let mut ws = DitWorkspace {
+                    dit_bufs: dit_bufs.as_mut(),
+                    scratch: &mut scratch,
+                };
                 self.solve_loc_dit_patches(
                     pool,
                     &arena,
                     &solve_in,
-                    dit_bufs.as_mut(),
-                    &mut scratch,
+                    &mut ws,
                     &mut pred_patches[..n_act * pd],
                     cancel,
                 )?;
@@ -375,15 +400,18 @@ impl<'a> VoxCpm15Engine<'a> {
                     pred_patches_next[j * pd..(j + 1) * pd]
                         .copy_from_slice(&pred_patches[old_a * pd..(old_a + 1) * pd]);
                 }
-                self.encode_patches(
+                let mut enc_ctx = EncodePatchesCtx {
                     pool,
-                    &arena,
+                    arena: &arena,
+                    perf_hint: active_perf_hint,
+                    enc_seq: &mut enc_seq_batch,
+                    enc_cls: &mut enc_cls_batch,
+                    scratch: &mut scratch,
+                };
+                self.encode_patches(
+                    &mut enc_ctx,
                     n_next,
                     &pred_patches_next[..n_next * pd],
-                    active_perf_hint,
-                    &mut enc_seq_batch,
-                    &mut enc_cls_batch,
-                    &mut scratch,
                     &mut curr_embeds[..n_next * h],
                     cancel,
                 )?;
@@ -412,11 +440,13 @@ impl<'a> VoxCpm15Engine<'a> {
                         )?;
                     } else {
                         lm.decode_lanes(
-                            &next_active,
-                            &positions,
-                            &curr_embeds[..n_next * h],
-                            Some((&cos, &sin)),
-                            active_perf_hint,
+                            &LmDecodeLanes {
+                                ids: &next_active,
+                                positions: &positions,
+                                x: &curr_embeds[..n_next * h],
+                                rope: Some((&cos, &sin)),
+                                hint: active_perf_hint,
+                            },
                             &mut next_lm_raw[..n_next * h],
                             cancel,
                         )?;
@@ -430,11 +460,13 @@ impl<'a> VoxCpm15Engine<'a> {
                     base_lm.decode_step_batch(
                         &cpu,
                         &self.rope,
-                        &next_active,
                         &curr_embeds[..n_next * h],
-                        &mut base_kvs,
-                        &mut scratch,
                         &mut next_lm_raw[..n_next * h],
+                        &mut BatchDecodeCtx {
+                            active_lanes: &next_active,
+                            kv_caches: &mut base_kvs,
+                            scratch: &mut scratch,
+                        },
                         cancel,
                     )?;
                 }
@@ -473,11 +505,13 @@ impl<'a> VoxCpm15Engine<'a> {
                         )?;
                     } else {
                         lm.decode_lanes(
-                            &next_active,
-                            &positions,
-                            &res_in_batch[..n_next * h],
-                            None,
-                            active_perf_hint,
+                            &LmDecodeLanes {
+                                ids: &next_active,
+                                positions: &positions,
+                                x: &res_in_batch[..n_next * h],
+                                rope: None,
+                                hint: active_perf_hint,
+                            },
                             &mut next_res_hidden[..n_next * h],
                             cancel,
                         )?;
@@ -494,11 +528,13 @@ impl<'a> VoxCpm15Engine<'a> {
                     residual_lm.decode_step_batch(
                         &cpu,
                         &self.rope,
-                        &next_active,
                         &res_in_batch[..n_next * h],
-                        &mut res_kvs,
-                        &mut scratch,
                         &mut next_res_hidden[..n_next * h],
+                        &mut BatchDecodeCtx {
+                            active_lanes: &next_active,
+                            kv_caches: &mut res_kvs,
+                            scratch: &mut scratch,
+                        },
                         cancel,
                     )?;
                 }

@@ -17,7 +17,16 @@ use crate::{
 };
 use voice_contract::CancelToken;
 
-use super::{PrefilledSentence, VoxCpm15Engine, VoxCpmGenerateConfig};
+use super::{EncodePatchesCtx, PrefilledSentence, VoxCpm15Engine, VoxCpmGenerateConfig};
+
+pub(super) struct PrefillCtx<'a, 'b> {
+    pub(super) pool: &'a ClusterThreadPool,
+    pub(super) arena: &'a StaticArena,
+    pub(super) ext_lm: Option<&'a mut (dyn LmBackboneSession + 'b)>,
+    pub(super) enc_seq: &'a mut [f32],
+    pub(super) fsq_latent: &'a mut [f32],
+    pub(super) scratch: &'a mut MiniCpmScratch,
+}
 
 impl<'a> VoxCpm15Engine<'a> {
     /// Compute the exact prefill token length for a VoxCPM2 controlled utterance using the exact
@@ -42,20 +51,17 @@ impl<'a> VoxCpm15Engine<'a> {
 
     /// VoxCPM2 native reference-only prefill with in-place persistent HTP LM KV prefix reuse:
     /// `[103 (<|ref_audio_start|>), ref_audio_patches[0..ref_len], 104 (<|ref_audio_end|>), target_text..., 101 (<|audio_start|>)]`.
-    #[allow(clippy::too_many_arguments)]
     fn prefill_sentence_ref_isolated(
         &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        ctx: &mut PrefillCtx<'_, '_>,
         sentence: &str,
         pr: &VoxCpmVoicePrompt,
         cfg: &VoxCpmGenerateConfig,
-        mut ext_lm: Option<&mut (dyn LmBackboneSession + '_)>,
-        enc_seq: &mut [f32],
-        fsq_latent: &mut [f32],
-        scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<Option<PrefilledSentence>, TtsError> {
+        let pool = ctx.pool;
+        let arena = ctx.arena;
+        let mut ext_lm = ctx.ext_lm.as_deref_mut();
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
@@ -202,16 +208,15 @@ impl<'a> VoxCpm15Engine<'a> {
                     )));
                 }
                 let feat_dst = &mut prompt_feat_embeds[a * h..(a + 1) * h];
-                self.encode_single_patch(
+                let mut enc_ctx = EncodePatchesCtx {
                     pool,
                     arena,
-                    patch,
-                    cfg.perf_hint,
-                    enc_seq,
-                    scratch,
-                    feat_dst,
-                    cancel,
-                )?;
+                    perf_hint: cfg.perf_hint,
+                    enc_seq: &mut *ctx.enc_seq,
+                    enc_cls: &mut [],
+                    scratch: &mut *ctx.scratch,
+                };
+                self.encode_single_patch(&mut enc_ctx, patch, feat_dst, cancel)?;
                 let pos_idx = 1 + a;
                 hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(feat_dst);
             }
@@ -271,9 +276,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 &cpu,
                 &self.rope,
                 &mut hidden,
-                prefill_len,
                 &mut base_kv,
-                scratch,
+                ctx.scratch,
                 cancel,
             )?;
         }
@@ -283,7 +287,8 @@ impl<'a> VoxCpm15Engine<'a> {
         for a in 0..ref_len {
             let pos_idx = 1 + a;
             let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-            self.fsq_layer.forward_one(&cpu, row, fsq_latent, &mut fsq_out);
+            self.fsq_layer
+                .forward_one(&cpu, row, ctx.fsq_latent, &mut fsq_out);
             row.copy_from_slice(&fsq_out);
         }
         let lm_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
@@ -331,9 +336,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 &cpu,
                 &self.rope,
                 &mut hidden,
-                prefill_len,
                 &mut res_kv,
-                scratch,
+                ctx.scratch,
                 cancel,
             )?;
         }
@@ -358,18 +362,12 @@ impl<'a> VoxCpm15Engine<'a> {
 
     /// Prefill one sentence (text tokens + optional voice prompt patches) into fresh
     /// `(base_kv, res_kv)` caches, returning `Ok(None)` when the text encodes to 0 tokens.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prefill_sentence(
         &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        ctx: &mut PrefillCtx<'_, '_>,
         sentence: &str,
         active_prompt: Option<&VoxCpmVoicePrompt>,
         cfg: &VoxCpmGenerateConfig,
-        mut ext_lm: Option<&mut (dyn LmBackboneSession + '_)>,
-        enc_seq: &mut [f32],
-        fsq_latent: &mut [f32],
-        scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<Option<PrefilledSentence>, TtsError> {
         if let (true, true, Some(pr)) = (
@@ -378,11 +376,12 @@ impl<'a> VoxCpm15Engine<'a> {
             active_prompt,
         ) {
             if !pr.prompt_patches.is_empty() {
-                return self.prefill_sentence_ref_isolated(
-                    pool, arena, sentence, pr, cfg, ext_lm, enc_seq, fsq_latent, scratch, cancel,
-                );
+                return self.prefill_sentence_ref_isolated(ctx, sentence, pr, cfg, cancel);
             }
         }
+        let pool = ctx.pool;
+        let arena = ctx.arena;
+        let mut ext_lm = ctx.ext_lm.as_deref_mut();
 
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
@@ -462,16 +461,15 @@ impl<'a> VoxCpm15Engine<'a> {
                         )));
                     }
                     let feat_dst = &mut prompt_feat_embeds[a * h..(a + 1) * h];
-                    self.encode_single_patch(
+                    let mut enc_ctx = EncodePatchesCtx {
                         pool,
                         arena,
-                        patch,
-                        cfg.perf_hint,
-                        enc_seq,
-                        scratch,
-                        feat_dst,
-                        cancel,
-                    )?;
+                        perf_hint: cfg.perf_hint,
+                        enc_seq: &mut *ctx.enc_seq,
+                        enc_cls: &mut [],
+                        scratch: &mut *ctx.scratch,
+                    };
+                    self.encode_single_patch(&mut enc_ctx, patch, feat_dst, cancel)?;
                     let pos_idx = text_prefill_len + a;
                     hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(feat_dst);
                 }
@@ -514,9 +512,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 &cpu,
                 &self.rope,
                 &mut hidden,
-                prefill_len,
                 &mut base_kv,
-                scratch,
+                ctx.scratch,
                 cancel,
             )?;
         }
@@ -528,7 +525,8 @@ impl<'a> VoxCpm15Engine<'a> {
             for a in 0..audio_prompt_len {
                 let pos_idx = text_prefill_len + a;
                 let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-                self.fsq_layer.forward_one(&cpu, row, fsq_latent, &mut fsq_out);
+                self.fsq_layer
+                    .forward_one(&cpu, row, ctx.fsq_latent, &mut fsq_out);
                 row.copy_from_slice(&fsq_out);
             }
         }
@@ -579,9 +577,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 &cpu,
                 &self.rope,
                 &mut hidden,
-                prefill_len,
                 &mut res_kv,
-                scratch,
+                ctx.scratch,
                 cancel,
             )?;
         }

@@ -1,6 +1,7 @@
 use super::anchor::{
     canonical_anchor_text, select_cold_anchor_candidate_with, ColdAnchorPolicy,
-    CANONICAL_BUILTIN_ANCHOR_TEXT, COLD_ANCHOR_SEED_OFFSETS, MIN_BUILTIN_ANCHOR_PATCHES,
+    ColdAnchorSelection, CANONICAL_BUILTIN_ANCHOR_TEXT, COLD_ANCHOR_SEED_OFFSETS,
+    MIN_BUILTIN_ANCHOR_PATCHES,
 };
 use super::batch::{
     plan_batch_segments, wait_for_batch_start, BatchChannelStream, BatchStreamItem,
@@ -8,8 +9,9 @@ use super::batch::{
 };
 use super::custom_voices::{
     create_voice_from_style_impl, load_builtin_anchors_into_cache, load_custom_voices_into_cache,
+    AnchorCacheEnv, DesignedVoiceReq, VoiceStoreEnv,
 };
-use super::resident::BuiltinAnchorGate;
+use super::resident::{recover_prepared_resident, BuiltinAnchorGate, ResidentRecoveryCtx};
 use super::super::voice_cache::{canonicalize_patches_f16, save_vcache};
 use super::super::{
     prompt_cache_key, VoxCpmTokenizer, MAX_STYLE_PROMPT_CACHE_ENTRIES, STYLE_PROMPT_KEY_SEP,
@@ -511,13 +513,16 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     // 1. RequireHealthy retries after decode failure instead of faking is_healthy=true.
     let mut gen_calls = 0usize;
     let mut decode_calls = 0usize;
-    let chosen = select_cold_anchor_candidate_with(
-        true,
+    let req_spec = ColdAnchorSelection {
+        is_v2: true,
         pd,
-        42,
-        30,
-        ColdAnchorPolicy::RequireHealthy,
-        true,
+        base_seed: 42,
+        max_lock_patches: 30,
+        policy: ColdAnchorPolicy::RequireHealthy,
+        use_encoder: true,
+    };
+    let chosen = select_cold_anchor_candidate_with(
+        &req_spec,
         &cancel,
         |_| {
             gen_calls += 1;
@@ -544,12 +549,7 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     //    (e.g. insufficient voiced duration after VAD trimming).
     let mut enc_attempts = 0usize;
     let recovered = select_cold_anchor_candidate_with(
-        true,
-        pd,
-        42,
-        30,
-        ColdAnchorPolicy::RequireHealthy,
-        true,
+        &req_spec,
         &cancel,
         |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
         |_| Ok(healthy_wave.clone()),
@@ -569,12 +569,7 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     // 3. RequireHealthy rejects when all seeds decode to unhealthy audio.
     let mut unhealthy_attempts = 0usize;
     let err = select_cold_anchor_candidate_with(
-        true,
-        pd,
-        42,
-        30,
-        ColdAnchorPolicy::RequireHealthy,
-        true,
+        &req_spec,
         &cancel,
         |_| {
             unhealthy_attempts += 1;
@@ -590,12 +585,17 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
 
     // 4. RequireHealthy rejects when all seeds fail decode (never leaks unverified anchor).
     let decode_err = select_cold_anchor_candidate_with(
-        true,
-        pd,
-        42,
-        30,
-        ColdAnchorPolicy::RequireHealthy,
-        false,
+        &ColdAnchorSelection {
+            use_encoder: false,
+            ..ColdAnchorSelection {
+                is_v2: req_spec.is_v2,
+                pd: req_spec.pd,
+                base_seed: req_spec.base_seed,
+                max_lock_patches: req_spec.max_lock_patches,
+                policy: req_spec.policy,
+                use_encoder: req_spec.use_encoder,
+            }
+        },
         &cancel,
         |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
         |_| Err(TtsError::Internal("decode failed".into())),
@@ -607,12 +607,14 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
 
     // 5. FailOpen preserves built-in fallback when decode fails on first attempt.
     let fail_open = select_cold_anchor_candidate_with(
-        true,
-        pd,
-        42,
-        30,
-        ColdAnchorPolicy::FailOpen,
-        true,
+        &ColdAnchorSelection {
+            is_v2: true,
+            pd,
+            base_seed: 42,
+            max_lock_patches: 30,
+            policy: ColdAnchorPolicy::FailOpen,
+            use_encoder: true,
+        },
         &cancel,
         |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
         |_| Err(TtsError::Internal("decode failed".into())),
@@ -1023,9 +1025,16 @@ fn load_builtin_anchors_populates_shared_cache_without_polluting_custom_voices()
     save_anchor_wav_atomic(&dir, &custom_anchor).expect("persist custom WAV");
 
     let shared = tiny_shared_cache();
-    let loaded = load_builtin_anchors_into_cache(
-        &dir, &cache_dir, &model_fp, &builtin, &shared, 4, 64, true,
-    );
+    let cache_env = AnchorCacheEnv {
+        cache_dir: &cache_dir,
+        model_fp: &model_fp,
+        builtin_voices: &builtin,
+        shared: &shared,
+        patch_size: 4,
+        feat_dim: 64,
+        is_v2: true,
+    };
+    let loaded = load_builtin_anchors_into_cache(&dir, &cache_env);
     assert_eq!(loaded, 1);
 
     let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
@@ -1045,12 +1054,7 @@ fn load_builtin_anchors_populates_shared_cache_without_polluting_custom_voices()
 
     // Idempotent reload preserves pre-encoded embeds without bumping version.
     assert!(shared.set_prompt_embeds_if_present("voxcpm_default", ver1, vec![3.5f32; 8]));
-    assert_eq!(
-        load_builtin_anchors_into_cache(
-            &dir, &cache_dir, &model_fp, &builtin, &shared, 4, 64, true,
-        ),
-        1
-    );
+    assert_eq!(load_builtin_anchors_into_cache(&dir, &cache_env), 1);
     let (ver2, snap2) = snapshot_voice_prompt(
         &builtin,
         &custom_voices,
@@ -1072,12 +1076,7 @@ fn load_builtin_anchors_populates_shared_cache_without_polluting_custom_voices()
 
     // Wiping L2 cache evicts stale L1 on reload (ready for lazy rebuild) while keeping WAV on disk.
     let _ = std::fs::remove_dir_all(&cache_dir);
-    assert_eq!(
-        load_builtin_anchors_into_cache(
-            &dir, &cache_dir, &model_fp, &builtin, &shared, 4, 64, true,
-        ),
-        0
-    );
+    assert_eq!(load_builtin_anchors_into_cache(&dir, &cache_env), 0);
     assert!(shared.get_prompt("voxcpm_default").is_none());
     assert!(load_builtin_anchor_wav(&dir, "voxcpm_default").unwrap().is_some());
 
@@ -1231,25 +1230,31 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
         .collect();
 
     // 1. Fail fast when encoder is absent or not VoxCPM2.
+    let make_store = |is_v2, has_audio_encoder| VoiceStoreEnv {
+        is_v2,
+        has_audio_encoder,
+        sample_rate: 48_000,
+        patch_size: 4,
+        feat_dim: 64,
+        cache_dir: &cache_dir,
+        model_fp: &model_fp,
+        builtin_voices: &builtin,
+        shared: &shared,
+        voices_dir: &voices_dir,
+        custom_voices: &custom_voices,
+        custom_digests: &custom_digests,
+        custom_voice_lock: &custom_voice_lock,
+    };
+    let req_role = DesignedVoiceReq {
+        display_name: "角色",
+        control_prompt: "沉稳男声",
+        language_tag: None,
+    };
     for (is_v2, has_enc) in [(false, true), (true, false)] {
         assert!(matches!(
             create_voice_from_style_impl(
-                is_v2,
-                has_enc,
-                48_000,
-                4,
-                64,
-                &cache_dir,
-                &model_fp,
-                &builtin,
-                &shared,
-                &voices_dir,
-                &custom_voices,
-                &custom_digests,
-                &custom_voice_lock,
-                "角色",
-                "沉稳男声",
-                None,
+                &make_store(is_v2, has_enc),
+                &req_role,
                 &cancel,
                 |_, _, _| unreachable!("must fail before synthesis"),
             ),
@@ -1261,9 +1266,12 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
     let missing_dir = std::sync::RwLock::new(None);
     assert!(matches!(
         create_voice_from_style_impl(
-            true, true, 48_000, 4, 64, &cache_dir, &model_fp, &builtin, &shared,
-            &missing_dir, &custom_voices, &custom_digests, &custom_voice_lock,
-            "角色", "沉稳男声", None, &cancel,
+            &VoiceStoreEnv {
+                voices_dir: &missing_dir,
+                ..make_store(true, true)
+            },
+            &req_role,
+            &cancel,
             |_, _, _| unreachable!(),
         ),
         Err(TtsError::InvalidArgument(_))
@@ -1272,9 +1280,9 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
     pre_cancel.cancel();
     assert_eq!(
         create_voice_from_style_impl(
-            true, true, 48_000, 4, 64, &cache_dir, &model_fp, &builtin, &shared,
-            &voices_dir, &custom_voices, &custom_digests, &custom_voice_lock,
-            "角色", "沉稳男声", None, &pre_cancel,
+            &make_store(true, true),
+            &req_role,
+            &pre_cancel,
             |_, _, _| unreachable!(),
         )
         .unwrap_err(),
@@ -1284,22 +1292,12 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
 
     // 3. Valid creation writes canonical 48 kHz WAV + L2 .vcache + L1 prompt.
     let meta = create_voice_from_style_impl(
-        true,
-        true,
-        48_000,
-        4,
-        64,
-        &cache_dir,
-        &model_fp,
-        &builtin,
-        &shared,
-        &voices_dir,
-        &custom_voices,
-        &custom_digests,
-        &custom_voice_lock,
-        "冷启动角色",
-        "沉稳磁性中年男声",
-        Some("zh-CN"),
+        &make_store(true, true),
+        &DesignedVoiceReq {
+            display_name: "冷启动角色",
+            control_prompt: "沉稳磁性中年男声",
+            language_tag: Some("zh-CN"),
+        },
         &cancel,
         |_, _, _| Ok((expected_patches.clone(), pcm_48k.clone(), Some(vec![0.5; 8]), true)),
     )
@@ -1313,18 +1311,17 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
     let fresh_shared = tiny_shared_cache();
     let fresh_customs = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
     let fresh_digests = std::sync::RwLock::new(HashMap::<String, [u8; 16]>::new());
+    let fresh_env = AnchorCacheEnv {
+        cache_dir: &cache_dir,
+        model_fp: &model_fp,
+        builtin_voices: &builtin,
+        shared: &fresh_shared,
+        patch_size: 4,
+        feat_dim: 64,
+        is_v2: true,
+    };
     assert_eq!(
-        load_custom_voices_into_cache(
-            &dir,
-            &cache_dir,
-            &model_fp,
-            &builtin,
-            &fresh_shared,
-            &fresh_customs,
-            &fresh_digests,
-            4,
-            64,
-        ),
+        load_custom_voices_into_cache(&dir, &fresh_env, &fresh_customs, &fresh_digests),
         1
     );
     assert_eq!(
@@ -1337,18 +1334,20 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
     let cold_shared = tiny_shared_cache();
     let cold_customs = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
     let cold_digests = std::sync::RwLock::new(HashMap::<String, [u8; 16]>::new());
+    let cold_env = AnchorCacheEnv {
+        shared: &cold_shared,
+        ..AnchorCacheEnv {
+            cache_dir: fresh_env.cache_dir,
+            model_fp: fresh_env.model_fp,
+            builtin_voices: fresh_env.builtin_voices,
+            shared: fresh_env.shared,
+            patch_size: fresh_env.patch_size,
+            feat_dim: fresh_env.feat_dim,
+            is_v2: fresh_env.is_v2,
+        }
+    };
     assert_eq!(
-        load_custom_voices_into_cache(
-            &dir,
-            &cache_dir,
-            &model_fp,
-            &builtin,
-            &cold_shared,
-            &cold_customs,
-            &cold_digests,
-            4,
-            64,
-        ),
+        load_custom_voices_into_cache(&dir, &cold_env, &cold_customs, &cold_digests),
         1
     );
     assert!(cold_shared.get_prompt(&meta.voice_id).is_none());
@@ -1373,17 +1372,17 @@ fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
     let shared = Arc::new(tiny_shared_cache());
     let profile = DeviceProfile::probe();
     let npu_reinit_attempts = std::sync::atomic::AtomicUsize::new(0);
-    let err = recover_prepared_resident(
-        &parked_slot,
-        false,
-        Path::new("."),
-        &AccelOffloadConfig::default(),
-        None,
-        &npu_reinit_attempts,
-        &profile,
-        &shared,
-        VocoderPrecision::Fp16,
-    );
+    let err = recover_prepared_resident(&ResidentRecoveryCtx {
+        prepared: &parked_slot,
+        npu_only: false,
+        cache_dir: Path::new("."),
+        accel_cfg: &AccelOffloadConfig::default(),
+        staged_backends: None,
+        npu_reinit_attempts: &npu_reinit_attempts,
+        profile: &profile,
+        shared: &shared,
+        vocoder_precision: VocoderPrecision::Fp16,
+    });
     assert!(matches!(err, Err(TtsError::Internal(_))));
 }
 

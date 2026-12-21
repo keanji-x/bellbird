@@ -233,6 +233,7 @@ impl<'a> VoxCpm15Engine<'a> {
     /// active lanes with active-lane compaction) and batched HTP `LocDiT` / `LocEnc` (when available),
     /// while streaming lane-0 live and flushing subsequent lanes in strict sentence order onto the
     /// dedicated `AudioVAE` thread with 180 ms inter-sentence pauses!
+    /// Public contract stays flat for `voice-cli` compatibility.
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_sentences_batch(
         &self,

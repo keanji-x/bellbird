@@ -1,9 +1,9 @@
 use std::f32::consts::PI;
 
-use super::audio_vae::{CausalTransConv1d, FinalAudioConv1d, PointwiseConv1d};
+use super::audio_vae::{CausalTransConv1d, FinalAudioConv1d, PointwiseConv1d, TransConvState};
 use super::backbone::MiniCpmBlock;
-use super::backbone::{MiniCpmBackbone, MiniCpmScratch};
-use super::local_modules::VoxCpmLocEnc;
+use super::backbone::{BatchDecodeCtx, CausalStepCtx, MiniCpmBackbone, MiniCpmScratch};
+use super::local_modules::{LocEncBuffers, VoxCpmLocEnc};
 use super::*;
 use voice_contract::{CancelToken, TtsError, VoiceInfo};
 use voice_dsp::StreamingResampler;
@@ -251,12 +251,14 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
         &pool,
         &inp,
         t_in,
-        &mut prev_full,
-        &mut has_prev_full,
-        &mut wf16,
-        &mut wf32,
-        &mut aq8,
-        &mut asc,
+        &mut TransConvState {
+            prev_frame: &mut prev_full,
+            has_prev: &mut has_prev_full,
+            w_f16_buf: &mut wf16,
+            w_f32_buf: &mut wf32,
+            a_q8_buf: &mut aq8,
+            a_sc_buf: &mut asc,
+        },
         &mut out_full,
     );
 
@@ -272,12 +274,14 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
             &pool,
             &inp[in_s..in_e],
             4,
-            &mut prev_stream,
-            &mut has_prev_stream,
-            &mut wf16,
-            &mut wf32,
-            &mut aq8,
-            &mut asc,
+            &mut TransConvState {
+                prev_frame: &mut prev_stream,
+                has_prev: &mut has_prev_stream,
+                w_f16_buf: &mut wf16,
+                w_f32_buf: &mut wf32,
+                a_q8_buf: &mut aq8,
+                a_sc_buf: &mut asc,
+            },
             &mut out_stream[out_s..out_e],
         );
     }
@@ -533,33 +537,17 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             .collect();
         let mut scratch = MiniCpmScratch::default();
 
-        for (b, &plen) in prompt_lens.iter().enumerate() {
-            let prompt_in: Vec<f32> = (0..plen * h)
+        for (b, _plen) in prompt_lens.iter().enumerate() {
+            let prompt_in: Vec<f32> = (0.._plen * h)
                 .map(|i| ((i as f32 + (b as f32) * 13.0) * 0.17).sin() * 0.6)
                 .collect();
             let mut h_s = prompt_in.clone();
             backbone
-                .forward_prefill_causal(
-                    &cpu,
-                    &rope,
-                    &mut h_s,
-                    plen,
-                    &mut single_kvs[b],
-                    &mut scratch,
-                    &cancel,
-                )
+                .forward_prefill_causal(&cpu, &rope, &mut h_s, &mut single_kvs[b], &mut scratch, &cancel)
                 .unwrap();
             let mut h_b = prompt_in;
             backbone
-                .forward_prefill_causal(
-                    &cpu,
-                    &rope,
-                    &mut h_b,
-                    plen,
-                    &mut batch_kvs[b],
-                    &mut scratch,
-                    &cancel,
-                )
+                .forward_prefill_causal(&cpu, &rope, &mut h_b, &mut batch_kvs[b], &mut scratch, &cancel)
                 .unwrap();
         }
 
@@ -580,10 +568,12 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
                         &cpu,
                         &rope,
                         row,
-                        pos,
-                        &mut single_kvs[lane],
-                        &mut scratch,
                         &mut single_outs[a * h..(a + 1) * h],
+                        &mut CausalStepCtx {
+                            pos,
+                            kv_cache: &mut single_kvs[lane],
+                            scratch: &mut scratch,
+                        },
                         &cancel,
                     )
                     .unwrap();
@@ -594,11 +584,13 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
                 .decode_step_batch(
                     &cpu,
                     &rope,
-                    active,
                     &batch_in,
-                    &mut batch_kvs,
-                    &mut scratch,
                     &mut batch_outs,
+                    &mut BatchDecodeCtx {
+                        active_lanes: active,
+                        kv_caches: &mut batch_kvs,
+                        scratch: &mut scratch,
+                    },
                     &cancel,
                 )
                 .unwrap();
@@ -705,13 +697,17 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
     let mut seq_single = vec![0.0f32; (1 + p) * h];
     let mut out_single = vec![0.0f32; 4 * lm_h];
     for b in 0..4 {
+        let mut single_bufs = LocEncBuffers {
+            seq_buf: &mut seq_single,
+            cls_buf: &mut [],
+            scratch: &mut scratch,
+        };
         loc_enc
             .encode_patch(
                 &cpu,
                 &rope,
                 &patches[b * pd..(b + 1) * pd],
-                &mut seq_single,
-                &mut scratch,
+                &mut single_bufs,
                 &mut out_single[b * lm_h..(b + 1) * lm_h],
                 &cancel,
             )
@@ -721,18 +717,13 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
     let mut seq_batch = vec![0.0f32; 4 * (1 + p) * h];
     let mut cls_batch = vec![0.0f32; 4 * h];
     let mut out_batch = vec![0.0f32; 4 * lm_h];
+    let mut batch_bufs = LocEncBuffers {
+        seq_buf: &mut seq_batch,
+        cls_buf: &mut cls_batch,
+        scratch: &mut scratch,
+    };
     loc_enc
-        .encode_patches_batch(
-            &cpu,
-            &rope,
-            4,
-            &patches,
-            &mut seq_batch,
-            &mut cls_batch,
-            &mut scratch,
-            &mut out_batch,
-            &cancel,
-        )
+        .encode_patches_batch(&cpu, &rope, &patches, &mut batch_bufs, &mut out_batch, &cancel)
         .unwrap();
 
     let max_diff = out_single

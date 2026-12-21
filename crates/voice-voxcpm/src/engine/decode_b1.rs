@@ -11,13 +11,14 @@ use voice_runtime::observation;
 use voice_runtime::thermal;
 
 use crate::accel::PatchSolveInput;
-use crate::backbone::MiniCpmScratch;
+use crate::backbone::CausalStepCtx;
 use crate::local_modules::{LocDiTBuffers, RngState};
 use crate::profile::{Stage, StageTimer};
 
+use super::prefill::PrefillCtx;
 use super::{
-    effective_patch_diffusion_steps, PrefilledSentence, VoxCpm15Engine, VoxCpmGenerateConfig,
-    VoxCpmStageBreakdown,
+    effective_patch_diffusion_steps, DitWorkspace, EncodePatchesCtx, PrefilledSentence,
+    VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmStageBreakdown,
 };
 
 impl<'a> VoxCpm15Engine<'a> {
@@ -95,7 +96,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
         // Arena sized for up to PREFILL_CHUNK=32 (H=2048) or LocDiT m=22 KleidiAI LHS packing
         let arena = StaticArena::new(8 * 1024 * 1024);
-        let mut scratch = MiniCpmScratch::default();
+        let mut scratch = crate::backbone::MiniCpmScratch::default();
         let mut dit_bufs = if self.feat_decoder.is_some() {
             Some(LocDiTBuffers::new(dit_h, p, d, self.dims.is_v2))
         } else {
@@ -117,15 +118,17 @@ impl<'a> VoxCpm15Engine<'a> {
             .transpose()?;
 
         let pre = self.prefill_sentence(
-            pool,
-            &arena,
+            &mut PrefillCtx {
+                pool,
+                arena: &arena,
+                ext_lm: lm_session.as_deref_mut(),
+                enc_seq: &mut enc_seq,
+                fsq_latent: &mut fsq_latent,
+                scratch: &mut scratch,
+            },
             &cfg.text,
             active_prompt,
             cfg,
-            lm_session.as_deref_mut(),
-            &mut enc_seq,
-            &mut fsq_latent,
-            &mut scratch,
             cancel,
         );
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
@@ -232,12 +235,15 @@ impl<'a> VoxCpm15Engine<'a> {
                     use_cfg_zero_star: cfg.use_cfg_zero_star,
                     perf_hint: active_perf_hint,
                 };
+                let mut ws = DitWorkspace {
+                    dit_bufs: dit_bufs.as_mut(),
+                    scratch: &mut scratch,
+                };
                 self.solve_loc_dit_patches(
                     pool,
                     &arena,
                     &solve_in,
-                    dit_bufs.as_mut(),
-                    &mut scratch,
+                    &mut ws,
                     &mut pred_patch,
                     cancel,
                 )
@@ -267,16 +273,15 @@ impl<'a> VoxCpm15Engine<'a> {
 
             // 5. Encode predicted patch via LocEnc -> enc_to_lm_proj (HTP or CPU)
             let t_enc = Instant::now();
-            self.encode_single_patch(
+            let mut enc_ctx = EncodePatchesCtx {
                 pool,
-                &arena,
-                &pred_patch,
-                active_perf_hint,
-                &mut enc_seq,
-                &mut scratch,
-                &mut curr_embed,
-                cancel,
-            )?;
+                arena: &arena,
+                perf_hint: active_perf_hint,
+                enc_seq: &mut enc_seq,
+                enc_cls: &mut [],
+                scratch: &mut scratch,
+            };
+            self.encode_single_patch(&mut enc_ctx, &pred_patch, &mut curr_embed, cancel)?;
             locenc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
 
             // 6. Advance base_lm -> FSQ -> residual_lm
@@ -284,29 +289,35 @@ impl<'a> VoxCpm15Engine<'a> {
             if let Some(ext_lm) = lm_session.as_deref_mut() {
                 self.rope
                     .fill_cos_sin_full(pos, &mut rope_cos_buf, &mut rope_sin_buf);
-                ext_lm.step_base(
-                    &curr_embed,
-                    pos,
-                    &rope_cos_buf,
-                    &rope_sin_buf,
-                    active_perf_hint,
-                    &mut next_lm_raw,
-                    cancel,
-                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
+                ext_lm
+                    .step_base(
+                        &curr_embed,
+                        pos,
+                        &rope_cos_buf,
+                        &rope_sin_buf,
+                        active_perf_hint,
+                        &mut next_lm_raw,
+                        cancel,
+                    )
+                    .inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             } else {
                 let base_lm = self.base_lm.as_ref().ok_or_else(|| {
                     TtsError::Internal("VoxCPM CPU base_lm missing".into())
                 })?;
-                base_lm.forward_step_causal(
-                    &cpu,
-                    &self.rope,
-                    &curr_embed,
-                    pos,
-                    &mut base_kv,
-                    &mut scratch,
-                    &mut next_lm_raw,
-                    cancel,
-                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
+                base_lm
+                    .forward_step_causal(
+                        &cpu,
+                        &self.rope,
+                        &curr_embed,
+                        &mut next_lm_raw,
+                        &mut CausalStepCtx {
+                            pos,
+                            kv_cache: &mut base_kv,
+                            scratch: &mut scratch,
+                        },
+                        cancel,
+                    )
+                    .inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             }
             self.fsq_layer
                 .forward_one(&cpu, &next_lm_raw, &mut fsq_latent, &mut lm_hidden);
@@ -327,16 +338,20 @@ impl<'a> VoxCpm15Engine<'a> {
                 let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
                     TtsError::Internal("VoxCPM CPU residual_lm missing".into())
                 })?;
-                residual_lm.forward_step_causal(
-                    &cpu,
-                    &self.rope,
-                    &res_in,
-                    pos,
-                    &mut res_kv,
-                    &mut scratch,
-                    &mut next_res,
-                    cancel,
-                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
+                residual_lm
+                    .forward_step_causal(
+                        &cpu,
+                        &self.rope,
+                        &res_in,
+                        &mut next_res,
+                        &mut CausalStepCtx {
+                            pos,
+                            kv_cache: &mut res_kv,
+                            scratch: &mut scratch,
+                        },
+                        cancel,
+                    )
+                    .inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             }
             res_hidden.copy_from_slice(&next_res);
             let elapsed = t_lm.elapsed().as_secs_f64() * 1000.0;

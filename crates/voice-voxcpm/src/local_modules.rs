@@ -12,7 +12,7 @@ use voice_nn::{
 use voice_runtime::observation::{self, Op, Probe};
 use voice_runtime::package::QttsContainer;
 
-use super::backbone::{MiniCpmBackbone, MiniCpmScratch};
+use super::backbone::{BidirShape, MiniCpmBackbone, MiniCpmScratch, MiniCpmSpec};
 use super::VoxCpm15Dims;
 
 // ============================================================================
@@ -154,14 +154,16 @@ impl<'a> VoxCpmLocEnc<'a> {
             encoder: MiniCpmBackbone::load(
                 container,
                 repack,
-                "feat_encoder.encoder",
-                dims.encoder_layers,
-                dims.enc_hidden_size,
-                dims.enc_intermediate_size,
-                dims.enc_num_heads,
-                dims.num_kv_heads,
-                dims.enc_head_dim,
-                true,
+                &MiniCpmSpec {
+                    prefix: "feat_encoder.encoder",
+                    num_layers: dims.encoder_layers,
+                    hidden_size: dims.enc_hidden_size,
+                    intermediate_size: dims.enc_intermediate_size,
+                    num_heads: dims.enc_num_heads,
+                    num_kv_heads: dims.num_kv_heads,
+                    head_dim: dims.enc_head_dim,
+                    use_rope: true,
+                },
                 dims,
             )?,
             enc_to_lm_proj: container.load_biased_linear(repack, "enc_to_lm_proj")?,
@@ -173,43 +175,27 @@ impl<'a> VoxCpmLocEnc<'a> {
     /// Encode one patch `[P, D]` -> `curr_embed [H]`. Strict `B = 1` delegation to
     /// [`encode_patches_batch`].
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patch(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         patch: &[f32],
-        seq_buf: &mut [f32],
-        scratch: &mut MiniCpmScratch,
+        bufs: &mut LocEncBuffers<'_>,
         out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        self.encode_patches_batch(
-            backend,
-            rope,
-            1,
-            patch,
-            seq_buf,
-            &mut [],
-            scratch,
-            out,
-            cancel,
-        )
+        self.encode_patches_batch(backend, rope, patch, bufs, out, cancel)
     }
 
     /// Encode `batch_size` patches `[B, P, D]` -> `curr_embeds [B, H_lm]` in one batched
     /// bidirectional pass (`m = B * (1 + P)`, e.g. `m = 20` for `B = 4`!).
     /// For `batch_size == 1`, `cls_buf` may be empty (CLS is read directly from `seq_buf[..H]`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patches_batch(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
-        batch_size: usize,
         patches: &[f32],
-        seq_buf: &mut [f32],
-        cls_buf: &mut [f32],
-        scratch: &mut MiniCpmScratch,
+        bufs: &mut LocEncBuffers<'_>,
         out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -218,17 +204,21 @@ impl<'a> VoxCpmLocEnc<'a> {
         let p = self.patch_size;
         let pd = p * self.feat_dim;
         let seq_len = 1 + p;
+        let batch_size = if pd > 0 && patches.len().is_multiple_of(pd) {
+            patches.len() / pd
+        } else {
+            0
+        };
         if batch_size == 0
-            || patches.len() != batch_size * pd
-            || seq_buf.len() < batch_size * seq_len * h
-            || (batch_size > 1 && cls_buf.len() < batch_size * h)
+            || bufs.seq_buf.len() < batch_size * seq_len * h
+            || (batch_size > 1 && bufs.cls_buf.len() < batch_size * h)
             || out.len() != batch_size * lm_h
         {
             return Err(TtsError::InvalidArgument(
                 "VoxCpmLocEnc::encode_patches_batch shape mismatch".into(),
             ));
         }
-        let seq_active = &mut seq_buf[..batch_size * seq_len * h];
+        let seq_active = &mut bufs.seq_buf[..batch_size * seq_len * h];
         for b in 0..batch_size {
             let base = b * seq_len * h;
             seq_active[base..base + h].copy_from_slice(&self.special_token);
@@ -243,16 +233,18 @@ impl<'a> VoxCpmLocEnc<'a> {
             backend,
             rope,
             seq_active,
-            batch_size,
-            seq_len,
-            scratch,
+            BidirShape {
+                batch: batch_size,
+                seq_len,
+            },
+            bufs.scratch,
             cancel,
         )?;
         if batch_size == 1 {
             self.enc_to_lm_proj
                 .forward(backend, 1, &seq_active[..h], out);
         } else {
-            let cls_active = &mut cls_buf[..batch_size * h];
+            let cls_active = &mut bufs.cls_buf[..batch_size * h];
             for b in 0..batch_size {
                 let base = b * seq_len * h;
                 cls_active[b * h..(b + 1) * h].copy_from_slice(&seq_active[base..base + h]);
@@ -262,6 +254,13 @@ impl<'a> VoxCpmLocEnc<'a> {
         }
         Ok(())
     }
+}
+
+/// Borrowed scratch workspace for [`VoxCpmLocEnc::encode_patches_batch`].
+pub(super) struct LocEncBuffers<'a> {
+    pub(super) seq_buf: &'a mut [f32],
+    pub(super) cls_buf: &'a mut [f32],
+    pub(super) scratch: &'a mut MiniCpmScratch,
 }
 
 /// Official `SinusoidalPosEmb(dim=1024, scale=1000.0)` matching `local_dit.py`.
@@ -312,6 +311,7 @@ pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
 /// `eval_velocity(t, dt, x_curr, vel_out)` evaluates one single-step velocity prediction for
 /// `batch_size` active lanes, writing per-lane `[pos(patch_elems), neg(patch_elems)]` into
 /// `vel_out` (length `batch_size * 2 * patch_elems`).
+/// Public contract stays flat for `voice-cli` compatibility.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_cfm_euler_cfg<F>(
     batch_size: usize,
@@ -329,12 +329,14 @@ where
     F: FnMut(f32, f32, &[f32], &mut [f32]) -> Result<(), TtsError>,
 {
     solve_cfm_euler_cfg_guarded(
-        batch_size,
-        patch_elems,
-        init_noise,
-        n_timesteps,
-        cfg_value,
-        use_cfg_zero_star,
+        &CfmSolveSpec {
+            batch_size,
+            patch_elems,
+            init_noise,
+            n_timesteps,
+            cfg_value,
+            use_cfg_zero_star,
+        },
         vel_buf,
         out_patches,
         cancel,
@@ -343,18 +345,22 @@ where
     )
 }
 
+/// Borrowed problem specification for [`solve_cfm_euler_cfg_guarded`].
+pub(crate) struct CfmSolveSpec<'a> {
+    pub(crate) batch_size: usize,
+    pub(crate) patch_elems: usize,
+    pub(crate) init_noise: &'a [f32],
+    pub(crate) n_timesteps: usize,
+    pub(crate) cfg_value: f32,
+    pub(crate) use_cfg_zero_star: bool,
+}
+
 /// Guarded variant of [`solve_cfm_euler_cfg`] where `step_guard` wraps velocity prediction,
 /// velocity finiteness verification, CFG-Zero*/Euler state update, and post-Euler state finiteness
 /// verification inside a single atomic critical section (preventing concurrent streams from
 /// entering a faulting accelerator before health poisoning completes).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_cfm_euler_cfg_guarded<G, F>(
-    batch_size: usize,
-    patch_elems: usize,
-    init_noise: &[f32],
-    n_timesteps: usize,
-    cfg_value: f32,
-    use_cfg_zero_star: bool,
+    spec: &CfmSolveSpec<'_>,
     vel_buf: &mut [f32],
     out_patches: &mut [f32],
     cancel: &CancelToken,
@@ -365,6 +371,14 @@ where
     G: FnMut(&mut dyn FnMut() -> Result<(), TtsError>) -> Result<(), TtsError>,
     F: FnMut(f32, f32, &[f32], &mut [f32]) -> Result<(), TtsError>,
 {
+    let CfmSolveSpec {
+        batch_size,
+        patch_elems,
+        init_noise,
+        n_timesteps,
+        cfg_value,
+        use_cfg_zero_star,
+    } = *spec;
     if batch_size == 0 || patch_elems == 0 {
         return Err(TtsError::InvalidArgument(
             "CFM solver batch_size and patch_elems must be >= 1".into(),
@@ -544,14 +558,16 @@ impl<'a> VoxCpmLocDiT<'a> {
         let decoder = MiniCpmBackbone::load(
             container,
             repack,
-            &format!("{p}.decoder"),
-            dims.dit_layers,
-            dims.dit_hidden_size,
-            dims.dit_intermediate_size,
-            dims.dit_num_heads,
-            dims.num_kv_heads,
-            dims.dit_head_dim,
-            true,
+            &MiniCpmSpec {
+                prefix: &format!("{p}.decoder"),
+                num_layers: dims.dit_layers,
+                hidden_size: dims.dit_hidden_size,
+                intermediate_size: dims.dit_intermediate_size,
+                num_heads: dims.dit_num_heads,
+                num_kv_heads: dims.num_kv_heads,
+                head_dim: dims.dit_head_dim,
+                use_rope: true,
+            },
             dims,
         )?;
 
@@ -594,22 +610,24 @@ impl<'a> VoxCpmLocDiT<'a> {
 
     /// Solve one patch `[P, D]` using Euler CFG-Zero* with batched `CFG=2`
     /// (`m = 18` for VoxCPM 1.5, `m = 22` for VoxCPM2), starting from deterministic host `init_noise`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_patch_with_noise(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
-        mu: &[f32],
-        prefix_cond: &[f32], // [P, D]
-        init_noise: &[f32],  // [P, D]
-        n_timesteps: usize,
-        cfg_value: f32,
-        use_cfg_zero_star: bool,
-        dit_bufs: &mut LocDiTBuffers,
-        scratch: &mut MiniCpmScratch,
+        input: &LocDiTSampleInput<'_>,
+        bufs: &mut (&mut LocDiTBuffers, &mut MiniCpmScratch),
         out_patch: &mut [f32], // [P, D]
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        let LocDiTSampleInput {
+            mu,
+            prefix_cond,
+            init_noise,
+            n_timesteps,
+            cfg_value,
+            use_cfg_zero_star,
+        } = *input;
+        let (dit_bufs, scratch) = bufs;
         let h = self.decoder.hidden_size;
         let p = self.patch_size;
         let d = self.feat_dim;
@@ -698,7 +716,12 @@ impl<'a> VoxCpmLocDiT<'a> {
 
                 // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (18 or 22)!
                 self.decoder.forward_bidirectional(
-                    backend, rope, seq, 2, seq_len, scratch, cancel,
+                    backend,
+                    rope,
+                    seq,
+                    BidirShape { batch: 2, seq_len },
+                    scratch,
+                    cancel,
                 )?;
 
                 let tail_off = x_off;
@@ -712,6 +735,16 @@ impl<'a> VoxCpmLocDiT<'a> {
             },
         )
     }
+}
+
+/// Borrowed input parameters for [`VoxCpmLocDiT::sample_patch_with_noise`].
+pub(super) struct LocDiTSampleInput<'a> {
+    pub(super) mu: &'a [f32],
+    pub(super) prefix_cond: &'a [f32],
+    pub(super) init_noise: &'a [f32],
+    pub(super) n_timesteps: usize,
+    pub(super) cfg_value: f32,
+    pub(super) use_cfg_zero_star: bool,
 }
 
 pub(super) struct LocDiTBuffers {

@@ -10,12 +10,13 @@ use voice_contract::{CancelToken, ThermalLevel, TtsError, VoiceInfo};
 use voice_hal::{ClusterRole, ClusterThreadPool};
 
 use super::anchor::{
-    canonical_anchor_text, prepare_design_anchor, CANONICAL_BUILTIN_ANCHOR_TEXT,
+    canonical_anchor_text, prepare_design_anchor, ColdAnchorEnv, CANONICAL_BUILTIN_ANCHOR_TEXT,
     MIN_BUILTIN_ANCHOR_PATCHES,
 };
 use super::resident::{
     acquire_style_anchor_permit, ensure_prompt_embeds_cached, recover_prepared_resident,
-    BuiltinAnchorGate, STYLE_ANCHOR_PERMIT_POLL_MS, STYLE_ANCHOR_PERMIT_WAIT_MS,
+    BuiltinAnchorGate, EmbedCacheCtx, ResidentRecoveryCtx, STYLE_ANCHOR_PERMIT_POLL_MS,
+    STYLE_ANCHOR_PERMIT_WAIT_MS,
 };
 use super::super::audio_vae_encoder::AudioVaeEncoder;
 use super::super::voice_cache::{canonicalize_patches_f16, load_vcache, save_vcache};
@@ -40,14 +41,18 @@ use voice_models::voice_store::{
     MAX_CUSTOM_VOICES,
 };
 
+/// Borrowed execution context for [`compile_anchor_wav_to_v2_patches`].
+pub(super) struct AnchorEncodeCtx<'a> {
+    pub(super) cache_dir: &'a Path,
+    pub(super) container: &'a QttsContainer,
+    pub(super) dims: &'a VoxCpm15Dims,
+    pub(super) pool: &'a ClusterThreadPool,
+    pub(super) encode_gate: &'a BuiltinAnchorGate,
+}
+
 /// Compile a canonical anchor WAV into VoxCPM2 `f16` prompt patches via L2 `.vcache` -> `AudioVaeEncoder`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn compile_anchor_wav_to_v2_patches(
-    cache_dir: &Path,
-    container: &QttsContainer,
-    dims: &VoxCpm15Dims,
-    pool: &ClusterThreadPool,
-    encode_gate: &BuiltinAnchorGate,
+    ctx: &AnchorEncodeCtx<'_>,
     anchor: &VoiceAnchor,
     cancel: &CancelToken,
 ) -> Result<Vec<Vec<f32>>, TtsError> {
@@ -56,40 +61,40 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
     }
     let digest = anchor.content_digest();
     if let Some(cached) = load_vcache(
-        cache_dir,
-        &container.model_fingerprint,
+        ctx.cache_dir,
+        &ctx.container.model_fingerprint,
         &digest,
-        dims.patch_size,
-        dims.feat_dim,
+        ctx.dims.patch_size,
+        ctx.dims.feat_dim,
     ) {
         return Ok(cached);
     }
-    let _enc_guard = encode_gate.lock_cancellable(cancel)?;
+    let _enc_guard = ctx.encode_gate.lock_cancellable(cancel)?;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
     if let Some(cached) = load_vcache(
-        cache_dir,
-        &container.model_fingerprint,
+        ctx.cache_dir,
+        &ctx.container.model_fingerprint,
         &digest,
-        dims.patch_size,
-        dims.feat_dim,
+        ctx.dims.patch_size,
+        ctx.dims.feat_dim,
     ) {
         return Ok(cached);
     }
-    let patch_samples = dims.patch_size * dims.encoder_hop_length;
+    let patch_samples = ctx.dims.patch_size * ctx.dims.encoder_hop_length;
     let (clean_pcm, _) = preprocess_reference_pcm16(
         &anchor.pcm_i16,
         anchor.sample_rate,
-        dims.encode_sample_rate,
+        ctx.dims.encode_sample_rate,
         patch_samples,
         VOXCPM2_REF_PREFIX_MAX_PATCHES,
     )?;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
-    let encoder = AudioVaeEncoder::load(container, dims)?;
-    let mut patches = encoder.encode_patches(pool, &clean_pcm, dims.patch_size, cancel)?;
+    let encoder = AudioVaeEncoder::load(ctx.container, ctx.dims)?;
+    let mut patches = encoder.encode_patches(ctx.pool, &clean_pcm, ctx.dims.patch_size, cancel)?;
     drop(encoder);
     if patches.len() < voice_models::ref_audio::MIN_REF_PATCHES {
         return Err(TtsError::InvalidArgument(
@@ -98,48 +103,65 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
     }
     canonicalize_patches_f16(&mut patches);
     save_vcache(
-        cache_dir,
-        &container.model_fingerprint,
+        ctx.cache_dir,
+        &ctx.container.model_fingerprint,
         &digest,
-        dims.patch_size,
-        dims.feat_dim,
+        ctx.dims.patch_size,
+        ctx.dims.feat_dim,
         &patches,
     );
     Ok(patches)
 }
 
+/// Borrowed execution context for [`resolve_custom_voice_prompt`].
+pub(super) struct CustomVoiceResolveCtx<'a, 'b> {
+    pub(super) cache_dir: &'a Path,
+    pub(super) container: &'a QttsContainer,
+    pub(super) has_audio_encoder: bool,
+    pub(super) eng: &'a VoxCpm15Engine<'b>,
+    pub(super) ar_pool: &'a ClusterThreadPool,
+    pub(super) shared: &'a VoxCpmSharedCache,
+    pub(super) voices_dir: &'a std::sync::RwLock<Option<PathBuf>>,
+    pub(super) custom_digests: &'a std::sync::RwLock<HashMap<String, [u8; 16]>>,
+    pub(super) encode_gate: &'a BuiltinAnchorGate,
+    pub(super) perf_hint: PerfHint,
+}
+
 /// Lazily resolve a known custom voice prompt from L1 -> L2 `.vcache` -> anchor WAV (shared by B=1 & B=4).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_custom_voice_prompt(
     voice_id: &str,
-    cache_dir: &Path,
-    container: &QttsContainer,
-    has_audio_encoder: bool,
-    eng: &VoxCpm15Engine,
-    ar_pool: &ClusterThreadPool,
-    shared: &VoxCpmSharedCache,
-    voices_dir: &std::sync::RwLock<Option<PathBuf>>,
-    custom_digests: &std::sync::RwLock<HashMap<String, [u8; 16]>>,
-    encode_gate: &BuiltinAnchorGate,
-    perf_hint: PerfHint,
+    ctx: &CustomVoiceResolveCtx<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<(u64, VoxCpmVoicePrompt), TtsError> {
-    if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(voice_id) {
-        ensure_prompt_embeds_cached(voice_id, ver, &mut prompt, eng, ar_pool, shared, perf_hint, cancel)?;
+    if let Some((ver, mut prompt)) = ctx.shared.get_prompt_snapshot(voice_id) {
+        ensure_prompt_embeds_cached(
+            voice_id,
+            ver,
+            &mut prompt,
+            &EmbedCacheCtx {
+                eng: ctx.eng,
+                ar_pool: ctx.ar_pool,
+                shared: ctx.shared,
+                perf_hint: ctx.perf_hint,
+            },
+            cancel,
+        )?;
         return Ok((ver, prompt));
     }
-    if !eng.dims.is_v2 || !has_audio_encoder {
+    if !ctx.eng.dims.is_v2 || !ctx.has_audio_encoder {
         return Err(TtsError::InvalidModel(
             "active VoxCPM model does not support external voice anchors".into(),
         ));
     }
-    let expected_digest = custom_digests
+    let expected_digest = ctx
+        .custom_digests
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(voice_id)
         .copied()
         .ok_or_else(|| TtsError::UnknownVoice(voice_id.to_owned()))?;
-    let dir = voices_dir
+    let dir = ctx
+        .voices_dir
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -152,15 +174,19 @@ pub(super) fn resolve_custom_voice_prompt(
         )));
     }
     let patches = compile_anchor_wav_to_v2_patches(
-        cache_dir,
-        container,
-        &eng.dims,
-        ar_pool,
-        encode_gate,
+        &AnchorEncodeCtx {
+            cache_dir: ctx.cache_dir,
+            container: ctx.container,
+            dims: &ctx.eng.dims,
+            pool: ctx.ar_pool,
+            encode_gate: ctx.encode_gate,
+        },
         &anchor,
         cancel,
     )?;
-    let embeds = eng.preencode_prompt_patches(ar_pool, &patches, perf_hint, cancel)?;
+    let embeds = ctx
+        .eng
+        .preencode_prompt_patches(ctx.ar_pool, &patches, ctx.perf_hint, cancel)?;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
@@ -173,40 +199,52 @@ pub(super) fn resolve_custom_voice_prompt(
     // Hold `custom_digests` read lock across cancel/digest check + L1 publish so concurrent
     // `delete_custom_voice` or `set_voices_dir` (which holds `custom_digests` write lock while
     // updating `shared`) can never have a stale compile resurrect a deleted/replaced voice.
-    let digests = custom_digests.read().unwrap_or_else(|e| e.into_inner());
+    let digests = ctx
+        .custom_digests
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
     if digests.get(voice_id).copied() == Some(expected_digest) {
-        shared.set_prompt(voice_id, vp.clone());
-        if let Some(snap) = shared.get_prompt_snapshot(voice_id) {
+        ctx.shared.set_prompt(voice_id, vp.clone());
+        if let Some(snap) = ctx.shared.get_prompt_snapshot(voice_id) {
             return Ok(snap);
         }
     }
     Ok((0, vp))
 }
 
+/// Shared voice-store state for creating designed voice anchors.
+pub(super) struct VoiceStoreEnv<'a> {
+    pub(super) is_v2: bool,
+    pub(super) has_audio_encoder: bool,
+    pub(super) sample_rate: u32,
+    pub(super) patch_size: usize,
+    pub(super) feat_dim: usize,
+    pub(super) cache_dir: &'a Path,
+    pub(super) model_fp: &'a [u8; 16],
+    pub(super) builtin_voices: &'a [VoiceInfo],
+    pub(super) shared: &'a VoxCpmSharedCache,
+    pub(super) voices_dir: &'a std::sync::RwLock<Option<PathBuf>>,
+    pub(super) custom_voices: &'a std::sync::RwLock<Vec<StoredVoiceMeta>>,
+    pub(super) custom_digests: &'a std::sync::RwLock<HashMap<String, [u8; 16]>>,
+    pub(super) custom_voice_lock: &'a std::sync::Mutex<()>,
+}
+
+/// User request fields for [`create_voice_from_style_impl`].
+pub(super) struct DesignedVoiceReq<'a> {
+    pub(super) display_name: &'a str,
+    pub(super) control_prompt: &'a str,
+    pub(super) language_tag: Option<&'a str>,
+}
+
 /// Core implementation of text-designed Voice Design anchor creation (fail-fast, encoder-rebuildable).
 /// Resolves a verified 48 kHz waveform from `control_prompt`, persists it as a canonical
 /// `.wav` anchor, caches its L2 `.vcache`, and publishes L1.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn create_voice_from_style_impl<F>(
-    is_v2: bool,
-    has_audio_encoder: bool,
-    sample_rate: u32,
-    patch_size: usize,
-    feat_dim: usize,
-    cache_dir: &Path,
-    model_fp: &[u8; 16],
-    builtin_voices: &[VoiceInfo],
-    shared: &VoxCpmSharedCache,
-    voices_dir: &std::sync::RwLock<Option<PathBuf>>,
-    custom_voices: &std::sync::RwLock<Vec<StoredVoiceMeta>>,
-    custom_digests: &std::sync::RwLock<HashMap<String, [u8; 16]>>,
-    custom_voice_lock: &std::sync::Mutex<()>,
-    display_name: &str,
-    control_prompt: &str,
-    language_tag: Option<&str>,
+    env: &VoiceStoreEnv<'_>,
+    req: &DesignedVoiceReq<'_>,
     cancel: &CancelToken,
     synthesize_cold: F,
 ) -> Result<StoredVoiceMeta, TtsError>
@@ -217,6 +255,26 @@ where
         &CancelToken,
     ) -> Result<(Vec<Vec<f32>>, Vec<i16>, Option<Vec<f32>>, bool), TtsError>,
 {
+    let VoiceStoreEnv {
+        is_v2,
+        has_audio_encoder,
+        sample_rate,
+        patch_size,
+        feat_dim,
+        cache_dir,
+        model_fp,
+        builtin_voices,
+        shared,
+        voices_dir,
+        custom_voices,
+        custom_digests,
+        custom_voice_lock,
+    } = *env;
+    let DesignedVoiceReq {
+        display_name,
+        control_prompt,
+        language_tag,
+    } = *req;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
@@ -378,44 +436,52 @@ where
     Ok(meta)
 }
 
+/// Shared anchor L2 cache environment for built-in and custom voice directory reloads.
+pub(super) struct AnchorCacheEnv<'a> {
+    pub(super) cache_dir: &'a Path,
+    pub(super) model_fp: &'a [u8; 16],
+    pub(super) builtin_voices: &'a [VoiceInfo],
+    pub(super) shared: &'a VoxCpmSharedCache,
+    pub(super) patch_size: usize,
+    pub(super) feat_dim: usize,
+    pub(super) is_v2: bool,
+}
+
 /// Warm L1 from L2 `.vcache` for any persisted built-in anchor WAVs (`<dir>/anchors/<voice_id>.wav`).
 /// Cache misses stay empty and compile lazily on first use in `ensure_builtin_prompt_locked`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn load_builtin_anchors_into_cache(
-    dir: &Path,
-    cache_dir: &Path,
-    model_fp: &[u8; 16],
-    builtin_voices: &[VoiceInfo],
-    shared: &VoxCpmSharedCache,
-    patch_size: usize,
-    feat_dim: usize,
-    is_v2: bool,
-) -> usize {
-    if !is_v2 {
+pub(super) fn load_builtin_anchors_into_cache(dir: &Path, env: &AnchorCacheEnv<'_>) -> usize {
+    if !env.is_v2 {
         return 0;
     }
     let mut loaded_count = 0usize;
-    for voice in builtin_voices {
+    for voice in env.builtin_voices {
         if !is_valid_builtin_anchor_id(&voice.voice_id) {
             continue;
         }
         let Ok(Some(anchor)) = load_builtin_anchor_wav(dir, &voice.voice_id) else {
             // Built-in anchor was removed or replaced by an invalid file: drop stale L1 entry.
-            shared.remove_prompt(&voice.voice_id);
+            env.shared.remove_prompt(&voice.voice_id);
             continue;
         };
         let digest = anchor.content_digest();
-        let Some(patches) = load_vcache(cache_dir, model_fp, &digest, patch_size, feat_dim) else {
+        let Some(patches) = load_vcache(
+            env.cache_dir,
+            env.model_fp,
+            &digest,
+            env.patch_size,
+            env.feat_dim,
+        ) else {
             // Anchor changed or L2 cache missed: evict any stale L1 so next synthesis rebuilds cleanly.
-            shared.remove_prompt(&voice.voice_id);
+            env.shared.remove_prompt(&voice.voice_id);
             continue;
         };
         let patch_count = patches.len();
-        let already_same = shared
+        let already_same = env
+            .shared
             .get_prompt_snapshot(&voice.voice_id)
             .is_some_and(|(_, cur)| cur.prompt_patches == patches && cur.prompt_text.is_empty());
         if !already_same {
-            shared.set_prompt(
+            env.shared.set_prompt(
                 &voice.voice_id,
                 VoxCpmVoicePrompt {
                     origin: match anchor.meta.origin {
@@ -441,35 +507,35 @@ pub(super) fn load_builtin_anchors_into_cache(
 
 /// Index persisted custom anchor WAVs (`<dir>/custom_*.wav`) into `custom_voices`/`custom_digests`
 /// and warm L1 from any existing L2 `.vcache` hits (L2 misses compile lazily on first synthesis).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_custom_voices_into_cache(
     dir: &Path,
-    cache_dir: &Path,
-    model_fp: &[u8; 16],
-    builtin_voices: &[VoiceInfo],
-    shared: &VoxCpmSharedCache,
+    env: &AnchorCacheEnv<'_>,
     custom_voices: &std::sync::RwLock<Vec<StoredVoiceMeta>>,
     custom_digests: &std::sync::RwLock<HashMap<String, [u8; 16]>>,
-    patch_size: usize,
-    feat_dim: usize,
 ) -> usize {
     let loaded = load_all_custom_anchor_metas(dir);
     let mut customs = custom_voices.write().unwrap_or_else(|e| e.into_inner());
     let mut digests = custom_digests.write().unwrap_or_else(|e| e.into_inner());
     for old in customs.iter() {
-        shared.remove_prompt(&old.voice_id);
+        env.shared.remove_prompt(&old.voice_id);
     }
     customs.clear();
     digests.clear();
     for (meta, digest) in loaded {
-        if builtin_voices.iter().any(|v| v.voice_id == meta.voice_id) {
+        if env.builtin_voices.iter().any(|v| v.voice_id == meta.voice_id) {
             continue;
         }
         if customs.len() >= MAX_CUSTOM_VOICES {
             break;
         }
-        if let Some(patches) = load_vcache(cache_dir, model_fp, &digest, patch_size, feat_dim) {
-            shared.set_prompt(
+        if let Some(patches) = load_vcache(
+            env.cache_dir,
+            env.model_fp,
+            &digest,
+            env.patch_size,
+            env.feat_dim,
+        ) {
+            env.shared.set_prompt(
                 &meta.voice_id,
                 VoxCpmVoicePrompt {
                     origin: meta.origin,
@@ -485,18 +551,30 @@ pub(super) fn load_custom_voices_into_cache(
     customs.len()
 }
 
+/// Input parameters for [`VoxCpm15Pipeline::enroll_pcm_anchor`].
+pub(super) struct EnrollPcmRequest<'a> {
+    pub(super) display_name: &'a str,
+    pub(super) pcm_i16: &'a [i16],
+    pub(super) sample_rate: u32,
+    pub(super) language_tag: Option<&'a str>,
+    pub(super) origin: AnchorOrigin,
+    pub(super) transcript: Option<AnchorTranscript>,
+}
+
 impl VoxCpm15Pipeline {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn enroll_pcm_anchor(
         &self,
-        display_name: &str,
-        pcm_i16: &[i16],
-        sample_rate: u32,
-        language_tag: Option<&str>,
-        origin: AnchorOrigin,
-        transcript: Option<AnchorTranscript>,
+        req: EnrollPcmRequest<'_>,
         cancel: &CancelToken,
     ) -> Result<StoredVoiceMeta, TtsError> {
+        let EnrollPcmRequest {
+            display_name,
+            pcm_i16,
+            sample_rate,
+            language_tag,
+            origin,
+            transcript,
+        } = req;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -665,16 +743,16 @@ impl VoxCpm15Pipeline {
         *self.voices_dir.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
 
         let model_fp = self.container.model_fingerprint;
-        load_builtin_anchors_into_cache(
-            dir,
-            &self.cache_dir,
-            &model_fp,
-            &self.voices,
-            &self.shared,
-            self.load_stats.dims.patch_size,
-            self.load_stats.dims.feat_dim,
-            self.load_stats.dims.is_v2,
-        );
+        let cache_env = AnchorCacheEnv {
+            cache_dir: &self.cache_dir,
+            model_fp: &model_fp,
+            builtin_voices: &self.voices,
+            shared: &self.shared,
+            patch_size: self.load_stats.dims.patch_size,
+            feat_dim: self.load_stats.dims.feat_dim,
+            is_v2: self.load_stats.dims.is_v2,
+        };
+        load_builtin_anchors_into_cache(dir, &cache_env);
 
         if !self.load_stats.dims.is_v2 || !self.has_audio_encoder {
             let mut customs = self.custom_voices.write().unwrap_or_else(|e| e.into_inner());
@@ -686,17 +764,7 @@ impl VoxCpm15Pipeline {
             digests.clear();
             return Ok(());
         }
-        load_custom_voices_into_cache(
-            dir,
-            &self.cache_dir,
-            &model_fp,
-            &self.voices,
-            &self.shared,
-            &self.custom_voices,
-            &self.custom_digests,
-            self.load_stats.dims.patch_size,
-            self.load_stats.dims.feat_dim,
-        );
+        load_custom_voices_into_cache(dir, &cache_env, &self.custom_voices, &self.custom_digests);
         Ok(())
     }
 
@@ -731,12 +799,14 @@ impl VoxCpm15Pipeline {
         let language_tag = opt_meta.as_ref().map(|m| m.language_tag.clone());
         let transcript = opt_meta.and_then(|m| m.transcript);
         self.enroll_pcm_anchor(
-            &display_name,
-            &pcm_i16,
-            sample_rate,
-            language_tag.as_deref(),
-            AnchorOrigin::Imported,
-            transcript,
+            EnrollPcmRequest {
+                display_name: &display_name,
+                pcm_i16: &pcm_i16,
+                sample_rate,
+                language_tag: language_tag.as_deref(),
+                origin: AnchorOrigin::Imported,
+                transcript,
+            },
             cancel,
         )
     }
@@ -773,22 +843,26 @@ impl VoxCpm15Pipeline {
         let model_fp = self.container.model_fingerprint;
         let mut reused_cache_entry: Option<(String, u64)> = None;
         let meta = create_voice_from_style_impl(
-            dims.is_v2,
-            self.has_audio_encoder,
-            dims.sample_rate,
-            dims.patch_size,
-            dims.feat_dim,
-            &self.cache_dir,
-            &model_fp,
-            &self.voices,
-            &self.shared,
-            &self.voices_dir,
-            &self.custom_voices,
-            &self.custom_digests,
-            &self.custom_voice_lock,
-            display_name,
-            control_prompt,
-            language_tag,
+            &VoiceStoreEnv {
+                is_v2: dims.is_v2,
+                has_audio_encoder: self.has_audio_encoder,
+                sample_rate: dims.sample_rate,
+                patch_size: dims.patch_size,
+                feat_dim: dims.feat_dim,
+                cache_dir: &self.cache_dir,
+                model_fp: &model_fp,
+                builtin_voices: &self.voices,
+                shared: &self.shared,
+                voices_dir: &self.voices_dir,
+                custom_voices: &self.custom_voices,
+                custom_digests: &self.custom_digests,
+                custom_voice_lock: &self.custom_voice_lock,
+            },
+            &DesignedVoiceReq {
+                display_name,
+                control_prompt,
+                language_tag,
+            },
             cancel,
             |base_voice, clean_control, cancel| {
                 let key = prompt_cache_key(&base_voice.voice_id, false, Some(clean_control));
@@ -829,17 +903,17 @@ impl VoxCpm15Pipeline {
                     reused_cache_entry = Some((key, version));
                     return Ok((prompt.prompt_patches, pcm, prompt.cached_feat_embeds, stopped));
                 }
-                let (resident, _reused) = recover_prepared_resident(
-                    &self.prepared,
-                    self.npu_only,
-                    &self.cache_dir,
-                    &self.accel_cfg,
-                    self.staged_backends.as_deref(),
-                    &self.npu_reinit_attempts,
-                    &self.profile,
-                    &self.shared,
-                    self.vocoder_precision,
-                )?;
+                let (resident, _reused) = recover_prepared_resident(&ResidentRecoveryCtx {
+                    prepared: &self.prepared,
+                    npu_only: self.npu_only,
+                    cache_dir: &self.cache_dir,
+                    accel_cfg: &self.accel_cfg,
+                    staged_backends: self.staged_backends.as_deref(),
+                    npu_reinit_attempts: &self.npu_reinit_attempts,
+                    profile: &self.profile,
+                    shared: &self.shared,
+                    vocoder_precision: self.vocoder_precision,
+                })?;
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
                 let exec_profile = eng.execution_profile();
@@ -866,13 +940,15 @@ impl VoxCpm15Pipeline {
                 let (prompt, audio) = prepare_design_anchor(
                     base_voice,
                     clean_control,
-                    container,
-                    self.has_audio_encoder,
-                    eng,
-                    &ar_pool,
-                    &self.encode_gate,
-                    perf_hint,
-                    &status,
+                    &ColdAnchorEnv {
+                        container,
+                        has_audio_encoder: self.has_audio_encoder,
+                        eng,
+                        ar_pool: &ar_pool,
+                        encode_gate: &self.encode_gate,
+                        perf_hint,
+                        thermal_status: Some(&status),
+                    },
                     cancel,
                 )?;
                 let (pcm, stopped) = audio.ok_or_else(|| {

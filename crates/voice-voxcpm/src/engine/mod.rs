@@ -21,14 +21,15 @@ use crate::accel::{
     PatchEncodeInput, PatchEncoder, PatchSolveInput, VoxCpmHtpBundle,
 };
 use crate::audio_vae::AudioVaeDecoder;
-use crate::backbone::{MiniCpmBackbone, MiniCpmScratch};
+use crate::backbone::{MiniCpmBackbone, MiniCpmScratch, MiniCpmSpec};
 use crate::local_modules::{
-    FsqLayer, LocDiTBuffers, StopPredictor, VoxCpmLocDiT, VoxCpmLocEnc,
+    FsqLayer, LocDiTBuffers, LocDiTSampleInput, LocEncBuffers, StopPredictor, VoxCpmLocDiT,
+    VoxCpmLocEnc,
 };
 use crate::shared_cache::{VoxCpmSharedCache, VoxCpmVoicePrompt};
 use crate::tokenizer::VoxCpmTokenizer;
 
-pub(crate) use decode_batch::BatchPatchEvent;
+pub(crate) use decode_batch::{BatchGenRequest, BatchPatchEvent, BatchThermalOpts};
 pub use dims::VoxCpm15Dims;
 #[cfg(test)]
 pub(crate) use prefill::{
@@ -157,6 +158,20 @@ pub struct VoxCpmBatchStats {
     pub per_sentence_patches: Vec<usize>,
 }
 
+
+struct EncodePatchesCtx<'a> {
+    pool: &'a ClusterThreadPool,
+    arena: &'a StaticArena,
+    perf_hint: PerfHint,
+    enc_seq: &'a mut [f32],
+    enc_cls: &'a mut [f32],
+    scratch: &'a mut MiniCpmScratch,
+}
+
+struct DitWorkspace<'a> {
+    dit_bufs: Option<&'a mut LocDiTBuffers>,
+    scratch: &'a mut MiniCpmScratch,
+}
 
 struct PrefilledSentence {
     target_text_len: usize,
@@ -291,14 +306,16 @@ impl<'a> VoxCpm15Engine<'a> {
             Some(MiniCpmBackbone::load(
                 container,
                 repack,
-                "base_lm",
-                dims.base_lm_layers,
-                dims.hidden_size,
-                dims.intermediate_size,
-                dims.num_heads,
-                dims.num_kv_heads,
-                dims.head_dim,
-                true,
+                &MiniCpmSpec {
+                    prefix: "base_lm",
+                    num_layers: dims.base_lm_layers,
+                    hidden_size: dims.hidden_size,
+                    intermediate_size: dims.intermediate_size,
+                    num_heads: dims.num_heads,
+                    num_kv_heads: dims.num_kv_heads,
+                    head_dim: dims.head_dim,
+                    use_rope: true,
+                },
                 &dims,
             )?)
         };
@@ -308,14 +325,16 @@ impl<'a> VoxCpm15Engine<'a> {
             Some(MiniCpmBackbone::load(
                 container,
                 repack,
-                "residual_lm",
-                dims.residual_lm_layers,
-                dims.hidden_size,
-                dims.intermediate_size,
-                dims.num_heads,
-                dims.num_kv_heads,
-                dims.head_dim,
-                !dims.residual_lm_no_rope,
+                &MiniCpmSpec {
+                    prefix: "residual_lm",
+                    num_layers: dims.residual_lm_layers,
+                    hidden_size: dims.hidden_size,
+                    intermediate_size: dims.intermediate_size,
+                    num_heads: dims.num_heads,
+                    num_kv_heads: dims.num_kv_heads,
+                    head_dim: dims.head_dim,
+                    use_rope: !dims.residual_lm_no_rope,
+                },
                 &dims,
             )?)
         };
@@ -454,17 +473,11 @@ impl<'a> VoxCpm15Engine<'a> {
         self.external_lm.as_ref().map(|lm| lm.max_seq())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_patches(
         &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        ctx: &mut EncodePatchesCtx<'_>,
         batch_size: usize,
         patches: &[f32],
-        perf_hint: PerfHint,
-        enc_seq: &mut [f32],
-        enc_cls: &mut [f32],
-        scratch: &mut MiniCpmScratch,
         out_embeds: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -479,7 +492,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     patch_size: p,
                     feat_dim: d,
                     patch_feat: patches,
-                    perf_hint,
+                    perf_hint: ctx.perf_hint,
                 };
                 return encode_patches_checked(enc_b4.as_ref(), &enc_in, out_embeds, cancel);
             }
@@ -491,7 +504,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     patch_size: p,
                     feat_dim: d,
                     patch_feat: &patches[j * pd..(j + 1) * pd],
-                    perf_hint,
+                    perf_hint: ctx.perf_hint,
                 };
                 encode_patches_checked(
                     ext_enc.as_ref(),
@@ -503,18 +516,15 @@ impl<'a> VoxCpm15Engine<'a> {
             Ok(())
         } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
             let probe = observation::Probe::start(observation::Op::Enc);
-            let cpu = self.cpu_backend(pool, arena);
-            cpu_enc.encode_patches_batch(
-                &cpu,
-                &self.rope,
-                batch_size,
-                patches,
-                enc_seq,
-                enc_cls,
-                scratch,
-                out_embeds,
-                cancel,
-            ).inspect_err(|err| probe.record_error(err))?;
+            let cpu = self.cpu_backend(ctx.pool, ctx.arena);
+            let mut bufs = LocEncBuffers {
+                seq_buf: ctx.enc_seq,
+                cls_buf: ctx.enc_cls,
+                scratch: ctx.scratch,
+            };
+            cpu_enc
+                .encode_patches_batch(&cpu, &self.rope, patches, &mut bufs, out_embeds, cancel)
+                .inspect_err(|err| probe.record_error(err))?;
             probe.finish(out_embeds);
             Ok(())
         } else {
@@ -524,40 +534,22 @@ impl<'a> VoxCpm15Engine<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_single_patch(
         &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
+        ctx: &mut EncodePatchesCtx<'_>,
         patch: &[f32],
-        perf_hint: PerfHint,
-        enc_seq: &mut [f32],
-        scratch: &mut MiniCpmScratch,
         out_embed: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        self.encode_patches(
-            pool,
-            arena,
-            1,
-            patch,
-            perf_hint,
-            enc_seq,
-            &mut [],
-            scratch,
-            out_embed,
-            cancel,
-        )
+        self.encode_patches(ctx, 1, patch, out_embed, cancel)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_loc_dit_patches(
         &self,
         pool: &ClusterThreadPool,
         arena: &StaticArena,
         input: &PatchSolveInput<'_>,
-        dit_bufs: Option<&mut LocDiTBuffers>,
-        scratch: &mut MiniCpmScratch,
+        ws: &mut DitWorkspace<'_>,
         out_patches: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -591,20 +583,22 @@ impl<'a> VoxCpm15Engine<'a> {
                 )?;
             }
             Ok(())
-        } else if let (Some(cpu_dit), Some(bufs)) = (self.feat_decoder.as_ref(), dit_bufs) {
+        } else if let (Some(cpu_dit), Some(bufs)) = (self.feat_decoder.as_ref(), ws.dit_bufs.as_deref_mut()) {
             let cpu = self.cpu_backend(pool, arena);
+            let mut dit_state = (bufs, &mut *ws.scratch);
             for a in 0..n_act {
                 cpu_dit.sample_patch_with_noise(
                     &cpu,
                     &self.rope,
-                    &input.mu[a * mu_dim..(a + 1) * mu_dim],
-                    &input.prefix_cond[a * pd..(a + 1) * pd],
-                    &input.init_noise[a * pd..(a + 1) * pd],
-                    input.steps,
-                    input.cfg_scale,
-                    input.use_cfg_zero_star,
-                    bufs,
-                    scratch,
+                    &LocDiTSampleInput {
+                        mu: &input.mu[a * mu_dim..(a + 1) * mu_dim],
+                        prefix_cond: &input.prefix_cond[a * pd..(a + 1) * pd],
+                        init_noise: &input.init_noise[a * pd..(a + 1) * pd],
+                        n_timesteps: input.steps,
+                        cfg_value: input.cfg_scale,
+                        use_cfg_zero_star: input.use_cfg_zero_star,
+                    },
+                    &mut dit_state,
                     &mut out_patches[a * pd..(a + 1) * pd],
                     cancel,
                 )?;
@@ -660,14 +654,15 @@ impl<'a> VoxCpm15Engine<'a> {
         cpu_dit.sample_patch_with_noise(
             &cpu,
             &self.rope,
-            input.mu,
-            input.prefix_cond,
-            input.init_noise,
-            input.steps,
-            input.cfg_scale,
-            input.use_cfg_zero_star,
-            &mut dit_bufs,
-            &mut scratch,
+            &LocDiTSampleInput {
+                mu: input.mu,
+                prefix_cond: input.prefix_cond,
+                init_noise: input.init_noise,
+                n_timesteps: input.steps,
+                cfg_value: input.cfg_scale,
+                use_cfg_zero_star: input.use_cfg_zero_star,
+            },
+            &mut (&mut dit_bufs, &mut scratch),
             out_patch,
             cancel,
         )?;
@@ -703,13 +698,17 @@ impl<'a> VoxCpm15Engine<'a> {
                     patch.len()
                 )));
             }
-            self.encode_single_patch(
+            let mut enc_ctx = EncodePatchesCtx {
                 pool,
-                &arena,
-                patch,
+                arena: &arena,
                 perf_hint,
-                &mut enc_seq,
-                &mut scratch,
+                enc_seq: &mut enc_seq,
+                enc_cls: &mut [],
+                scratch: &mut scratch,
+            };
+            self.encode_single_patch(
+                &mut enc_ctx,
+                patch,
                 &mut out[a * h..(a + 1) * h],
                 cancel,
             )?;

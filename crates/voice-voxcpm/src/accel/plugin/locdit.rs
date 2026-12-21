@@ -7,7 +7,7 @@ use voice_hal::plugin_abi::{AccelInfo, AccelRunParams, AccelSubgraphHandle, Tens
 use voice_hal::ClusterThreadPool;
 use voice_runtime::accel::{AccelBackendHealth, CompiledSubgraph, PluginCompiledSubgraph};
 
-use crate::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
+use crate::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded, CfmSolveSpec};
 
 use super::super::{validate_patch_solve_io, PatchDiffusionSolver, PatchSolveInput};
 
@@ -230,12 +230,14 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
         let name_vel = c"vel_out";
 
         solve_cfm_euler_cfg_guarded(
-            b,
-            pd,
-            input.init_noise,
-            input.steps,
-            input.cfg_scale,
-            input.use_cfg_zero_star,
+            &CfmSolveSpec {
+                batch_size: b,
+                patch_elems: pd,
+                init_noise: input.init_noise,
+                n_timesteps: input.steps,
+                cfg_value: input.cfg_scale,
+                use_cfg_zero_star: input.use_cfg_zero_star,
+            },
             vel_active,
             out_patches,
             cancel,

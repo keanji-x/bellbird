@@ -102,21 +102,56 @@ fn check_layer_indices(
     Ok(())
 }
 
+/// Structural shape specification for loading a [`MiniCpmBackbone`].
+pub(super) struct MiniCpmSpec<'a> {
+    pub(super) prefix: &'a str,
+    pub(super) num_layers: usize,
+    pub(super) hidden_size: usize,
+    pub(super) intermediate_size: usize,
+    pub(super) num_heads: usize,
+    pub(super) num_kv_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) use_rope: bool,
+}
+
+/// Shape descriptor for [`MiniCpmBackbone::forward_bidirectional`].
+#[derive(Clone, Copy)]
+pub(super) struct BidirShape {
+    pub(super) batch: usize,
+    pub(super) seq_len: usize,
+}
+
+/// Borrowed execution context for [`MiniCpmBackbone::forward_step_causal`].
+pub(super) struct CausalStepCtx<'a> {
+    pub(super) pos: usize,
+    pub(super) kv_cache: &'a mut KvCache,
+    pub(super) scratch: &'a mut MiniCpmScratch,
+}
+
+/// Borrowed execution context for [`MiniCpmBackbone::decode_step_batch`].
+pub(super) struct BatchDecodeCtx<'a> {
+    pub(super) active_lanes: &'a [usize],
+    pub(super) kv_caches: &'a mut [KvCache],
+    pub(super) scratch: &'a mut MiniCpmScratch,
+}
+
 impl<'a> MiniCpmBackbone<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         container: &'a QttsContainer,
         repack: &'a RepackCache,
-        prefix: &str,
-        num_layers: usize,
-        h: usize,
-        inter: usize,
-        num_heads: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-        use_rope: bool,
+        spec: &MiniCpmSpec<'_>,
         dims: &VoxCpm15Dims,
     ) -> Result<Self, TtsError> {
+        let MiniCpmSpec {
+            prefix,
+            num_layers,
+            hidden_size: h,
+            intermediate_size: inter,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            use_rope,
+        } = *spec;
         check_layer_indices(container, &format!("{prefix}.layers."), num_layers)?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
@@ -176,12 +211,10 @@ impl<'a> MiniCpmBackbone<'a> {
 
     /// Shared transformer layer + final RMSNorm pipeline across causal prefill, causal B1/Batch
     /// decode, and bidirectional encoder/DiT passes. `attend` receives `(layer_idx, q, k, v, scores, attn_out)`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_layers<B, F>(
         &self,
         backend: &B,
         hidden: &mut [f32],
-        m: usize,
         scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
         mut attend: F,
@@ -191,6 +224,8 @@ impl<'a> MiniCpmBackbone<'a> {
         F: FnMut(usize, &mut [f32], &mut [f32], &[f32], &mut [f32], &mut [f32]),
     {
         let h = self.hidden_size;
+        debug_assert!(h > 0 && hidden.len().is_multiple_of(h));
+        let m = hidden.len() / h;
         let inter = self.intermediate_size;
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
@@ -252,18 +287,18 @@ impl<'a> MiniCpmBackbone<'a> {
 
     /// Causal prefill over `seq_len` positions `[0..seq_len)`, filling `kv_cache` and writing
     /// final post-norm hidden states `[seq_len, H]` into `hidden` in-place.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_prefill_causal(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
-        seq_len: usize,
         kv_cache: &mut KvCache,
         scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
         let h = self.hidden_size;
+        debug_assert!(h > 0 && hidden.len().is_multiple_of(h));
+        let seq_len = hidden.len() / h;
         let inter = self.intermediate_size;
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
@@ -284,7 +319,6 @@ impl<'a> MiniCpmBackbone<'a> {
             self.run_layers(
                 backend,
                 h_chunk,
-                chunk,
                 scratch,
                 cancel,
                 |layer_idx, q, k, v, scores, attn_out| {
@@ -328,33 +362,32 @@ impl<'a> MiniCpmBackbone<'a> {
 
     /// Single-token causal decode step at position `pos`, updating `kv_cache` and writing
     /// post-norm hidden state `[H]` into `out`. Strict `B = 1` delegation to [`decode_step_batch`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_step_causal(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         input: &[f32],
-        pos: usize,
-        kv_cache: &mut KvCache,
-        scratch: &mut MiniCpmScratch,
         out: &mut [f32],
+        ctx: &mut CausalStepCtx<'_>,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let prev_len = kv_cache.len();
-        kv_cache.ensure_capacity(pos);
-        kv_cache.set_len(pos);
+        let prev_len = ctx.kv_cache.len();
+        ctx.kv_cache.ensure_capacity(ctx.pos);
+        ctx.kv_cache.set_len(ctx.pos);
         let res = self.decode_step_batch(
             backend,
             rope,
-            &[0],
             input,
-            std::slice::from_mut(kv_cache),
-            scratch,
             out,
+            &mut BatchDecodeCtx {
+                active_lanes: &[0],
+                kv_caches: std::slice::from_mut(ctx.kv_cache),
+                scratch: ctx.scratch,
+            },
             cancel,
         );
         if res.is_err() {
-            kv_cache.set_len(prev_len);
+            ctx.kv_cache.set_len(prev_len);
         }
         res
     }
@@ -362,18 +395,18 @@ impl<'a> MiniCpmBackbone<'a> {
     /// Batched causal decode step across `batch_size = active_lanes.len()` (`1..=4`) independent
     /// sentences simultaneously, reading all backbone weights ONCE via KleidiAI `i8mm SMMLA`
     /// while each lane attends against its own independent `KvCache` at `kv_cache.len()`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_step_batch(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
-        active_lanes: &[usize],
         inputs: &[f32],
-        kv_caches: &mut [KvCache],
-        scratch: &mut MiniCpmScratch,
         out_hidden: &mut [f32],
+        ctx: &mut BatchDecodeCtx<'_>,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        let active_lanes = ctx.active_lanes;
+        let kv_caches = &mut *ctx.kv_caches;
+        let scratch = &mut *ctx.scratch;
         let batch_size = active_lanes.len();
         let h = self.hidden_size;
         let inter = self.intermediate_size;
@@ -431,7 +464,6 @@ impl<'a> MiniCpmBackbone<'a> {
         self.run_layers(
             backend,
             out_hidden,
-            batch_size,
             scratch,
             cancel,
             |layer_idx, q, k, v, scores, attn_out| {
@@ -478,17 +510,16 @@ impl<'a> MiniCpmBackbone<'a> {
     /// and `LocDiT` with CFG=2 (`B=2, S=9`, **`m=18`** — saturates Arm KleidiAI `i8mm SMMLA`!).
     ///
     /// Operates in-place on `hidden` of shape `[B * S, H]` (batch-major: `[b, s, h]`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_bidirectional(
         &self,
         backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         hidden: &mut [f32],
-        batch: usize,
-        seq_len: usize,
+        shape: BidirShape,
         scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        let BidirShape { batch, seq_len } = shape;
         let m = batch * seq_len;
         let h = self.hidden_size;
         let inter = self.intermediate_size;
@@ -506,7 +537,6 @@ impl<'a> MiniCpmBackbone<'a> {
         self.run_layers(
             backend,
             hidden,
-            m,
             scratch,
             cancel,
             |_layer_idx, q, k, v, scores, attn_out| {

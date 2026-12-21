@@ -275,14 +275,17 @@ impl LmBackboneSession for PluginLmSession<'_> {
 
     fn decode_lanes(
         &mut self,
-        ids: &[usize],
-        positions: &[usize; 4],
-        x: &[f32],
-        rope: Option<(&[f32], &[f32])>,
-        hint: PerfHint,
+        req: &super::super::LmDecodeLanes<'_>,
         out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        let super::super::LmDecodeLanes {
+            ids,
+            positions,
+            x,
+            rope,
+            hint,
+        } = *req;
         const H: usize = PluginLmBackbone::HIDDEN_DIM;
         const WIDTH: u32 = 4;
         const X: u32 = WIDTH * H as u32;
