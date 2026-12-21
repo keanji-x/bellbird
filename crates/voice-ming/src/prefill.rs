@@ -97,7 +97,7 @@ impl Prefill {
         voice_id: &str,
         prompt: &[Hidden],
         lm: &super::backbone::Backbone<'_>,
-        cpu: &voice_nn::CpuBackend<'_>,
+        cpu: &voice_nn::PoolCpuBackend<'_>,
         state: &mut super::backbone::State,
         hint: PerfHint,
         cancel: &CancelToken,

@@ -1,6 +1,6 @@
 use super::*;
 use voice_hal::ClusterThreadPool;
-use voice_nn::istft::{InverseStft, StreamingIstft};
+use voice_dsp::{InverseStft, StreamingIstft};
 use voice_runtime::{StreamingDecoder, WeightPackage};
 
 const HOPS: usize = 160;

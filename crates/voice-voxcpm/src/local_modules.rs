@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterRole, ClusterThreadPool, KleidiCpuBackend, RepackCache, StaticArena};
 use voice_nn::{
-    BiasedLinear, ComputeBackend, CpuBackend, LinearWeight, LongRopeTable, SplitMix64,
+    BiasedLinear, CpuBackend, LinearWeight, LongRopeTable, Q4ComputeBackend, SplitMix64,
     SPLITMIX64_GAMMA,
 };
 
@@ -50,7 +50,7 @@ impl<'a> FsqLayer<'a> {
 
     pub(super) fn forward_one(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         input: &[f32],
         latent_buf: &mut [f32],
         out: &mut [f32],
@@ -60,7 +60,7 @@ impl<'a> FsqLayer<'a> {
 
     pub(super) fn forward_batch(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         m: usize,
         input: &[f32],
         latent_buf: &mut [f32],
@@ -91,7 +91,7 @@ impl<'a> StopPredictor<'a> {
 
     pub(super) fn should_stop(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         lm_hidden: &[f32],
         tmp: &mut [f32],
     ) -> bool {
@@ -102,7 +102,7 @@ impl<'a> StopPredictor<'a> {
 
     pub(super) fn should_stop_batch(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         m: usize,
         lm_hidden: &[f32],
         tmp: &mut [f32],
@@ -176,7 +176,7 @@ impl<'a> VoxCpmLocEnc<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patch(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         patch: &[f32],
         seq_buf: &mut [f32],
@@ -203,7 +203,7 @@ impl<'a> VoxCpmLocEnc<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_patches_batch(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         batch_size: usize,
         patches: &[f32],
@@ -500,7 +500,7 @@ impl<'a> TimestepMlp<'a> {
 
     pub(super) fn forward_one(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         input: &[f32],
         tmp: &mut [f32],
         out: &mut [f32],
@@ -597,7 +597,7 @@ impl<'a> VoxCpmLocDiT<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_patch_with_noise(
         &self,
-        backend: &impl ComputeBackend,
+        backend: &impl Q4ComputeBackend,
         rope: &LongRopeTable,
         mu: &[f32],
         prefix_cond: &[f32], // [P, D]
@@ -771,12 +771,9 @@ impl RngState {
         if let Some(s) = self.spare.take() {
             return s;
         }
-        let u1 = self.rng.next_uniform_open();
-        let u2 = self.rng.next_uniform_open();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        self.spare = Some((r * theta.sin()) as f32);
-        (r * theta.cos()) as f32
+        let [z0, z1] = self.rng.next_normal_pair_f32();
+        self.spare = Some(z1);
+        z0
     }
 }
 

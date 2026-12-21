@@ -19,7 +19,7 @@ use std::{
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
 use voice_hal::{adpf::query_thermal_headroom, ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_nn::{CpuBackend, SplitMix64};
+use voice_nn::{PoolCpuBackend, SplitMix64};
 use voice_runtime::{
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
     thermal::thermal_max_threads,
@@ -278,7 +278,7 @@ impl VoicePipeline for MingPipeline {
             .spawn(move || {
                 let _permit = permit;
                 let run = || -> Result<(), TtsError> {
-                    let cpu = CpuBackend::pool_only(&pool);
+                    let cpu = PoolCpuBackend::new(&pool);
                     let clamped_rate = req.clamped_rate();
                     let mut boundary = AudioBoundaryAssembler::new(44100, rate, clamped_rate);
                     let mut obs = NoopBoundaryObserver;
@@ -380,7 +380,7 @@ impl Resident {
     fn generate_streaming(
         &self,
         lm: &Backbone<'_>,
-        cpu: &CpuBackend<'_>,
+        cpu: &PoolCpuBackend<'_>,
         state: &mut State,
         wave_frag: &mut Fragment,
         voice_id: &str,
@@ -409,12 +409,7 @@ impl Resident {
         for i in 0..640 {
             let (cond, stop) = lm.condition(cpu, hidden)?;
             let mut noise = [0.; 64];
-            for pair in noise.as_chunks_mut::<2>().0 {
-                let r = (-2. * rng.next_uniform_open().ln()).sqrt();
-                let (s, c) = (std::f64::consts::TAU * rng.next_uniform_open()).sin_cos();
-                pair[0] = (r * c) as f32;
-                pair[1] = (r * s) as f32;
-            }
+            rng.fill_normal_f32(&mut noise);
             let z = self
                 .step
                 .advance_flow_with_params(&cond, &prev, noise, &params, token)?;

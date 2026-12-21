@@ -1,4 +1,5 @@
 use super::*;
+use voice_dsp::StreamingResampler;
 use voice_hal::quant::QuantDType;
 use voice_nn::FloatWeightView;
 

@@ -20,7 +20,7 @@ use voice_contract::{
     AUDIO_SAMPLE_RATE,
 };
 use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
-use voice_hal::dsp::SonicTimeScaler;
+use voice_dsp::SonicTimeScaler;
 use voice_hal::{has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::text_frontend::split_sentences;
 use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;

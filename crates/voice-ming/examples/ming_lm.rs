@@ -2,7 +2,7 @@
 use voice_contract::{CancelToken, ModelSource, TtsError};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_ming::backbone::{Backbone, State};
-use voice_nn::CpuBackend;
+use voice_nn::PoolCpuBackend;
 use voice_runtime::package::WeightPackage;
 
 fn read(name: &str) -> Vec<f32> {
@@ -18,7 +18,7 @@ fn main() -> Result<(), TtsError> {
     let lm = Backbone::load(&pkg)?;
     let profile = DeviceProfile::probe();
     let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
-    let cpu = CpuBackend::pool_only(&pool);
+    let cpu = PoolCpuBackend::new(&pool);
     let mut s = State::default();
     let pos = read("check.pos")[0] as usize;
     assert!(pos < 255);

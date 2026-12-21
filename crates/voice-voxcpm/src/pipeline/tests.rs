@@ -874,7 +874,7 @@ fn effective_pause_scale_rate_detects_fast_and_brisk_controls_and_honors_speech_
 
     // End-to-end pause scaling with fast-pace control tightens 180 ms below 140 ms.
     let fast_rate = effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落"));
-    let fast_pause = voice_hal::dsp::scale_pause_ms(180, fast_rate);
+    let fast_pause = voice_dsp::scale_pause_ms(180, fast_rate);
     assert!((100..140).contains(&fast_pause), "fast_pause={fast_pause}");
 }
 

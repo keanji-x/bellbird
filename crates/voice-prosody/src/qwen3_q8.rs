@@ -19,7 +19,7 @@ use voice_hal::quant::{bf16_from_f32, CanonicalQ8G32View};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_runtime::package::QttsContainer;
 use voice_nn::attention::{axpy_128_bf16, axpy_128_f32, dot_128_bf16, dot_128_f32};
-use voice_nn::{ComputeBackend, CpuBackend, EmbeddingTable, HeadMajorBf16Kv, RopeTable};
+use voice_nn::{ComputeBackend, EmbeddingTable, HeadMajorBf16Kv, PoolCpuBackend, RopeTable};
 
 use crate::schema::{ProsodyBackboneDims, ProsodyLmProfile};
 
@@ -273,7 +273,7 @@ impl Qwen3Q8Backend {
 
         // Build dynamic BF16 Prefix KV once for the static system prompt (cancellable!)
         let dummy_stream_cancel = CancelToken::new();
-        let backend = CpuBackend::pool_only(&pool);
+        let backend = PoolCpuBackend::new(&pool);
         let (_, prefix_opt) = forward_inner(
             &container,
             &dims,
@@ -325,7 +325,7 @@ impl ProsodyBackend for Qwen3Q8Backend {
             )));
         }
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        let backend = CpuBackend::pool_only(&self.pool);
+        let backend = PoolCpuBackend::new(&self.pool);
         let (probs_opt, _) = forward_inner(
             &self.container,
             &self.dims,
@@ -358,7 +358,7 @@ fn forward_inner(
     final_norm: &[f32],
     layers: &[LayerNorms],
     rope: &RopeTable,
-    backend: &CpuBackend<'_>,
+    backend: &PoolCpuBackend<'_>,
     work: &mut WorkBuffers,
     ids: &[u32],
     prefix: Option<&HeadMajorBf16Kv>,
@@ -445,7 +445,7 @@ fn forward_inner(
         let khm_ptr = work.k_hm.as_mut_ptr() as usize;
         let vhm_ptr = work.v_hm.as_mut_ptr() as usize;
         pool.parallel_for(t, 4, |ti_s, ti_e| {
-            let worker_backend = CpuBackend::pool_only(pool);
+            let worker_backend = PoolCpuBackend::new(pool);
             for ti in ti_s..ti_e {
                 let pos = p_len + ti;
                 unsafe {

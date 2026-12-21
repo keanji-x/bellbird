@@ -1,0 +1,10 @@
+[package]
+name = "voice-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustfft = "6.4.1"
+voice-contract = { path = "../voice-contract" }
+voice-hal = { path = "../voice-hal" }

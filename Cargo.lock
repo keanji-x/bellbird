@@ -267,6 +267,7 @@ dependencies = [
  "libc",
  "serde_json",
  "voice-contract",
+ "voice-dsp",
  "voice-hal",
  "voice-models",
  "voice-runtime",
@@ -277,6 +278,15 @@ dependencies = [
 [[package]]
 name = "voice-contract"
 version = "0.1.0"
+
+[[package]]
+name = "voice-dsp"
+version = "0.1.0"
+dependencies = [
+ "rustfft",
+ "voice-contract",
+ "voice-hal",
+]
 
 [[package]]
 name = "voice-hal"
@@ -296,6 +306,7 @@ dependencies = [
  "serde",
  "serde_json",
  "voice-contract",
+ "voice-dsp",
  "voice-hal",
  "voice-models",
  "voice-nn",
@@ -315,6 +326,7 @@ dependencies = [
  "unicode-segmentation",
  "voice-align",
  "voice-contract",
+ "voice-dsp",
  "voice-hal",
  "voice-nn",
  "voice-runtime",
@@ -324,7 +336,6 @@ dependencies = [
 name = "voice-nn"
 version = "0.1.0"
 dependencies = [
- "rustfft",
  "voice-contract",
  "voice-hal",
 ]
@@ -389,6 +400,7 @@ dependencies = [
  "serde",
  "serde_json",
  "voice-contract",
+ "voice-dsp",
  "voice-hal",
  "voice-models",
  "voice-nn",

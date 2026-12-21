@@ -1,4 +1,4 @@
-//! Audio DSP primitives (`voice-hal`): pitch-synchronous WSOLA/Sonic streaming time-scale
+//! Audio DSP primitives (`voice-dsp`): pitch-synchronous WSOLA/Sonic streaming time-scale
 //! modification (`0.5x .. 2.5x` audiobook speed with 3-zone Content-Adaptive TSM: silence
 //! compression, steady-vowel debt repayment, and transient/consonant protection), nonlinear
 //! pause scaling, stateful leading/trailing silence trimming, and PCM16 LE encoding.

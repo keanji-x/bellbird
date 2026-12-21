@@ -8,11 +8,10 @@
 //! 5. Semantic inter-chunk silence scaled nonlinearly by playback rate (`scale_pause_ms`).
 
 use voice_contract::TtsError;
-use voice_hal::dsp::{
+use voice_dsp::{
     f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms, SonicStreamScaler,
-    StreamingSilenceTrimmer,
+    StreamingResampler, StreamingSilenceTrimmer,
 };
-use voice_nn::resample::StreamingResampler;
 
 use crate::text_frontend::BreakKind;
 
