@@ -17,10 +17,12 @@ internal class ModelsChannelHandler(
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
     private val emitDownloadEvent: (Map<String, Any?>) -> Unit,
+    private val stopPreview: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_IMPORT_MODEL_FOLDER = 4105
+        private val modelSwitchCoordinator = ModelSwitchCoordinator()
     }
 
     private class PendingReply(
@@ -114,6 +116,7 @@ internal class ModelsChannelHandler(
             }
             "selectLocalModel" -> {
                 val fileName = call.argument<String>("fileName").orEmpty()
+                val mySeq = modelSwitchCoordinator.allocateSeq()
                 val cancelPayload = mapOf(
                     "ok" to false,
                     "code" to "CANCELLED",
@@ -160,11 +163,30 @@ internal class ModelsChannelHandler(
                                 "initialized" to EngineBridge.isInitialized(),
                                 "requiresRestart" to false,
                             )
-                            else -> {
+                            else -> modelSwitchCoordinator.runIfLatest(
+                                requestSeq = mySeq,
+                                onSuperseded = {
+                                    mapOf(
+                                        "ok" to false,
+                                        "code" to "CANCELLED",
+                                        "selectedFileName" to null,
+                                        "initialized" to EngineBridge.isInitialized(),
+                                        "requiresRestart" to false,
+                                    )
+                                },
+                            ) {
                                 VoicePreferences.setPreferredLocalModel(appContext, bbpackId)
                                 val wasInitialized = EngineBridge.isInitialized()
                                 if (!wasInitialized) {
                                     runCatching { EngineBridge.ensureInitialized(appContext) }
+                                } else {
+                                    val cur = EngineBridge.getCachedEngineStatus()
+                                    val alreadyActive = cur["modelSourceKey"] == verified.sourceKey &&
+                                        cur["modelName"] == verified.manifest.modelFile
+                                    if (!alreadyActive) {
+                                        runCatching { stopPreview() }
+                                        runCatching { EngineBridge.reloadModel(appContext) }
+                                    }
                                 }
                                 val status = EngineBridge.getEngineStatus(appContext)
                                 val engineReady = status["ready"] == true
@@ -199,19 +221,48 @@ internal class ModelsChannelHandler(
                                 "initialized" to EngineBridge.isInitialized(),
                                 "requiresRestart" to false,
                             )
-                        } else {
+                        } else modelSwitchCoordinator.runIfLatest(
+                            requestSeq = mySeq,
+                            onSuperseded = {
+                                mapOf(
+                                    "ok" to false,
+                                    "code" to "CANCELLED",
+                                    "selectedFileName" to null,
+                                    "initialized" to EngineBridge.isInitialized(),
+                                    "requiresRestart" to false,
+                                )
+                            },
+                        ) {
                             VoicePreferences.setPreferredLocalModel(appContext, fileName)
+                            val expectedStamp = BbpackInstaller.computeLocalQttsStamp(candidateFile).orEmpty()
                             val wasInitialized = EngineBridge.isInitialized()
                             if (!wasInitialized) {
                                 runCatching { EngineBridge.ensureInitialized(appContext) }
+                            } else {
+                                val cur = EngineBridge.getCachedEngineStatus()
+                                val alreadyActive = isLocalQttsTargetActive(
+                                    ready = cur["ready"] == true,
+                                    activeSourceKey = cur["modelSourceKey"] as? String,
+                                    activeModelName = cur["modelName"] as? String,
+                                    activeLocalFileStamp = cur["localFileStamp"] as? String,
+                                    targetFileName = fileName,
+                                    expectedStamp = expectedStamp,
+                                )
+                                if (!alreadyActive) {
+                                    runCatching { stopPreview() }
+                                    runCatching { EngineBridge.reloadModel(appContext) }
+                                }
                             }
                             val status = EngineBridge.getEngineStatus(appContext)
                             val engineReady = status["ready"] == true
-                            val activeName = status["modelName"] as? String
-                            val activeSourceKey = status["modelSourceKey"] as? String
-                            val selectedLoaded = engineReady &&
-                                activeSourceKey == "private_files" &&
-                                activeName == fileName
+                            val selectedLoaded = isLocalQttsTargetActive(
+                                ready = engineReady,
+                                activeSourceKey = status["modelSourceKey"] as? String,
+                                activeModelName = status["modelName"] as? String,
+                                activeLocalFileStamp = status["localFileStamp"] as? String,
+                                targetFileName = fileName,
+                                expectedStamp = expectedStamp,
+                            )
                             val requiresRestart = engineReady && !selectedLoaded
                             mapOf(
                                 "ok" to true,
@@ -308,6 +359,9 @@ internal class ModelsChannelHandler(
                     return true
                 }
                 ownedDownloadToken.set(token)
+                // Capture switch sequence at download acceptance so a newer user selection made
+                // while transferring is never overwritten when this download finishes.
+                val downloadSwitchSeq = modelSwitchCoordinator.allocateSeq()
                 val cancelPayload = mapOf(
                     "ok" to false,
                     "code" to "CANCELLED",
@@ -367,9 +421,16 @@ internal class ModelsChannelHandler(
                             ownedDownloadToken.compareAndSet(token, null)
                         }
                         var initialized = EngineBridge.isInitialized()
+                        var requiresRestart = false
                         if (transfer["ok"] == true) {
                             val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
                             val savedName = (transfer["fileName"] as? String).orEmpty().trim()
+                            val preferredTarget = when {
+                                savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
+                                isQttsFilename(savedName) -> savedName
+                                BbpackInstaller.isSafePackId(savedName) -> savedName
+                                else -> null
+                            }
                             if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
                                 VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
                             } else if (isQttsFilename(savedName)) {
@@ -381,18 +442,82 @@ internal class ModelsChannelHandler(
                             } else if (BbpackInstaller.isSafePackId(savedName)) {
                                 VoicePreferences.removeModelBenchmarks(appContext, packId = savedName)
                             }
-                            if (!initialized) {
-                                emitUiProgress(stageEvent("initializing", 1.0))
-                                initialized = runCatching {
-                                    EngineBridge.ensureInitialized(appContext)
-                                }.getOrDefault(EngineBridge.isInitialized())
+                            emitUiProgress(stageEvent("initializing", 1.0))
+                            val switchOutcome = modelSwitchCoordinator.runIfLatest(
+                                requestSeq = downloadSwitchSeq,
+                                onSuperseded = { false to false },
+                            ) {
+                                if (preferredTarget != null) {
+                                    VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
+                                }
+                                val wasInitialized = EngineBridge.isInitialized()
+                                val loadOk = if (!wasInitialized) {
+                                    runCatching {
+                                        EngineBridge.ensureInitialized(appContext)
+                                    }.getOrDefault(false)
+                                } else {
+                                    runCatching { stopPreview() }
+                                    runCatching {
+                                        EngineBridge.reloadModel(appContext)
+                                    }.getOrDefault(false)
+                                }
+                                val status = EngineBridge.getCachedEngineStatus()
+                                val engineReady = status["ready"] == true
+                                val activeName = status["modelName"] as? String
+                                val activeSourceKey = status["modelSourceKey"] as? String
+                                val activeStamp = status["localFileStamp"] as? String
+                                val dir = modelsDir()
+                                val active = when {
+                                    savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
+                                        val verified = BbpackInstaller.verifyInstalledPackDir(
+                                            packDir = File(dir, savedPackId),
+                                            boundaryDir = appContext.filesDir,
+                                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                                        )
+                                        engineReady &&
+                                            verified != null &&
+                                            activeSourceKey == verified.sourceKey &&
+                                            activeName == verified.manifest.modelFile
+                                    }
+                                    isQttsFilename(savedName) -> {
+                                        val expectedStamp = BbpackInstaller.computeLocalQttsStamp(File(dir, savedName)).orEmpty()
+                                        isLocalQttsTargetActive(
+                                            ready = engineReady,
+                                            activeSourceKey = activeSourceKey,
+                                            activeModelName = activeName,
+                                            activeLocalFileStamp = activeStamp,
+                                            targetFileName = savedName,
+                                            expectedStamp = expectedStamp,
+                                        )
+                                    }
+                                    BbpackInstaller.isSafePackId(savedName) -> {
+                                        val verified = BbpackInstaller.verifyInstalledPackDir(
+                                            packDir = File(dir, savedName),
+                                            boundaryDir = appContext.filesDir,
+                                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                                        )
+                                        engineReady &&
+                                            verified != null &&
+                                            activeSourceKey == verified.sourceKey &&
+                                            activeName == verified.manifest.modelFile
+                                    }
+                                    else -> loadOk && engineReady
+                                }
+                                active to (engineReady && !active)
                             }
+                            initialized = switchOutcome.first
+                            requiresRestart = switchOutcome.second
                             emitUiProgress(
                                 stageEvent(if (initialized) "completed" else "failed", 1.0),
                             )
                         }
                         val response = HashMap<String, Any?>(transfer).apply {
                             put("initialized", initialized)
+                            put("requiresRestart", requiresRestart)
                         }
                         completeReply(pending, response)
                     } finally {

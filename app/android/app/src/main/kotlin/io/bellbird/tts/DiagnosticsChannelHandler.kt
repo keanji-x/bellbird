@@ -330,19 +330,17 @@ internal class DiagnosticsChannelHandler(
             try {
                 val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
                 val check = Diagnostics.selfCheck
-                val status = runCatching { EngineBridge.getEngineStatus(appContext) }
-                    .getOrDefault(emptyMap())
+                val snap = clip?.snapshot
                 val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()
                 val rtf = computeRealTimeFactor(check?.elapsedMs, check?.audioMs ?: 0.0)
-                val ready = status["ready"] == true
-                val modelName = (status["modelName"] as? String).orEmpty().trim()
-                val modelSourceKey = (status["modelSourceKey"] as? String).orEmpty().trim()
+                val modelName = snap?.modelName.orEmpty().trim()
+                val modelSourceKey = snap?.modelSourceKey.orEmpty().trim()
                 payload = when {
-                    !ready -> mapOf("ok" to false, "code" to "ENGINE_NOT_READY")
-                    clip == null || check?.outcome != Outcome.DONE || rtf == null || modelName.isEmpty() ->
+                    snap == null -> mapOf("ok" to false, "code" to if (EngineBridge.isInitialized()) "FAILED" else "ENGINE_NOT_READY")
+                    check?.outcome != Outcome.DONE || rtf == null || modelName.isEmpty() ->
                         mapOf("ok" to false, "code" to "FAILED")
                     else -> {
-                        val htpActive = status["htpActive"] as? Boolean
+                        val htpActive = clip.htpActive
                         val chipCode = guide?.displaySocCode.orEmpty()
                         val hexagonArch = guide?.hexagonArch.orEmpty()
                         val testedAtMs = System.currentTimeMillis()
@@ -355,7 +353,7 @@ internal class DiagnosticsChannelHandler(
                                 trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                                 currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
                                 deviceHexagonArch = guide?.hexagonArch.orEmpty(),
-                                expectedLocalFileStamp = EngineBridge.activeLocalFileStamp(),
+                                expectedLocalFileStamp = snap.localFileStamp,
                             )
                         }.getOrDefault(false)
                         if (!stillInstalled) {

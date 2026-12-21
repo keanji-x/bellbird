@@ -264,11 +264,21 @@ class BellbirdTtsService : TextToSpeechService() {
     @Volatile
     private var activeCancelToken: Long = 0L
 
-    // Single reusable zero-copy DirectByteBuffer (200 ms native-rate PCM16 Mono)
-    private val directPcmBuffer by lazy { ByteBuffer.allocateDirect(EngineBridge.chunkBytes) }
-    private val transferBytes by lazy { ByteArray(EngineBridge.chunkBytes) }
+    // Single reusable zero-copy DirectByteBuffer sized dynamically to current model chunkBytes
+    // (supports hot-reloading between 44.1 kHz Ming and 48 kHz VoxCPM2 without overflow).
+    private var directPcmBuffer: ByteBuffer = ByteBuffer.allocateDirect(0)
+    private var transferBytes: ByteArray = ByteArray(0)
     private val metaBuf = IntArray(2)
     private val statusBuf = IntArray(1)
+
+    private fun ensurePcmBuffers(requiredBytes: Int) {
+        if (directPcmBuffer.capacity() != requiredBytes) {
+            directPcmBuffer = ByteBuffer.allocateDirect(requiredBytes)
+        }
+        if (transferBytes.size != requiredBytes) {
+            transferBytes = ByteArray(requiredBytes)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -345,6 +355,11 @@ class BellbirdTtsService : TextToSpeechService() {
             callback.error()
             return
         }
+        val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
+        if (snapshot == null) {
+            callback.error()
+            return
+        }
         if (generation.get() != myGen) {
             callback.done()
             return
@@ -395,7 +410,7 @@ class BellbirdTtsService : TextToSpeechService() {
         var callbackNs = 0L
         var maxCallbackNs = 0L
         var acceptedBytes = 0L
-        val measurement = Diagnostics.streams.begin(Route.SYSTEM, EngineBridge.outputHz)
+        val measurement = Diagnostics.streams.begin(Route.SYSTEM, snapshot.outputHz)
         val wakeLock = acquireSynthesisWakeLock()
         try {
             if (generation.get() != myGen) {
@@ -417,7 +432,7 @@ class BellbirdTtsService : TextToSpeechService() {
                 }
             }
             streamHandle = if (supportsStyleControl) {
-                EngineBridge.nativeSynthesizeStreamWithIntent(
+                EngineBridge.openSynthesizeStreamWithIntent(
                     text,
                     voiceId,
                     speechRate,
@@ -425,14 +440,16 @@ class BellbirdTtsService : TextToSpeechService() {
                     controlPrompt,
                     cancelToken,
                     statusBuf,
+                    expectedGeneration = snapshot.generation,
                 )
             } else {
-                EngineBridge.nativeSynthesizeStream(
+                EngineBridge.openSynthesizeStream(
                     text,
                     voiceId,
                     speechRate,
                     cancelToken,
                     statusBuf,
+                    expectedGeneration = snapshot.generation,
                 )
             }
             if (profile) openedUs = (System.nanoTime() - started) / 1000
@@ -449,7 +466,7 @@ class BellbirdTtsService : TextToSpeechService() {
 
             measurement.outcome = Outcome.REJECTED
             if (callback.start(
-                    EngineBridge.outputHz,
+                    snapshot.outputHz,
                     AudioFormat.ENCODING_PCM_16BIT,
                     EngineBridge.CHANNELS,
                 ) != TextToSpeech.SUCCESS
@@ -459,6 +476,7 @@ class BellbirdTtsService : TextToSpeechService() {
 
             val maxChunk = callback.maxBufferSize and -2
             if (maxChunk < 2) { callback.error(); return }
+            ensurePcmBuffers(snapshot.chunkBytes)
             while (true) {
                 val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
                 if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {

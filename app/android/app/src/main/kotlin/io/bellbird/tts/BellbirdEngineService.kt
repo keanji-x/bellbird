@@ -65,7 +65,17 @@ class BellbirdEngineService : Service() {
         private const val WORKER_PERMIT_RETRY_DELAY_MS = 100L
     }
 
-    private val warmedVoices: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val warmedTracker = WarmedVoiceTracker { EngineBridge.currentSnapshot()?.generation ?: 0L }
+
+    private fun isVoiceWarmedForGeneration(gen: Long, voiceId: String): Boolean =
+        warmedTracker.isWarmed(gen, voiceId)
+
+    private fun markVoiceWarmedIfGenerationMatches(gen: Long, voiceId: String) {
+        warmedTracker.markIfMatches(gen, voiceId)
+    }
+
+    private fun snapshotWarmedVoices(currentGen: Long): List<String> =
+        warmedTracker.snapshot(currentGen)
 
     private val engineExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BellbirdAidlEngine").apply { isDaemon = true }
@@ -112,6 +122,8 @@ class BellbirdEngineService : Service() {
         val sessionId: String,
         val pipe: ParcelFileDescriptor,
         val runway: PlaybackRunwayTracker,
+        val expectedGeneration: Long,
+        val expectedSampleRate: Int,
     ) : IBellbirdSession.Stub() {
         val startedRunning = AtomicBoolean(false)
         val cancelToken = SafeCancelToken(
@@ -151,16 +163,18 @@ class BellbirdEngineService : Service() {
         override fun getApiVersion(): Int = API_VERSION
 
         override fun getEngineInfoJson(): String {
-            // Non-blocking on Binder threads: trigger background init if needed, then read cached state.
+            // Non-blocking on Binder threads: trigger background init if needed, then read ONE atomic snapshot.
             EngineBridge.triggerAsyncInit(applicationContext)
-            val ready = EngineBridge.isInitialized()
-            val statusMap = EngineBridge.getCachedEngineStatus()
-            val modelName = (statusMap["modelName"] as? String).orEmpty()
-            val error = statusMap["error"] as? String
-            val htpActive = (statusMap["htpActive"] as? Boolean) == true
-            val supportsBatch4 = (statusMap["supportsBatch4"] as? Boolean) == true
-            val supportsStyleControl = (statusMap["supportsStyleControl"] as? Boolean) == true
-            val voices = EngineBridge.listCachedVoices()
+            val snap = EngineBridge.currentSnapshot()
+            val ready = EngineBridge.isInitialized() && snap != null && snap.outputHz > 0
+            val currentGen = if (ready) snap.generation else 0L
+            val modelName = if (ready) snap.modelName else ""
+            val error = if (ready) null else EngineBridge.currentInitError()
+            val htpActive = ready && snap.htpActive
+            val supportsBatch4 = ready && snap.supportsBatch4
+            val supportsStyleControl = ready && snap.supportsStyleControl
+            val sampleRate = if (ready) snap.outputHz else 0
+            val voices = if (ready) snap.voices else emptyList()
 
             val voicesArr = JSONArray()
             for (v in voices) {
@@ -187,16 +201,17 @@ class BellbirdEngineService : Service() {
             }
 
             val warmedArr = JSONArray()
-            for (voiceId in warmedVoices.sorted()) {
+            for (voiceId in snapshotWarmedVoices(currentGen)) {
                 warmedArr.put(voiceId)
             }
 
             return JSONObject()
                 .put("ok", ready)
                 .put("apiVersion", API_VERSION)
+                .put("engineGeneration", currentGen)
                 .put("modelName", modelName)
                 .put("htpActive", htpActive)
-                .apply { if (ready) put("sampleRate", EngineBridge.outputHz) }
+                .apply { if (ready) put("sampleRate", sampleRate) }
                 .put("pcmEncoding", "pcm_s16le")
                 .put("channels", EngineBridge.CHANNELS)
                 .put("maxBatchItems", MAX_BATCH_ITEMS)
@@ -227,7 +242,8 @@ class BellbirdEngineService : Service() {
         override fun warmupVoice(voiceId: String?, optionsJson: String?): Boolean {
             val callingUid = Binder.getCallingUid()
             val requested = voiceId?.trim().orEmpty()
-            if (requested.isNotEmpty() && warmedVoices.contains(requested)) {
+            val currentGen = EngineBridge.currentSnapshot()?.generation ?: 0L
+            if (requested.isNotEmpty() && isVoiceWarmedForGeneration(currentGen, requested)) {
                 return true
             }
 
@@ -288,7 +304,10 @@ class BellbirdEngineService : Service() {
                 EngineBridge.triggerAsyncInit(applicationContext)
                 return reject(ERR_ENGINE_NOT_READY, "Wait for engine metadata before opening a stream")
             }
-            if (parsed.has("expectedSampleRate") && parsed.opt("expectedSampleRate") != EngineBridge.outputHz) {
+            val openSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
+                ?: return reject(ERR_ENGINE_NOT_READY, "Voice engine is reloading")
+            val currentSampleRate = openSnap.outputHz
+            if (parsed.has("expectedSampleRate") && parsed.opt("expectedSampleRate") != currentSampleRate) {
                 return reject(ERR_INVALID_REQUEST, "Output rate does not match expectedSampleRate")
             }
             val rawRequest = parseRawBatchRequest(parsed)
@@ -337,7 +356,7 @@ class BellbirdEngineService : Service() {
 
             val myGen = generation.incrementAndGet()
             val runway = PlaybackRunwayTracker(
-                sampleRate = EngineBridge.outputHz,
+                sampleRate = currentSampleRate,
             )
             val session = ActiveBatchSession(
                 gen = myGen,
@@ -345,6 +364,8 @@ class BellbirdEngineService : Service() {
                 sessionId = validated.sessionId,
                 pipe = pcmWritePipe,
                 runway = runway,
+                expectedGeneration = openSnap.generation,
+                expectedSampleRate = currentSampleRate,
             )
 
             val cbBinder = callback.asBinder()
@@ -556,13 +577,24 @@ class BellbirdEngineService : Service() {
     }
 
     private fun runWarmupTask(task: WarmupTask) {
+        var taskGeneration = 0L
         try {
             if (task.cancelToken.isCancelled()) return
             if (!EngineBridge.ensureInitialized(applicationContext)) return
             if (task.cancelToken.isCancelled()) return
-            val resolvedVoice = resolveVoiceId(task.voiceId)
-            warmupVoiceInternal(resolvedVoice, task.cancelToken)
+            val startSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 } ?: return
+            taskGeneration = startSnap.generation
+            val resolvedVoice = startSnap.voices.resolveVoiceId(
+                VoicePreferences.getDefaultVoiceId(applicationContext),
+                task.voiceId,
+            )
+            warmupVoiceInternal(resolvedVoice, task.cancelToken, startSnap)
         } finally {
+            runCatching {
+                if (taskGeneration > 0L) {
+                    EngineBridge.refreshRuntimeCapabilities(expectedGeneration = taskGeneration)
+                }
+            }
             synchronized(sessionLock) {
                 if (activeWarmup === task) {
                     activeWarmup = null
@@ -579,8 +611,7 @@ class BellbirdEngineService : Service() {
         deathRecipient: IBinder.DeathRecipient,
     ) {
         var wakeLock: PowerManager.WakeLock? = null
-        val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
-        val pcmBytes = ByteArray(EngineBridge.chunkBytes)
+        var sessionGeneration = 0L
         val statusBuf = IntArray(1)
         val metaBuf = IntArray(2)
         val batchMetaBuf = IntArray(4)
@@ -606,6 +637,25 @@ class BellbirdEngineService : Service() {
                 return
             }
             if (isSessionStopped(session)) return
+            val activeSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
+            if (activeSnap == null ||
+                (session.expectedGeneration > 0L && activeSnap.generation != session.expectedGeneration) ||
+                (session.expectedSampleRate > 0 && activeSnap.outputHz != session.expectedSampleRate)
+            ) {
+                safeCallback {
+                    callback.onSessionError(
+                        session.sessionId,
+                        ERR_ENGINE_NOT_READY,
+                        "Engine reloaded before session started",
+                    )
+                }
+                return
+            }
+            sessionGeneration = activeSnap.generation
+            val sessionOutputHz = activeSnap.outputHz
+            val sessionChunkBytes = activeSnap.chunkBytes
+            val directBuf = ByteBuffer.allocateDirect(sessionChunkBytes)
+            val pcmBytes = ByteArray(sessionChunkBytes)
 
             val resolvedVoice = resolveVoiceId(request.voiceId)
             val resolvedItems = BatchStreamValidator.suppressBakedDesignedPrompts(
@@ -618,14 +668,14 @@ class BellbirdEngineService : Service() {
             // anchors & persists built-in voices before sentence #0 (and custom voices load from
             // `.bbvoice` at init), so batch streaming never needs a throwaway warmup sentence.
             if (hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), resolvedVoice)) {
-                warmedVoices.add(resolvedVoice)
+                markVoiceWarmedIfGenerationMatches(sessionGeneration, resolvedVoice)
             }
             if (isSessionStopped(session)) return
 
             safeCallback {
                 callback.onSessionStarted(
                     session.sessionId,
-                    EngineBridge.outputHz,
+                    sessionOutputHz,
                     EngineBridge.CHANNELS,
                 )
             }
@@ -635,7 +685,7 @@ class BellbirdEngineService : Service() {
             val supportsStyle = EngineBridge.nativeSupportsStyleControl()
 
             val writer = SlicePcmWriter(
-                request, ParcelFileDescriptor.AutoCloseOutputStream(session.pipe), session.runway, EngineBridge.outputHz,
+                request, ParcelFileDescriptor.AutoCloseOutputStream(session.pipe), session.runway, sessionOutputHz,
             )
             writer.stream(
                 isStopped = { isSessionStopped(session) },
@@ -645,10 +695,11 @@ class BellbirdEngineService : Service() {
                     }
                 },
                 onCompleted = { samples ->
+                    EngineBridge.refreshRuntimeCapabilities(expectedGeneration = sessionGeneration)
                     if (samples > 0L &&
                         hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), resolvedVoice)
                     ) {
-                        warmedVoices.add(resolvedVoice)
+                        markVoiceWarmedIfGenerationMatches(sessionGeneration, resolvedVoice)
                     }
                     safeCallback { callback.onSessionCompleted(session.sessionId, samples) }
                 },
@@ -656,6 +707,16 @@ class BellbirdEngineService : Service() {
                 var itemIdx = 0
                 while (itemIdx < resolvedItems.size) {
                     if (isSessionStopped(session)) return
+                    if (EngineBridge.currentSnapshot()?.generation != sessionGeneration) {
+                        safeCallback {
+                            callback.onSessionError(
+                                session.sessionId,
+                                ERR_ENGINE_NOT_READY,
+                                "Engine reloaded during batch session",
+                            )
+                        }
+                        return
+                    }
                     renewWakeLock(wakeLock)
 
                     val currentItem = resolvedItems[itemIdx]
@@ -717,6 +778,7 @@ class BellbirdEngineService : Service() {
                                     cancelToken = rawToken,
                                     statusBuf = statusBuf,
                                     session = session,
+                                    expectedGeneration = sessionGeneration,
                                 )
                             },
                             free = EngineBridge::nativeBatchStreamFree,
@@ -726,7 +788,7 @@ class BellbirdEngineService : Service() {
                             val uttStartSamples = LongArray(waveItems.size)
                             val uttSampleCounts = LongArray(waveItems.size)
                             val scanners = if (request.detectPauses) {
-                                Array(waveItems.size) { RmsPauseScanner(EngineBridge.outputHz) }
+                                Array(waveItems.size) { RmsPauseScanner(sessionOutputHz) }
                             } else {
                                 null
                             }
@@ -753,7 +815,7 @@ class BellbirdEngineService : Service() {
                                 val item = waveItems[localIdx]
                                 val samples = uttSampleCounts[localIdx]
                                 val pauses = scanners?.get(localIdx)?.finish() ?: IntArray(0)
-                                val payload = PackedAlignmentEncoder.encode(pauses, tokens, item.rawText.length, samples, EngineBridge.outputHz)
+                                val payload = PackedAlignmentEncoder.encode(pauses, tokens, item.rawText.length, samples, sessionOutputHz)
                                 safeCallback {
                                     callback.onUtteranceMapped(
                                         session.sessionId,
@@ -877,9 +939,9 @@ class BellbirdEngineService : Service() {
 
                     val rawToken = EngineBridge.nativeCancelTokenNew()
                     var uttSamples = 0L
-                    val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.outputHz) else null
+                    val scanner = if (request.detectPauses) RmsPauseScanner(sessionOutputHz) else null
 
-                    val measurement = Diagnostics.streams.begin(Route.AIDL_SINGLE, EngineBridge.outputHz)
+                    val measurement = Diagnostics.streams.begin(Route.AIDL_SINGLE, sessionOutputHz)
                     val payload = session.cancelToken.useStream(
                         token = rawToken,
                         open = {
@@ -892,6 +954,7 @@ class BellbirdEngineService : Service() {
                                 cancelToken = rawToken,
                                 statusBuf = statusBuf,
                                 session = session,
+                                expectedGeneration = sessionGeneration,
                             )
                         },
                         free = { handle ->
@@ -966,7 +1029,7 @@ class BellbirdEngineService : Service() {
                             }.getOrNull()
                         } else null
                         val pauses = scanner?.finish() ?: IntArray(0)
-                        PackedAlignmentEncoder.encode(pauses, tokens, currentItem.rawText.length, uttSamples, EngineBridge.outputHz)
+                        PackedAlignmentEncoder.encode(pauses, tokens, currentItem.rawText.length, uttSamples, sessionOutputHz)
                     } ?: return
 
                     if (isSessionStopped(session)) return
@@ -998,6 +1061,11 @@ class BellbirdEngineService : Service() {
                 }
             }
         } finally {
+            runCatching {
+                if (sessionGeneration > 0L) {
+                    EngineBridge.refreshRuntimeCapabilities(expectedGeneration = sessionGeneration)
+                }
+            }
             unlinkDeathQuietly(cbBinder, deathRecipient)
             closeQuietly(session.pipe)
             synchronized(sessionLock) {
@@ -1017,19 +1085,21 @@ class BellbirdEngineService : Service() {
         cancelToken: Long,
         statusBuf: IntArray,
         session: ActiveBatchSession,
+        expectedGeneration: Long,
     ): Long {
         for (attempt in 0..WORKER_PERMIT_RETRY_COUNT) {
             if (isSessionStopped(session)) {
                 statusBuf[0] = EngineBridge.STATUS_ERR_CANCELLED
                 return 0L
             }
-            val handle = EngineBridge.nativeSynthesizeBatchStream(
+            val handle = EngineBridge.openSynthesizeBatchStream(
                 sentences,
                 voiceId,
                 speechRate,
                 controlPrompt,
                 cancelToken,
                 statusBuf,
+                expectedGeneration = expectedGeneration,
             )
             if (handle != 0L && statusBuf[0] == EngineBridge.STATUS_OK) return handle
             if (statusBuf[0] != EngineBridge.STATUS_ERR_INTERNAL || attempt == WORKER_PERMIT_RETRY_COUNT) {
@@ -1053,6 +1123,7 @@ class BellbirdEngineService : Service() {
         cancelToken: Long,
         statusBuf: IntArray,
         session: ActiveBatchSession,
+        expectedGeneration: Long,
     ): Long {
         for (attempt in 0..WORKER_PERMIT_RETRY_COUNT) {
             if (isSessionStopped(session)) {
@@ -1060,21 +1131,23 @@ class BellbirdEngineService : Service() {
                 return 0L
             }
             val handle = if (controlPrompt != null) {
-                EngineBridge.nativeSynthesizeStreamWithControl(
+                EngineBridge.openSynthesizeStreamWithControl(
                     text,
                     voiceId,
                     speechRate,
                     controlPrompt,
                     cancelToken,
                     statusBuf,
+                    expectedGeneration = expectedGeneration,
                 )
             } else {
-                EngineBridge.nativeSynthesizeStream(
+                EngineBridge.openSynthesizeStream(
                     text,
                     voiceId,
                     speechRate,
                     cancelToken,
                     statusBuf,
+                    expectedGeneration = expectedGeneration,
                 )
             }
             if (handle != 0L && statusBuf[0] == EngineBridge.STATUS_OK) return handle
@@ -1103,11 +1176,13 @@ class BellbirdEngineService : Service() {
     private fun warmupVoiceInternal(
         voiceId: String,
         cancelToken: SafeCancelToken,
+        taskSnap: EngineSnapshot,
     ): Boolean {
-        if (warmedVoices.contains(voiceId)) return true
+        val taskStartGen = taskSnap.generation
+        if (isVoiceWarmedForGeneration(taskStartGen, voiceId)) return true
         if (cancelToken.isCancelled()) return false
         if (hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(applicationContext), voiceId)) {
-            warmedVoices.add(voiceId)
+            markVoiceWarmedIfGenerationMatches(taskStartGen, voiceId)
             Log.i(TAG, "Voice already anchored on disk; skipping redundant warmup for voice=$voiceId")
             return true
         }
@@ -1118,15 +1193,16 @@ class BellbirdEngineService : Service() {
         }
         val statusBuf = IntArray(1)
         val metaBuf = IntArray(2)
-        val directBuf = ByteBuffer.allocateDirect(EngineBridge.chunkBytes)
+        val directBuf = ByteBuffer.allocateDirect(taskSnap.chunkBytes)
         var streamHandle = 0L
         return try {
-            streamHandle = EngineBridge.nativeSynthesizeStream(
+            streamHandle = EngineBridge.openSynthesizeStream(
                 WARMUP_ANCHOR_TRIGGER_TEXT,
                 voiceId,
                 1.0f,
                 rawToken,
                 statusBuf,
+                expectedGeneration = taskStartGen,
             )
             if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
                 return false
@@ -1137,7 +1213,7 @@ class BellbirdEngineService : Service() {
                     return false
                 }
                 if (metaBuf[1] != 0) {
-                    warmedVoices.add(voiceId)
+                    markVoiceWarmedIfGenerationMatches(taskStartGen, voiceId)
                     Log.i(TAG, "Anchored canonical built-in voice on cold start for voice=$voiceId")
                     return true
                 }
@@ -1147,6 +1223,7 @@ class BellbirdEngineService : Service() {
             Log.w(TAG, "Voice warmup failed: ${e.message}")
             false
         } finally {
+            EngineBridge.refreshRuntimeCapabilities(expectedGeneration = taskStartGen)
             if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
             cancelToken.release(rawToken)
         }

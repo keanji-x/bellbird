@@ -9,7 +9,7 @@ pub mod ffi;
 pub mod prosody;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use voice_contract::{
@@ -41,11 +41,30 @@ pub use voice_runtime::{
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
 ///
 /// Field declaration order guarantees `inner` (the background worker stream) drops BEFORE
-/// `_lease`, so the worker exits completely before releasing exclusive NPU ownership.
+/// `_active_stream` and `_lease`, so the worker exits completely before releasing active-stream
+/// tracking or exclusive NPU ownership.
 pub struct StreamHandle {
     inner: Box<dyn PcmStream>,
     alignment: ReaderAlignment,
+    _active_stream: Option<ActiveStreamGuard>,
     _lease: Option<NpuLeaseGuard>,
+}
+
+/// RAII counter pinning the currently bound default engine against hot-reload reset regardless
+/// of the model's NPU residency policy (`CpuOnly`, `CoResident`, `ExclusiveNpu`, or mock).
+pub(crate) struct ActiveStreamGuard(Arc<AtomicUsize>);
+
+impl ActiveStreamGuard {
+    pub(crate) fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Maximum number of sentences accepted in a single batched synthesis request.
@@ -55,10 +74,11 @@ pub const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024;
 
 /// Opaque Pull-mode multi-sentence batched stream handle (`Hybrid B=4` batch streaming).
 ///
-/// Field declaration order guarantees `inner` drops BEFORE `_lease`.
+/// Field declaration order guarantees `inner` drops BEFORE `_active_stream` and `_lease`.
 pub struct BatchStreamHandle {
     inner: Box<dyn BatchPcmStream>,
     alignment: ReaderAlignment,
+    _active_stream: Option<ActiveStreamGuard>,
     _lease: Option<NpuLeaseGuard>,
 }
 
@@ -68,6 +88,7 @@ struct DefaultTtsBinding {
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
+    active_streams: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -165,6 +186,7 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                             pipeline: b.pipeline,
                             thermal: b.thermal,
                             source: b.source,
+                            active_streams: b.active_streams,
                         });
                         return Err(err);
                     }
@@ -179,6 +201,55 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
     }
     let removed = runtime().unload_take(handle)?;
     drop(removed);
+    Ok(())
+}
+
+/// Unload the currently bound default TTS engine so clients (e.g. Android model switcher) can
+/// hot-reload a different model without restarting the process.
+///
+/// Acquires `INIT_MUTEX` -> `VOICES_DIR_APPLY_MUTEX` -> `DEFAULT_TTS_SLOT` (matching
+/// [`init_with_output`]) and checks `active_streams` BEFORE taking the slot, so busy resets
+/// (including `CpuOnly`, `CoResident`, and mock streams) never expose a transient empty slot or
+/// cause concurrent `set_voices_dir()` calls to miss the active store. Drops the removed pipeline
+/// strictly outside all service/runtime locks.
+pub fn reset_default_engine() -> Result<(), TtsError> {
+    let taken = {
+        let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _apply_guard = VOICES_DIR_APPLY_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let binding = {
+            let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            let Some(b) = slot.as_ref() else {
+                return Ok(());
+            };
+            if b.active_streams.load(Ordering::Acquire) > 0 {
+                return Err(TtsError::Internal(
+                    "cannot reset engine while synthesis stream is active".into(),
+                ));
+            }
+            slot.take()
+        };
+        match binding {
+            None => None,
+            Some(b) => match runtime().unload_protected_take(b.protected) {
+                Ok(removed) => Some((b.pipeline, b.thermal, b.source, removed)),
+                Err((tok, err)) => {
+                    let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(DefaultTtsBinding {
+                        protected: tok,
+                        output: b.output,
+                        pipeline: b.pipeline,
+                        thermal: b.thermal,
+                        source: b.source,
+                        active_streams: b.active_streams,
+                    });
+                    return Err(err);
+                }
+            },
+        }
+    };
+    drop(taken);
     Ok(())
 }
 
@@ -319,6 +390,7 @@ fn init_with_output(
             pipeline,
             thermal,
             source: key,
+            active_streams: Arc::new(AtomicUsize::new(0)),
         });
     }
     drop(apply_guard);
@@ -334,6 +406,24 @@ fn current_engine() -> Result<DefaultTtsView, TtsError> {
             handle: b.protected.handle(),
             pipeline: Arc::clone(&b.pipeline),
             thermal: Arc::clone(&b.thermal),
+        })
+        .ok_or(TtsError::NotInitialized)
+}
+
+pub(crate) fn current_engine_with_stream_guard(
+) -> Result<(DefaultTtsView, ActiveStreamGuard), TtsError> {
+    DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|b| {
+            let guard = ActiveStreamGuard::acquire(&b.active_streams);
+            let view = DefaultTtsView {
+                handle: b.protected.handle(),
+                pipeline: Arc::clone(&b.pipeline),
+                thermal: Arc::clone(&b.thermal),
+            };
+            (view, guard)
         })
         .ok_or(TtsError::NotInitialized)
 }
@@ -405,7 +495,7 @@ pub fn create_voice_from_pcm(
     language_tag: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
-    let eng = current_engine()?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
     let store = eng.pipeline.voice_store().ok_or_else(|| {
         TtsError::InvalidModel("voice cloning is not supported by the active model".into())
     })?;
@@ -421,7 +511,7 @@ pub fn create_voice_from_style(
     language_tag: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
-    let eng = current_engine()?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
     let store = eng.pipeline.voice_store().ok_or_else(|| {
         TtsError::InvalidModel(
             "voice design anchor creation is not supported by the active model".into(),
@@ -433,7 +523,7 @@ pub fn create_voice_from_style(
 
 /// Delete a persisted custom character voice by ID.
 pub fn delete_custom_voice(voice_id: &str) -> Result<bool, TtsError> {
-    let eng = current_engine()?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
     match eng.pipeline.voice_store() {
         Some(store) => store.delete_custom_voice(voice_id),
         None => Ok(false),
@@ -445,7 +535,7 @@ pub fn rename_custom_voice(
     voice_id: &str,
     display_name: &str,
 ) -> Result<StoredVoiceMeta, TtsError> {
-    let eng = current_engine()?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
     let store = eng
         .pipeline
         .voice_store()
@@ -460,7 +550,7 @@ pub fn import_anchor_wav(
     display_name_override: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<StoredVoiceMeta, TtsError> {
-    let eng = current_engine()?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
     let store = eng.pipeline.voice_store().ok_or_else(|| {
         TtsError::InvalidModel(
             "external anchor WAV import is not supported by the active model".into(),
@@ -472,10 +562,11 @@ pub fn import_anchor_wav(
 
 /// Export a persisted custom voice as a sanitized, shareable standard WAV + `bban` v1 buffer.
 pub fn export_anchor_wav(voice_id: &str, include_transcript: bool) -> Result<Vec<u8>, TtsError> {
-    let eng = current_engine()?;
-    let store = eng.pipeline.voice_store().ok_or_else(|| {
-        TtsError::InvalidModel("anchor WAV export is not supported by the active model".into())
-    })?;
+    let (eng, _active_stream) = current_engine_with_stream_guard()?;
+    let store = eng
+        .pipeline
+        .voice_store()
+        .ok_or_else(|| TtsError::InvalidModel("anchor WAV export is not supported by the active model".into()))?;
     store.export_anchor_wav(voice_id, include_transcript)
 }
 
@@ -522,7 +613,7 @@ pub fn synthesize_batch_stream(
             "batch payload {total_bytes} bytes exceeds limit {MAX_BATCH_TOTAL_BYTES}"
         )));
     }
-    let eng = current_engine()?;
+    let (eng, active_stream) = current_engine_with_stream_guard()?;
     let batch = eng.pipeline.batch_synthesis().ok_or_else(|| {
         TtsError::InvalidArgument("batch4 synthesis not supported by active pipeline".into())
     })?;
@@ -545,6 +636,7 @@ pub fn synthesize_batch_stream(
     Ok(BatchStreamHandle {
         inner: stream,
         alignment,
+        _active_stream: Some(active_stream),
         _lease: Some(lease),
     })
 }
@@ -596,7 +688,7 @@ pub fn synthesize_stream_with_intent(
     intent: ProsodyControlIntent,
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
-    let eng = current_engine()?;
+    let (eng, active_stream) = current_engine_with_stream_guard()?;
     let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let resolver = match &intent {
@@ -615,6 +707,7 @@ pub fn synthesize_stream_with_intent(
     Ok(StreamHandle {
         inner: stream,
         alignment,
+        _active_stream: Some(active_stream),
         _lease: Some(lease),
     })
 }
@@ -626,7 +719,7 @@ pub fn synthesize_voice_design_preview(
     control_prompt: String,
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
-    let eng = current_engine()?;
+    let (eng, active_stream) = current_engine_with_stream_guard()?;
     let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let stream = match eng.pipeline.style_control() {
@@ -636,6 +729,7 @@ pub fn synthesize_voice_design_preview(
     Ok(StreamHandle {
         inner: stream,
         alignment: ReaderAlignment::default(),
+        _active_stream: Some(active_stream),
         _lease: Some(lease),
     })
 }
@@ -769,6 +863,7 @@ mod tests {
                 pipeline: Arc::clone(&exclusive_mock) as Arc<dyn VoicePipeline>,
                 thermal: runtime().thermal().clone(),
                 source: ModelSourceKey::Path("exclusive_mock.qtts".into()),
+                active_streams: Arc::new(AtomicUsize::new(0)),
             });
         }
 

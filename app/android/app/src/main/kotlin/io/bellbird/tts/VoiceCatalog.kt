@@ -13,6 +13,11 @@ internal class VoiceCatalog(private val load: () -> List<VoiceEntry>?) {
         return snapshot
     }
 
+    @Synchronized
+    fun clear() {
+        snapshot = emptyList()
+    }
+
     fun afterMutation(status: Int) {
         if (status == EngineBridge.STATUS_OK) refresh()
     }
@@ -98,6 +103,57 @@ internal class EngineInitGate(
         }
     }
 
+    /**
+     * Atomically resets an already-initialized engine and re-initializes under [initLock].
+     * [resetLocked] receives `clearState`, which MUST be invoked while the caller still holds its
+     * stream/reset write lock so `initialized = false` and `voices.clear()` publish atomically
+     * with native unload. If [resetLocked] returns `false` (e.g. an active synthesis stream is
+     * running), `initialized = true` and the existing voice snapshot stay completely untouched.
+     */
+    fun reload(
+        resetLocked: (clearState: () -> Unit) -> Boolean,
+        initializeLocked: () -> Boolean,
+    ): Boolean {
+        synchronized(initLock) {
+            synchronized(stateLock) {
+                initInProgress = true
+            }
+            var ok = false
+            try {
+                if (initialized) {
+                    var cleared = false
+                    val clearState = {
+                        initialized = false
+                        voices.clear()
+                        cleared = true
+                    }
+                    if (!resetLocked(clearState)) {
+                        return false
+                    }
+                    if (!cleared) {
+                        clearState()
+                    }
+                }
+                ok = initializeLocked()
+                if (ok) {
+                    voices.refresh()
+                    synchronized(stateLock) {
+                        lastFailureAtMs = null
+                    }
+                    initialized = true
+                }
+                return ok
+            } finally {
+                synchronized(stateLock) {
+                    if (!ok && !initialized) {
+                        lastFailureAtMs = clockMs()
+                    }
+                    initInProgress = false
+                }
+            }
+        }
+    }
+
     fun triggerAsyncInit(runInit: () -> Boolean): Boolean {
         if (initialized) return false
         val shouldLaunch = synchronized(stateLock) {
@@ -136,6 +192,79 @@ internal class EngineInitGate(
         }
     }
 }
+
+/**
+ * Generation-scoped cache of warmed voice IDs so A->B->A reloads, same-source reloads, and
+ * stale async warmup completions can never leak warmed state across engine generations.
+ */
+internal class WarmedVoiceTracker(private val currentGeneration: () -> Long) {
+    private val lock = Any()
+    private var generation: Long = 0L
+    private val voices = HashSet<String>()
+
+    private fun advanceIfNewerLocked(gen: Long): Boolean {
+        if (gen > generation) {
+            voices.clear()
+            generation = gen
+        }
+        return gen == generation
+    }
+
+    fun isWarmed(gen: Long, voiceId: String): Boolean {
+        if (gen <= 0L || voiceId.isEmpty()) return false
+        synchronized(lock) {
+            if (!advanceIfNewerLocked(gen)) return false
+            return voices.contains(voiceId)
+        }
+    }
+
+    fun markIfMatches(expectedGen: Long, voiceId: String): Boolean {
+        if (expectedGen <= 0L || voiceId.isEmpty()) return false
+        synchronized(lock) {
+            val activeGen = currentGeneration()
+            if (activeGen != expectedGen) return false
+            if (!advanceIfNewerLocked(expectedGen)) return false
+            voices.add(voiceId)
+            return true
+        }
+    }
+
+    fun snapshot(gen: Long): List<String> = synchronized(lock) {
+        if (gen <= 0L || !advanceIfNewerLocked(gen)) emptyList() else voices.sorted()
+    }
+}
+
+/**
+ * Monotonic sequence coordinator ensuring older slow-validating model switch requests never
+ * overwrite preferences or reload over a newer request that already claimed a higher sequence.
+ */
+internal class ModelSwitchCoordinator(
+    private val lock: Any = Any(),
+    private val seq: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(0L),
+) {
+    fun allocateSeq(): Long = seq.incrementAndGet()
+
+    fun <T> runIfLatest(requestSeq: Long, onSuperseded: () -> T, action: () -> T): T =
+        synchronized(lock) {
+            if (seq.get() != requestSeq) {
+                return@synchronized onSuperseded()
+            }
+            action()
+        }
+}
+
+internal fun isLocalQttsTargetActive(
+    ready: Boolean,
+    activeSourceKey: String?,
+    activeModelName: String?,
+    activeLocalFileStamp: String?,
+    targetFileName: String,
+    expectedStamp: String,
+): Boolean = ready &&
+    activeSourceKey == "private_files" &&
+    activeModelName == targetFileName &&
+    expectedStamp.isNotEmpty() &&
+    activeLocalFileStamp == expectedStamp
 
 // Resolve the default against exactly the list published in engine info.
 internal fun List<VoiceEntry>.resolveVoiceId(preferred: String, requested: String? = null): String {

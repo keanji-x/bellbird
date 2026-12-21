@@ -18,6 +18,7 @@ class _BenchmarkModelOption {
     required this.modelName,
     required this.sourceKey,
     required this.isActive,
+    this.localFileStamp,
     this.displayLabel,
     this.selectTarget,
   });
@@ -25,10 +26,18 @@ class _BenchmarkModelOption {
   final String modelName;
   final String sourceKey;
   final bool isActive;
+  final String? localFileStamp;
   final String? displayLabel;
   final String? selectTarget;
 
   String get key => ModelBenchmarkRecord.recordKey(sourceKey, modelName);
+  String get identityKey {
+    final stamp = localFileStamp?.trim() ?? '';
+    if (sourceKey == 'private_files' && stamp.isNotEmpty) {
+      return '$key#$stamp';
+    }
+    return key;
+  }
   String get label =>
       (displayLabel != null && displayLabel!.isNotEmpty)
           ? displayLabel!
@@ -51,6 +60,8 @@ class BenchmarkPage extends StatefulWidget {
     this.initialModelName,
     this.initialModelSourceKey,
     this.initialRecord,
+    this.initialTargetLocalFileStamp,
+    this.onModelChanged,
   });
 
   final VoicePlatformBridge bridge;
@@ -60,6 +71,8 @@ class BenchmarkPage extends StatefulWidget {
   final String? initialModelName;
   final String? initialModelSourceKey;
   final ModelBenchmarkRecord? initialRecord;
+  final String? initialTargetLocalFileStamp;
+  final Future<void> Function()? onModelChanged;
 
   @override
   State<BenchmarkPage> createState() => _BenchmarkPageState();
@@ -77,6 +90,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
   List<_BenchmarkModelOption> _options = const [];
   late String _selectedModelName;
   late String _selectedSourceKey;
+  String? _selectedLocalFileStamp;
   bool _running = false;
   bool _switching = false;
   String? _errorCode;
@@ -94,6 +108,16 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
             widget.initialRecord?.modelSourceKey ??
             _engineStatus.modelSourceKey)
         .trim();
+    final explicitStamp = widget.initialTargetLocalFileStamp?.trim();
+    if (explicitStamp != null && explicitStamp.isNotEmpty) {
+      _selectedLocalFileStamp = explicitStamp;
+    } else if (_selectedSourceKey == 'private_files' &&
+        _engineStatus.ready &&
+        _engineStatus.modelSourceKey.trim() == 'private_files' &&
+        _engineStatus.modelName.trim() == _selectedModelName &&
+        _engineStatus.localFileStamp.isNotEmpty) {
+      _selectedLocalFileStamp = _engineStatus.localFileStamp;
+    }
     if (_record != null) {
       _savedBenchmarks = {_record!.modelKey: _record!};
     }
@@ -115,11 +139,15 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         modelName: activeName,
         sourceKey: activeSource,
         isActive: true,
+        localFileStamp: activeSource == 'private_files' &&
+                _engineStatus.localFileStamp.isNotEmpty
+            ? _engineStatus.localFileStamp
+            : null,
         displayLabel: matchingPack?.packId,
         selectTarget: matchingPack?.fileName,
       );
       opts.add(activeOpt);
-      seen.add(activeOpt.key);
+      seen.add(activeOpt.identityKey);
     }
     for (final item in local) {
       if (item.isBbpack) {
@@ -134,7 +162,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
           displayLabel: item.packId,
           selectTarget: item.fileName,
         );
-        if (seen.add(opt.key)) {
+        if (seen.add(opt.identityKey)) {
           opts.add(opt);
         }
       } else {
@@ -143,40 +171,55 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
           modelName: item.fileName,
           sourceKey: 'private_files',
           isActive: isActive,
+          localFileStamp: item.localFileStamp,
           selectTarget: item.fileName,
         );
-        if (seen.add(opt.key)) {
+        if (seen.add(opt.identityKey)) {
           opts.add(opt);
         }
       }
     }
     if (_selectedModelName.isNotEmpty) {
-      final selectedKey = ModelBenchmarkRecord.recordKey(
-        _selectedSourceKey,
-        _selectedModelName,
+      final fallbackOpt = _BenchmarkModelOption(
+        modelName: _selectedModelName,
+        sourceKey: _selectedSourceKey,
+        isActive: _isActiveTarget(
+          _selectedSourceKey,
+          _selectedModelName,
+          localFileStamp: _selectedLocalFileStamp,
+        ),
+        localFileStamp: _selectedLocalFileStamp,
+        selectTarget: _selectedSourceKey == 'private_files'
+            ? _selectedModelName
+            : null,
       );
-      if (seen.add(selectedKey)) {
-        opts.add(
-          _BenchmarkModelOption(
-            modelName: _selectedModelName,
-            sourceKey: _selectedSourceKey,
-            isActive: _isActiveTarget(_selectedSourceKey, _selectedModelName),
-            selectTarget: _selectedSourceKey == 'private_files'
-                ? _selectedModelName
-                : null,
-          ),
-        );
+      if (seen.add(fallbackOpt.identityKey)) {
+        opts.add(fallbackOpt);
       }
     }
     return opts;
   }
 
-  bool _isActiveTarget(String sourceKey, String modelName) {
+  bool _isActiveTarget(
+    String sourceKey,
+    String modelName, {
+    String? localFileStamp,
+  }) {
     if (!_engineStatus.ready) return false;
     final activeName = _engineStatus.modelName.trim();
     if (activeName.isEmpty || modelName.isEmpty) return false;
-    return _engineStatus.modelSourceKey.trim() == sourceKey.trim() &&
-        activeName == modelName.trim();
+    if (_engineStatus.modelSourceKey.trim() != sourceKey.trim() ||
+        activeName != modelName.trim()) {
+      return false;
+    }
+    if (sourceKey.trim() == 'private_files') {
+      final targetStamp = localFileStamp?.trim() ?? '';
+      final activeStamp = _engineStatus.localFileStamp.trim();
+      if (targetStamp.isNotEmpty && activeStamp.isNotEmpty) {
+        return targetStamp == activeStamp;
+      }
+    }
+    return true;
   }
 
   String? _selectedSwitchTarget() {
@@ -204,7 +247,11 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
 
   bool get _isSelectedModelActive =>
       _selectedModelName.isEmpty ||
-      _isActiveTarget(_selectedSourceKey, _selectedModelName);
+      _isActiveTarget(
+        _selectedSourceKey,
+        _selectedModelName,
+        localFileStamp: _selectedLocalFileStamp,
+      );
 
   Future<void> _hydrateModelsAndBenchmarks() async {
     final (local, saved) = await (
@@ -269,10 +316,12 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     if (_running || _switching || _options.length <= 1) return;
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final selectedKey = ModelBenchmarkRecord.recordKey(
-      _selectedSourceKey,
-      _selectedModelName,
-    );
+    final selectedIdentityKey = _BenchmarkModelOption(
+      modelName: _selectedModelName,
+      sourceKey: _selectedSourceKey,
+      isActive: false,
+      localFileStamp: _selectedLocalFileStamp,
+    ).identityKey;
     final picked = await showModalBottomSheet<_BenchmarkModelOption>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -289,7 +338,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
             children: [
               for (final opt in _options)
                 ListTile(
-                  key: Key('benchmark_picker_option_${opt.key}'),
+                  key: Key('benchmark_picker_option_${opt.identityKey}'),
                   contentPadding: const EdgeInsets.symmetric(horizontal: 4),
                   title: Text(
                     opt.label,
@@ -305,10 +354,12 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
                     style: const TextStyle(color: sheetMuted, fontSize: 12.5),
                   ),
                   trailing: Icon(
-                    opt.key == selectedKey
+                    opt.identityKey == selectedIdentityKey
                         ? Icons.radio_button_checked_rounded
                         : Icons.radio_button_off_rounded,
-                    color: opt.key == selectedKey ? pal.accent : sheetMuted,
+                    color: opt.identityKey == selectedIdentityKey
+                        ? pal.accent
+                        : sheetMuted,
                     size: 20,
                   ),
                   onTap: () => Navigator.of(ctx).pop(opt),
@@ -322,6 +373,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     setState(() {
       _selectedModelName = picked.modelName;
       _selectedSourceKey = picked.sourceKey;
+      _selectedLocalFileStamp = picked.localFileStamp;
       _record = _savedBenchmarks[picked.key];
       _errorCode = null;
     });
@@ -334,6 +386,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     }
     final targetName = _selectedModelName;
     if (targetName.isEmpty) return;
+    final onModelChanged = widget.onModelChanged;
     HapticFeedback.selectionClick();
     setState(() => _switching = true);
     var shouldStartBenchmark = false;
@@ -344,37 +397,56 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
       } catch (_) {
         result = const ModelSelectResult(ok: false, code: 'FAILED');
       }
+      // Notify parent even if BenchmarkPage was popped while switching or reload fell back.
+      await onModelChanged?.call();
       if (!mounted) return;
       final s = AppStrings.of(context);
+      final expectedSource = _selectedSourceKey.trim();
+      EngineStatus? actualStatus;
+      try {
+        actualStatus = await widget.bridge.getEngineStatus();
+      } catch (_) {
+        actualStatus = null;
+      }
+      if (!mounted) return;
+      if (actualStatus != null) {
+        final refreshed = actualStatus;
+        setState(() {
+          _engineStatus = refreshed;
+          _options = _buildOptions(_localModels);
+        });
+      }
       if (result.ok && result.initialized && !result.requiresRestart) {
-        final expectedSource = _selectedSourceKey.trim();
-        EngineStatus? verifiedStatus;
-        try {
-          final refreshed = await widget.bridge.getEngineStatus();
-          if (refreshed.ready &&
-              refreshed.modelSourceKey.trim() == expectedSource &&
-              refreshed.modelName.trim() == targetName) {
-            verifiedStatus = refreshed;
-          }
-        } catch (_) {
-          verifiedStatus = null;
-        }
-        if (!mounted) return;
-        if (verifiedStatus == null) {
+        final expectedStamp = _selectedLocalFileStamp?.trim() ?? '';
+        final actualStamp = actualStatus?.localFileStamp.trim() ?? '';
+        final stampOk = expectedSource != 'private_files' ||
+            expectedStamp.isEmpty ||
+            actualStamp.isEmpty ||
+            expectedStamp == actualStamp;
+        final verified = actualStatus != null &&
+            actualStatus.ready &&
+            actualStatus.modelSourceKey.trim() == expectedSource &&
+            actualStatus.modelName.trim() == targetName &&
+            stampOk;
+        if (!verified) {
           ScaffoldMessenger.of(context)
             ..hideCurrentSnackBar()
             ..showSnackBar(SnackBar(content: Text(s.modelSelectedRestartSnack)));
           return;
         }
-        setState(() {
-          _engineStatus = verifiedStatus!;
-          _options = _buildOptions(_localModels);
-        });
         shouldStartBenchmark = true;
       } else if (result.ok) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(s.modelSelectedRestartSnack)));
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                result.requiresRestart
+                    ? s.modelSelectedRestartSnack
+                    : s.modelSavedNeedsRestartSnack,
+              ),
+            ),
+          );
       } else {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()

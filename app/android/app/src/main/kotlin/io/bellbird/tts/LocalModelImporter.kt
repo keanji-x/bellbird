@@ -217,6 +217,7 @@ internal object LocalModelImporter {
                 mapOf(
                     "fileName" to file.name,
                     "sizeBytes" to file.length(),
+                    "localFileStamp" to BbpackInstaller.computeLocalQttsStamp(file).orEmpty(),
                 )
             }
     }
