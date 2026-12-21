@@ -13,6 +13,59 @@ TEXT_ROW_BYTES = TEXT_DIM * 4  # 4096 bytes per FP32 text encoder token
 HIDDEN_DIM = 2048
 MUSIC_EMB_DIM = 512
 TIME_ROWS = 2  # cos/sin positional embedding rows packed after latent frames
+VARLEN_AUDIO_ROW_MULT = 37  # src(1) + mask_emb(16) + time_emb(16) + music_emb(4)
+
+# Shared varlen bundle defaults & manifest bounds (cache_identity.h / voice-runtime manifest.rs).
+DEFAULT_VARLEN_CAPACITY = 2048
+DEFAULT_VARLEN_FRAMES = 768
+DEFAULT_PROMPT_MAX = 256
+DEFAULT_LYRICS_MAX = 384
+DEFAULT_TEXT_BUDGET = 510
+MIN_MANIFEST_CAPACITY = 64
+MAX_MANIFEST_CAPACITY = 4096
+
+
+def varlen_front_cond_rows(frames: int) -> int:
+    """Return packed row count `[frames * 37, 128]` for varlen audio-only conditioning."""
+    if frames <= 0:
+        raise ValueError(f"frames must be > 0, got {frames}")
+    return frames * VARLEN_AUDIO_ROW_MULT
+
+
+def _save_front_step(weights: dict, directory: Path, frames: int, dit_seq: int) -> None:
+    """Export strictly linear per-ODE-step delta graph `front_step.onnx`."""
+    gs = Graph(weights, "dit", dit_seq, frames=frames)
+    gs.prefix = "dit/model."
+    x_in = gs.cut("x", 0, 0, frames)
+    time_in = gs.op("Reshape", gs.cut("x", 0, frames, frames + TIME_ROWS), [1, TIME_ROWS * LATENT_DIM])
+    w_t, w_p = gs.get("target_proj.weight"), gs.get("proj_in.weight")
+    w_step = (w_p[:, : w_t.shape[0]] @ w_t).astype(np.float32)
+    dx = gs.op("MatMul", x_in, gs.c(w_step.T, "step_target_proj.weight"))
+    t_row = gs.project(gs.silu(gs.project(time_in, "t_embed.mlp.0")), "t_embed.mlp.2")
+    gs.save(
+        "x",
+        gs.op("Concat", t_row, dx, axis=0),
+        [frames + TIME_ROWS, LATENT_DIM],
+        [1 + frames, HIDDEN_DIM],
+        directory / "front_step.onnx",
+    )
+
+
+def _save_tail(
+    weights: dict, directory: Path, frames: int, dit_seq: int, quant=None, calib=None, *, masked: bool = False
+) -> None:
+    """Export DiT exit projection `tail.onnx` slicing `[dit_seq - frames .. dit_seq)`."""
+    prefix = dit_seq - frames
+    gt = Graph(weights, "dit", dit_seq, frames=frames, quant=quant, calib=calib, masked=masked)
+    gt.prefix = "dit/model."
+    tail_out = gt.project(
+        gt.project(gt.norm(gt.cut("x", 0, prefix, dit_seq), "final_norm"), "proj_out"),
+        "flow_head",
+    )
+    if masked:
+        # Zero padded audio rows so proj_out.bias / flow_head.bias never leak into output.
+        tail_out = gt.op("Mul", tail_out, gt.cut("valid_mask", 0, prefix, dit_seq))
+    gt.save("x", tail_out, [dit_seq, HIDDEN_DIM], [frames, LATENT_DIM], directory / "tail.onnx")
 
 
 def _require_bytes(path: Path, expected: int, label: str) -> None:
@@ -133,11 +186,7 @@ def export(gguf, ref: Path, directory: Path, frames: int | None = None, quant=No
     ref_out.mkdir(parents=True, exist_ok=True)
     packed.tofile(ref_out / "condition")
     g.save("x", out, list(packed.shape), [dit_seq, HIDDEN_DIM], directory / "front.onnx")
-
-    gt = Graph(weights, "dit", dit_seq, frames=frames, quant=quant, calib=calib)
-    gt.prefix = "dit/model."
-    tail_out = gt.project(gt.project(gt.norm(gt.cut("x", 0, prefix, dit_seq), "final_norm"), "proj_out"), "flow_head")
-    gt.save("x", tail_out, [dit_seq, HIDDEN_DIM], [frames, LATENT_DIM], directory / "tail.onnx")
+    _save_tail(weights, directory, frames, dit_seq, quant=quant, calib=calib)
 
 
 def export_split_front(gguf, ref: Path, directory: Path, frames: int | None = None):
@@ -160,16 +209,53 @@ def export_split_front(gguf, ref: Path, directory: Path, frames: int | None = No
     )
     packed_rows = sum(a.size for a in parts) // LATENT_DIM
     g.save("x", out_cond, [packed_rows, LATENT_DIM], [dit_seq, HIDDEN_DIM], directory / "front_cond.onnx")
+    _save_front_step(weights, directory, frames, dit_seq)
 
-    gs = Graph(weights, "dit", dit_seq, frames=frames)
-    gs.prefix = "dit/model."
-    x_in = gs.cut("x", 0, 0, frames)
-    time_in = gs.op("Reshape", gs.cut("x", 0, frames, frames + TIME_ROWS), [1, TIME_ROWS * LATENT_DIM])
-    w_t, w_p = gs.get("target_proj.weight"), gs.get("proj_in.weight")
-    w_step = (w_p[:, : w_t.shape[0]] @ w_t).astype(np.float32)
-    dx = gs.op("MatMul", x_in, gs.c(w_step.T, "step_target_proj.weight"))
-    t_row = gs.project(gs.silu(gs.project(time_in, "t_embed.mlp.0")), "t_embed.mlp.2")
-    gs.save("x", gs.op("Concat", t_row, dx, axis=0), [frames + TIME_ROWS, LATENT_DIM], [1 + frames, HIDDEN_DIM], directory / "front_step.onnx")
+
+def export_varlen_audio_front(
+    gguf_or_weights,
+    directory: Path,
+    *,
+    frames: int,
+    dit_seq: int,
+    quant=None,
+    calib=None,
+) -> None:
+    """Export audio-only `front_cond.onnx`, linear `front_step.onnx`, and `tail.onnx` for varlen DiT."""
+    if frames <= 0:
+        raise ValueError(f"frames must be > 0, got {frames}")
+    text_budget = dit_seq - 2 - frames
+    if text_budget <= 0:
+        raise ValueError(f"text_budget = dit_seq ({dit_seq}) - 2 - frames ({frames}) must be > 0")
+    weights = gguf_or_weights if isinstance(gguf_or_weights, dict) else tensors(gguf_or_weights)
+    packed_rows = varlen_front_cond_rows(frames)
+
+    g = Graph(weights, "dit", dit_seq, frames=frames, quant=quant, calib=calib)
+    g.prefix = "dit/model."
+    cursor = 0
+
+    def take(rows: int, width: int) -> str:
+        nonlocal cursor
+        lo, hi = cursor, cursor + rows
+        cursor = hi
+        return g.op("Reshape", g.cut("x", 0, lo, hi), [frames, width])
+
+    src = take(frames, LATENT_DIM)
+    mask = take(frames * 16, HIDDEN_DIM)
+    mark = take(frames * 16, HIDDEN_DIM)
+    music = take(frames * 4, MUSIC_EMB_DIM)
+    assert cursor == packed_rows
+
+    # Preserve target_proj.bias (if present) once here; front_step is strictly linear in x.
+    t_bias_key = g.prefix + "target_proj.bias"
+    t_bias = g.get("target_proj.bias") if t_bias_key in weights else np.zeros((HIDDEN_DIM,), dtype=np.float32)
+    t_bias_rows = np.broadcast_to(t_bias.reshape(1, HIDDEN_DIM), (frames, HIDDEN_DIM)).copy()
+    audio = g.op("Concat", g.c(t_bias_rows, "target_proj.bias_rows"), g.project(src, "src_proj"), mask, mark, axis=1)
+    audio_base = g.op("Add", g.project(audio, "proj_in"), g.project(music, "embeddings.ace_music_token_proj"))
+    g.save("x", audio_base, [packed_rows, LATENT_DIM], [frames, HIDDEN_DIM], directory / "front_cond.onnx")
+
+    _save_front_step(weights, directory, frames, dit_seq)
+    _save_tail(weights, directory, frames, dit_seq, quant=quant, calib=calib, masked=True)
 
 
 if __name__ == "__main__":

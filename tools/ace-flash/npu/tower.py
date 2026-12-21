@@ -52,7 +52,10 @@ class Graph:
         calib=None,
         record_io=False,
         chunk_size=64,
+        masked=False,
     ):
+        if masked and tower != "dit":
+            raise ValueError(f"masked=True is only valid for tower='dit', got tower={tower!r}")
         self.weights = weights
         self.tower = tower
         self.width = 2048 if tower in ("dit", "lm") else 1024
@@ -62,6 +65,7 @@ class Graph:
         self.record_io = record_io
         self.recorded = {}  # key -> tensor_name
         self.chunk_size = chunk_size
+        self.masked = bool(masked)
         self.nodes = []
         self.params = {}
         self.prefix = ""
@@ -209,9 +213,14 @@ class Graph:
         op, n = self.op, self.n
         a = "linear_attn."
         heads, d = 16, 128
+        m = "valid_mask" if self.masked else None
         if reverse:
             x = op("Gather", x, np.arange(n)[::-1], axis=0)
+            if m is not None:
+                m = op("Gather", m, np.arange(n)[::-1], axis=0)
         mixed = self.project(x, a + "in_proj_qkv")
+        if m is not None:
+            mixed = op("Mul", mixed, m)
         kernel = self.get(a + "conv1d.weight").reshape(6144, 1, 4, 1)
         mixed, pads, length = self.conv_window(mixed)
         mixed = self.transpose(op("Reshape", mixed, [1, length, 1, 6144]), 0, 3, 1, 2)
@@ -240,6 +249,10 @@ class Graph:
             ),
         )
         rate = op("Mul", softplus, -np.exp(self.get(a + "A_log")))
+        if m is not None:
+            m_h = op("Reshape", m, [1, n, 1])
+            b = op("Mul", b, m_h)
+            rate = op("Mul", rate, m)
         out = self.recurrence(q, k, v, b, rate)
         out = self.norm(self.transpose(out, 1, 0, 2), a + "norm", plus=False)
         z = self.silu(self.project(x, a + "in_proj_z"))
@@ -247,10 +260,17 @@ class Graph:
         if reverse:
             out = op("Gather", out, np.arange(n)[::-1], axis=0)
             q0 = op("Gather", q0, np.arange(n)[::-1], axis=1)
+        if self.masked:
+            out = op("Mul", out, "valid_mask")
         return out, q0
 
     def delta_block(self, q, k, v, b, rate, state, m, heads=16, trace_out=None):
-        """Exact causal delta recurrence over a chunk of length m <= chunk_size."""
+        """Causal delta recurrence over a chunk of length m <= chunk_size.
+
+        Rates are clamped via `exp(max(min(x, 0.0), -14.0))` for FP16 safety, which
+        introduces ~1e-6 floor tolerance across WY chunk boundaries when cumulative
+        decay drops below `exp(-14)` (not bit-identical across chunk splits).
+        """
         op = self.op
         if m == 1:
             decay = op("Reshape", op("Exp", op("Max", op("Min", rate, 0.0), -14.0)), [heads, 1, 1])
@@ -343,10 +363,17 @@ class Graph:
             chunks.append(out_c)
         return self.op("Concat", *chunks, axis=1)
 
-    def attend(self, q, k, v, d, causal=False):
+    def attend(self, q, k, v, d, causal=False, mask_keys=False):
         logits = self.op(
             "Mul", self.op("MatMul", q, self.transpose(k, 0, 2, 1)), d**-0.5
         )
+        if mask_keys:
+            key_mask = self.op(
+                "Reshape",
+                self.op("Mul", self.op("Sub", "valid_mask", 1.0), 10000.0),
+                [1, 1, self.n],
+            )
+            logits = self.op("Add", logits, key_mask)
         if causal:
             logits = self.op(
                 "Add",
@@ -393,11 +420,17 @@ class Graph:
         k, v = self.kv_window(k, v)
         indices = np.repeat(np.arange(2), 4)
         k, v = [op("Gather", y, indices, axis=0) for y in (k, v)]
-        y = self.attend(q, k, v, 256, self.tower != "dit")
+        if self.masked:
+            y = self.attend(q, k, v, 256, False, mask_keys=True)
+        else:
+            y = self.attend(q, k, v, 256, self.tower != "dit")
         y = op("Mul", y, op("Sigmoid", gate))
-        return self.project(
+        out = self.project(
             op("Reshape", self.transpose(y, 1, 0, 2), [n, 2048]), a + "o_proj"
-        ), q
+        )
+        if self.masked:
+            out = op("Mul", out, "valid_mask")
+        return out, q
 
     def refine(self, x, q, i):
         if not (0 < self.frames <= self.n):
@@ -413,6 +446,25 @@ class Graph:
         # Apply refiner attention across all n rows and zero-mask the prefix [0..offset)
         # instead of Slice + Concat(axis=0), avoiding a QNN HTP silent row-permutation
         # bug on 2D axis-0 Concat at long sequences (e.g. [240, 2048] + [768, 2048]).
+        if self.masked and i % 4 == 3 and offset > 0:
+            # Remove the +pad_left RoPE shift before attending to unrotated refiner keys.
+            m_pre = self.cut("valid_mask", 0, 0, offset)
+            if offset > 1:
+                m_prev = op("Pad", self.cut(m_pre, 0, 0, offset - 1), np.array([1, 0, 0, 0], dtype=np.int64))
+                is_first = self.transpose(op("Mul", m_pre, op("Sub", 1.0, m_prev)), 1, 0)
+            else:
+                is_first = self.transpose(m_pre, 1, 0)
+            neg_angles = np.outer(-np.arange(offset, dtype=np.float32), 1e7 ** (-np.arange(32) / 32.0))
+            c_neg = op("MatMul", is_first, np.cos(neg_angles).astype(np.float32))
+            s_neg = op("MatMul", is_first, np.sin(neg_angles).astype(np.float32))
+            l, r = self.cut(q, 2, 0, 32), self.cut(q, 2, 32, 64)
+            q = op(
+                "Concat",
+                op("Sub", op("Mul", l, c_neg), op("Mul", r, s_neg)),
+                op("Add", op("Mul", r, c_neg), op("Mul", l, s_neg)),
+                self.cut(q, 2, 64, 256),
+                axis=2,
+            )
         update = self.attend(q, k, v, d)
         update = op("Reshape", self.transpose(update, 1, 0, 2), [self.n, 2048])
         mask = np.zeros((self.n, 1), dtype=np.float32)
@@ -442,9 +494,29 @@ class Graph:
             return self.op(
                 "Add", self.op("Mul", x, 1 / 32.0), self.op("MatMul", hidden, w)
             )
-        return self.op("Add", x, self.project(hidden, "mlp.down_proj"))
+        out = self.op("Add", x, self.project(hidden, "mlp.down_proj"))
+        if self.masked:
+            out = self.op("Mul", out, "valid_mask")
+        return out
+
+    def append_dit_text_proj(self, x):
+        """Apply final RMSNorm + DiT projection (`prompt_proj` or `lyric_proj`) -> `[n, 2048]`."""
+        if self.tower not in ("prompt", "lyrics"):
+            raise ValueError(
+                f"append_dit_text_proj is only valid for 'prompt'/'lyrics', got {self.tower!r}"
+            )
+        self.prefix = PREFIX[self.tower] + "."
+        x = self.norm(x, "norm", gain=1 / 32.0 if self.tower == "lyrics" else 1.0)
+        self.prefix = "dit/model."
+        proj_name = "prompt_proj" if self.tower == "prompt" else "lyric_proj"
+        return self.project(x, proj_name)
 
     def save(self, src, dst, input_shape, output_shape, path):
+        inputs = [h.make_tensor_value_info(src, TensorProto.FLOAT, input_shape)]
+        if self.masked:
+            inputs.append(
+                h.make_tensor_value_info("valid_mask", TensorProto.FLOAT, [self.n, 1])
+            )
         outputs = [h.make_tensor_value_info(dst, TensorProto.FLOAT, output_shape)]
         if self.record_io:
             for key, tname in self.recorded.items():
@@ -452,7 +524,7 @@ class Graph:
         graph = h.make_graph(
             self.nodes,
             path.stem,
-            [h.make_tensor_value_info(src, TensorProto.FLOAT, input_shape)],
+            inputs,
             outputs,
             list(self.params.values()),
         )
