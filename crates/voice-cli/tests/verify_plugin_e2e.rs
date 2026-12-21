@@ -10,10 +10,10 @@ use voice_hal::plugin_abi::{
     discover_plugin_candidates, AccelPluginLibrary, AccelSubgraphHandle,
 };
 use voice_hal::{ClusterRole, ClusterThreadPool, NpuCapability};
-use voice_models::voxcpm15::accel::{
+use voice_voxcpm::accel::{
     PatchDiffusionSolver, PatchSolveInput, PluginLocDiTSolver,
 };
-use voice_models::voxcpm15::solve_cfm_euler_cfg;
+use voice_voxcpm::solve_cfm_euler_cfg;
 use voice_runtime::accel::{
     recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
     PerfHint,

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+#![cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
 
 use std::ffi::CString;
 use std::ptr::{null, null_mut};

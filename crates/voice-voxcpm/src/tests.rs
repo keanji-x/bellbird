@@ -786,7 +786,7 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
     assert_eq!(injected.last().copied(), Some(31)); // )
 
     // Full 64-char CJK prompt fits untruncated within MAX_CONTROL_PROMPT_TOKENS (80).
-    let long = "快".repeat(crate::style::MAX_CONTROL_PROMPT_CHARS);
+    let long = "快".repeat(voice_models::style::MAX_CONTROL_PROMPT_CHARS);
     let encoded = tok.encode_control_tag(&long);
     assert_eq!(encoded.len(), long.chars().count() + 2);
     assert_eq!(encoded.first().copied(), Some(32)); // ▁(
@@ -797,16 +797,16 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
     let emojis = "😀".repeat(32);
     let capped_full = tok.encode_control_tag(&emojis);
     assert!(!capped_full.is_empty());
-    assert!(capped_full.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS);
+    assert!(capped_full.len() <= voice_models::style::MAX_CONTROL_PROMPT_TOKENS);
     assert_eq!(capped_full.first().copied(), Some(32));
     assert_eq!(capped_full.last().copied(), Some(31));
 
     let capped_256 = tok.encode_control_tag_with_budget(
         &emojis,
-        crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
+        voice_models::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
     );
     assert!(!capped_256.is_empty());
-    assert!(capped_256.len() <= crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
+    assert!(capped_256.len() <= voice_models::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
     assert_eq!(capped_256.first().copied(), Some(32));
     assert_eq!(capped_256.last().copied(), Some(31));
     let worst_case_256_prefix = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + capped_256.len();
@@ -864,7 +864,7 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
         4096,
         Some(256),
     );
-    assert_eq!(ctrl_short.len(), crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
+    assert_eq!(ctrl_short.len(), voice_models::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS);
 
     // Prefix hash tracks control_tokens so switching presets always forces KV cache invalidation,
     // while identical (ref_patches, control_tokens) deterministically hits.
@@ -898,8 +898,8 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
         preview_text: "夜色如墨，风穿过青石长街。".into(),
     }];
     let custom_id = "custom_0123456789abcdef";
-    let custom_voices = std::sync::RwLock::new(vec![crate::voice_store::StoredVoiceMeta {
-        schema_version: crate::voice_store::ANCHOR_SCHEMA_VERSION,
+    let custom_voices = std::sync::RwLock::new(vec![voice_models::voice_store::StoredVoiceMeta {
+        schema_version: voice_models::voice_store::ANCHOR_SCHEMA_VERSION,
         origin: Default::default(),
         voice_id: custom_id.into(),
         display_name: "设计角色".into(),

@@ -15,10 +15,10 @@ use voice_hal::plugin_abi::{
 use voice_hal::plugin_abi::AccelRunParams;
 use voice_hal::plugin_abi::{AccelPluginLibrary, AccelSubgraphHandle, TensorIn, TensorOut};
 use voice_hal::{ClusterRole, ClusterThreadPool, NpuCapability};
-use voice_models::voxcpm15::accel::{
+use voice_voxcpm::accel::{
     LmBackboneAccel, PatchDiffusionSolver, PatchSolveInput, PluginLmBackbone, PluginLocDiTSolver,
 };
-use voice_models::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
+use voice_voxcpm::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
 use voice_runtime::accel::{
     recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
     PerfHint,

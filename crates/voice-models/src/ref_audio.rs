@@ -7,7 +7,7 @@
 
 use voice_contract::TtsError;
 
-use crate::voxcpm15::StreamingResampler;
+use voice_nn::resample::StreamingResampler;
 
 /// Minimum and maximum supported input sample rates (Hz).
 pub const MIN_INPUT_SAMPLE_RATE: u32 = 8_000;

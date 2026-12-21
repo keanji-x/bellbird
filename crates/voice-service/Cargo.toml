@@ -11,7 +11,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 default = ["mock-backend"]
 mock-backend = []
-kleidiai-backend = ["dep:voice-ming"]
+voxcpm = ["dep:voice-voxcpm"]
+ming = ["dep:voice-ming"]
+kleidiai-backend = ["voxcpm", "ming"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -24,3 +26,4 @@ voice-ming = { path = "../voice-ming", optional = true }
 voice-models = { path = "../voice-models" }
 voice-prosody = { path = "../voice-prosody" }
 voice-runtime = { path = "../voice-runtime" }
+voice-voxcpm = { path = "../voice-voxcpm", optional = true }

@@ -75,7 +75,7 @@ pub fn plan_alignment_for_spoken_with_budget(
         spoken_input[..removed].encode_utf16().count()
     };
     let actual: Vec<String> = if is_batch4 {
-        crate::voxcpm15::batch_alignment_segments(raw)
+        crate::text_frontend::split_batch_segments(raw)
     } else {
         split_with_ranges_budget(raw, effective_budget)
             .into_iter()
@@ -284,7 +284,7 @@ mod tests {
             [format!("{}。", "甲".repeat(64))]
         );
         assert_eq!(
-            crate::voxcpm15::batch_alignment_segments(&text),
+            crate::text_frontend::split_batch_segments(&text),
             ["甲".repeat(63), "甲。".into()]
         );
         for batch in [false, true] {
@@ -351,7 +351,7 @@ mod tests {
         // at 96 lands inside the 20th expanded reading.
         let hard = "1%甲".repeat(20);
         assert!(plan_alignment_for_spoken(&hard, 0, false).reliable);
-        assert!(crate::voxcpm15::batch_alignment_segments(&hard).len() > 1);
+        assert!(crate::text_frontend::split_batch_segments(&hard).len() > 1);
         assert!(!plan_alignment_for_spoken(&hard, 0, true).reliable);
     }
 

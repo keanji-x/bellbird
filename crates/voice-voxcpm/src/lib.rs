@@ -69,7 +69,6 @@ pub use local_modules::{
     sinusoidal_pos_emb, solve_cfm_euler_cfg, MAX_DIFFUSION_STEPS,
 };
 pub(crate) use local_modules::solve_cfm_euler_cfg_guarded;
-pub(crate) use pipeline::batch_alignment_segments;
 pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats, VoxCpmModelFactory};
 use shared_cache::hash_ref_audio_prefix;
 #[cfg(test)]
@@ -3049,8 +3048,8 @@ pub(crate) fn resolve_ref_controlled_prompt_tokens(
     };
     let (after_tokens, after_text_len) = tokenizer.encode_tts_prompt_after_control(sentence);
     let base_budget = match ext_lm_max_seq {
-        Some(m) if m <= 256 => crate::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
-        _ => crate::style::MAX_CONTROL_PROMPT_TOKENS,
+        Some(m) if m <= 256 => voice_models::style::MAX_COMPACT_DELIVERY_PROMPT_TOKENS,
+        _ => voice_models::style::MAX_CONTROL_PROMPT_TOKENS,
     };
     let effective_budget = match ext_lm_max_seq {
         Some(max_seq) => {

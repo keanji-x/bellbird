@@ -15,11 +15,11 @@ use super::super::{
     prompt_cache_key, VoxCpmTokenizer, MAX_STYLE_PROMPT_CACHE_ENTRIES, STYLE_PROMPT_KEY_SEP,
 };
 use super::*;
-use crate::voice_store::{
+use voice_models::voice_store::{
     load_all_custom_anchor_metas, load_custom_anchor_wav, save_anchor_wav_atomic,
     save_builtin_anchor_wav_atomic,
 };
-use crate::BatchPcmStream;
+use voice_models::BatchPcmStream;
 
 #[test]
 fn cancelling_before_first_read_releases_worker_with_stream_alive() {

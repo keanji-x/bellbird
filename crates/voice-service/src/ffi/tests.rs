@@ -115,7 +115,7 @@ fn ffi_propagates_stream_failure_and_clears_metadata() {
     assert_eq!((meta.bytes_written, meta.is_final), (0, 0));
 }
 
-#[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+#[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
 #[test]
 fn ffi_init_identity_unknown_voice_and_cancel() {
     use std::ffi::CStr;

@@ -894,7 +894,7 @@ fn lm_backbone_default_prefill_validates_bounds_slices_and_partitions_tokens() {
 
 #[test]
 fn shared_cfm_euler_cfg_solver_step_boundaries_lane_isolation_and_cancel() {
-    use crate::voxcpm15::solve_cfm_euler_cfg;
+    use crate::solve_cfm_euler_cfg;
 
     let cancel = CancelToken::new();
     let patch_elems = 8;

@@ -23,8 +23,8 @@ use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synt
 use voice_hal::dsp::SonicTimeScaler;
 use voice_hal::{has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::text_frontend::split_sentences;
-use voice_models::voxcpm15::accel::resolve_voxcpm_htp_bundle;
-use voice_models::voxcpm15::{
+use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;
+use voice_voxcpm::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 use voice_models::VoicePipeline;
@@ -750,7 +750,7 @@ fn run_stress(args: &[String]) {
                 &repack,
                 profile.isa_tier,
                 &shared,
-                &voice_models::voxcpm15::accel::VoxCpmHtpBundle::cpu_only(),
+                &voice_voxcpm::accel::VoxCpmHtpBundle::cpu_only(),
                 parse_vocoder_precision_flag(args).unwrap_or(VocoderPrecision::Auto),
             )
             .expect("load VoxCpm15Engine");
@@ -1254,11 +1254,11 @@ fn run_bench_vox2_batch(args: &[String]) {
         ..Default::default()
     };
 
-    let mut locked_prompt: Option<voice_models::voxcpm15::VoxCpmVoicePrompt> = None;
+    let mut locked_prompt: Option<voice_voxcpm::VoxCpmVoicePrompt> = None;
 
     let native_sr = vox.dims.sample_rate;
     let mut last_pcm = Vec::new();
-    let mut last_stats = voice_models::voxcpm15::VoxCpmBatchStats::default();
+    let mut last_stats = voice_voxcpm::VoxCpmBatchStats::default();
     let mut total_active_ms = 0.0f64;
     let mut total_sleep_ms = 0.0f64;
     let mut total_audio_sec = 0.0f64;
@@ -1291,7 +1291,7 @@ fn run_bench_vox2_batch(args: &[String]) {
         let t_round = Instant::now();
         let (pcm_f32, stats) = if exec_plan.use_single_sentence_loop {
             let mut all_pcm = Vec::new();
-            let mut st = voice_models::voxcpm15::VoxCpmBatchStats {
+            let mut st = voice_voxcpm::VoxCpmBatchStats {
                 sentences: sentences.len(),
                 batch_size: 1,
                 execution_profile: vox.execution_profile().to_string(),
@@ -1324,7 +1324,7 @@ fn run_bench_vox2_batch(args: &[String]) {
                 {
                     let keep_n = spatches
                         .len()
-                        .min(voice_models::voxcpm15::VOXCPM2_REF_PREFIX_MAX_PATCHES);
+                        .min(voice_voxcpm::VOXCPM2_REF_PREFIX_MAX_PATCHES);
                     let ref_patches = spatches[..keep_n].to_vec();
                     let ar_pool = ClusterThreadPool::for_role(
                         &profile,
@@ -1339,7 +1339,7 @@ fn run_bench_vox2_batch(args: &[String]) {
                             &CancelToken::new(),
                         )
                         .ok();
-                    locked_prompt = Some(voice_models::voxcpm15::VoxCpmVoicePrompt::new(
+                    locked_prompt = Some(voice_voxcpm::VoxCpmVoicePrompt::new(
                         s.clone(),
                         ref_patches,
                         cached_embeds,

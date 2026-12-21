@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use voice_hal::quant::{f16_from_f32_finite, f16_to_f32};
 
 use voice_runtime::package::crc32_ieee;
-use crate::ref_audio::MIN_REF_PATCHES;
-use crate::voice_store::format_digest_hex;
+use voice_models::ref_audio::MIN_REF_PATCHES;
+use voice_models::voice_store::format_digest_hex;
 
 pub(crate) const VCACHE_MAGIC: &[u8; 8] = b"BBVCACH1";
 pub(crate) const VCACHE_VERSION: u32 = 1;
@@ -225,7 +225,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "bellbird_vcache_test_{}_{}",
             std::process::id(),
-            crate::voice_store::now_epoch_ms()
+            voice_models::voice_store::now_epoch_ms()
         ));
         let _ = fs::remove_dir_all(&dir);
 

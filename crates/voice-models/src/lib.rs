@@ -1,7 +1,8 @@
-//! Layer 1: Voice Model Pipelines built on top of `voice-hal`.
+//! Layer 1: Shared Voice Model Pipeline contracts, text frontend, and voice storage.
+//!
+//! Concrete model engines live in sibling crates (`voice-voxcpm`, `voice-ming`, `voice-ace`).
 //!
 //! - `mock`: Zero-weight mock pipeline for host/integration testing without quantized weights.
-//! - `voxcpm15`: VoxCPM 1.5 / VoxCPM2 end-to-end streaming neural TTS pipeline.
 
 pub mod audio_boundary;
 pub mod factory;
@@ -10,7 +11,9 @@ pub mod ref_audio;
 pub mod style;
 pub mod text_frontend;
 pub mod voice_store;
-pub mod voxcpm15;
+
+/// Fixed public self-check phrase shared by model diagnostics (never accepts user text).
+pub const PUBLIC_SELF_CHECK_TEXT: &str = "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。";
 
 use std::path::Path;
 use std::sync::Arc;

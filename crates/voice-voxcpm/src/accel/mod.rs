@@ -84,11 +84,11 @@ pub(super) fn validate_patch_solve_io(
             input.batch_size
         )));
     }
-    if input.steps == 0 || input.steps > crate::voxcpm15::MAX_DIFFUSION_STEPS {
+    if input.steps == 0 || input.steps > crate::MAX_DIFFUSION_STEPS {
         return Err(TtsError::InvalidArgument(format!(
             "LocDiT steps={} must be in 1..={}",
             input.steps,
-            crate::voxcpm15::MAX_DIFFUSION_STEPS
+            crate::MAX_DIFFUSION_STEPS
         )));
     }
     if input.patch_size == 0 || input.feat_dim == 0 {
