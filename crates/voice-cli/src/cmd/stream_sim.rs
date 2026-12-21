@@ -6,20 +6,17 @@ use std::time::Instant;
 use voice_contract::{
     CancelToken, ModelSource, SynthesisRequest, ThermalLevel, AUDIO_BYTES_PER_SAMPLE,
 };
-use voice_hal::DeviceProfile;
-use voice_models::VoicePipeline;
+use voice_engine::OutputMode;
 use voice_runtime::accel::{AccelPolicy, PerfHint};
 use voice_runtime::buffering::{Buffering, FixedBudget};
-use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::ModelLoadConfig;
-use voice_voxcpm::VoxCpm15Pipeline;
 
 use super::STRESS_NOVEL_PARAGRAPHS;
 use crate::sys_metrics::read_vm_rss_mb;
 use crate::wav::write_wav_pcm16_mono;
 use crate::{
-    parse_accel_offload_config, parse_optional_usize_flag, parse_string_flag, parse_usize_flag,
-    parse_vocoder_precision_flag, reject_prosody_lm_for_tts_cli,
+    has_flag, parse_accel_offload_config, parse_optional_usize_flag, parse_string_flag,
+    parse_usize_flag, parse_vocoder_precision_flag,
 };
 
 /// Real-time Android `AudioTrack` streaming continuity simulator exercising the EXACT production
@@ -54,32 +51,18 @@ pub(crate) fn run_stream_sim(args: &[String]) {
     };
 
     let t_init = Instant::now();
-    let profile = DeviceProfile::probe();
-    let container = std::sync::Arc::new(
-        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open qtts"),
-    );
-    reject_prosody_lm_for_tts_cli(&container, "stream-sim");
+    let source = ModelSource::FilePath(qtts_path.clone());
     let cache_path = Path::new(&repack_dir);
-    let pipeline: Box<dyn VoicePipeline> = match container.arch() {
-        ModelArch::VoxCpm15 => {
-            let vox =
-                VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
-                    .expect("init VoxCpm15Pipeline");
-            Box::new(if args.iter().any(|arg| arg == "--native-rate") {
-                vox.with_native_output()
-            } else {
-                vox
-            })
-        }
-        ModelArch::ProsodyLm => {
-            eprintln!("QTTS model is a prosody_lm director model, not a TTS engine");
-            std::process::exit(2);
-        }
-        ModelArch::Unknown(other) => {
-            eprintln!("Unsupported .qtts arch: {other}");
-            std::process::exit(2);
-        }
+    let output_mode = if has_flag(args, "--native-rate") {
+        OutputMode::Native
+    } else {
+        OutputMode::Contract
     };
+    let pipeline = voice_engine::open_tts_pipeline(&source, cache_path, output_mode, load_cfg)
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
     let voices = pipeline.list_voices();
     let voice_id = voice_arg.unwrap_or_else(|| {

@@ -2,10 +2,9 @@
 //! Implementations must complete device work before returning owned mono PCM.
 //! No borrowed input or CPU pool may be retained after a call.
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::ClusterThreadPool;
-
-use crate::profile::{Stage, StageTimer};
 
 /// Stateful streaming decoder boundary (e.g. flattened time-major latent vectors).
 /// Reset clears all causal history at a sentence boundary.
@@ -29,7 +28,12 @@ pub type DecoderFactory<I> =
 pub struct DecoderSession<'a, I: ?Sized> {
     inner: Box<dyn StreamingDecoder<I> + 'a>,
     samples_per_frame: usize,
-    timer: StageTimer,
+    stage: &'static str,
+    backend: &'static str,
+    profile_enabled: bool,
+    calls: u64,
+    total: Duration,
+    max: Duration,
 }
 
 impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
@@ -37,17 +41,22 @@ impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
         factory: Option<&DecoderFactory<I>>,
         cpu: impl FnOnce() -> Box<dyn StreamingDecoder<I> + 'a>,
         samples_per_frame: usize,
-        stage: Stage,
+        stage: &'static str,
     ) -> Result<Self, TtsError> {
         let inner: Box<dyn StreamingDecoder<I> + 'a> = match factory {
             Some(create) => create()?,
             None => cpu(),
         };
-        let timer = StageTimer::new(stage, inner.backend());
+        let backend = inner.backend();
         Ok(Self {
             inner,
             samples_per_frame,
-            timer,
+            stage,
+            backend,
+            profile_enabled: crate::diagnostics::enabled(),
+            calls: 0,
+            total: Duration::ZERO,
+            max: Duration::ZERO,
         })
     }
 
@@ -68,9 +77,17 @@ impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
         let expected = frames
             .checked_mul(self.samples_per_frame)
             .ok_or_else(|| TtsError::InvalidArgument("decoder sample count overflow".into()))?;
-        let pcm = self
-            .timer
-            .measure(|| self.inner.decode(input, pool, cancel))?;
+        let pcm = if self.profile_enabled {
+            let start = Instant::now();
+            let result = self.inner.decode(input, pool, cancel);
+            let elapsed = start.elapsed();
+            self.calls += 1;
+            self.total += elapsed;
+            self.max = self.max.max(elapsed);
+            result?
+        } else {
+            self.inner.decode(input, pool, cancel)?
+        };
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -80,6 +97,18 @@ impl<'a, I: ?Sized + 'static> DecoderSession<'a, I> {
             ));
         }
         Ok(pcm)
+    }
+}
+
+impl<I: ?Sized> Drop for DecoderSession<'_, I> {
+    fn drop(&mut self) {
+        crate::diagnostics::log_stage(
+            self.stage,
+            self.backend,
+            self.calls,
+            self.total,
+            self.max,
+        );
     }
 }
 
@@ -250,7 +279,7 @@ mod tests {
                 Some(&factory),
                 || panic!("unexpected CPU bind"),
                 1,
-                Stage::AudioVae,
+                "decoder_test",
             )
             .unwrap()
         };

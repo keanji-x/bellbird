@@ -12,8 +12,8 @@ use voice_contract::{
 use voice_models::text_frontend::ChunkBudget;
 use voice_models::voice_store::{is_valid_custom_voice_id, AnchorOrigin, StoredVoiceMeta};
 use voice_models::{
-    BatchSynthesisPipeline, PcmStream, PipelineDiagnostics, StyleControlPipeline, VoiceAnchorStore,
-    VoicePipeline, PUBLIC_SELF_CHECK_TEXT,
+    BatchSynthesisPipeline, PcmStream, PipelineDiagnostics, PipelineExecutionInfo,
+    StyleControlPipeline, VoiceAnchorStore, VoicePipeline, PUBLIC_SELF_CHECK_TEXT,
 };
 use voice_runtime::accel::AccelPolicy;
 use voice_runtime::package::{ModelArch, QttsContainer};
@@ -291,6 +291,16 @@ impl PipelineDiagnostics for VoxCpm15Pipeline {
             .borrow_dependent()
             .execution_profile()
             .offloads_loc_dit()
+    }
+
+    fn execution_info(&self) -> Option<PipelineExecutionInfo> {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let resident = guard.as_ref()?;
+        let eng = resident.borrow_dependent();
+        Some(PipelineExecutionInfo {
+            execution_profile: eng.execution_profile().to_string(),
+            loc_dit_backend: eng.loc_dit_backend_name().to_string(),
+        })
     }
 
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {

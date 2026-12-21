@@ -265,9 +265,6 @@ pub struct WorkerPcmStream {
     worker: Option<JoinHandle<()>>,
 }
 
-/// Alias for [`WorkerPcmStream`].
-pub type BackgroundPcmStream = WorkerPcmStream;
-
 impl Drop for WorkerPcmStream {
     fn drop(&mut self) {
         // Cancel AND disconnect the receiver BEFORE joining the worker thread so a full

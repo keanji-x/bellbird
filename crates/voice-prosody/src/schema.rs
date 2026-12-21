@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use voice_contract::{ProsodyModelSummary, TtsError};
 use voice_hal::quant::QuantDType;
+use voice_models::style::sanitize_control_prompt;
 use voice_runtime::package::{ModelArch, QttsMetadata, QttsTensorEntry};
-use voice_runtime::sanitize_control_prompt;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 pub const MAX_PROSODY_LABELS: usize = 16;

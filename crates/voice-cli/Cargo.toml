@@ -10,7 +10,7 @@ voice-dsp = { path = "../voice-dsp" }
 voice-hal = { path = "../voice-hal", features = ["device-probe"] }
 voice-models = { path = "../voice-models" }
 voice-runtime = { path = "../voice-runtime" }
-voice-service = { path = "../voice-service" }
+voice-service = { path = "../voice-service", default-features = false, features = ["kleidiai-backend"] }
 voice-voxcpm = { path = "../voice-voxcpm" }
 serde_json = "1"
 

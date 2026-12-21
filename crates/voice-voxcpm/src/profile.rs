@@ -12,7 +12,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Frontend => "frontend",
             Self::AudioVae => "audiovae",
@@ -40,7 +40,7 @@ impl StageTimer {
         Self {
             stage,
             backend,
-            enabled: crate::diagnostics::enabled(),
+            enabled: voice_runtime::diagnostics::enabled(),
             calls: 0,
             total: Duration::ZERO,
             max: Duration::ZERO,
@@ -63,30 +63,12 @@ impl StageTimer {
 
 impl Drop for StageTimer {
     fn drop(&mut self) {
-        if self.calls == 0 {
-            return;
-        }
-        // Only allow a short machine label, never arbitrary plugin-supplied log content.
-        let name = self.backend;
-        let label = if !name.is_empty()
-            && name.len() <= 32
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            name
-        } else {
-            "custom"
-        };
-        crate::diagnostics::log(|| {
-            format!(
-                "stage={} backend={} calls={} total_us={} max_us={}",
-                self.stage.key(),
-                label,
-                self.calls,
-                self.total.as_micros(),
-                self.max.as_micros()
-            )
-        });
+        voice_runtime::diagnostics::log_stage(
+            self.stage.key(),
+            self.backend,
+            self.calls,
+            self.total,
+            self.max,
+        );
     }
 }

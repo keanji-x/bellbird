@@ -17,8 +17,7 @@ use voice_contract::{
     TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
-#[cfg(any(feature = "mock-backend", feature = "voxcpm", feature = "ming"))]
-use voice_models::factory::TtsRegistration;
+pub use voice_models::factory::{OutputMode, TtsRegistration};
 #[cfg(feature = "mock-backend")]
 use voice_models::mock::MockModelFactory;
 #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
@@ -26,10 +25,9 @@ use voice_models::mock::MockModelFactory;
 use voice_models::mock::MockPipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
-use voice_models::factory::OutputMode;
 use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
 #[cfg(any(feature = "voxcpm", feature = "ming"))]
-use voice_runtime::package::QttsContainer;
+use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 #[cfg(any(feature = "voxcpm", feature = "ming"))]
 use voice_runtime::ModelLoadRequest;
@@ -91,8 +89,13 @@ static INIT_MUTEX: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static TEST_GLOBAL_SERVICE_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(any(feature = "voxcpm", feature = "ming"))]
-fn service_tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
+/// Single source of truth for primary TTS model registrations enabled by Cargo features.
+///
+/// Shared by both the App/FFI singleton ([`init_engine`] / [`runtime`]) and `voice-cli`
+/// ([`open_tts_pipeline`]). Adding a new TTS model crate here lights up every host at once.
+pub fn tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
+    #[cfg(not(any(feature = "voxcpm", feature = "ming")))]
+    let _ = output;
     vec![
         #[cfg(feature = "ming")]
         TtsRegistration::new(voice_ming::MingFactory(output)),
@@ -101,7 +104,89 @@ fn service_tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
             OutputMode::Contract => voice_voxcpm::VoxCpmModelFactory::contract(),
             OutputMode::Native => voice_voxcpm::VoxCpmModelFactory::native(),
         }),
+        #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+        TtsRegistration::new(MockModelFactory),
     ]
+}
+
+fn load_tts_with_runtime<R, F>(
+    rt: &EngineRuntime,
+    source: &ModelSource,
+    cache_dir: &Path,
+    output: OutputMode,
+    config: ModelLoadConfig,
+    prepare: F,
+) -> Result<(ProtectedHandle, R), TtsError>
+where
+    F: FnOnce(Arc<dyn VoicePipeline>) -> Result<R, TtsError>,
+{
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+    {
+        let _ = output;
+        let entry = TtsRegistration::new(MockModelFactory);
+        rt.load_with_arch_protected_then("mock", source, cache_dir, config, |model| {
+            prepare(entry.pipeline(model)?)
+        })
+    }
+
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
+    {
+        let container = Arc::new(QttsContainer::open(source)?);
+        let arch = container.arch_str();
+        if ModelArch::from_arch_str(arch) == ModelArch::ProsodyLm {
+            return Err(TtsError::InvalidModel(
+                "QTTS model is a prosody_lm director model, not a TTS engine".into(),
+            ));
+        }
+        let entry = tts_registrations(output)
+            .into_iter()
+            .find(|e| e.factory().supports_arch(arch))
+            .ok_or_else(|| {
+                TtsError::InvalidModel(format!("unsupported primary TTS model_arch: {arch}"))
+            })?;
+        let req = ModelLoadRequest {
+            source,
+            package: Some(container),
+            cache_dir,
+            device: rt.device_profile(),
+            thermal: rt.thermal().clone(),
+            config,
+        };
+        rt.load_with_factory_protected_then(entry.factory(), &req, |model| {
+            prepare(entry.pipeline(model)?)
+        })
+    }
+
+    #[cfg(all(not(feature = "mock-backend"), not(feature = "voxcpm"), not(feature = "ming")))]
+    {
+        let _ = (rt, source, cache_dir, output, config, prepare);
+        Err(TtsError::InvalidModel(
+            "no compute backend feature enabled".into(),
+        ))
+    }
+}
+
+fn register_tts_factories(rt: &EngineRuntime, output: OutputMode) {
+    for entry in tts_registrations(output) {
+        rt.register_factory(Arc::clone(entry.factory()));
+    }
+    #[cfg(all(feature = "mock-backend", any(feature = "voxcpm", feature = "ming")))]
+    rt.register_factory(Arc::new(MockModelFactory));
+}
+
+/// Open a primary TTS pipeline using the exact same [`EngineRuntime`] and
+/// [`tts_registrations`] table as [`init_engine`], without mutating global singleton state.
+pub fn open_tts_pipeline(
+    source: &ModelSource,
+    cache_dir: &Path,
+    output: OutputMode,
+    config: ModelLoadConfig,
+) -> Result<Arc<dyn VoicePipeline>, TtsError> {
+    let rt = EngineRuntime::new(DeviceProfile::probe());
+    register_tts_factories(&rt, output);
+    let (_protected, pipeline) =
+        load_tts_with_runtime(&rt, source, cache_dir, output, config, Ok)?;
+    Ok(pipeline)
 }
 
 /// Return the process-wide multi-model [`EngineRuntime`].
@@ -113,12 +198,7 @@ fn service_tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
 pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
-        #[cfg(any(feature = "voxcpm", feature = "ming"))]
-        for entry in service_tts_registrations(OutputMode::Contract) {
-            rt.register_factory(Arc::clone(entry.factory()));
-        }
-        #[cfg(feature = "mock-backend")]
-        rt.register_factory(Arc::new(MockModelFactory));
+        register_tts_factories(&rt, OutputMode::Contract);
         rt
     })
 }
@@ -262,54 +342,14 @@ fn init_with_output(
         Ok::<_, TtsError>((pipeline, apply_guard))
     };
 
-    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
-    let (protected, (pipeline, apply_guard)) = {
-        let cache_path = Path::new(&cache_dir);
-        rt.load_with_arch_protected_then(
-            "mock",
-            &source,
-            cache_path,
-            ModelLoadConfig::default(),
-            |model| {
-                prepare_and_lock_voices_dir(TtsRegistration::new(MockModelFactory).pipeline(model)?)
-            },
-        )?
-    };
-
-    #[cfg(any(feature = "voxcpm", feature = "ming"))]
-    let (protected, (pipeline, apply_guard)) = {
-        let cache_path = Path::new(&cache_dir);
-        let container = Arc::new(QttsContainer::open(&source)?);
-        let arch = container.arch_str();
-        let entry = service_tts_registrations(output)
-            .into_iter()
-            .find(|e| e.factory().supports_arch(arch))
-            .ok_or_else(|| {
-                TtsError::InvalidModel(format!("unsupported primary TTS model_arch: {arch}"))
-            })?;
-        let req = ModelLoadRequest {
-            source: &source,
-            package: Some(container),
-            cache_dir: cache_path,
-            device: rt.device_profile(),
-            thermal: thermal.clone(),
-            config: ModelLoadConfig::default(),
-        };
-        rt.load_with_factory_protected_then(entry.factory(), &req, |model| {
-            prepare_and_lock_voices_dir(entry.pipeline(model)?)
-        })?
-    };
-
-    #[cfg(all(not(feature = "mock-backend"), not(feature = "voxcpm"), not(feature = "ming")))]
-    let (protected, (pipeline, apply_guard)): (
-        ProtectedHandle,
-        (Arc<dyn VoicePipeline>, std::sync::MutexGuard<'static, ()>),
-    ) = {
-        let _ = (source, cache_dir, prepare_and_lock_voices_dir);
-        return Err(TtsError::InvalidModel(
-            "no compute backend feature enabled".into(),
-        ));
-    };
+    let (protected, (pipeline, apply_guard)) = load_tts_with_runtime(
+        rt,
+        &source,
+        Path::new(&cache_dir),
+        output,
+        ModelLoadConfig::default(),
+        prepare_and_lock_voices_dir,
+    )?;
 
     {
         let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
@@ -932,7 +972,7 @@ mod tests {
     #[test]
     fn service_tts_registrations_cover_enabled_backends() {
         for mode in [OutputMode::Contract, OutputMode::Native] {
-            let regs = service_tts_registrations(mode);
+            let regs = tts_registrations(mode);
             for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock", "prosody_lm"] {
                 let expected = match arch {
                     "ming_dense" => usize::from(cfg!(feature = "ming")),
@@ -946,6 +986,37 @@ mod tests {
                 assert_eq!(count, expected, "arch={arch}");
             }
         }
+    }
+
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
+    #[test]
+    fn open_tts_pipeline_loads_mock_without_touching_global_slot() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pipeline = open_tts_pipeline(
+            &ModelSource::FilePath("mock.qtts".into()),
+            Path::new("/tmp/voice_cache_test"),
+            OutputMode::Contract,
+            ModelLoadConfig::default(),
+        )
+        .expect("mock open_tts_pipeline must succeed");
+        assert!(!pipeline.list_voices().is_empty());
+    }
+
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
+    #[test]
+    fn open_tts_pipeline_rejects_missing_container_without_touching_global_slot() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let err = open_tts_pipeline(
+            &ModelSource::FilePath("/tmp/definitely_missing_unified_model.qtts".into()),
+            Path::new("/tmp/voice_cache_test"),
+            OutputMode::Contract,
+            ModelLoadConfig::default(),
+        );
+        assert!(matches!(err, Err(TtsError::InvalidModel(_))));
     }
 
     #[cfg(any(feature = "voxcpm", feature = "ming"))]

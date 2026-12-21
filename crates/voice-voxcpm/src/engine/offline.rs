@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_runtime::INTER_SENTENCE_PAUSE_MS;
+use voice_models::INTER_SENTENCE_PAUSE_MS;
 
 use crate::VOCODER_JOB_QUEUE_CAPACITY;
 
