@@ -12,6 +12,7 @@ pub mod adpf;
 pub mod arena;
 pub mod dsp;
 pub mod kleidiai;
+pub mod neon_attn;
 pub mod ops;
 pub mod plugin_abi;
 #[cfg(feature = "device-probe")]

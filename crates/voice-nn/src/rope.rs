@@ -74,17 +74,8 @@ impl LongRopeTable {
     pub fn apply_inplace(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
         let half = self.head_dim / 2;
         debug_assert!(pos < self.max_seq);
-        debug_assert_eq!(vec.len(), num_heads * self.head_dim);
         let c = &self.cos[pos * half..(pos + 1) * half];
         let s = &self.sin[pos * half..(pos + 1) * half];
-        for h in 0..num_heads {
-            let head = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
-            for i in 0..half {
-                let x0 = head[i];
-                let x1 = head[i + half];
-                head[i] = x0 * c[i] - x1 * s[i];
-                head[i + half] = x1 * c[i] + x0 * s[i];
-            }
-        }
+        voice_hal::ops::apply_rope_inplace(vec, num_heads, self.head_dim, c, s);
     }
 }

@@ -24,6 +24,140 @@ pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 pub const QTTS_VERSION: u32 = 1;
 pub const QTTS_HEADER_LEN: usize = 128;
 const MAX_TENSORS: usize = 65_536;
+const MAX_META_BYTES: u64 = 1024 * 1024; // 1 MiB metadata JSON cap
+const MAX_VOCAB_BYTES: u64 = 24 * 1024 * 1024; // 24 MiB vocab section cap
+const MAX_PREFIX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TENSOR_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct HeaderSection {
+    offset: u64,
+    len: u64,
+}
+
+impl HeaderSection {
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    fn as_range(self) -> Result<Range<usize>, TtsError> {
+        let start = checked_size(self.offset)?;
+        let len = checked_size(self.len)?;
+        let end = start.checked_add(len).ok_or_else(size_error)?;
+        Ok(start..end)
+    }
+}
+
+struct ParsedQttsHeader {
+    version: u32,
+    flags: u32,
+    model_fingerprint: [u8; 16],
+    metadata: HeaderSection,
+    vocab: HeaderSection,
+    prefix_kv: HeaderSection,
+    tensor_index: HeaderSection,
+    tensor_count: usize,
+    payload_start: u64,
+}
+
+impl ParsedQttsHeader {
+    fn parse_header_bytes(header: &[u8; QTTS_HEADER_LEN], file_len: u64) -> Result<Self, TtsError> {
+        if file_len < QTTS_HEADER_LEN as u64 {
+            return Err(TtsError::InvalidModel(
+                "file smaller than 128B QTTS header".into(),
+            ));
+        }
+        if &header[0..8] != QTTS_MAGIC {
+            return Err(TtsError::InvalidModel(
+                "invalid QTTS magic (expected QTTS0001)".into(),
+            ));
+        }
+        let version = read_u32_le(header, 8);
+        if version != QTTS_VERSION {
+            return Err(TtsError::InvalidModel(format!(
+                "unsupported QTTS version {version} (expected {QTTS_VERSION})"
+            )));
+        }
+        let flags = read_u32_le(header, 12);
+        let mut model_fingerprint = [0u8; 16];
+        model_fingerprint.copy_from_slice(&header[16..32]);
+
+        let expected_crc = read_u32_le(header, 100);
+        let actual_crc = crc32_ieee(&header[0..100]);
+        if actual_crc != expected_crc {
+            return Err(TtsError::InvalidModel(format!(
+                "QTTS header CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            )));
+        }
+
+        // All four index sections precede the aligned payload area. Empty optional
+        // sections must carry offset 0. Monotonic `off >= end` guarantees pairwise non-overlap.
+        let mut end = QTTS_HEADER_LEN as u64;
+        let mut parse_sec = |off_field: usize, max_len: u64, label: &str| -> Result<HeaderSection, TtsError> {
+            let offset = read_u64_le(header, off_field);
+            let len = read_u64_le(header, off_field + 8);
+            if len == 0 {
+                return if offset == 0 {
+                    Ok(HeaderSection { offset: 0, len: 0 })
+                } else {
+                    Err(TtsError::InvalidModel(format!(
+                        "non-zero offset for empty {label}"
+                    )))
+                };
+            }
+            let sec_end = offset.checked_add(len).ok_or_else(size_error)?;
+            if offset < end || !offset.is_multiple_of(64) || sec_end > file_len || len > max_len {
+                return Err(TtsError::InvalidModel(format!(
+                    "invalid, unaligned, or oversized {label} section (off={offset}, len={len}, max={max_len})"
+                )));
+            }
+            end = sec_end;
+            Ok(HeaderSection { offset, len })
+        };
+
+        let metadata = parse_sec(32, MAX_META_BYTES, "metadata")?;
+        let vocab = parse_sec(48, MAX_VOCAB_BYTES, "vocab")?;
+        let prefix_kv = parse_sec(64, MAX_PREFIX_INDEX_BYTES, "prefix_kv")?;
+        let tensor_index = parse_sec(80, MAX_TENSOR_INDEX_BYTES, "tensor_index")?;
+
+        // Defensive pairwise non-overlap check across non-empty sections.
+        let non_empty: Vec<HeaderSection> = [metadata, vocab, prefix_kv, tensor_index]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        for pair in non_empty.windows(2) {
+            if pair[0].offset.saturating_add(pair[0].len) > pair[1].offset {
+                return Err(TtsError::InvalidModel(
+                    "overlapping QTTS header sections".into(),
+                ));
+            }
+        }
+
+        let tensor_count = checked_size(read_u32_le(header, 96).into())?;
+        // Every index record requires a u32 name length and 56 fixed bytes.
+        if metadata.is_empty()
+            || tensor_count > MAX_TENSORS
+            || (tensor_count as u64) > tensor_index.len / 60
+        {
+            return Err(TtsError::InvalidModel(format!(
+                "invalid metadata or tensor_count {tensor_count}"
+            )));
+        }
+
+        Ok(Self {
+            version,
+            flags,
+            model_fingerprint,
+            metadata,
+            vocab,
+            prefix_kv,
+            tensor_index,
+            tensor_count,
+            payload_start: end,
+        })
+    }
+}
 
 pub const QTTS_FLAG_ENCODER_STRIPPED: u32 = 1 << 0;
 pub const QTTS_FLAG_VOCAB_PRUNED: u32 = 1 << 1;
@@ -290,55 +424,20 @@ impl WeightPackage {
     }
 
     fn from_mmap(mmap: Mmap) -> Result<Self, TtsError> {
-        if mmap.len() < QTTS_HEADER_LEN {
-            return Err(TtsError::InvalidModel(
-                "file smaller than 128B QTTS header".into(),
-            ));
-        }
-        if &mmap[0..8] != QTTS_MAGIC {
-            return Err(TtsError::InvalidModel(
-                "invalid QTTS magic (expected QTTS0001)".into(),
-            ));
-        }
-        let version = read_u32_le(&mmap, 8);
-        if version != QTTS_VERSION {
-            return Err(TtsError::InvalidModel(format!(
-                "unsupported QTTS version {version} (expected {QTTS_VERSION})"
-            )));
-        }
-        let flags = read_u32_le(&mmap, 12);
-        let mut model_fingerprint = [0u8; 16];
-        model_fingerprint.copy_from_slice(&mmap[16..32]);
-
-        let expected_crc = read_u32_le(&mmap, 100);
-        let actual_crc = crc32_ieee(&mmap[0..100]);
-        if actual_crc != expected_crc {
-            return Err(TtsError::InvalidModel(format!(
-                "QTTS header CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
-            )));
-        }
-
-        // All four index sections precede the aligned payload area. Empty optional
-        // sections have zero offsets in existing v1 containers.
-        let mut end = QTTS_HEADER_LEN;
-        let mut section = |field, label| {
-            let range = read_region(&mmap, &mmap, field, end, label)?;
-            if !range.is_empty() {
-                end = range.end;
-            }
-            Ok::<_, TtsError>(range)
-        };
-        let meta = section(32, "metadata")?;
-        let vocab_range = section(48, "vocab")?;
-        let prefix = section(64, "prefix_kv")?;
-        let index = section(80, "tensor_index")?;
-        let tensor_count = checked_size(read_u32_le(&mmap, 96).into())?;
-        // Every index record requires a u32 name length and 56 fixed bytes.
-        if tensor_count > MAX_TENSORS || tensor_count > index.len() / 60 {
-            return Err(TtsError::InvalidModel(format!(
-                "invalid tensor_count {tensor_count}"
-            )));
-        }
+        let hdr: &[u8; QTTS_HEADER_LEN] = mmap
+            .get(..QTTS_HEADER_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| TtsError::InvalidModel("file smaller than 128B QTTS header".into()))?;
+        let parsed = ParsedQttsHeader::parse_header_bytes(hdr, mmap.len() as u64)?;
+        let version = parsed.version;
+        let flags = parsed.flags;
+        let model_fingerprint = parsed.model_fingerprint;
+        let end = checked_size(parsed.payload_start)?;
+        let meta = parsed.metadata.as_range()?;
+        let vocab_range = parsed.vocab.as_range()?;
+        let prefix = parsed.prefix_kv.as_range()?;
+        let index = parsed.tensor_index.as_range()?;
+        let tensor_count = parsed.tensor_count;
 
         let metadata: QttsMetadata = serde_json::from_slice(&mmap[meta])
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
@@ -772,7 +871,6 @@ impl WeightPackage {
     /// bounded `File` IO without `mmap`-ing model weights). Suitable for Settings UI discovery.
     pub fn inspect_metadata_from_path(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_META_BYTES: u64 = 1024 * 1024;
         let mut file = File::open(path)
             .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
         let file_meta = file
@@ -788,36 +886,15 @@ impl WeightPackage {
         let mut hdr = [0u8; QTTS_HEADER_LEN];
         file.read_exact(&mut hdr)
             .map_err(|e| TtsError::InvalidModel(format!("failed to read QTTS header: {e}")))?;
-        if &hdr[0..8] != QTTS_MAGIC {
-            return Err(TtsError::InvalidModel("invalid QTTS magic".into()));
-        }
-        let version = read_u32_le(&hdr, 8);
-        if version != QTTS_VERSION {
-            return Err(TtsError::InvalidModel(format!("unsupported QTTS version {version}")));
-        }
-        let expected_crc = read_u32_le(&hdr, 100);
-        let actual_crc = crc32_ieee(&hdr[0..100]);
-        if actual_crc != expected_crc {
-            return Err(TtsError::InvalidModel(format!(
-                "QTTS header CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
-            )));
-        }
-        let mut fp = [0u8; 16];
-        fp.copy_from_slice(&hdr[16..32]);
-        let meta_off = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
-        let meta_len = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
-        let meta_end = meta_off.checked_add(meta_len).ok_or_else(size_error)?;
-        if meta_off < QTTS_HEADER_LEN as u64 || meta_len == 0 || meta_len > MAX_META_BYTES || meta_end > file_size {
-            return Err(TtsError::InvalidModel("invalid QTTS metadata section bounds".into()));
-        }
-        file.seek(SeekFrom::Start(meta_off))
+        let parsed = ParsedQttsHeader::parse_header_bytes(&hdr, file_size)?;
+        file.seek(SeekFrom::Start(parsed.metadata.offset))
             .map_err(|e| TtsError::InvalidModel(format!("seek metadata failed: {e}")))?;
-        let mut meta_bytes = vec![0u8; meta_len as usize];
+        let mut meta_bytes = vec![0u8; parsed.metadata.len as usize];
         file.read_exact(&mut meta_bytes)
             .map_err(|e| TtsError::InvalidModel(format!("read metadata failed: {e}")))?;
         let metadata: QttsMetadata = serde_json::from_slice(&meta_bytes)
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
-        Ok((metadata, file_size, fp))
+        Ok((metadata, file_size, parsed.model_fingerprint))
     }
 
     /// Streaming verification of the QTTS v1 canonical 128-bit SHA-256 fingerprint using bounded
@@ -836,10 +913,6 @@ impl WeightPackage {
         path: &Path,
     ) -> Result<QttsVerifiedIndex, TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_META_BYTES: u64 = 1024 * 1024; // 1 MiB metadata JSON cap
-        const MAX_VOCAB_BYTES: u64 = 24 * 1024 * 1024; // 24 MiB vocab section cap
-        const MAX_PREFIX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-        const MAX_TENSOR_INDEX_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_TOKENIZER_JSON_BYTES: usize = 20 * 1024 * 1024;
         const CHUNK: usize = 256 * 1024;
 
@@ -858,50 +931,14 @@ impl WeightPackage {
         let mut hdr = [0u8; QTTS_HEADER_LEN];
         file.read_exact(&mut hdr)
             .map_err(|e| TtsError::InvalidModel(format!("read header failed: {e}")))?;
-        if &hdr[0..8] != QTTS_MAGIC {
-            return Err(TtsError::InvalidModel("invalid QTTS magic".into()));
-        }
-        let version = read_u32_le(&hdr, 8);
-        if version != QTTS_VERSION {
-            return Err(TtsError::InvalidModel(format!("unsupported QTTS version {version}")));
-        }
-        let expected_crc = read_u32_le(&hdr, 100);
-        let actual_crc = crc32_ieee(&hdr[0..100]);
-        if actual_crc != expected_crc {
-            return Err(TtsError::InvalidModel("QTTS header CRC32 mismatch".into()));
-        }
-        let mut expected_fp = [0u8; 16];
-        expected_fp.copy_from_slice(&hdr[16..32]);
-
-        let read_u64 = |off: usize| u64::from_le_bytes(hdr[off..off + 8].try_into().unwrap());
-        let mut end = QTTS_HEADER_LEN as u64;
-        let mut check_sec = |off_field: usize, max_len: u64, label: &str| -> Result<(u64, u64), TtsError> {
-            let off = read_u64(off_field);
-            let len = read_u64(off_field + 8);
-            if len == 0 {
-                return if off == 0 {
-                    Ok((0, 0))
-                } else {
-                    Err(TtsError::InvalidModel(format!("non-zero offset for empty {label}")))
-                };
-            }
-            let sec_end = off.checked_add(len).ok_or_else(size_error)?;
-            if off < end || off % 64 != 0 || sec_end > file_size || len > max_len {
-                return Err(TtsError::InvalidModel(format!(
-                    "invalid, unaligned, or oversized {label} section (off={off}, len={len}, max={max_len})"
-                )));
-            }
-            end = sec_end;
-            Ok((off, len))
-        };
-        let (meta_off, meta_len) = check_sec(32, MAX_META_BYTES, "metadata")?;
-        let (vocab_off, vocab_len) = check_sec(48, MAX_VOCAB_BYTES, "vocab")?;
-        let (prefix_off, prefix_len) = check_sec(64, MAX_PREFIX_INDEX_BYTES, "prefix_kv")?;
-        let (index_off, index_len) = check_sec(80, MAX_TENSOR_INDEX_BYTES, "tensor_index")?;
-        let tensor_count = checked_size(read_u32_le(&hdr, 96).into())?;
-        if meta_len == 0 || tensor_count > MAX_TENSORS || (tensor_count as u64) > index_len / 60 {
-            return Err(TtsError::InvalidModel("invalid metadata or tensor_count".into()));
-        }
+        let parsed = ParsedQttsHeader::parse_header_bytes(&hdr, file_size)?;
+        let expected_fp = parsed.model_fingerprint;
+        let end = parsed.payload_start;
+        let (meta_off, meta_len) = (parsed.metadata.offset, parsed.metadata.len);
+        let (vocab_off, vocab_len) = (parsed.vocab.offset, parsed.vocab.len);
+        let (prefix_off, prefix_len) = (parsed.prefix_kv.offset, parsed.prefix_kv.len);
+        let (index_off, index_len) = (parsed.tensor_index.offset, parsed.tensor_index.len);
+        let tensor_count = parsed.tensor_count;
 
         let mut sha = Sha256::new();
         let mut buf = vec![0u8; CHUNK];
