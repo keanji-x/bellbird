@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 16) in;
+layout(set = 0, binding = 0) readonly buffer UpBuf   { float16_t up[]; };
+layout(set = 0, binding = 1) readonly buffer ScBuf   { float16_t sc[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float16_t outb[]; };
+layout(push_constant) uniform PC {
+    int H_up, W_up, C_up;
+    int H_sc, W_sc;
+    int H_out, W_out, C_out;
+    int ST, SF;
+} pc;
+void main() {
+    int c  = int(gl_GlobalInvocationID.x);
+    int ht = int(gl_GlobalInvocationID.y);
+    int wf = int(gl_GlobalInvocationID.z);
+    if (c >= pc.C_out || ht >= pc.H_out || wf >= pc.W_out) return;
+    int hw = ht * pc.W_out + wf;
+    float v_up;
+    if (pc.SF > 1) {
+        int ht_pad = ht + (pc.ST >> 1);
+        int wf_pad = wf + (pc.SF >> 1);
+        int in_h = ht_pad / pc.ST;
+        int ph_t = ht_pad - in_h * pc.ST;
+        int in_w = wf_pad / pc.SF;
+        int ph_f = wf_pad - in_w * pc.SF;
+        int up_c = (c * pc.ST + ph_t) * pc.SF + ph_f;
+        v_up = float(up[(in_h * pc.W_up + in_w) * pc.C_up + up_c]);
+    } else {
+        v_up = float(up[(ht * pc.W_up + wf) * pc.C_up + c]);
+    }
+    int sc_h = ht / pc.ST;
+    int sc_w = wf / pc.SF;
+    float v_sc = float(sc[(sc_h * pc.W_sc + sc_w) * pc.C_out + c]);
+    outb[hw * pc.C_out + c] = float16_t(v_up + v_sc + bias[c]);
+}

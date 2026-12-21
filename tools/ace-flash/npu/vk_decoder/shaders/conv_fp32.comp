@@ -1,0 +1,89 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 8, local_size_y = 16) in;
+layout(set = 0, binding = 0) readonly buffer XBuf    { f16vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf    { f16vec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { vec4 bias[]; };
+layout(set = 0, binding = 3) readonly buffer ResBuf  { f16vec4 res[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf   { f16vec4 y[]; };
+layout(push_constant) uniform PC {
+    int W_stride, CI4;
+    int H_out, W_out, W_blocks, OC4;
+    int KH, KW, FLAGS; // bit0=has_bias, bit1=has_res
+} pc;
+
+void main() {
+    int n4 = int(gl_GlobalInvocationID.x) * 2;
+    int gy = int(gl_GlobalInvocationID.y);
+    int total_blocks = pc.H_out * pc.W_blocks;
+    if (n4 >= pc.OC4 || gy >= total_blocks) return;
+
+    int h  = gy / pc.W_blocks;
+    int w0 = (gy - h * pc.W_blocks) * 4;
+    int has_bias = pc.FLAGS & 1;
+    int has_res  = (pc.FLAGS >> 1) & 1;
+
+    vec4 b0 = (has_bias != 0) ? vec4(bias[n4 + 0]) : vec4(0.0);
+    vec4 b1 = (has_bias != 0) ? vec4(bias[n4 + 1]) : vec4(0.0);
+    vec4 c00 = b0, c01 = b1;
+    vec4 c10 = b0, c11 = b1;
+    vec4 c20 = b0, c21 = b1;
+    vec4 c30 = b0, c31 = b1;
+
+    int CI = pc.CI4 * 4;
+    int w_stride_el = pc.W_stride * pc.CI4;
+    int base_h = h * w_stride_el + w0 * pc.CI4;
+    int w_tap = n4;
+    int w_tap_step = CI * pc.OC4;
+
+    for (int kh = 0; kh < pc.KH; ++kh) {
+        int row_p = base_h + kh * w_stride_el;
+        for (int kw = 0; kw < pc.KW; ++kw) {
+            int p0 = row_p + kw * pc.CI4;
+            int p1 = p0 + pc.CI4;
+            int p2 = p1 + pc.CI4;
+            int p3 = p2 + pc.CI4;
+            int bo = w_tap;
+            for (int k4 = 0; k4 < pc.CI4; ++k4) {
+                f16vec4 x0 = x[p0 + k4];
+                f16vec4 x1 = x[p1 + k4];
+                f16vec4 x2 = x[p2 + k4];
+                f16vec4 x3 = x[p3 + k4];
+                f16vec4 u00 = w[bo + 0], u01 = w[bo + 1]; bo += pc.OC4;
+                f16vec4 u10 = w[bo + 0], u11 = w[bo + 1]; bo += pc.OC4;
+                f16vec4 u20 = w[bo + 0], u21 = w[bo + 1]; bo += pc.OC4;
+                f16vec4 u30 = w[bo + 0], u31 = w[bo + 1]; bo += pc.OC4;
+                c00 = fma(vec4(float(x0.x)), vec4(u00), c00); c01 = fma(vec4(float(x0.x)), vec4(u01), c01);
+                c00 = fma(vec4(float(x0.y)), vec4(u10), c00); c01 = fma(vec4(float(x0.y)), vec4(u11), c01);
+                c00 = fma(vec4(float(x0.z)), vec4(u20), c00); c01 = fma(vec4(float(x0.z)), vec4(u21), c01);
+                c00 = fma(vec4(float(x0.w)), vec4(u30), c00); c01 = fma(vec4(float(x0.w)), vec4(u31), c01);
+                c10 = fma(vec4(float(x1.x)), vec4(u00), c10); c11 = fma(vec4(float(x1.x)), vec4(u01), c11);
+                c10 = fma(vec4(float(x1.y)), vec4(u10), c10); c11 = fma(vec4(float(x1.y)), vec4(u11), c11);
+                c10 = fma(vec4(float(x1.z)), vec4(u20), c10); c11 = fma(vec4(float(x1.z)), vec4(u21), c11);
+                c10 = fma(vec4(float(x1.w)), vec4(u30), c10); c11 = fma(vec4(float(x1.w)), vec4(u31), c11);
+                c20 = fma(vec4(float(x2.x)), vec4(u00), c20); c21 = fma(vec4(float(x2.x)), vec4(u01), c21);
+                c20 = fma(vec4(float(x2.y)), vec4(u10), c20); c21 = fma(vec4(float(x2.y)), vec4(u11), c21);
+                c20 = fma(vec4(float(x2.z)), vec4(u20), c20); c21 = fma(vec4(float(x2.z)), vec4(u21), c21);
+                c20 = fma(vec4(float(x2.w)), vec4(u30), c20); c21 = fma(vec4(float(x2.w)), vec4(u31), c21);
+                c30 = fma(vec4(float(x3.x)), vec4(u00), c30); c31 = fma(vec4(float(x3.x)), vec4(u01), c31);
+                c30 = fma(vec4(float(x3.y)), vec4(u10), c30); c31 = fma(vec4(float(x3.y)), vec4(u11), c31);
+                c30 = fma(vec4(float(x3.z)), vec4(u20), c30); c31 = fma(vec4(float(x3.z)), vec4(u21), c31);
+                c30 = fma(vec4(float(x3.w)), vec4(u30), c30); c31 = fma(vec4(float(x3.w)), vec4(u31), c31);
+            }
+            w_tap += w_tap_step;
+        }
+    }
+
+    int y0 = (h * pc.W_out + w0) * pc.OC4 + n4;
+    if (has_res != 0) {
+        c00 += vec4(res[y0 + 0]); c01 += vec4(res[y0 + 1]);
+        if (w0 + 1 < pc.W_out) { c10 += vec4(res[y0 + pc.OC4 + 0]); c11 += vec4(res[y0 + pc.OC4 + 1]); }
+        if (w0 + 2 < pc.W_out) { c20 += vec4(res[y0 + 2*pc.OC4 + 0]); c21 += vec4(res[y0 + 2*pc.OC4 + 1]); }
+        if (w0 + 3 < pc.W_out) { c30 += vec4(res[y0 + 3*pc.OC4 + 0]); c31 += vec4(res[y0 + 3*pc.OC4 + 1]); }
+    }
+    y[y0 + 0] = f16vec4(c00); y[y0 + 1] = f16vec4(c01);
+    if (w0 + 1 < pc.W_out) { y[y0 + pc.OC4 + 0] = f16vec4(c10); y[y0 + pc.OC4 + 1] = f16vec4(c11); }
+    if (w0 + 2 < pc.W_out) { y[y0 + 2*pc.OC4 + 0] = f16vec4(c20); y[y0 + 2*pc.OC4 + 1] = f16vec4(c21); }
+    if (w0 + 3 < pc.W_out) { y[y0 + 3*pc.OC4 + 0] = f16vec4(c30); y[y0 + 3*pc.OC4 + 1] = f16vec4(c31); }
+}

@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 32, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer XBuf  { f16vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer ABuf  { float alpha[]; };
+layout(set = 0, binding = 2) readonly buffer IBBuf { float inv_beta[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { f16vec4 y[]; };
+layout(push_constant) uniform PC { int H, W, C4, W_stride; } pc;
+void main() {
+    int c4 = int(gl_GlobalInvocationID.x);
+    int hw = int(gl_GlobalInvocationID.y);
+    int H_pad = pc.H + 2;
+    if (c4 >= pc.C4 || hw >= H_pad * pc.W_stride) return;
+    int ht = hw / pc.W_stride;
+    int wf = hw - ht * pc.W_stride;
+    if (ht == 0 || ht > pc.H || wf == 0 || wf > pc.W) {
+        y[hw * pc.C4 + c4] = f16vec4(0.0hf);
+        return;
+    }
+    int ih = ht - 1;
+    int iw = wf - 1;
+    vec4 xv = vec4(x[(ih * pc.W + iw) * pc.C4 + c4]);
+    float a = alpha[iw];
+    float ib = inv_beta[iw];
+    vec4 s = sin(xv * a);
+    y[hw * pc.C4 + c4] = f16vec4(xv + s * s * ib);
+}

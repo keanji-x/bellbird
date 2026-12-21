@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(set = 0, binding = 0) readonly buffer XBuf    { f16vec4 x[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf    { f16vec4 w[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { float bias[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf   { float y[]; };
+layout(push_constant) uniform PC {
+    int H_tile, W;
+    int keep_l, keep_r;
+    int dst_row0, full_H;
+} pc;
+
+void main() {
+    int wf = int(gl_GlobalInvocationID.x);
+    int ht = pc.keep_l + int(gl_GlobalInvocationID.y);
+    if (wf >= pc.W || ht >= pc.keep_r) return;
+
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+    int w0 = 0, w1 = 49 * 32;
+    if (ht >= 3 && ht + 3 < pc.H_tile && wf >= 3 && wf + 3 < pc.W) {
+        for (int kh = 0; kh < 7; ++kh) {
+            int row_off = ((ht + kh - 3) * pc.W + (wf - 3)) * 32;
+            for (int kw = 0; kw < 7; ++kw) {
+                int xoff = row_off + kw * 32;
+                for (int k = 0; k < 32; ++k) {
+                    vec4 xv = vec4(x[xoff + k]);
+                    s0 = fma(xv, vec4(w[w0 + k]), s0);
+                    s1 = fma(xv, vec4(w[w1 + k]), s1);
+                }
+                w0 += 32; w1 += 32;
+            }
+        }
+    } else {
+        for (int kh = 0; kh < 7; ++kh) {
+            int ih = ht + kh - 3;
+            if (ih < 0 || ih >= pc.H_tile) { w0 += 7 * 32; w1 += 7 * 32; continue; }
+            int row_off = ih * pc.W * 32;
+            for (int kw = 0; kw < 7; ++kw) {
+                int iw = wf + kw - 3;
+                if (iw < 0 || iw >= pc.W) { w0 += 32; w1 += 32; continue; }
+                int xoff = row_off + iw * 32;
+                for (int k = 0; k < 32; ++k) {
+                    vec4 xv = vec4(x[xoff + k]);
+                    s0 = fma(xv, vec4(w[w0 + k]), s0);
+                    s1 = fma(xv, vec4(w[w1 + k]), s1);
+                }
+                w0 += 32; w1 += 32;
+            }
+        }
+    }
+    int plane = pc.full_H * pc.W;
+    int dst_h = pc.dst_row0 + (ht - pc.keep_l);
+    int pos = dst_h * pc.W + wf;
+    y[pos]         = bias[0] + s0.x + s0.y + s0.z + s0.w;
+    y[plane + pos] = bias[1] + s1.x + s1.y + s1.z + s1.w;
+}
