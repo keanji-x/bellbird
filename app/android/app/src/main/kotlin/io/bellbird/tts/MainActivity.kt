@@ -129,15 +129,6 @@ class MainActivity : FlutterActivity() {
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
             stopPreview = { previewPlayer.stop(emitIdle = true) },
-            emitLocalImportEvent = { payload ->
-                if (!activityDestroyed.get()) {
-                    mainHandler.post {
-                        if (!activityDestroyed.get()) {
-                            modelDownloadEventSink?.success(payload)
-                        }
-                    }
-                }
-            },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler, musicHandler)
 

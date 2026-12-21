@@ -536,6 +536,11 @@ class AppStrings {
     es: 'Importando…',
     zh: '正在导入…',
   );
+  String get modelImportCopyingLabel => _pick(
+    en: 'Reading package…',
+    es: 'Leyendo paquete…',
+    zh: '正在读取模型文件…',
+  );
   String get modelImportVerifyingLabel => _pick(
     en: 'Verifying package…',
     es: 'Verificando paquete…',
@@ -545,6 +550,11 @@ class AppStrings {
     en: 'Installing model…',
     es: 'Instalando modelo…',
     zh: '正在解压安装…',
+  );
+  String get modelImportInitializingLabel => _pick(
+    en: 'Loading engine…',
+    es: 'Cargando motor…',
+    zh: '正在装载引擎…',
   );
   String modelImportSuccessSnack(int count) => _pick(
     en: 'Imported $count model(s)',

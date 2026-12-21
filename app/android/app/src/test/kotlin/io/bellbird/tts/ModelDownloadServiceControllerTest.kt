@@ -286,4 +286,45 @@ class ModelDownloadServiceControllerTest {
             exec.shutdownNow()
         }
     }
+
+    @Test
+    fun controllerSupportsCopyingStageForLocalImport() {
+        var nowMs = 0L
+        val controller = ModelDownloadService.Controller(clockMs = { nowMs })
+
+        val token = controller.start(
+            fileName = "",
+            initialState = "copying",
+            launchForegroundService = {},
+        )
+        val initial = controller.prepareStartCommand(instanceId = 20L, "", 0, "copying")
+        assertEquals("copying", initial.state)
+        assertEquals(0, initial.progressPct)
+        assertFalse(controller.onForegroundPromoted(instanceId = 20L, initial).shouldStopImmediately)
+
+        // Advance past throttle window to emit copying progress.
+        nowMs += ModelDownloadService.UPDATE_THROTTLE_MS
+        val copyMid = controller.updateProgress(token, "", 0.45, "copying")
+        assertNotNull(copyMid)
+        assertEquals("copying", copyMid!!.state)
+        assertEquals(45, copyMid.progressPct)
+
+        // Stage change to verifying/extracting/initializing bypasses throttle immediately.
+        val verifying = controller.updateProgress(token, "", 0.0, "verifying")
+        assertNotNull(verifying)
+        assertEquals("verifying", verifying!!.state)
+
+        val extracting = controller.updateProgress(token, "", 0.72, "extracting")
+        assertNotNull(extracting)
+        assertEquals("extracting", extracting!!.state)
+        assertEquals(72, extracting.progressPct)
+
+        val initSnap = controller.updateProgress(token, "", 1.0, "initializing")
+        assertNotNull(initSnap)
+        assertEquals("initializing", initSnap!!.state)
+        assertEquals(100, initSnap.progressPct)
+
+        assertTrue(controller.stop(token))
+        assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
+    }
 }

@@ -970,9 +970,14 @@ class ModelImportProgressStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final stageLabel = stage == ModelDownloadStage.installing
-        ? s.modelImportInstallingLabel
-        : s.modelImportVerifyingLabel;
+    final stageLabel = switch (stage) {
+      ModelDownloadStage.copying => s.modelImportCopyingLabel,
+      ModelDownloadStage.verifying => s.modelImportVerifyingLabel,
+      ModelDownloadStage.extracting ||
+      ModelDownloadStage.installing => s.modelImportInstallingLabel,
+      ModelDownloadStage.initializing => s.modelImportInitializingLabel,
+      _ => s.modelImportingLabel,
+    };
     final pct = progress != null ? '${(progress! * 100).round()}%' : '';
     return Padding(
       key: const Key('model_import_progress_strip'),
@@ -1057,7 +1062,7 @@ class ModelDownloadProgressFooter extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final activeStep = switch (stage) {
-      ModelDownloadStage.downloading => 0,
+      ModelDownloadStage.downloading || ModelDownloadStage.copying => 0,
       ModelDownloadStage.verifying ||
       ModelDownloadStage.extracting ||
       ModelDownloadStage.installing => 1,
@@ -1068,7 +1073,8 @@ class ModelDownloadProgressFooter extends StatelessWidget {
     };
 
     final statusLabel = switch (stage) {
-      ModelDownloadStage.downloading => s.modelStageDownloadingStatus,
+      ModelDownloadStage.downloading ||
+      ModelDownloadStage.copying => s.modelStageDownloadingStatus,
       ModelDownloadStage.verifying => s.modelStageVerifyingStatus,
       ModelDownloadStage.extracting ||
       ModelDownloadStage.installing => s.modelStageExtractingStatus,
@@ -1083,6 +1089,7 @@ class ModelDownloadProgressFooter extends StatelessWidget {
 
     final progressValue = switch (stage) {
       ModelDownloadStage.downloading ||
+      ModelDownloadStage.copying ||
       ModelDownloadStage.extracting ||
       ModelDownloadStage.installing => progress > 0 ? progress : null,
       ModelDownloadStage.verifying || ModelDownloadStage.initializing => null,
@@ -1094,6 +1101,7 @@ class ModelDownloadProgressFooter extends StatelessWidget {
 
     final showCancel =
         stage == ModelDownloadStage.downloading ||
+        stage == ModelDownloadStage.copying ||
         stage == ModelDownloadStage.verifying ||
         stage == ModelDownloadStage.extracting ||
         stage == ModelDownloadStage.installing;
@@ -1108,6 +1116,7 @@ class ModelDownloadProgressFooter extends StatelessWidget {
         if (pair.isNotEmpty) telemetryParts.add(pair);
         final speed = _formatTransferSpeed(bytesPerSecond);
         if (speed.isNotEmpty) telemetryParts.add(speed);
+      case ModelDownloadStage.copying:
       case ModelDownloadStage.extracting:
       case ModelDownloadStage.installing:
         telemetryParts.add('${(progress * 100).round()}%');

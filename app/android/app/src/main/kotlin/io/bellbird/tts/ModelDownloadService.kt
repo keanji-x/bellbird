@@ -69,9 +69,14 @@ class ModelDownloadService : Service() {
 
         fun start(
             fileName: String,
+            initialState: String = "downloading",
             launchForegroundService: () -> Unit,
             notifyImmediate: (Long, Snapshot) -> Unit = { _, _ -> },
         ): Long = synchronized(opLock) {
+            val normalizedState = when (initialState) {
+                "copying", "verifying", "extracting", "initializing" -> initialState
+                else -> "downloading"
+            }
             val token: Long
             val needLaunch: Boolean
             val immediateSnapshot: Snapshot?
@@ -81,7 +86,7 @@ class ModelDownloadService : Service() {
                 pendingStop = false
                 lastFileName = fileName
                 lastProgressPct = 0
-                lastState = "downloading"
+                lastState = normalizedState
                 hasNotified = false
                 lastNotifyElapsedMs = 0L
                 lastNotifiedPct = -1
@@ -93,11 +98,11 @@ class ModelDownloadService : Service() {
                 } else {
                     needLaunch = false
                     immediateSnapshot = if (lifecycle == LifecycleState.FOREGROUND) {
-                        val snap = Snapshot(fileName, 0, "downloading")
+                        val snap = Snapshot(fileName, 0, normalizedState)
                         hasNotified = true
                         lastNotifyElapsedMs = clockMs()
                         lastNotifiedPct = 0
-                        lastNotifiedState = "downloading"
+                        lastNotifiedState = normalizedState
                         snap
                     } else {
                         null
@@ -142,7 +147,7 @@ class ModelDownloadService : Service() {
         ): Snapshot? {
             if (token == 0L) return null
             val normalizedState = when (state) {
-                "verifying", "extracting", "initializing" -> state
+                "copying", "verifying", "extracting", "initializing" -> state
                 else -> "downloading"
             }
             val pct = (progress.coerceIn(0.0, 1.0) * 100.0).roundToInt()
@@ -352,17 +357,26 @@ class ModelDownloadService : Service() {
         private val nextInstanceId = AtomicLong(0L)
         private val controller = Controller(clockMs = { SystemClock.elapsedRealtime() })
 
-        fun start(context: Context, fileName: String): Long {
+        fun start(
+            context: Context,
+            fileName: String,
+            initialState: String = "downloading",
+        ): Long {
+            val normalizedState = when (initialState) {
+                "copying", "verifying", "extracting", "initializing" -> initialState
+                else -> "downloading"
+            }
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, ModelDownloadService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_FILE_NAME, fileName)
                 putExtra(EXTRA_PROGRESS_PCT, 0)
-                putExtra(EXTRA_STATE, "downloading")
+                putExtra(EXTRA_STATE, normalizedState)
             }
             return runCatching {
                 controller.start(
                     fileName = fileName,
+                    initialState = normalizedState,
                     launchForegroundService = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             appCtx.startForegroundService(intent)
@@ -454,6 +468,12 @@ class ModelDownloadService : Service() {
             val contentIntent = PendingIntent.getActivity(context, 0, launchIntent, piFlags)
 
             val copy = when (state) {
+                "copying" -> NotificationCopy(
+                    title = if (fileName.isNotEmpty()) "正在导入 $fileName" else "正在导入语音模型",
+                    text = "读取中 $progressPct%",
+                    progress = progressPct,
+                    indeterminate = progressPct == 0,
+                )
                 "verifying" -> NotificationCopy(
                     title = if (fileName.isNotEmpty()) "正在校验 $fileName" else "正在校验语音模型",
                     text = "正在校验文件完整性…",

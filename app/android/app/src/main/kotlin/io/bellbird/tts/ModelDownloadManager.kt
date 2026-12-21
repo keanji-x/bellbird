@@ -18,8 +18,11 @@ import java.nio.file.OpenOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
@@ -38,6 +41,9 @@ internal class ModelDownloadManager(
     private val logWarn: (String) -> Unit = { msg ->
         runCatching { android.util.Log.w("BellbirdDownload", msg) }
     },
+    private val cancelCleanupDispatcher: (Runnable) -> Unit = { task ->
+        sharedCancelCleanupExecutor.execute(task)
+    },
 ) {
     internal class CancelToken {
         private val cancelled = AtomicBoolean(false)
@@ -46,8 +52,24 @@ internal class ModelDownloadManager(
         private val waitLock = ReentrantLock()
         private val cancelCond = waitLock.newCondition()
 
-        @Volatile
+        private val handleLock = Any()
         private var connection: HttpURLConnection? = null
+        private var closeable: AutoCloseable? = null
+        private var cancelHook: (() -> Unit)? = null
+
+        internal class DetachedHandles(
+            val connection: HttpURLConnection?,
+            val closeable: AutoCloseable?,
+            val cancelHook: (() -> Unit)?,
+        ) {
+            fun isEmpty(): Boolean = connection == null && closeable == null && cancelHook == null
+
+            fun closeAll() {
+                connection?.let { conn -> runCatching { conn.disconnect() } }
+                closeable?.let { c -> runCatching { c.close() } }
+                cancelHook?.let { hook -> runCatching { hook() } }
+            }
+        }
 
         fun isCancelled(): Boolean = cancelled.get()
 
@@ -61,8 +83,8 @@ internal class ModelDownloadManager(
             sealed.set(true)
         }
 
-        fun cancel(): Boolean {
-            if (committed.get() || sealed.get()) return false
+        internal fun markCancelledAndDetach(): Pair<Boolean, DetachedHandles?> {
+            if (committed.get() || sealed.get()) return false to null
             cancelled.set(true)
             waitLock.lock()
             try {
@@ -70,7 +92,24 @@ internal class ModelDownloadManager(
             } finally {
                 waitLock.unlock()
             }
-            connection?.let { conn -> runCatching { conn.disconnect() } }
+            val detached = synchronized(handleLock) {
+                val snap = DetachedHandles(
+                    connection = connection,
+                    closeable = closeable,
+                    cancelHook = cancelHook,
+                )
+                connection = null
+                closeable = null
+                cancelHook = null
+                snap
+            }
+            return true to detached
+        }
+
+        fun cancel(): Boolean {
+            val (didCancel, detached) = markCancelledAndDetach()
+            if (!didCancel) return false
+            detached?.closeAll()
             return true
         }
 
@@ -94,15 +133,57 @@ internal class ModelDownloadManager(
         }
 
         fun attachConnection(conn: HttpURLConnection?) {
-            connection = conn
-            if (conn != null && cancelled.get()) {
-                runCatching { conn.disconnect() }
+            val closeImmediately = synchronized(handleLock) {
+                connection = conn
+                conn != null && cancelled.get()
+            }
+            if (closeImmediately) {
+                runCatching { conn!!.disconnect() }
+            }
+        }
+
+        fun attachCloseable(c: AutoCloseable?) {
+            val closeImmediately = synchronized(handleLock) {
+                closeable = c
+                c != null && cancelled.get()
+            }
+            if (closeImmediately) {
+                runCatching { c!!.close() }
+            }
+        }
+
+        fun detachCloseable(expected: AutoCloseable? = null) {
+            synchronized(handleLock) {
+                if (expected == null || closeable === expected) {
+                    closeable = null
+                }
+            }
+        }
+
+        fun attachCancelHook(hook: (() -> Unit)?) {
+            val invokeImmediately = synchronized(handleLock) {
+                cancelHook = hook
+                hook != null && cancelled.get()
+            }
+            if (invokeImmediately) {
+                runCatching { hook!!.invoke() }
+            }
+        }
+
+        fun detachCancelHook(expected: (() -> Unit)? = null) {
+            synchronized(handleLock) {
+                if (expected == null || cancelHook === expected) {
+                    cancelHook = null
+                }
             }
         }
 
         fun detachAndDisconnect() {
-            val prev = connection
-            connection = null
+            val prev = synchronized(handleLock) {
+                val p = connection
+                connection = null
+                p
+            }
             prev?.let { conn -> runCatching { conn.disconnect() } }
         }
     }
@@ -124,6 +205,13 @@ internal class ModelDownloadManager(
         private val CONTENT_RANGE_REGEX = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
 
         val shared = ModelDownloadManager()
+        private val cancelCleanupSeq = AtomicInteger(1)
+        private val sharedCancelCleanupExecutor: ExecutorService =
+            Executors.newCachedThreadPool { task ->
+                Thread(task, "BellbirdCancel-${cancelCleanupSeq.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            }
 
         internal fun hashExistingFile(
             file: File,
@@ -209,7 +297,7 @@ internal class ModelDownloadManager(
     }
 
     private val activeToken = AtomicReference<CancelToken?>(null)
-    private val commitLock = Any()
+    internal val commitLock = Any()
 
     fun isDownloading(): Boolean = activeToken.get() != null
 
@@ -226,14 +314,35 @@ internal class ModelDownloadManager(
         activeToken.compareAndSet(token, null)
     }
 
+    internal fun sealCommittedIfNotCancelled(token: CancelToken): Boolean =
+        synchronized(commitLock) {
+            if (token.isCancelled()) {
+                false
+            } else {
+                token.markCommitted()
+                true
+            }
+        }
+
     fun cancel(expectedToken: CancelToken? = null): Boolean {
-        return synchronized(commitLock) {
+        val detached = synchronized(commitLock) {
             val current = activeToken.get() ?: return false
             if (expectedToken != null && current !== expectedToken) {
                 return false
             }
-            current.cancel()
+            val (didCancel, handles) = current.markCancelledAndDetach()
+            if (!didCancel) return false
+            handles
         }
+        // Dispatch blocking disconnect/close/CancellationSignal.cancel() asynchronously on a
+        // daemon thread outside commitLock so main-thread cancelModelDownload() and onDestroy()
+        // return immediately even when a SAF provider blocks in close().
+        if (detached != null && !detached.isEmpty()) {
+            runCatching {
+                cancelCleanupDispatcher(Runnable { detached.closeAll() })
+            }
+        }
+        return true
     }
 
     fun fetchCatalogJson(source: String): String? {

@@ -121,7 +121,7 @@ internal object BbpackInstaller {
     private val activeStageDirs = ConcurrentHashMap.newKeySet<String>()
     internal val activeTrashDirs = ConcurrentHashMap.newKeySet<String>()
 
-    private const val QTTS_HEADER_BYTES = 128
+    internal const val QTTS_HEADER_BYTES = 128
     private const val COPY_BUFFER_BYTES = 64 * 1024
     private const val MIN_EXTRA_FREE_BYTES = 256L * 1024 * 1024
     private const val STAGE_PREFIX = ".bbpack_stage_"

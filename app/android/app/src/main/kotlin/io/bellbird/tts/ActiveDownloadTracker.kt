@@ -33,7 +33,13 @@ internal class ActiveDownloadTracker {
             code: String? = null,
             initialized: Boolean? = null,
             requiresRestart: Boolean? = null,
-        ): Map<String, Any?> = LinkedHashMap<String, Any?>(10).apply {
+            source: String? = null,
+            sessionId: String? = null,
+            currentFileIndex: Int? = null,
+            totalFiles: Int? = null,
+            importedCount: Int? = null,
+        ): Map<String, Any?> = LinkedHashMap<String, Any?>(15).apply {
+            if (!source.isNullOrBlank()) put("source", source.trim())
             put("state", state)
             put("fileName", fileName)
             put("downloadedBytes", downloadedBytes)
@@ -44,6 +50,10 @@ internal class ActiveDownloadTracker {
             if (!code.isNullOrEmpty()) put("code", code)
             if (initialized != null) put("initialized", initialized)
             if (requiresRestart != null) put("requiresRestart", requiresRestart)
+            if (!sessionId.isNullOrBlank()) put("sessionId", sessionId.trim())
+            if (currentFileIndex != null) put("currentFileIndex", currentFileIndex.coerceAtLeast(1))
+            if (totalFiles != null) put("totalFiles", totalFiles.coerceAtLeast(1))
+            if (importedCount != null) put("importedCount", importedCount.coerceAtLeast(0))
         }
     }
 
@@ -62,27 +72,51 @@ internal class ActiveDownloadTracker {
     fun currentSnapshot(): Map<String, Any?>? = activeSnapshot
 
     /**
-     * Synchronously registers a newly accepted download token and publishes its initial
-     * `downloading` snapshot with a fresh monotonic `seq`.
+     * Synchronously registers a newly accepted install token and publishes its initial
+     * snapshot (default `downloading` for online downloads, `copying` for local imports)
+     * with a fresh monotonic `seq`.
      */
     fun begin(
         token: Any,
         fileName: String,
         expectedBytes: Long = -1L,
         requestId: Int? = null,
+        source: String = "download",
+        initialState: String = "downloading",
+        sessionId: String? = null,
+        currentFileIndex: Int? = null,
+        totalFiles: Int? = null,
     ): Map<String, Any?> {
         val total = if (expectedBytes > 0L) expectedBytes else -1L
-        val raw = LinkedHashMap<String, Any?>(
-            buildEvent(
-                state = "downloading",
-                fileName = fileName,
-                downloadedBytes = 0L,
-                totalBytes = total,
-                progress = 0.0,
-                bytesPerSecond = 0L,
-                requestId = requestId,
-            ),
-        )
+        val normalizedSource = source.trim().ifEmpty { "download" }
+        val normalizedInitialState = initialState.trim().ifEmpty { "downloading" }
+        val raw = if (normalizedSource == "local_import") {
+            LinkedHashMap<String, Any?>(10).apply {
+                put("source", normalizedSource)
+                put("state", normalizedInitialState)
+                put("progress", 0.0)
+                if (requestId != null) put("requestId", requestId)
+                if (!sessionId.isNullOrBlank()) put("sessionId", sessionId.trim())
+                if (currentFileIndex != null) put("currentFileIndex", currentFileIndex.coerceAtLeast(1))
+                if (totalFiles != null) put("totalFiles", totalFiles.coerceAtLeast(1))
+            }
+        } else {
+            LinkedHashMap<String, Any?>(
+                buildEvent(
+                    state = normalizedInitialState,
+                    fileName = fileName,
+                    downloadedBytes = 0L,
+                    totalBytes = total,
+                    progress = 0.0,
+                    bytesPerSecond = 0L,
+                    requestId = requestId,
+                    source = normalizedSource,
+                    sessionId = sessionId,
+                    currentFileIndex = currentFileIndex,
+                    totalFiles = totalFiles,
+                ),
+            )
+        }
         val seq: Long
         val immutable: Map<String, Any?>
         val snapshotListeners: List<(Long, Map<String, Any?>) -> Unit>
@@ -158,11 +192,25 @@ internal class ActiveDownloadTracker {
             val seq = latestSeq
             val state = (terminalEvent["state"] as? String)?.trim().orEmpty()
                 .ifEmpty { "failed" }
-            val copy = LinkedHashMap<String, Any?>(terminalEvent.size + 2)
+            val copy = LinkedHashMap<String, Any?>(terminalEvent.size + 6)
             if (previous != null) {
-                copy.putIfAbsent("fileName", previous["fileName"])
+                if (previous.containsKey("source")) {
+                    copy.putIfAbsent("source", previous["source"])
+                }
+                if (previous.containsKey("fileName")) {
+                    copy.putIfAbsent("fileName", previous["fileName"])
+                }
                 if (previous.containsKey("requestId")) {
                     copy.putIfAbsent("requestId", previous["requestId"])
+                }
+                if (previous.containsKey("sessionId")) {
+                    copy.putIfAbsent("sessionId", previous["sessionId"])
+                }
+                if (previous.containsKey("currentFileIndex")) {
+                    copy.putIfAbsent("currentFileIndex", previous["currentFileIndex"])
+                }
+                if (previous.containsKey("totalFiles")) {
+                    copy.putIfAbsent("totalFiles", previous["totalFiles"])
                 }
             }
             copy.putAll(terminalEvent)
