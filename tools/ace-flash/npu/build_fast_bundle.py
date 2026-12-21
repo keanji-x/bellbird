@@ -16,7 +16,18 @@ from pathlib import Path
 from typing import Sequence
 
 from cache_graph import DEFAULT_CAPACITY, DSPARK_SHARD_TAP_LAYER, TRACE_VERIFY_SIZES, export_shard_set, layout
-from condition import TEXT_ROW_BYTES, export as export_cond, export_varlen_audio_front
+from condition import (
+    DEFAULT_LYRICS_MAX,
+    DEFAULT_PROMPT_MAX,
+    DEFAULT_TEXT_BUDGET,
+    DEFAULT_VARLEN_CAPACITY,
+    DEFAULT_VARLEN_FRAMES,
+    MAX_MANIFEST_CAPACITY,
+    MIN_MANIFEST_CAPACITY,
+    TEXT_ROW_BYTES,
+    export as export_cond,
+    export_varlen_audio_front,
+)
 from lm_graphs import export as export_lm_aux
 from tower import Graph, tensors
 
@@ -79,6 +90,12 @@ def resolve_varlen_dims(
             f"lyrics_max={lyrics_max}, text_budget={text_budget})"
         )
     layout(capacity)
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY):
+        raise ValueError(
+            f"capacity ({capacity}) must satisfy {MIN_MANIFEST_CAPACITY} <= capacity <= {MAX_MANIFEST_CAPACITY}"
+        )
+    if capacity < frames:
+        raise ValueError(f"capacity ({capacity}) must be >= frames ({frames})")
     if not (1 <= prefill <= capacity):
         raise ValueError(f"prefill ({prefill}) must satisfy 1 <= prefill <= capacity ({capacity})")
     if verify_n is not None and (verify_n not in TRACE_VERIFY_SIZES or verify_n > capacity):
@@ -198,12 +215,15 @@ def build_bundle_manifest(
 
 def build_ace_accel_bundle_manifest(
     flat_dir: Path, *, target: str, opt_mode: str, capacity: int, model_fp: str,
-    jobs: Sequence[BundleCompileJob], max_ir_version: int = htp.ANDROID_COMPAT_IR_VERSION,
+    jobs: Sequence[BundleCompileJob], ace_bundle: dict | None = None,
+    max_ir_version: int = htp.ANDROID_COMPAT_IR_VERSION,
 ) -> dict:
-    """Build runtime-verified `accel_bundle_manifest.json` from flat `.ctx.onnx` files."""
+    """Build runtime-verified `accel_bundle_manifest.json` from flat `.ctx.onnx` + `.audit.json` files."""
     _validate_target_and_opt(target, opt_mode)
     if not MODEL_FP_RE.match(model_fp):
         raise ValueError(f"model_fp must be 32 lowercase hex chars, got {model_fp!r}")
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY):
+        raise ValueError(f"capacity ({capacity}) out of manifest bounds [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}]")
     if not jobs:
         raise ValueError("Cannot build accel_bundle_manifest.json for empty job set")
 
@@ -238,6 +258,11 @@ def build_ace_accel_bundle_manifest(
                 if ext_path.is_symlink() or not ext_path.is_file():
                     raise FileNotFoundError(f"Missing external weight {ext_name!r} for {cname}")
                 files[ext_name] = htp.sha256_file(ext_path)
+        audit_name = f"{j.tag}.audit.json"
+        audit_path = flat_dir / audit_name
+        if not _is_safe_staged_asset_name(audit_name) or audit_path.is_symlink() or not audit_path.is_file():
+            raise FileNotFoundError(f"Missing flat audit file: {audit_path}")
+        files[audit_name] = htp.sha256_file(audit_path)
         if len(sg_irs) != 1 or len(sg_sdks) != 1:
             raise ValueError(f"Subgraph {j.tag} siblings disagree on ir_version/SDK version")
         sg_ir, sg_sdk = next(iter(sg_irs)), next(iter(sg_sdks))
@@ -249,7 +274,7 @@ def build_ace_accel_bundle_manifest(
             "files": dict(sorted(files.items())),
         }
 
-    bundle = {
+    bundle: dict = {
         "schema_version": 1,
         "runtime_abi": 3,
         "backend_id": "qnn",
@@ -265,6 +290,8 @@ def build_ace_accel_bundle_manifest(
         "runtime_compat": {"qnn_sdk_version": sorted(sdk_versions)[-1]},
         "subgraphs": subgraphs,
     }
+    if ace_bundle is not None:
+        bundle["ace_bundle"] = ace_bundle
     encoded = (json.dumps(bundle, indent=2) + "\n").encode("utf-8")
     if len(encoded) > MAX_BUNDLE_MANIFEST_BYTES:
         raise ValueError(f"accel_bundle_manifest.json exceeds {MAX_BUNDLE_MANIFEST_BYTES} bytes ({len(encoded)})")
@@ -275,7 +302,7 @@ def stage_flat_bundle(
     compiled_dir: Path, flat_dir: Path, jobs: Sequence[BundleCompileJob], *,
     bundle_manifest: dict, target: str, opt_mode: str, capacity: int, model_fp: str,
 ) -> Path:
-    """Copy compiled outputs into a flat `accel_qnn/` dir with both manifests and atomic swap."""
+    """Copy compiled outputs into a flat `accel_qnn/` dir with exact manifest coverage + atomic swap."""
     staging = flat_dir.with_name(flat_dir.name + ".staging")
     if staging.exists():
         shutil.rmtree(staging)
@@ -301,15 +328,30 @@ def stage_flat_bundle(
                     raise ValueError(f"Duplicate flat artifact filename: {dst_name!r}")
                 seen.add(dst_name)
                 shutil.copy2(p, staging / dst_name)
-        accel_manifest = build_ace_accel_bundle_manifest(
-            staging, target=target, opt_mode=opt_mode, capacity=capacity, model_fp=model_fp, jobs=jobs,
+        ace_meta_keys = (
+            "varlen", "capacity", "frames", "prompt_max", "lyrics_max",
+            "text_budget", "dit_seq", "prefill", "dit_masked", "front_split", "decoder_backend",
         )
-        (staging / "bundle_manifest.json").write_text(json.dumps(bundle_manifest, indent=2) + "\n")
+        ace_meta = {k: bundle_manifest[k] for k in ace_meta_keys if k in bundle_manifest}
+        accel_manifest = build_ace_accel_bundle_manifest(
+            staging, target=target, opt_mode=opt_mode, capacity=capacity,
+            model_fp=model_fp, jobs=jobs, ace_bundle=ace_meta,
+        )
+        declared = {fn for sg in accel_manifest["subgraphs"].values() for fn in sg["files"]}
+        if seen != declared:
+            extra = sorted(seen - declared)
+            missing = sorted(declared - seen)
+            raise ValueError(f"Flat accel_qnn manifest coverage mismatch (extra={extra}, missing={missing})")
         (staging / "accel_bundle_manifest.json").write_text(json.dumps(accel_manifest, indent=2) + "\n")
         _atomic_replace_dir(staging, flat_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    # Keep full bundle_manifest.json outside accel_qnn/ so no undeclared JSON sits in the flat dir.
+    outer_manifest = flat_dir.parent / "bundle_manifest.json"
+    tmp_outer = outer_manifest.with_name(outer_manifest.name + ".tmp")
+    tmp_outer.write_text(json.dumps(bundle_manifest, indent=2) + "\n")
+    os.replace(tmp_outer, outer_manifest)
     return flat_dir / "accel_bundle_manifest.json"
 
 
@@ -435,15 +477,15 @@ def main():
     p.add_argument("calib", type=Path)
     p.add_argument("out_root", type=Path)
     p.add_argument("--target", default="v79", choices=sorted(htp.HEXAGON_TARGETS))
-    p.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
-    p.add_argument("--frames", type=int, default=None, help="Audio frames (default: 768 for --varlen, 128 otherwise)")
+    p.add_argument("--capacity", type=int, default=None, help=f"LM context capacity (default: {DEFAULT_VARLEN_CAPACITY} for --varlen, {DEFAULT_CAPACITY} otherwise)")
+    p.add_argument("--frames", type=int, default=None, help=f"Audio frames (default: {DEFAULT_VARLEN_FRAMES} for --varlen, 128 otherwise)")
     p.add_argument("--prefill", type=int, default=16, choices=[8, 16])
     p.add_argument("--prompt-len", type=int, default=None)
     p.add_argument("--lyrics-len", type=int, default=None)
     p.add_argument("--varlen", action="store_true", help="Export masked varlen DiT + fused text projections + split front")
-    p.add_argument("--prompt-max", type=int, default=256)
-    p.add_argument("--lyrics-max", type=int, default=384)
-    p.add_argument("--text-budget", type=int, default=510)
+    p.add_argument("--prompt-max", type=int, default=DEFAULT_PROMPT_MAX)
+    p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
+    p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
     p.add_argument("--flat", action="store_true", help="Stage outputs flat in out_root/accel_qnn/ with accel_bundle_manifest.json")
     p.add_argument("--model-fp", type=str, default=None, help="32-char lowercase hex .qtts fingerprint (required for --flat)")
     p.add_argument("--verify-n", type=int, default=None)
@@ -463,18 +505,19 @@ def main():
     if a.model_fp is not None and not MODEL_FP_RE.match(a.model_fp):
         raise ValueError(f"--model-fp must be 32 lowercase hex chars, got {a.model_fp!r}")
 
-    frames = a.frames if a.frames is not None else (768 if a.varlen else 128)
+    capacity = a.capacity if a.capacity is not None else (DEFAULT_VARLEN_CAPACITY if a.varlen else DEFAULT_CAPACITY)
+    frames = a.frames if a.frames is not None else (DEFAULT_VARLEN_FRAMES if a.varlen else 128)
     text_budget = None
     if a.varlen:
         prompt_len, lyrics_len, text_budget, dit_seq = resolve_varlen_dims(
-            frames=frames, capacity=a.capacity, prefill=a.prefill,
+            frames=frames, capacity=capacity, prefill=a.prefill,
             prompt_max=a.prompt_max, lyrics_max=a.lyrics_max,
             text_budget=a.text_budget, verify_n=a.verify_n,
         )
         ref_dir = None
     else:
         prompt_len, lyrics_len, dit_seq = resolve_bundle_dims(
-            a.ref_dir, frames=frames, capacity=a.capacity, prefill=a.prefill,
+            a.ref_dir, frames=frames, capacity=capacity, prefill=a.prefill,
             prompt_len=a.prompt_len, lyrics_len=a.lyrics_len, verify_n=a.verify_n,
         )
         ref_dir = a.ref_dir
@@ -488,7 +531,7 @@ def main():
         include_decoder=include_decoder, only=a.only, varlen=a.varlen,
     )
     export_all_onnx(
-        a.gguf, ref_dir, a.calib, onnx_dir, capacity=a.capacity, frames=frames, prefill=a.prefill,
+        a.gguf, ref_dir, a.calib, onnx_dir, capacity=capacity, frames=frames, prefill=a.prefill,
         prompt_len=prompt_len, lyrics_len=lyrics_len, dit_seq=dit_seq, lm_quant=a.lm_quant,
         dit_quant=a.dit_quant, dec_quant=a.dec_quant, verify_n=a.verify_n, decoder_npz=a.decoder_npz,
         out_ref=out_ref, varlen=a.varlen,
@@ -516,7 +559,7 @@ def main():
         print(f"[done] Partial --only build ({len(jobs)} graphs) in {time.time() - t_all:.1f}s -> {work_root}", flush=True)
         return
     manifest = build_bundle_manifest(
-        target=a.target, capacity=a.capacity, frames=frames, prefill=a.prefill,
+        target=a.target, capacity=capacity, frames=frames, prefill=a.prefill,
         prompt_len=prompt_len, lyrics_len=lyrics_len, dit_seq=dit_seq, lm_quant=a.lm_quant,
         dit_quant=a.dit_quant, opt_mode=a.opt_mode, verify_n=a.verify_n, jobs=jobs,
         include_decoder=include_decoder, varlen=a.varlen, text_budget=text_budget, flat=a.flat,
@@ -525,7 +568,7 @@ def main():
         out_manifest = stage_flat_bundle(
             compiled_dir, a.out_root / "accel_qnn", jobs,
             bundle_manifest=manifest, target=a.target, opt_mode=a.opt_mode,
-            capacity=a.capacity, model_fp=a.model_fp,
+            capacity=capacity, model_fp=a.model_fp,
         )
     else:
         out_manifest = a.out_root / "bundle_manifest.json"

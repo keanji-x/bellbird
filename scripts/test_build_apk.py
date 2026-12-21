@@ -1010,7 +1010,6 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_voxcpm2_qnn_full" not in ids
     assert "_ming_qnn" not in ids
     assert set(ids) == {
-        "ace-npu-v79",
         "ming-npu-v79",
         "shell",
         "voxcpm2-core-qcom",

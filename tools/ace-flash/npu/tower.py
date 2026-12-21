@@ -265,7 +265,12 @@ class Graph:
         return out, q0
 
     def delta_block(self, q, k, v, b, rate, state, m, heads=16, trace_out=None):
-        """Exact causal delta recurrence over a chunk of length m <= chunk_size."""
+        """Causal delta recurrence over a chunk of length m <= chunk_size.
+
+        Rates are clamped via `exp(max(min(x, 0.0), -14.0))` for FP16 safety, which
+        introduces ~1e-6 floor tolerance across WY chunk boundaries when cumulative
+        decay drops below `exp(-14)` (not bit-identical across chunk splits).
+        """
         op = self.op
         if m == 1:
             decay = op("Reshape", op("Exp", op("Max", op("Min", rate, 0.0), -14.0)), [heads, 1, 1])

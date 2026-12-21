@@ -1,0 +1,47 @@
+{
+  "id": "ace-npu-v79",
+  "model_id": "ace_music_flash",
+  "model_file": "ace_flash.qtts",
+  "target_arch": "v79",
+  "accel_backend": "qnn",
+  "decoder_backend": "vulkan",
+  "defaults": {
+    "embed_quant": "q8",
+    "capacity": 2048,
+    "frames": 768,
+    "prompt_max": 256,
+    "lyrics_max": 384,
+    "text_budget": 510,
+    "dit_seq": 1280,
+    "prefill": 16,
+    "lm_quant": "w4a16",
+    "dit_quant": "w4a16",
+    "opt_mode": "3"
+  },
+  "subgraphs": [
+    "lyrics0",
+    "lyrics1",
+    "prompt0",
+    "prompt1",
+    "music0",
+    "music1",
+    "music2",
+    "music3",
+    "music4",
+    "music5",
+    "write",
+    "head",
+    "front_cond",
+    "front_step",
+    "dit0",
+    "dit1",
+    "dit2",
+    "tail"
+  ],
+  "commands": [
+    "python3 tools/ace-flash/npu/pack_ace_qtts.py <ace-music-v1-flash.gguf> <out>/ace_flash.qtts --embed-quant q8 --capacity 2048 --frames 768 --prompt-max 256 --lyrics-max 384 --text-budget 510",
+    "python3 tools/ace-flash/npu/build_fast_bundle.py <ace-music-v1-flash.gguf> <unused_ref_dir> <calib.json> <out>/bundle --target v79 --varlen --flat --model-fp <model_fp_32hex> --capacity 2048 --frames 768 --prompt-max 256 --lyrics-max 384 --text-budget 510 --opt-mode 3",
+    "python3 scripts/bbpack.py pack --output <out>/ace-v79.bbpack --pack-id ace-npu-v79 --model-id ace_music_flash --pack-version v1 --target-arch v79 --accel-backend qnn --qnn-sdk-version <sdk_ver> --model <out>/ace_flash.qtts --accel-dir <out>/bundle/accel_qnn --signing-key <key.pem>"
+  ],
+  "note": "Use scripts/bbpack.py directly; scripts/build-apk.py --mode bbpack currently runs compile_htp_offline.py --emit-bundle-manifest-only which enforces VoxCPM2 FLOAT k_in_0 on .pf16.ctx.onnx."
+}

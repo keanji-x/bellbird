@@ -160,8 +160,47 @@ def test_causal_text_right_pad_with_fused_dit_proj(tmp_path: Path, tower: str, p
     np.testing.assert_allclose(out_pad[:real_len], out_ref, atol=1e-5, rtol=1e-4)
 
 
+def _make_mini_gguf(path: Path, names: list[str], offsets: list, payload: bytes) -> None:
+    gw = GGUFWriter(path, "audiocpp")
+    gw.add_array("audiocpp.embedded_files.names", names)
+    gw.add_array("audiocpp.embedded_files.offsets", offsets)
+    gw.add_key_value("audiocpp.embedded_files.data", list(payload), GGUFValueType.ARRAY, sub_type=GGUFValueType.UINT8)
+    gw.write_header_to_file()
+    gw.write_kv_data_to_file()
+    gw.write_tensors_to_file()
+    gw.close()
+
+
+def test_masked_dit_default_chunk64_matches_unpadded(tmp_path: Path):
+    """Verify masked DiT matches unpadded at default chunk_size=64 across chunk split (dit_seq=90)."""
+    rng = np.random.default_rng(202)
+    pad_left, real_text, real_frames, pad_right = 19, 18, 36, 17
+    n_unpad = real_text + real_frames
+    n_pad = pad_left + n_unpad + pad_right
+    w: dict[str, _FakeTensor] = {}
+    _add_gdn_layer(w, f"{PREFIX['dit']}.layers.0.", rng)
+    x_real = rng.normal(scale=0.6, size=(n_unpad, 2048)).astype(np.float32)
+    x_pad = rng.normal(scale=4.0, size=(n_pad, 2048)).astype(np.float32)
+    x_pad[pad_left : pad_left + n_unpad] = x_real
+    mask = np.zeros((n_pad, 1), dtype=np.float32)
+    mask[pad_left : pad_left + n_unpad, 0] = 1.0
+
+    g_ref = Graph(w, "dit", n_unpad, frames=real_frames, masked=False)
+    ref_p = tmp_path / "c64_ref.onnx"
+    g_ref.save("x", g_ref.layer("x", 0), [n_unpad, 2048], [n_unpad, 2048], ref_p)
+    g_m = Graph(w, "dit", n_pad, frames=real_frames + pad_right, masked=True)
+    pad_p = tmp_path / "c64_pad.onnx"
+    g_m.save("x", g_m.layer("x", 0), [n_pad, 2048], [n_pad, 2048], pad_p)
+
+    y_ref = _run_model(ref_p, {"x": x_real})
+    y_pad = _run_model(pad_p, {"x": x_pad, "valid_mask": mask})
+    np.testing.assert_allclose(y_pad[pad_left : pad_left + n_unpad], y_ref, atol=1e-4, rtol=1e-4)
+    np.testing.assert_array_equal(y_pad[:pad_left], 0.0)
+    np.testing.assert_array_equal(y_pad[pad_left + n_unpad :], 0.0)
+
+
 def test_varlen_audio_front_matches_full_front_with_biases(tmp_path: Path):
-    """front_cond + front_step matches full audio conditioning with non-zero target_proj/proj_in biases."""
+    """front_cond + front_step + masked tail match references with non-zero projection/tail biases."""
     rng = np.random.default_rng(55)
     frames, dit_seq = 6, 18
     p = "dit/model."
@@ -180,7 +219,9 @@ def test_varlen_audio_front_matches_full_front_with_biases(tmp_path: Path):
         p + "t_embed.mlp.2.bias": _FakeTensor(rng.normal(scale=0.1, size=(2048,))),
         p + "final_norm.weight": _FakeTensor(rng.normal(scale=0.1, size=(2048,))),
         p + "proj_out.weight": _FakeTensor(rng.normal(scale=0.03, size=(128, 2048))),
+        p + "proj_out.bias": _FakeTensor(rng.normal(scale=0.4, size=(128,))),
         p + "flow_head.weight": _FakeTensor(rng.normal(scale=0.05, size=(128, 128))),
+        p + "flow_head.bias": _FakeTensor(rng.normal(scale=0.3, size=(128,))),
     }
     cond.export_varlen_audio_front(w, tmp_path, frames=frames, dit_seq=dit_seq)
     with pytest.raises(ValueError, match="text_budget"):
@@ -220,8 +261,19 @@ def test_varlen_audio_front_matches_full_front_with_biases(tmp_path: Path):
     np.testing.assert_allclose(step[:1], ref_t, atol=1e-5, rtol=1e-4)
 
     h_full = rng.normal(size=(dit_seq, 2048)).astype(np.float32)
-    tail_out = _run_model(tmp_path / "tail.onnx", {"x": h_full})
+    valid_frames = 4
+    prefix = dit_seq - frames
+    tail_mask = np.zeros((dit_seq, 1), dtype=np.float32)
+    tail_mask[prefix : prefix + valid_frames, 0] = 1.0
+    tail_out = _run_model(tmp_path / "tail.onnx", {"x": h_full, "valid_mask": tail_mask})
     assert tail_out.shape == (frames, 128)
+    np.testing.assert_array_equal(tail_out[valid_frames:], 0.0)
+    # Unpadded tail reference on real rows (must match within 1e-5 despite non-zero biases)
+    unpad_dir = tmp_path / "tail_unpad"
+    unpad_dir.mkdir()
+    cond._save_tail(w, unpad_dir, valid_frames, prefix + valid_frames, masked=False)
+    tail_ref = _run_model(unpad_dir / "tail.onnx", {"x": h_full[: prefix + valid_frames]})
+    np.testing.assert_allclose(tail_out[:valid_frames], tail_ref, atol=1e-5, rtol=1e-4)
 
 
 def _make_fake_ctx_onnx(path: Path, ext_bin_name: str, sdk_ver: str = "2.48.40") -> None:
@@ -255,25 +307,53 @@ def _make_fake_ctx_onnx(path: Path, ext_bin_name: str, sdk_ver: str = "2.48.40")
     onnx.save(model, path)
 
 
-def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_pack_ace_validation_guards(tmp_path: Path):
+    """Reject bad tokenizer schemas/IDs, non-monotone offsets, q4 embed_quant, and bad varlen caps."""
+    good_tok = {"version": "1.0", "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]}}
+    bad_toks = [
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}},  # missing merges
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []}},  # empty merges
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0.5}, "merges": ["a"]}},  # fractional ID
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": True}, "merges": ["a"]}},  # bool ID
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": -1}, "merges": ["a"]}},  # negative ID
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": 0, "b": 0}, "merges": ["a b"]}},  # duplicate ID
+        {**good_tok, "model": {"type": "BPE", "vocab": {"a": paq.TEXT_VOCAB_ROWS}, "merges": ["a"]}},  # OOR
+    ]
+    for bad in bad_toks:
+        with pytest.raises(ValueError):
+            paq._validate_tokenizer_bytes(json.dumps(bad).encode("utf-8"))
+
+    payload = b"hello" + json.dumps(good_tok).encode("utf-8")
+    bad_gguf = tmp_path / "bad_off.gguf"
+    _make_mini_gguf(bad_gguf, ["dummy.txt", "dit/tokenizer/tokenizer.json"], [0, 10, 5], payload)
+    with pytest.raises(ValueError, match="monotone"):
+        paq.extract_embedded_tokenizer(bad_gguf)
+
+    with pytest.raises(ValueError, match="only 'q8'"):
+        paq._quant_blob("x", np.zeros((2, 32), np.float32), paq.TensorModule.TEXT_EMBEDDING, "q4")
+    for bad_cap in (32, 8192, 512):
+        with pytest.raises(ValueError, match="capacity"):
+            bfb.resolve_varlen_dims(
+                frames=768, capacity=bad_cap, prefill=16, prompt_max=256, lyrics_max=384, text_budget=510,
+            )
+
+
+def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
     """Round-trip synthetic GGUF tokenizer extraction -> ACE `.qtts` -> flat accel manifest -> signed `.bbpack`."""
-    tok_obj = {"version": "1.0", "added_tokens": [{"id": 8, "content": "<|endoftext|>", "special": True}], "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}
+    tok_obj = {
+        "version": "1.0",
+        "added_tokens": [{"id": 8, "content": "<|endoftext|>", "special": True}],
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]},
+    }
     tok_bytes = json.dumps(tok_obj).encode("utf-8")
     gguf_path = tmp_path / "mini.gguf"
-    gw = GGUFWriter(gguf_path, "audiocpp")
-    gw.add_array("audiocpp.embedded_files.names", ["dummy.txt", "dit/tokenizer/tokenizer.json"])
     payload = b"hello" + tok_bytes
-    gw.add_array("audiocpp.embedded_files.offsets", [0, 5, len(payload)])
-    gw.add_key_value("audiocpp.embedded_files.data", list(payload), GGUFValueType.ARRAY, sub_type=GGUFValueType.UINT8)
-    gw.write_header_to_file()
-    gw.write_kv_data_to_file()
-    gw.write_tensors_to_file()
-    gw.close()
+    _make_mini_gguf(gguf_path, ["dummy.txt", "dit/tokenizer/tokenizer.json"], [0, 5, len(payload)], payload)
     assert paq.extract_embedded_tokenizer(gguf_path) == tok_bytes
 
     rng = np.random.default_rng(7)
     qtts_path = tmp_path / "ace_flash.qtts"
-    vk_blob = (np.arange(256, dtype=np.uint8) * 1).tobytes()
+    vk_blob = np.arange(256, dtype=np.uint8).tobytes()
     fp, size = paq.build_ace_qtts(
         qtts_path,
         prompt_emb=rng.normal(size=(4, 32)).astype(np.float32),
@@ -291,26 +371,28 @@ def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.Capt
         vk_blob=vk_blob,
         tokenizer_bytes=tok_bytes,
         embed_quant="q8",
-        capacity=1104,
-        frames=768,
-        prompt_max=256,
-        lyrics_max=384,
-        text_budget=510,
     )
     assert size == qtts_path.stat().st_size
     rb = inspect_qtts_container(qtts_path)
     assert rb.model_fingerprint == fp
     assert rb.metadata["model_arch"] == "ace_music"
     assert rb.metadata["sample_rate"] == 48000
+    assert rb.metadata["model_config"]["capacity"] == cond.DEFAULT_VARLEN_CAPACITY
     assert rb.metadata["model_config"]["music_first"] == 248077
     assert rb.tensors["ace.prompt.embed_tokens"]["dtype"] == QuantDType.Q8_0G32
     assert rb.tensors["ace.decoder.vk_blob"]["dtype"] == QuantDType.F16
     assert rb.vocab_count == 9
     assert np.array_equal(rb.pruned_to_orig_ids, np.arange(9, dtype=np.uint32))
 
-    # Build synthetic flat accel_qnn/ via stage_flat_bundle and verify bbpack round-trip.
+    # Upfront --flat without valid --model-fp must fail before touching gguf/export.
+    monkeypatch.setattr(sys, "argv", ["build_fast_bundle.py", str(tmp_path / "missing.gguf"), "unused", "unused", str(tmp_path / "out"), "--varlen", "--flat"])
+    with pytest.raises(ValueError, match="model-fp"):
+        bfb.main()
+
+    # Build synthetic flat accel_qnn/ via stage_flat_bundle and verify exact two-way coverage + bbpack.
     p_max, l_max, tb, d_seq = bfb.resolve_varlen_dims(
-        frames=768, capacity=1104, prefill=16, prompt_max=256, lyrics_max=384, text_budget=510,
+        frames=cond.DEFAULT_VARLEN_FRAMES, capacity=cond.DEFAULT_VARLEN_CAPACITY, prefill=16,
+        prompt_max=cond.DEFAULT_PROMPT_MAX, lyrics_max=cond.DEFAULT_LYRICS_MAX, text_budget=cond.DEFAULT_TEXT_BUDGET,
     )
     assert (p_max, l_max, tb, d_seq) == (256, 384, 510, 1280)
     jobs = bfb.plan_bundle_compile_jobs(tmp_path / "onnx", prefill=16, only=["dit0", "front_cond"], varlen=True)
@@ -321,21 +403,28 @@ def test_ace_qtts_and_flat_bbpack_round_trip(tmp_path: Path, capsys: pytest.Capt
         _make_fake_ctx_onnx(d / f"{j.tag}.ctx.onnx", f"{j.tag}.ctx_qnn.bin")
         (d / "audit.json").write_text(json.dumps({"bytes": 120}) + "\n")
     b_manifest = bfb.build_bundle_manifest(
-        target="v79", capacity=1104, frames=768, prefill=16, prompt_len=p_max, lyrics_len=l_max,
-        dit_seq=d_seq, lm_quant="w4a16", dit_quant="w4a16", opt_mode="3", verify_n=None,
-        jobs=jobs, varlen=True, text_budget=tb, flat=True,
+        target="v79", capacity=cond.DEFAULT_VARLEN_CAPACITY, frames=768, prefill=16, prompt_len=p_max,
+        lyrics_len=l_max, dit_seq=d_seq, lm_quant="w4a16", dit_quant="w4a16", opt_mode="3",
+        verify_n=None, jobs=jobs, varlen=True, text_budget=tb, flat=True,
     )
-    assert b_manifest["varlen"] is True and b_manifest["layout"] == "flat"
-    assert b_manifest["dit_masked"] is True and b_manifest["front_split"] is True
     flat_dir = tmp_path / "accel_qnn"
     accel_manifest_path = bfb.stage_flat_bundle(
         compiled_dir, flat_dir, jobs, bundle_manifest=b_manifest,
-        target="v79", opt_mode="3", capacity=1104, model_fp=fp.hex(),
+        target="v79", opt_mode="3", capacity=cond.DEFAULT_VARLEN_CAPACITY, model_fp=fp.hex(),
     )
+    assert (tmp_path / "bundle_manifest.json").is_file()
+    assert not (flat_dir / "bundle_manifest.json").exists()
     accel_manifest = json.loads(accel_manifest_path.read_text())
     assert accel_manifest["model_fp"] == fp.hex()
-    assert accel_manifest["compile_options"]["lm_max_seq"] == 1104
-    assert all(p.is_file() for p in flat_dir.iterdir())  # strictly flat
+    assert accel_manifest["compile_options"]["lm_max_seq"] == cond.DEFAULT_VARLEN_CAPACITY
+    assert accel_manifest["ace_bundle"]["varlen"] is True
+    assert accel_manifest["ace_bundle"]["dit_seq"] == 1280
+    assert all(p.is_file() for p in flat_dir.iterdir())
+    # Exact two-way file coverage matching HtpAssetStaging.kt & BbpackInstaller.kt.
+    disk_files = {p.name for p in flat_dir.iterdir() if p.name != "accel_bundle_manifest.json"}
+    declared_files = {fn for sg in accel_manifest["subgraphs"].values() for fn in sg["files"]}
+    assert disk_files == declared_files
+    assert {"dit0.audit.json", "front_cond.audit.json"} <= declared_files
 
     priv = tmp_path / "ace_key.pem"
     pub_out = tmp_path / "ace_key.pub"

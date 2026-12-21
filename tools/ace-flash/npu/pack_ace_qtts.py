@@ -19,6 +19,15 @@ for _p in (str(HERE), str(REPO_ROOT / "tools" / "qtts-packer")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from condition import (  # noqa: E402
+    DEFAULT_LYRICS_MAX,
+    DEFAULT_PROMPT_MAX,
+    DEFAULT_TEXT_BUDGET,
+    DEFAULT_VARLEN_CAPACITY,
+    DEFAULT_VARLEN_FRAMES,
+    MAX_MANIFEST_CAPACITY,
+    MIN_MANIFEST_CAPACITY,
+)
 from extract import WeightsOnly  # noqa: E402
 from pack_decoder_vk import pack_weights_dict  # noqa: E402
 from qtts_packer.format import (  # noqa: E402
@@ -27,7 +36,7 @@ from qtts_packer.format import (  # noqa: E402
     TensorModule,
     write_qtts_container,
 )
-from qtts_packer.quant import quantize_q4_0_g32, quantize_q8_0_g32  # noqa: E402
+from qtts_packer.quant import quantize_q8_0_g32  # noqa: E402
 from qtts_packer.vocab_prune import PrunedVocab  # noqa: E402
 
 TOKENIZER_ENTRY = "dit/tokenizer/tokenizer.json"
@@ -47,6 +56,55 @@ LM_MUSIC_COUNT = SPECIAL_TOKENS["music_count"]
 LM_TOTAL_ROWS = LM_MUSIC_FIRST + LM_MUSIC_COUNT
 
 
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))
+
+
+def _validate_tokenizer_bytes(tok_bytes: bytes) -> int:
+    """Strictly validate tokenizer.json schema, IDs, merges, and vocab bound; return vocab_count."""
+    parsed = json.loads(tok_bytes.decode("utf-8", errors="strict"))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("model"), dict):
+        raise ValueError("tokenizer.json must be a JSON object with a model object")
+    model = parsed["model"]
+    vocab_map = model.get("vocab")
+    if not isinstance(vocab_map, dict) or not vocab_map:
+        raise ValueError("tokenizer.json model.vocab must be a non-empty object")
+    merges = model.get("merges")
+    if not isinstance(merges, list) or not merges:
+        raise ValueError("tokenizer.json model.merges must be a non-empty list")
+
+    seen_ids: set[int] = set()
+    max_id = -1
+    for tok, tid in vocab_map.items():
+        if not isinstance(tok, str):
+            raise ValueError(f"tokenizer.json vocab key must be str, got {type(tok).__name__}")
+        if not _is_strict_int(tid):
+            raise ValueError(f"tokenizer.json vocab ID for {tok!r} must be strict int, got {tid!r}")
+        tid_i = int(tid)
+        if not (0 <= tid_i < TEXT_VOCAB_ROWS):
+            raise ValueError(f"tokenizer.json vocab ID {tid_i} out of range [0, {TEXT_VOCAB_ROWS})")
+        if tid_i in seen_ids:
+            raise ValueError(f"tokenizer.json contains duplicate vocab ID {tid_i}")
+        seen_ids.add(tid_i)
+        max_id = max(max_id, tid_i)
+
+    added_tokens = parsed.get("added_tokens", [])
+    if not isinstance(added_tokens, list):
+        raise ValueError("tokenizer.json added_tokens must be a list")
+    for item in added_tokens:
+        if not isinstance(item, dict) or not _is_strict_int(item.get("id")):
+            raise ValueError(f"tokenizer.json added_tokens entry missing strict int id: {item!r}")
+        aid = int(item["id"])
+        if not (0 <= aid < TEXT_VOCAB_ROWS):
+            raise ValueError(f"tokenizer.json added_token id {aid} out of range [0, {TEXT_VOCAB_ROWS})")
+        max_id = max(max_id, aid)
+
+    count = max(len(vocab_map), max_id + 1)
+    if not (0 < count <= TEXT_VOCAB_ROWS):
+        raise ValueError(f"tokenizer.json vocab_count {count} exceeds limit {TEXT_VOCAB_ROWS}")
+    return count
+
+
 def extract_embedded_tokenizer(gguf_path: Path, entry_name: str = TOKENIZER_ENTRY) -> bytes:
     """Safely extract and validate `dit/tokenizer/tokenizer.json` from GGUF embedded files."""
     reader = WeightsOnly(gguf_path)
@@ -58,14 +116,19 @@ def extract_embedded_tokenizer(gguf_path: Path, entry_name: str = TOKENIZER_ENTR
         if key not in reader.fields:
             raise ValueError(f"GGUF missing required metadata field {key!r}")
     names = list(reader.fields["audiocpp.embedded_files.names"].contents())
-    offsets = [int(v) for v in reader.fields["audiocpp.embedded_files.offsets"].contents()]
-    if not names or len(offsets) != len(names) + 1:
-        raise ValueError(f"Invalid embedded_files table: {len(names)} names, {len(offsets)} offsets")
+    raw_offsets = list(reader.fields["audiocpp.embedded_files.offsets"].contents())
+    if not names or len(raw_offsets) != len(names) + 1:
+        raise ValueError(f"Invalid embedded_files table: {len(names)} names, {len(raw_offsets)} offsets")
+    if any(not _is_strict_int(v) for v in raw_offsets):
+        raise ValueError("embedded_files.offsets must contain only strict integers")
+    offsets = [int(v) for v in raw_offsets]
+    if offsets[0] < 0 or any(offsets[i] > offsets[i + 1] for i in range(len(offsets) - 1)):
+        raise ValueError("embedded_files.offsets must be non-negative and monotone non-decreasing")
     if entry_name not in names:
         raise ValueError(f"Embedded file {entry_name!r} not found in GGUF")
     idx = names.index(entry_name)
     start, end = offsets[idx], offsets[idx + 1]
-    if start < 0 or end <= start or (end - start) > MAX_TOKENIZER_BYTES:
+    if end <= start or (end - start) > MAX_TOKENIZER_BYTES:
         raise ValueError(f"Invalid embedded tokenizer bounds: start={start}, end={end}")
 
     file_size = gguf_path.stat().st_size
@@ -86,28 +149,16 @@ def extract_embedded_tokenizer(gguf_path: Path, entry_name: str = TOKENIZER_ENTR
         if raw_type != 9 or elem_type != 0:
             raise ValueError(f"embedded_files.data must be UINT8 array, got type={raw_type}/{elem_type}")
         data_start = fp.tell()
-        if end > arr_len or data_start + end > file_size:
-            raise ValueError(f"Embedded tokenizer exceeds file/array bounds (end={end}, arr_len={arr_len})")
+        if offsets[-1] > arr_len or data_start + offsets[-1] > file_size:
+            raise ValueError(
+                f"embedded_files.offsets exceeds file/array bounds (last={offsets[-1]}, arr_len={arr_len})"
+            )
         fp.seek(data_start + start)
         tok_bytes = fp.read(end - start)
     if len(tok_bytes) != end - start:
         raise ValueError("Short read extracting embedded tokenizer.json")
-    parsed = json.loads(tok_bytes.decode("utf-8", errors="strict"))
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("model", {}).get("vocab"), dict):
-        raise ValueError("Extracted tokenizer.json is missing model.vocab object")
+    _validate_tokenizer_bytes(tok_bytes)
     return tok_bytes
-
-
-def _tokenizer_vocab_count(tok_bytes: bytes) -> int:
-    parsed = json.loads(tok_bytes.decode("utf-8", errors="strict"))
-    vocab_map = parsed.get("model", {}).get("vocab", {})
-    max_id = max((int(v) for v in vocab_map.values()), default=-1)
-    for item in parsed.get("added_tokens", []):
-        max_id = max(max_id, int(item["id"]))
-    count = max(len(vocab_map), max_id + 1)
-    if count <= 0:
-        raise ValueError("Tokenizer vocabulary must be non-empty")
-    return count
 
 
 def _dequant_f32(weights: Mapping[str, Any], name: str) -> np.ndarray:
@@ -132,13 +183,11 @@ def _assert_shape(arr: np.ndarray, expected: tuple[int, ...], name: str) -> np.n
 def _quant_blob(
     name: str, arr: np.ndarray, module: TensorModule, embed_quant: str
 ) -> TensorBlob:
-    if embed_quant == "q8":
-        payload, dtype = quantize_q8_0_g32(arr, group_size=32), QuantDType.Q8_0G32
-    elif embed_quant == "q4":
-        payload, dtype = quantize_q4_0_g32(arr, group_size=32), QuantDType.Q4_0G32
-    else:
-        raise ValueError(f"Unsupported embed_quant {embed_quant!r}; expected 'q8' or 'q4'")
-    return TensorBlob(name, module, dtype, 32, tuple(arr.shape), payload)
+    if embed_quant != "q8":
+        raise ValueError(
+            f"Unsupported embed_quant {embed_quant!r}; only 'q8' (Q8_0G32) is supported by QttsContainer"
+        )
+    return TensorBlob(name, module, QuantDType.Q8_0G32, 32, tuple(arr.shape), quantize_q8_0_g32(arr, group_size=32))
 
 
 def _typed_blob(
@@ -173,19 +222,23 @@ def build_ace_qtts(
     vk_blob: bytes,
     tokenizer_bytes: bytes,
     embed_quant: str = "q8",
-    capacity: int = 1104,
-    frames: int = 768,
-    prompt_max: int = 256,
-    lyrics_max: int = 384,
-    text_budget: int = 510,
+    capacity: int = DEFAULT_VARLEN_CAPACITY,
+    frames: int = DEFAULT_VARLEN_FRAMES,
+    prompt_max: int = DEFAULT_PROMPT_MAX,
+    lyrics_max: int = DEFAULT_LYRICS_MAX,
+    text_budget: int = DEFAULT_TEXT_BUDGET,
 ) -> tuple[bytes, int]:
     """Serialize validated ACE Flash CPU/Vulkan tensors + tokenizer into a `.qtts` container."""
     if not vk_blob or len(vk_blob) % 256 != 0:
         raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
-    if capacity <= 0 or frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
-        raise ValueError("capacity, frames, prompt_max, lyrics_max, and text_budget must all be > 0")
+    if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
+        raise ValueError("frames, prompt_max, lyrics_max, and text_budget must all be > 0")
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity < frames:
+        raise ValueError(
+            f"capacity ({capacity}) must be in [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}] and >= frames ({frames})"
+        )
 
-    vocab_count = _tokenizer_vocab_count(tokenizer_bytes)
+    vocab_count = _validate_tokenizer_bytes(tokenizer_bytes)
     vocab = PrunedVocab(
         orig_vocab_size=vocab_count,
         pruned_to_orig_ids=np.arange(vocab_count, dtype=np.uint32),
@@ -232,11 +285,11 @@ def pack_ace_gguf_to_qtts(
     output_path: Path,
     *,
     embed_quant: str = "q8",
-    capacity: int = 1104,
-    frames: int = 768,
-    prompt_max: int = 256,
-    lyrics_max: int = 384,
-    text_budget: int = 510,
+    capacity: int = DEFAULT_VARLEN_CAPACITY,
+    frames: int = DEFAULT_VARLEN_FRAMES,
+    prompt_max: int = DEFAULT_PROMPT_MAX,
+    lyrics_max: int = DEFAULT_LYRICS_MAX,
+    text_budget: int = DEFAULT_TEXT_BUDGET,
 ) -> tuple[bytes, int]:
     """Extract, strictly validate shapes, quantize embeddings, and write ACE `.qtts`."""
     tok_bytes = extract_embedded_tokenizer(gguf_path)
@@ -294,12 +347,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("gguf", type=Path)
     p.add_argument("output", type=Path)
-    p.add_argument("--embed-quant", choices=["q8", "q4"], default="q8")
-    p.add_argument("--capacity", type=int, default=1104)
-    p.add_argument("--frames", type=int, default=768)
-    p.add_argument("--prompt-max", type=int, default=256)
-    p.add_argument("--lyrics-max", type=int, default=384)
-    p.add_argument("--text-budget", type=int, default=510)
+    p.add_argument("--embed-quant", choices=["q8"], default="q8")
+    p.add_argument("--capacity", type=int, default=DEFAULT_VARLEN_CAPACITY)
+    p.add_argument("--frames", type=int, default=DEFAULT_VARLEN_FRAMES)
+    p.add_argument("--prompt-max", type=int, default=DEFAULT_PROMPT_MAX)
+    p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
+    p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
     a = p.parse_args()
     fp, nbytes = pack_ace_gguf_to_qtts(
         a.gguf, a.output, embed_quant=a.embed_quant, capacity=a.capacity,

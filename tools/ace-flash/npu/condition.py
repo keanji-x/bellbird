@@ -15,6 +15,15 @@ MUSIC_EMB_DIM = 512
 TIME_ROWS = 2  # cos/sin positional embedding rows packed after latent frames
 VARLEN_AUDIO_ROW_MULT = 37  # src(1) + mask_emb(16) + time_emb(16) + music_emb(4)
 
+# Shared varlen bundle defaults & manifest bounds (cache_identity.h / voice-runtime manifest.rs).
+DEFAULT_VARLEN_CAPACITY = 2048
+DEFAULT_VARLEN_FRAMES = 768
+DEFAULT_PROMPT_MAX = 256
+DEFAULT_LYRICS_MAX = 384
+DEFAULT_TEXT_BUDGET = 510
+MIN_MANIFEST_CAPACITY = 64
+MAX_MANIFEST_CAPACITY = 4096
+
 
 def varlen_front_cond_rows(frames: int) -> int:
     """Return packed row count `[frames * 37, 128]` for varlen audio-only conditioning."""
@@ -42,15 +51,20 @@ def _save_front_step(weights: dict, directory: Path, frames: int, dit_seq: int) 
     )
 
 
-def _save_tail(weights: dict, directory: Path, frames: int, dit_seq: int, quant=None, calib=None) -> None:
+def _save_tail(
+    weights: dict, directory: Path, frames: int, dit_seq: int, quant=None, calib=None, *, masked: bool = False
+) -> None:
     """Export DiT exit projection `tail.onnx` slicing `[dit_seq - frames .. dit_seq)`."""
     prefix = dit_seq - frames
-    gt = Graph(weights, "dit", dit_seq, frames=frames, quant=quant, calib=calib)
+    gt = Graph(weights, "dit", dit_seq, frames=frames, quant=quant, calib=calib, masked=masked)
     gt.prefix = "dit/model."
     tail_out = gt.project(
         gt.project(gt.norm(gt.cut("x", 0, prefix, dit_seq), "final_norm"), "proj_out"),
         "flow_head",
     )
+    if masked:
+        # Zero padded audio rows so proj_out.bias / flow_head.bias never leak into output.
+        tail_out = gt.op("Mul", tail_out, gt.cut("valid_mask", 0, prefix, dit_seq))
     gt.save("x", tail_out, [dit_seq, HIDDEN_DIM], [frames, LATENT_DIM], directory / "tail.onnx")
 
 
@@ -241,7 +255,7 @@ def export_varlen_audio_front(
     g.save("x", audio_base, [packed_rows, LATENT_DIM], [frames, HIDDEN_DIM], directory / "front_cond.onnx")
 
     _save_front_step(weights, directory, frames, dit_seq)
-    _save_tail(weights, directory, frames, dit_seq, quant=quant, calib=calib)
+    _save_tail(weights, directory, frames, dit_seq, quant=quant, calib=calib, masked=True)
 
 
 if __name__ == "__main__":
