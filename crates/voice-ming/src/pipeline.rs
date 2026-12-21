@@ -1367,25 +1367,36 @@ mod tests {
             pre_growth + (24 * 256 * 128 * 2 * std::mem::size_of::<f32>()) as u64;
 
         let (entered_tx, entered_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
         let growth_published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let growth_published_reader = growth_published.clone();
         let resident_reader = resident.clone();
 
         let reader = std::thread::spawn(move || {
             entered_rx.recv().unwrap();
+            // Deterministically verify that the exact ScratchSlot mutex read by
+            // `scratch_heap_bytes()` is exclusively held while KV growth is in flight.
+            assert!(
+                matches!(
+                    resident_reader.scratch.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "ScratchSlot mutex was not held during mutate_scratch KV growth"
+            );
+            blocked_tx.send(()).unwrap();
             let observed = resident_reader.scratch_heap_bytes();
             let published = growth_published_reader.load(Ordering::Acquire);
             (observed, published)
         });
 
         resident.mutate_scratch(lease.state_mut(), |s| {
-            entered_tx.send(()).unwrap();
-            // Hold the single ScratchSlot mutex across KV growth so any concurrent reader
-            // is forced to wait until the post-growth size is atomically published.
-            std::thread::sleep(std::time::Duration::from_millis(30));
             s.cache.ensure_capacity(512);
             assert_eq!(s.cache.capacity(), 512);
             assert!(s.heap_bytes() >= expected_post_growth);
+            // Signal reader after KV capacity has grown but before `mutate_scratch`
+            // publishes `guard.leased_bytes` and drops the lock.
+            entered_tx.send(()).unwrap();
+            blocked_rx.recv().unwrap();
             growth_published.store(true, Ordering::Release);
         });
 
