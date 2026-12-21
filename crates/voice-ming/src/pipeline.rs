@@ -26,12 +26,14 @@ use voice_runtime::{
     *,
 };
 
-/// Default Perf-cluster thread cap for the B=1 dense backbone (matching `ClusterThreadPool`
-/// steady-state defaults while staying within the live OS `cpuset` / `core_ctl` core count).
-const MING_LM_MAX_THREADS: usize = 6;
-/// Standard short spin budget (~25–50 µs, matching `ClusterThreadPool` default) so layer
-/// barriers stay lock-free without burning CPU during the ~18 ms NPU acoustic phase.
-const MING_NORMAL_SPIN_ITERS: usize = 12_000;
+/// Default Perf-cluster thread cap for the B=1 dense backbone (4 Perf cores is the empirical
+/// bandwidth/power sweet spot for the ~358 MB/frame W8 GEMV on SM8750 without driving all 6
+/// Perf cores into high-frequency voltage states).
+const MING_LM_MAX_THREADS: usize = 4;
+/// Park background workers immediately after each single-dispatch `run_team` (24-layer step)
+/// since it is followed directly by an ~18 ms NPU acoustic phase where post-dispatch spinning
+/// only inflates Android EAS/schedutil frequency votes.
+const MING_NORMAL_SPIN_ITERS: usize = 0;
 
 fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
     residency == ResidencyState::Active && healthy
@@ -65,6 +67,42 @@ struct Resident {
     step: AcousticStep,
     prefill: Option<prefill::Prefill>,
     wave: Arc<Wave>,
+    /// Reusable per-stream CPU scratch/KV state so consecutive System TTS requests avoid
+    /// reallocating ~13 MB of buffers; automatically freed when `Resident` is dropped on park.
+    scratch: Mutex<Option<State>>,
+}
+
+struct ScratchLease<'a> {
+    slot: &'a Mutex<Option<State>>,
+    state: Option<State>,
+}
+
+impl<'a> ScratchLease<'a> {
+    fn acquire(slot: &'a Mutex<Option<State>>) -> Self {
+        let mut state = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        state.cache.reset();
+        Self {
+            slot,
+            state: Some(state),
+        }
+    }
+
+    fn state_mut(&mut self) -> &mut State {
+        self.state.as_mut().expect("active ScratchLease holds State")
+    }
+}
+
+impl Drop for ScratchLease<'_> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.state.take() {
+            state.cache.reset();
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+        }
+    }
 }
 
 pub struct MingPipeline {
@@ -114,6 +152,7 @@ impl ModelFactory for MingFactory {
             ClusterRole::PerfSteady,
             Some(MING_LM_MAX_THREADS),
         );
+        pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
         let model = MingPipeline {
             weights: Arc::new(CpuWeights::try_new(pkg, |p| Backbone::load(p))?),
             backend,
@@ -163,7 +202,15 @@ impl LoadedModel for MingPipeline {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map_or(0, |r| {
-                r.wave.heap_bytes() + r.prefill.as_ref().map_or(0, |p| p.cached_prefix_bytes())
+                let scratch_bytes = r
+                    .scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map_or(0, State::heap_bytes);
+                r.wave.heap_bytes()
+                    + r.prefill.as_ref().map_or(0, |p| p.cached_prefix_bytes())
+                    + scratch_bytes
             });
         MemoryFootprint {
             mmap_bytes: self.weights.borrow_owner().file_size_bytes() as u64,
@@ -203,6 +250,7 @@ impl LoadedModel for MingPipeline {
                 step,
                 wave,
                 prefill,
+                scratch: Mutex::new(None),
             }));
         }
         Ok(())
@@ -284,7 +332,7 @@ impl VoicePipeline for MingPipeline {
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
                     let lm = weights.borrow_dependent();
-                    let mut state = State::default();
+                    let mut state_lease = ScratchLease::acquire(&resident.scratch);
                     let mut rng = SplitMix64::new(lm.default_seed());
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
@@ -314,7 +362,7 @@ impl VoicePipeline for MingPipeline {
                         let hot = headroom.is_some_and(|h| h.is_hot());
                         let eco = effective_thermal >= ThermalLevel::Moderate
                             || headroom.is_some_and(|h| h.should_prefer_eco());
-                        pool.set_spin_iters(if eco { 0 } else { MING_NORMAL_SPIN_ITERS });
+                        pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
                         let thread_cap = thermal_max_threads(effective_thermal, hot)
                             .min(MING_LM_MAX_THREADS)
                             .min(live_mask.len().max(1));
@@ -335,7 +383,7 @@ impl VoicePipeline for MingPipeline {
                         resident.generate_streaming(
                             lm,
                             &cpu,
-                            &mut state,
+                            state_lease.state_mut(),
                             &mut wave_frag,
                             &req.voice_id,
                             &piece.spoken,

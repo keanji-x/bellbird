@@ -140,6 +140,32 @@ impl State {
     pub(super) fn cache_and_prefill(&mut self) -> (&mut KvCache, &mut PrefillScratch) {
         (&mut self.cache, &mut self.prefill)
     }
+
+    pub(super) fn heap_bytes(&self) -> u64 {
+        let kv_elems = self
+            .cache
+            .num_layers()
+            .saturating_mul(self.cache.capacity())
+            .saturating_mul(self.cache.kv_dim())
+            .saturating_mul(2);
+        let batch_f32s = self.batch.x.capacity()
+            + self.batch.h.capacity()
+            + self.batch.qkv.capacity()
+            + self.batch.attn.capacity()
+            + self.batch.gu.capacity()
+            + self.batch.act.capacity();
+        let prefill_bytes = (self.prefill.x.capacity() + self.prefill.y.capacity())
+            .saturating_mul(std::mem::size_of::<Hidden>())
+            + self
+                .prefill
+                .kv
+                .capacity()
+                .saturating_mul(std::mem::size_of::<f32>());
+        (kv_elems.saturating_mul(std::mem::size_of::<f32>())
+            + self.scratch.capacity()
+            + batch_f32s.saturating_mul(std::mem::size_of::<f32>())
+            + prefill_bytes) as u64
+    }
 }
 
 impl Default for State {

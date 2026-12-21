@@ -258,7 +258,14 @@ impl Drop for WorkerDoneGuard<'_> {
     }
 }
 
-/// Reusable lock-free generation barrier for [`ClusterThreadPool::run_team`].
+/// Short lock-free spin budget for [`TeamBarrier::wait`] (~8–15 µs) covering uncontended
+/// per-layer serial phases (RMSNorm/RoPE/quantize) with zero syscall overhead before falling
+/// back to a genuine kernel `Condvar` sleep (avoiding infinite `yield_now()` busy-burn on
+/// exclusively pinned cores when a sibling is OS-preempted).
+const TEAM_BARRIER_SPIN_ITERS: usize = 1_024;
+
+/// Reusable generation barrier (lock-free spin fast path with `Condvar` slow-path parking) for
+/// [`ClusterThreadPool::run_team`].
 ///
 /// Allows multi-layer CPU loops to synchronize across phases inside a single team dispatch
 /// without re-entering the pool dispatcher between operators. Automatically wakes all waiting
@@ -268,6 +275,9 @@ pub struct TeamBarrier {
     arrived: CachePadded<AtomicUsize>,
     generation: CachePadded<AtomicUsize>,
     poisoned: CachePadded<AtomicBool>,
+    waiters: CachePadded<AtomicUsize>,
+    park_lock: Mutex<()>,
+    park_cv: Condvar,
 }
 
 impl TeamBarrier {
@@ -277,11 +287,18 @@ impl TeamBarrier {
             arrived: CachePadded(AtomicUsize::new(0)),
             generation: CachePadded(AtomicUsize::new(0)),
             poisoned: CachePadded(AtomicBool::new(false)),
+            waiters: CachePadded(AtomicUsize::new(0)),
+            park_lock: Mutex::new(()),
+            park_cv: Condvar::new(),
         }
     }
 
     fn poison(&self) {
-        self.poisoned.0.store(true, Ordering::Release);
+        self.poisoned.0.store(true, Ordering::SeqCst);
+        if self.waiters.0.load(Ordering::SeqCst) > 0 {
+            let _guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.park_cv.notify_all();
+        }
     }
 
     /// Wait for all team members to reach this barrier. Returns `false` if a sibling panicked.
@@ -295,21 +312,33 @@ impl TeamBarrier {
             self.arrived.0.store(0, Ordering::Relaxed);
             self.generation
                 .0
-                .store(gen.wrapping_add(1), Ordering::Release);
+                .store(gen.wrapping_add(1), Ordering::SeqCst);
+            if self.waiters.0.load(Ordering::SeqCst) > 0 {
+                let _guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.park_cv.notify_all();
+            }
             return !self.poisoned.0.load(Ordering::Acquire);
         }
-        let mut spins = 0usize;
-        while self.generation.0.load(Ordering::Acquire) == gen {
+        for _ in 0..TEAM_BARRIER_SPIN_ITERS {
+            if self.generation.0.load(Ordering::Acquire) != gen {
+                return !self.poisoned.0.load(Ordering::Acquire);
+            }
             if self.poisoned.0.load(Ordering::Acquire) {
                 return false;
             }
-            if spins < 8_000 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                thread::yield_now();
-            }
+            std::hint::spin_loop();
         }
+        // Slow path: park in the kernel instead of burning 100% CPU in an infinite `yield_now()`
+        // loop on exclusively pinned cores. Uses SeqCst Dekker pairing with `generation`/`poisoned`
+        // so no wakeup can be missed.
+        let mut guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.0.fetch_add(1, Ordering::SeqCst);
+        while self.generation.0.load(Ordering::SeqCst) == gen
+            && !self.poisoned.0.load(Ordering::SeqCst)
+        {
+            guard = self.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        self.waiters.0.fetch_sub(1, Ordering::SeqCst);
         !self.poisoned.0.load(Ordering::Acquire)
     }
 }
@@ -1435,5 +1464,46 @@ mod tests {
             });
         }));
         assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"team boom"));
+    }
+
+    #[test]
+    fn run_team_slow_path_parks_and_wakes_and_handles_delayed_panic() {
+        let wait_until_all_parked = |barrier: &TeamBarrier, expected: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while barrier.waiters.0.load(Ordering::SeqCst) < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {expected} sibling workers to enter Condvar park"
+                );
+                thread::yield_now();
+            }
+        };
+
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let done = AtomicUsize::new(0);
+        pool.run_team(|tid, _, barrier| {
+            if tid == 0 {
+                wait_until_all_parked(barrier, 3);
+            }
+            assert!(barrier.wait());
+            done.fetch_add(1, Ordering::Relaxed);
+            assert!(barrier.wait());
+        });
+        assert_eq!(done.load(Ordering::Relaxed), 4);
+
+        let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            panic_pool.run_team(|tid, _, barrier| {
+                if tid == 0 {
+                    wait_until_all_parked(barrier, 3);
+                    panic!("delayed team boom");
+                }
+                let _ = barrier.wait();
+            });
+        }));
+        assert_eq!(
+            res.unwrap_err().downcast_ref::<&str>(),
+            Some(&"delayed team boom")
+        );
     }
 }
