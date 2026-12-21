@@ -27,11 +27,25 @@ import zipfile
 from pathlib import Path
 from typing import Any, Mapping
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent.parent / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from bellbird_tools.fs_safe import (  # noqa: E402
+    assert_no_symlink_ancestors as _fs_assert_no_symlink_ancestors,
+    assert_regular_file_no_symlink as _fs_assert_regular_file_no_symlink,
+    make_no_dup_object_pairs_hook as _make_no_dup_hook,
+    sha256_file as _fs_sha256_file,
+)
+from bellbird_tools.qtts_header import (  # noqa: E402
+    QTTS_HEADER_LEN as QTTS_HEADER_BYTES,
+    QTTS_MAGIC,
+    read_qtts_header as _read_qtts_header,
+    verify_qtts_header_bytes as _verify_qtts_header_bytes,
+)
+
 PACK_SCHEMA_VERSION = 1
 MANIFEST_NAME = "pack_manifest.json"
 SIGNATURE_NAME = "pack_manifest.sig"
-QTTS_MAGIC = b"QTTS0001"
-QTTS_HEADER_BYTES = 128
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SIGNATURE_BYTES = 256
 MAX_ZIP_ENTRIES = 512
@@ -134,36 +148,21 @@ def _is_allowed_content_path(rel: str, model_file: str, accel_backend: str) -> b
 
 def _assert_no_symlink_ancestors(path: Path, boundary: Path | None = None) -> None:
     """Reject any symlink component on [path] and every ancestor up to [boundary] (or root)."""
-    cur = path if path.is_absolute() else (Path.cwd() / path)
-    stop = None
-    if boundary is not None:
-        stop = boundary if boundary.is_absolute() else (Path.cwd() / boundary)
-    while True:
-        try:
-            st = os.lstat(cur)
-        except OSError as exc:
-            raise BbpackError(f"Cannot stat {cur}: {exc}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise BbpackError(f"Symlink ancestor rejected: {cur}")
-        if stop is not None and cur == stop:
-            break
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
+    _fs_assert_no_symlink_ancestors(
+        path,
+        boundary=boundary,
+        allow_missing=False,
+        error_cls=BbpackError,
+    )
 
 
 def _assert_regular_file_no_symlink(path: Path, boundary: Path | None = None) -> os.stat_result:
-    _assert_no_symlink_ancestors(path, boundary=boundary)
-    try:
-        st = os.lstat(path)
-    except OSError as exc:
-        raise BbpackError(f"Cannot stat {path}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise BbpackError(f"Symlink rejected: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise BbpackError(f"Non-regular file rejected: {path}")
-    return st
+    return _fs_assert_regular_file_no_symlink(
+        path,
+        boundary=boundary,
+        check_ancestors=True,
+        error_cls=BbpackError,
+    )
 
 
 def _assert_directory_no_symlink(path: Path, boundary: Path | None = None) -> None:
@@ -179,27 +178,14 @@ def _assert_directory_no_symlink(path: Path, boundary: Path | None = None) -> No
 
 
 def read_qtts_model_fp(path: Path) -> str:
-    """Validate QTTS0001 header and return 32-char lowercase hex modelFp."""
-    st = _assert_regular_file_no_symlink(path)
-    if st.st_size < QTTS_HEADER_BYTES:
-        raise BbpackError(f"QTTS file too small ({st.st_size} bytes): {path}")
-    with path.open("rb") as f:
-        hdr = f.read(QTTS_HEADER_BYTES)
-    if len(hdr) < QTTS_HEADER_BYTES or hdr[:8] != QTTS_MAGIC:
-        raise BbpackError(f"Invalid QTTS0001 magic in {path}")
-    return hdr[16:32].hex()
+    """Validate QTTS0001 header (magic, version, CRC32) and return 32-char lowercase hex modelFp."""
+    _assert_regular_file_no_symlink(path)
+    return _read_qtts_header(path, verify_crc=True, error_cls=BbpackError)["model_fp_hex"]
 
 
 def _sha256_file(path: Path) -> str:
     _assert_regular_file_no_symlink(path)
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    return _fs_sha256_file(path, chunk_bytes=HASH_CHUNK_BYTES)
 
 
 def _canonical_manifest_bytes(manifest: Mapping[str, Any]) -> bytes:
@@ -211,13 +197,7 @@ def _canonical_manifest_bytes(manifest: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def _no_dup_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in obj:
-            raise BbpackError(f"Duplicate JSON key in {MANIFEST_NAME}: {k!r}")
-        obj[k] = v
-    return obj
+_no_dup_object_pairs_hook = _make_no_dup_hook(error_cls=BbpackError, context=MANIFEST_NAME)
 
 
 def _strict_parse_manifest_bytes(raw: bytes) -> dict[str, Any]:
@@ -917,9 +897,19 @@ def verify_bbpack(
                     f"SHA-256 mismatch for {rel!r}: expected {expected_sha}, got {actual_sha}"
                 )
             if rel == model_file:
-                if len(header) < QTTS_HEADER_BYTES or bytes(header[:8]) != QTTS_MAGIC:
-                    raise BbpackError(f"Invalid QTTS0001 magic in archive entry {model_file!r}")
-                actual_fp = bytes(header[16:32]).hex()
+                if entry_bytes_read != info.file_size:
+                    raise BbpackError(
+                        f"ZIP entry size mismatch for {model_file!r}: "
+                        f"header={info.file_size}, actual={entry_bytes_read}"
+                    )
+                hdr_info = _verify_qtts_header_bytes(
+                    bytes(header),
+                    verify_crc=True,
+                    file_size=entry_bytes_read,
+                    path_label=f"archive entry {model_file!r}",
+                    error_cls=BbpackError,
+                )
+                actual_fp = hdr_info["model_fp_hex"]
                 if actual_fp != manifest["modelFp"]:
                     raise BbpackError(
                         f"modelFp mismatch for {model_file!r}: expected {manifest['modelFp']}, got {actual_fp}"

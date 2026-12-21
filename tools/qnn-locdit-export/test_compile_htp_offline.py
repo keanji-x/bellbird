@@ -1102,3 +1102,34 @@ def test_protobuf_malformed_varint_and_k_in_0_shape_guards(tmp_path: Path) -> No
     )
     dup_meta = cho.inspect_onnx_ctx_file(ctx_dup_k)
     assert dup_meta.has_k_in_0 is True and dup_meta.lm_kv_shape is None
+
+
+def test_cap_ir_only_cli_caps_onnx_header(tmp_path: Path, monkeypatch, capsys):
+    calls: list[tuple[Path, int]] = []
+    p1 = tmp_path / "a.ctx.onnx"
+    p2 = tmp_path / "b.ctx.onnx"
+
+    def _fake_cap(path: Path, max_ir: int) -> bool:
+        calls.append((path, max_ir))
+        return path == p1
+
+    monkeypatch.setattr(cho, "cap_ir_version", _fake_cap)
+    rc = cho.main(["--cap-ir-only", str(p1), str(p2), "--ir-version", "9"])
+    assert rc == 0
+    assert calls == [(p1, 9), (p2, 9)]
+    out = capsys.readouterr().out
+    assert f"{p1} capped=True" in out
+    assert f"{p2} capped=False" in out
+
+    # --dry-run must NOT invoke cap_ir_version or mutate disk.
+    calls.clear()
+    rc_dry = cho.main(["--cap-ir-only", str(p1), str(p2), "--ir-version", "9", "--dry-run"])
+    assert rc_dry == 0
+    assert calls == []
+    out_dry = capsys.readouterr().out
+    assert f"[dry-run] would cap {p1} ir_version <= 9" in out_dry
+    assert f"[dry-run] would cap {p2} ir_version <= 9" in out_dry
+
+    # Non-cap mode still requires --arch and --out-dir.
+    with pytest.raises(ValueError, match="--arch and --out-dir are required"):
+        cho.main([])

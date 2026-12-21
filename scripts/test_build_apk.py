@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,8 @@ def _make_fake_qtts(path: Path, fp_hex: str, *, encoder_stripped: bool = False, 
     struct.pack_into("<II", hdr, 8, 1, flags)
     hdr[16:32] = bytes.fromhex(fp_hex)
     struct.pack_into("<QQ", hdr, 32, 128, len(meta))
+    crc = zlib.crc32(hdr[:100]) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 100, crc)
     path.write_bytes(bytes(hdr) + meta)
 
 

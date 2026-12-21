@@ -10,63 +10,26 @@ from __future__ import annotations
 
 import argparse
 import sys
-import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-REGISTRY_PATH = REPO_ROOT / "crates" / "voice-hal" / "soc_registry.toml"
+_TOOLS_DIR = str(REPO_ROOT / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from bellbird_tools.soc_registry import SOC_REGISTRY_PATH as REGISTRY_PATH, load_soc_registry  # noqa: E402
+
 HEADER_PATH = REPO_ROOT / "crates" / "voice-hal" / "include" / "voice_soc_arches.h"
 
 
 def render_header(registry_path: Path) -> str:
-    data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
-    schema_version = data.get("schema_version")
-    if type(schema_version) is not int or schema_version != 1:
-        raise ValueError(f"Unsupported soc_registry.toml schema_version: {schema_version!r}")
-
-    arches = data.get("hexagon_arch")
-    socs = data.get("soc")
-    if not isinstance(arches, list) or not arches:
-        raise ValueError("soc_registry.toml must define a non-empty [[hexagon_arch]] list")
-    if not isinstance(socs, list) or not socs:
-        raise ValueError("soc_registry.toml must define a non-empty [[soc]] list")
-
-    seen: set[int] = set()
-    entries: list[tuple[int, str, int, int]] = []
-    for item in arches:
-        arch = item["arch"]
-        target_tag = item["target_tag"]
-        raw_w4 = item["native_w4a16"]
-        pref_bits = item["preferred_weight_bits"]
-        default_model = item["default_qnn_soc_model"]
-        if type(arch) is not int or not (68 <= arch <= 99):
-            raise ValueError(f"Invalid Hexagon arch: {arch!r}")
-        if type(raw_w4) is not bool:
-            raise ValueError(f"native_w4a16 must be bool for v{arch}: {raw_w4!r}")
-        if type(pref_bits) is not int or pref_bits != (4 if raw_w4 else 8):
-            raise ValueError(f"Inconsistent preferred_weight_bits={pref_bits!r} for v{arch}")
-        if type(default_model) is not int or default_model <= 0:
-            raise ValueError(f"Invalid default_qnn_soc_model={default_model!r} for v{arch}")
-        if arch in seen:
-            raise ValueError(f"Duplicate Hexagon arch: {arch}")
-        if type(target_tag) is not str or target_tag != f"qnn:v{arch}":
-            raise ValueError(f"Mismatched target_tag {target_tag!r} for arch {arch}")
-        if not any(
-            s.get("vendor") == "qualcomm"
-            and type(s.get("hexagon_arch")) is int
-            and s.get("hexagon_arch") == arch
-            and type(s.get("qnn_soc_model")) is int
-            and s.get("qnn_soc_model") == default_model
-            for s in socs
-        ):
-            raise ValueError(
-                f"default_qnn_soc_model={default_model} for v{arch} matches no [[soc]] entry"
-            )
-        native_w4a16 = 1 if raw_w4 else 0
-        seen.add(arch)
-        entries.append((arch, target_tag, native_w4a16, pref_bits))
-
-    entries.sort(key=lambda e: e[0])
+    data = load_soc_registry(registry_path)
+    entries = sorted(
+        (
+            (item["arch"], item["target_tag"], 1 if item["native_w4a16"] else 0, item["preferred_weight_bits"])
+            for item in data["hexagon_arch"]
+        ),
+        key=lambda e: e[0],
+    )
     cases = "\n".join(f"        case {arch}u:" for arch, _, _, _ in entries)
     w4_cases = "\n".join(
         f"        case {arch}u:" for arch, _, native_w4a16, _ in entries if native_w4a16

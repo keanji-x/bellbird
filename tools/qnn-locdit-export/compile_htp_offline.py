@@ -1252,7 +1252,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--arch",
-        required=True,
+        default=None,
         choices=sorted(HEXAGON_TARGETS.keys()),
         help="Target Hexagon architecture bucket (e.g. v75, v79, v81).",
     )
@@ -1263,7 +1263,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=Path,
         help="Directory with exported .onnx graphs (optional with --emit-bundle-manifest-only).",
     )
-    p.add_argument("--out-dir", required=True, type=Path, help="Output directory for .ctx.onnx/.bin.")
+    p.add_argument("--out-dir", default=None, type=Path, help="Output directory for .ctx.onnx/.bin.")
+    p.add_argument(
+        "--cap-ir-only",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="Cap ONNX header ir_version <= --ir-version on the given .ctx.onnx files and exit.",
+    )
     p.add_argument(
         "--qnn-sdk-version",
         default=None,
@@ -1317,6 +1324,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if args.cap_ir_only is not None:
+        if args.dry_run:
+            for path in args.cap_ir_only:
+                print(f"[dry-run] would cap {path} ir_version <= {args.ir_version}", flush=True)
+            return 0
+        for path in args.cap_ir_only:
+            capped = cap_ir_version(path, args.ir_version)
+            print(f"{path} capped={capped}", flush=True)
+        return 0
+    if args.arch is None or args.out_dir is None:
+        raise ValueError("--arch and --out-dir are required unless --cap-ir-only is passed")
     target = resolve_target(args.arch, args.profile)
     if args.full_npu_b4:
         if not target.native_w4a16 or args.subgraphs != list(layout.PRIMARY):

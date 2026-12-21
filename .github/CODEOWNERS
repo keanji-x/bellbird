@@ -14,5 +14,7 @@
 
 # CI/CD, branch governance & release automation
 /.github/ @keanji-x
-/scripts/release.sh @keanji-x
+/scripts/build-apk.py @keanji-x
+/scripts/bbpack.py @keanji-x
+/scripts/release_catalog.py @keanji-x
 /tools/detect-app/build.sh @keanji-x
