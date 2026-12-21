@@ -192,6 +192,12 @@ def _dequant_slice_f32(t: Any, start: int, end: int, name: str) -> np.ndarray:
     return np.ascontiguousarray(chunk, dtype=np.float32)
 
 
+def _validate_finite_rows(t: Any, start: int, end: int, name: str, row_chunk: int = 4096) -> None:
+    """Validate finiteness of rows [start:end] in bounded row chunks without full allocation."""
+    for s in range(start, end, row_chunk):
+        _dequant_slice_f32(t, s, min(s + row_chunk, end), name)
+
+
 def _quantize_q8_0_g32_chunked(
     tensor_or_arr: Any,
     expected_shape: tuple[int, int],
@@ -400,6 +406,7 @@ def pack_ace_gguf_to_qtts(
     loop_shape = _tensor_shape(loop_init_t)
     if len(loop_shape) != 2 or loop_shape[1] != 2048 or capacity > loop_shape[0]:
         raise ValueError(f"Invalid loop/initial_state shape {loop_shape} for capacity={capacity}")
+    _validate_finite_rows(loop_init_t, capacity, loop_shape[0], "loop/initial_state")
     blobs += [
         _typed_blob("ace.lm.loop_initial", _dequant_slice_f32(loop_init_t, 0, capacity, "ace.lm.loop_initial"), TensorModule.TALKER, QuantDType.F16),
         _typed_blob("ace.lm.loop_decay", _assert_shape(_dequant_f32(weights, "loop/decay"), (2048,), "ace.lm.loop_decay"), TensorModule.TALKER, QuantDType.F32),

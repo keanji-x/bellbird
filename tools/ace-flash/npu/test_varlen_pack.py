@@ -475,3 +475,43 @@ def test_quantize_q8_0_g32_chunked_matches_full_and_rejects_bad():
         paq._quantize_q8_0_g32_chunked(arr[:, :60], (13, 60), "bad_k", row_chunk=5)
     with pytest.raises(ValueError, match="out of bounds"):
         paq._quantize_q8_0_g32_chunked(arr, (13, 64), "bad_slice", row_slice=(2, 14), row_chunk=5)
+
+    # Unused tail rows (e.g. loop/initial_state[capacity:]) must still be checked in bounded chunks.
+    tail_bad = np.zeros((13, 64), dtype=np.float32)
+    tail_bad[11, 0] = np.nan
+    paq._validate_finite_rows(tail_bad, 0, 5, "loop/initial_state", row_chunk=4)
+    with pytest.raises(ValueError, match="Non-finite"):
+        paq._validate_finite_rows(tail_bad, 5, 13, "loop/initial_state", row_chunk=4)
+
+
+def test_pack_ace_gguf_rejects_nan_in_unused_loop_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """pack_ace_gguf_to_qtts rejects a BF16 NaN in loop/initial_state at row >= capacity."""
+    import gguf as gguf_mod
+
+    cap = 2048
+    loop_f32 = np.zeros((cap + 2, 2048), dtype=np.float32)
+    loop_f32[cap, 0] = np.nan
+    loop_bf16 = gguf_mod.quants.quantize(loop_f32, gguf_mod.GGMLQuantizationType.BF16)
+
+    class _StubTensor:
+        def __init__(self, data, ttype, shape):
+            self.data, self.tensor_type, self.shape = data, ttype, shape
+
+    t_map = {
+        "dit/prompt_encoder.embed_tokens.weight": _StubTensor(np.zeros((1, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (1024, paq.TEXT_VOCAB_ROWS)),
+        "dit/lyrics_encoder.embed_tokens.weight": _StubTensor(np.zeros((1, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (1024, paq.TEXT_VOCAB_ROWS)),
+        "lm/model.language_model.embed_tokens.weight": _StubTensor(np.zeros((paq.LM_TOTAL_ROWS, 1), np.float32), gguf_mod.GGMLQuantizationType.F32, (2048, paq.LM_TOTAL_ROWS)),
+        "lm/model.language_model.norm.weight": _StubTensor(np.zeros((2048,), np.float32), gguf_mod.GGMLQuantizationType.F32, (2048,)),
+        "loop/initial_state": _StubTensor(loop_bf16, gguf_mod.GGMLQuantizationType.BF16, (2048, cap + 2)),
+    }
+
+    class _StubReader:
+        def __init__(self, _path):
+            self.fields = {"audiocpp.tensor_names": type("F", (), {"contents": lambda _s: list(t_map)})()}
+            self.tensors = list(t_map.values())
+
+    monkeypatch.setattr(paq, "extract_embedded_tokenizer", lambda _p: json.dumps({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": ["a a"]}}).encode())
+    monkeypatch.setattr(paq, "WeightsOnly", _StubReader)
+    monkeypatch.setattr(paq, "_quantize_q8_0_g32_chunked", lambda *a, **k: b"")
+    with pytest.raises(ValueError, match="Non-finite.*loop/initial_state"):
+        paq.pack_ace_gguf_to_qtts(tmp_path / "unused.gguf", tmp_path / "out.qtts", capacity=cap)
