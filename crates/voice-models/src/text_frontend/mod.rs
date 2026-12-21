@@ -1149,3 +1149,41 @@ fn split_impl(
     }
     out
 }
+
+/// Maximum character length of a single owner segment emitted for batched synthesis (`B=4`).
+pub const MAX_BATCH_SEGMENT_CHARS: usize = 96;
+
+/// Split a raw string into trimmed, `MAX_BATCH_SEGMENT_CHARS`-bounded segments matching batched
+/// synthesis (`B=4`) planning and reader-side alignment.
+pub fn split_batch_segments(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for piece in split_sentences(raw) {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() <= MAX_BATCH_SEGMENT_CHARS {
+            parts.push(trimmed.to_owned());
+        } else {
+            // Hard char-boundary split for abnormally long unpunctuated runs.
+            let mut start_byte = 0usize;
+            let mut count = 0usize;
+            for (byte_idx, _) in trimmed.char_indices() {
+                if count == MAX_BATCH_SEGMENT_CHARS {
+                    let chunk = trimmed[start_byte..byte_idx].trim();
+                    if !chunk.is_empty() {
+                        parts.push(chunk.to_owned());
+                    }
+                    start_byte = byte_idx;
+                    count = 0;
+                }
+                count += 1;
+            }
+            let tail = trimmed[start_byte..].trim();
+            if !tail.is_empty() {
+                parts.push(tail.to_owned());
+            }
+        }
+    }
+    parts
+}

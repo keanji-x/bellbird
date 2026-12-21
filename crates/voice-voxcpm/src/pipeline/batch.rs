@@ -24,8 +24,11 @@ use voice_runtime::diagnostics;
 use voice_runtime::profile::Stage;
 use voice_runtime::stream::WorkerPermit;
 use voice_runtime::thermal;
-use crate::voice_store::is_valid_custom_voice_id;
-use crate::BatchSynthesisPipeline;
+use voice_models::text_frontend::split_batch_segments;
+#[cfg(test)]
+pub(super) use voice_models::text_frontend::MAX_BATCH_SEGMENT_CHARS;
+use voice_models::voice_store::is_valid_custom_voice_id;
+use voice_models::BatchSynthesisPipeline;
 
 impl VoxCpm15Pipeline {
     pub(super) fn synthesize_batch_stream_impl(
@@ -36,7 +39,7 @@ impl VoxCpm15Pipeline {
         control_prompt: Option<String>,
         cancel: CancelToken,
         thermal: ThermalLevel,
-    ) -> Result<Box<dyn crate::BatchPcmStream>, TtsError> {
+    ) -> Result<Box<dyn voice_models::BatchPcmStream>, TtsError> {
         let output_hz = self.output_hz;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -54,7 +57,7 @@ impl VoxCpm15Pipeline {
         let speech_rate = speech_rate.clamp(0.5, 2.5);
         let style_control = control_prompt
             .as_deref()
-            .and_then(crate::style::sanitize_control_prompt);
+            .and_then(voice_models::style::sanitize_control_prompt);
         let is_custom_voice = is_valid_custom_voice_id(&voice_id);
         let builtin_voice_info = if !is_custom_voice {
             self.voices.iter().find(|voice| voice.voice_id == voice_id).cloned()
@@ -565,8 +568,6 @@ impl VoxCpm15Pipeline {
     }
 }
 
-pub(super) const MAX_BATCH_SEGMENT_CHARS: usize = 96;
-
 pub(super) struct PlannedBatchSegment {
     pub(super) owner_idx: usize,
     pub(super) text: String,
@@ -577,41 +578,12 @@ pub(super) struct PlannedBatch {
     pub(super) segments: Vec<PlannedBatchSegment>,
 }
 
-/// Preprocess caller batch sentences through `split_sentences` and cap each segment to
-/// `MAX_BATCH_SEGMENT_CHARS` so empty/punctuation-only items emit 0 patches and oversized items
-/// never overflow the B=4 KV cache.
+/// Preprocess caller batch sentences through `split_batch_segments` so empty/punctuation-only
+/// items emit 0 patches and oversized items never overflow the B=4 KV cache.
 pub(super) fn plan_batch_segments(sentences: &[String]) -> PlannedBatch {
     let mut segments = Vec::new();
     for (owner_idx, raw) in sentences.iter().enumerate() {
-        let mut owner_parts: Vec<String> = Vec::new();
-        for piece in crate::text_frontend::split_sentences(raw) {
-            let trimmed = piece.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.chars().count() <= MAX_BATCH_SEGMENT_CHARS {
-                owner_parts.push(trimmed.to_owned());
-            } else {
-                // Hard char-boundary split for abnormally long unpunctuated runs.
-                let mut start_byte = 0usize;
-                let mut count = 0usize;
-                for (byte_idx, _) in trimmed.char_indices() {
-                    if count == MAX_BATCH_SEGMENT_CHARS {
-                        let chunk = trimmed[start_byte..byte_idx].trim();
-                        if !chunk.is_empty() {
-                            owner_parts.push(chunk.to_owned());
-                        }
-                        start_byte = byte_idx;
-                        count = 0;
-                    }
-                    count += 1;
-                }
-                let tail = trimmed[start_byte..].trim();
-                if !tail.is_empty() {
-                    owner_parts.push(tail.to_owned());
-                }
-            }
-        }
+        let owner_parts = split_batch_segments(raw);
         let n = owner_parts.len();
         for (i, text) in owner_parts.into_iter().enumerate() {
             segments.push(PlannedBatchSegment {
@@ -622,15 +594,6 @@ pub(super) fn plan_batch_segments(sentences: &[String]) -> PlannedBatch {
         }
     }
     PlannedBatch { segments }
-}
-
-/// Replay exactly the same owner-local cuts for optional reader-side alignment.
-pub(crate) fn batch_alignment_segments(raw: &str) -> Vec<String> {
-    plan_batch_segments(&[raw.to_owned()])
-        .segments
-        .into_iter()
-        .map(|segment| segment.text)
-        .collect()
 }
 
 pub(crate) enum BatchStreamItem {
@@ -718,7 +681,7 @@ impl Drop for BatchChannelStream {
     }
 }
 
-impl crate::BatchPcmStream for BatchChannelStream {
+impl voice_models::BatchPcmStream for BatchChannelStream {
     fn report_runway(&mut self, seconds: f64) {
         self.runway.report(seconds);
     }
@@ -726,7 +689,7 @@ impl crate::BatchPcmStream for BatchChannelStream {
     fn read_pcm_into(
         &mut self,
         out_buf: &mut [u8],
-    ) -> Result<Option<crate::BatchChunkMeta>, TtsError> {
+    ) -> Result<Option<voice_models::BatchChunkMeta>, TtsError> {
         if self.finished {
             return Ok(None);
         }
@@ -758,7 +721,7 @@ impl crate::BatchPcmStream for BatchChannelStream {
                 if !fully_drained {
                     self.pending = Some((sentence_idx, bytes, next_offset, item_done));
                 }
-                return Ok(Some(crate::BatchChunkMeta {
+                return Ok(Some(voice_models::BatchChunkMeta {
                     bytes_written: take as u32,
                     sentence_index: sentence_idx,
                     sentence_done: item_done && fully_drained,
@@ -783,7 +746,7 @@ impl crate::BatchPcmStream for BatchChannelStream {
                 }
                 Ok(BatchStreamItem::Done) => {
                     self.finished = true;
-                    return Ok(Some(crate::BatchChunkMeta {
+                    return Ok(Some(voice_models::BatchChunkMeta {
                         bytes_written: 0,
                         sentence_index: 0,
                         sentence_done: false,

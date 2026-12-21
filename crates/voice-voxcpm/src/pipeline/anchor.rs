@@ -16,8 +16,8 @@ use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
 use voice_runtime::package::QttsContainer;
-use crate::ref_audio::preprocess_reference_pcm16;
-use crate::voice_store::AnchorOrigin;
+use voice_models::ref_audio::preprocess_reference_pcm16;
+use voice_models::voice_store::AnchorOrigin;
 
 pub(super) const CANONICAL_BUILTIN_ANCHOR_TEXT: &str =
     "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。";

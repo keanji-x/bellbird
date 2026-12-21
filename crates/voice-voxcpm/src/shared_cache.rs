@@ -14,7 +14,7 @@ use voice_runtime::package::QttsContainer;
 /// VoxCPM 1.5's speaker timbre 100% consistently across every sentence and session!
 #[derive(Debug, Clone)]
 pub struct VoxCpmVoicePrompt {
-    pub(crate) origin: crate::voice_store::AnchorOrigin,
+    pub(crate) origin: voice_models::voice_store::AnchorOrigin,
     pub prompt_text: String,
     pub prompt_patches: Vec<Vec<f32>>,
     /// Optional cached `feat_encoder` embeddings `[P_ref * hidden_size]` so subsequent sentences
@@ -105,7 +105,7 @@ pub(crate) fn prompt_cache_key(
     if is_custom_voice {
         return voice_id.to_owned();
     }
-    match explicit_style_control.and_then(crate::style::sanitize_control_prompt) {
+    match explicit_style_control.and_then(voice_models::style::sanitize_control_prompt) {
         Some(ctrl) => format!("{voice_id}{STYLE_PROMPT_KEY_SEP}{ctrl}"),
         None => voice_id.to_owned(),
     }
@@ -187,7 +187,7 @@ impl VoxCpmSharedCache {
             .split(STYLE_PROMPT_KEY_SEP)
             .next()
             .unwrap_or(cache_key);
-        if crate::voice_store::is_valid_custom_voice_id(base_voice_id) {
+        if voice_models::voice_store::is_valid_custom_voice_id(base_voice_id) {
             return None;
         }
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());

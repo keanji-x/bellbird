@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use voice_contract::{CancelToken, ModelSource, AUDIO_SAMPLE_RATE};
 use voice_hal::{dsp::SonicTimeScaler, ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::text_frontend::split_sentences;
-use voice_models::voxcpm15::accel::{resolve_voxcpm_htp_bundle, PatchSolveInput};
-use voice_models::voxcpm15::{
+use voice_voxcpm::accel::{resolve_voxcpm_htp_bundle, PatchSolveInput};
+use voice_voxcpm::{
     fill_deterministic_gaussian, AudioVaeDecoder, AudioVaeStage, StreamingResampler, VoxCpm15Dims,
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };

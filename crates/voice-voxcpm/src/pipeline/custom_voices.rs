@@ -29,8 +29,8 @@ use voice_runtime::diagnostics;
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::WorkerPermit;
 use voice_runtime::thermal;
-use crate::ref_audio::preprocess_reference_pcm16;
-use crate::voice_store::{
+use voice_models::ref_audio::preprocess_reference_pcm16;
+use voice_models::voice_store::{
     decode_external_anchor_wav, default_preview_text_for_lang, delete_anchor_wav,
     encode_shareable_anchor_wav, generate_custom_voice_id, is_supported_anchor_sample_rate,
     is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_all_custom_anchor_metas,
@@ -91,7 +91,7 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
     let encoder = AudioVaeEncoder::load(container, dims)?;
     let mut patches = encoder.encode_patches(pool, &clean_pcm, dims.patch_size, cancel)?;
     drop(encoder);
-    if patches.len() < crate::ref_audio::MIN_REF_PATCHES {
+    if patches.len() < voice_models::ref_audio::MIN_REF_PATCHES {
         return Err(TtsError::InvalidArgument(
             "encoded reference audio produced too few acoustic patches".into(),
         ));
@@ -228,7 +228,7 @@ where
     }
     let clean_name = sanitize_voice_display_name(display_name)
         .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
-    let clean_control = crate::style::sanitize_control_prompt(control_prompt)
+    let clean_control = voice_models::style::sanitize_control_prompt(control_prompt)
         .ok_or_else(|| TtsError::InvalidArgument("control_prompt must not be empty".into()))?;
 
     if custom_voices
@@ -560,7 +560,7 @@ impl VoxCpm15Pipeline {
         drop(encoder);
         drop(_enc_guard);
         let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
-        if patches.len() < crate::ref_audio::MIN_REF_PATCHES {
+        if patches.len() < voice_models::ref_audio::MIN_REF_PATCHES {
             return Err(TtsError::InvalidArgument(
                 "encoded reference audio produced too few acoustic patches".into(),
             ));

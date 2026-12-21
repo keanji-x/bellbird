@@ -17,23 +17,21 @@ use voice_contract::{
     TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
-#[cfg(any(feature = "mock-backend", feature = "kleidiai-backend"))]
+#[cfg(any(feature = "mock-backend", feature = "voxcpm", feature = "ming"))]
 use voice_models::factory::TtsRegistration;
 #[cfg(feature = "mock-backend")]
 use voice_models::mock::MockModelFactory;
-#[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+#[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
 #[cfg(test)]
 use voice_models::mock::MockPipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
-#[cfg(feature = "kleidiai-backend")]
-use voice_models::factory::packaged_tts;
 use voice_models::factory::OutputMode;
 use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
-#[cfg(feature = "kleidiai-backend")]
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
-#[cfg(feature = "kleidiai-backend")]
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
 use voice_runtime::ModelLoadRequest;
 pub use voice_runtime::{
     EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuLeaseGuard,
@@ -93,23 +91,29 @@ static INIT_MUTEX: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static TEST_GLOBAL_SERVICE_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(feature = "kleidiai-backend")]
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
 fn service_tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
-    let mut list = vec![TtsRegistration::new(voice_ming::MingFactory(output))];
-    list.extend(packaged_tts(output));
-    list
+    vec![
+        #[cfg(feature = "ming")]
+        TtsRegistration::new(voice_ming::MingFactory(output)),
+        #[cfg(feature = "voxcpm")]
+        TtsRegistration::new(match output {
+            OutputMode::Contract => voice_voxcpm::VoxCpmModelFactory::contract(),
+            OutputMode::Native => voice_voxcpm::VoxCpmModelFactory::native(),
+        }),
+    ]
 }
 
 /// Return the process-wide multi-model [`EngineRuntime`].
 ///
-/// Pre-registers TTS factories enabled by Cargo features (`VoxCpmModelFactory` and
-/// `voice_ming::MingFactory` under `kleidiai-backend`, and `MockModelFactory` under
-/// `mock-backend`). Prosody models are managed exclusively through [`prosody::ProsodyManager`]
-/// to preserve strict single-residency.
+/// Pre-registers TTS factories enabled by Cargo features (`voice_voxcpm::VoxCpmModelFactory`
+/// under `voxcpm`, `voice_ming::MingFactory` under `ming`, both under `kleidiai-backend`, and
+/// `MockModelFactory` under `mock-backend`). Prosody models are managed exclusively through
+/// [`prosody::ProsodyManager`] to preserve strict single-residency.
 pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
-        #[cfg(feature = "kleidiai-backend")]
+        #[cfg(any(feature = "voxcpm", feature = "ming"))]
         for entry in service_tts_registrations(OutputMode::Contract) {
             rt.register_factory(Arc::clone(entry.factory()));
         }
@@ -258,7 +262,7 @@ fn init_with_output(
         Ok::<_, TtsError>((pipeline, apply_guard))
     };
 
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     let (protected, (pipeline, apply_guard)) = {
         let cache_path = Path::new(&cache_dir);
         rt.load_with_arch_protected_then(
@@ -272,7 +276,7 @@ fn init_with_output(
         )?
     };
 
-    #[cfg(feature = "kleidiai-backend")]
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
     let (protected, (pipeline, apply_guard)) = {
         let cache_path = Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
@@ -296,7 +300,7 @@ fn init_with_output(
         })?
     };
 
-    #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
+    #[cfg(all(not(feature = "mock-backend"), not(feature = "voxcpm"), not(feature = "ming")))]
     let (protected, (pipeline, apply_guard)): (
         ProtectedHandle,
         (Arc<dyn VoicePipeline>, std::sync::MutexGuard<'static, ()>),
@@ -664,11 +668,11 @@ pub fn notify_thermal_status(level: u8) {
     runtime().set_thermal_level(level);
 }
 
-#[cfg(all(test, any(feature = "mock-backend", feature = "kleidiai-backend")))]
+#[cfg(all(test, any(feature = "mock-backend", feature = "voxcpm", feature = "ming")))]
 mod tests {
     use super::*;
 
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     #[test]
     fn end_to_end_6_api_mock_flow() {
         let _serial = TEST_GLOBAL_SERVICE_LOCK
@@ -734,7 +738,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     #[test]
     fn default_tts_handle_is_protected_and_stream_holds_tracked_npu_lease() {
         let _serial = TEST_GLOBAL_SERVICE_LOCK
@@ -803,7 +807,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     #[test]
     fn multi_model_runtime_park_activate_and_unload_independent_handles() {
         let _serial = TEST_GLOBAL_SERVICE_LOCK
@@ -833,7 +837,7 @@ mod tests {
         assert!(runtime().get_model(h1).is_err());
     }
 
-    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     #[test]
     fn unload_non_default_model_whose_drop_calls_init_engine_does_not_deadlock() {
         use std::sync::atomic::AtomicBool;
@@ -924,25 +928,27 @@ mod tests {
         assert!(err.to_string().contains("no registered model factory"));
     }
 
-    #[cfg(feature = "kleidiai-backend")]
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
     #[test]
-    fn service_tts_registrations_cover_ming_and_voxcpm() {
+    fn service_tts_registrations_cover_enabled_backends() {
         for mode in [OutputMode::Contract, OutputMode::Native] {
             let regs = service_tts_registrations(mode);
             for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock", "prosody_lm"] {
+                let expected = match arch {
+                    "ming_dense" => usize::from(cfg!(feature = "ming")),
+                    "voxcpm2" | "voxcpm15" => usize::from(cfg!(feature = "voxcpm")),
+                    _ => 0,
+                };
                 let count = regs
                     .iter()
                     .filter(|e| e.factory().supports_arch(arch))
                     .count();
-                assert_eq!(
-                    count,
-                    usize::from(matches!(arch, "ming_dense" | "voxcpm2" | "voxcpm15"))
-                );
+                assert_eq!(count, expected, "arch={arch}");
             }
         }
     }
 
-    #[cfg(feature = "kleidiai-backend")]
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
     #[test]
     fn kleidiai_backend_6_api_contract_and_error_handling() {
         let _serial = TEST_GLOBAL_SERVICE_LOCK

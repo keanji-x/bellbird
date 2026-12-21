@@ -19,8 +19,8 @@ use voice_contract::{
 };
 use voice_engine::prosody as svc_prosody;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::voxcpm15::accel::resolve_voxcpm_accel_bundle;
-use voice_models::voxcpm15::{
+use voice_voxcpm::accel::resolve_voxcpm_accel_bundle;
+use voice_voxcpm::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
     VoxCpmVoicePrompt,
 };

@@ -32,8 +32,6 @@ const MING_LM_MAX_THREADS: usize = 6;
 /// Standard short spin budget (~25–50 µs, matching `ClusterThreadPool` default) so layer
 /// barriers stay lock-free without burning CPU during the ~18 ms NPU acoustic phase.
 const MING_NORMAL_SPIN_ITERS: usize = 12_000;
-/// Fixed public self-check phrase shared with VoxCPM2 diagnostics (never accepts user text).
-const PUBLIC_SELF_CHECK_TEXT: &str = "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。";
 
 fn is_htp_active_for_state(residency: ResidencyState, healthy: bool) -> bool {
     residency == ResidencyState::Active && healthy
@@ -49,7 +47,7 @@ fn build_public_self_check_request(
             TtsError::InvalidModel("Ming self-check requires a built-in voice".into())
         })?;
     Ok(SynthesisRequest {
-        text: PUBLIC_SELF_CHECK_TEXT.into(),
+        text: voice_models::PUBLIC_SELF_CHECK_TEXT.into(),
         voice_id: voice.voice_id.clone(),
         speech_rate: 1.0,
     })
@@ -479,7 +477,7 @@ mod tests {
     fn public_self_check_request_uses_fixed_phrase_and_first_voice() {
         let voices = vec![voice("lingxiaorou", "灵小柔"), voice("lingkai", "灵楷")];
         let req = build_public_self_check_request(&voices).expect("valid first voice");
-        assert_eq!(req.text, "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。");
+        assert_eq!(req.text, voice_models::PUBLIC_SELF_CHECK_TEXT);
         assert_eq!(req.voice_id, "lingxiaorou");
         assert!((req.speech_rate - 1.0).abs() < f32::EPSILON);
     }

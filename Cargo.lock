@@ -271,6 +271,7 @@ dependencies = [
  "voice-models",
  "voice-runtime",
  "voice-service",
+ "voice-voxcpm",
 ]
 
 [[package]]
@@ -307,8 +308,6 @@ name = "voice-models"
 version = "0.1.0"
 dependencies = [
  "linkify",
- "memmap2",
- "self_cell",
  "serde",
  "serde_json",
  "unicode-normalization",
@@ -369,6 +368,7 @@ dependencies = [
  "voice-models",
  "voice-prosody",
  "voice-runtime",
+ "voice-voxcpm",
 ]
 
 [[package]]
@@ -379,6 +379,20 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "voice-contract",
+]
+
+[[package]]
+name = "voice-voxcpm"
+version = "0.1.0"
+dependencies = [
+ "self_cell",
+ "serde",
+ "serde_json",
+ "voice-contract",
+ "voice-hal",
+ "voice-models",
+ "voice-nn",
+ "voice-runtime",
 ]
 
 [[package]]

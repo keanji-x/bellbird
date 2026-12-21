@@ -18,7 +18,7 @@ use voice_runtime::accel::{
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{enter, Catalog, Op, Phase, Probe};
 
-use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
+use crate::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
 
 use super::{
     validate_patch_encode_io, validate_patch_solve_io, LmBackboneAccel, LmBackboneSession,

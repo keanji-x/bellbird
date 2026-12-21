@@ -379,9 +379,9 @@ impl VoxCpmTokenizer {
     }
 
     /// Sanitize and encode a VoxCPM2 `({control})` prefix tag without matching special tokens,
-    /// enforcing [`crate::style::MAX_CONTROL_PROMPT_TOKENS`] with balanced enclosing parentheses.
+    /// enforcing [`voice_models::style::MAX_CONTROL_PROMPT_TOKENS`] with balanced enclosing parentheses.
     pub fn encode_control_tag(&self, raw_control: &str) -> Vec<u32> {
-        self.encode_control_tag_with_budget(raw_control, crate::style::MAX_CONTROL_PROMPT_TOKENS)
+        self.encode_control_tag_with_budget(raw_control, voice_models::style::MAX_CONTROL_PROMPT_TOKENS)
     }
 
     /// Same as [`Self::encode_control_tag`], enforcing a caller-specified `max_tokens` ceiling so
@@ -390,7 +390,7 @@ impl VoxCpmTokenizer {
         if max_tokens < 2 {
             return Vec::new();
         }
-        let Some(clean) = crate::style::sanitize_control_prompt(raw_control) else {
+        let Some(clean) = voice_models::style::sanitize_control_prompt(raw_control) else {
             return Vec::new();
         };
         let norm = Self::normalize_input_text(&clean);

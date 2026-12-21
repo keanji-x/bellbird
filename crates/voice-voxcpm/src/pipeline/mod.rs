@@ -27,7 +27,6 @@ use anchor::{
     canonical_anchor_text, prepare_design_anchor, synthesize_and_normalize_cold_anchor,
     ColdAnchorOutput, ColdAnchorPolicy, CANONICAL_BUILTIN_ANCHOR_SEED,
 };
-pub(crate) use batch::batch_alignment_segments;
 use custom_voices::{compile_anchor_wav_to_v2_patches, resolve_custom_voice_prompt};
 pub(crate) use pause_policy::{effective_pause_scale_rate, select_sentence_control_for_mode};
 use resident::{
@@ -57,16 +56,16 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadConfig, ModelLoadRequest, NpuPolicy,
     ResidencyState, VocoderPrecision, INTER_SENTENCE_PAUSE_MS,
 };
-use crate::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
-use crate::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget};
-use crate::voice_store::{
+use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
+use voice_models::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget};
+use voice_models::voice_store::{
     is_valid_builtin_anchor_id, is_valid_custom_voice_id, load_builtin_anchor_wav, now_epoch_ms,
     sanitize_voice_display_name, save_builtin_anchor_wav_atomic, AnchorOrigin, AnchorTranscript,
     StoredVoiceMeta, VoiceAnchor, ANCHOR_SCHEMA_VERSION, ANCHOR_WAV_EXTENSION,
 };
-use crate::{
+use voice_models::{
     BatchSynthesisPipeline, PcmStream, PipelineDiagnostics, StyleControlPipeline, VoiceAnchorStore,
-    VoicePipeline,
+    VoicePipeline, PUBLIC_SELF_CHECK_TEXT,
 };
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
@@ -476,7 +475,7 @@ impl VoxCpm15Pipeline {
         if eng.dims.is_v2 && has_audio_encoder && encoder_normalized {
             if let (Some(dir), Some(pcm_i16)) = (dir_opt, pcm_i16_opt) {
                 if is_valid_builtin_anchor_id(&voice.voice_id)
-                    && !crate::voice_store::builtin_anchors_dir(&dir)
+                    && !voice_models::voice_store::builtin_anchors_dir(&dir)
                         .join(format!("{}.{ANCHOR_WAV_EXTENSION}", voice.voice_id))
                         .exists()
                 {
@@ -605,7 +604,7 @@ impl VoxCpm15Pipeline {
         let (fallback_control, active_prosody) = match intent {
             ProsodyControlIntent::ManualOverride(c) => (
                 if self.load_stats.dims.is_v2 {
-                    c.as_deref().and_then(crate::style::sanitize_control_prompt)
+                    c.as_deref().and_then(voice_models::style::sanitize_control_prompt)
                 } else {
                     None
                 },
@@ -615,7 +614,7 @@ impl VoxCpm15Pipeline {
                 if self.load_stats.dims.is_v2 {
                     fallback_control
                         .as_deref()
-                        .and_then(crate::style::sanitize_control_prompt)
+                        .and_then(voice_models::style::sanitize_control_prompt)
                 } else {
                     None
                 },
@@ -1233,19 +1232,19 @@ impl VoxCpm15Pipeline {
                                 };
                                 if let Some(dec) = resolver.resolve(&req) {
                                     let effective_pause = match sentence_obj.break_after {
-                                        crate::text_frontend::BreakKind::Clause => {
+                                        voice_models::text_frontend::BreakKind::Clause => {
                                             dec.pause_after_ms.min(break_pause_ms)
                                         }
-                                        crate::text_frontend::BreakKind::Paragraph => {
+                                        voice_models::text_frontend::BreakKind::Paragraph => {
                                             dec.pause_after_ms.max(break_pause_ms)
                                         }
-                                        crate::text_frontend::BreakKind::End => 0,
+                                        voice_models::text_frontend::BreakKind::End => 0,
                                         _ => dec.pause_after_ms,
                                     };
                                     (
                                         dec.control_prompt
                                             .as_deref()
-                                            .and_then(crate::style::sanitize_control_prompt),
+                                            .and_then(voice_models::style::sanitize_control_prompt),
                                         effective_pause,
                                         dec.gain_db,
                                         true,
@@ -1574,7 +1573,7 @@ impl StyleControlPipeline for VoxCpm15Pipeline {
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
         let clean_ctrl = if self.load_stats.dims.is_v2 {
-            crate::style::sanitize_control_prompt(&control_prompt)
+            voice_models::style::sanitize_control_prompt(&control_prompt)
         } else {
             None
         };
@@ -1619,7 +1618,7 @@ impl BatchSynthesisPipeline for VoxCpm15Pipeline {
         control_prompt: Option<String>,
         cancel: CancelToken,
         thermal: ThermalLevel,
-    ) -> Result<Box<dyn crate::BatchPcmStream>, TtsError> {
+    ) -> Result<Box<dyn voice_models::BatchPcmStream>, TtsError> {
         self.synthesize_batch_stream_impl(
             sentences,
             voice_id,
@@ -1652,7 +1651,7 @@ impl PipelineDiagnostics for VoxCpm15Pipeline {
         }
         self.synthesize_stream_inner(
             SynthesisRequest {
-                text: "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。".into(),
+                text: PUBLIC_SELF_CHECK_TEXT.into(),
                 voice_id: "voxcpm_default".into(),
                 speech_rate: 1.0,
             },
@@ -1822,7 +1821,7 @@ impl VoxCpmModelFactory {
     }
 }
 
-impl crate::factory::TtsFactory for VoxCpmModelFactory {
+impl voice_models::factory::TtsFactory for VoxCpmModelFactory {
     type Pipeline = VoxCpm15Pipeline;
 }
 

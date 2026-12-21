@@ -1,5 +1,5 @@
 //! TTS-specific type recovery belongs above the modality-neutral runtime.
-use crate::{voxcpm15::VoxCpmModelFactory, VoicePipeline};
+use crate::VoicePipeline;
 use std::sync::Arc;
 use voice_contract::TtsError;
 use voice_runtime::{LoadedModel, ModelFactory};
@@ -54,42 +54,57 @@ pub enum OutputMode {
     Native,
 }
 
-/// Core TTS factories shipped in `voice-models`. Additional model crates (such as `voice-ming`)
-/// register alongside these at the service boundary (`voice-service`).
-/// Mock is deliberately excluded from package dispatch, even in all-feature builds.
-pub fn packaged_tts(output: OutputMode) -> impl Iterator<Item = TtsRegistration> {
-    [TtsRegistration::new(match output {
-        OutputMode::Contract => VoxCpmModelFactory::contract(),
-        OutputMode::Native => VoxCpmModelFactory::native(),
-    })]
-    .into_iter()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock::{MockModelFactory, MockPipeline};
+    use voice_runtime::{MemoryFootprint, ModelLoadRequest, NpuPolicy, ResidencyState};
 
-    #[test]
-    fn output_modes_share_the_same_package_dispatch() {
-        for mode in [OutputMode::Native, OutputMode::Contract] {
-            for arch in [
-                "ming_dense",
-                "voxcpm2",
-                "voxcpm15",
-                "mock",
-                "prosody_lm",
-                "unknown",
-            ] {
-                let count = packaged_tts(mode)
-                    .filter(|e| e.factory().supports_arch(arch))
-                    .count();
-                assert_eq!(
-                    count,
-                    usize::from(matches!(arch, "voxcpm2" | "voxcpm15"))
-                );
-            }
+    struct DummyModel;
+    impl LoadedModel for DummyModel {
+        fn model_id(&self) -> &str {
+            "dummy"
         }
+        fn arch(&self) -> &str {
+            "dummy"
+        }
+        fn npu_policy(&self) -> NpuPolicy {
+            NpuPolicy::CoResident
+        }
+        fn residency(&self) -> ResidencyState {
+            ResidencyState::Active
+        }
+        fn memory_footprint(&self) -> MemoryFootprint {
+            MemoryFootprint::default()
+        }
+        fn park_npu(&self) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn activate_npu(&self) -> Result<(), TtsError> {
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    struct OtherFactory;
+    impl ModelFactory for OtherFactory {
+        fn supports_arch(&self, arch: &str) -> bool {
+            arch == "other"
+        }
+        fn npu_policy(&self) -> NpuPolicy {
+            NpuPolicy::ExclusiveNpu
+        }
+        fn load(&self, _req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
+            unreachable!()
+        }
+    }
+    impl TtsFactory for OtherFactory {
+        type Pipeline = MockPipeline;
     }
 
     #[test]
@@ -98,12 +113,14 @@ mod tests {
         let mock = TtsRegistration::new(MockModelFactory);
         let voice = mock.pipeline(&model).unwrap();
         assert!(std::ptr::addr_eq(Arc::as_ptr(&voice), Arc::as_ptr(&model)));
-        let vox = TtsRegistration::new(VoxCpmModelFactory::native());
+
+        let dummy: Arc<dyn LoadedModel> = Arc::new(DummyModel);
+        let other = TtsRegistration::new(OtherFactory);
         assert!(matches!(
-            vox.pipeline(&model),
+            other.pipeline(&dummy),
             Err(TtsError::InvalidModel(_))
         ));
-        assert!(vox.factory().supports_arch("voxcpm2"));
-        assert!(!vox.factory().supports_arch("ming"));
+        assert!(other.factory().supports_arch("other"));
+        assert!(!other.factory().supports_arch("mock"));
     }
 }
