@@ -1,9 +1,10 @@
 // Model-agnostic graph I/O reflection, plan building, and hot-path validation
 // helpers for the QNN HTP ABI v3 plugin (C++17, zero ORT dependency).
 //
-// Two execution modes are derived purely from reflected graph I/O:
-//   - ExecMode::KvStateful: inputs contain "k_in_0" (KV-cache autoregressive shard)
-//   - ExecMode::Stateless:  all other static float32 tensor graphs
+// Three execution modes are derived purely from reflected graph I/O:
+//   - ExecMode::KvStateful:        inputs contain "k_in_0" (KV-cache autoregressive shard)
+//   - ExecMode::RecurrentStateful: inputs contain "gdn_in", "k_in", "v_in" (multi-slot FP16 recurrent+KV)
+//   - ExecMode::Stateless:         all other static float32 tensor graphs
 #pragma once
 
 #include "cache_identity.h"
@@ -22,12 +23,139 @@ struct TensorDesc {
     std::string          name;
     bool                 is_tensor = false;
     bool                 is_float32 = false;
+    bool                 is_float16 = false;
     std::vector<int64_t> shape;
 };
 
 enum class ExecMode {
     Stateless,
     KvStateful,
+    RecurrentStateful,
+};
+
+// ABI v3 `VoiceAccelRunParams::seq_pos` slot-packing contract for ExecMode::RecurrentStateful:
+//   - bits [31:24] (top 8 bits):  logical state slot index (`slot_id`, 0..kRecurrentMaxSlots-1)
+//   - bits [23:0]  (low 24 bits): contiguous sequence position (`pos`) within that slot
+// Callers pass `pos == 0` to reset/start a slot, or `pos == slot.valid_len` to append strictly
+// contiguously (no gaps, no implicit rewind). Packing preserves the frozen ABI v3 struct layout.
+inline constexpr size_t   kRecurrentMaxSlots   = 4u;
+inline constexpr uint32_t kRecurrentSlotShift  = 24u;
+inline constexpr uint32_t kRecurrentSeqPosMask = 0x00FFFFFFu;
+
+inline constexpr uint32_t recurrent_slot_id(uint32_t packed_seq_pos) {
+    return packed_seq_pos >> kRecurrentSlotShift;
+}
+
+inline constexpr uint32_t recurrent_seq_pos(uint32_t packed_seq_pos) {
+    return packed_seq_pos & kRecurrentSeqPosMask;
+}
+
+inline constexpr bool pack_recurrent_seq_pos(uint32_t slot_id, uint32_t pos, uint32_t* out_packed) {
+    if (out_packed == nullptr || slot_id >= kRecurrentMaxSlots || pos > kRecurrentSeqPosMask) {
+        return false;
+    }
+    *out_packed = (slot_id << kRecurrentSlotShift) | pos;
+    return true;
+}
+
+inline constexpr bool recurrent_pos_contiguous(uint32_t pos, uint32_t valid_len) {
+    return pos == 0u || pos == valid_len;
+}
+
+// Strong exception safety helper for recurrent slot buffer initialization.
+// On any exception, calls `release_all()` and leaves `*ready = false` before rethrowing.
+template <typename AllocAllFn, typename ReleaseAllFn>
+inline void init_recurrent_slot_strong(
+    bool*          ready,
+    AllocAllFn&&   alloc_all,
+    ReleaseAllFn&& release_all
+) {
+    if (ready == nullptr || *ready) {
+        return;
+    }
+    try {
+        alloc_all();
+        *ready = true;
+    } catch (...) {
+        release_all();
+        *ready = false;
+        throw;
+    }
+}
+
+enum class SharedSessionRole { Primary, Prefill, Batch4 };
+
+template <typename SessionPtr>
+struct SharedSessionGroup {
+    SessionPtr m1{};
+    SessionPtr pf16{};
+    SessionPtr b4{};
+    bool       htp_shared_enabled = false;
+};
+
+// Per-session no-reopen fallback state machine for ORT weight-shared session groups.
+// Never destroys or reopens an already-opened Primary session, avoiding ORT 1.29
+// duplicate-graph registration collisions in `ep_context_model_graph_map`.
+template <typename OpenFn, typename WarnFn>
+inline auto open_shared_session_group(
+    bool     has_pf16,
+    bool     has_b4,
+    OpenFn&& open_fn,
+    WarnFn&& on_warn
+) -> SharedSessionGroup<decltype(open_fn(SharedSessionRole::Primary, false, false, true))> {
+    using SessionPtr = decltype(open_fn(SharedSessionRole::Primary, false, false, true));
+    SharedSessionGroup<SessionPtr> out{};
+    out.htp_shared_enabled = true;
+
+    auto try_open = [&](SharedSessionRole role, bool share_ctx, bool stop_share,
+                        SessionPtr* dst, const char* warn_msg) {
+        try {
+            SessionPtr s = open_fn(role, share_ctx, stop_share, out.htp_shared_enabled);
+            *dst = std::move(s);
+            return;
+        } catch (...) {
+            if (out.htp_shared_enabled) {
+                out.htp_shared_enabled = false;
+                try {
+                    SessionPtr s = open_fn(role, share_ctx, stop_share, false);
+                    *dst = std::move(s);
+                    return;
+                } catch (...) {
+                    if (role == SharedSessionRole::Primary) {
+                        throw;
+                    }
+                }
+            } else if (role == SharedSessionRole::Primary) {
+                throw;
+            }
+            dst->reset();
+            on_warn(warn_msg);
+        }
+    };
+
+    if (!has_pf16) {
+        try_open(SharedSessionRole::Primary, false, false, &out.m1, "");
+        return out;
+    }
+    try_open(SharedSessionRole::Primary, true, false, &out.m1, "");
+    try_open(SharedSessionRole::Prefill, true, !has_b4, &out.pf16,
+             "optional prefill sibling failed; keeping primary session");
+    if (has_b4) {
+        try_open(SharedSessionRole::Batch4, true, true, &out.b4,
+                 "optional b4 sibling failed; keeping opened sessions");
+    }
+    return out;
+}
+
+struct RecurrentSpec {
+    size_t seq_len = 0u;
+    size_t hidden_dim = 0u;
+    size_t ctrl_dim = 0u;
+    size_t gdn_rows = 0u;
+    size_t gdn_cols = 0u;
+    size_t kv_heads = 0u;
+    size_t max_seq = 0u;
+    size_t head_dim = 0u;
 };
 
 struct StatelessSlot {
@@ -74,12 +202,116 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
 }
 
 inline ExecMode classify_exec_mode(const std::vector<TensorDesc>& inputs) {
+    bool has_gdn = false, has_k = false, has_v = false;
     for (const auto& t : inputs) {
         if (t.name == "k_in_0") {
             return ExecMode::KvStateful;
         }
+        if (t.is_tensor && t.is_float16) {
+            if (t.name == "gdn_in") has_gdn = true;
+            if (t.name == "k_in") has_k = true;
+            if (t.name == "v_in") has_v = true;
+        }
+    }
+    if (has_gdn && has_k && has_v) {
+        return ExecMode::RecurrentStateful;
     }
     return ExecMode::Stateless;
+}
+
+inline bool infer_recurrent_spec(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    RecurrentSpec*                 out_spec,
+    std::string*                   err_out
+) {
+    if (!out_spec) return false;
+    auto find = [](const std::vector<TensorDesc>& v, const char* name) -> const TensorDesc* {
+        for (const auto& t : v) {
+            if (t.name == name) return &t;
+        }
+        return nullptr;
+    };
+    if (inputs.size() != 5u || outputs.size() != 4u) {
+        if (err_out) *err_out = "recurrent graph must have 5 inputs and 4 outputs";
+        return false;
+    }
+    const auto* h_in = find(inputs, "hidden_in");
+    const auto* c_in = find(inputs, "ctrl_in");
+    const auto* g_in = find(inputs, "gdn_in");
+    const auto* k_in = find(inputs, "k_in");
+    const auto* v_in = find(inputs, "v_in");
+    const auto* h_out = find(outputs, "hidden_out");
+    const auto* g_out = find(outputs, "gdn_out");
+    const auto* k_new = find(outputs, "k_new");
+    const auto* v_new = find(outputs, "v_new");
+    if (!h_in || !c_in || !g_in || !k_in || !v_in || !h_out || !g_out || !k_new || !v_new) {
+        if (err_out) *err_out = "recurrent graph missing required tensor names";
+        return false;
+    }
+    if (!h_in->is_tensor || !c_in->is_tensor || !g_in->is_tensor || !k_in->is_tensor ||
+        !v_in->is_tensor || !h_out->is_tensor || !g_out->is_tensor || !k_new->is_tensor ||
+        !v_new->is_tensor) {
+        if (err_out) *err_out = "recurrent graph I/O entries must be tensors";
+        return false;
+    }
+    if (!h_in->is_float32 || !c_in->is_float32 || !h_out->is_float32 ||
+        !g_in->is_float16 || !k_in->is_float16 || !v_in->is_float16 ||
+        !g_out->is_float16 || !k_new->is_float16 || !v_new->is_float16) {
+        if (err_out) *err_out = "recurrent graph element type mismatch (expected FP32 hidden/ctrl, FP16 state)";
+        return false;
+    }
+    if (h_in->shape.size() != 2u || c_in->shape.size() != 2u || g_in->shape.size() != 2u ||
+        k_in->shape.size() != 3u || v_in->shape.size() != 3u ||
+        h_out->shape != h_in->shape || g_out->shape != g_in->shape ||
+        v_in->shape != k_in->shape || k_new->shape.size() != 3u || v_new->shape != k_new->shape) {
+        if (err_out) *err_out = "recurrent graph tensor rank/shape mismatch";
+        return false;
+    }
+    const int64_t n = h_in->shape[0];
+    const int64_t H = h_in->shape[1];
+    const int64_t C = c_in->shape[1];
+    const int64_t gr = g_in->shape[0];
+    const int64_t gc = g_in->shape[1];
+    const int64_t kv_h = k_in->shape[0];
+    const int64_t cap = k_in->shape[1];
+    const int64_t hd = k_in->shape[2];
+    if (n <= 0 || H <= 0 || C <= 0 || gr <= 0 || gc <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 ||
+        static_cast<uint64_t>(cap) > static_cast<uint64_t>(kRecurrentSeqPosMask) ||
+        c_in->shape[0] != n || k_new->shape[0] != kv_h || k_new->shape[1] != n || k_new->shape[2] != hd) {
+        if (err_out) *err_out = "recurrent graph dimension mismatch";
+        return false;
+    }
+    size_t numel_check = 0u;
+    if (!checked_shape_numel(h_in->shape, &numel_check) ||
+        !checked_shape_numel(c_in->shape, &numel_check) ||
+        !checked_shape_numel(g_in->shape, &numel_check) ||
+        !checked_shape_numel(k_in->shape, &numel_check) ||
+        !checked_shape_numel(k_new->shape, &numel_check)) {
+        if (err_out) *err_out = "recurrent graph tensor numel overflow";
+        return false;
+    }
+    out_spec->seq_len = static_cast<size_t>(n);
+    out_spec->hidden_dim = static_cast<size_t>(H);
+    out_spec->ctrl_dim = static_cast<size_t>(C);
+    out_spec->gdn_rows = static_cast<size_t>(gr);
+    out_spec->gdn_cols = static_cast<size_t>(gc);
+    out_spec->kv_heads = static_cast<size_t>(kv_h);
+    out_spec->max_seq = static_cast<size_t>(cap);
+    out_spec->head_dim = static_cast<size_t>(hd);
+    return true;
+}
+
+inline bool recurrent_sibling_compatible(const RecurrentSpec& primary, const RecurrentSpec& pf) {
+    return pf.seq_len > 1u &&
+           pf.seq_len != primary.seq_len &&
+           pf.hidden_dim == primary.hidden_dim &&
+           pf.ctrl_dim == primary.ctrl_dim &&
+           pf.gdn_rows == primary.gdn_rows &&
+           pf.gdn_cols == primary.gdn_cols &&
+           pf.kv_heads == primary.kv_heads &&
+           pf.max_seq == primary.max_seq &&
+           pf.head_dim == primary.head_dim;
 }
 
 inline bool build_stateless_plan(
