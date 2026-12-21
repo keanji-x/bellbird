@@ -345,6 +345,34 @@ int main() {
     assert(!voice_qnn::MiniJsonParser("{\v\"schema_version\": 1}").parse(&j_out));
     assert(voice_qnn::MiniJsonParser("{\"schema_version\": 0}").parse(&j_out));
 
+    // 3i. extra_optional_filenames verification in verify_precompiled_bundle_manifest
+    {
+        const std::string edir = tmp + "/extra_sib";
+        assert(::mkdir(edir.c_str(), 0755) == 0);
+        const std::string esg = "test.rec", epri = esg + ".ctx.onnx", ev8 = esg + ".v8.ctx.onnx", ebin = esg + ".v8.bin";
+        write_file(edir + "/" + epri, make_epctx_onnx(1, "embedded", 10, "v2.48.40.260702151143"));
+        write_file(edir + "/" + ev8, make_epctx_onnx(0, ebin, 10, "v2.48.40.260702151143"));
+        write_file(edir + "/" + ebin, "V8_EXT_BIN");
+        const std::string p_sha = voice_qnn::sha256_file_hex(edir + "/" + epri);
+        const std::string v_sha = voice_qnn::sha256_file_hex(edir + "/" + ev8);
+        const std::string b_sha = voice_qnn::sha256_file_hex(edir + "/" + ebin);
+        auto write_em = [&](const std::string& fj) {
+            write_file(edir + "/accel_bundle_manifest.json",
+                       "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+                       "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ",\"subgraphs\":{\"" + esg + "\":{\"files\":{" + fj + "}}}}");
+        };
+        write_em("\"" + epri + "\":\"" + p_sha + "\"");
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(edir, fp, "qnn", "qnn:v79", esg, epri, "", &merr, nullptr, {ev8}));
+        write_em("\"" + epri + "\":\"" + p_sha + "\",\"" + ev8 + "\":\"" + v_sha + "\"");
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(edir, fp, "qnn", "qnn:v79", esg, epri, "", &merr, nullptr, {ev8}));
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(edir, fp, "qnn", "qnn:v79", esg, epri, "", &merr, nullptr, {"../bad.ctx.onnx"}));
+        write_em("\"" + epri + "\":\"" + p_sha + "\",\"" + ev8 + "\":\"" + v_sha + "\",\"" + ebin + "\":\"" + b_sha + "\"");
+        assert(voice_qnn::verify_precompiled_bundle_manifest(edir, fp, "qnn", "qnn:v79", esg, epri, "", &merr, nullptr, {"", ev8, ev8}));
+        write_file(edir + "/" + ev8, make_epctx_onnx(0, ebin, 10, "v2.42.0.251225135753"));
+        write_em("\"" + epri + "\":\"" + p_sha + "\",\"" + ev8 + "\":\"" + voice_qnn::sha256_file_hex(edir + "/" + ev8) + "\",\"" + ebin + "\":\"" + b_sha + "\"");
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(edir, fp, "qnn", "qnn:v79", esg, epri, "", &merr, nullptr, {ev8}));
+    }
+
     // 4. Strict LM I/O metadata helpers: parse_layer_index & validate_tensor_spec
     {
         uint32_t li = 99u;
@@ -1032,6 +1060,74 @@ int main() {
                 assert(!voice_qnn::recurrent_pos_contiguous(1u, 0u));
                 assert(!voice_qnn::recurrent_pos_contiguous(8u, 16u));
                 assert(!voice_qnn::recurrent_pos_contiguous(17u, 16u));
+            }
+            // Optional outputs (4..6 outputs in any order), override pos check, and KvPairStateful
+            {
+                assert(voice_qnn::recurrent_pos_valid_with_override(0u, 16u, false));
+                assert(!voice_qnn::recurrent_pos_valid_with_override(8u, 16u, false));
+                assert(voice_qnn::recurrent_pos_valid_with_override(8u, 16u, true));
+                assert(voice_qnn::recurrent_pos_valid_with_override(16u, 16u, true));
+                assert(!voice_qnn::recurrent_pos_valid_with_override(17u, 16u, true));
+                auto [in8, out8] = make_rec(8, 328);
+                voice_qnn::RecurrentSpec s_tap{}, s_tr{}, s_both{}, s_err{};
+                std::string oerr;
+                auto o5_tap = out8; o5_tap.insert(o5_tap.begin(), td16("tap_out", {8, 64}));
+                assert(voice_qnn::infer_recurrent_spec(in8, o5_tap, &s_tap, &oerr) &&
+                       s_tap.has_tap_out && s_tap.tap_cols == 64u && !s_tap.has_gdn_trace &&
+                       voice_qnn::recurrent_sibling_compatible(s1, s_tap));
+                auto o5_tr = out8; o5_tr.push_back(td16("gdn_trace", {12, 32}));
+                assert(voice_qnn::infer_recurrent_spec(in8, o5_tr, &s_tr, &oerr) &&
+                       !s_tr.has_tap_out && s_tr.has_gdn_trace && s_tr.trace_rows == 12u && s_tr.trace_cols == 32u &&
+                       voice_qnn::recurrent_sibling_compatible(s1, s_tr) &&
+                       !voice_qnn::recurrent_sibling_compatible(s_tap, s_tr));
+                auto o6 = out8; o6.insert(o6.begin(), td16("gdn_trace", {15, 64})); o6.push_back(td16("tap_out", {8, 128}));
+                assert(voice_qnn::infer_recurrent_spec(in8, o6, &s_both, &oerr) &&
+                       s_both.has_tap_out && s_both.tap_cols == 128u &&
+                       s_both.has_gdn_trace && s_both.trace_rows == 15u && s_both.trace_cols == 64u &&
+                       voice_qnn::recurrent_sibling_compatible(s1, s_both));
+                auto bad_o = out8; bad_o.push_back(td16("bogus", {8, 64}));
+                assert(!voice_qnn::infer_recurrent_spec(in8, bad_o, &s_err, &oerr));
+                bad_o.back() = td16("tap_out", {4, 64});
+                assert(!voice_qnn::infer_recurrent_spec(in8, bad_o, &s_err, &oerr));
+                bad_o.back() = td("tap_out", {8, 64});
+                assert(!voice_qnn::infer_recurrent_spec(in8, bad_o, &s_err, &oerr));
+                bad_o = o5_tap; bad_o.push_back(td16("tap_out", {8, 64}));
+                assert(!voice_qnn::infer_recurrent_spec(in8, bad_o, &s_err, &oerr));
+                bad_o = o6; bad_o.push_back(td16("extra", {1, 1}));
+                assert(!voice_qnn::infer_recurrent_spec(in8, bad_o, &s_err, &oerr));
+                std::vector<voice_qnn::TensorDesc> kp_in{td("hidden_in", {7, 256}), td("ctrl_in", {7, 64}), td16("k_in", {3, 2, 128, 32}), td16("v_in", {3, 2, 128, 32})};
+                std::vector<voice_qnn::TensorDesc> kp_out{td("hidden_out", {7, 256})};
+                assert(voice_qnn::classify_exec_mode(kp_in) == voice_qnn::ExecMode::KvPairStateful);
+                auto kp_g = kp_in; kp_g.push_back(td("gdn_in", {4, 4}));
+                assert(voice_qnn::classify_exec_mode(kp_g) == voice_qnn::ExecMode::Stateless);
+                auto kp_k0 = kp_in; kp_k0.push_back(td("k_in_0", {1, 2, 64, 32}));
+                assert(voice_qnn::classify_exec_mode(kp_k0) == voice_qnn::ExecMode::KvStateful);
+                voice_qnn::KvPairSpec kps{}; voice_qnn::KvPairAppendSpec aps{}; std::string kerr;
+                assert(voice_qnn::infer_kv_pair_spec(kp_in, kp_out, &kps, &kerr) &&
+                       kps.seq_len == 7u && kps.layers == 3u && kps.kv_heads == 2u && kps.max_seq == 128u && kps.head_dim == 32u);
+                auto bk = kp_in; bk[2].is_float16 = false; bk[2].is_float32 = true;
+                assert(!voice_qnn::infer_kv_pair_spec(bk, kp_out, &kps, &kerr));
+                bk = kp_in; bk[3].shape[0] = 4;
+                assert(!voice_qnn::infer_kv_pair_spec(bk, kp_out, &kps, &kerr));
+                assert(!voice_qnn::infer_kv_pair_spec(kp_in, {td("hidden_out", {7, 128})}, &kps, &kerr));
+                std::vector<voice_qnn::TensorDesc> app_in{td16("taps_in", {4, 512}), td("rope_in", {4, 32})};
+                std::vector<voice_qnn::TensorDesc> app_out{td16("k_new", {3, 2, 4, 32}), td16("v_new", {3, 2, 4, 32})};
+                assert(voice_qnn::infer_kv_pair_append_spec(kps, app_in, app_out, &aps, &kerr) &&
+                       aps.seq_len == 4u && aps.taps_dim == 512u && aps.layers == 3u && aps.kv_heads == 2u && aps.head_dim == 32u);
+                assert(!voice_qnn::infer_kv_pair_append_spec(kps, app_in, {td16("k_new", {2, 2, 4, 32}), td16("v_new", {2, 2, 4, 32})}, &aps, &kerr));
+                assert(!voice_qnn::infer_kv_pair_append_spec(kps, app_in, {td16("k_new", {3, 4, 4, 32}), td16("v_new", {3, 4, 4, 32})}, &aps, &kerr));
+                assert(!voice_qnn::infer_kv_pair_append_spec(kps, {td16("taps_in", {4, 512}), td("rope_in", {4, 16})}, app_out, &aps, &kerr));
+                assert(!voice_qnn::infer_kv_pair_append_spec(kps, {td16("taps_in", {129, 512}), td("rope_in", {129, 32})}, {td16("k_new", {3, 2, 129, 32}), td16("v_new", {3, 2, 129, 32})}, &aps, &kerr));
+                assert(!voice_qnn::infer_kv_pair_append_spec(kps, {td("taps_in", {4, 512}), td("rope_in", {4, 32})}, app_out, &aps, &kerr));
+                int m1_o = 0, b4_o = 0; bool b4_stop = false;
+                auto g = voice_qnn::open_shared_session_group(false, true,
+                    [&](voice_qnn::SharedSessionRole r, bool share, bool stop, bool) -> std::unique_ptr<int> {
+                        assert(share);
+                        if (r == voice_qnn::SharedSessionRole::Primary) { ++m1_o; assert(!stop); }
+                        else { assert(r == voice_qnn::SharedSessionRole::Batch4); ++b4_o; b4_stop = stop; }
+                        return std::make_unique<int>(1);
+                    }, [](const char*) {});
+                assert(g.m1 && !g.pf16 && g.b4 && m1_o == 1 && b4_o == 1 && b4_stop);
             }
             // Strong exception safety on 4-buffer recurrent slot init & clean retry
             {

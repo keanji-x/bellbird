@@ -1,9 +1,10 @@
 // Model-agnostic graph I/O reflection, plan building, and hot-path validation
 // helpers for the QNN HTP ABI v3 plugin (C++17, zero ORT dependency).
 //
-// Three execution modes are derived purely from reflected graph I/O:
+// Four execution modes are derived purely from reflected graph I/O:
 //   - ExecMode::KvStateful:        inputs contain "k_in_0" (KV-cache autoregressive shard)
-//   - ExecMode::RecurrentStateful: inputs contain "gdn_in", "k_in", "v_in" (multi-slot FP16 recurrent+KV)
+//   - ExecMode::RecurrentStateful: inputs contain FP16 "gdn_in", "k_in", "v_in" (multi-slot FP16 recurrent+KV)
+//   - ExecMode::KvPairStateful:    inputs contain FP16 "k_in", "v_in" without "gdn_in" or "k_in_0" (paired draft/append KV)
 //   - ExecMode::Stateless:         all other static float32 tensor graphs
 #pragma once
 
@@ -31,6 +32,7 @@ enum class ExecMode {
     Stateless,
     KvStateful,
     RecurrentStateful,
+    KvPairStateful,
 };
 
 // ABI v3 `VoiceAccelRunParams::seq_pos` slot-packing contract for ExecMode::RecurrentStateful:
@@ -60,6 +62,14 @@ inline constexpr bool pack_recurrent_seq_pos(uint32_t slot_id, uint32_t pos, uin
 
 inline constexpr bool recurrent_pos_contiguous(uint32_t pos, uint32_t valid_len) {
     return pos == 0u || pos == valid_len;
+}
+
+inline constexpr bool recurrent_pos_valid_with_override(
+    uint32_t pos,
+    uint32_t valid_len,
+    bool     has_gdn_override
+) {
+    return has_gdn_override ? (pos <= valid_len) : recurrent_pos_contiguous(pos, valid_len);
 }
 
 // Strong exception safety helper for recurrent slot buffer initialization.
@@ -133,16 +143,19 @@ inline auto open_shared_session_group(
         }
     };
 
-    if (!has_pf16) {
+    const bool share_any = has_pf16 || has_b4;
+    if (!share_any) {
         try_open(SharedSessionRole::Primary, false, false, &out.m1, "");
         return out;
     }
     try_open(SharedSessionRole::Primary, true, false, &out.m1, "");
-    try_open(SharedSessionRole::Prefill, true, !has_b4, &out.pf16,
-             "optional prefill sibling failed; keeping primary session");
+    if (has_pf16) {
+        try_open(SharedSessionRole::Prefill, true, !has_b4, &out.pf16,
+                 "optional prefill sibling failed; keeping primary session");
+    }
     if (has_b4) {
         try_open(SharedSessionRole::Batch4, true, true, &out.b4,
-                 "optional b4 sibling failed; keeping opened sessions");
+                 "optional sibling session failed; keeping opened sessions");
     }
     return out;
 }
@@ -155,6 +168,29 @@ struct RecurrentSpec {
     size_t gdn_cols = 0u;
     size_t kv_heads = 0u;
     size_t max_seq = 0u;
+    size_t head_dim = 0u;
+    bool   has_tap_out = false;
+    size_t tap_cols = 0u;
+    bool   has_gdn_trace = false;
+    size_t trace_rows = 0u;
+    size_t trace_cols = 0u;
+};
+
+struct KvPairSpec {
+    size_t seq_len = 0u;
+    size_t hidden_dim = 0u;
+    size_t ctrl_dim = 0u;
+    size_t layers = 0u;
+    size_t kv_heads = 0u;
+    size_t max_seq = 0u;
+    size_t head_dim = 0u;
+};
+
+struct KvPairAppendSpec {
+    size_t seq_len = 0u;
+    size_t taps_dim = 0u;
+    size_t layers = 0u;
+    size_t kv_heads = 0u;
     size_t head_dim = 0u;
 };
 
@@ -202,19 +238,25 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
 }
 
 inline ExecMode classify_exec_mode(const std::vector<TensorDesc>& inputs) {
-    bool has_gdn = false, has_k = false, has_v = false;
+    bool has_gdn_f16 = false, has_any_gdn = false, has_k_f16 = false, has_v_f16 = false;
     for (const auto& t : inputs) {
         if (t.name == "k_in_0") {
             return ExecMode::KvStateful;
         }
+        if (t.name == "gdn_in") {
+            has_any_gdn = true;
+            if (t.is_tensor && t.is_float16) has_gdn_f16 = true;
+        }
         if (t.is_tensor && t.is_float16) {
-            if (t.name == "gdn_in") has_gdn = true;
-            if (t.name == "k_in") has_k = true;
-            if (t.name == "v_in") has_v = true;
+            if (t.name == "k_in") has_k_f16 = true;
+            if (t.name == "v_in") has_v_f16 = true;
         }
     }
-    if (has_gdn && has_k && has_v) {
+    if (has_gdn_f16 && has_k_f16 && has_v_f16) {
         return ExecMode::RecurrentStateful;
+    }
+    if (!has_any_gdn && has_k_f16 && has_v_f16) {
+        return ExecMode::KvPairStateful;
     }
     return ExecMode::Stateless;
 }
@@ -232,8 +274,8 @@ inline bool infer_recurrent_spec(
         }
         return nullptr;
     };
-    if (inputs.size() != 5u || outputs.size() != 4u) {
-        if (err_out) *err_out = "recurrent graph must have 5 inputs and 4 outputs";
+    if (inputs.size() != 5u || outputs.size() < 4u || outputs.size() > 6u) {
+        if (err_out) *err_out = "recurrent graph must have 5 inputs and 4..6 outputs";
         return false;
     }
     const auto* h_in = find(inputs, "hidden_in");
@@ -291,14 +333,132 @@ inline bool infer_recurrent_spec(
         if (err_out) *err_out = "recurrent graph tensor numel overflow";
         return false;
     }
-    out_spec->seq_len = static_cast<size_t>(n);
-    out_spec->hidden_dim = static_cast<size_t>(H);
-    out_spec->ctrl_dim = static_cast<size_t>(C);
-    out_spec->gdn_rows = static_cast<size_t>(gr);
-    out_spec->gdn_cols = static_cast<size_t>(gc);
-    out_spec->kv_heads = static_cast<size_t>(kv_h);
-    out_spec->max_seq = static_cast<size_t>(cap);
-    out_spec->head_dim = static_cast<size_t>(hd);
+    RecurrentSpec spec{
+        static_cast<size_t>(n), static_cast<size_t>(H), static_cast<size_t>(C),
+        static_cast<size_t>(gr), static_cast<size_t>(gc),
+        static_cast<size_t>(kv_h), static_cast<size_t>(cap), static_cast<size_t>(hd),
+    };
+    bool s_h = false, s_g = false, s_k = false, s_v = false;
+    auto mark = [&](bool* flag) {
+        if (*flag) { if (err_out) *err_out = "recurrent graph duplicate output"; return false; }
+        *flag = true;
+        return true;
+    };
+    for (const auto& t : outputs) {
+        if (t.name == "hidden_out") { if (!mark(&s_h)) return false; }
+        else if (t.name == "gdn_out") { if (!mark(&s_g)) return false; }
+        else if (t.name == "k_new") { if (!mark(&s_k)) return false; }
+        else if (t.name == "v_new") { if (!mark(&s_v)) return false; }
+        else if (t.name == "tap_out") {
+            if (!mark(&spec.has_tap_out) || !t.is_tensor || !t.is_float16 || t.shape.size() != 2u ||
+                t.shape[0] != n || t.shape[1] <= 0 || !checked_shape_numel(t.shape, &numel_check)) {
+                if (err_out) *err_out = "recurrent graph invalid optional output 'tap_out'";
+                return false;
+            }
+            spec.tap_cols = static_cast<size_t>(t.shape[1]);
+        } else if (t.name == "gdn_trace") {
+            if (!mark(&spec.has_gdn_trace) || !t.is_tensor || !t.is_float16 || t.shape.size() != 2u ||
+                t.shape[0] <= 0 || t.shape[1] <= 0 || !checked_shape_numel(t.shape, &numel_check)) {
+                if (err_out) *err_out = "recurrent graph invalid optional output 'gdn_trace'";
+                return false;
+            }
+            spec.trace_rows = static_cast<size_t>(t.shape[0]);
+            spec.trace_cols = static_cast<size_t>(t.shape[1]);
+        } else {
+            if (err_out) *err_out = "recurrent graph unknown output '" + t.name + "'";
+            return false;
+        }
+    }
+    *out_spec = spec;
+    return true;
+}
+
+inline bool infer_kv_pair_spec(
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    KvPairSpec*                    out_spec,
+    std::string*                   err_out
+) {
+    if (!out_spec) return false;
+    auto find = [](const std::vector<TensorDesc>& v, const char* name) -> const TensorDesc* {
+        for (const auto& t : v) { if (t.name == name) return &t; }
+        return nullptr;
+    };
+    if (inputs.size() != 4u || outputs.size() != 1u) {
+        if (err_out) *err_out = "kv_pair graph must have 4 inputs and 1 output";
+        return false;
+    }
+    const auto *h_in = find(inputs, "hidden_in"), *c_in = find(inputs, "ctrl_in");
+    const auto *k_in = find(inputs, "k_in"), *v_in = find(inputs, "v_in"), *h_out = find(outputs, "hidden_out");
+    if (!h_in || !c_in || !k_in || !v_in || !h_out ||
+        !h_in->is_tensor || !c_in->is_tensor || !k_in->is_tensor || !v_in->is_tensor || !h_out->is_tensor ||
+        !h_in->is_float32 || !c_in->is_float32 || !h_out->is_float32 || !k_in->is_float16 || !v_in->is_float16) {
+        if (err_out) *err_out = "kv_pair graph missing/invalid I/O descriptors";
+        return false;
+    }
+    if (h_in->shape.size() != 2u || c_in->shape.size() != 2u ||
+        k_in->shape.size() != 4u || v_in->shape != k_in->shape || h_out->shape != h_in->shape) {
+        if (err_out) *err_out = "kv_pair graph tensor rank/shape mismatch";
+        return false;
+    }
+    const int64_t n = h_in->shape[0], H = h_in->shape[1], C = c_in->shape[1];
+    const int64_t L = k_in->shape[0], kv_h = k_in->shape[1], cap = k_in->shape[2], hd = k_in->shape[3];
+    size_t numel_check = 0u;
+    if (n <= 0 || H <= 0 || C <= 0 || L <= 0 || kv_h <= 0 || cap <= 0 || hd <= 0 ||
+        static_cast<uint64_t>(cap) > static_cast<uint64_t>(kRecurrentSeqPosMask) || c_in->shape[0] != n ||
+        !checked_shape_numel(h_in->shape, &numel_check) || !checked_shape_numel(c_in->shape, &numel_check) ||
+        !checked_shape_numel(k_in->shape, &numel_check)) {
+        if (err_out) *err_out = "kv_pair graph dimension or numel error";
+        return false;
+    }
+    *out_spec = {static_cast<size_t>(n), static_cast<size_t>(H), static_cast<size_t>(C),
+                 static_cast<size_t>(L), static_cast<size_t>(kv_h), static_cast<size_t>(cap), static_cast<size_t>(hd)};
+    return true;
+}
+
+inline bool infer_kv_pair_append_spec(
+    const KvPairSpec&              primary,
+    const std::vector<TensorDesc>& inputs,
+    const std::vector<TensorDesc>& outputs,
+    KvPairAppendSpec*              out_spec,
+    std::string*                   err_out
+) {
+    if (!out_spec) return false;
+    auto find = [](const std::vector<TensorDesc>& v, const char* name) -> const TensorDesc* {
+        for (const auto& t : v) { if (t.name == name) return &t; }
+        return nullptr;
+    };
+    if (inputs.size() != 2u || outputs.size() != 2u) {
+        if (err_out) *err_out = "kv_pair append graph must have 2 inputs and 2 outputs";
+        return false;
+    }
+    const auto *taps_in = find(inputs, "taps_in"), *rope_in = find(inputs, "rope_in");
+    const auto *k_new = find(outputs, "k_new"), *v_new = find(outputs, "v_new");
+    if (!taps_in || !rope_in || !k_new || !v_new ||
+        !taps_in->is_tensor || !rope_in->is_tensor || !k_new->is_tensor || !v_new->is_tensor ||
+        !taps_in->is_float16 || !rope_in->is_float32 || !k_new->is_float16 || !v_new->is_float16) {
+        if (err_out) *err_out = "kv_pair append graph missing/invalid I/O descriptors";
+        return false;
+    }
+    if (taps_in->shape.size() != 2u || rope_in->shape.size() != 2u ||
+        k_new->shape.size() != 4u || v_new->shape != k_new->shape) {
+        if (err_out) *err_out = "kv_pair append graph tensor rank/shape mismatch";
+        return false;
+    }
+    const int64_t n_a = taps_in->shape[0], d_t = taps_in->shape[1];
+    size_t numel_check = 0u;
+    if (n_a <= 0 || d_t <= 0 || static_cast<size_t>(n_a) > primary.max_seq ||
+        rope_in->shape[0] != n_a || static_cast<size_t>(rope_in->shape[1]) != primary.head_dim ||
+        k_new->shape[0] != static_cast<int64_t>(primary.layers) ||
+        k_new->shape[1] != static_cast<int64_t>(primary.kv_heads) ||
+        k_new->shape[2] != n_a || k_new->shape[3] != static_cast<int64_t>(primary.head_dim) ||
+        !checked_shape_numel(taps_in->shape, &numel_check) || !checked_shape_numel(rope_in->shape, &numel_check) ||
+        !checked_shape_numel(k_new->shape, &numel_check)) {
+        if (err_out) *err_out = "kv_pair append graph dimension or numel error";
+        return false;
+    }
+    *out_spec = {static_cast<size_t>(n_a), static_cast<size_t>(d_t),
+                 primary.layers, primary.kv_heads, primary.head_dim};
     return true;
 }
 

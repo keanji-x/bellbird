@@ -2,11 +2,12 @@
 // Implements the 6-function versioned C-ABI declared in `voice_accel_plugin.h`
 // using ONNX Runtime QNN EP with strict `session.disable_cpu_ep_fallback = 1`.
 //
-// Model-agnostic data-driven subgraph executor with three modes derived purely
+// Model-agnostic data-driven subgraph executor with four modes derived purely
 // from reflected ONNX graph I/O:
 //   1. ExecMode::Stateless         (any static float32 graph)
 //   2. ExecMode::KvStateful        (KV-cache autoregressive shard with "k_in_0..L-1")
 //   3. ExecMode::RecurrentStateful (multi-slot FP16 recurrent+KV with "gdn_in/k_in/v_in")
+//   4. ExecMode::KvPairStateful    (multi-slot paired draft/append FP16 KV with "k_in/v_in")
 
 #include "voice_accel_plugin.h"
 #include "voice_soc_arches.h"
@@ -224,6 +225,78 @@ bool all_finite(const float* data, size_t n) {
         bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
     }
     return bad == 0u;
+}
+
+uint16_t f32_to_f16_bits(float value) noexcept {
+    uint32_t x = 0u; std::memcpy(&x, &value, sizeof(x));
+    const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t rb = 1u << (shift - 1), rem = mant & ((1u << shift) - 1u);
+        uint32_t hm = mant >> shift;
+        if (rem > rb || (rem == rb && (hm & 1u) != 0u)) ++hm;
+        return static_cast<uint16_t>(sign | hm);
+    }
+    if (exp >= 31) {
+        return static_cast<uint16_t>(sign | ((((x >> 23) & 0xFFu) == 0xFFu && mant != 0u) ? 0x7E00u : 0x7C00u));
+    }
+    uint32_t hm = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u) != 0u)) {
+        if (++hm == 0x400u) return static_cast<uint16_t>(sign | (exp + 1 >= 31 ? 0x7C00u : (static_cast<uint32_t>(exp + 1) << 10)));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | hm);
+}
+
+float f16_bits_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu, bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) bits = sign;
+        else {
+            uint32_t e = 113u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; --e; }
+            bits = sign | (e << 23) | ((mant & 0x03FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f; std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+void convert_f32_to_f16(const float* src, uint16_t* dst, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_f16_bits(src[i]);
+}
+void convert_f16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
+}
+void release_htp_shared(OrtMemoryInfo*& mi, OrtAllocator*& alloc) noexcept {
+    const OrtApi& api = Ort::GetApi();
+    if (alloc) { api.ReleaseAllocator(alloc); alloc = nullptr; }
+    if (mi) { api.ReleaseMemoryInfo(mi); mi = nullptr; }
+}
+void try_init_htp_shared(Ort::Session& session, bool enabled, OrtMemoryInfo** out_mi, OrtAllocator** out_alloc) {
+    if (!enabled || !out_mi || !out_alloc) return;
+    const OrtApi& api = Ort::GetApi();
+    OrtMemoryInfo* smi = nullptr;
+    OrtStatus* st = api.CreateMemoryInfo("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &smi);
+    if (st != nullptr || smi == nullptr) { if (st) api.ReleaseStatus(st); return; }
+    OrtAllocator* salloc = nullptr;
+    st = api.CreateAllocator(session, smi, &salloc);
+    if (st == nullptr && salloc != nullptr) { *out_mi = smi; *out_alloc = salloc; }
+    else { if (st) api.ReleaseStatus(st); api.ReleaseMemoryInfo(smi); }
+}
+bool checked_mul_size(size_t a, size_t b, size_t* out) {
+    if (!out || (a != 0u && b > std::numeric_limits<size_t>::max() / a)) return false;
+    *out = a * b;
+    return true;
 }
 
 void reflect_session_io(
@@ -535,10 +608,12 @@ struct QnnPluginHandle {
     std::vector<Ort::Value> lm_in_tensors;
     std::vector<Ort::Value> lm_out_tensors;
 
-    // Optional weight-shared chunked prefill & batch-decode sessions
+    // Optional weight-shared chunked prefill & batch-decode / auxiliary sibling sessions
     // (share KV buffers & HTP weights with `session`).
     std::unique_ptr<BatchDecode> b4;
     std::unique_ptr<Ort::Session> lm_pf16_session;
+    std::unique_ptr<Ort::Session> aux_session;
+    uint32_t aux_last_perf_hint = 0u;
     std::vector<float> lm_pf16_x_in_buf;
     std::vector<float> lm_pf16_x_out_buf;
     std::vector<float> lm_pf16_mask_buf;
@@ -624,36 +699,49 @@ struct QnnPluginHandle {
     struct RecurrentBank {
         static constexpr size_t kMaxSlots = voice_qnn::kRecurrentMaxSlots;
         voice_qnn::RecurrentSpec spec;
+        voice_qnn::RecurrentSpec pf_spec;
+        voice_qnn::RecurrentSpec verify_spec;
         size_t pf_seq_len = 0u;
+        size_t verify_seq_len = 0u;
         OrtMemoryInfo* shared_mem_info = nullptr;
         OrtAllocator* shared_alloc = nullptr;
         std::array<RecurrentSlot, kMaxSlots> slots;
         RecurrentBuf k_new_buf;
         RecurrentBuf v_new_buf;
+        RecurrentBuf tap_out_buf;
+        RecurrentBuf trace_out_buf;
 
         ~RecurrentBank() {
-            for (auto& s : slots) {
-                s.gdn_buf[0].release();
-                s.gdn_buf[1].release();
-                s.k_buf.release();
-                s.v_buf.release();
-            }
-            k_new_buf.release();
-            v_new_buf.release();
-            const OrtApi& api = Ort::GetApi();
-            if (shared_alloc != nullptr) {
-                api.ReleaseAllocator(shared_alloc);
-                shared_alloc = nullptr;
-            }
-            if (shared_mem_info != nullptr) {
-                api.ReleaseMemoryInfo(shared_mem_info);
-                shared_mem_info = nullptr;
-            }
+            for (auto& s : slots) s.release();
+            k_new_buf.release(); v_new_buf.release(); tap_out_buf.release(); trace_out_buf.release();
+            release_htp_shared(shared_mem_info, shared_alloc);
         }
     };
-    // Declared after `session` and `lm_pf16_session` so reverse-order destruction
-    // frees all QnnHtpShared buffers and allocator handles before closing sessions.
+    struct KvPairSlot {
+        RecurrentBuf k_buf, v_buf;
+        bool ready = false;
+        uint32_t valid_len = 0u;
+        void release() { k_buf.release(); v_buf.release(); ready = false; valid_len = 0u; }
+    };
+    struct KvPairBank {
+        static constexpr size_t kMaxSlots = voice_qnn::kRecurrentMaxSlots;
+        voice_qnn::KvPairSpec spec;
+        bool has_append = false;
+        voice_qnn::KvPairAppendSpec append_spec;
+        OrtMemoryInfo* shared_mem_info = nullptr;
+        OrtAllocator* shared_alloc = nullptr;
+        std::array<KvPairSlot, kMaxSlots> slots;
+        RecurrentBuf k_new_buf, v_new_buf, taps_f16_buf;
+        ~KvPairBank() {
+            for (auto& s : slots) s.release();
+            k_new_buf.release(); v_new_buf.release(); taps_f16_buf.release();
+            release_htp_shared(shared_mem_info, shared_alloc);
+        }
+    };
+    // Declared after `session`, `lm_pf16_session`, `b4`, and `aux_session` so reverse-order
+    // destruction frees all QnnHtpShared buffers and allocator handles before closing sessions.
     std::unique_ptr<RecurrentBank> recurrent;
+    std::unique_ptr<KvPairBank> kv_pair;
 };
 
 void clear_lm_pf16_state(QnnPluginHandle* h) {
@@ -774,16 +862,16 @@ int32_t run_recurrent_stateful(
     const VoiceTensorIn*       inputs,  uint32_t n_in,
     const VoiceTensorOut*      outputs, uint32_t n_out
 ) {
-    if (!h->recurrent || params->batch_size != 1u || n_in != 2u || n_out != 1u) {
+    if (!h->recurrent || params->batch_size != 1u ||
+        (n_in != 2u && n_in != 3u) || n_out < 1u || n_out > 4u || outputs == nullptr) {
         return set_handle_error_cstr(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run_v3: recurrent stateful requires batch=1, 2 inputs (hidden_in, ctrl_in), 1 output (hidden_out)");
+            "voice_accel_run_v3: recurrent stateful requires batch=1, 2..3 inputs, 1..4 outputs");
     }
     // See `graph_plan.h` for the ABI v3 `seq_pos` slot-packing contract.
     const uint32_t slot_id = voice_qnn::recurrent_slot_id(params->seq_pos);
     const uint32_t pos = voice_qnn::recurrent_seq_pos(params->seq_pos);
     auto& bank = *h->recurrent;
-    const auto& spec = bank.spec;
     if (slot_id >= voice_qnn::kRecurrentMaxSlots) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
@@ -792,15 +880,42 @@ int32_t run_recurrent_stateful(
 
     const VoiceTensorIn* h_in = nullptr;
     const VoiceTensorIn* c_in = nullptr;
+    const VoiceTensorIn* g_in = nullptr;
     for (uint32_t i = 0; i < n_in; ++i) {
-        if (!inputs[i].name || !inputs[i].data) continue;
-        if (std::strcmp(inputs[i].name, "hidden_in") == 0) h_in = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "ctrl_in") == 0) c_in = &inputs[i];
+        if (!inputs[i].name || !inputs[i].data) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: NULL recurrent input");
+        }
+        const VoiceTensorIn** dst = nullptr;
+        if (std::strcmp(inputs[i].name, "hidden_in") == 0) dst = &h_in;
+        else if (std::strcmp(inputs[i].name, "ctrl_in") == 0) dst = &c_in;
+        else if (std::strcmp(inputs[i].name, "gdn_in") == 0) dst = &g_in;
+        else return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: unknown recurrent input");
+        if (*dst != nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: duplicate recurrent input");
+        }
+        *dst = &inputs[i];
     }
-    const VoiceTensorOut* h_out =
-        (outputs[0].name && outputs[0].data && std::strcmp(outputs[0].name, "hidden_out") == 0)
-            ? &outputs[0]
-            : nullptr;
+
+    const VoiceTensorOut* h_out = nullptr;
+    const VoiceTensorOut* tap_out_req = nullptr;
+    const VoiceTensorOut* trace_out_req = nullptr;
+    const VoiceTensorOut* gdn_out_req = nullptr;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        if (!outputs[i].name || !outputs[i].data) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: NULL recurrent output");
+        }
+        const VoiceTensorOut** dst = nullptr;
+        if (std::strcmp(outputs[i].name, "hidden_out") == 0) dst = &h_out;
+        else if (std::strcmp(outputs[i].name, "tap_out") == 0) dst = &tap_out_req;
+        else if (std::strcmp(outputs[i].name, "gdn_trace") == 0) dst = &trace_out_req;
+        else if (std::strcmp(outputs[i].name, "gdn_out") == 0) dst = &gdn_out_req;
+        else return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: unknown recurrent output");
+        if (*dst != nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: duplicate recurrent output");
+        }
+        *dst = &outputs[i];
+    }
+
     if (!h_in || !c_in || !h_out || h_in->rank != 2u || c_in->rank != 2u || h_out->rank != 2u) {
         return set_handle_error_cstr(
             h, VOICE_ACCEL_ERR_INVALID,
@@ -809,20 +924,57 @@ int32_t run_recurrent_stateful(
 
     const size_t n = h_in->dims[0];
     Ort::Session* active_session = nullptr;
-    if (n == spec.seq_len) {
+    const voice_qnn::RecurrentSpec* active_spec = nullptr;
+    uint32_t* active_last_perf = nullptr;
+    if (n == bank.spec.seq_len) {
         active_session = h->session.get();
+        active_spec = &bank.spec;
+        active_last_perf = &h->session_last_perf_hint;
     } else if (bank.pf_seq_len > 1u && n == bank.pf_seq_len && h->lm_pf16_session != nullptr) {
         active_session = h->lm_pf16_session.get();
+        active_spec = &bank.pf_spec;
+        active_last_perf = &h->pf16_last_perf_hint;
+    } else if (bank.verify_seq_len > 1u && n == bank.verify_seq_len && h->aux_session != nullptr) {
+        active_session = h->aux_session.get();
+        active_spec = &bank.verify_spec;
+        active_last_perf = &h->aux_last_perf_hint;
     } else {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run_v3(" + h->subgraph_id + "): unsupported recurrent seq_len=" + std::to_string(n));
     }
+    const auto& spec = *active_spec;
     if (h_in->dims[1] != spec.hidden_dim || c_in->dims[0] != n || c_in->dims[1] != spec.ctrl_dim ||
         h_out->dims[0] != n || h_out->dims[1] != spec.hidden_dim) {
         return set_handle_error_cstr(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run_v3: recurrent stateful tensor shape mismatch");
+    }
+    if (g_in != nullptr &&
+        (g_in->rank != 2u || g_in->dims[0] != spec.gdn_rows || g_in->dims[1] != spec.gdn_cols)) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: recurrent gdn_in override shape mismatch");
+    }
+    if (tap_out_req != nullptr &&
+        (!spec.has_tap_out || tap_out_req->rank != 2u ||
+         tap_out_req->dims[0] != n || tap_out_req->dims[1] != spec.tap_cols)) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: recurrent tap_out unavailable or shape mismatch");
+    }
+    if (trace_out_req != nullptr &&
+        (!spec.has_gdn_trace || trace_out_req->rank != 2u ||
+         trace_out_req->dims[0] != spec.trace_rows || trace_out_req->dims[1] != spec.trace_cols)) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: recurrent gdn_trace unavailable or shape mismatch");
+    }
+    if (gdn_out_req != nullptr &&
+        (gdn_out_req->rank != 2u || gdn_out_req->dims[0] != spec.gdn_rows || gdn_out_req->dims[1] != spec.gdn_cols)) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: recurrent gdn_out shape mismatch");
     }
     if (n == 0u || n > spec.max_seq || static_cast<size_t>(pos) > spec.max_seq - n) {
         return set_handle_error(
@@ -832,7 +984,9 @@ int32_t run_recurrent_stateful(
 
     const size_t h_elems = n * spec.hidden_dim;
     const size_t c_elems = n * spec.ctrl_dim;
-    if (!all_finite(h_in->data, h_elems) || !all_finite(c_in->data, c_elems)) {
+    const size_t gdn_elems = spec.gdn_rows * spec.gdn_cols;
+    if (!all_finite(h_in->data, h_elems) || !all_finite(c_in->data, c_elems) ||
+        (g_in != nullptr && !all_finite(g_in->data, gdn_elems))) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run_v3(" + h->subgraph_id + "): non-finite input element");
@@ -840,13 +994,12 @@ int32_t run_recurrent_stateful(
 
     std::lock_guard<std::mutex> lock(h->run_mu);
     auto& slot = bank.slots[slot_id];
-    if (!voice_qnn::recurrent_pos_contiguous(pos, slot.valid_len)) {
+    if (!voice_qnn::recurrent_pos_valid_with_override(pos, slot.valid_len, g_in != nullptr)) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run_v3(" + h->subgraph_id + "): non-contiguous recurrent pos=" +
                 std::to_string(pos) + " expected=" + std::to_string(slot.valid_len));
     }
-    const size_t gdn_elems = spec.gdn_rows * spec.gdn_cols;
     const size_t kv_elems = spec.kv_heads * spec.max_seq * spec.head_dim;
     if (!slot.ready) {
         try {
@@ -871,7 +1024,9 @@ int32_t run_recurrent_stateful(
                 "voice_accel_run_v3: recurrent slot alloc failed");
         }
     } else if (pos == 0u) {
-        slot.gdn_buf[0].zero();
+        if (g_in == nullptr) {
+            slot.gdn_buf[0].zero();
+        }
         slot.k_buf.zero();
         slot.v_buf.zero();
         slot.gdn_parity = 0;
@@ -881,6 +1036,10 @@ int32_t run_recurrent_stateful(
     try {
         const int cur = slot.gdn_parity;
         const int nxt = cur ^ 1;
+        if (g_in != nullptr) {
+            convert_f32_to_f16(g_in->data, slot.gdn_buf[cur].data(), gdn_elems);
+        }
+
         const std::array<int64_t, 2> sh_h{static_cast<int64_t>(n), static_cast<int64_t>(spec.hidden_dim)};
         const std::array<int64_t, 2> sh_c{static_cast<int64_t>(n), static_cast<int64_t>(spec.ctrl_dim)};
         const std::array<int64_t, 2> sh_g{static_cast<int64_t>(spec.gdn_rows), static_cast<int64_t>(spec.gdn_cols)};
@@ -895,8 +1054,6 @@ int32_t run_recurrent_stateful(
         const size_t kv_new_elems = spec.kv_heads * n * spec.head_dim;
 
         static constexpr const char* kInNames[5] = {"hidden_in", "ctrl_in", "gdn_in", "k_in", "v_in"};
-        static constexpr const char* kOutNames[4] = {"hidden_out", "gdn_out", "k_new", "v_new"};
-
         const OrtMemoryInfo* cpu_mi = static_cast<const OrtMemoryInfo*>(h->mem_info);
 
         std::array<Ort::Value, 5> in_vals{
@@ -906,28 +1063,58 @@ int32_t run_recurrent_stateful(
             Ort::Value::CreateTensor(slot.k_buf.mem_info(bank.shared_mem_info, cpu_mi), slot.k_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
             Ort::Value::CreateTensor(slot.v_buf.mem_info(bank.shared_mem_info, cpu_mi), slot.v_buf.data(), kv_elems * sizeof(uint16_t), sh_kv.data(), sh_kv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
         };
-        std::array<Ort::Value, 4> out_vals{
-            Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), sh_h.size()),
-            Ort::Value::CreateTensor(slot.gdn_buf[nxt].mem_info(bank.shared_mem_info, cpu_mi), slot.gdn_buf[nxt].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(bank.k_new_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.k_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-            Ort::Value::CreateTensor(bank.v_new_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.v_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16),
-        };
 
-        uint32_t& active_last_perf =
-            (active_session == h->lm_pf16_session.get())
-                ? h->pf16_last_perf_hint
-                : h->session_last_perf_hint;
-        const Ort::RunOptions& run_opts = select_run_opts(h, active_last_perf, params->perf_hint);
+        std::array<const char*, 6> out_names{};
+        std::vector<Ort::Value> out_vals;
+        out_vals.reserve(6u);
+        size_t no_graph = 0u;
+        out_names[no_graph++] = "hidden_out";
+        out_vals.push_back(Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), sh_h.size()));
+        out_names[no_graph++] = "gdn_out";
+        out_vals.push_back(Ort::Value::CreateTensor(slot.gdn_buf[nxt].mem_info(bank.shared_mem_info, cpu_mi), slot.gdn_buf[nxt].data(), gdn_elems * sizeof(uint16_t), sh_g.data(), sh_g.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+        out_names[no_graph++] = "k_new";
+        out_vals.push_back(Ort::Value::CreateTensor(bank.k_new_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.k_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+        out_names[no_graph++] = "v_new";
+        out_vals.push_back(Ort::Value::CreateTensor(bank.v_new_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.v_new_buf.data(), kv_new_elems * sizeof(uint16_t), sh_kv_new.data(), sh_kv_new.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+        const std::array<int64_t, 2> sh_tap{static_cast<int64_t>(n), static_cast<int64_t>(spec.tap_cols)};
+        const size_t tap_elems = spec.has_tap_out ? (n * spec.tap_cols) : 0u;
+        if (spec.has_tap_out) {
+            out_names[no_graph++] = "tap_out";
+            out_vals.push_back(Ort::Value::CreateTensor(bank.tap_out_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.tap_out_buf.data(), tap_elems * sizeof(uint16_t), sh_tap.data(), sh_tap.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+        }
+        const std::array<int64_t, 2> sh_tr{static_cast<int64_t>(spec.trace_rows), static_cast<int64_t>(spec.trace_cols)};
+        const size_t tr_elems = spec.has_gdn_trace ? (spec.trace_rows * spec.trace_cols) : 0u;
+        if (spec.has_gdn_trace) {
+            out_names[no_graph++] = "gdn_trace";
+            out_vals.push_back(Ort::Value::CreateTensor(bank.trace_out_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.trace_out_buf.data(), tr_elems * sizeof(uint16_t), sh_tr.data(), sh_tr.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
+        }
+
+        const Ort::RunOptions& run_opts = select_run_opts(h, *active_last_perf, params->perf_hint);
         active_session->Run(
             run_opts,
             kInNames, in_vals.data(), in_vals.size(),
-            kOutNames, out_vals.data(), out_vals.size());
-        active_last_perf = params->perf_hint;
+            out_names.data(), out_vals.data(), no_graph);
+        *active_last_perf = params->perf_hint;
 
         if (!all_finite(h_out->data, h_elems)) {
             return set_handle_error(
                 h, VOICE_ACCEL_ERR_RUNTIME,
                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite hidden_out");
+        }
+        auto check_f16_out = [&](const VoiceTensorOut* req, const QnnPluginHandle::RecurrentBuf& buf, size_t elems, const char* label) -> bool {
+            if (!req) return true;
+            convert_f16_to_f32(buf.data(), req->data, elems);
+            if (!all_finite(req->data, elems)) {
+                set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite " + label);
+                return false;
+            }
+            return true;
+        };
+        if (!check_f16_out(tap_out_req, bank.tap_out_buf, tap_elems, "tap_out") ||
+            !check_f16_out(trace_out_req, bank.trace_out_buf, tr_elems, "gdn_trace") ||
+            !check_f16_out(gdn_out_req, slot.gdn_buf[nxt], gdn_elems, "gdn_out")) {
+            return VOICE_ACCEL_ERR_RUNTIME;
         }
 
         // Zero-copy ping-pong of GDN state; direct-index delta write of k_new/v_new (1 KB for n=1).
@@ -947,6 +1134,150 @@ int32_t run_recurrent_stateful(
     } catch (...) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown recurrent exception");
     }
+}
+
+int32_t run_kv_pair_stateful(
+    QnnPluginHandle*           h,
+    const VoiceAccelRunParams* params,
+    const VoiceTensorIn*       inputs,  uint32_t n_in,
+    const VoiceTensorOut*      outputs, uint32_t n_out
+) {
+    if (!h->kv_pair || params->batch_size != 1u || n_in != 2u) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: kv_pair requires batch=1, 2 inputs");
+    }
+    const uint32_t slot_id = voice_qnn::recurrent_slot_id(params->seq_pos);
+    const uint32_t pos = voice_qnn::recurrent_seq_pos(params->seq_pos);
+    if (slot_id >= voice_qnn::kRecurrentMaxSlots) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: invalid kv_pair slot_id=" + std::to_string(slot_id));
+    }
+    const VoiceTensorIn *h_in = nullptr, *c_in = nullptr, *taps_in = nullptr, *rope_in = nullptr;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        if (!inputs[i].name || !inputs[i].data) return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "NULL kv_pair input");
+        const VoiceTensorIn** dst = nullptr;
+        if (std::strcmp(inputs[i].name, "hidden_in") == 0) dst = &h_in;
+        else if (std::strcmp(inputs[i].name, "ctrl_in") == 0) dst = &c_in;
+        else if (std::strcmp(inputs[i].name, "taps_in") == 0) dst = &taps_in;
+        else if (std::strcmp(inputs[i].name, "rope_in") == 0) dst = &rope_in;
+        else return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "unknown kv_pair input");
+        if (*dst) return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "duplicate kv_pair input");
+        *dst = &inputs[i];
+    }
+    auto& bank = *h->kv_pair;
+    const auto& spec = bank.spec;
+    const size_t kv_elems = spec.layers * spec.kv_heads * spec.max_seq * spec.head_dim;
+    const OrtMemoryInfo* cpu_mi = static_cast<const OrtMemoryInfo*>(h->mem_info);
+    auto ensure_slot = [&](QnnPluginHandle::KvPairSlot& slot, bool reset_zero) -> int32_t {
+        if (!slot.ready) {
+            try {
+                voice_qnn::init_recurrent_slot_strong(&slot.ready, [&]() {
+                    slot.k_buf.assign_zero(bank.shared_alloc, kv_elems);
+                    slot.v_buf.assign_zero(bank.shared_alloc, kv_elems);
+                    slot.valid_len = 0u;
+                }, [&]() { slot.release(); });
+            } catch (const std::exception& e) { return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME, e.what()); }
+              catch (...) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "kv_pair slot alloc failed"); }
+        } else if (reset_zero) {
+            slot.k_buf.zero(); slot.v_buf.zero(); slot.valid_len = 0u;
+        }
+        return VOICE_ACCEL_OK;
+    };
+    auto f16_tensor = [&](QnnPluginHandle::RecurrentBuf& buf, size_t elems, const int64_t* sh, size_t rank) {
+        return Ort::Value::CreateTensor(buf.mem_info(bank.shared_mem_info, cpu_mi), buf.data(),
+                                        elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    };
+    if (h_in && c_in) {
+        if (n_out != 1u || !outputs || !outputs[0].name || !outputs[0].data || std::strcmp(outputs[0].name, "hidden_out") != 0)
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair draft requires 1 output 'hidden_out'");
+        const VoiceTensorOut* h_out = &outputs[0];
+        if (h_in->rank != 2u || c_in->rank != 2u || h_out->rank != 2u ||
+            h_in->dims[0] != spec.seq_len || h_in->dims[1] != spec.hidden_dim ||
+            c_in->dims[0] != spec.seq_len || c_in->dims[1] != spec.ctrl_dim ||
+            h_out->dims[0] != spec.seq_len || h_out->dims[1] != spec.hidden_dim)
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair draft tensor shape mismatch");
+        const size_t h_elems = spec.seq_len * spec.hidden_dim, c_elems = spec.seq_len * spec.ctrl_dim;
+        if (!all_finite(h_in->data, h_elems) || !all_finite(c_in->data, c_elems))
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "non-finite kv_pair draft input");
+        std::lock_guard<std::mutex> lock(h->run_mu);
+        auto& slot = bank.slots[slot_id];
+        if (pos != slot.valid_len)
+            return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "kv_pair draft pos mismatch: got " + std::to_string(pos));
+        if (int32_t rc = ensure_slot(slot, false); rc != VOICE_ACCEL_OK) return rc;
+        try {
+            const std::array<int64_t, 2> sh_h{static_cast<int64_t>(spec.seq_len), static_cast<int64_t>(spec.hidden_dim)};
+            const std::array<int64_t, 2> sh_c{static_cast<int64_t>(spec.seq_len), static_cast<int64_t>(spec.ctrl_dim)};
+            const std::array<int64_t, 4> sh_kv{static_cast<int64_t>(spec.layers), static_cast<int64_t>(spec.kv_heads),
+                                               static_cast<int64_t>(spec.max_seq), static_cast<int64_t>(spec.head_dim)};
+            static constexpr const char* kInNames[4] = {"hidden_in", "ctrl_in", "k_in", "v_in"};
+            static constexpr const char* kOutNames[1] = {"hidden_out"};
+            std::array<Ort::Value, 4> in_vals{
+                Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(h_in->data), h_elems, sh_h.data(), 2),
+                Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(c_in->data), c_elems, sh_c.data(), 2),
+                f16_tensor(slot.k_buf, kv_elems, sh_kv.data(), 4),
+                f16_tensor(slot.v_buf, kv_elems, sh_kv.data(), 4),
+            };
+            std::array<Ort::Value, 1> out_vals{Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), 2)};
+            h->session->Run(select_run_opts(h, h->session_last_perf_hint, params->perf_hint),
+                            kInNames, in_vals.data(), 4, kOutNames, out_vals.data(), 1);
+            h->session_last_perf_hint = params->perf_hint;
+            if (!all_finite(h_out->data, h_elems))
+                return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair hidden_out");
+            h->last_error[0] = '\0';
+            return VOICE_ACCEL_OK;
+        } catch (const std::exception& e) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what()); }
+          catch (...) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "unknown kv_pair draft exception"); }
+    }
+    if (taps_in && rope_in) {
+        if (!bank.has_append || !h->aux_session)
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_UNSUP, "kv_pair append sibling not loaded");
+        if (n_out != 0u) return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append expects n_out=0");
+        const auto& a = bank.append_spec;
+        if (taps_in->rank != 2u || rope_in->rank != 2u ||
+            taps_in->dims[0] != a.seq_len || taps_in->dims[1] != a.taps_dim ||
+            rope_in->dims[0] != a.seq_len || rope_in->dims[1] != a.head_dim)
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append tensor shape mismatch");
+        if (static_cast<size_t>(pos) > spec.max_seq - a.seq_len)
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append pos+n exceeds max_seq");
+        const size_t taps_elems = a.seq_len * a.taps_dim, rope_elems = a.seq_len * a.head_dim;
+        if (!all_finite(taps_in->data, taps_elems) || !all_finite(rope_in->data, rope_elems))
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "non-finite kv_pair append input");
+        std::lock_guard<std::mutex> lock(h->run_mu);
+        auto& slot = bank.slots[slot_id];
+        if (!voice_qnn::recurrent_pos_contiguous(pos, slot.valid_len))
+            return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "non-contiguous kv_pair append pos=" + std::to_string(pos));
+        if (int32_t rc = ensure_slot(slot, pos == 0u); rc != VOICE_ACCEL_OK) return rc;
+        try {
+            convert_f32_to_f16(taps_in->data, bank.taps_f16_buf.data(), taps_elems);
+            const std::array<int64_t, 2> sh_t{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.taps_dim)};
+            const std::array<int64_t, 2> sh_r{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.head_dim)};
+            const std::array<int64_t, 4> sh_kn{static_cast<int64_t>(a.layers), static_cast<int64_t>(a.kv_heads),
+                                               static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.head_dim)};
+            const size_t kv_new_elems = a.layers * a.kv_heads * a.seq_len * a.head_dim;
+            static constexpr const char* kInNames[2] = {"taps_in", "rope_in"};
+            static constexpr const char* kOutNames[2] = {"k_new", "v_new"};
+            std::array<Ort::Value, 2> in_vals{
+                f16_tensor(bank.taps_f16_buf, taps_elems, sh_t.data(), 2),
+                Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(rope_in->data), rope_elems, sh_r.data(), 2),
+            };
+            std::array<Ort::Value, 2> out_vals{
+                f16_tensor(bank.k_new_buf, kv_new_elems, sh_kn.data(), 4),
+                f16_tensor(bank.v_new_buf, kv_new_elems, sh_kn.data(), 4),
+            };
+            h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint),
+                                kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
+            h->aux_last_perf_hint = params->perf_hint;
+            const size_t row_u16 = a.seq_len * a.head_dim, rows = a.layers * a.kv_heads;
+            for (size_t r = 0; r < rows; ++r) {
+                const size_t src_off = r * row_u16, dst_off = (r * spec.max_seq + pos) * a.head_dim;
+                std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
+                std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
+            }
+            slot.valid_len = pos + static_cast<uint32_t>(a.seq_len);
+            h->last_error[0] = '\0';
+            return VOICE_ACCEL_OK;
+        } catch (const std::exception& e) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what()); }
+          catch (...) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "unknown kv_pair append exception"); }
+    }
+    return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "invalid kv_pair input pair");
 }
 
 int32_t run_stateless(
@@ -1726,7 +2057,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         // When `cache_dir` is a distinct staged directory (`isolated_cache_dir`, e.g. Android
         // `cacheDir/accel/qnn/gen_<hash>`), NEVER fall back to scanning `runtime_dir` for stale graphs!
         std::string load_path;
-        std::string pf16_path, b4_path;
+        std::string pf16_path, b4_path, aux_path;
+        bool aux_is_v8 = false, aux_is_append = false;
         const bool has_precompiled_cdir = (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx));
         const bool has_precompiled_rdir = (!isolated_cache_dir && (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx)));
         const bool is_precompiled = (has_precompiled_cdir || has_precompiled_rdir);
@@ -1754,13 +2086,30 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     pf16_name = sg + ".pf16.ctx.onnx";
                 }
             }
+            std::vector<std::string> extra_optional;
+            {
+                const std::string v8_name = sg + ".v8.ctx.onnx";
+                const std::string app_name = sg + ".append.ctx.onnx";
+                const std::string v8_cand = join_path(bundle_dir, v8_name);
+                const std::string app_cand = join_path(bundle_dir, app_name);
+                if (file_nonempty(v8_cand)) {
+                    aux_path = v8_cand;
+                    aux_is_v8 = true;
+                    extra_optional.push_back(v8_name);
+                } else if (file_nonempty(app_cand)) {
+                    aux_path = app_cand;
+                    aux_is_append = true;
+                    extra_optional.push_back(app_name);
+                }
+            }
             std::string manifest_err;
             if (!voice_qnn::verify_precompiled_bundle_manifest(
-                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err, &manifest_lm_max_seq)) {
+                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name,
+                    pf16_name, &manifest_err, &manifest_lm_max_seq, extra_optional)) {
                 set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
                 return VOICE_ACCEL_ERR_INVALID;
             }
-            if (voice_qnn::manifest_declares_subgraph(bundle_dir, sg + ".b4") == 1) {
+            if (aux_path.empty() && voice_qnn::manifest_declares_subgraph(bundle_dir, sg + ".b4") == 1) {
                 const std::string sibling = sg + ".b4.ctx.onnx";
                 size_t b4_seq = 0;
                 if (pf16_path.empty() || !voice_qnn::verify_precompiled_bundle_manifest(
@@ -1862,13 +2211,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             static std::mutex g_ort_share_mu;
             const bool has_pf16 = !pf16_path.empty();
             const bool has_b4 = !b4_path.empty();
+            const bool has_aux = !aux_path.empty();
+            const bool has_third = has_b4 || has_aux;
+            const std::string& third_path = has_b4 ? b4_path : aux_path;
             std::unique_lock<std::mutex> share_lock(g_ort_share_mu, std::defer_lock);
-            if (has_pf16) {
+            if (has_pf16 || has_third) {
                 share_lock.lock();
             }
             auto group = voice_qnn::open_shared_session_group(
                 has_pf16,
-                has_b4,
+                has_third,
                 [&](voice_qnn::SharedSessionRole role,
                     bool share_ctx,
                     bool stop_share,
@@ -1877,7 +2229,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     if (role == voice_qnn::SharedSessionRole::Prefill) {
                         path = pf16_path.c_str();
                     } else if (role == voice_qnn::SharedSessionRole::Batch4) {
-                        path = b4_path.c_str();
+                        path = third_path.c_str();
                     }
                     auto opts = make_qnn_opts(share_ctx, stop_share, use_htp_shared);
                     return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
@@ -1888,8 +2240,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             h->session = std::move(group.m1);
             h->lm_pf16_session = std::move(group.pf16);
             if (group.b4 != nullptr) {
-                h->b4 = std::make_unique<BatchDecode>();
-                h->b4->session = std::move(group.b4);
+                if (has_b4) {
+                    h->b4 = std::make_unique<BatchDecode>();
+                    h->b4->session = std::move(group.b4);
+                } else {
+                    h->aux_session = std::move(group.b4);
+                }
             }
             htp_shared_enabled = group.htp_shared_enabled;
         }
@@ -1897,6 +2253,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         h->initial_perf_hint = config->initial_perf_hint;
         h->session_last_perf_hint = config->initial_perf_hint;
         h->pf16_last_perf_hint = config->initial_perf_hint;
+        h->aux_last_perf_hint = config->initial_perf_hint;
         if (h->b4) {
             h->b4->last_perf_hint = config->initial_perf_hint;
         }
@@ -1918,6 +2275,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         h->mode = voice_qnn::classify_exec_mode(in_descs);
 
         if (h->mode == voice_qnn::ExecMode::KvStateful) {
+            h->aux_session.reset();
             std::string kv_err;
             if (!voice_qnn::infer_kv_spec(
                     in_descs, out_descs, /*expected_batch=*/1u, kMinLmMaxSeq, kMaxLmMaxSeq,
@@ -2137,6 +2495,25 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 return VOICE_ACCEL_ERR_INVALID;
             }
             size_t max_n = bank->spec.seq_len;
+            size_t max_tap = 0u, max_trace = 0u;
+            auto note_spec_caps = [&](const voice_qnn::RecurrentSpec& s) -> bool {
+                max_n = std::max(max_n, s.seq_len);
+                if (s.has_tap_out) {
+                    size_t elems = 0u;
+                    if (!checked_mul_size(s.seq_len, s.tap_cols, &elems)) return false;
+                    max_tap = std::max(max_tap, elems);
+                }
+                if (s.has_gdn_trace) {
+                    size_t elems = 0u;
+                    if (!checked_mul_size(s.trace_rows, s.trace_cols, &elems)) return false;
+                    max_trace = std::max(max_trace, elems);
+                }
+                return true;
+            };
+            if (!note_spec_caps(bank->spec)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): recurrent output size overflow");
+                return VOICE_ACCEL_ERR_INVALID;
+            }
             if (h->lm_pf16_session != nullptr) {
                 try {
                     std::vector<voice_qnn::TensorDesc> pf_in_descs;
@@ -2145,9 +2522,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     voice_qnn::RecurrentSpec pf_spec;
                     std::string pf_err;
                     if (voice_qnn::infer_recurrent_spec(pf_in_descs, pf_out_descs, &pf_spec, &pf_err) &&
-                        voice_qnn::recurrent_sibling_compatible(bank->spec, pf_spec)) {
+                        voice_qnn::recurrent_sibling_compatible(bank->spec, pf_spec) &&
+                        note_spec_caps(pf_spec)) {
+                        bank->pf_spec = pf_spec;
                         bank->pf_seq_len = pf_spec.seq_len;
-                        max_n = std::max(max_n, pf_spec.seq_len);
                     } else {
                         VOICE_QNN_LOGW("%s: ignoring incompatible recurrent pf sibling (%s)", sg.c_str(), pf_err.c_str());
                         clear_lm_pf16_state(h.get());
@@ -2156,34 +2534,99 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     clear_lm_pf16_state(h.get());
                 }
             }
-            // Attempt zero-copy QnnHtpShared allocator for recurrent FP16 state buffers;
-            // falls back transparently to CPU heap buffers if unavailable on older drivers.
-            if (htp_shared_enabled) {
-                const OrtApi& api = Ort::GetApi();
-                OrtMemoryInfo* smi = nullptr;
-                OrtStatus* st = api.CreateMemoryInfo(
-                    "QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &smi);
-                if (st == nullptr && smi != nullptr) {
-                    OrtAllocator* salloc = nullptr;
-                    st = api.CreateAllocator(*h->session, smi, &salloc);
-                    if (st == nullptr && salloc != nullptr) {
-                        bank->shared_mem_info = smi;
-                        bank->shared_alloc = salloc;
-                    } else {
-                        if (st != nullptr) api.ReleaseStatus(st);
-                        api.ReleaseMemoryInfo(smi);
+            if (h->aux_session != nullptr) {
+                if (!aux_is_v8) {
+                    h->aux_session.reset();
+                } else {
+                    try {
+                        std::vector<voice_qnn::TensorDesc> v_in_descs;
+                        std::vector<voice_qnn::TensorDesc> v_out_descs;
+                        reflect_session_io(*h->aux_session, &v_in_descs, &v_out_descs);
+                        voice_qnn::RecurrentSpec v_spec;
+                        std::string v_err;
+                        if (voice_qnn::infer_recurrent_spec(v_in_descs, v_out_descs, &v_spec, &v_err) &&
+                            voice_qnn::recurrent_sibling_compatible(bank->spec, v_spec) &&
+                            v_spec.seq_len != bank->pf_seq_len &&
+                            note_spec_caps(v_spec)) {
+                            bank->verify_spec = v_spec;
+                            bank->verify_seq_len = v_spec.seq_len;
+                        } else {
+                            VOICE_QNN_LOGW("%s: ignoring incompatible recurrent verify sibling (%s)", sg.c_str(), v_err.c_str());
+                            h->aux_session.reset();
+                        }
+                    } catch (...) {
+                        h->aux_session.reset();
                     }
-                } else if (st != nullptr) {
-                    api.ReleaseStatus(st);
                 }
             }
-            const size_t kv_new_cap = bank->spec.kv_heads * max_n * bank->spec.head_dim;
+            try_init_htp_shared(*h->session, htp_shared_enabled, &bank->shared_mem_info, &bank->shared_alloc);
+            size_t kv_new_tmp = 0u, kv_new_cap = 0u;
+            if (!checked_mul_size(bank->spec.kv_heads, max_n, &kv_new_tmp) ||
+                !checked_mul_size(kv_new_tmp, bank->spec.head_dim, &kv_new_cap)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): recurrent kv_new size overflow");
+                return VOICE_ACCEL_ERR_INVALID;
+            }
             bank->k_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
             bank->v_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
+            if (max_tap > 0u) {
+                bank->tap_out_buf.assign_zero(bank->shared_alloc, max_tap);
+            }
+            if (max_trace > 0u) {
+                bank->trace_out_buf.assign_zero(bank->shared_alloc, max_trace);
+            }
             h->recurrent = std::move(bank);
+            h->static_batch = 1u;
+        } else if (h->mode == voice_qnn::ExecMode::KvPairStateful) {
+            h->b4.reset();
+            clear_lm_pf16_state(h.get());
+            auto bank = std::make_unique<QnnPluginHandle::KvPairBank>();
+            std::string kp_err;
+            if (!voice_qnn::infer_kv_pair_spec(in_descs, out_descs, &bank->spec, &kp_err)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): " + kp_err);
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+            if (h->aux_session != nullptr) {
+                if (!aux_is_append) {
+                    h->aux_session.reset();
+                } else {
+                    try {
+                        std::vector<voice_qnn::TensorDesc> a_in_descs;
+                        std::vector<voice_qnn::TensorDesc> a_out_descs;
+                        reflect_session_io(*h->aux_session, &a_in_descs, &a_out_descs);
+                        voice_qnn::KvPairAppendSpec a_spec;
+                        std::string a_err;
+                        if (voice_qnn::infer_kv_pair_append_spec(bank->spec, a_in_descs, a_out_descs, &a_spec, &a_err)) {
+                            bank->append_spec = a_spec;
+                            bank->has_append = true;
+                        } else {
+                            VOICE_QNN_LOGW("%s: ignoring incompatible kv_pair append sibling (%s)", sg.c_str(), a_err.c_str());
+                            h->aux_session.reset();
+                        }
+                    } catch (...) {
+                        h->aux_session.reset();
+                    }
+                }
+            }
+            try_init_htp_shared(*h->session, htp_shared_enabled, &bank->shared_mem_info, &bank->shared_alloc);
+            if (bank->has_append) {
+                const auto& a = bank->append_spec;
+                size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u;
+                if (!checked_mul_size(a.layers, a.kv_heads, &t1) ||
+                    !checked_mul_size(t1, a.seq_len, &t2) ||
+                    !checked_mul_size(t2, a.head_dim, &kv_new_cap) ||
+                    !checked_mul_size(a.seq_len, a.taps_dim, &taps_cap)) {
+                    set_global_error("voice_accel_open_v3(" + sg + "): kv_pair append buffer overflow");
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                bank->k_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
+                bank->v_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
+                bank->taps_f16_buf.assign_zero(bank->shared_alloc, taps_cap);
+            }
+            h->kv_pair = std::move(bank);
             h->static_batch = 1u;
         } else {
             h->b4.reset();
+            h->aux_session.reset();
 
             std::string plan_err;
             if (!voice_qnn::build_stateless_plan(
@@ -2302,7 +2745,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
 ) {
     QnnPluginHandle* h = static_cast<QnnPluginHandle*>(handle);
     try {
-        if (handle == nullptr || params == nullptr || inputs == nullptr || outputs == nullptr) {
+        if (handle == nullptr || params == nullptr || inputs == nullptr ||
+            (n_out > 0u && outputs == nullptr)) {
             set_global_error_cstr("voice_accel_run_v3: NULL argument");
             return VOICE_ACCEL_ERR_INVALID;
         }
@@ -2322,6 +2766,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
         }
         if (h->mode == voice_qnn::ExecMode::RecurrentStateful) {
             return run_recurrent_stateful(h, params, inputs, n_in, outputs, n_out);
+        }
+        if (h->mode == voice_qnn::ExecMode::KvPairStateful) {
+            return run_kv_pair_stateful(h, params, inputs, n_in, outputs, n_out);
         }
         return run_stateless(h, params, inputs, n_in, outputs, n_out);
     } catch (const std::exception& e) {
