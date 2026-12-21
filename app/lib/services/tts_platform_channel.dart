@@ -267,6 +267,10 @@ class ModelDownloadProgress {
     required this.progress,
     this.bytesPerSecond = 0,
     this.requestId,
+    this.seq,
+    this.code,
+    this.initialized,
+    this.requiresRestart,
   });
 
   final String state;
@@ -276,11 +280,21 @@ class ModelDownloadProgress {
   final double progress;
   final int bytesPerSecond;
   final int? requestId;
+  final int? seq;
+  final String? code;
+  final bool? initialized;
+  final bool? requiresRestart;
 
   ModelDownloadStage get stage => ModelDownloadStage.fromWire(state);
 
+  bool get isTerminal =>
+      stage == ModelDownloadStage.completed ||
+      stage == ModelDownloadStage.failed ||
+      stage == ModelDownloadStage.cancelled;
+
   factory ModelDownloadProgress.fromMap(Map<dynamic, dynamic> map) {
     final rawBps = (map['bytesPerSecond'] as num?)?.toInt() ?? 0;
+    final rawCode = (map['code'] as String?)?.trim();
     return ModelDownloadProgress(
       state: (map['state'] as String?) ?? 'downloading',
       fileName: (map['fileName'] as String?) ?? '',
@@ -289,6 +303,14 @@ class ModelDownloadProgress {
       progress: ((map['progress'] as num?)?.toDouble() ?? 0.0).clamp(0.0, 1.0),
       bytesPerSecond: rawBps > 0 ? rawBps : 0,
       requestId: (map['requestId'] as num?)?.toInt(),
+      seq: (map['seq'] as num?)?.toInt(),
+      code: (rawCode != null && rawCode.isNotEmpty) ? rawCode : null,
+      initialized: map['initialized'] is bool
+          ? map['initialized'] as bool
+          : null,
+      requiresRestart: map['requiresRestart'] is bool
+          ? map['requiresRestart'] as bool
+          : null,
     );
   }
 }
@@ -360,6 +382,7 @@ abstract class VoicePlatformBridge {
     int? expectedBytes,
     int? requestId,
   });
+  Future<ModelDownloadProgress?> getActiveModelDownload();
   Future<void> cancelModelDownload();
   Future<ModelImportResult> importModelFolder();
   Stream<ModelDownloadProgress> get modelDownloadEvents;
@@ -666,6 +689,19 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
       return ModelTransferResult.fromMap(raw);
     } on Exception {
       return const ModelTransferResult(ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<ModelDownloadProgress?> getActiveModelDownload() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'getActiveModelDownload',
+      );
+      if (raw == null || raw.isEmpty) return null;
+      return ModelDownloadProgress.fromMap(raw);
+    } on Exception {
+      return null;
     }
   }
 

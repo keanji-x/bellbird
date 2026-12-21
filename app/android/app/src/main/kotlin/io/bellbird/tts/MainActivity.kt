@@ -63,6 +63,7 @@ class MainActivity : FlutterActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
     private var modelDownloadEventSink: EventChannel.EventSink? = null
+    private var downloadProgressUnsubscribe: (() -> Unit)? = null
     private var engineInitEventSink: EventChannel.EventSink? = null
     private var musicEventSink: EventChannel.EventSink? = null
     private var initProgressUnsubscribe: (() -> Unit)? = null
@@ -127,7 +128,6 @@ class MainActivity : FlutterActivity() {
             appContext = applicationContext,
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
-            emitDownloadEvent = { payload -> modelDownloadEventSink?.success(payload) },
             stopPreview = { previewPlayer.stop(emitIdle = true) },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler, musicHandler)
@@ -179,10 +179,31 @@ class MainActivity : FlutterActivity() {
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, MODEL_DOWNLOAD_EVENT_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                    modelDownloadEventSink = events
+                    downloadProgressUnsubscribe?.invoke()
+                    downloadProgressUnsubscribe = null
+                    val targetSink = events
+                    modelDownloadEventSink = targetSink
+                    if (targetSink == null) return
+                    val sequenceGate = MonotonicInitEventGate()
+                    val listener: (Long, Map<String, Any?>) -> Unit = { seq, progress ->
+                        if (!activityDestroyed.get()) {
+                            mainHandler.post {
+                                if (!activityDestroyed.get() &&
+                                    modelDownloadEventSink === targetSink &&
+                                    sequenceGate.shouldDeliver(seq)
+                                ) {
+                                    targetSink.success(progress)
+                                }
+                            }
+                        }
+                    }
+                    downloadProgressUnsubscribe =
+                        ActiveDownloadTracker.shared.addOrderedListener(listener)
                 }
 
                 override fun onCancel(arguments: Any?) {
+                    downloadProgressUnsubscribe?.invoke()
+                    downloadProgressUnsubscribe = null
                     modelDownloadEventSink = null
                 }
             })
@@ -264,6 +285,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         activityDestroyed.set(true)
+        downloadProgressUnsubscribe?.invoke()
+        downloadProgressUnsubscribe = null
+        modelDownloadEventSink = null
         initProgressUnsubscribe?.invoke()
         initProgressUnsubscribe = null
         musicEventSink = null
