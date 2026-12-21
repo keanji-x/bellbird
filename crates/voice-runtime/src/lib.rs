@@ -29,7 +29,9 @@ pub use accel::{
     PluginCompiledSubgraph,
 };
 pub use buffering::{BackpressurePolicy, BufferState, Buffering, FixedBudget, Watermark};
-pub use decoder::{DecoderFactory, DecoderSession, StreamingDecoder};
+pub use decoder::{
+    DecoderFactory, DecoderSession, SlidingWindow, SlidingWindowSchedule, StreamingDecoder,
+};
 pub use observation::Observation;
 pub use package::{ModelArch, QttsContainer, QttsMetadata, WeightPackage};
 pub use registry::{
