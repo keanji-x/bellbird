@@ -1,20 +1,21 @@
 //! Threefry Gaussian noise, varlen masked DiT packing, and multi-window AB3 flow renderer.
 
 use voice_contract::{CancelToken, TtsError};
-use crate::{assets::AceAssets, config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, MUSIC_EMB_DIM, TIME_ROWS}, invalid, Flash};
+use crate::{assets::AceAssets, config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, MAX_TENSOR_LEN, MUSIC_EMB_DIM, TIME_ROWS}, invalid, Flash};
 
 pub const VARLEN_AUDIO_ROW_MULT: usize = 37;
 const THREEFRY_PARITY: u32 = 0x1BD1_1BDA;
 const THREEFRY_ROTS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
 
-fn erf_f64(x: f64) -> f64 {
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
-    let y = 1.0 - (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t + 0.254_829_592) * t * (-ax * ax).exp();
-    if x < 0.0 { -y } else { y }
+extern "C" {
+    fn erf(x: f64) -> f64;
 }
 
-/// Exact inverse error function matching upstream `render.cpp:inverse_erf` (Newton-refined in f64).
+fn checked_buf(a: usize, b: usize) -> Result<usize, TtsError> {
+    a.checked_mul(b).filter(|&n| n <= MAX_TENSOR_LEN).ok_or_else(|| invalid("flow buffer size overflow"))
+}
+
+/// Exact inverse error function matching upstream `render.cpp:inverse_erf` (Newton-refined via libm `erf`).
 pub fn inverse_erf(input: f32) -> f32 {
     let x = input as f64;
     let log1 = (-(x * x)).ln_1p();
@@ -22,7 +23,7 @@ pub fn inverse_erf(input: f32) -> f32 {
     let mut val = ((first * first - log1 / 0.147).sqrt() - first).max(0.0).sqrt().copysign(x);
     for _ in 0..6 {
         let deriv = std::f64::consts::FRAC_2_SQRT_PI * (-(val * val)).exp();
-        if deriv > 0.0 { val -= (erf_f64(val) - x) / deriv; }
+        if deriv > 0.0 { val -= (unsafe { erf(val) } - x) / deriv; }
     }
     val as f32
 }
@@ -71,10 +72,10 @@ pub fn pack_varlen_audio_cond(assets: &AceAssets, codes: &[usize], source_latent
         return Err(invalid("invalid pack_varlen_audio_cond dimensions"));
     }
     let (src_len, mask_off, mark_off, mus_off) = (
-        window_frames * LATENT_DIM, window_frames * LATENT_DIM,
-        window_frames * (LATENT_DIM + DIT_HIDDEN_DIM), window_frames * (LATENT_DIM + 2 * DIT_HIDDEN_DIM),
+        checked_buf(window_frames, LATENT_DIM)?, checked_buf(window_frames, LATENT_DIM)?,
+        checked_buf(window_frames, LATENT_DIM + DIT_HIDDEN_DIM)?, checked_buf(window_frames, LATENT_DIM + 2 * DIT_HIDDEN_DIM)?,
     );
-    let mut out = vec![0.0f32; window_frames * VARLEN_AUDIO_ROW_MULT * LATENT_DIM];
+    let mut out = vec![0.0f32; checked_buf(window_frames, VARLEN_AUDIO_ROW_MULT * LATENT_DIM)?];
     out[..src_len].copy_from_slice(source_latents);
     let (mut mask0, mut mask1) = (vec![0.0f32; DIT_HIDDEN_DIM], vec![0.0f32; DIT_HIDDEN_DIM]);
     assets.dit_mask_embed(0, &mut mask0)?;
@@ -95,8 +96,10 @@ pub fn pack_varlen_dit_in(
 ) -> Result<(), TtsError> {
     let h = DIT_HIDDEN_DIM;
     let prefix = dit_seq.checked_sub(window_frames).ok_or_else(|| invalid("dit_seq < window_frames"))?;
-    if dst.len() != dit_seq * h || pad_left + prompt_proj.len() / h + lyrics_proj.len() / h + 2 != prefix
-        || null_token.len() != h || t_row.len() != h || audio_base.len() != window_frames * h || audio_dx.len() != window_frames * h || valid_frames > window_frames
+    let (dit_len, win_len) = (checked_buf(dit_seq, h)?, checked_buf(window_frames, h)?);
+    if dst.len() != dit_len || !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h)
+        || pad_left + prompt_proj.len() / h + lyrics_proj.len() / h + 2 != prefix
+        || null_token.len() != h || t_row.len() != h || audio_base.len() != win_len || audio_dx.len() != win_len || valid_frames > window_frames
     {
         return Err(invalid("pack_varlen_dit_in dimension mismatch"));
     }
@@ -152,7 +155,9 @@ pub fn solve_window_ab3(
         if history.len() > 3 { history.pop(); nodes.pop(); }
         let slope = if step == 0 {
             for i in 0..n { mid_x0[i] = state[i] - t * history[0][i]; mid_eps[i] = state[i] + (1.0 - t) * history[0][i]; }
-            eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, &mut buf)?
+            let mv = eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, &mut buf)?;
+            if mv.len() != n { return Err(invalid("midpoint velocity length mismatch")); }
+            mv
         } else {
             let mut acc = vec![0.0f32; n];
             for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) { for (a, &hv) in acc.iter_mut().zip(h) { *a += w * hv; } }
@@ -168,6 +173,14 @@ pub fn solve_window_ab3(
     }
     if x0.iter().any(|v| !v.is_finite()) { return Err(invalid("flow solver produced non-finite latents")); }
     Ok(x0)
+}
+
+fn fill_window_silence(assets: &AceAssets, frames: usize) -> Result<Vec<f32>, TtsError> {
+    let mut source = vec![0.0f32; checked_buf(frames, LATENT_DIM)?];
+    for f in 0..frames {
+        assets.silence_latent_row(f, &mut source[f * LATENT_DIM..(f + 1) * LATENT_DIM])?;
+    }
+    Ok(source)
 }
 
 /// Multi-window overlapping varlen masked DiT flow renderer (`768` frames / `256` overlap / `16` redo).
@@ -187,16 +200,15 @@ pub fn render_multi_window_latents(
     let (pad_left, max_overlap, null_tok) = (cfg.text_budget - (p_len + l_len), (frames / 2).min(256), assets.dit_null_token());
     let (mut r, mut total_windows) = (0usize, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let (mut retained, mut rendered, mut win_idx) = (Vec::<f32>::with_capacity(total_frames * LATENT_DIM), 0usize, 0usize);
-    let (mut step_in, mut dit_in) = (vec![0.0f32; (frames + TIME_ROWS) * LATENT_DIM], vec![0.0f32; dit_seq * h]);
+    let (mut retained, mut rendered, mut win_idx) = (Vec::<f32>::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize, 0usize);
+    let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
     while rendered < total_frames {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
         let (audio_len, pad_right, redo) = (end - start, frames - (end - start), overlap.min(16));
         let valid_mask = build_valid_mask(dit_seq, pad_left, pad_right)?;
-        let mut source = vec![0.0f32; frames * LATENT_DIM];
-        for f in 0..frames { assets.silence_latent_row(start + f, &mut source[f * LATENT_DIM..(f + 1) * LATENT_DIM])?; }
+        let source = fill_window_silence(assets, frames)?;
         let mut codes: Vec<usize> = music_tokens[start..end].to_vec();
         codes.resize(frames, *codes.last().unwrap_or(&0));
         let audio_base = model.run("front_cond", &pack_varlen_audio_cond(assets, &codes, &source, audio_len, frames)?, cancel)?;
@@ -246,6 +258,24 @@ mod tests {
         let mean = a.iter().map(|&v| v as f64).sum::<f64>() / a.len() as f64;
         let var = a.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / a.len() as f64;
         assert!(mean.abs() < 0.1 && (var - 1.0).abs() < 0.15, "mean={mean} var={var}");
+        let ref_n = threefry_noise(768, 42);
+        assert!((ref_n[64822] - (-5.035_406_f32)).abs() < 1e-5, "got {}", ref_n[64822]);
+    }
+
+    #[test]
+    fn window_silence_indexing_and_rk2_misaligned_guards() {
+        let tmp = crate::TempTestDir::new("flow");
+        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("s.qtts"), 8, 4, 16, 16, 24, [0x11; 16]);
+        let sil = fill_window_silence(&assets, 4).unwrap();
+        for f in 0..4 { assert_eq!(sil[f * LATENT_DIM], f as f32); }
+        let h = DIT_HIDDEN_DIM;
+        let mut dst = vec![0.0f32; 10 * h];
+        assert!(pack_varlen_dit_in(&mut dst, 10, 1, &vec![1.0; 2 * h + 1], &vec![2.0; h], &vec![3.0; h], &vec![4.0; h], &vec![5.0; 4 * h], &vec![0.5; 4 * h], 3, 4).is_err());
+        let mut calls = 0;
+        assert!(solve_window_ab3(&vec![0.0; 4 * LATENT_DIM], &vec![0.0; 4 * LATENT_DIM], &[], 4, 4, 0, 2, 0, |_, _, _| {
+            calls += 1;
+            Ok(vec![0.0; if calls == 2 { LATENT_DIM } else { 4 * LATENT_DIM }])
+        }).is_err());
     }
 
     #[test]

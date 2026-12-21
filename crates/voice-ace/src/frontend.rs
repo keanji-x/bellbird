@@ -46,11 +46,29 @@ fn format_duration_text(duration_secs: f32) -> String {
     else { format!("{d:.3}").trim_end_matches('0').trim_end_matches('.').to_string() }
 }
 
-fn truncate_with_trailing(mut body: Vec<u32>, trailing: &[u32], limit: usize) -> Result<Vec<u32>, TtsError> {
-    if limit == 0 { return Err(invalid("text token budget exhausted")); }
-    let tail = if limit >= trailing.len() { trailing } else { &trailing[..1] };
-    body.truncate(limit - tail.len());
-    body.extend_from_slice(tail);
+fn encode_truncated_with_trailing(
+    body_text: &str, tokenizer: &ByteLevelBpeTokenizer, trailing: &[u32], limit: usize,
+) -> Result<Vec<u32>, TtsError> {
+    if limit <= trailing.len() {
+        return Err(invalid(format!("text token limit ({limit}) cannot fit suffix ({}) + body token", trailing.len())));
+    }
+    let body_budget = limit - trailing.len();
+    let mut body = tokenizer.encode_plain_text(body_text);
+    if body.len() > body_budget {
+        let mut bounds: Vec<usize> = body_text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(body_text.len());
+        let (mut lo, mut hi, mut best) = (0usize, bounds.len() - 1, Vec::new());
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand = tokenizer.encode_plain_text(&body_text[..bounds[mid]]);
+            if cand.len() <= body_budget { best = cand; lo = mid + 1; }
+            else if mid == 0 { break; }
+            else { hi = mid - 1; }
+        }
+        body = best;
+    }
+    if body.is_empty() { return Err(invalid("text budget cannot fit at least 1 body token before suffix")); }
+    body.extend_from_slice(trailing);
     Ok(body)
 }
 
@@ -63,8 +81,11 @@ pub fn prepare_song(
     cfg.validate()?;
     let caption = prompt.caption.trim();
     if caption.is_empty() { return Err(invalid("song caption must not be empty")); }
-    if !prompt.duration_secs.is_finite() || !(0.08..=600.0).contains(&prompt.duration_secs) {
+    if !prompt.duration_secs.is_finite() || prompt.duration_secs <= 0.0 || !(0.08..=600.0).contains(&prompt.duration_secs) {
         return Err(invalid(format!("duration_secs {} out of [0.08, 600]", prompt.duration_secs)));
+    }
+    if max_frames < 2 {
+        return Err(invalid(format!("max_frames ({max_frames}) must be >= 2")));
     }
     let lyrics = if prompt.lyrics.trim().is_empty() { "[Instrumental]" } else { prompt.lyrics.as_str() };
     let lang = match prompt.language.as_deref().map(str::trim) {
@@ -92,7 +113,7 @@ pub fn prepare_song(
         lm_prefix_ids.push(tok);
         lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
     }
-    let target_frames = ((prompt.duration_secs as f64) * 25.0).floor().clamp(2.0, max_frames.max(2) as f64) as usize;
+    let target_frames = (prompt.duration_secs * 25.0_f32).floor().clamp(2.0, max_frames as f32) as usize;
     if lm_prefix_ids.len().checked_add(target_frames).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("lm_prefix ({}) + target_frames ({target_frames}) > capacity ({})", lm_prefix_ids.len(), cfg.capacity)));
     }
@@ -101,10 +122,13 @@ pub fn prepare_song(
     let mut trailing = vec![sp.eos];
     trailing.extend(tokenizer.encode_plain_text("\n"));
     let (p_max, l_max, budget) = if cfg.varlen { (cfg.prompt_max, cfg.lyrics_max, cfg.text_budget) } else { (cfg.prompt_len, cfg.lyrics_len, cfg.prompt_len.saturating_add(cfg.lyrics_len)) };
-    if budget < 2 { return Err(invalid(format!("text_budget ({budget}) must be >= 2"))); }
-    let prompt_ids = truncate_with_trailing(tokenizer.encode_plain_text(&prompt_text), &trailing, p_max.min(budget - 1))?;
-    let lyrics_ids = truncate_with_trailing(tokenizer.encode_plain_text(&lyrics_text), &trailing, l_max.min(budget - prompt_ids.len()))?;
-    debug_assert!(!prompt_ids.is_empty() && !lyrics_ids.is_empty() && prompt_ids.len() + lyrics_ids.len() <= budget);
+    let min_side = trailing.len() + 1;
+    if budget < min_side * 2 || p_max < min_side || l_max < min_side {
+        return Err(invalid(format!("text budget ({budget}) too small for suffix ({}) + body", trailing.len())));
+    }
+    let prompt_ids = encode_truncated_with_trailing(&prompt_text, tokenizer, &trailing, p_max.min(budget - min_side))?;
+    let lyrics_ids = encode_truncated_with_trailing(&lyrics_text, tokenizer, &trailing, l_max.min(budget - prompt_ids.len()))?;
+    debug_assert!(prompt_ids.ends_with(&trailing) && lyrics_ids.ends_with(&trailing) && prompt_ids.len() + lyrics_ids.len() <= budget);
     Ok(PreparedSong { lm_prefix_ids, prompt_ids, lyrics_ids, target_frames, resolved_language: lang, caption: caption.to_string(), lyrics: lyrics.to_string() })
 }
 
@@ -138,8 +162,16 @@ mod tests {
         assert!(prep.prompt_ids.contains(&sp.eos) && prep.lyrics_ids.contains(&sp.eos));
         let pt = prepare_song(&p, &tok, sp, &varlen_cfg(2048, 12, 10, 18), 768).unwrap();
         assert!(!pt.prompt_ids.is_empty() && !pt.lyrics_ids.is_empty() && pt.prompt_ids.len() + pt.lyrics_ids.len() <= 18);
-        assert!(pt.prompt_ids.contains(&sp.eos) && pt.lyrics_ids.contains(&sp.eos));
+        assert!(pt.prompt_ids.ends_with(&[sp.eos, 10]) && pt.lyrics_ids.ends_with(&[sp.eos, 10]));
         assert_eq!(prepare_song(&SongPrompt { lyrics: "  ".into(), ..p.clone() }, &tok, sp, &cfg, 768).unwrap().lyrics, "[Instrumental]");
         assert!(prepare_song(&p, &tok, sp, &varlen_cfg(64, 256, 384, 510), 768).is_err());
+        assert!(prepare_song(&p, &tok, sp, &cfg, 1).is_err());
+        assert!(prepare_song(&SongPrompt { duration_secs: 30.72, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames == 768);
+        assert!(prepare_song(&SongPrompt { duration_secs: 5.12, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames == 128);
+        // UTF-8 Chinese truncation never splits a 3-byte char and keeps full <|endoftext|>\n suffix.
+        let zh_body = "末班车开过长街车窗里亮起了月亮";
+        let zh_ids = encode_truncated_with_trailing(zh_body, &tok, &[sp.eos, 10], 12).unwrap();
+        assert!(zh_ids.ends_with(&[sp.eos, 10]) && (zh_ids.len() - 2).is_multiple_of(3) && zh_ids.len() <= 12);
+        assert!(encode_truncated_with_trailing(zh_body, &tok, &[sp.eos, 10], 2).is_err());
     }
 }

@@ -25,12 +25,39 @@ pub struct AceSpecialTokens {
 }
 
 impl AceSpecialTokens {
+    fn ids(&self) -> [(&'static str, u32); 5] {
+        [("eos", self.eos), ("im_start", self.im_start), ("im_end", self.im_end), ("think_start", self.think_start), ("think_end", self.think_end)]
+    }
+
     pub fn validate(&self) -> Result<(), TtsError> {
         if self.music_first as usize != LM_MUSIC_FIRST || self.music_count as usize != LM_VOCAB {
             return Err(invalid(format!("music range [{}, +{}) != [{LM_MUSIC_FIRST}, +{LM_VOCAB})", self.music_first, self.music_count)));
         }
-        for (name, id) in [("eos", self.eos), ("im_start", self.im_start), ("im_end", self.im_end), ("think_start", self.think_start), ("think_end", self.think_end)] {
-            if id >= self.music_first { return Err(invalid(format!("special token {name}={id} overlaps music range"))); }
+        self.validate_distinct_and_disjoint(None)
+    }
+
+    fn validate_distinct_and_disjoint(&self, vocab_json: Option<&[u8]>) -> Result<(), TtsError> {
+        let ids = self.ids();
+        for (i, &(name, id)) in ids.iter().enumerate() {
+            if id >= self.music_first {
+                return Err(invalid(format!("special token {name}={id} overlaps music range")));
+            }
+            if ids[i + 1..].iter().any(|&(_, other)| other == id) {
+                return Err(invalid(format!("duplicate special token id {id} ({name})")));
+            }
+        }
+        if let Some(tok_bytes) = vocab_json {
+            let v: serde_json::Value = serde_json::from_slice(tok_bytes)
+                .map_err(|e| invalid(format!("parse tokenizer.json: {e}")))?;
+            if let Some(map) = v.pointer("/model/vocab").and_then(serde_json::Value::as_object) {
+                for val in map.values() {
+                    if let Some(vid) = val.as_u64().and_then(|x| u32::try_from(x).ok()) {
+                        if let Some(&(name, _)) = ids.iter().find(|&&(_, sid)| sid == vid) {
+                            return Err(invalid(format!("special token {name}={vid} collides with ordinary BPE vocab")));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -56,18 +83,19 @@ pub struct AceAssets {
     dit_null_token: Vec<f32>,
 }
 
-fn require_shape(c: &QttsContainer, name: &str, expected: &[u64]) -> Result<(), TtsError> {
-    let (e, _) = c.tensor_bytes(name).ok_or_else(|| invalid(format!("missing tensor: {name}")))?;
+fn require_tensor<'a>(c: &'a QttsContainer, name: &str, expected: &[u64], dtypes: &[QuantDType]) -> Result<&'a [u8], TtsError> {
+    let (e, bytes) = c.tensor_bytes(name).ok_or_else(|| invalid(format!("missing tensor: {name}")))?;
     if e.ndim as usize != expected.len() || &e.shape[..expected.len()] != expected {
         return Err(invalid(format!("tensor {name} shape {:?} != expected {expected:?}", &e.shape[..e.ndim as usize])));
     }
-    Ok(())
+    if !dtypes.contains(&e.dtype) {
+        return Err(invalid(format!("tensor {name} dtype {:?} not in {dtypes:?}", e.dtype)));
+    }
+    Ok(bytes)
 }
 
 fn require_f32_vec(c: &QttsContainer, name: &str, len: usize) -> Result<Vec<f32>, TtsError> {
-    require_shape(c, name, &[len as u64])?;
-    let (e, _) = c.tensor_bytes(name).ok_or_else(|| invalid(format!("missing tensor: {name}")))?;
-    if e.dtype != QuantDType::F32 { return Err(invalid(format!("tensor {name} expected F32, got {:?}", e.dtype))); }
+    let _ = require_tensor(c, name, &[len as u64], &[QuantDType::F32])?;
     c.tensor_f32_vec_checked(name, len)
 }
 
@@ -103,26 +131,32 @@ impl AceAssets {
         }
         let qtts_cfg: AceQttsConfig = serde_json::from_value(container.metadata.model_config.clone())
             .map_err(|e| invalid(format!("invalid ACE model_config: {e}")))?;
-        if strict_specials { qtts_cfg.special_tokens.validate()?; }
         if qtts_cfg.frames == 0 || qtts_cfg.prompt_max == 0 || qtts_cfg.lyrics_max == 0 || qtts_cfg.text_budget == 0 || qtts_cfg.capacity <= qtts_cfg.frames {
             return Err(invalid("invalid ACE model_config dimensions"));
         }
         let tok_bytes = container.tokenizer_json_bytes().ok_or_else(|| invalid("ACE .qtts missing embedded tokenizer.json"))?;
+        if strict_specials {
+            qtts_cfg.special_tokens.validate()?;
+        }
+        qtts_cfg.special_tokens.validate_distinct_and_disjoint(Some(tok_bytes))?;
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(tok_bytes)?;
         tokenizer.validate_vocab_bounds(s.lm_text_rows)?;
 
-        for (name, dims) in [
-            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64]),
-            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64]),
-            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64]),
-            ("ace.lm.music_embed_tokens", [s.music_rows as u64, LM_WIDTH as u64]),
-            ("ace.lm.loop_initial", [s.capacity as u64, LM_WIDTH as u64]),
-            ("ace.dit.music_token_embed", [s.music_rows as u64, MUSIC_EMB_DIM as u64]),
-            ("ace.dit.mask_embed", [MASK_EMB_ROWS as u64, DIT_HIDDEN_DIM as u64]),
-            ("ace.dit.time_embed", [s.time_rows as u64, DIT_HIDDEN_DIM as u64]),
-            ("ace.dit.silence_latents", [s.silence_rows as u64, LATENT_DIM as u64]),
+        let q8_or_f16 = [QuantDType::Q8_0G32, QuantDType::F16];
+        let f16_only = [QuantDType::F16];
+        let f32_only = [QuantDType::F32];
+        for (name, dims, dtypes) in [
+            ("ace.prompt.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8_or_f16.as_slice()),
+            ("ace.lyrics.embed_tokens", [s.text_rows as u64, TEXT_DIM as u64], q8_or_f16.as_slice()),
+            ("ace.lm.text_embed_tokens", [s.lm_text_rows as u64, LM_WIDTH as u64], q8_or_f16.as_slice()),
+            ("ace.lm.music_embed_tokens", [s.music_rows as u64, LM_WIDTH as u64], f16_only.as_slice()),
+            ("ace.lm.loop_initial", [s.capacity as u64, LM_WIDTH as u64], f16_only.as_slice()),
+            ("ace.dit.music_token_embed", [s.music_rows as u64, MUSIC_EMB_DIM as u64], f16_only.as_slice()),
+            ("ace.dit.mask_embed", [MASK_EMB_ROWS as u64, DIT_HIDDEN_DIM as u64], f32_only.as_slice()),
+            ("ace.dit.time_embed", [s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16_only.as_slice()),
+            ("ace.dit.silence_latents", [s.silence_rows as u64, LATENT_DIM as u64], f32_only.as_slice()),
         ] {
-            require_shape(&container, name, &dims)?;
+            let _ = require_tensor(&container, name, &dims, dtypes)?;
         }
         for name in ["ace.prompt.embed_tokens", "ace.lyrics.embed_tokens", "ace.lm.text_embed_tokens", "ace.lm.music_embed_tokens", "ace.lm.loop_initial", "ace.dit.music_token_embed", "ace.dit.time_embed"] {
             let _ = container.load_embedding(name)?;
@@ -130,7 +164,10 @@ impl AceAssets {
         let lm_norm_w = require_f32_vec(&container, "ace.lm.norm.weight", LM_WIDTH)?;
         let loop_decay = require_f32_vec(&container, "ace.lm.loop_decay", LM_WIDTH)?;
         let dit_null_token = require_f32_vec(&container, "ace.dit.null_token", DIT_HIDDEN_DIM)?;
-        let (_, vk_bytes) = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
+        let (vk_e, vk_bytes) = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
+        if vk_e.ndim != 1 || vk_e.dtype != QuantDType::F16 || vk_e.shape[0] == 0 || vk_e.shape[0] as usize * 2 != vk_bytes.len() {
+            return Err(invalid(format!("ace.decoder.vk_blob must be non-empty 1D F16, got ndim={} dtype={:?}", vk_e.ndim, vk_e.dtype)));
+        }
         verify_vk_blob(vk_bytes)?;
         Ok(Self { container, tokenizer, qtts_cfg, lm_norm_w, loop_decay, dit_null_token })
     }
@@ -239,29 +276,39 @@ pub(crate) mod tests {
     fn f32_b(d: &[f32]) -> Vec<u8> { d.iter().flat_map(|&v| v.to_le_bytes()).collect() }
     type ST<'a> = (&'a str, u16, u16, Vec<u64>, Vec<u8>);
 
-    fn write_synth(path: &std::path::Path, arch: &str, bad_vk: bool) -> (ExpectedShapes, Vec<u8>) {
-        let s = ExpectedShapes { text_rows: 260, lm_text_rows: 256, music_rows: 4, time_rows: 16, silence_rows: 8, capacity: 8 };
-        let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":240,"im_start":241,"im_end":242,"think_start":243,"think_end":244,"music_first":256,"music_count":4,"capacity":8,"frames":4,"prompt_max":16,"lyrics_max":16,"text_budget":24}}).to_string().into_bytes();
+    pub(crate) fn open_synth_assets(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16]) -> AceAssets {
+        let (s, _) = write_synth_ex(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget);
+        AceAssets::from_container_with_shapes(Arc::new(QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap()), s, false).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize) -> (ExpectedShapes, Vec<u8>) {
+        let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows: 16, silence_rows: 8, capacity };
+        let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
         let mut vocab = [256u32, 256, tok.len() as u32, 0].into_iter().chain(0..256).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
         vocab.extend_from_slice(&tok);
         let (mut p_emb, mut lm_txt, mut lm_mus) = (vec![0.0; s.text_rows * TEXT_DIM], vec![0.0; s.lm_text_rows * LM_WIDTH], vec![0.0; s.music_rows * LM_WIDTH]);
-        (p_emb[65 * TEXT_DIM], lm_txt[240 * LM_WIDTH], lm_txt[242 * LM_WIDTH], lm_mus[2 * LM_WIDTH]) = (1.5, 2.0, -3.0, 4.25);
+        (p_emb[65 * TEXT_DIM], lm_txt[sp[0] as usize * LM_WIDTH], lm_txt[sp[2] as usize * LM_WIDTH], lm_mus[2 * LM_WIDTH]) = (1.5, 2.0, -3.0, 4.25);
+        let mut sil = vec![0.0f32; s.silence_rows * LATENT_DIM];
+        for r in 0..s.silence_rows { sil[r * LATENT_DIM..(r + 1) * LATENT_DIM].fill(r as f32); }
         let mut vk = vec![0u8; 256];
         vk[..8].copy_from_slice(if bad_vk { b"BADMAGIC" } else { VK_DECODER_MAGIC });
+        let mus_bytes = if mus_dt == 1 { f16_b(&lm_mus) } else { f32_b(&lm_mus) };
+        let mask_bytes = if mask_dt == 0 { f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) } else { f16_b(&vec![0.0; 2 * DIT_HIDDEN_DIM]) };
         let tensors: Vec<ST<'_>> = vec![
             ("ace.prompt.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&p_emb, s.text_rows, TEXT_DIM)),
             ("ace.lyrics.embed_tokens", 3, 32, vec![s.text_rows as u64, TEXT_DIM as u64], q8_b(&vec![0.5; s.text_rows * TEXT_DIM], s.text_rows, TEXT_DIM)),
             ("ace.lm.text_embed_tokens", 3, 32, vec![s.lm_text_rows as u64, LM_WIDTH as u64], q8_b(&lm_txt, s.lm_text_rows, LM_WIDTH)),
-            ("ace.lm.music_embed_tokens", 1, 0, vec![s.music_rows as u64, LM_WIDTH as u64], f16_b(&lm_mus)),
+            ("ace.lm.music_embed_tokens", mus_dt, 0, vec![s.music_rows as u64, LM_WIDTH as u64], mus_bytes),
             ("ace.lm.norm.weight", 0, 0, vec![LM_WIDTH as u64], f32_b(&vec![0.0; LM_WIDTH])),
             ("ace.lm.loop_initial", 1, 0, vec![s.capacity as u64, LM_WIDTH as u64], f16_b(&vec![1.0; s.capacity * LM_WIDTH])),
             ("ace.lm.loop_decay", 0, 0, vec![LM_WIDTH as u64], f32_b(&vec![0.9; LM_WIDTH])),
             ("ace.dit.music_token_embed", 1, 0, vec![s.music_rows as u64, MUSIC_EMB_DIM as u64], f16_b(&vec![0.25; s.music_rows * MUSIC_EMB_DIM])),
-            ("ace.dit.mask_embed", 0, 0, vec![2, DIT_HIDDEN_DIM as u64], f32_b(&vec![0.0; 2 * DIT_HIDDEN_DIM])),
+            ("ace.dit.mask_embed", mask_dt, 0, vec![2, DIT_HIDDEN_DIM as u64], mask_bytes),
             ("ace.dit.time_embed", 1, 0, vec![s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16_b(&vec![0.5; s.time_rows * DIT_HIDDEN_DIM])),
             ("ace.dit.null_token", 0, 0, vec![DIT_HIDDEN_DIM as u64], f32_b(&vec![0.1; DIT_HIDDEN_DIM])),
-            ("ace.dit.silence_latents", 0, 0, vec![s.silence_rows as u64, LATENT_DIM as u64], f32_b(&vec![0.2; s.silence_rows * LATENT_DIM])),
+            ("ace.dit.silence_latents", 0, 0, vec![s.silence_rows as u64, LATENT_DIM as u64], f32_b(&sil)),
             ("ace.decoder.vk_blob", 1, 0, vec![(vk.len() / 2) as u64], vk.clone()),
         ];
         let a64 = |v: u64| v.div_ceil(64) * 64;
@@ -276,7 +323,7 @@ pub(crate) mod tests {
             rel.push((d_off as usize, p.as_slice())); d_off = a64(d_off + p.len() as u64);
         }
         let mut buf = vec![0u8; d_off as usize];
-        buf[..8].copy_from_slice(QTTS_MAGIC); buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes()); buf[16..32].copy_from_slice(&[0xAB; 16]);
+        buf[..8].copy_from_slice(QTTS_MAGIC); buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes()); buf[16..32].copy_from_slice(&fp);
         for (o, v) in [(32, meta_off), (40, meta.len() as u64), (48, vocab_off), (56, vocab.len() as u64), (80, idx_off), (88, idx.len() as u64)] { buf[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
         buf[96..100].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
         buf[meta_off as usize..meta_off as usize + meta.len()].copy_from_slice(&meta);
@@ -290,23 +337,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn loads_synthetic_qtts_and_rejects_bad_arch_or_vk_magic() {
-        let dir = std::path::Path::new("/mnt/data2/kenji/tmp/ace-rust-frontend/assets_test");
+    fn loads_synthetic_qtts_and_rejects_bad_arch_dtype_specials_or_vk_magic() {
+        let tmp = crate::TempTestDir::new("assets");
         let open = |p: &std::path::Path| Arc::new(QttsContainer::open(&ModelSource::FilePath(p.to_string_lossy().into())).unwrap());
-        let (ok_p, bad_a, bad_v) = (dir.join("ok.qtts"), dir.join("bad_arch.qtts"), dir.join("bad_vk.qtts"));
-        let (s, vk) = write_synth(&ok_p, ACE_ARCH, false);
+        let ok_p = tmp.0.join("ok.qtts");
+        let (s, vk) = write_synth_ex(&ok_p, ACE_ARCH, false, [0xAB; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24);
         let a = AceAssets::from_container_with_shapes(open(&ok_p), s, false).unwrap();
         assert_eq!((a.model_fp(), a.vk_decoder_blob().unwrap()), ([0xAB; 16], vk.as_slice()));
         let pe = a.embed_prompt(&[65], 3).unwrap();
         assert!((pe[0] - 1.5).abs() < 0.05 && pe[TEXT_DIM..].iter().all(|&v| v == 0.0) && a.embed_prompt(&[1, 2], 1).is_err());
-        let lm = a.embed_lm_ids(&[240, 258]).unwrap();
-        assert!((lm[0] - 2.0).abs() < 0.05 && (lm[LM_WIDTH] - 4.25).abs() < 1e-3 && a.embed_lm_ids(&[260]).is_err());
+        let lm = a.embed_lm_ids(&[256, 266]).unwrap();
+        assert!((lm[0] - 2.0).abs() < 0.05 && (lm[LM_WIDTH] - 4.25).abs() < 1e-3 && a.embed_lm_ids(&[268]).is_err());
         let (eos, im_end) = a.eos_embeddings().unwrap();
         assert!((eos[0] - 2.0).abs() < 0.05 && (im_end[0] + 3.0).abs() < 0.05);
-        let (s2, _) = write_synth(&bad_a, "voxcpm15", false);
-        let (s3, _) = write_synth(&bad_v, ACE_ARCH, true);
-        assert!(AceAssets::from_container_with_shapes(open(&bad_a), s2, false).is_err());
-        assert!(AceAssets::from_container_with_shapes(open(&bad_v), s3, false).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+
+        for (tag, arch, bad_vk, sp, mus_dt, mask_dt) in [
+            ("arch", "voxcpm15", false, [256, 257, 258, 259, 260], 1, 0),
+            ("vk", ACE_ARCH, true, [256, 257, 258, 259, 260], 1, 0),
+            ("mus_dt", ACE_ARCH, false, [256, 257, 258, 259, 260], 0, 0),
+            ("mask_dt", ACE_ARCH, false, [256, 257, 258, 259, 260], 1, 1),
+            ("dup_sp", ACE_ARCH, false, [256, 256, 258, 259, 260], 1, 0),
+            ("vocab_col", ACE_ARCH, false, [65, 257, 258, 259, 260], 1, 0),
+        ] {
+            let p = tmp.0.join(format!("{tag}.qtts"));
+            let (sx, _) = write_synth_ex(&p, arch, bad_vk, [0xAB; 16], sp, mus_dt, mask_dt, 8, 4, 16, 16, 24);
+            assert!(AceAssets::from_container_with_shapes(open(&p), sx, false).is_err(), "{tag}");
+        }
     }
 }

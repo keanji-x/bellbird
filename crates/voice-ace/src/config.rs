@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::Deserialize;
 use voice_contract::TtsError;
 
+pub const MAX_TENSOR_LEN: usize = 16 * 1024 * 1024;
 pub const LATENT_DIM: usize = 128;
 pub const TEXT_DIM: usize = 1024;
 pub const DIT_HIDDEN_DIM: usize = 2048;
@@ -250,8 +251,25 @@ impl AceConfig {
         if self.dit_seq != expected_seq {
             return Err(invalid(format!("dit_seq {} != expected {expected_seq}", self.dit_seq)));
         }
+        self.dit_seq.checked_mul(DIT_HIDDEN_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
+            .ok_or_else(|| invalid("dit_seq * DIT_HIDDEN_DIM overflow or exceeds MAX_TENSOR_LEN"))?;
         if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_cache > 2 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
+        }
+        Ok(())
+    }
+
+    /// Bind this runtime config to the opened `.qtts` container's fingerprint and varlen dims.
+    pub fn verify_against_assets(&self, assets: &crate::assets::AceAssets) -> Result<(), TtsError> {
+        self.validate()?;
+        if (self.flat_layout || self.model_fp.is_some()) && self.model_fp != Some(assets.model_fp()) {
+            return Err(invalid("bundle model_fp missing or does not match .qtts container"));
+        }
+        let ac = assets.config();
+        let cfg_dims = (self.capacity, self.frames, self.prompt_max, self.lyrics_max, self.text_budget);
+        let q_dims = (ac.capacity, ac.frames, ac.prompt_max, ac.lyrics_max, ac.text_budget);
+        if cfg_dims != q_dims {
+            return Err(invalid(format!("bundle varlen dims {cfg_dims:?} != .qtts dims {q_dims:?}")));
         }
         Ok(())
     }
@@ -356,13 +374,36 @@ mod tests {
         ] {
             assert!(AceConfig::from_manifest_json(bad).is_err(), "{bad}");
         }
-        let dir = Path::new("/mnt/data2/kenji/tmp/ace-rust-frontend/cfg_dir_test");
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("bundle_manifest.json"), manifest_json("v75", 328, 128, 16, 122, 27, "vulkan")).unwrap();
-        assert!(!AceConfig::from_bundle_dir(dir).unwrap().flat_layout);
-        std::fs::write(dir.join("accel_bundle_manifest.json"), &flat).unwrap();
-        assert!(AceConfig::from_bundle_dir(dir).unwrap().flat_layout);
-        let _ = std::fs::remove_dir_all(dir);
+        let tmp = crate::TempTestDir::new("cfg_dir");
+        std::fs::write(tmp.0.join("bundle_manifest.json"), manifest_json("v75", 328, 128, 16, 122, 27, "vulkan")).unwrap();
+        assert!(!AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
+        std::fs::write(tmp.0.join("accel_bundle_manifest.json"), &flat).unwrap();
+        assert!(AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
+
+        // verify_against_assets enforces model_fp binding on flat bundles and all 5 varlen dims.
+        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("bind.qtts"), 8, 4, 16, 16, 24, [0xAB; 16]);
+        let mut bind = AceConfig {
+            target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+            dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+            varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+            flat_layout: true, model_fp: Some([0xAB; 16]),
+        };
+        assert!(bind.verify_against_assets(&assets).is_ok());
+        for mutate in [
+            (|c: &mut AceConfig| c.model_fp = None) as fn(&mut AceConfig),
+            |c| c.model_fp = Some([0xCD; 16]),
+            |c| { c.capacity = 9; },
+            |c| { c.prompt_max = 15; },
+            |c| { c.lyrics_max = 15; },
+            |c| { c.text_budget = 23; c.dit_seq = 29; },
+            |c| { c.frames = 3; c.dit_seq = 29; },
+        ] {
+            let mut bad = bind.clone();
+            mutate(&mut bad);
+            assert!(bad.verify_against_assets(&assets).is_err());
+        }
+        bind.capacity = 16;
+        bind.prompt_max = 16;
+        assert!(bind.verify_against_assets(&assets).is_err());
     }
 }

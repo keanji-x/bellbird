@@ -99,6 +99,18 @@ impl Default for SampleParams {
     fn default() -> Self { Self { temperature: 1.0, top_k: 100, top_p: 0.95, rep_penalty: 1.2, rep_window: 50 } }
 }
 
+impl SampleParams {
+    pub fn validate(&self) -> Result<(), TtsError> {
+        if !self.temperature.is_finite() || self.temperature < 0.0
+            || !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0
+            || !self.rep_penalty.is_finite() || self.rep_penalty <= 0.0
+        {
+            return Err(invalid("invalid SampleParams"));
+        }
+        Ok(())
+    }
+}
+
 /// Official ACE Music sampling with repetition penalty, top-k, top-p, and temperature.
 pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, seed: &mut u64) -> usize {
     if scores.is_empty() { return 0; }
@@ -149,7 +161,7 @@ fn check_write_len(actual: usize, n: usize) -> Result<(), TtsError> {
     Ok(())
 }
 
-/// Compute exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-3`, matching Qwen3.5 `tower.py:norm`)
+/// Compute exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-6`, matching Qwen3.5 `tower.py:norm`)
 /// dotted against `(emb_eos, emb_im_end)` for CPU-side EOS / `<|im_end|>` stopping.
 pub fn rms_norm_dot_pair(x: &[f32], weight: &[f32], emb_eos: &[f32], emb_im_end: &[f32]) -> (f32, f32) {
     debug_assert_eq!(x.len(), weight.len());
@@ -166,7 +178,10 @@ pub fn rms_norm_dot_pair(x: &[f32], weight: &[f32], emb_eos: &[f32], emb_im_end:
     (d_eos as f32, d_im as f32)
 }
 
-fn append_eos_logits(logits: &mut Vec<f32>, step: usize, eos_logit: f32, im_end_logit: f32) {
+fn append_eos_logits(logits: &mut Vec<f32>, step: usize, eos_logit: f32, im_end_logit: f32) -> Result<(), TtsError> {
+    if !eos_logit.is_finite() || !im_end_logit.is_finite() {
+        return Err(invalid("non-finite CPU EOS/im_end logit"));
+    }
     if step < 2 {
         logits.push(f32::NEG_INFINITY);
         logits.push(f32::NEG_INFINITY);
@@ -174,6 +189,7 @@ fn append_eos_logits(logits: &mut Vec<f32>, step: usize, eos_logit: f32, im_end_
         logits.push(eos_logit);
         logits.push(im_end_logit);
     }
+    Ok(())
 }
 
 /// Run in-memory stateful Music LM prefill + EOS-aware generation with zero disk I/O.
@@ -190,9 +206,10 @@ pub fn generate_stateful_in_memory(
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
     cfg.validate()?;
+    params.validate()?;
     let prefix_len = lm_prefix_ids.len();
-    if prefix_len == 0 || max_tokens == 0 {
-        return Err(invalid("lm_prefix_ids and max_tokens must be non-empty"));
+    if prefix_len == 0 || max_tokens < 2 {
+        return Err(invalid("lm_prefix_ids must be non-empty and max_tokens >= 2"));
     }
     if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({})", cfg.capacity)));
@@ -253,7 +270,7 @@ pub fn generate_stateful_in_memory(
             return Err(invalid(format!("bad logit len {}", logits.len())));
         }
         let (eos_l, im_l) = rms_norm_dot_pair(&step_x, norm_w, &emb_eos, &emb_im_end);
-        append_eos_logits(&mut logits, step, eos_l, im_l);
+        append_eos_logits(&mut logits, step, eos_l, im_l)?;
         let id = choose(logits, &history, &params, &mut rng_seed);
         if id >= LM_VOCAB {
             break; // eos (LM_VOCAB) or im_end (LM_VOCAB + 1)
@@ -276,6 +293,7 @@ pub fn generate_stateful(
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
     req.cfg.validate()?;
+    req.sample_params.validate()?;
     let cfg = req.cfg;
     let ctrl_w = cfg.ctrl_width()?;
     let prefix_path = req.data_dir.join("lm.prefix");
@@ -428,12 +446,22 @@ mod tests {
         // step < 2 masks out EOS/im_end even when logits are huge; step >= 2 exposes them.
         let mut s0 = vec![-10.0f32; LM_VOCAB];
         s0[7] = 0.0;
-        append_eos_logits(&mut s0, 1, 100.0, 99.0);
+        append_eos_logits(&mut s0, 1, 100.0, 99.0).unwrap();
         assert_eq!(choose(s0, &[], &SampleParams { temperature: 0.0, ..Default::default() }, &mut 1), 7);
 
         let mut s2 = vec![-10.0f32; LM_VOCAB];
         s2[7] = 0.0;
-        append_eos_logits(&mut s2, 2, 100.0, 99.0);
+        append_eos_logits(&mut s2, 2, 100.0, 99.0).unwrap();
         assert_eq!(choose(s2, &[], &SampleParams { temperature: 0.0, ..Default::default() }, &mut 1), LM_VOCAB);
+        assert!(append_eos_logits(&mut vec![], 2, f32::NAN, 0.0).is_err());
+        assert!(append_eos_logits(&mut vec![], 2, 0.0, f32::INFINITY).is_err());
+        for bad in [
+            SampleParams { temperature: -0.1, ..Default::default() },
+            SampleParams { top_p: 0.0, ..Default::default() },
+            SampleParams { rep_penalty: 0.0, ..Default::default() },
+            SampleParams { temperature: f32::NAN, ..Default::default() },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

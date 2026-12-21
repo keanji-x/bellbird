@@ -14,7 +14,7 @@ use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::{AccelPluginLibrary, AccelRunParams, TensorIn, TensorOut};
 use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, MemoryFootprint, NpuPolicy, PerfHint, PluginAccelBackend, ResidencyState};
 
-const MAX_TENSOR_LEN: usize = 16 * 1024 * 1024;
+use config::MAX_TENSOR_LEN;
 
 pub(crate) fn invalid(msg: impl Into<String>) -> TtsError { TtsError::InvalidModel(msg.into()) }
 
@@ -247,7 +247,7 @@ pub fn perf_hint_from_env() -> PerfHint {
 /// Model-owned handle wrapping a group of compiled ACE subgraphs on an ABI v3 plugin.
 pub struct Flash {
     backend: Arc<dyn AccelBackend>,
-    root: PathBuf,
+    bundle_dir: PathBuf,
     flat_layout: bool,
     cfg_model_fp: Option<[u8; 16]>,
     catalog: BTreeMap<String, Spec>,
@@ -259,7 +259,7 @@ pub struct Flash {
 impl Flash {
     pub fn open(root: &Path, ids: &[&str], arch: u16) -> Result<Self, TtsError> {
         let flat = ids.first().is_some_and(|id| root.join(format!("{id}.audit.json")).is_file());
-        Self::open_inner(root, ids, arch, perf_hint_from_env(), None, flat, None)
+        Self::open_inner(root, root, ids, arch, perf_hint_from_env(), None, flat, None)
     }
 
     pub fn open_with_config(root: &Path, ids: &[&str], cfg: &AceConfig) -> Result<Self, TtsError> {
@@ -268,24 +268,49 @@ impl Flash {
             capacity: cfg.capacity, hidden: config::LM_WIDTH,
             ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill,
         };
-        Self::open_inner(root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
+        Self::open_inner(root, root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
     }
 
+    /// Open using separate plugin (`runtime_dir`) and graph bundle (`bundle_dir`) directories,
+    /// verifying bundle fingerprint and dimensions against `assets`.
+    pub fn open_with_dirs(
+        runtime_dir: &Path,
+        bundle_dir: &Path,
+        ids: &[&str],
+        cfg: &AceConfig,
+        assets: &assets::AceAssets,
+    ) -> Result<Self, TtsError> {
+        cfg.verify_against_assets(assets)?;
+        let expected = ExpectedRecurrent {
+            capacity: cfg.capacity, hidden: config::LM_WIDTH,
+            ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill,
+        };
+        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(expected), cfg.flat_layout, cfg.model_fp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
-        root: &Path, ids: &[&str], arch: u16, perf: PerfHint,
+        runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint,
         expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>,
     ) -> Result<Self, TtsError> {
-        let library = AccelPluginLibrary::load_qnn_for_arch(root, arch).map_err(TtsError::Internal)?;
+        let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
         let target = AccelTarget::from_tag(&format!("qnn:v{arch}"))
             .ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
-        let backend = PluginAccelBackend::new(Arc::new(library), root.to_owned(), target, Arc::new(AccelBackendHealth::new()));
+        let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
+        Self::from_backend(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp)
+    }
+
+    fn from_backend(
+        backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint,
+        expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>,
+    ) -> Result<Self, TtsError> {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
             let audit_path = if flat_layout {
-                root.join(format!("{id}.audit.json"))
+                bundle_dir.join(format!("{id}.audit.json"))
             } else {
-                root.join(id).join("audit.json")
+                bundle_dir.join(id).join("audit.json")
             };
             let bytes = std::fs::read(&audit_path)
                 .map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
@@ -294,7 +319,7 @@ impl Flash {
             catalog.insert(id.to_string(), spec);
         }
         Ok(Self {
-            backend: Arc::new(backend), root: root.to_owned(), flat_layout, cfg_model_fp,
+            backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp,
             catalog, expected_recurrent, perf, graphs: Mutex::new(None),
         })
     }
@@ -408,11 +433,15 @@ impl LoadedModel for Flash {
         if guard.is_some() { return Ok(()); }
         let mut graphs = BTreeMap::new();
         for (name, s) in &self.catalog {
-            let fp = match self.cfg_model_fp {
-                Some(fp) => fp,
-                None => parse_digest(&s.source_sha256)?,
+            let fp = if self.flat_layout {
+                self.cfg_model_fp.ok_or_else(|| invalid("flat bundle requires bound model_fp"))?
+            } else {
+                match self.cfg_model_fp {
+                    Some(fp) => fp,
+                    None => parse_digest(&s.source_sha256)?,
+                }
             };
-            let dir = if self.flat_layout { self.root.clone() } else { self.root.join(name) };
+            let dir = if self.flat_layout { self.bundle_dir.clone() } else { self.bundle_dir.join(name) };
             let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
             let cfg_pf = self.expected_recurrent.map_or(1, |e| e.prefill);
             let is_rec = ["gdn_in", "k_in", "v_in"].iter().all(|k| s.inputs.contains_key(*k));
@@ -439,10 +468,75 @@ impl LoadedModel for Flash {
 }
 
 #[cfg(test)]
+pub(crate) struct TempTestDir(pub PathBuf);
+
+#[cfg(test)]
+impl TempTestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("voice_ace_test_{tag}_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempTestDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
+        struct CaptureSg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo }
+        impl CompiledSubgraph for CaptureSg {
+            fn subgraph_id(&self) -> &str { "cap" }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], _: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> { Ok(()) }
+        }
+        struct CaptureBackend { health: Arc<AccelBackendHealth>, seen: Mutex<Vec<(PathBuf, [u8; 16])>> }
+        impl AccelBackend for CaptureBackend {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, _: &str, graph_dir: &Path, fp: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                self.seen.lock().unwrap().push((graph_dir.to_owned(), fp));
+                let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(CaptureSg { h: self.health.clone(), info }))
+            }
+        }
+        let runtime_tmp = TempTestDir::new("rt");
+        let bundle_tmp = TempTestDir::new("bundle");
+        let audit = format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#);
+        std::fs::write(bundle_tmp.0.join("front.audit.json"), &audit).unwrap();
+
+        let no_fp = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
+        let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None).unwrap();
+        assert!(f_no_fp.activate_npu().is_err());
+
+        let be = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
+        let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16])).unwrap();
+        f_ok.activate_npu().unwrap();
+        assert_eq!(*be.seen.lock().unwrap(), vec![(bundle_tmp.0.clone(), [0x7E; 16])]);
+
+        let assets = assets::tests::open_synth_assets(&bundle_tmp.0.join("m.qtts"), 8, 4, 16, 16, 24, [0x7E; 16]);
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+            dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+            varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+            flat_layout: true, model_fp: Some([0x7E; 16]),
+        };
+        cfg.verify_against_assets(&assets).unwrap(); assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
+    }
 
     #[test]
     fn shape_parse_rejects_malformed_and_overflow() {
