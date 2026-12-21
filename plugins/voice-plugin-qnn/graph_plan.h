@@ -332,6 +332,14 @@ inline bool try_commit_recurrent_step(
     return true;
 }
 
+inline constexpr bool outputs_arg_valid(const VoiceTensorOut* outputs, uint32_t n_out) noexcept {
+    return n_out == 0u || outputs != nullptr;
+}
+
+inline constexpr bool kv_pair_outputs_valid(bool is_append, const VoiceTensorOut* outputs, uint32_t n_out) noexcept {
+    return is_append ? (n_out == 0u) : (n_out == 1u && outputs != nullptr);
+}
+
 inline bool try_commit_kv_pair_append_step(
     uint32_t*       valid_len,
     uint32_t        pos,

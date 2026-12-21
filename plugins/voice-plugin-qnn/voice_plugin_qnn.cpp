@@ -1094,7 +1094,8 @@ int32_t run_recurrent_stateful(
                 h, VOICE_ACCEL_ERR_RUNTIME,
                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite hidden_out");
         }
-        if (!voice_qnn::validate_recurrent_outputs_finite(
+        if (!voice_qnn::try_commit_recurrent_step(
+                &slot.gdn_parity, &slot.valid_len, pos, static_cast<uint32_t>(n), nxt,
                 slot.gdn_buf[nxt].data(), gdn_elems,
                 bank.k_new_buf.data(), bank.v_new_buf.data(), kv_new_elems,
                 bank.tap_out_buf.data(), tap_elems,
@@ -1107,7 +1108,6 @@ int32_t run_recurrent_stateful(
         if (trace_out_req) convert_f16_to_f32(bank.trace_out_buf.data(), trace_out_req->data, tr_elems);
         if (gdn_out_req) convert_f16_to_f32(slot.gdn_buf[nxt].data(), gdn_out_req->data, gdn_elems);
 
-        // Commit state only after Run() and all FP32/FP16 finiteness checks succeed.
         if (is_reset && g_in != nullptr) {
             slot.k_buf.zero();
             slot.v_buf.zero();
@@ -1119,8 +1119,6 @@ int32_t run_recurrent_stateful(
             std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
             std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
         }
-        slot.gdn_parity = nxt;
-        slot.valid_len = pos + static_cast<uint32_t>(n);
         h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
@@ -1180,7 +1178,8 @@ int32_t run_kv_pair_stateful(
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
     if (h_in && c_in) {
-        if (n_out != 1u || !outputs || !outputs[0].name || !outputs[0].data || std::strcmp(outputs[0].name, "hidden_out") != 0)
+        if (!voice_qnn::kv_pair_outputs_valid(false, outputs, n_out) ||
+            !outputs[0].name || !outputs[0].data || std::strcmp(outputs[0].name, "hidden_out") != 0)
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair draft requires 1 output 'hidden_out'");
         const VoiceTensorOut* h_out = &outputs[0];
         if (h_in->rank != 2u || c_in->rank != 2u || h_out->rank != 2u ||
@@ -1223,7 +1222,8 @@ int32_t run_kv_pair_stateful(
     if (taps_in && rope_in) {
         if (!bank.has_append || !h->aux_session)
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_UNSUP, "kv_pair append sibling not loaded");
-        if (n_out != 0u) return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append expects n_out=0");
+        if (!voice_qnn::kv_pair_outputs_valid(true, outputs, n_out))
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append expects n_out=0");
         const auto& a = bank.append_spec;
         if (taps_in->rank != 2u || rope_in->rank != 2u ||
             taps_in->dims[0] != a.seq_len || taps_in->dims[1] != a.taps_dim ||
@@ -1260,8 +1260,9 @@ int32_t run_kv_pair_stateful(
             h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint),
                                 kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
             h->aux_last_perf_hint = params->perf_hint;
-            if (!voice_qnn::all_f16_finite(bank.k_new_buf.data(), kv_new_elems) ||
-                !voice_qnn::all_f16_finite(bank.v_new_buf.data(), kv_new_elems))
+            if (!voice_qnn::try_commit_kv_pair_append_step(
+                    &slot.valid_len, pos, static_cast<uint32_t>(a.seq_len),
+                    bank.k_new_buf.data(), bank.v_new_buf.data(), kv_new_elems))
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair append k_new/v_new");
             if (pos == 0u) {
                 slot.k_buf.zero();
@@ -1273,7 +1274,6 @@ int32_t run_kv_pair_stateful(
                 std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
                 std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
             }
-            slot.valid_len = pos + static_cast<uint32_t>(a.seq_len);
             h->last_error[0] = '\0';
             return VOICE_ACCEL_OK;
         } catch (const std::exception& e) { return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what()); }
@@ -2738,7 +2738,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
     QnnPluginHandle* h = static_cast<QnnPluginHandle*>(handle);
     try {
         if (handle == nullptr || params == nullptr || inputs == nullptr ||
-            (n_out > 0u && outputs == nullptr)) {
+            !voice_qnn::outputs_arg_valid(outputs, n_out)) {
             set_global_error_cstr("voice_accel_run_v3: NULL argument");
             return VOICE_ACCEL_ERR_INVALID;
         }

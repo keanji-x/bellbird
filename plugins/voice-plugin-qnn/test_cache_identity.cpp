@@ -1163,9 +1163,15 @@ int main() {
                 assert(!voice_qnn::try_commit_recurrent_step(
                     &parity, &vlen, 8u, 8u, 0, ok4, 4u, ok4, ok4, 4u, ok4, 4u, inf4, 4u));
                 assert(parity == 1 && vlen == 16u);
-                assert(voice_qnn::try_commit_recurrent_step(
-                    &parity, &vlen, 16u, 8u, 0, ok4, 4u, ok4, ok4, 4u, ok4, 4u, ok4, 4u));
-                assert(parity == 0 && vlen == 24u);
+                // Retry the rollback itself at pos=8 with finite outputs -> succeeds and flips parity/valid_len.
+                assert(voice_qnn::recurrent_pos_valid_with_override(8u, vlen, true) &&
+                       voice_qnn::try_commit_recurrent_step(
+                           &parity, &vlen, 8u, 8u, 0, ok4, 4u, ok4, ok4, 4u, ok4, 4u, ok4, 4u));
+                assert(parity == 0 && vlen == 16u);
+                assert(voice_qnn::recurrent_pos_valid_with_override(vlen, vlen, false) &&
+                       voice_qnn::try_commit_recurrent_step(
+                           &parity, &vlen, 16u, 8u, 1, ok4, 4u, ok4, ok4, 4u, ok4, 4u, ok4, 4u));
+                assert(parity == 1 && vlen == 24u);
 
                 // KvPairStateful append rejects non-finite k_new/v_new without mutating valid_len.
                 uint32_t kp_vlen = 12u;
@@ -1192,11 +1198,21 @@ int main() {
                 assert(voice_qnn::select_stateless_plan_index(plans, 3u, 1u, &ti8, 1u, &to8, 1u, imap, omap, icopy, ocopy, &kerr) == 2u);
                 assert(voice_qnn::select_stateless_plan_index(plans, 3u, 1u, &ti3, 1u, &to3, 1u, imap, omap, icopy, ocopy, &kerr) == 3u);
 
-                // uint32_t dim cap, byte overflow, and n > cap guards.
+                // Output-pointer and KvPairStateful dispatch contract.
+                assert(voice_qnn::outputs_arg_valid(nullptr, 0u));
+                assert(!voice_qnn::outputs_arg_valid(nullptr, 1u));
+                assert(voice_qnn::kv_pair_outputs_valid(true, nullptr, 0u));
+                assert(!voice_qnn::kv_pair_outputs_valid(true, &to1, 1u));
+                assert(!voice_qnn::kv_pair_outputs_valid(false, nullptr, 0u));
+                assert(!voice_qnn::kv_pair_outputs_valid(false, nullptr, 1u));
+                assert(voice_qnn::kv_pair_outputs_valid(false, &to1, 1u));
+
+                // uint32_t dim cap, true byte-mul overflow, and n > cap guards.
                 size_t tmp_sz = 0u;
-                const int64_t u32_over = static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1;
-                assert(!voice_qnn::checked_shape_numel({u32_over, 1}, &tmp_sz));
-                assert(!voice_qnn::checked_shape_bytes({std::numeric_limits<int64_t>::max(), 1}, sizeof(float), &tmp_sz));
+                const int64_t u32_max = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+                assert(!voice_qnn::checked_shape_numel({u32_max + 1, 1}, &tmp_sz));
+                assert(voice_qnn::checked_shape_numel({u32_max, u32_max}, &tmp_sz));
+                assert(!voice_qnn::checked_shape_bytes({u32_max, u32_max}, sizeof(float), &tmp_sz));
                 auto [in_nc, out_nc] = make_rec(9, 8);
                 assert(!voice_qnn::infer_recurrent_spec(in_nc, out_nc, &s_err, &kerr));
                 auto s_gt_cap = s16; s_gt_cap.seq_len = s1.max_seq + 1u;
