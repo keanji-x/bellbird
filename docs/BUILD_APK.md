@@ -33,6 +33,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 | `voxcpm2-npu-v75` | Snapdragon 8 Gen 3 (`SM8650` / Hexagon `v75`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v75` graphs + ABI v3 QNN plugin |
 | `voxcpm2-npu-v81` | Snapdragon 8 Elite Gen 5 (`SM8850` / Hexagon `v81`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v81` graphs + ABI v3 QNN plugin |
 | `ming-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Hybrid Q8_ROW CPU backbone + 14-subgraph HTP (`ming.dit`, `ming.feedback`, 6-stage W8A16 AudioVAE, 6-stage NPU prefill) | `ming.qtts` + compressed `v79` Ming graphs (`--mode bbpack` emits slug `ming-sd8elite-v79` unless overridden) |
+| `ace-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | ACE Music Flash 18-subgraph varlen HTP (defaults to `--mode bbpack`, `--release-naming`) | `ace_flash.qtts` (Vulkan decoder) + flat `accel_qnn/` bundle with `accel_bundle_manifest.json` (`--mode bbpack` emits slug `ace-sd8elite-v79`) |
 | `voxcpm2-npu-v69` (**legacy/experimental**) | Snapdragon 8+ Gen 1 (`SM8475` / Hexagon `v69`) | Hybrid W8A16 (`LocDiT`+`LocEnc`; lacks native `W4A16`) | Full `voxcpm2.qtts` (LM runs on CPU) + compressed `v69` graphs; **excluded from official releases** |
 | `shell` | Any arm64-v8a Android (local UI/Kotlin dev only) | None (~19 MB dev shell) | Loads `.qtts` externally from app storage; **not a generic CPU release track** |
 

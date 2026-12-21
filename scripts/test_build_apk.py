@@ -1012,7 +1012,9 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_base" not in ids
     assert "_voxcpm2_qnn_full" not in ids
     assert "_ming_qnn" not in ids
+    assert "_ace_qnn" not in ids
     assert set(ids) == {
+        "ace-npu-v79",
         "ming-litert-npu",
         "ming-npu-v79",
         "shell",
@@ -2706,3 +2708,343 @@ def test_ming_litert_npu_profile_and_dual_plugin_core_apk(tmp_path: Path):
         required_runtime_libs=["libonnxruntime.so", "libLiteRt.so"],
         extra_accel_backends=("litert",),
     )
+
+
+def _make_fake_ace_qtts(
+    path: Path,
+    fp_hex: str,
+    *,
+    model_arch: str = "ace_music",
+    capacity: int = 2048,
+    frames: int = 768,
+    prompt_max: int = 256,
+    lyrics_max: int = 384,
+    text_budget: int = 510,
+) -> None:
+    meta = json.dumps(
+        {
+            "model_arch": model_arch,
+            "model_id": "ace_music_flash",
+            "model_config": {
+                "capacity": capacity,
+                "frames": frames,
+                "prompt_max": prompt_max,
+                "lyrics_max": lyrics_max,
+                "text_budget": text_budget,
+            },
+        }
+    ).encode("utf-8")
+    hdr = bytearray(128)
+    hdr[0:8] = b"QTTS0001"
+    struct.pack_into("<II", hdr, 8, 1, 0)
+    hdr[16:32] = bytes.fromhex(fp_hex)
+    struct.pack_into("<QQ", hdr, 32, 128, len(meta))
+    crc = zlib.crc32(hdr[:100]) & 0xFFFFFFFF
+    struct.pack_into("<I", hdr, 100, crc)
+    path.write_bytes(bytes(hdr) + meta)
+
+
+def _make_fake_ace_flat_bundle(
+    bundle_dir: Path,
+    *,
+    subgraphs: list[str],
+    fp_hex: str,
+    target: str = "v79",
+    ir_version: int = 10,
+    capacity: int = 2048,
+    frames: int = 768,
+    prompt_max: int = 256,
+    lyrics_max: int = 384,
+    text_budget: int = 510,
+    qnn_sdk_version: str = "2.48.40",
+) -> Path:
+    import hashlib
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    def _pb_varint(n: int) -> bytes:
+        out_b = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            out_b.append(b | (0x80 if n else 0))
+            if not n:
+                return bytes(out_b)
+
+    pb_int = lambda f, v: _pb_varint((f << 3) | 0) + _pb_varint(v)
+    pb_bytes = lambda f, b: _pb_varint((f << 3) | 2) + _pb_varint(len(b)) + b
+
+    def _make_ctx_bytes(embed_mode: int, ctx_val: str) -> bytes:
+        attr_embed = pb_bytes(1, b"embed_mode") + pb_int(3, embed_mode)
+        attr_ctx = pb_bytes(1, b"ep_cache_context") + pb_bytes(4, ctx_val.encode("utf-8"))
+        attr_sdk = pb_bytes(1, b"ep_sdk_version") + pb_bytes(4, f"v{qnn_sdk_version}.260702".encode("utf-8"))
+        ep_node = pb_bytes(4, b"EPContext") + pb_bytes(5, attr_embed) + pb_bytes(5, attr_ctx) + pb_bytes(5, attr_sdk)
+        return pb_int(1, ir_version) + pb_bytes(7, pb_bytes(1, ep_node))
+
+    manifest_sgs: dict[str, dict] = {}
+    for sg in subgraphs:
+        is_shared = sg.startswith("music") or sg == "write"
+        bin_name = f"{sg}.ctx_qnn.bin"
+        ctx_bytes = _make_ctx_bytes(0, bin_name) if is_shared else _make_ctx_bytes(1, "embedded")
+        ctx_name = f"{sg}.ctx.onnx"
+        audit_name = f"{sg}.audit.json"
+        ctx_path = bundle_dir / ctx_name
+        audit_path = bundle_dir / audit_name
+        ctx_path.write_bytes(ctx_bytes)
+        audit_path.write_text(
+            json.dumps(
+                {
+                    "source_sha256": hashlib.sha256(sg.encode("utf-8")).hexdigest(),
+                    "bytes": len(ctx_bytes),
+                    "inputs": {"x": [1, 16]},
+                    "outputs": {"y": [1, 16]},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        files = {
+            ctx_name: hashlib.sha256(ctx_path.read_bytes()).hexdigest(),
+            audit_name: hashlib.sha256(audit_path.read_bytes()).hexdigest(),
+        }
+        if is_shared:
+            pf_name = f"{sg}.pf16.ctx.onnx"
+            pf_path = bundle_dir / pf_name
+            bin_path = bundle_dir / bin_name
+            pf_path.write_bytes(ctx_bytes)
+            bin_path.write_bytes(b"shared-qnn-weights")
+            files[pf_name] = hashlib.sha256(pf_path.read_bytes()).hexdigest()
+            files[bin_name] = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        manifest_sgs[sg] = {
+            "onnx_ir_version": ir_version,
+            "qnn_sdk_version": qnn_sdk_version,
+            "files": dict(sorted(files.items())),
+        }
+
+    manifest = {
+        "schema_version": 1,
+        "runtime_abi": 3,
+        "backend_id": "qnn",
+        "target_tag": f"qnn:{target}",
+        "model_fp": fp_hex,
+        "compile_options": {
+            "htp_arch": target,
+            "opt_mode": "3",
+            "fp16_precision": True,
+            "onnx_ir_version": ir_version,
+            "lm_max_seq": capacity,
+        },
+        "runtime_compat": {"qnn_sdk_version": qnn_sdk_version},
+        "subgraphs": manifest_sgs,
+        "ace_bundle": {
+            "varlen": True,
+            "capacity": capacity,
+            "frames": frames,
+            "prompt_max": prompt_max,
+            "lyrics_max": lyrics_max,
+            "text_budget": text_budget,
+            "dit_seq": text_budget + 2 + frames,
+            "prefill": 16,
+            "dit_masked": True,
+            "front_split": True,
+            "decoder_backend": "vulkan",
+        },
+    }
+    out = bundle_dir / "accel_bundle_manifest.json"
+    out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import bbpack as bbpack_mod
+
+    # 1. Profile is listed cleanly and matches build_fast_bundle varlen defaults.
+    assert MOD.main(["--list-profiles", "--json"]) == 0
+    profs = json.loads(capsys.readouterr().out)["profiles"]
+    ace_entries = [p for p in profs if p["id"] == "ace-npu-v79"]
+    assert len(ace_entries) == 1
+    assert ace_entries[0]["backend"] == "qnn"
+    assert ace_entries[0]["target_tag"] == "qnn:v79"
+    assert ace_entries[0]["default_mode"] == "bbpack"
+
+    with pytest.raises(ValueError, match="internal template"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "_ace_qnn", "--no-local-config"]))
+
+    expected_varlen_sgs = [
+        "lyrics0", "lyrics1", "prompt0", "prompt1",
+        "music0", "music1", "music2", "music3", "music4", "music5",
+        "write", "head",
+        "front_cond", "front_step", "dit0", "dit1", "dit2", "tail",
+    ]
+    base_plan = MOD.resolve_plan(MOD.parse_args(["--profile", "ace-npu-v79", "--no-local-config"]))
+    assert base_plan.model_id == "ace_music_flash"
+    assert base_plan.mode == "bbpack"
+    assert base_plan.release_naming is True
+    assert base_plan.release_slug == "ace-sd8elite-v79"
+    assert base_plan.slim_npu is False
+    assert base_plan.quantize_embed_q8 is False
+    assert base_plan.require_voice_cloning is False
+    assert base_plan.subgraphs == expected_varlen_sgs
+
+    # 2. Generate synthetic ACE .qtts, flat accel_qnn/ bundle, and Ed25519 signing key.
+    fp = "abcdef0123456789abcdef0123456789"
+    qtts_path = tmp_path / "ace_flash.qtts"
+    _make_fake_ace_qtts(qtts_path, fp)
+    bundle_dir = tmp_path / "accel_qnn"
+    manifest_path = _make_fake_ace_flat_bundle(bundle_dir, subgraphs=expected_varlen_sgs, fp_hex=fp)
+    priv_key = tmp_path / "ace_test.pem"
+    pub_out = tmp_path / "ace_test.pub"
+    assert bbpack_mod.main(["keygen", "--private-key", str(priv_key), "--public-key-out", str(pub_out)]) == 0
+    capsys.readouterr()
+    pub_hex = pub_out.read_text(encoding="utf-8").strip()
+
+    out_dir = tmp_path / "out"
+    cli_args = [
+        "--profile", "ace-npu-v79",
+        "--mode", "bbpack",
+        "--no-local-config",
+        "--model", str(qtts_path),
+        "--graph-dir", str(bundle_dir),
+        "--bbpack-signing-key", str(priv_key),
+        "--out-dir", str(out_dir),
+        "--version", "v1.0.0-beta.9",
+    ]
+    assert MOD.main([*cli_args, "--doctor", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ready"] is True
+    graphs_chk = next(c for c in doc["checks"] if c["id"] == "accel_graphs")
+    assert graphs_chk["status"] == "ok"
+    assert "structure verified" in graphs_chk["summary"]
+    assert "SHA-256 verified on pack" in graphs_chk["summary"]
+    assert graphs_chk["detail"]["hashes_verified"] is False
+
+    # 3. End-to-end build produces signed .bbpack verified by bbpack.verify_bbpack
+    #    with ace_bundle metadata and flat .audit.json files preserved.
+    plan = MOD.resolve_plan(MOD.parse_args(cli_args))
+    _, _, qtts_info = MOD.run_doctor(plan)
+    assert qtts_info is not None
+    receipt = MOD.execute_build(plan, qtts_info)
+    out_bbpack = Path(receipt["bbpack_path"])
+    assert out_bbpack.name == "bellbird-model-v1.0.0-beta.9-ace-sd8elite-v79.bbpack"
+    assert receipt["signed"] is True
+
+    verified = bbpack_mod.verify_bbpack(out_bbpack, public_key_hex=pub_hex, require_signature=True)
+    assert verified["ok"] is True
+    assert verified["signatureVerified"] is True
+    assert verified["modelId"] == "ace_music_flash"
+    assert verified["modelFp"] == fp
+    assert verified["targetArch"] == "v79"
+    with zipfile.ZipFile(out_bbpack, "r") as zf:
+        names = set(zf.namelist())
+        assert "ace_flash.qtts" in names
+        assert "accel/qnn/accel_bundle_manifest.json" in names
+        assert "accel/qnn/dit0.audit.json" in names
+        assert "accel/qnn/music0.pf16.ctx.onnx" in names
+        packed_manifest = json.loads(zf.read("accel/qnn/accel_bundle_manifest.json").decode("utf-8"))
+        assert packed_manifest["ace_bundle"]["varlen"] is True
+        assert packed_manifest["ace_bundle"]["dit_seq"] == 1280
+
+    # 4. Negative doctor checks: wrong model_arch, extra undeclared file, missing manifest, dim mismatch.
+    bad_qtts = tmp_path / "wrong_arch.qtts"
+    _make_fake_ace_qtts(bad_qtts, fp, model_arch="voxcpm2")
+    bad_arch_plan = MOD.resolve_plan(
+        MOD.parse_args([*cli_args[:6], str(bad_qtts), *cli_args[7:]])
+    )
+    ok_bad_arch, checks_bad_arch, _ = MOD.run_doctor(bad_arch_plan)
+    assert ok_bad_arch is False
+    assert next(c for c in checks_bad_arch if c.id == "model_qtts").status == "fail"
+
+    bad_dim_qtts = tmp_path / "bad_dim.qtts"
+    _make_fake_ace_qtts(bad_dim_qtts, fp, capacity=1024)
+    bad_dim_plan = MOD.resolve_plan(
+        MOD.parse_args([*cli_args[:6], str(bad_dim_qtts), *cli_args[7:]])
+    )
+    ok_bad_dim, checks_bad_dim, _ = MOD.run_doctor(bad_dim_plan)
+    assert ok_bad_dim is False
+    assert next(c for c in checks_bad_dim if c.id == "accel_graphs").status == "fail"
+
+    extra = bundle_dir / "undeclared.json"
+    extra.write_text("{}", encoding="utf-8")
+    ok_extra, checks_extra, _ = MOD.run_doctor(plan)
+    assert ok_extra is False
+    assert next(c for c in checks_extra if c.id == "accel_graphs").status == "fail"
+    extra.unlink()
+
+    saved_manifest = manifest_path.read_text(encoding="utf-8")
+    manifest_path.unlink()
+    ok_nom, checks_nom, _ = MOD.run_doctor(plan)
+    assert ok_nom is False
+    assert next(c for c in checks_nom if c.id == "accel_graphs").status == "fail"
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 5. External .bin removed from BOTH disk AND manifest MUST still fail (P1-2).
+    m_obj = json.loads(saved_manifest)
+    bin_path = bundle_dir / "music0.ctx_qnn.bin"
+    saved_bin = bin_path.read_bytes()
+    bin_path.unlink()
+    m_obj["subgraphs"]["music0"]["files"].pop("music0.ctx_qnn.bin")
+    manifest_path.write_text(json.dumps(m_obj, indent=2) + "\n", encoding="utf-8")
+    ok_nobin, checks_nobin, _ = MOD.run_doctor(plan)
+    assert ok_nobin is False
+    assert "music0.ctx_qnn.bin" in next(c for c in checks_nobin if c.id == "accel_graphs").summary
+    bin_path.write_bytes(saved_bin)
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 6. Manifest IR mismatch vs actual .ctx.onnx header MUST fail.
+    m_bad_ir = json.loads(saved_manifest)
+    m_bad_ir["subgraphs"]["dit0"]["onnx_ir_version"] = 9
+    manifest_path.write_text(json.dumps(m_bad_ir, indent=2) + "\n", encoding="utf-8")
+    ok_bad_ir, checks_bad_ir, _ = MOD.run_doctor(plan)
+    assert ok_bad_ir is False
+    assert "ir_version" in next(c for c in checks_bad_ir if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 7. Manifest SDK mismatch vs actual EPContext ep_sdk_version MUST fail.
+    m_bad_sdk = json.loads(saved_manifest)
+    m_bad_sdk["subgraphs"]["dit0"]["qnn_sdk_version"] = "2.53.0"
+    manifest_path.write_text(json.dumps(m_bad_sdk, indent=2) + "\n", encoding="utf-8")
+    ok_bad_sdk, checks_bad_sdk, _ = MOD.run_doctor(plan)
+    assert ok_bad_sdk is False
+    assert "ep_sdk_version" in next(c for c in checks_bad_sdk if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 8. ace_bundle.varlen=false MUST fail.
+    m_novarlen = json.loads(saved_manifest)
+    m_novarlen["ace_bundle"]["varlen"] = False
+    manifest_path.write_text(json.dumps(m_novarlen, indent=2) + "\n", encoding="utf-8")
+    ok_novar, checks_novar, _ = MOD.run_doctor(plan)
+    assert ok_novar is False
+    assert "varlen" in next(c for c in checks_novar if c.id == "accel_graphs").summary
+    manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+    # 9. Audit JSON missing required source_sha256 MUST fail.
+    audit_path = bundle_dir / "dit0.audit.json"
+    saved_audit = audit_path.read_text(encoding="utf-8")
+    audit_path.write_text(json.dumps({"bytes": 120, "inputs": {"x": [1, 16]}, "outputs": {"y": [1, 16]}}), encoding="utf-8")
+    ok_badaud, checks_badaud, _ = MOD.run_doctor(plan)
+    assert ok_badaud is False
+    assert "source_sha256" in next(c for c in checks_badaud if c.id == "accel_graphs").summary
+    audit_path.write_text(saved_audit, encoding="utf-8")
+
+    # 10. Top-level compile_options parity with cache_identity.h (onnx_ir_version, fp16_precision, opt_mode).
+    def _assert_bad_compile_opt(mutate, needle: str) -> None:
+        m = json.loads(saved_manifest)
+        mutate(m["compile_options"])
+        manifest_path.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        ok_bad, checks_bad, _ = MOD.run_doctor(plan)
+        assert ok_bad is False
+        assert needle in next(c for c in checks_bad if c.id == "accel_graphs").summary
+
+    _assert_bad_compile_opt(lambda o: o.pop("onnx_ir_version"), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", True), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", 9), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("onnx_ir_version", 11), "onnx_ir_version")
+    _assert_bad_compile_opt(lambda o: o.pop("fp16_precision"), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("fp16_precision", 1), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("fp16_precision", False), "fp16_precision")
+    _assert_bad_compile_opt(lambda o: o.pop("opt_mode"), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", "4"), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", 3), "opt_mode")
+    _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", "2"), "opt_mode")
+    manifest_path.write_text(saved_manifest, encoding="utf-8")

@@ -93,7 +93,14 @@ def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monk
         ctx = expected_outputs.pop(0)
         shared = "voxcpm2.base_lm.p0.ctx_qnn.bin"
         (out_dir / shared).write_bytes(b"shared")
-        ctx.write_bytes(_make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801"))
+        meta = (
+            {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+            if ctx.name.endswith(".pf16.ctx.onnx")
+            else None
+        )
+        ctx.write_bytes(
+            _make_lm_epctx_onnx(shared, 512, ep_sdk_version="v2.53.0.260801", metadata=meta)
+        )
 
     ort = SimpleNamespace(
         __version__="test",
@@ -1220,3 +1227,162 @@ def test_cap_ir_only_cli_caps_onnx_header(tmp_path: Path, monkeypatch, capsys):
     # Non-cap mode still requires --arch and --out-dir.
     with pytest.raises(ValueError, match="--arch and --out-dir are required"):
         cho.main([])
+
+
+@pytest.mark.parametrize(
+    ("write_manifest", "model_fp", "expect_bundle_manifest"),
+    [
+        (False, "", False),
+        (False, "a" * 32, False),
+        (True, "a" * 32, True),
+    ],
+)
+def test_execute_jobs_write_manifest_flag(
+    tmp_path: Path,
+    monkeypatch,
+    write_manifest: bool,
+    model_fp: str,
+    expect_bundle_manifest: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    src = in_dir / "dit0.onnx"
+    src.write_bytes(b"dit0")
+    target = cho.HEXAGON_TARGETS["v79"]
+    job = cho.CompileJob("dit0", "ace_static", False, (src,), (out_dir / "dit0.ctx.onnx",))
+
+    cap_calls: list[tuple[Path, int]] = []
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            pass
+
+    def session(path, sess_options):
+        Path(sess_options["ep.context_file_path"]).write_bytes(
+            _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.48.40.260702")
+        )
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=Options,
+        InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.5.0", "2.48.40"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda p, ir: cap_calls.append((p, ir)) or False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+    cho.execute_jobs(
+        [job],
+        target,
+        in_dir,
+        out_dir,
+        opt_mode="3",
+        intra_threads=1,
+        ir_version=10,
+        model_fp=model_fp,
+        write_manifest=write_manifest,
+    )
+    assert (out_dir / "dit0.ctx.onnx").is_file()
+    assert cap_calls == [(out_dir / "dit0.ctx.onnx", 10)]
+    bundle_manifest_path = out_dir / "accel_bundle_manifest.json"
+    assert bundle_manifest_path.is_file() is expect_bundle_manifest
+    if expect_bundle_manifest:
+        bundle = json.loads(bundle_manifest_path.read_text(encoding="utf-8"))
+        assert bundle["model_fp"] == model_fp
+        assert "dit0" in bundle["subgraphs"]
+    assert (out_dir / "htp_manifest.json").is_file()
+
+
+def test_execute_jobs_write_manifest_false_still_verifies_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    def _run(name: str, *, ctx_bytes: bytes, write_bin: bool, expected_sdk: str | None = None):
+        in_dir = tmp_path / f"{name}_in"
+        out_dir = tmp_path / f"{name}_out"
+        in_dir.mkdir()
+        src = in_dir / "music0.onnx"
+        src.write_bytes(b"music0")
+        target = cho.HEXAGON_TARGETS["v79"]
+        job = cho.CompileJob("music0", "ace_static", False, (src,), (out_dir / "music0.ctx.onnx",))
+
+        class Options(dict):
+            add_session_config_entry = dict.__setitem__
+
+            def add_provider_for_devices(self, devices, opts):
+                pass
+
+        def session(path, sess_options):
+            Path(sess_options["ep.context_file_path"]).write_bytes(ctx_bytes)
+            if write_bin:
+                (out_dir / "music0.ctx_qnn.bin").write_bytes(b"shared-weights")
+
+        ort = SimpleNamespace(
+            __version__="test",
+            SessionOptions=Options,
+            InferenceSession=session,
+            register_execution_provider_library=lambda *_: None,
+            get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+        )
+        monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+        monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+        monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.5.0", "2.48.40"))
+        monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+        monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+        return cho.execute_jobs(
+            [job],
+            target,
+            in_dir,
+            out_dir,
+            opt_mode="3",
+            intra_threads=1,
+            ir_version=10,
+            expected_qnn_sdk_version=expected_sdk,
+            write_manifest=False,
+        ), out_dir
+
+    # 1. Missing external weight MUST fail even when write_manifest=False.
+    with pytest.raises(FileNotFoundError, match="music0.ctx_qnn.bin"):
+        _run(
+            "missing_bin",
+            ctx_bytes=_make_epctx_onnx(0, "music0.ctx_qnn.bin", ir_version=10, ep_sdk_version="v2.48.40.260702"),
+            write_bin=False,
+        )
+
+    # 2. IR version exceeding ceiling MUST fail even when write_manifest=False.
+    with pytest.raises(ValueError, match="ir_version=13"):
+        _run(
+            "bad_ir",
+            ctx_bytes=_make_epctx_onnx(1, "embedded", ir_version=13, ep_sdk_version="v2.48.40.260702"),
+            write_bin=False,
+        )
+
+    # 3. SDK mismatch against explicit expected_qnn_sdk_version MUST fail even when write_manifest=False.
+    with pytest.raises(ValueError, match="ep_sdk_version=2.48.40"):
+        _run(
+            "bad_sdk",
+            ctx_bytes=_make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.48.40.260702"),
+            write_bin=False,
+            expected_sdk="2.53.0",
+        )
+
+    # 4. Valid artifact passes verification, skips accel_bundle_manifest.json, and records real SDK in htp_manifest.json.
+    manifest, ok_dir = _run(
+        "ok_ext",
+        ctx_bytes=_make_epctx_onnx(0, "music0.ctx_qnn.bin", ir_version=10, ep_sdk_version="v2.48.40.260702"),
+        write_bin=True,
+    )
+    assert not (ok_dir / "accel_bundle_manifest.json").exists()
+    assert manifest["qnn_sdk_version"] == "2.48.40"
+    assert manifest["onnx_ir_version"] == 10

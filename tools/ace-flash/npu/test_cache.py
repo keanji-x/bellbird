@@ -263,8 +263,33 @@ def test_compile_htp_execute_jobs_gates_only_ort_option(
         def add_provider_for_devices(self, devices, opts):
             seen_opts.append(dict(opts))
 
+    def _pb_varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            out.append(b | (0x80 if val else 0))
+            if not val:
+                return bytes(out)
+
+    pb_int = lambda f, v: _pb_varint((f << 3) | 0) + _pb_varint(v)
+    pb_bytes = lambda f, b: _pb_varint((f << 3) | 2) + _pb_varint(len(b)) + b
+    shared_bin = "music0.ctx_qnn.bin"
+    ctx_bytes = pb_int(1, 10) + pb_bytes(
+        7,
+        pb_bytes(
+            1,
+            pb_bytes(4, b"EPContext")
+            + pb_bytes(5, pb_bytes(1, b"embed_mode") + pb_int(3, 0))
+            + pb_bytes(5, pb_bytes(1, b"ep_cache_context") + pb_bytes(4, shared_bin.encode("utf-8")))
+            + pb_bytes(5, pb_bytes(1, b"ep_sdk_version") + pb_bytes(4, f"v{sdk_ver}.260702".encode("utf-8"))),
+        ),
+    )
+
     def fake_session(path, sess_options):
-        Path(sess_options["ep.context_file_path"]).write_bytes(b"ctx")
+        out_ctx = Path(sess_options["ep.context_file_path"])
+        out_ctx.write_bytes(ctx_bytes)
+        (out_ctx.parent / shared_bin).write_bytes(b"shared")
 
     fake_ort = types.SimpleNamespace(
         __version__="test",

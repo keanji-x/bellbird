@@ -41,7 +41,7 @@
   "commands": [
     "python3 tools/ace-flash/npu/pack_ace_qtts.py <ace-music-v1-flash.gguf> <out>/ace_flash.qtts --embed-quant q8 --capacity 2048 --frames 768 --prompt-max 256 --lyrics-max 384 --text-budget 510",
     "python3 tools/ace-flash/npu/build_fast_bundle.py <ace-music-v1-flash.gguf> <unused_ref_dir> <calib.json> <out>/bundle --target v79 --varlen --flat --qtts <out>/ace_flash.qtts --capacity 2048 --frames 768 --prompt-max 256 --lyrics-max 384 --text-budget 510 --opt-mode 3",
-    "python3 scripts/bbpack.py pack --output <out>/ace-v79.bbpack --pack-id ace-npu-v79 --model-id ace_music_flash --pack-version v1 --target-arch v79 --accel-backend qnn --qnn-sdk-version <sdk_ver> --model <out>/ace_flash.qtts --accel-dir <out>/bundle/accel_qnn --signing-key <key.pem>"
+    "python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack --model <out>/ace_flash.qtts --graph-dir <out>/bundle/accel_qnn --bbpack-signing-key <key.pem>"
   ],
-  "note": "Use scripts/bbpack.py directly; scripts/build-apk.py --mode bbpack currently runs compile_htp_offline.py --emit-bundle-manifest-only which enforces VoxCPM2 FLOAT k_in_0 on .pf16.ctx.onnx."
+  "note": "Pack via `python3 scripts/build-apk.py --profile ace-npu-v79 --mode bbpack` (recommended; validates ACE varlen manifest, .audit.json, ONNX external weights, IR/SDK bindings, and Ed25519 signature) or `scripts/bbpack.py pack` directly."
 }

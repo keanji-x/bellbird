@@ -26,6 +26,7 @@ from htp_manifest import (
     sha256_file,
     stamp_onnx_metadata,
     validate_subgraph_name,
+    verify_compiled_subgraph_artifacts,
 )
 
 
@@ -232,6 +233,7 @@ def execute_jobs(
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
     *,
+    write_manifest: bool = True,
     detect_qnn_versions_fn: Optional[Callable[[], Tuple[str, Optional[str]]]] = None,
     cap_ir_version_fn: Optional[Callable[[Path, int], bool]] = None,
     stamp_onnx_metadata_fn: Optional[Callable[[Path, str, str], None]] = None,
@@ -338,8 +340,19 @@ def execute_jobs(
             flush=True,
         )
 
+    # Always verify compiled artifact integrity (EPContext count, IR ceiling, external weights,
+    # sibling IR/SDK consistency, and explicit SDK match) regardless of `write_manifest`.
+    # `write_manifest=False` only skips `model_fp` binding and writing `accel_bundle_manifest.json`.
+    verified = verify_compiled_subgraph_artifacts(
+        out_dir=out_dir,
+        target=target,
+        jobs=jobs,
+        max_ir_version=ir_version,
+        qnn_sdk_version=expected_qnn_sdk_version,
+    )
+
     bundle: Optional[Dict[str, Any]] = None
-    if model_fp:
+    if write_manifest and model_fp:
         # `wheel_qnn_sdk_family` is ONLY a coarse wheel-family fallback (e.g. wheel 2.9.0 bundles
         # QNN 2.53.x). Extract the exact `EPContext.ep_sdk_version` from each compiled `.ctx.onnx`,
         # enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
@@ -351,21 +364,16 @@ def execute_jobs(
             opt_mode=opt_mode,
             max_ir_version=ir_version,
             qnn_sdk_version=expected_qnn_sdk_version,
+            _verified=verified,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
         _atomic_write_json(bundle_path, bundle)
         print(f"Wrote runtime bundle manifest: {bundle_path}", flush=True)
 
-    resolved_sdk_for_manifest = (
-        bundle["runtime_compat"]["qnn_sdk_version"]
-        if bundle is not None
-        else (f"{wheel_qnn_sdk_family} (wheel-family)" if wheel_qnn_sdk_family else "unknown")
+    resolved_sdk_for_manifest = verified.qnn_sdk_version or (
+        f"{wheel_qnn_sdk_family} (wheel-family)" if wheel_qnn_sdk_family else "unknown"
     )
-    resolved_ir_for_manifest = (
-        bundle["compile_options"]["onnx_ir_version"]
-        if bundle is not None
-        else ir_version
-    )
+    resolved_ir_for_manifest = verified.onnx_ir_version
     manifest = build_manifest(
         out_dir=out_dir,
         target=target,

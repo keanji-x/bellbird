@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -24,6 +25,7 @@ from . import (
     _assert_non_symlink_dir,
     _collect_builtin_voice_anchors,
     _iter_direct_regular_files,
+    _read_qtts_header,
     _repo_root,
     _sha256_file,
     inspect_qtts_header,
@@ -194,6 +196,391 @@ def emit_litert_bundle_manifest(
     out_path = bundle_dir / "accel_bundle_manifest.json"
     out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out_path
+
+
+ACE_MODEL_ID = "ace_music_flash"
+_ACE_MODEL_FP_RE = re.compile(r"^[0-9a-f]{32}$")
+_ACE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ACE_MANIFEST_NAME = "accel_bundle_manifest.json"
+_MAX_ACE_AUDIT_BYTES = 256 * 1024
+_ACE_BUILD_FIX_HINT = (
+    "Build a flat ACE bundle with "
+    "`python3 tools/ace-flash/npu/build_fast_bundle.py <ace.gguf> <unused_ref_dir> <calib.json> <out_root> "
+    "--target v79 --varlen --flat --qtts <ace_flash.qtts>` "
+    "and pass `--graph-dir <out_root>/accel_qnn`."
+)
+
+
+def _require_pos_int(obj: Dict[str, Any], key: str, label: str) -> int:
+    val = obj.get(key)
+    if type(val) is not int or val <= 0:
+        raise ValueError(f"{label}.{key} must be a positive integer, got {val!r}")
+    return val
+
+
+def _validate_ace_tensor_shape_map(obj: Any, label: str) -> None:
+    if not isinstance(obj, dict) or not obj:
+        raise ValueError(f"{label} must be a non-empty object mapping tensor name -> shape")
+    for name, dims in obj.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{label} contains empty/invalid tensor name: {name!r}")
+        if not isinstance(dims, list) or not (1 <= len(dims) <= 4):
+            raise ValueError(f"{label}[{name!r}] must be a 1D-4D shape list, got {dims!r}")
+        if any(type(d) is not int or d <= 0 for d in dims):
+            raise ValueError(f"{label}[{name!r}] dims must be positive integers, got {dims!r}")
+
+
+def _validate_ace_audit_json(audit_path: Path, sg_id: str, bbpack_mod: Any) -> None:
+    st = os.lstat(audit_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"ACE audit file must be a regular non-symlink file: {audit_path}")
+    if st.st_size <= 0 or st.st_size > _MAX_ACE_AUDIT_BYTES:
+        raise ValueError(
+            f"{audit_path.name} empty or exceeds {_MAX_ACE_AUDIT_BYTES} bytes ({st.st_size})"
+        )
+    try:
+        raw = audit_path.read_bytes().decode("utf-8", errors="strict")
+        audit = json.loads(raw, object_pairs_hook=bbpack_mod._no_dup_bundle_manifest_pairs_hook)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed ACE audit JSON {audit_path.name}: {exc}") from exc
+    if not isinstance(audit, dict):
+        raise ValueError(f"ACE audit JSON {audit_path.name} root must be an object")
+    src_sha = audit.get("source_sha256")
+    if not isinstance(src_sha, str) or not _ACE_SHA256_RE.fullmatch(src_sha):
+        raise ValueError(
+            f"{audit_path.name} (subgraph {sg_id!r}) missing valid 64-hex 'source_sha256'"
+        )
+    _require_pos_int(audit, "bytes", audit_path.name)
+    _validate_ace_tensor_shape_map(audit.get("inputs"), f"{audit_path.name}.inputs")
+    _validate_ace_tensor_shape_map(audit.get("outputs"), f"{audit_path.name}.outputs")
+
+
+def validate_ace_bundle_dir(
+    *,
+    found_graphs: Dict[str, List[Path]],
+    expected_subgraphs: Sequence[str],
+    expected_target_tag: str,
+    expected_htp_arch: str,
+    max_ir_version: int,
+    expected_opt_mode: Optional[str] = None,
+    qtts_info: Optional[QttsInfo] = None,
+    verify_hashes: bool = False,
+) -> Dict[str, Any]:
+    """Validate a flat ACE Music Flash `accel_qnn/` bundle and its `accel_bundle_manifest.json`."""
+    roots = {p.parent for paths in found_graphs.values() for p in paths}
+    if len(roots) != 1:
+        raise ValueError(
+            "ACE flat bundle requires all subgraphs in a single directory containing "
+            f"{_ACE_MANIFEST_NAME} (found {len(roots)} directories)"
+        )
+    bundle_dir = roots.pop()
+    _assert_non_symlink_dir(bundle_dir)
+    manifest_path = bundle_dir / _ACE_MANIFEST_NAME
+    _assert_direct_regular_file(manifest_path)
+
+    scripts_dir = str(_repo_root() / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import bbpack as bbpack_mod  # type: ignore
+
+    manifest_st = os.lstat(manifest_path)
+    if manifest_st.st_size <= 0 or manifest_st.st_size > bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} empty or exceeds {bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes "
+            f"({manifest_st.st_size})"
+        )
+    raw_bytes = manifest_path.read_bytes()
+    if len(raw_bytes) > bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} exceeds {bbpack_mod.MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
+        )
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+        root = json.loads(
+            text,
+            object_pairs_hook=bbpack_mod._no_dup_bundle_manifest_pairs_hook,
+            parse_int=bbpack_mod._parse_bundle_int,
+            parse_float=bbpack_mod._parse_bundle_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(f"Invalid JSON constant in {_ACE_MANIFEST_NAME}: {c}")
+            ),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"Malformed {_ACE_MANIFEST_NAME}: {exc}") from exc
+    if not isinstance(root, dict):
+        raise ValueError(f"{_ACE_MANIFEST_NAME} root must be a JSON object")
+    bbpack_mod._check_bundle_json_depth(root)
+
+    if type(root.get("schema_version")) is not int or root["schema_version"] != 1:
+        raise ValueError(f"{_ACE_MANIFEST_NAME} requires schema_version == 1")
+    if type(root.get("runtime_abi")) is not int or root["runtime_abi"] != 3:
+        raise ValueError(f"{_ACE_MANIFEST_NAME} requires runtime_abi == 3")
+    if root.get("backend_id") != "qnn":
+        raise ValueError(f"{_ACE_MANIFEST_NAME} backend_id must be 'qnn', got {root.get('backend_id')!r}")
+    if root.get("target_tag") != expected_target_tag:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} target_tag={root.get('target_tag')!r} != expected {expected_target_tag!r}"
+        )
+
+    model_fp = root.get("model_fp")
+    if not isinstance(model_fp, str) or not _ACE_MODEL_FP_RE.fullmatch(model_fp):
+        raise ValueError(f"{_ACE_MANIFEST_NAME} model_fp must be 32 lowercase hex chars, got {model_fp!r}")
+    if qtts_info is not None and model_fp != qtts_info.model_fp:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} model_fp ({model_fp}) != .qtts fingerprint ({qtts_info.model_fp})"
+        )
+
+    compile_opts = root.get("compile_options")
+    if not isinstance(compile_opts, dict):
+        raise ValueError(f"{_ACE_MANIFEST_NAME} missing object 'compile_options'")
+    if compile_opts.get("htp_arch") != expected_htp_arch:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.htp_arch={compile_opts.get('htp_arch')!r} "
+            f"!= expected {expected_htp_arch!r}"
+        )
+    opt_fp16 = compile_opts.get("fp16_precision")
+    if type(opt_fp16) is not bool or opt_fp16 is not True:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.fp16_precision must be boolean true, got {opt_fp16!r}"
+        )
+    opt_mode_val = compile_opts.get("opt_mode")
+    if not isinstance(opt_mode_val, str) or opt_mode_val not in ("1", "2", "3"):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.opt_mode must be one of ('1', '2', '3'), "
+            f"got {opt_mode_val!r}"
+        )
+    if expected_opt_mode is not None and opt_mode_val != str(expected_opt_mode):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.opt_mode={opt_mode_val!r} "
+            f"!= expected profile opt_mode={str(expected_opt_mode)!r}"
+        )
+    top_ir = compile_opts.get("onnx_ir_version")
+    if type(top_ir) is not int or not (1 <= top_ir <= max_ir_version):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} compile_options.onnx_ir_version must be integer in "
+            f"1..{max_ir_version}, got {top_ir!r}"
+        )
+
+    runtime_compat = root.get("runtime_compat")
+    if not isinstance(runtime_compat, dict):
+        raise ValueError(f"{_ACE_MANIFEST_NAME} missing object 'runtime_compat'")
+    qnn_sdk_version = runtime_compat.get("qnn_sdk_version")
+    if not isinstance(qnn_sdk_version, str) or not qnn_sdk_version.strip():
+        raise ValueError(f"{_ACE_MANIFEST_NAME} missing runtime_compat.qnn_sdk_version")
+
+    ace_meta = root.get("ace_bundle")
+    if not isinstance(ace_meta, dict):
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} missing 'ace_bundle' metadata required by voice-ace"
+        )
+    if type(ace_meta.get("varlen")) is not bool or ace_meta.get("varlen") is not True:
+        raise ValueError(
+            f"ace_bundle.varlen must be true for flat ACE profile bundles, got {ace_meta.get('varlen')!r}"
+        )
+    capacity = _require_pos_int(ace_meta, "capacity", "ace_bundle")
+    frames = _require_pos_int(ace_meta, "frames", "ace_bundle")
+    prefill = _require_pos_int(ace_meta, "prefill", "ace_bundle")
+    dit_seq = _require_pos_int(ace_meta, "dit_seq", "ace_bundle")
+    if prefill not in (8, 16) or prefill > capacity:
+        raise ValueError(f"Invalid ace_bundle.prefill={prefill} for capacity={capacity}")
+    if "lm_max_seq" in compile_opts and compile_opts["lm_max_seq"] != capacity:
+        raise ValueError(
+            f"compile_options.lm_max_seq ({compile_opts['lm_max_seq']!r}) != ace_bundle.capacity ({capacity})"
+        )
+    decoder_backend = ace_meta.get("decoder_backend")
+    if decoder_backend not in ("vulkan", "qnn"):
+        raise ValueError(
+            f"Unsupported ace_bundle.decoder_backend={decoder_backend!r} (expected 'vulkan' or 'qnn')"
+        )
+    prompt_max = _require_pos_int(ace_meta, "prompt_max", "ace_bundle")
+    lyrics_max = _require_pos_int(ace_meta, "lyrics_max", "ace_bundle")
+    text_budget = _require_pos_int(ace_meta, "text_budget", "ace_bundle")
+    if capacity <= frames:
+        raise ValueError(f"ace_bundle.capacity ({capacity}) must be > frames ({frames})")
+    expected_dit_seq = text_budget + 2 + frames
+    if dit_seq != expected_dit_seq:
+        raise ValueError(
+            f"ace_bundle.dit_seq ({dit_seq}) != expected text_budget+2+frames ({expected_dit_seq})"
+        )
+
+    if qtts_info is not None:
+        qtts_meta = _read_qtts_header(qtts_info.path, verify_crc=True, error_cls=ValueError)["metadata"]
+        if qtts_meta.get("model_arch") != "ace_music":
+            raise ValueError(
+                f".qtts model_arch must be 'ace_music', got {qtts_meta.get('model_arch')!r}"
+            )
+        qtts_cfg = qtts_meta.get("model_config")
+        if not isinstance(qtts_cfg, dict):
+            raise ValueError(".qtts metadata missing object 'model_config'")
+        dim_checks: Dict[str, int] = {
+            "capacity": capacity,
+            "frames": frames,
+            "prompt_max": prompt_max,
+            "lyrics_max": lyrics_max,
+            "text_budget": text_budget,
+        }
+        for key, expected in dim_checks.items():
+            actual = qtts_cfg.get(key)
+            if type(actual) is not int or actual != expected:
+                raise ValueError(
+                    f".qtts model_config[{key!r}]={actual!r} disagrees with ace_bundle.{key}={expected!r}"
+                )
+
+    subgraphs_obj = root.get("subgraphs")
+    if not isinstance(subgraphs_obj, dict) or not subgraphs_obj:
+        raise ValueError(f"{_ACE_MANIFEST_NAME} 'subgraphs' must be a non-empty object")
+    missing_manifest_sgs = [sg for sg in expected_subgraphs if sg not in subgraphs_obj]
+    if missing_manifest_sgs:
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} missing required subgraph(s): {missing_manifest_sgs}"
+        )
+
+    declared: Dict[str, str] = {}
+    for sg_id, sg_entry in subgraphs_obj.items():
+        validate_safe_basename(str(sg_id), label="subgraph id")
+        if not isinstance(sg_entry, dict) or not isinstance(sg_entry.get("files"), dict) or not sg_entry["files"]:
+            raise ValueError(f"Invalid subgraph entry for {sg_id!r} in {_ACE_MANIFEST_NAME}")
+        sg_files = sg_entry["files"]
+        for fname, sha in sg_files.items():
+            if (
+                not isinstance(fname, str)
+                or not isinstance(sha, str)
+                or fname == _ACE_MANIFEST_NAME
+                or not bbpack_mod._is_safe_accel_asset_name(fname)
+                or not _ACE_SHA256_RE.fullmatch(sha)
+            ):
+                raise ValueError(f"Invalid file entry {fname!r} in {_ACE_MANIFEST_NAME} subgraph {sg_id!r}")
+            prev = declared.get(fname)
+            if prev is not None and prev != sha:
+                raise ValueError(f"Conflicting SHA-256 for {fname!r} in {_ACE_MANIFEST_NAME}")
+            declared[fname] = sha
+        for req_name in (f"{sg_id}.ctx.onnx", f"{sg_id}.audit.json"):
+            if req_name not in sg_files:
+                raise ValueError(
+                    f"{_ACE_MANIFEST_NAME} subgraph {sg_id!r} missing required entry {req_name!r}"
+                )
+
+    disk_files: Dict[str, Path] = {}
+    for entry in sorted(bundle_dir.iterdir()):
+        st = os.lstat(entry)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink inside ACE bundle dir: {entry}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Unexpected non-regular entry inside ACE bundle dir: {entry}")
+        if entry.name == _ACE_MANIFEST_NAME:
+            continue
+        disk_files[entry.name] = entry
+
+    if set(disk_files.keys()) != set(declared.keys()):
+        extra = sorted(set(disk_files.keys()) - set(declared.keys()))
+        missing = sorted(set(declared.keys()) - set(disk_files.keys()))
+        raise ValueError(
+            f"{_ACE_MANIFEST_NAME} two-way file mismatch (undeclared_extra={extra}, missing={missing})"
+        )
+
+    compiler = _import_compile_htp_offline()
+    ir_over: List[str] = []
+    sg_summary: Dict[str, Any] = {}
+    actual_irs: set[int] = set()
+    for sg_id, sg_entry in subgraphs_obj.items():
+        sg_files = sg_entry["files"]
+        declared_ir = sg_entry.get("onnx_ir_version")
+        if type(declared_ir) is not int or declared_ir <= 0:
+            raise ValueError(
+                f"{_ACE_MANIFEST_NAME} subgraph {sg_id!r} missing valid integer 'onnx_ir_version'"
+            )
+        declared_sdk = sg_entry.get("qnn_sdk_version")
+        if not isinstance(declared_sdk, str) or not declared_sdk.strip():
+            raise ValueError(
+                f"{_ACE_MANIFEST_NAME} subgraph {sg_id!r} missing valid 'qnn_sdk_version'"
+            )
+        declared_sdk = declared_sdk.strip()
+
+        _validate_ace_audit_json(disk_files[f"{sg_id}.audit.json"], str(sg_id), bbpack_mod)
+
+        for fname in sorted(sg_files):
+            if not fname.endswith(".ctx.onnx"):
+                continue
+            fpath = disk_files[fname]
+            meta = compiler.inspect_onnx_ctx_file(fpath)
+            if meta.ep_context_count <= 0:
+                raise ValueError(
+                    f"ACE graph {fname} contains zero EPContext nodes; refusing non-compiled ONNX"
+                )
+            if meta.ir_version > max_ir_version:
+                ir_over.append(f"{fname}(ir={meta.ir_version})")
+            if meta.ir_version != declared_ir:
+                raise ValueError(
+                    f"ACE graph {fname} actual ir_version={meta.ir_version} != manifest "
+                    f"subgraphs[{sg_id!r}].onnx_ir_version={declared_ir}"
+                )
+            if len(meta.ep_sdk_versions) != 1:
+                raise ValueError(
+                    f"ACE graph {fname} missing or mixes EPContext SDK versions: {meta.ep_sdk_versions}"
+                )
+            actual_sdk = meta.ep_sdk_versions[0]
+            if actual_sdk != declared_sdk:
+                raise ValueError(
+                    f"ACE graph {fname} actual ep_sdk_version={actual_sdk!r} != manifest "
+                    f"subgraphs[{sg_id!r}].qnn_sdk_version={declared_sdk!r}"
+                )
+            for ext_ref in meta.external_refs:
+                if not bbpack_mod._is_safe_accel_asset_name(ext_ref):
+                    raise ValueError(
+                        f"Unsafe external weight reference {ext_ref!r} in ACE graph {fname}"
+                    )
+                if ext_ref not in sg_files:
+                    raise ValueError(
+                        f"External weight {ext_ref!r} referenced by {fname} is not declared in "
+                        f"manifest subgraphs[{sg_id!r}].files"
+                    )
+                if ext_ref not in disk_files:
+                    raise ValueError(
+                        f"External weight {ext_ref!r} referenced by {fname} is missing on disk"
+                    )
+            actual_irs.add(meta.ir_version)
+            sg_summary[fname] = {
+                "ir": meta.ir_version,
+                "ep_sdk": list(meta.ep_sdk_versions),
+                "external_refs": list(meta.external_refs),
+            }
+
+    if ir_over:
+        raise ValueError(
+            f"Compiled ACE graph(s) exceed max_ir_version={max_ir_version}: {ir_over} "
+            "(recompile with ir_version=10; auto-capping would invalidate manifest SHA-256 digests)"
+        )
+    if top_ir != max(actual_irs):
+        raise ValueError(
+            f"compile_options.onnx_ir_version ({top_ir}) != actual max graph ir_version ({max(actual_irs)})"
+        )
+
+    if verify_hashes:
+        for fname, exp_sha in sorted(declared.items()):
+            actual_sha = _sha256_file(disk_files[fname])
+            if actual_sha != exp_sha:
+                raise ValueError(
+                    f"SHA-256 mismatch for ACE bundle file {fname!r}: expected={exp_sha}, actual={actual_sha}"
+                )
+
+    total_bytes = sum(fpath.stat().st_size for fpath in disk_files.values())
+
+    return {
+        "bundle_dir": bundle_dir,
+        "declared_files": declared,
+        "qnn_sdk_version": qnn_sdk_version.strip(),
+        "total_bytes": total_bytes,
+        "hashes_verified": verify_hashes,
+        "details": {
+            "bundle_dir": str(bundle_dir),
+            "model_fp": model_fp,
+            "qnn_sdk_version": qnn_sdk_version.strip(),
+            "file_count": len(declared),
+            "hashes_verified": verify_hashes,
+            "ace_bundle": ace_meta,
+            "graphs": sg_summary,
+        },
+    }
 
 
 def _verify_recipe_inputs(plan: Dict[str, Any], qtts: Optional[Path], graphs: Dict[str, List[Path]]) -> None:
@@ -420,6 +807,20 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                                 "has_encoder": False,
                             },
                             fix="Repack with `qtts_packer.cli pack --keep-encoder` or pass `--model /path/to/voxcpm2_with_enc.qtts`.",
+                        )
+                    )
+                elif plan.model_id == ACE_MODEL_ID and qtts_info.model_arch != "ace_music":
+                    checks.append(
+                        CheckItem(
+                            "model_qtts",
+                            "fail",
+                            f"Model {plan.model_qtts.name} has model_arch={qtts_info.model_arch!r}, expected 'ace_music' for profile '{plan.profile_id}'",
+                            {
+                                "path": str(plan.model_qtts),
+                                "model_fp": qtts_info.model_fp,
+                                "model_arch": qtts_info.model_arch,
+                            },
+                            fix="Pack an ACE Music Flash container with `tools/ace-flash/npu/pack_ace_qtts.py` or pass `--model /path/to/ace_flash.qtts`.",
                         )
                     )
                 else:
@@ -790,15 +1191,54 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     checks.append(CheckItem("recipe", "fail", str(exc)))
             if missing_sgs:
+                graph_fix = (
+                    _ACE_BUILD_FIX_HINT
+                    if plan.model_id == ACE_MODEL_ID
+                    else "Compile via `tools/qnn-locdit-export/compile_htp_offline.py` or pass `--graph-dir <dir>` (repeatable)."
+                )
                 checks.append(
                     CheckItem(
                         "accel_graphs",
                         "fail",
                         f"Missing compiled HTP subgraphs: {missing_sgs}",
                         {"searched_dirs": [str(d) for d in plan.graph_dirs], "missing": missing_sgs},
-                        fix="Compile via `tools/qnn-locdit-export/compile_htp_offline.py` or pass `--graph-dir <dir>` (repeatable).",
+                        fix=graph_fix,
                     )
                 )
+            elif plan.model_id == ACE_MODEL_ID:
+                try:
+                    ace_info = validate_ace_bundle_dir(
+                        found_graphs=found_graphs,
+                        expected_subgraphs=plan.subgraphs,
+                        expected_target_tag=plan.target_tag,
+                        expected_htp_arch=plan.hexagon_arch,
+                        max_ir_version=plan.max_ir_version,
+                        expected_opt_mode=plan.opt_mode,
+                        qtts_info=qtts_info,
+                        verify_hashes=False,
+                    )
+                    checks.append(
+                        CheckItem(
+                            "accel_graphs",
+                            "ok",
+                            (
+                                f"All {len(found_graphs)} ACE subgraphs + accel_bundle_manifest.json structure "
+                                f"verified IR<={plan.max_ir_version} ({ace_info['total_bytes'] / (1024**3):.2f} GiB; "
+                                "SHA-256 verified on pack)"
+                            ),
+                            ace_info["details"],
+                        )
+                    )
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    checks.append(
+                        CheckItem(
+                            "accel_graphs",
+                            "fail",
+                            f"Invalid ACE bundle: {exc}",
+                            {"searched_dirs": [str(d) for d in plan.graph_dirs]},
+                            fix=_ACE_BUILD_FIX_HINT,
+                        )
+                    )
             else:
                 compiler = _import_compile_htp_offline()
                 ir_over: List[str] = []

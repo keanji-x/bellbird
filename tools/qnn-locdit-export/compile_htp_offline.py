@@ -44,6 +44,7 @@ from htp_manifest import (
     ANDROID_COMPAT_IR_VERSION,
     CompileJob,
     OnnxCtxMetadata,
+    VerifiedBundleArtifacts,
     _atomic_save_onnx,
     _atomic_write_json,
     _detect_qnn_versions,
@@ -72,6 +73,7 @@ from htp_manifest import (
     sha256_file,
     stamp_onnx_metadata,
     validate_subgraph_name,
+    verify_compiled_subgraph_artifacts,
 )
 from htp_runner import (
     _validate_unique_job_outputs,
@@ -96,6 +98,8 @@ def execute_jobs(
     ir_version: int,
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
+    *,
+    write_manifest: bool = True,
 ) -> Dict[str, Any]:
     """Run offline HTP compile jobs, honoring monkeypatched hooks on this facade module."""
     return _runner.execute_jobs(
@@ -108,6 +112,7 @@ def execute_jobs(
         ir_version=ir_version,
         model_fp=model_fp,
         expected_qnn_sdk_version=expected_qnn_sdk_version,
+        write_manifest=write_manifest,
         detect_qnn_versions_fn=_detect_qnn_versions,
         cap_ir_version_fn=cap_ir_version,
         stamp_onnx_metadata_fn=stamp_onnx_metadata,
@@ -275,6 +280,7 @@ __all__ = [
     "HEXAGON_TARGETS",
     "HexagonTarget",
     "OnnxCtxMetadata",
+    "VerifiedBundleArtifacts",
     "_atomic_save_onnx",
     "_atomic_write_json",
     "_detect_qnn_versions",
@@ -318,6 +324,7 @@ __all__ = [
     "validate_inputs_and_dirs",
     "validate_pf16_inputs",
     "validate_subgraph_name",
+    "verify_compiled_subgraph_artifacts",
 ]
 
 
