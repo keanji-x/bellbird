@@ -109,7 +109,7 @@ internal class ModelDownloadManager(
 
     companion object {
         const val MAX_CATALOG_BYTES = 262_144 // 256 KiB UTF-8
-        const val MAX_DOWNLOAD_BYTES = 4L * 1024 * 1024 * 1024 // 4 GiB hard streamed cap
+        const val MAX_DOWNLOAD_BYTES = 8L * 1024 * 1024 * 1024 // 8 GiB hard streamed cap
         const val MIN_DOWNLOAD_HEADROOM_BYTES = 256L * 1024 * 1024 // 256 MiB
         const val SPACE_CHECK_INTERVAL_BYTES = 16L * 1024 * 1024 // 16 MiB
         const val MAX_REDIRECT_HOPS = 5
