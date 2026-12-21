@@ -284,7 +284,6 @@ pub(super) fn prepare_design_anchor(
         prompt_text: String::new(),
         prompt_patches: anchor.patches,
         cached_feat_embeds: Some(embeds),
-        encoder_normalized: anchor.encoder_normalized,
     };
     Ok((prompt, anchor.pcm_i16.map(|pcm| (pcm, anchor.stopped))))
 }
