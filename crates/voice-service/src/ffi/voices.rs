@@ -5,24 +5,58 @@ use std::os::raw::c_char;
 use std::path::Path;
 use std::ptr;
 
+use serde::Serialize;
 use voice_contract::CancelToken;
+use voice_models::style::StylePreset;
+use voice_models::voice_store::StoredVoiceMeta;
 
-use super::{cstr_to_string, escape_json, map_err, VoiceStatus};
+use super::{
+    cstr_to_string, map_err, serialize_into_out_json, serialize_to_c_json, VoiceStatus,
+};
 use crate::{
     create_voice_from_pcm, create_voice_from_style, delete_custom_voice, export_anchor_wav,
     import_anchor_wav, list_custom_voices, list_style_presets, rename_custom_voice,
     set_voices_dir, supports_style_control, supports_voice_cloning,
 };
 
-fn format_custom_voice_json(v: &voice_models::voice_store::StoredVoiceMeta) -> String {
-    format!(
-        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\",\"created_at_ms\":{}}}",
-        escape_json(&v.voice_id),
-        escape_json(&v.display_name),
-        escape_json(&v.language_tag),
-        escape_json(&v.preview_text),
-        v.created_at_ms,
-    )
+#[derive(Serialize)]
+struct CustomVoiceJson<'a> {
+    voice_id: &'a str,
+    display_name: &'a str,
+    language_tag: &'a str,
+    preview_text: &'a str,
+    created_at_ms: u64,
+}
+
+impl<'a> From<&'a StoredVoiceMeta> for CustomVoiceJson<'a> {
+    fn from(v: &'a StoredVoiceMeta) -> Self {
+        Self {
+            voice_id: &v.voice_id,
+            display_name: &v.display_name,
+            language_tag: &v.language_tag,
+            preview_text: &v.preview_text,
+            created_at_ms: v.created_at_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StylePresetJson<'a> {
+    id: &'a str,
+    display_name: &'a str,
+    control_prompt: &'a str,
+    description: &'a str,
+}
+
+impl<'a> From<&'a StylePreset> for StylePresetJson<'a> {
+    fn from(p: &'a StylePreset) -> Self {
+        Self {
+            id: p.id,
+            display_name: p.display_name,
+            control_prompt: p.control_prompt,
+            description: p.description,
+        }
+    }
 }
 
 /// Private adapter for the app bridge, outside the frozen public `voice_*` C-ABI.
@@ -30,25 +64,9 @@ fn format_custom_voice_json(v: &voice_models::voice_store::StoredVoiceMeta) -> S
 /// Caller frees the returned pointer via [`super::voice_free_string`].
 #[no_mangle]
 pub extern "C" fn bellbird_list_style_presets_json() -> *mut c_char {
-    let presets = list_style_presets();
-    let mut json = String::from("[");
-    for (idx, p) in presets.iter().enumerate() {
-        if idx > 0 {
-            json.push(',');
-        }
-        json.push_str(&format!(
-            "{{\"id\":\"{}\",\"display_name\":\"{}\",\"control_prompt\":\"{}\",\"description\":\"{}\"}}",
-            escape_json(p.id),
-            escape_json(p.display_name),
-            escape_json(p.control_prompt),
-            escape_json(p.description),
-        ));
-    }
-    json.push(']');
-    match CString::new(json) {
-        Ok(c) => c.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+    let payload: Vec<StylePresetJson<'_>> =
+        list_style_presets().iter().map(StylePresetJson::from).collect();
+    serialize_to_c_json(&payload).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Private adapter for the app bridge: returns `1` if the active model natively supports
@@ -87,18 +105,8 @@ pub extern "C" fn bellbird_supports_voice_cloning() -> u8 {
 #[no_mangle]
 pub extern "C" fn bellbird_list_custom_voices_json() -> *mut c_char {
     let voices = list_custom_voices();
-    let mut json = String::from("[");
-    for (idx, v) in voices.iter().enumerate() {
-        if idx > 0 {
-            json.push(',');
-        }
-        json.push_str(&format_custom_voice_json(v));
-    }
-    json.push(']');
-    match CString::new(json) {
-        Ok(c) => c.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+    let payload: Vec<CustomVoiceJson<'_>> = voices.iter().map(CustomVoiceJson::from).collect();
+    serialize_to_c_json(&payload).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Private adapter for the app bridge: enroll and persist a new character voice from mono PCM16.
@@ -149,13 +157,7 @@ pub unsafe extern "C" fn bellbird_create_voice_from_pcm(
     };
     let pcm = std::slice::from_raw_parts(pcm_samples, sample_count);
     match create_voice_from_pcm(&name, pcm, sample_rate, lang.as_deref(), &tok) {
-        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
-            Ok(c) => {
-                *out_voice_json = c.into_raw();
-                VoiceStatus::Ok
-            }
-            Err(_) => VoiceStatus::ErrInternal,
-        },
+        Ok(meta) => serialize_into_out_json(&CustomVoiceJson::from(&meta), out_voice_json),
         Err(e) => map_err(e),
     }
 }
@@ -203,13 +205,7 @@ pub unsafe extern "C" fn bellbird_create_voice_from_style(
         None => CancelToken::new(),
     };
     match create_voice_from_style(&name, &prompt, lang.as_deref(), &tok) {
-        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
-            Ok(c) => {
-                *out_voice_json = c.into_raw();
-                VoiceStatus::Ok
-            }
-            Err(_) => VoiceStatus::ErrInternal,
-        },
+        Ok(meta) => serialize_into_out_json(&CustomVoiceJson::from(&meta), out_voice_json),
         Err(e) => map_err(e),
     }
 }
@@ -255,13 +251,7 @@ pub unsafe extern "C" fn bellbird_rename_custom_voice(
         Err(st) => return st,
     };
     match rename_custom_voice(&id, &name) {
-        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
-            Ok(c) => {
-                *out_voice_json = c.into_raw();
-                VoiceStatus::Ok
-            }
-            Err(_) => VoiceStatus::ErrInternal,
-        },
+        Ok(meta) => serialize_into_out_json(&CustomVoiceJson::from(&meta), out_voice_json),
         Err(e) => map_err(e),
     }
 }
@@ -306,13 +296,7 @@ pub unsafe extern "C" fn bellbird_import_anchor_wav(
     };
     let bytes = std::slice::from_raw_parts(wav_bytes, wav_len);
     match import_anchor_wav(bytes, name_override.as_deref(), &tok) {
-        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
-            Ok(c) => {
-                *out_voice_json = c.into_raw();
-                VoiceStatus::Ok
-            }
-            Err(_) => VoiceStatus::ErrInternal,
-        },
+        Ok(meta) => serialize_into_out_json(&CustomVoiceJson::from(&meta), out_voice_json),
         Err(e) => map_err(e),
     }
 }

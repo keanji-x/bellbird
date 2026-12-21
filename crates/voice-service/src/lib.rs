@@ -2,6 +2,8 @@
 
 mod alignment;
 use alignment::ReaderAlignment;
+mod source_key;
+use source_key::ModelSourceKey;
 
 pub mod ffi;
 pub mod prosody;
@@ -67,7 +69,7 @@ struct DefaultTtsBinding {
     output: OutputMode,
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
-    source: SourceKey,
+    source: ModelSourceKey,
 }
 
 #[derive(Clone)]
@@ -75,60 +77,6 @@ struct DefaultTtsView {
     handle: ModelHandle,
     pipeline: Arc<dyn VoicePipeline>,
     thermal: Arc<AtomicU8>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum SourceKey {
-    Path(String),
-    #[cfg(unix)]
-    Region {
-        dev: u64,
-        ino: u64,
-        offset: u64,
-        len: u64,
-    },
-}
-
-impl SourceKey {
-    fn new(source: &ModelSource) -> Result<Self, TtsError> {
-        match source {
-            ModelSource::FilePath(path) if path.is_empty() => {
-                Err(TtsError::InvalidArgument("empty model path".into()))
-            }
-            ModelSource::FilePath(path) => Ok(Self::Path(path.clone())),
-            #[cfg(unix)]
-            ModelSource::MemoryMappedFd { fd, offset, len } => {
-                use std::os::fd::FromRawFd;
-                use std::os::unix::fs::MetadataExt;
-                unsafe extern "C" {
-                    fn dup(fd: i32) -> i32;
-                }
-                // A caller may close and reuse the descriptor number between init calls.
-                let copy = unsafe { dup(*fd) };
-                if copy < 0 {
-                    return Err(TtsError::InvalidArgument("invalid model fd".into()));
-                }
-                // SAFETY: dup succeeded, transferring ownership of a fresh descriptor.
-                let file = unsafe { std::fs::File::from_raw_fd(copy) };
-                let meta = file
-                    .metadata()
-                    .map_err(|e| TtsError::InvalidArgument(e.to_string()))?;
-                if *len == 0 || offset.checked_add(*len).is_none_or(|end| end > meta.len()) {
-                    return Err(TtsError::InvalidArgument("invalid model fd region".into()));
-                }
-                Ok(Self::Region {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    offset: *offset,
-                    len: *len,
-                })
-            }
-            #[cfg(not(unix))]
-            ModelSource::MemoryMappedFd { .. } => {
-                Err(TtsError::InvalidArgument("unsupported model fd".into()))
-            }
-        }
-    }
 }
 
 static GLOBAL_RUNTIME: OnceLock<EngineRuntime> = OnceLock::new();
@@ -247,7 +195,7 @@ pub fn list_loaded_models() -> Vec<LoadedModelInfo> {
 
 fn check_source(
     binding: &DefaultTtsBinding,
-    key: &SourceKey,
+    key: &ModelSourceKey,
     output: OutputMode,
 ) -> Result<(), TtsError> {
     if binding.source == *key && binding.output == output {
@@ -269,7 +217,7 @@ fn init_with_output(
     cache_dir: String,
     output: OutputMode,
 ) -> Result<(), TtsError> {
-    let key = SourceKey::new(&source)?;
+    let key = ModelSourceKey::from_source(&source)?;
     if let Some(binding) = DEFAULT_TTS_SLOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -816,7 +764,7 @@ mod tests {
                 output: OutputMode::Contract,
                 pipeline: Arc::clone(&exclusive_mock) as Arc<dyn VoicePipeline>,
                 thermal: runtime().thermal().clone(),
-                source: SourceKey::Path("exclusive_mock.qtts".into()),
+                source: ModelSourceKey::Path("exclusive_mock.qtts".into()),
             });
         }
 

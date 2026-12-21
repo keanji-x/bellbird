@@ -1,16 +1,15 @@
-//! Decoupled lifecycle, epoch-guarded hot-swap, and bounded async scheduling for optional
+//! Decoupled lifecycle, epoch-guarded hot-swap, and single-worker scheduling for optional
 //! System 1 prosody direction (`GLOBAL_PROSODY`).
 //!
 //! Guarantees:
-//! - Short-lock snapshots only: model loading, inference, `Drop` (unmap + pool join), and JNI
-//!   callbacks NEVER execute while holding the state mutex.
+//! - Strict single-model residency by construction: one lazily spawned persistent
+//!   `"prosody-sys1"` worker thread exclusively owns the resident `Option<ActiveDirector>`.
+//! - Short-lock snapshots only: model loading, inference, `Drop` (unmap + pool join), and
+//!   proxy handle unregistration NEVER execute while holding the state mutex.
 //! - Monotonic `epoch` prevents slow background loads from resurrecting after a newer `OFF`
 //!   toggle, intensity change, or model switch.
-//! - Strict single-model residency: `load_mutex` serializes loads, `active_leases` tracks every
-//!   live worker holding an `Arc<dyn ProsodyDirector>`, and `load_with` waits WITHOUT timeout
-//!   bypass until `active_leases == 0` before invoking `loader`.
 //! - Honest `Unloading` state: `set_config(Off)` and `unload()` only transition to `Off`/`Unloaded`
-//!   once `active_leases == 0 && !loading_active`.
+//!   once the worker has dropped the resident model and returned to idle.
 //! - Separates read-only TTS `CancelToken` from independent classifier `task_cancel: AtomicBool`
 //!   so `OFF`, model switch, or timeout NEVER cancels the active TTS audio stream.
 //! - Never logs raw book text.
@@ -18,6 +17,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use voice_contract::{
@@ -32,9 +32,11 @@ use voice_prosody::{
 };
 use voice_runtime::{LoadedModel, MemoryFootprint, NpuPolicy, ProtectedHandle, ResidencyState};
 
+use crate::source_key::ModelSourceKey;
+
 /// Lightweight metadata-only proxy registered with [`crate::EngineRuntime`] so external callers
 /// can observe prosody residency without obtaining a strong `Arc<QttsProsodyDirector>` that could
-/// outlive `ProsodyManager`'s single-residency `retiring_drops` discipline.
+/// outlive `ProsodyManager`'s single-residency worker ownership.
 struct ProsodyRegistryProxy {
     model_id: String,
     mmap_bytes: u64,
@@ -118,117 +120,71 @@ pub struct ProsodyStatusSnapshot {
     pub timeouts: u64,
 }
 
-/// Canonical identity of a loaded prosody model source (used for safe fast-path deduplication
-/// instead of trusting caller-provided label strings).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProsodySourceKey {
-    Label(String),
-    #[cfg(unix)]
-    Region {
-        dev: u64,
-        ino: u64,
-        offset: u64,
-        len: u64,
-    },
+struct ActiveDirector {
+    director: Arc<dyn ProsodyDirector>,
+    handle: Option<ProsodyHandleGuard>,
 }
 
-impl ProsodySourceKey {
-    pub fn from_source(source: &ModelSource) -> Result<Self, TtsError> {
-        match source {
-            ModelSource::FilePath(path) if path.is_empty() => {
-                Err(TtsError::InvalidArgument("empty prosody model path".into()))
-            }
-            ModelSource::FilePath(path) => {
-                let meta = std::fs::metadata(path).map_err(|e| {
-                    TtsError::InvalidModel(format!("cannot stat prosody model {path}: {e}"))
-                })?;
-                if !meta.is_file() {
-                    return Err(TtsError::InvalidModel(
-                        "prosody model path must be a regular file".into(),
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    Ok(Self::Region {
-                        dev: meta.dev(),
-                        ino: meta.ino(),
-                        offset: 0,
-                        len: meta.len(),
-                    })
-                }
-                #[cfg(not(unix))]
-                {
-                    Ok(Self::Label(path.clone()))
-                }
-            }
-            #[cfg(unix)]
-            ModelSource::MemoryMappedFd { fd, offset, len } => {
-                use std::os::fd::FromRawFd;
-                use std::os::unix::fs::MetadataExt;
-                unsafe extern "C" {
-                    fn dup(fd: i32) -> i32;
-                }
-                let copy = unsafe { dup(*fd) };
-                if copy < 0 {
-                    return Err(TtsError::InvalidArgument("invalid prosody model fd".into()));
-                }
-                // SAFETY: dup succeeded, transferring ownership of a fresh descriptor.
-                let file = unsafe { std::fs::File::from_raw_fd(copy) };
-                let meta = file
-                    .metadata()
-                    .map_err(|e| TtsError::InvalidArgument(e.to_string()))?;
-                if !meta.is_file() {
-                    return Err(TtsError::InvalidModel(
-                        "prosody model fd must reference a regular file".into(),
-                    ));
-                }
-                if *len == 0 || offset.checked_add(*len).is_none_or(|end| end > meta.len()) {
-                    return Err(TtsError::InvalidArgument(
-                        "invalid prosody model fd region".into(),
-                    ));
-                }
-                Ok(Self::Region {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    offset: *offset,
-                    len: *len,
-                })
-            }
-            #[cfg(not(unix))]
-            ModelSource::MemoryMappedFd { .. } => Err(TtsError::InvalidArgument(
-                "unsupported prosody model fd".into(),
-            )),
-        }
+impl Drop for ActiveDirector {
+    fn drop(&mut self) {
+        // Unregister proxy handle first, then drop the underlying director.
+        drop(self.handle.take());
     }
 }
 
-struct PendingJob {
+type JobDoneCell = Arc<(Mutex<Option<Option<ProsodyDecision>>>, Condvar)>;
+
+struct ClassifyTask {
+    raw_text: String,
+    intensity: ProsodyIntensity,
+    stream_cancel: CancelToken,
+    task_cancel: Arc<AtomicBool>,
+    epoch_cancel: Arc<AtomicBool>,
+    done: JobDoneCell,
+}
+
+struct PendingPrefetch {
     stream_id: u64,
     sentence_index: usize,
     epoch: u64,
     task_cancel: Arc<AtomicBool>,
-    done: Arc<(Mutex<Option<Option<ProsodyDecision>>>, Condvar)>,
+    done: JobDoneCell,
 }
 
 struct ProsodySlot {
+    /// Monotonic config/work epoch (bumped on mode, intensity, unload, load, or unexpected exit).
     epoch: u64,
+    /// Lifecycle load epoch (bumped ONLY on mode change, unload, load, or unexpected exit;
+    /// intensity-only changes do NOT abort an in-flight model load).
+    load_epoch: u64,
     mode: ProsodyMode,
     intensity: ProsodyIntensity,
     state: ProsodyState,
-    active_key: Option<ProsodySourceKey>,
+    active_key: Option<ModelSourceKey>,
     active_path: Option<String>,
     active_summary: Option<ProsodyModelSummary>,
-    active_handle: Option<ProsodyHandleGuard>,
     last_error: Option<String>,
-    director: Option<Arc<dyn ProsodyDirector>>,
     epoch_cancel: Arc<AtomicBool>,
-    prefetch: Option<PendingJob>,
-    active_leases: usize,
-    /// Counts taken `Arc<dyn ProsodyDirector>` instances currently being dropped outside `slot`.
-    /// Every load/unload/OFF settlement waits for `retiring_drops == 0` so an old model's `Drop`
-    /// can NEVER overlap with a new model's `mmap` load or let `OFF` settle prematurely.
-    retiring_drops: usize,
+    load_cancel: Arc<AtomicBool>,
+    prefetch: Option<PendingPrefetch>,
+    /// Freshly loaded director handed off to the persistent worker thread.
+    /// Written only while `!director_resident && !worker_busy && !unload_requested`.
+    pending_install: Option<ActiveDirector>,
+    /// Single-slot queued classification request for the persistent worker thread.
+    pending_task: Option<ClassifyTask>,
+    /// Cancellation flag for the task currently executing on the worker thread (if any).
+    active_task_cancel: Option<Arc<AtomicBool>>,
+    /// Monotonic identifier of the currently active worker thread (`None` when stopped).
+    /// Exiting workers only mutate `slot` if `slot.worker_id == Some(my_worker_id)`.
+    worker_id: Option<u64>,
+    /// True from the moment a director is handed to the worker until the worker finishes `Drop`.
+    director_resident: bool,
+    /// True while the worker is executing `direct_sentence` or `Drop` outside the mutex.
+    worker_busy: bool,
+    /// Signals the worker to drop any resident or pending director before accepting new work.
+    unload_requested: bool,
+    /// Signals the worker to terminate after draining any resident or pending director.
+    shutdown: bool,
     loading_active: bool,
     auto_hits: u64,
     rules_hits: u64,
@@ -240,19 +196,25 @@ impl Default for ProsodySlot {
     fn default() -> Self {
         Self {
             epoch: 0,
+            load_epoch: 0,
             mode: ProsodyMode::Off,
             intensity: ProsodyIntensity::Standard,
             state: ProsodyState::Off,
             active_key: None,
             active_path: None,
             active_summary: None,
-            active_handle: None,
             last_error: None,
-            director: None,
             epoch_cancel: Arc::new(AtomicBool::new(false)),
+            load_cancel: Arc::new(AtomicBool::new(false)),
             prefetch: None,
-            active_leases: 0,
-            retiring_drops: 0,
+            pending_install: None,
+            pending_task: None,
+            active_task_cancel: None,
+            worker_id: None,
+            director_resident: false,
+            worker_busy: false,
+            unload_requested: false,
+            shutdown: false,
             loading_active: false,
             auto_hits: 0,
             rules_hits: 0,
@@ -263,12 +225,17 @@ impl Default for ProsodySlot {
 }
 
 impl ProsodySlot {
+    fn is_drained(&self) -> bool {
+        !self.director_resident
+            && !self.worker_busy
+            && !self.unload_requested
+            && self.pending_install.is_none()
+    }
+
     fn settle_idle_state_if_drained(&mut self) {
-        if self.director.is_none()
-            && self.active_leases == 0
-            && self.retiring_drops == 0
+        if self.is_drained()
             && !self.loading_active
-            && self.state == ProsodyState::Unloading
+            && matches!(self.state, ProsodyState::Unloading | ProsodyState::Loading)
         {
             self.state = match self.mode {
                 ProsodyMode::Off => ProsodyState::Off,
@@ -277,26 +244,277 @@ impl ProsodySlot {
             };
         }
     }
+
+    /// Bump the work epoch and cancel cached prefetch / active classification tasks without
+    /// aborting an in-flight model load (used for intensity-only updates).
+    fn bump_epoch_and_cancel_work(&mut self) -> Option<Arc<AtomicBool>> {
+        self.epoch = self.epoch.wrapping_add(1);
+        let new_cancel = Arc::new(AtomicBool::new(false));
+        let prev_cancel = std::mem::replace(&mut self.epoch_cancel, new_cancel);
+        prev_cancel.store(true, Ordering::Release);
+        let old_pf = self.prefetch.take().map(|p| p.task_cancel);
+        if let Some(queued) = self.pending_task.take() {
+            queued.task_cancel.store(true, Ordering::Release);
+            complete_job(&queued.done, None);
+        }
+        if let Some(active_cancel) = self.active_task_cancel.take() {
+            active_cancel.store(true, Ordering::Release);
+        }
+        old_pf
+    }
+
+    /// Bump both work and load epochs, cancelling in-flight tasks AND any active model load.
+    fn bump_load_epoch_and_cancel_all(&mut self) -> (Arc<AtomicBool>, Option<Arc<AtomicBool>>) {
+        let old_pf = self.bump_epoch_and_cancel_work();
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        let new_load_cancel = Arc::new(AtomicBool::new(false));
+        let prev_load_cancel = std::mem::replace(&mut self.load_cancel, Arc::clone(&new_load_cancel));
+        prev_load_cancel.store(true, Ordering::Release);
+        (new_load_cancel, old_pf)
+    }
 }
 
-/// Ensures a taken `Arc<dyn ProsodyDirector>` (and its optional [`ModelHandle`] registered in
-/// [`crate::runtime`]) is unloaded/dropped strictly OUTSIDE `slot` while keeping
-/// `slot.retiring_drops > 0` until the `Drop` finishes, then decrements and wakes all waiters.
-struct RetiringDropGuard {
+fn complete_job(done: &JobDoneCell, res: Option<ProsodyDecision>) {
+    let (lock, cv) = &**done;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(res);
+    cv.notify_all();
+}
+
+/// Deterministic worker teardown:
+/// 1. Drops `active` (director + proxy handle) and any `pending_install` strictly outside `slot` lock.
+/// 2. Mutates `slot` ONLY if `slot.worker_id == Some(worker_id)` so an exiting old worker can never
+///    clobber a newer worker.
+/// 3. Strictly LAST: signals `queued_task` and `pending_done` so callers wake only after teardown
+///    is 100% complete.
+fn teardown_worker_and_notify(
+    slot: &Arc<(Mutex<ProsodySlot>, Condvar)>,
+    worker_id: u64,
+    active: Option<ActiveDirector>,
+    pending_done: Option<JobDoneCell>,
+    unexpected: bool,
+) {
+    // 1. Drop resident director & unregister runtime proxy handle strictly outside `slot` lock.
+    if let Some(a) = active {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(a)));
+    }
+
+    // Drain any un-installed director owned by this worker before marking `director_resident = false`.
+    let pending_dir = {
+        let (lock, _) = &**slot;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.worker_id == Some(worker_id) {
+            s.pending_install.take()
+        } else {
+            None
+        }
+    };
+    if let Some(p) = pending_dir {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(p)));
+    }
+
+    // 2. Clean up `slot` ONLY if this worker is still the registered worker.
+    let (queued_task, old_pf) = {
+        let (lock, cv) = &**slot;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.worker_id != Some(worker_id) {
+            (None, None)
+        } else {
+            s.worker_id = None;
+            s.worker_busy = false;
+            s.active_task_cancel = None;
+            s.director_resident = false;
+            s.unload_requested = false;
+            let queued = s.pending_task.take();
+            let old_pf = if unexpected {
+                s.active_key = None;
+                s.active_path = None;
+                s.active_summary = None;
+                let old_pf = s.bump_epoch_and_cancel_work();
+                if !s.shutdown && !s.loading_active {
+                    if s.mode == ProsodyMode::Off {
+                        s.state = ProsodyState::Off;
+                    } else {
+                        s.state = ProsodyState::Error;
+                        s.last_error = Some("prosody worker exited unexpectedly".into());
+                    }
+                } else {
+                    s.settle_idle_state_if_drained();
+                }
+                old_pf
+            } else {
+                let pf = s.prefetch.take().map(|p| p.task_cancel);
+                s.settle_idle_state_if_drained();
+                pf
+            };
+            cv.notify_all();
+            (queued, old_pf)
+        }
+    };
+
+    if let Some(pf) = old_pf {
+        pf.store(true, Ordering::Release);
+    }
+    if let Some(q) = queued_task {
+        q.task_cancel.store(true, Ordering::Release);
+        complete_job(&q.done, None);
+    }
+
+    // 3. Strictly LAST: wake the in-flight caller only after drop & slot cleanup are finished.
+    if let Some(done) = pending_done {
+        complete_job(&done, None);
+    }
+}
+
+/// Fallback guard keyed by `worker_id` in case anything outside `catch_unwind` ever unwinds.
+struct WorkerExitGuard {
     slot: Arc<(Mutex<ProsodySlot>, Condvar)>,
-    handle: Option<ProsodyHandleGuard>,
-    director: Option<Arc<dyn ProsodyDirector>>,
+    worker_id: u64,
+    active: Option<ActiveDirector>,
+    pending_done: Option<JobDoneCell>,
+    clean_exit: bool,
 }
 
-impl Drop for RetiringDropGuard {
+impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
-        drop(self.handle.take());
-        drop(self.director.take());
-        let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-        s.retiring_drops = s.retiring_drops.saturating_sub(1);
-        s.settle_idle_state_if_drained();
-        if s.retiring_drops == 0 && s.active_leases == 0 {
-            self.slot.1.notify_all();
+        if self.clean_exit {
+            return;
+        }
+        let active = self.active.take();
+        let pending_done = self.pending_done.take();
+        teardown_worker_and_notify(&self.slot, self.worker_id, active, pending_done, true);
+    }
+}
+
+/// Persistent worker loop that exclusively owns the resident [`ActiveDirector`].
+fn prosody_worker_loop(slot: Arc<(Mutex<ProsodySlot>, Condvar)>, worker_id: u64) {
+    let mut exit_guard = WorkerExitGuard {
+        slot: Arc::clone(&slot),
+        worker_id,
+        active: None,
+        pending_done: None,
+        clean_exit: false,
+    };
+
+    loop {
+        enum WorkerAction {
+            DropActive(Vec<ActiveDirector>),
+            Run(ClassifyTask),
+            Exit,
+        }
+
+        let action = {
+            let (lock, cv) = &*slot;
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.unload_requested || s.shutdown {
+                    let mut to_drop = Vec::new();
+                    if let Some(a) = exit_guard.active.take() {
+                        to_drop.push(a);
+                    }
+                    if let Some(p) = s.pending_install.take() {
+                        to_drop.push(p);
+                    }
+                    if !to_drop.is_empty() {
+                        s.worker_busy = true;
+                        break WorkerAction::DropActive(to_drop);
+                    }
+                    s.director_resident = false;
+                    s.unload_requested = false;
+                    s.worker_busy = false;
+                    s.settle_idle_state_if_drained();
+                    cv.notify_all();
+                    if s.shutdown {
+                        break WorkerAction::Exit;
+                    }
+                    continue;
+                }
+
+                if let Some(installed) = s.pending_install.take() {
+                    debug_assert!(exit_guard.active.is_none());
+                    exit_guard.active = Some(installed);
+                }
+
+                if let Some(task) = s.pending_task.take() {
+                    s.active_task_cancel = Some(Arc::clone(&task.task_cancel));
+                    s.worker_busy = true;
+                    break WorkerAction::Run(task);
+                }
+
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        match action {
+            WorkerAction::DropActive(to_drop) => {
+                // Drop strictly outside `slot` mutex so concurrent status/cancel calls never block.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(to_drop)));
+                let (lock, cv) = &*slot;
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.director_resident = false;
+                s.unload_requested = false;
+                s.worker_busy = false;
+                s.settle_idle_state_if_drained();
+                cv.notify_all();
+            }
+            WorkerAction::Run(task) => {
+                exit_guard.pending_done = Some(Arc::clone(&task.done));
+                let run_res = if task.task_cancel.load(Ordering::Acquire)
+                    || task.epoch_cancel.load(Ordering::Acquire)
+                    || task.stream_cancel.is_cancelled()
+                {
+                    Ok(None)
+                } else if let Some(ref cur) = exit_guard.active {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cur.director
+                            .direct_sentence(
+                                &task.raw_text,
+                                task.intensity,
+                                &task.stream_cancel,
+                                &task.task_cancel,
+                            )
+                            .ok()
+                            .flatten()
+                    }))
+                } else {
+                    Ok(None)
+                };
+
+                match run_res {
+                    Ok(res) => {
+                        // 1. Clear busy state & notify slot waiters FIRST.
+                        {
+                            let (lock, cv) = &*slot;
+                            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            s.active_task_cancel = None;
+                            s.worker_busy = false;
+                            if !s.unload_requested && !s.shutdown {
+                                s.settle_idle_state_if_drained();
+                            }
+                            cv.notify_all();
+                        }
+                        // 2. Wake the classify caller AFTER slot reflects idle.
+                        if let Some(done) = exit_guard.pending_done.take() {
+                            complete_job(&done, res);
+                        }
+                    }
+                    Err(_) => {
+                        // Deterministic panic teardown: drop director -> clean slot -> wake caller LAST.
+                        let active = exit_guard.active.take();
+                        let pending_done = exit_guard.pending_done.take();
+                        exit_guard.clean_exit = true;
+                        teardown_worker_and_notify(&slot, worker_id, active, pending_done, true);
+                        break;
+                    }
+                }
+            }
+            WorkerAction::Exit => {
+                let active = exit_guard.active.take();
+                let pending_done = exit_guard.pending_done.take();
+                exit_guard.clean_exit = true;
+                teardown_worker_and_notify(&slot, worker_id, active, pending_done, false);
+                break;
+            }
         }
     }
 }
@@ -305,6 +523,10 @@ pub struct ProsodyManager {
     slot: Arc<(Mutex<ProsodySlot>, Condvar)>,
     /// Serializes model loads so two loaders NEVER map two models simultaneously.
     load_mutex: Mutex<()>,
+    /// Lazily spawned single persistent worker thread exclusively owning the resident director.
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Monotonic ID counter assigned to each spawned worker thread.
+    worker_seq: AtomicU64,
     /// Fast lock-free mirror of `slot.mode` so `ProsodyMode::Off` short-circuits in 1 atomic read.
     mode_fast: AtomicU8,
     rules_director: RulesOnlyDirector,
@@ -317,11 +539,34 @@ impl Default for ProsodyManager {
     }
 }
 
+impl Drop for ProsodyManager {
+    fn drop(&mut self) {
+        let old_pf = {
+            let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, old_pf) = s.bump_load_epoch_and_cancel_all();
+            s.shutdown = true;
+            if s.director_resident || s.pending_install.is_some() || s.worker_busy {
+                s.unload_requested = true;
+            }
+            self.slot.1.notify_all();
+            old_pf
+        };
+        if let Some(pf) = old_pf {
+            pf.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl ProsodyManager {
     pub fn new() -> Self {
         Self {
             slot: Arc::new((Mutex::new(ProsodySlot::default()), Condvar::new())),
             load_mutex: Mutex::new(()),
+            worker: Mutex::new(None),
+            worker_seq: AtomicU64::new(1),
             mode_fast: AtomicU8::new(ProsodyMode::Off as u8),
             rules_director: RulesOnlyDirector::new(),
             stream_seq: AtomicU64::new(1),
@@ -332,14 +577,58 @@ impl ProsodyManager {
         self.stream_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Wait up to `max_wait_ms` for active leases and any in-flight loader to finish draining.
-    /// Does NOT fake state transitions if a slow worker is still running: `state` honestly stays
-    /// `Unloading` until the final lease/loader exits and calls `settle_idle_state_if_drained`.
+    fn ensure_worker_started(&self) -> Result<(), TtsError> {
+        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            let alive = self
+                .slot
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .worker_id
+                .is_some();
+            if alive {
+                return Ok(());
+            }
+            if let Some(dead) = guard.take() {
+                let _ = dead.join();
+            }
+        }
+        let my_worker_id = self.worker_seq.fetch_add(1, Ordering::Relaxed);
+        let slot_arc = Arc::clone(&self.slot);
+        self.slot
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_id = Some(my_worker_id);
+        match std::thread::Builder::new()
+            .name("prosody-sys1".into())
+            .spawn(move || prosody_worker_loop(slot_arc, my_worker_id))
+        {
+            Ok(handle) => {
+                *guard = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                if s.worker_id == Some(my_worker_id) {
+                    s.worker_id = None;
+                }
+                Err(TtsError::Internal(format!(
+                    "failed to spawn prosody worker: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Wait up to `max_wait_ms` for the worker to drop any resident model and finish any in-flight
+    /// loader. Does NOT fake state transitions if a slow worker is still running: `state` honestly
+    /// stays `Unloading` until the worker completes draining.
     fn wait_drained_bounded(&self, max_wait_ms: u64) {
         let (lock, cv) = &*self.slot;
         let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while s.active_leases > 0 || s.retiring_drops > 0 || s.loading_active {
+        while !s.is_drained() || s.loading_active {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -352,27 +641,12 @@ impl ProsodyManager {
         s.settle_idle_state_if_drained();
     }
 
-    fn take_retiring_guard(&self, s: &mut ProsodySlot) -> Option<RetiringDropGuard> {
-        let handle = s.active_handle.take();
-        let director = s.director.take();
-        if director.is_some() || handle.is_some() {
-            s.retiring_drops += 1;
-            Some(RetiringDropGuard {
-                slot: Arc::clone(&self.slot),
-                handle,
-                director,
-            })
-        } else {
-            None
-        }
-    }
-
     /// Update mode and intensity.
     /// - Any mode OR intensity change bumps `epoch` and cancels stale prefetch jobs.
-    /// - Setting `ProsodyMode::Off` or `RulesOnly` drops any loaded model OUTSIDE the lock and
-    ///   keeps state as `Unloading` until all active leases & loaders have truly released the model.
+    /// - Setting `ProsodyMode::Off` or `RulesOnly` instructs the worker to drop any loaded model
+    ///   outside the lock and keeps state as `Unloading` until draining finishes.
     pub fn set_config(&self, mode: ProsodyMode, intensity: ProsodyIntensity) {
-        let (old_director, old_prefetch_cancel, should_wait_drain) = {
+        let (old_prefetch_cancel, should_wait_drain) = {
             let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
             let mode_changed = s.mode != mode;
             let intensity_changed = s.intensity != intensity;
@@ -380,83 +654,74 @@ impl ProsodyManager {
                 return;
             }
             s.intensity = intensity;
-            s.epoch = s.epoch.wrapping_add(1);
-            let prev_cancel =
-                std::mem::replace(&mut s.epoch_cancel, Arc::new(AtomicBool::new(false)));
-            prev_cancel.store(true, Ordering::Release);
-            let old_pf = s.prefetch.take().map(|p| p.task_cancel);
             if !mode_changed {
+                let old_pf = s.bump_epoch_and_cancel_work();
                 self.slot.1.notify_all();
-                (None, old_pf, false)
+                (old_pf, false)
             } else {
+                let (_, old_pf) = s.bump_load_epoch_and_cancel_all();
                 s.mode = mode;
                 self.mode_fast.store(mode as u8, Ordering::Release);
-                let old_dir = if mode == ProsodyMode::Off || mode == ProsodyMode::RulesOnly {
+                if mode == ProsodyMode::Off || mode == ProsodyMode::RulesOnly {
                     s.active_key = None;
                     s.active_path = None;
                     s.active_summary = None;
                     s.last_error = None;
-                    let taken = self.take_retiring_guard(&mut s);
-                    if taken.is_some()
-                        || s.active_leases > 0
-                        || s.retiring_drops > 0
-                        || s.loading_active
-                    {
+                    let needs_unload = s.director_resident
+                        || s.pending_install.is_some()
+                        || s.worker_busy
+                        || s.unload_requested;
+                    if needs_unload {
+                        s.unload_requested = true;
+                        s.state = ProsodyState::Unloading;
+                    } else if s.loading_active {
                         s.state = ProsodyState::Unloading;
                     } else if mode == ProsodyMode::Off {
                         s.state = ProsodyState::Off;
                     } else {
                         s.state = ProsodyState::Ready;
                     }
-                    taken
+                    self.slot.1.notify_all();
+                    (old_pf, true)
                 } else {
                     // AutoModel
-                    if s.director.is_some() {
+                    if s.director_resident && !s.unload_requested {
                         s.state = ProsodyState::Ready;
-                    } else if s.active_leases > 0 || s.retiring_drops > 0 || s.loading_active {
+                    } else if !s.is_drained() || s.loading_active {
                         s.state = ProsodyState::Unloading;
                     } else {
                         s.state = ProsodyState::Unloaded;
                     }
-                    None
-                };
-                self.slot.1.notify_all();
-                (
-                    old_dir,
-                    old_pf,
-                    mode == ProsodyMode::Off || mode == ProsodyMode::RulesOnly,
-                )
+                    self.slot.1.notify_all();
+                    (old_pf, false)
+                }
             }
         };
         if let Some(pf) = old_prefetch_cancel {
             pf.store(true, Ordering::Release);
         }
-        // Drop director (munmap + pool join) strictly OUTSIDE lock!
-        drop(old_director);
         if should_wait_drain {
             self.wait_drained_bounded(500);
         }
     }
 
-    /// Explicitly unload any resident model and wait for all active leases to drain.
+    /// Explicitly unload any resident model and wait for the worker to cancel & drain.
     pub fn unload(&self) {
-        let (old_dir, old_pf) = {
+        let old_pf = {
             let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-            s.epoch = s.epoch.wrapping_add(1);
-            let prev_cancel =
-                std::mem::replace(&mut s.epoch_cancel, Arc::new(AtomicBool::new(false)));
-            prev_cancel.store(true, Ordering::Release);
-            let old_pf = s.prefetch.take().map(|p| p.task_cancel);
-            let old_dir = self.take_retiring_guard(&mut s);
+            let (_, old_pf) = s.bump_load_epoch_and_cancel_all();
             s.active_key = None;
             s.active_path = None;
             s.active_summary = None;
             s.last_error = None;
-            if old_dir.is_some()
-                || s.active_leases > 0
-                || s.retiring_drops > 0
-                || s.loading_active
-            {
+            let needs_unload = s.director_resident
+                || s.pending_install.is_some()
+                || s.worker_busy
+                || s.unload_requested;
+            if needs_unload || s.loading_active {
+                if needs_unload {
+                    s.unload_requested = true;
+                }
                 s.state = ProsodyState::Unloading;
             } else {
                 s.state = match s.mode {
@@ -466,12 +731,11 @@ impl ProsodyManager {
                 };
             }
             self.slot.1.notify_all();
-            (old_dir, old_pf)
+            old_pf
         };
         if let Some(pf) = old_pf {
             pf.store(true, Ordering::Release);
         }
-        drop(old_dir);
         self.wait_drained_bounded(500);
     }
 
@@ -481,8 +745,9 @@ impl ProsodyManager {
     /// 1. Refuses to load when `mode != ProsodyMode::AutoModel`.
     /// 2. Immediately bumps `epoch` and cancels any prior in-flight load/worker before waiting on
     ///    `load_mutex` so rapid `A -> B -> C` switches abort `A` and `B` promptly.
-    /// 3. Holds `load_mutex`, drops any previous director outside `slot`, and waits WITHOUT
-    ///    timeout bypass until `active_leases == 0` so TWO models NEVER coexist in RAM.
+    /// 3. Holds `load_mutex`, requests unload on the persistent worker, and waits WITHOUT timeout
+    ///    bypass until the old director has been completely dropped by the worker so TWO models
+    ///    NEVER coexist in RAM.
     /// 4. Drops the loaded director outside `slot` if superseded by a newer epoch before commit.
     pub fn load_with<F>(
         &self,
@@ -492,13 +757,13 @@ impl ProsodyManager {
     where
         F: FnOnce(&AtomicBool) -> Result<Arc<dyn ProsodyDirector>, TtsError>,
     {
-        let key = path_label.clone().map(ProsodySourceKey::Label);
+        let key = path_label.clone().map(ModelSourceKey::Path);
         self.load_with_key(key, path_label, loader)
     }
 
-    pub fn load_with_key<F>(
+    pub(crate) fn load_with_key<F>(
         &self,
-        source_key: Option<ProsodySourceKey>,
+        source_key: Option<ModelSourceKey>,
         path_label: Option<String>,
         loader: F,
     ) -> Result<ProsodyModelSummary, TtsError>
@@ -512,7 +777,7 @@ impl ProsodyManager {
 
     fn load_with_key_and_handle<F>(
         &self,
-        source_key: Option<ProsodySourceKey>,
+        source_key: Option<ModelSourceKey>,
         path_label: Option<String>,
         loader: F,
     ) -> Result<ProsodyModelSummary, TtsError>
@@ -523,7 +788,7 @@ impl ProsodyManager {
     {
         // Phase 1: Validate mode, fast-path identity check, and cancel any in-flight loader/worker
         // BEFORE waiting on `load_mutex` so a newer switch interrupts an older slow load right away.
-        let (my_epoch, load_cancel, old_dir, old_pf) = {
+        let (my_load_epoch, load_cancel, old_pf) = {
             let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
             if s.mode != ProsodyMode::AutoModel {
                 return Err(TtsError::InvalidArgument(
@@ -532,7 +797,8 @@ impl ProsodyManager {
             }
             if source_key.is_some()
                 && s.active_key == source_key
-                && s.director.is_some()
+                && s.director_resident
+                && !s.unload_requested
                 && s.state == ProsodyState::Ready
                 && !s.loading_active
             {
@@ -540,55 +806,50 @@ impl ProsodyManager {
                     return Ok(sum);
                 }
             }
-            s.epoch = s.epoch.wrapping_add(1);
-            let my_epoch = s.epoch;
-            let new_cancel = Arc::new(AtomicBool::new(false));
-            let prev_cancel = std::mem::replace(&mut s.epoch_cancel, Arc::clone(&new_cancel));
-            prev_cancel.store(true, Ordering::Release);
-            let old_pf = s.prefetch.take().map(|p| p.task_cancel);
-            let old_dir = self.take_retiring_guard(&mut s);
+            let (new_load_cancel, old_pf) = s.bump_load_epoch_and_cancel_all();
+            let my_load_epoch = s.load_epoch;
             s.active_key = None;
             s.active_path = None;
             s.active_summary = None;
             s.last_error = None;
-            s.state = if old_dir.is_some()
-                || s.active_leases > 0
-                || s.retiring_drops > 0
-                || s.loading_active
-            {
-                ProsodyState::Unloading
+            let needs_unload = s.director_resident
+                || s.pending_install.is_some()
+                || s.worker_busy
+                || s.unload_requested;
+            if needs_unload {
+                s.unload_requested = true;
+                s.state = ProsodyState::Unloading;
+            } else if s.loading_active {
+                s.state = ProsodyState::Unloading;
             } else {
-                ProsodyState::Loading
-            };
+                s.state = ProsodyState::Loading;
+            }
             self.slot.1.notify_all();
-            (my_epoch, new_cancel, old_dir, old_pf)
+            (my_load_epoch, new_load_cancel, old_pf)
         };
 
         if let Some(pf) = old_pf {
             pf.store(true, Ordering::Release);
         }
-        drop(old_dir);
 
         // Phase 2: Acquire serialized load lock so only ONE loader runs at any time.
         let _load_guard = self.load_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Phase 3: Wait WITHOUT timeout bypass until ALL active classifier workers AND any
-        // in-flight retiring director drops have finished (guaranteed zero dual-residency).
+        // Phase 3: Wait WITHOUT timeout bypass until the persistent worker has finished any active
+        // inference and dropped any previous director (guaranteed zero dual-residency).
         {
             let (lock, cv) = &*self.slot;
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while s.active_leases > 0 || s.retiring_drops > 0 {
-                if s.epoch != my_epoch || s.mode != ProsodyMode::AutoModel {
+            while !s.is_drained() {
+                if s.load_epoch != my_load_epoch || s.mode != ProsodyMode::AutoModel {
                     return Err(TtsError::Cancelled);
                 }
                 s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
             }
-            if s.epoch != my_epoch || s.mode != ProsodyMode::AutoModel {
+            if s.load_epoch != my_load_epoch || s.mode != ProsodyMode::AutoModel {
                 s.settle_idle_state_if_drained();
                 return Err(TtsError::Cancelled);
             }
-            // Drop any director that could have been present (defensive)
-            debug_assert!(s.director.is_none());
             s.loading_active = true;
             s.state = ProsodyState::Loading;
         }
@@ -610,32 +871,50 @@ impl ProsodyManager {
         };
 
         // Phase 4: Execute heavy disk/mmap/KV-build strictly OUTSIDE `slot` mutex.
-        let loaded = loader(&load_cancel);
+        let loaded = loader(&load_cancel).and_then(|(new_dir, new_handle)| {
+            if load_cancel.load(Ordering::Acquire) {
+                drop(new_handle);
+                drop(new_dir);
+                return Err(TtsError::Cancelled);
+            }
+            match self.ensure_worker_started() {
+                Ok(()) => Ok((new_dir, new_handle)),
+                Err(err) => {
+                    drop(new_handle);
+                    drop(new_dir);
+                    Err(err)
+                }
+            }
+        });
 
         match loaded {
             Ok((new_dir, new_handle)) => {
                 let summary = new_dir.summary().clone();
-                let mut discard: Option<Arc<dyn ProsodyDirector>> = None;
-                let mut discard_handle: Option<ProsodyHandleGuard> = None;
+                let mut discard: Option<ActiveDirector> = None;
                 let commit_ok = {
                     let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if s.epoch != my_epoch || s.mode != ProsodyMode::AutoModel {
-                        discard = Some(new_dir);
-                        discard_handle = new_handle;
+                    if s.load_epoch != my_load_epoch || s.mode != ProsodyMode::AutoModel {
+                        discard = Some(ActiveDirector {
+                            director: new_dir,
+                            handle: new_handle,
+                        });
                         false
                     } else {
-                        s.director = Some(new_dir);
-                        s.active_handle = new_handle;
+                        s.pending_install = Some(ActiveDirector {
+                            director: new_dir,
+                            handle: new_handle,
+                        });
+                        s.director_resident = true;
                         s.active_key = source_key;
                         s.active_path = path_label;
                         s.active_summary = Some(summary.clone());
                         s.last_error = None;
                         s.state = ProsodyState::Ready;
+                        self.slot.1.notify_all();
                         true
                     }
                 };
-                // Unload proxy handle and drop stale director strictly OUTSIDE lock if superseded
-                drop(discard_handle);
+                // Drop stale director strictly OUTSIDE lock if superseded.
                 drop(discard);
                 if commit_ok {
                     Ok(summary)
@@ -645,7 +924,7 @@ impl ProsodyManager {
             }
             Err(err) => {
                 let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                if s.epoch == my_epoch {
+                if s.load_epoch == my_load_epoch {
                     if matches!(err, TtsError::Cancelled) {
                         s.state = match s.mode {
                             ProsodyMode::Off => ProsodyState::Off,
@@ -668,7 +947,7 @@ impl ProsodyManager {
         path_label: Option<String>,
         device: DeviceProfile,
     ) -> Result<ProsodyModelSummary, TtsError> {
-        let key = ProsodySourceKey::from_source(&source)?;
+        let key = ModelSourceKey::from_regular_file_source(&source)?;
         self.load_with_key_and_handle(Some(key), path_label, move |cancel| {
             let dir = Arc::new(QttsProsodyDirector::open(&source, &device, cancel)?);
             let summary = dir.summary();
@@ -720,81 +999,8 @@ impl ProsodyManager {
         }
     }
 
-    /// Spawn a background classifier worker. Caller MUST have already incremented
-    /// `slot.active_leases` under `slot.0` before cloning `director`, and passes ownership of
-    /// that lease directly into this function so the TTS thread NEVER holds an `Arc`.
-    fn spawn_classify_job_with_lease(
-        &self,
-        director: Arc<dyn ProsodyDirector>,
-        raw_text: String,
-        intensity: ProsodyIntensity,
-        stream_cancel: CancelToken,
-        task_cancel: Arc<AtomicBool>,
-        epoch_cancel: Arc<AtomicBool>,
-    ) -> Arc<(Mutex<Option<Option<ProsodyDecision>>>, Condvar)> {
-        let done = Arc::new((Mutex::new(None), Condvar::new()));
-        let done_bg = Arc::clone(&done);
-        let slot_arc = Arc::clone(&self.slot);
-
-        struct LeaseGuard {
-            slot: Arc<(Mutex<ProsodySlot>, Condvar)>,
-            director: Option<Arc<dyn ProsodyDirector>>,
-        }
-        impl Drop for LeaseGuard {
-            fn drop(&mut self) {
-                // Drop director (munmap/pool join if last ref) strictly BEFORE acquiring slot lock
-                // and decrementing `active_leases`, so `active_leases == 0` guarantees the model
-                // has already been completely released!
-                drop(self.director.take());
-                let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-                s.active_leases = s.active_leases.saturating_sub(1);
-                s.settle_idle_state_if_drained();
-                if s.active_leases == 0 {
-                    self.slot.1.notify_all();
-                }
-            }
-        }
-
-        let lease_guard = LeaseGuard {
-            slot: slot_arc,
-            director: Some(director),
-        };
-
-        let spawned = std::thread::Builder::new()
-            .name("prosody-sys1".into())
-            .spawn(move || {
-                let guard = lease_guard;
-                let res = if task_cancel.load(Ordering::Acquire)
-                    || epoch_cancel.load(Ordering::Acquire)
-                {
-                    None
-                } else if let Some(dir) = guard.director.as_ref() {
-                    dir.direct_sentence(&raw_text, intensity, &stream_cancel, &task_cancel)
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                };
-                // Drop lease_guard (drops director outside lock + decrements active_leases) BEFORE
-                // signalling waiter so any subsequent unload/switch sees zero leases immediately.
-                drop(guard);
-                let (lock, cv) = &*done_bg;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *g = Some(res);
-                cv.notify_all();
-            });
-        if spawned.is_err() {
-            // Ensure waiter wakes immediately with None (LeaseGuard was dropped inside spawn err).
-            let (lock, cv) = &*done;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some(None);
-            cv.notify_all();
-        }
-        done
-    }
-
     fn wait_for_job(
-        done: &Arc<(Mutex<Option<Option<ProsodyDecision>>>, Condvar)>,
+        done: &JobDoneCell,
         stream_cancel: &CancelToken,
         task_cancel: &AtomicBool,
         epoch_cancel: &AtomicBool,
@@ -821,7 +1027,7 @@ impl ProsodyManager {
                 }
                 return (res, false);
             }
-            // Wake every <= 15ms to observe external CancelToken / epoch_cancel promptly
+            // Wake every <= 15ms to observe external CancelToken / epoch_cancel promptly.
             let step = (deadline - now).min(Duration::from_millis(15));
             let (g, _) = cv
                 .wait_timeout(guard, step)
@@ -856,16 +1062,11 @@ impl ProsodyResolver for ServiceProsodyResolver {
                 intensity: ProsodyIntensity,
                 cancel_pf: Option<Arc<AtomicBool>>,
             },
-            WaitPrefetch {
+            WaitJob {
                 epoch: u64,
                 epoch_cancel: Arc<AtomicBool>,
-                job: PendingJob,
-            },
-            SpawnModel {
-                epoch: u64,
-                intensity: ProsodyIntensity,
-                epoch_cancel: Arc<AtomicBool>,
-                director: Arc<dyn ProsodyDirector>,
+                task_cancel: Arc<AtomicBool>,
+                done: JobDoneCell,
             },
             NoModel,
         }
@@ -898,25 +1099,38 @@ impl ProsodyResolver for ServiceProsodyResolver {
                     None
                 };
                 if let Some(job) = matched {
-                    ResolveAction::WaitPrefetch {
+                    ResolveAction::WaitJob {
                         epoch: s.epoch,
                         epoch_cancel: Arc::clone(&s.epoch_cancel),
-                        job,
+                        task_cancel: job.task_cancel,
+                        done: job.done,
                     }
-                } else if s.active_leases >= 1 {
-                    // Single-task admission control: do not stack concurrent classifier threads.
+                } else if !s.director_resident
+                    || s.unload_requested
+                    || s.worker_busy
+                    || s.pending_task.is_some()
+                {
+                    // Single-task admission control: do not stack concurrent classifier jobs.
                     ResolveAction::NoModel
-                } else if let Some(dir) = s.director.clone() {
-                    // Acquire lease atomically under the same lock before returning director!
-                    s.active_leases += 1;
-                    ResolveAction::SpawnModel {
-                        epoch: s.epoch,
-                        intensity: s.intensity,
-                        epoch_cancel: Arc::clone(&s.epoch_cancel),
-                        director: dir,
-                    }
                 } else {
-                    ResolveAction::NoModel
+                    let task_cancel = Arc::new(AtomicBool::new(false));
+                    let epoch_cancel = Arc::clone(&s.epoch_cancel);
+                    let done = Arc::new((Mutex::new(None), Condvar::new()));
+                    s.pending_task = Some(ClassifyTask {
+                        raw_text: req.raw_text.to_owned(),
+                        intensity: s.intensity,
+                        stream_cancel: req.cancel.clone(),
+                        task_cancel: Arc::clone(&task_cancel),
+                        epoch_cancel: Arc::clone(&epoch_cancel),
+                        done: Arc::clone(&done),
+                    });
+                    self.mgr.slot.1.notify_all();
+                    ResolveAction::WaitJob {
+                        epoch: s.epoch,
+                        epoch_cancel,
+                        task_cancel,
+                        done,
+                    }
                 }
             }
         };
@@ -949,40 +1163,12 @@ impl ProsodyResolver for ServiceProsodyResolver {
                     .record_outcome(final_res.as_ref().map(|d| d.source), false);
                 final_res
             }
-            ResolveAction::WaitPrefetch {
+            ResolveAction::WaitJob {
                 epoch,
                 epoch_cancel,
-                job,
+                task_cancel,
+                done,
             } => {
-                let (res, timed_out) = ProsodyManager::wait_for_job(
-                    &job.done,
-                    req.cancel,
-                    &job.task_cancel,
-                    &epoch_cancel,
-                    req.timeout_ms,
-                );
-                let epoch_ok =
-                    self.mgr.slot.0.lock().unwrap_or_else(|e| e.into_inner()).epoch == epoch;
-                let final_res = if epoch_ok { res } else { None };
-                self.mgr
-                    .record_outcome(final_res.as_ref().map(|d| d.source), timed_out);
-                final_res
-            }
-            ResolveAction::SpawnModel {
-                epoch,
-                intensity,
-                epoch_cancel,
-                director,
-            } => {
-                let task_cancel = Arc::new(AtomicBool::new(false));
-                let done = self.mgr.spawn_classify_job_with_lease(
-                    director,
-                    req.raw_text.to_owned(),
-                    intensity,
-                    req.cancel.clone(),
-                    Arc::clone(&task_cancel),
-                    Arc::clone(&epoch_cancel),
-                );
                 let (res, timed_out) = ProsodyManager::wait_for_job(
                     &done,
                     req.cancel,
@@ -1007,43 +1193,40 @@ impl ProsodyResolver for ServiceProsodyResolver {
         {
             return;
         }
-        let (epoch, intensity, director, epoch_cancel, old_pf) = {
+        let old_pf = {
             let mut s = self.mgr.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-            if s.mode != ProsodyMode::AutoModel || s.active_leases >= 1 {
+            if s.mode != ProsodyMode::AutoModel
+                || !s.director_resident
+                || s.unload_requested
+                || s.worker_busy
+                || s.pending_task.is_some()
+            {
                 return;
             }
-            let Some(dir) = s.director.clone() else {
-                return;
-            };
-            s.active_leases += 1;
             let old = s.prefetch.take().map(|p| p.task_cancel);
-            (s.epoch, s.intensity, dir, Arc::clone(&s.epoch_cancel), old)
-        };
-        if let Some(old_c) = old_pf {
-            old_c.store(true, Ordering::Release);
-        }
-
-        let task_cancel = Arc::new(AtomicBool::new(false));
-        let done = self.mgr.spawn_classify_job_with_lease(
-            director,
-            req.raw_text.to_owned(),
-            intensity,
-            req.cancel.clone(),
-            Arc::clone(&task_cancel),
-            Arc::clone(&epoch_cancel),
-        );
-
-        let mut s = self.mgr.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-        if s.epoch == epoch && s.mode == ProsodyMode::AutoModel {
-            s.prefetch = Some(PendingJob {
+            let task_cancel = Arc::new(AtomicBool::new(false));
+            let epoch_cancel = Arc::clone(&s.epoch_cancel);
+            let done = Arc::new((Mutex::new(None), Condvar::new()));
+            s.pending_task = Some(ClassifyTask {
+                raw_text: req.raw_text.to_owned(),
+                intensity: s.intensity,
+                stream_cancel: req.cancel.clone(),
+                task_cancel: Arc::clone(&task_cancel),
+                epoch_cancel,
+                done: Arc::clone(&done),
+            });
+            s.prefetch = Some(PendingPrefetch {
                 stream_id: req.stream_id,
                 sentence_index: req.sentence_index,
-                epoch,
+                epoch: s.epoch,
                 task_cancel,
                 done,
             });
-        } else {
-            task_cancel.store(true, Ordering::Release);
+            self.mgr.slot.1.notify_all();
+            old
+        };
+        if let Some(old_c) = old_pf {
+            old_c.store(true, Ordering::Release);
         }
     }
 }
@@ -1145,12 +1328,16 @@ mod tests {
     fn refuses_load_when_mode_is_off_or_rules_only() {
         let mgr = ProsodyManager::new();
         assert!(mgr
-            .load_with(Some("a.qtts".into()), |_| unreachable!("loader must not run in Off"))
+            .load_with(Some("a.qtts".into()), |_| {
+                unreachable!("loader must not run in Off")
+            })
             .is_err());
 
         mgr.set_config(ProsodyMode::RulesOnly, ProsodyIntensity::Standard);
         assert!(mgr
-            .load_with(Some("a.qtts".into()), |_| unreachable!("loader must not run in RulesOnly"))
+            .load_with(Some("a.qtts".into()), |_| {
+                unreachable!("loader must not run in RulesOnly")
+            })
             .is_err());
     }
 
@@ -1217,7 +1404,7 @@ mod tests {
         })
         .unwrap();
 
-        // Start a prefetch job on A that holds a lease until `release_worker` flips true (>300ms)
+        // Start a prefetch job on A that holds the worker until `release_worker` flips true (>300ms)
         let resolver = ServiceProsodyResolver::new(mgr);
         let stream_cancel = CancelToken::new();
         let pf_req = ProsodyRequest {
@@ -1255,7 +1442,7 @@ mod tests {
             })
         });
 
-        // Wait 320ms (> old 250ms timeout) and verify B has STILL NOT started while A is leased!
+        // Wait 320ms (> old 250ms timeout) and verify B has STILL NOT started while A is busy!
         std::thread::sleep(Duration::from_millis(320));
         assert!(
             !loader_b_started.load(Ordering::SeqCst),
@@ -1413,7 +1600,7 @@ mod tests {
         let drop_release = Arc::new(Barrier::new(2));
         let drop_finished = Arc::new(AtomicBool::new(false));
 
-        // Load A so slot is Ready with 0 active inference leases
+        // Load A so slot is Ready with 0 active inference jobs.
         mgr.load_with(Some("a.qtts".into()), {
             let de = Arc::clone(&drop_entered);
             let dr = Arc::clone(&drop_release);
@@ -1429,7 +1616,7 @@ mod tests {
         })
         .unwrap();
 
-        // Thread 1 starts switching A -> B: takes A from slot and blocks inside A::drop BEFORE load_mutex
+        // Thread 1 starts switching A -> B: worker drops A and blocks inside A::drop.
         let mgr_b = Arc::clone(&mgr);
         let t_b = std::thread::spawn(move || {
             let _ = mgr_b.load_with(Some("b.qtts".into()), |_| {
@@ -1444,7 +1631,7 @@ mod tests {
             });
         });
 
-        // Wait until A is definitely blocked mid-Drop
+        // Wait until A is definitely blocked mid-Drop.
         drop_entered.wait();
 
         // Thread 2 concurrently attempts to load C: MUST NOT start loader C while A is still dropping!
@@ -1476,7 +1663,7 @@ mod tests {
             "loader C must wait for retiring A drop barrier"
         );
 
-        // Thread 3 calls OFF while A is still mid-Drop: state MUST remain Unloading (NOT Off!)
+        // Thread 3 calls OFF while A is still mid-Drop: state MUST remain Unloading (NOT Off!).
         let mgr_off = Arc::clone(&mgr);
         let t_off = std::thread::spawn(move || {
             mgr_off.set_config(ProsodyMode::Off, ProsodyIntensity::Standard);
@@ -1488,7 +1675,7 @@ mod tests {
             "OFF must stay Unloading until retiring A finishes Drop"
         );
 
-        // Release A::drop -> all threads complete cleanly and final state settles to Off
+        // Release A::drop -> all threads complete cleanly and final state settles to Off.
         drop_release.wait();
         t_b.join().unwrap();
         t_c.join().unwrap();
@@ -1509,7 +1696,7 @@ mod tests {
 
         let mut ha_cell = None;
         mgr.load_with_key_and_handle(
-            Some(ProsodySourceKey::Label("p4_a".into())),
+            Some(ModelSourceKey::Path("p4_a".into())),
             Some("p4_a".into()),
             |_| {
                 let tok = crate::runtime()
@@ -1542,8 +1729,6 @@ mod tests {
         )
         .unwrap();
         let ha = ha_cell.unwrap();
-        // External callers only see the lightweight proxy (never QttsProsodyDirector) and
-        // cannot unload the protected proxy handle behind ProsodyManager's back.
         assert!(crate::runtime().get_model(ha).is_ok());
         assert!(crate::runtime()
             .get_typed::<QttsProsodyDirector>(ha)
@@ -1556,7 +1741,7 @@ mod tests {
         // Hot-swap to B must unload A's proxy handle from EngineRuntime.
         let mut hb_cell = None;
         mgr.load_with_key_and_handle(
-            Some(ProsodySourceKey::Label("p4_b".into())),
+            Some(ModelSourceKey::Path("p4_b".into())),
             Some("p4_b".into()),
             |_| {
                 let tok = crate::runtime()
@@ -1593,7 +1778,7 @@ mod tests {
         assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
         assert!(crate::runtime().get_model(hb).is_ok());
 
-        // Dropping the local ProsodyManager directly must automatically unregister B's proxy handle.
+        // Dropping the local ProsodyManager directly must join the worker and unregister B's proxy handle.
         drop(mgr);
         assert!(crate::runtime().get_model(hb).is_err());
         assert_eq!(dropped_b.load(Ordering::SeqCst), 1);
@@ -1677,5 +1862,412 @@ mod tests {
         release.wait();
         park_thread.join().unwrap().unwrap();
         crate::runtime().unload(ex_handle).unwrap();
+    }
+
+    #[test]
+    fn single_worker_thread_reused_across_classifications_and_unload_cancels_inflight() {
+        struct RecordingDirector {
+            summary: ProsodyModelSummary,
+            thread_ids: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+            dropped: Arc<AtomicUsize>,
+            entered: Option<Arc<Barrier>>,
+            saw_cancel: Arc<AtomicBool>,
+            block_until_cancel: bool,
+        }
+        impl Drop for RecordingDirector {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl ProsodyDirector for RecordingDirector {
+            fn summary(&self) -> &ProsodyModelSummary {
+                &self.summary
+            }
+            fn direct_sentence(
+                &self,
+                _raw: &str,
+                _intensity: ProsodyIntensity,
+                stream_cancel: &CancelToken,
+                task_cancel: &AtomicBool,
+            ) -> Result<Option<ProsodyDecision>, TtsError> {
+                assert_eq!(std::thread::current().name(), Some("prosody-sys1"));
+                self.thread_ids
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+                if let Some(ref b) = self.entered {
+                    b.wait();
+                }
+                if self.block_until_cancel {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if task_cancel.load(Ordering::Acquire) || stream_cancel.is_cancelled() {
+                            self.saw_cancel.store(true, Ordering::Release);
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(ProsodyDecision {
+                    control_prompt: Some("沉稳".into()),
+                    pause_after_ms: 200,
+                    gain_db: 0.0,
+                    source: ProsodyDecisionSource::AutoModel,
+                }))
+            }
+        }
+
+        let mgr: &'static ProsodyManager = Box::leak(Box::new(ProsodyManager::new()));
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+        let thread_ids = Arc::new(Mutex::new(Vec::new()));
+        let dropped_a = Arc::new(AtomicUsize::new(0));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+
+        mgr.load_with(Some("reuse_a.qtts".into()), {
+            let tids = Arc::clone(&thread_ids);
+            let dropped = Arc::clone(&dropped_a);
+            let sc = Arc::clone(&saw_cancel);
+            move |_| {
+                Ok(Arc::new(RecordingDirector {
+                    summary: fake_summary("reuse_A"),
+                    thread_ids: tids,
+                    dropped,
+                    entered: None,
+                    saw_cancel: sc,
+                    block_until_cancel: false,
+                }))
+            }
+        })
+        .unwrap();
+
+        let resolver = ServiceProsodyResolver::new(mgr);
+        let stream_cancel = CancelToken::new();
+        for idx in 0..4 {
+            let req = ProsodyRequest {
+                raw_text: "句子",
+                spoken_text: "句子",
+                stream_id: 1,
+                sentence_index: idx,
+                thermal: ThermalLevel::None,
+                cancel: &stream_cancel,
+                timeout_ms: 500,
+            };
+            let decision = resolver.resolve(&req).expect("expected AutoModel decision");
+            assert_eq!(decision.source, ProsodyDecisionSource::AutoModel);
+        }
+        {
+            let tids = thread_ids.lock().unwrap();
+            assert_eq!(tids.len(), 4);
+            assert!(
+                tids.iter().all(|&id| id == tids[0]),
+                "all sequential classifications must reuse the single worker thread: {tids:?}"
+            );
+        }
+
+        // Now load a second director that blocks until cancelled and unload mid-flight.
+        let entered = Arc::new(Barrier::new(2));
+        let dropped_b = Arc::new(AtomicUsize::new(0));
+        let saw_cancel_b = Arc::new(AtomicBool::new(false));
+        mgr.load_with(Some("reuse_b.qtts".into()), {
+            let tids = Arc::clone(&thread_ids);
+            let dropped = Arc::clone(&dropped_b);
+            let entered = Arc::clone(&entered);
+            let sc = Arc::clone(&saw_cancel_b);
+            move |_| {
+                Ok(Arc::new(RecordingDirector {
+                    summary: fake_summary("reuse_B"),
+                    thread_ids: tids,
+                    dropped,
+                    entered: Some(entered),
+                    saw_cancel: sc,
+                    block_until_cancel: true,
+                }))
+            }
+        })
+        .unwrap();
+        assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
+
+        let pf_req = ProsodyRequest {
+            raw_text: "阻塞句",
+            spoken_text: "阻塞句",
+            stream_id: 2,
+            sentence_index: 0,
+            thermal: ThermalLevel::None,
+            cancel: &stream_cancel,
+            timeout_ms: 500,
+        };
+        resolver.prefetch(&pf_req);
+        entered.wait();
+
+        let t0 = Instant::now();
+        mgr.unload();
+        assert!(t0.elapsed() < Duration::from_millis(500), "unload must cancel in-flight job promptly");
+        assert!(!stream_cancel.is_cancelled(), "unload must never cancel the TTS stream token");
+        assert!(saw_cancel_b.load(Ordering::Acquire), "in-flight job must observe cancellation");
+        assert_eq!(dropped_b.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.status().state, ProsodyState::Unloaded);
+
+        let tids = thread_ids.lock().unwrap();
+        assert_eq!(tids.len(), 5);
+        assert!(
+            tids.iter().all(|&id| id == tids[0]),
+            "worker thread must stay identical across hot-swap: {tids:?}"
+        );
+    }
+
+    #[test]
+    fn worker_panic_wakes_caller_promptly_and_recovers_on_unload_and_reload() {
+        struct PanickingDirector {
+            summary: ProsodyModelSummary,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for PanickingDirector {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl ProsodyDirector for PanickingDirector {
+            fn summary(&self) -> &ProsodyModelSummary {
+                &self.summary
+            }
+            fn direct_sentence(
+                &self,
+                _raw: &str,
+                _intensity: ProsodyIntensity,
+                _stream_cancel: &CancelToken,
+                _task_cancel: &AtomicBool,
+            ) -> Result<Option<ProsodyDecision>, TtsError> {
+                panic!("simulated director panic");
+            }
+        }
+
+        let mgr: &'static ProsodyManager = Box::leak(Box::new(ProsodyManager::new()));
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+        let dropped_panic = Arc::new(AtomicUsize::new(0));
+        mgr.load_with(Some("panic.qtts".into()), {
+            let dropped = Arc::clone(&dropped_panic);
+            move |_| {
+                Ok(Arc::new(PanickingDirector {
+                    summary: fake_summary("panic_model"),
+                    dropped,
+                }))
+            }
+        })
+        .unwrap();
+
+        let resolver = ServiceProsodyResolver::new(mgr);
+        let stream_cancel = CancelToken::new();
+        let req = ProsodyRequest {
+            raw_text: "触发崩溃",
+            spoken_text: "触发崩溃",
+            stream_id: 1,
+            sentence_index: 0,
+            thermal: ThermalLevel::None,
+            cancel: &stream_cancel,
+            timeout_ms: 5_000,
+        };
+        let t0 = Instant::now();
+        assert!(resolver.resolve(&req).is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "panicking worker must wake caller immediately instead of timing out"
+        );
+        // Director drop and slot cleanup are guaranteed complete BEFORE caller wakes.
+        assert_eq!(dropped_panic.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.status().state, ProsodyState::Error);
+        assert!(mgr.status().model.is_none());
+        assert!(mgr.status().last_error.is_some());
+
+        // Subsequent unload must return cleanly without hanging.
+        mgr.unload();
+        assert_eq!(mgr.status().state, ProsodyState::Unloaded);
+
+        // Subsequent load spawns a fresh worker thread and serves classifications cleanly.
+        let dropped_ok = Arc::new(AtomicUsize::new(0));
+        mgr.load_with(Some("recovered.qtts".into()), {
+            let dropped = Arc::clone(&dropped_ok);
+            move |_| {
+                Ok(Arc::new(FakeDirector {
+                    summary: fake_summary("recovered"),
+                    delay_ms: 1,
+                    control: Some("平稳".into()),
+                    dropped,
+                    entered: None,
+                    release: None,
+                }))
+            }
+        })
+        .unwrap();
+        let recovered = resolver
+            .resolve(&ProsodyRequest {
+                raw_text: "恢复句",
+                spoken_text: "恢复句",
+                stream_id: 2,
+                sentence_index: 0,
+                thermal: ThermalLevel::None,
+                cancel: &stream_cancel,
+                timeout_ms: 500,
+            })
+            .expect("fresh worker after panic must resolve cleanly");
+        assert_eq!(recovered.source, ProsodyDecisionSource::AutoModel);
+        mgr.unload();
+        assert_eq!(dropped_ok.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn intensity_change_during_loading_does_not_abort_or_wedge_loading_state() {
+        let mgr = Arc::new(ProsodyManager::new());
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+        let load_entered = Arc::new(Barrier::new(2));
+        let load_release = Arc::new(Barrier::new(2));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let mgr_bg = Arc::clone(&mgr);
+        let le = Arc::clone(&load_entered);
+        let lr = Arc::clone(&load_release);
+        let dr = Arc::clone(&dropped);
+        let loader_thread = std::thread::spawn(move || {
+            mgr_bg.load_with(Some("loading_int.qtts".into()), move |cancel| {
+                le.wait();
+                lr.wait();
+                assert!(
+                    !cancel.load(Ordering::Acquire),
+                    "intensity-only change must not cancel active model load"
+                );
+                Ok(Arc::new(FakeDirector {
+                    summary: fake_summary("loaded_after_intensity"),
+                    delay_ms: 1,
+                    control: None,
+                    dropped: dr,
+                    entered: None,
+                    release: None,
+                }) as Arc<dyn ProsodyDirector>)
+            })
+        });
+
+        load_entered.wait();
+        assert_eq!(mgr.status().state, ProsodyState::Loading);
+        let ep_before = mgr.status().epoch;
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Dramatic);
+        assert!(mgr.status().epoch > ep_before, "intensity change must bump work epoch");
+        assert_eq!(mgr.status().intensity, ProsodyIntensity::Dramatic);
+
+        load_release.wait();
+        let summary = loader_thread
+            .join()
+            .unwrap()
+            .expect("load must commit cleanly after intensity-only change");
+        assert_eq!(summary.model_id, "loaded_after_intensity");
+        assert_eq!(mgr.status().state, ProsodyState::Ready);
+        mgr.unload();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_load_during_panicking_worker_teardown_commits_cleanly() {
+        struct PanicBlockingDropDirector {
+            summary: ProsodyModelSummary,
+            drop_entered: Arc<Barrier>,
+            drop_release: Arc<Barrier>,
+            drop_finished: Arc<AtomicBool>,
+        }
+        impl Drop for PanicBlockingDropDirector {
+            fn drop(&mut self) {
+                self.drop_entered.wait();
+                self.drop_release.wait();
+                self.drop_finished.store(true, Ordering::SeqCst);
+            }
+        }
+        impl ProsodyDirector for PanicBlockingDropDirector {
+            fn summary(&self) -> &ProsodyModelSummary {
+                &self.summary
+            }
+            fn direct_sentence(
+                &self,
+                _raw: &str,
+                _intensity: ProsodyIntensity,
+                _stream_cancel: &CancelToken,
+                _task_cancel: &AtomicBool,
+            ) -> Result<Option<ProsodyDecision>, TtsError> {
+                panic!("simulated panic before blocking drop");
+            }
+        }
+
+        let mgr: &'static ProsodyManager = Box::leak(Box::new(ProsodyManager::new()));
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+        let drop_entered = Arc::new(Barrier::new(2));
+        let drop_release = Arc::new(Barrier::new(2));
+        let drop_finished = Arc::new(AtomicBool::new(false));
+
+        mgr.load_with(Some("panic_drop_a.qtts".into()), {
+            let de = Arc::clone(&drop_entered);
+            let dr = Arc::clone(&drop_release);
+            let df = Arc::clone(&drop_finished);
+            move |_| {
+                Ok(Arc::new(PanicBlockingDropDirector {
+                    summary: fake_summary("panic_drop_a"),
+                    drop_entered: de,
+                    drop_release: dr,
+                    drop_finished: df,
+                }))
+            }
+        })
+        .unwrap();
+
+        let resolver = ServiceProsodyResolver::new(mgr);
+        let stream_cancel = CancelToken::new();
+        resolver.prefetch(&ProsodyRequest {
+            raw_text: "触发崩溃卸载",
+            spoken_text: "触发崩溃卸载",
+            stream_id: 1,
+            sentence_index: 0,
+            thermal: ThermalLevel::None,
+            cancel: &stream_cancel,
+            timeout_ms: 5_000,
+        });
+
+        // Wait until the panicking worker is definitely blocked inside A::drop().
+        drop_entered.wait();
+
+        // Start a concurrent load B while A is still tearing down.
+        let dropped_b = Arc::new(AtomicUsize::new(0));
+        let df_check = Arc::clone(&drop_finished);
+        let db = Arc::clone(&dropped_b);
+        let load_b_thread = std::thread::spawn(move || {
+            mgr.load_with(Some("after_panic_swap.qtts".into()), move |cancel| {
+                assert!(
+                    df_check.load(Ordering::SeqCst),
+                    "old panicked director must finish dropping before loader B starts"
+                );
+                assert!(
+                    !cancel.load(Ordering::Acquire),
+                    "old panicking worker teardown must not cancel incoming load B"
+                );
+                Ok(Arc::new(FakeDirector {
+                    summary: fake_summary("after_panic_swap"),
+                    delay_ms: 1,
+                    control: None,
+                    dropped: db,
+                    entered: None,
+                    release: None,
+                }) as Arc<dyn ProsodyDirector>)
+            })
+        });
+
+        // Give load B time to register its load_epoch and block on drain.
+        std::thread::sleep(Duration::from_millis(40));
+        drop_release.wait();
+
+        let summary = load_b_thread
+            .join()
+            .unwrap()
+            .expect("incoming load B must commit cleanly despite old worker panic");
+        assert_eq!(summary.model_id, "after_panic_swap");
+        assert_eq!(mgr.status().state, ProsodyState::Ready);
+        assert!(mgr.status().last_error.is_none());
+
+        mgr.unload();
+        assert_eq!(dropped_b.load(Ordering::SeqCst), 1);
     }
 }

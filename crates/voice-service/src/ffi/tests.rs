@@ -662,3 +662,97 @@ fn ffi_init_identity_unknown_voice_and_cancel() {
         bellbird_batch_stream_free(ptr::null_mut());
     }
 }
+
+#[test]
+fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let header_path = manifest_dir.join("include/bellbird_bridge.h");
+    let header = fs::read_to_string(&header_path).expect("read bellbird_bridge.h");
+
+    // Collect every `bellbird_*` symbol declared in `bellbird_bridge.h`.
+    let mut header_syms = BTreeSet::new();
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("/*") || trimmed.starts_with('*') || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("bellbird_") {
+            let after = &rest[idx..];
+            let end = after
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after.len());
+            if after[end..].trim_start().starts_with('(') {
+                header_syms.insert(after[..end].to_owned());
+            }
+            rest = &after[end..];
+        }
+    }
+
+    // Collect every `extern "C" fn bellbird_*` exported in `src/ffi/*.rs`.
+    let ffi_dir = manifest_dir.join("src/ffi");
+    let mut rust_syms = BTreeSet::new();
+    for entry in fs::read_dir(&ffi_dir).expect("read src/ffi dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        if path.file_name().and_then(|s| s.to_str()) == Some("tests.rs") {
+            continue;
+        }
+        let src = fs::read_to_string(&path).expect("read ffi source file");
+        for line in src.lines() {
+            if let Some(idx) = line.find("extern \"C\" fn bellbird_") {
+                let after = &line[idx + "extern \"C\" fn ".len()..];
+                let end = after
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after.len());
+                rust_syms.insert(after[..end].to_owned());
+            }
+        }
+    }
+
+    assert!(!rust_syms.is_empty(), "expected bellbird_* exports in src/ffi");
+    let missing_in_header: Vec<_> = rust_syms.difference(&header_syms).cloned().collect();
+    let stale_in_header: Vec<_> = header_syms.difference(&rust_syms).cloned().collect();
+    assert!(
+        missing_in_header.is_empty() && stale_in_header.is_empty(),
+        "bellbird_bridge.h drift detected: missing={missing_in_header:?}, stale={stale_in_header:?}"
+    );
+
+    // Assert BellbirdBatchChunkMeta layout matches the C struct definition in bellbird_bridge.h.
+    assert_eq!(std::mem::size_of::<BellbirdBatchChunkMeta>(), 12);
+    assert_eq!(std::mem::align_of::<BellbirdBatchChunkMeta>(), 4);
+    assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, bytes_written), 0);
+    assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, sentence_index), 4);
+    assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, sentence_done), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, is_final), 9);
+
+    // Assert key numeric macros in bellbird_bridge.h match Rust constants.
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MAX_BATCH_SENTENCES    {}",
+        crate::MAX_BATCH_SENTENCES
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MAX_BATCH_TOTAL_BYTES  ({}u * 1024u)",
+        crate::MAX_BATCH_TOTAL_BYTES / 1024
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MAX_ANCHOR_WAV_BYTES   {}u",
+        voice_models::voice_store::MAX_ANCHOR_WAV_BYTES
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_ALIGNMENT_WORD_DSP     {}",
+        voice_align::AlignmentMode::WordDsp as u8
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MAX_ALIGNMENT_INTS     ({} * 3)",
+        voice_align::MAX_TOKENS
+    )));
+    assert_eq!(voice_align::MAX_TOKEN_INTS, 384 * 3);
+    assert!(header.contains("#define BELLBIRD_MAX_OBSERVATION_LEN    1024"));
+}
