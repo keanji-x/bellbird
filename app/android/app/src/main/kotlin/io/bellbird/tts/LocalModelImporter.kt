@@ -231,7 +231,10 @@ internal object LocalModelImporter {
         currentAppVersionCode: Long = 0L,
         deviceHexagonArch: String = "",
         maxArchiveBytes: Long = BbpackInstaller.MAX_ARCHIVE_BYTES,
+        totalBytesHint: Long = -1L,
+        clockMs: () -> Long = { System.currentTimeMillis() },
         freeSpaceProvider: (File) -> Long = BbpackInstaller::usableSpaceFor,
+        onProgress: ((stage: String, processedBytes: Long, totalBytes: Long, progress: Double) -> Unit)? = null,
     ): Map<String, Any?> {
         if (!isBbpackFilename(rawFileName)) {
             return mapOf("ok" to false, "errorCode" to "INVALID_FILENAME")
@@ -274,6 +277,8 @@ internal object LocalModelImporter {
             }
             var totalWritten = headerRead.toLong()
             var nextSpaceCheckAt = BbpackInstaller.SPACE_CHECK_INTERVAL_BYTES
+            var lastProgressEmitMs = 0L
+            onProgress?.invoke("verifying", totalWritten, totalBytesHint, 0.0)
             FileOutputStream(createdTmp).use { out ->
                 out.write(header, 0, headerRead)
                 val buf = ByteArray(BUFFER_BYTES)
@@ -291,10 +296,21 @@ internal object LocalModelImporter {
                         nextSpaceCheckAt = totalWritten + BbpackInstaller.SPACE_CHECK_INTERVAL_BYTES
                     }
                     out.write(buf, 0, read)
+                    val now = clockMs()
+                    if (onProgress != null && now - lastProgressEmitMs >= BbpackInstaller.PROGRESS_THROTTLE_MS) {
+                        val copyRatio = if (totalBytesHint > 0L) {
+                            (totalWritten.toDouble() / totalBytesHint.toDouble()).coerceIn(0.0, 1.0) * 0.5
+                        } else {
+                            0.0
+                        }
+                        onProgress("verifying", totalWritten, totalBytesHint, copyRatio)
+                        lastProgressEmitMs = now
+                    }
                 }
                 out.flush()
                 runCatching { out.fd.sync() }
             }
+            onProgress?.invoke("verifying", totalWritten, maxOf(totalBytesHint, totalWritten), 0.5)
 
             val installRes = BbpackInstaller.installFromZip(
                 zipFile = createdTmp,
@@ -304,7 +320,26 @@ internal object LocalModelImporter {
                 currentAppVersionCode = currentAppVersionCode,
                 deviceHexagonArch = deviceHexagonArch,
                 alreadyDownloaded = true,
+                clockMs = clockMs,
                 freeSpaceProvider = freeSpaceProvider,
+                onProgress = if (onProgress != null) {
+                    { stage, processed, total ->
+                        val mappedStage = if (stage == "extracting") "installing" else "verifying"
+                        val rawRatio = if (total > 0L) {
+                            (processed.toDouble() / total.toDouble()).coerceIn(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                        val overall = if (mappedStage == "installing") {
+                            0.5 + rawRatio * 0.5
+                        } else {
+                            0.5
+                        }
+                        onProgress(mappedStage, processed, total, overall.coerceIn(0.0, 1.0))
+                    }
+                } else {
+                    null
+                },
             )
             if (!installRes.ok) {
                 mapOf("ok" to false, "errorCode" to installRes.code)
@@ -331,6 +366,21 @@ internal object LocalModelImporter {
         }
     }
 
+    internal fun buildLocalImportProgressEvent(
+        sessionId: Long,
+        stage: String,
+        progress: Double,
+        currentFileIndex: Int,
+        totalFiles: Int,
+    ): Map<String, Any?> = linkedMapOf(
+        "source" to "local_import",
+        "sessionId" to sessionId,
+        "state" to stage,
+        "progress" to progress.coerceIn(0.0, 1.0),
+        "currentFileIndex" to currentFileIndex.coerceAtLeast(1),
+        "totalFiles" to totalFiles.coerceAtLeast(1),
+    )
+
     fun importFromTreeUri(
         resolver: ContentResolver,
         treeUri: Uri,
@@ -339,6 +389,7 @@ internal object LocalModelImporter {
         trustedPublicKeys: List<ByteArray> = BbpackInstaller.defaultTrustedPublicKeys(),
         currentAppVersionCode: Long = 0L,
         deviceHexagonArch: String = "",
+        onProgress: ((stage: String, progress: Double, currentFileIndex: Int, totalFiles: Int) -> Unit)? = null,
     ): Map<String, Any?> {
         val importedFiles = mutableListOf<String>()
         var lastError: String? = null
@@ -359,9 +410,18 @@ internal object LocalModelImporter {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+
+        data class ImportEntry(
+            val docId: String,
+            val displayName: String,
+            val isBbpack: Boolean,
+            val sizeBytes: Long,
         )
 
         try {
+            val entries = mutableListOf<ImportEntry>()
             val cursor = resolver.query(childrenUri, projection, null, null, null)
                 ?: return mapOf(
                     "ok" to false,
@@ -372,6 +432,7 @@ internal object LocalModelImporter {
                 val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                 while (c.moveToNext()) {
                     val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
@@ -381,33 +442,49 @@ internal object LocalModelImporter {
                     if (!isQtts && !isBbpack) continue
                     val docId = if (idIdx >= 0) c.getString(idIdx) else null
                     if (docId.isNullOrEmpty()) continue
-
-                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    val stream = resolver.openInputStream(docUri)
-                    if (stream == null) {
-                        lastError = "READ_ERROR"
-                        continue
-                    }
-                    val res = stream.use { input ->
-                        if (isBbpack) {
-                            importBbpackStream(
-                                input = input,
-                                rawFileName = displayName,
-                                modelsDir = modelsDir,
-                                boundaryDir = boundaryDir,
-                                trustedPublicKeys = trustedPublicKeys,
-                                currentAppVersionCode = currentAppVersionCode,
-                                deviceHexagonArch = deviceHexagonArch,
-                            )
-                        } else {
-                            importStream(input, displayName, modelsDir, boundaryDir = boundaryDir)
-                        }
-                    }
-                    if (res["ok"] == true) {
-                        importedFiles.add((res["fileName"] as? String) ?: displayName)
+                    val sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
+                    entries.add(ImportEntry(docId, displayName, isBbpack, sizeBytes))
+                }
+            }
+            val totalFiles = entries.size
+            for ((idx, entry) in entries.withIndex()) {
+                val fileIndex = idx + 1
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.docId)
+                val stream = resolver.openInputStream(docUri)
+                if (stream == null) {
+                    lastError = "READ_ERROR"
+                    continue
+                }
+                val res = stream.use { input ->
+                    if (entry.isBbpack) {
+                        importBbpackStream(
+                            input = input,
+                            rawFileName = entry.displayName,
+                            modelsDir = modelsDir,
+                            boundaryDir = boundaryDir,
+                            trustedPublicKeys = trustedPublicKeys,
+                            currentAppVersionCode = currentAppVersionCode,
+                            deviceHexagonArch = deviceHexagonArch,
+                            totalBytesHint = entry.sizeBytes,
+                            onProgress = if (onProgress != null) {
+                                { stage, _, _, progress ->
+                                    onProgress(stage, progress, fileIndex, totalFiles)
+                                }
+                            } else {
+                                null
+                            },
+                        )
                     } else {
-                        lastError = res["errorCode"] as? String ?: "IO_ERROR"
+                        onProgress?.invoke("installing", 0.0, fileIndex, totalFiles)
+                        val r = importStream(input, entry.displayName, modelsDir, boundaryDir = boundaryDir)
+                        onProgress?.invoke("installing", 1.0, fileIndex, totalFiles)
+                        r
                     }
+                }
+                if (res["ok"] == true) {
+                    importedFiles.add((res["fileName"] as? String) ?: entry.displayName)
+                } else {
+                    lastError = res["errorCode"] as? String ?: "IO_ERROR"
                 }
             }
         } catch (_: Exception) {

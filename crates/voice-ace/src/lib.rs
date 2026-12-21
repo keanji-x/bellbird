@@ -241,12 +241,17 @@ struct Graph {
     recurrent: Option<RecurrentSpec>, effective_prefill: usize, handle: Arc<dyn CompiledSubgraph>,
 }
 
-/// Resolve default `PerfHint` from `ACE_PERF_HINT` (default `Sustained`).
+/// Resolve default `PerfHint` from `ACE_PERF_HINT` (default `Burst`).
 pub fn perf_hint_from_env() -> PerfHint {
-    match std::env::var("ACE_PERF_HINT").as_deref() {
-        Ok("burst") => PerfHint::Burst,
-        Ok("balanced") => PerfHint::Balanced,
-        _ => PerfHint::Sustained,
+    parse_perf_hint(std::env::var("ACE_PERF_HINT").ok().as_deref())
+}
+
+fn parse_perf_hint(raw: Option<&str>) -> PerfHint {
+    match raw {
+        Some("sustained") => PerfHint::Sustained,
+        Some("balanced") => PerfHint::Balanced,
+        Some("burst") | None => PerfHint::Burst,
+        Some(_) => PerfHint::Burst,
     }
 }
 
@@ -603,5 +608,18 @@ mod tests {
         assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("x", &x)]).is_err());
         assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("other", &m)]).is_err());
         assert!(build_multi_tensor_ins(&shapes, &[("x", &x[..7]), ("valid_mask", &m)]).is_err());
+    }
+
+    #[test]
+    fn parse_perf_hint_defaults_to_burst_and_honors_overrides() {
+        assert_eq!(parse_perf_hint(None), PerfHint::Burst);
+        assert_eq!(parse_perf_hint(Some("burst")), PerfHint::Burst);
+        assert_eq!(parse_perf_hint(Some("balanced")), PerfHint::Balanced);
+        assert_eq!(parse_perf_hint(Some("sustained")), PerfHint::Sustained);
+        assert_eq!(parse_perf_hint(Some("unknown")), PerfHint::Burst);
+        assert_eq!(parse_perf_hint(Some("")), PerfHint::Burst);
+        if std::env::var_os("ACE_PERF_HINT").is_none() {
+            assert_eq!(perf_hint_from_env(), PerfHint::Burst);
+        }
     }
 }

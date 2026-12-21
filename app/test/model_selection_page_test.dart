@@ -3520,6 +3520,168 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'local import progress strip displays verifying/installing percentage cleanly at 320dp @ 1.35x (en/es/zh)',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 740));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      for (final lang in const [AppLanguage.en, AppLanguage.es, AppLanguage.zh]) {
+        final strings = AppStrings.fromPreference(lang);
+        final completer = Completer<ModelImportResult>();
+        final bridge = _CompleterImportBridge(completer);
+
+        await tester.pumpWidget(
+          MediaQuery(
+            key: ValueKey('mq_${lang.name}'),
+            data: const MediaQueryData(
+              size: Size(320, 740),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MaterialApp(
+              key: ValueKey('app_${lang.name}'),
+              home: AppLanguageScope(
+                controller: AppLanguageController(lang),
+                child: Scaffold(
+                  body: ModelSelectionPage(
+                    key: ValueKey('msp_${lang.name}'),
+                    bridge: bridge,
+                    palette: MorandiPalette.slateMist,
+                    guide: bridge.deviceModelGuideInfo,
+                    engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+                    onboarding: false,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('model_manage_import_btn')));
+        await tester.pump();
+
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'verifying',
+            progress: 0.25,
+            source: 'local_import',
+            sessionId: 10,
+            currentFileIndex: 1,
+            totalFiles: 1,
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+        expect(find.text(strings.modelImportVerifyingLabel), findsOneWidget);
+        expect(find.text('25%'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Online download event with non-local source MUST NOT hijack active import UI.
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'downloading',
+            fileName: 'other.bbpack',
+            downloadedBytes: 10,
+            totalBytes: 100,
+            progress: 0.10,
+            source: 'download',
+            requestId: 99,
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('model_import_progress_strip')), findsOneWidget);
+        expect(find.text('25%'), findsOneWidget);
+
+        // Event from a different local import session MUST be ignored.
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'installing',
+            progress: 0.99,
+            source: 'local_import',
+            sessionId: 11,
+            currentFileIndex: 1,
+            totalFiles: 1,
+          ),
+        );
+        await tester.pump();
+        expect(find.text('25%'), findsOneWidget);
+
+        bridge.downloadProgressController.add(
+          const ModelDownloadProgress(
+            state: 'installing',
+            progress: 0.75,
+            source: 'local_import',
+            sessionId: 10,
+            currentFileIndex: 1,
+            totalFiles: 1,
+          ),
+        );
+        await tester.pump();
+        expect(find.text(strings.modelImportInstallingLabel), findsOneWidget);
+        expect(find.text('75%'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        completer.complete(
+          const ModelImportResult(
+            ok: true,
+            code: 'OK',
+            importedFiles: ['ace'],
+            initialized: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
+
+      // Online download UI MUST ignore stray local_import events when idle.
+      final idleBridge = FakeVoicePlatformBridge(
+        voices: const [],
+        engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.en),
+            child: Scaffold(
+              body: ModelSelectionPage(
+                key: const Key('msp_idle_isolation'),
+                bridge: idleBridge,
+                palette: MorandiPalette.slateMist,
+                guide: idleBridge.deviceModelGuideInfo,
+                engineStatus: const EngineStatus(ready: true, modelName: 'a.qtts'),
+                onboarding: false,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      idleBridge.downloadProgressController.add(
+        const ModelDownloadProgress(
+          state: 'verifying',
+          progress: 0.50,
+          source: 'local_import',
+          sessionId: 50,
+          currentFileIndex: 1,
+          totalFiles: 1,
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('model_download_progress')), findsNothing);
+      expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
+    },
+  );
+}
+
+class _CompleterImportBridge extends FakeVoicePlatformBridge {
+  _CompleterImportBridge(this._completer);
+  final Completer<ModelImportResult> _completer;
+
+  @override
+  Future<ModelImportResult> importModelFolder() => _completer.future;
 }
 
 class _CancelCountingBridge extends FakeVoicePlatformBridge {

@@ -240,6 +240,7 @@ enum ModelDownloadStage {
   downloading,
   verifying,
   extracting,
+  installing,
   initializing,
   completed,
   cancelled,
@@ -249,6 +250,7 @@ enum ModelDownloadStage {
     'downloading' => ModelDownloadStage.downloading,
     'verifying' => ModelDownloadStage.verifying,
     'extracting' => ModelDownloadStage.extracting,
+    'installing' => ModelDownloadStage.installing,
     'initializing' => ModelDownloadStage.initializing,
     'completed' => ModelDownloadStage.completed,
     'cancelled' => ModelDownloadStage.cancelled,
@@ -257,13 +259,13 @@ enum ModelDownloadStage {
   };
 }
 
-/// Throttled download progress emitted on [BellbirdChannels.modelDownloadEvents].
+/// Throttled download/import progress emitted on [BellbirdChannels.modelDownloadEvents].
 class ModelDownloadProgress {
   const ModelDownloadProgress({
     required this.state,
-    required this.fileName,
-    required this.downloadedBytes,
-    required this.totalBytes,
+    this.fileName = '',
+    this.downloadedBytes = 0,
+    this.totalBytes = -1,
     required this.progress,
     this.bytesPerSecond = 0,
     this.requestId,
@@ -271,6 +273,10 @@ class ModelDownloadProgress {
     this.code,
     this.initialized,
     this.requiresRestart,
+    this.source = 'download',
+    this.sessionId,
+    this.currentFileIndex,
+    this.totalFiles,
   });
 
   final String state;
@@ -284,6 +290,12 @@ class ModelDownloadProgress {
   final String? code;
   final bool? initialized;
   final bool? requiresRestart;
+  final String source;
+  final int? sessionId;
+  final int? currentFileIndex;
+  final int? totalFiles;
+
+  bool get isLocalImport => source == 'local_import';
 
   ModelDownloadStage get stage => ModelDownloadStage.fromWire(state);
 
@@ -295,6 +307,7 @@ class ModelDownloadProgress {
   factory ModelDownloadProgress.fromMap(Map<dynamic, dynamic> map) {
     final rawBps = (map['bytesPerSecond'] as num?)?.toInt() ?? 0;
     final rawCode = (map['code'] as String?)?.trim();
+    final rawSource = (map['source'] as String?)?.trim();
     return ModelDownloadProgress(
       state: (map['state'] as String?) ?? 'downloading',
       fileName: (map['fileName'] as String?) ?? '',
@@ -311,6 +324,12 @@ class ModelDownloadProgress {
       requiresRestart: map['requiresRestart'] is bool
           ? map['requiresRestart'] as bool
           : null,
+      source: (rawSource != null && rawSource.isNotEmpty)
+          ? rawSource
+          : 'download',
+      sessionId: (map['sessionId'] as num?)?.toInt(),
+      currentFileIndex: (map['currentFileIndex'] as num?)?.toInt(),
+      totalFiles: (map['totalFiles'] as num?)?.toInt(),
     );
   }
 }

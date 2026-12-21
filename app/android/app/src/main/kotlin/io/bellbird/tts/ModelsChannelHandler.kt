@@ -78,10 +78,12 @@ internal class ModelsChannelHandler(
     private val stopPreview: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
     private val activeDownloadTracker: ActiveDownloadTracker = ActiveDownloadTracker.shared,
+    private val emitLocalImportEvent: (Map<String, Any?>) -> Unit = {},
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_IMPORT_MODEL_FOLDER = 4105
         private val modelSwitchCoordinator = ModelSwitchCoordinator()
+        private val importSessionSeq = AtomicLong(0L)
     }
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
@@ -722,6 +724,7 @@ internal class ModelsChannelHandler(
                 )
             },
         ) {
+            val sessionId = importSessionSeq.incrementAndGet()
             val outcome = LocalModelImporter.importFromTreeUri(
                 resolver = activity.contentResolver,
                 treeUri = treeUri,
@@ -730,6 +733,18 @@ internal class ModelsChannelHandler(
                 trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                 currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
                 deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                onProgress = { stage, progress, currentFileIndex, totalFiles ->
+                    val event = LocalModelImporter.buildLocalImportProgressEvent(
+                        sessionId = sessionId,
+                        stage = stage,
+                        progress = progress,
+                        currentFileIndex = currentFileIndex,
+                        totalFiles = totalFiles,
+                    )
+                    activity.runOnUiThread {
+                        if (!activityDestroyed.get()) emitLocalImportEvent(event)
+                    }
+                },
             )
             val imported = (outcome["importedFiles"] as? List<*>)?.filterIsInstance<String>()
                 ?: emptyList()

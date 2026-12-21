@@ -536,6 +536,16 @@ class AppStrings {
     es: 'Importando…',
     zh: '正在导入…',
   );
+  String get modelImportVerifyingLabel => _pick(
+    en: 'Verifying package…',
+    es: 'Verificando paquete…',
+    zh: '正在校验模型包…',
+  );
+  String get modelImportInstallingLabel => _pick(
+    en: 'Installing model…',
+    es: 'Instalando modelo…',
+    zh: '正在解压安装…',
+  );
   String modelImportSuccessSnack(int count) => _pick(
     en: 'Imported $count model(s)',
     es: 'Se importaron $count modelo(s)',
