@@ -12,6 +12,9 @@ use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 use voice_contract::TtsError;
 
+pub mod sentencepiece;
+pub use sentencepiece::SentencePieceBpeTokenizer;
+
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_BPE_VOCAB_ENTRIES: usize = 262_144;
 pub const MAX_BPE_MERGES: usize = 300_000;

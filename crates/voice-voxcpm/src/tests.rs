@@ -1,7 +1,15 @@
+use std::f32::consts::PI;
+
+use super::audio_vae::{CausalTransConv1d, FinalAudioConv1d, PointwiseConv1d};
+use super::backbone::MiniCpmBlock;
+use super::backbone::{MiniCpmBackbone, MiniCpmScratch};
+use super::local_modules::VoxCpmLocEnc;
 use super::*;
+use voice_contract::{CancelToken, TtsError, VoiceInfo};
 use voice_dsp::StreamingResampler;
 use voice_hal::quant::QuantDType;
-use voice_nn::FloatWeightView;
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, KleidiCpuBackend, StaticArena};
+use voice_nn::{BiasedLinear, CpuBackend, DepthwiseCausalConv1d, FloatWeightView, KvCache, LinearWeight};
 
 #[test]
 fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
