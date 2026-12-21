@@ -112,6 +112,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String? lastDownloadSha256;
   int? lastDownloadExpectedBytes;
   int? lastDownloadRequestId;
+  ModelDownloadProgress? activeModelDownload;
   int cancelModelDownloadCalls = 0;
   ModelImportResult importModelFolderResult = const ModelImportResult(
     ok: false,
@@ -313,6 +314,10 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     if (handler != null) return handler();
     return downloadModelResult;
   }
+
+  @override
+  Future<ModelDownloadProgress?> getActiveModelDownload() async =>
+      activeModelDownload;
 
   @override
   Future<void> cancelModelDownload() async {

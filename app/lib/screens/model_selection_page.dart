@@ -74,9 +74,42 @@ class ModelSelectionPage extends StatefulWidget {
 
   @override
   State<ModelSelectionPage> createState() => _ModelSelectionPageState();
+
+  /// Resets cross-instance download tracking caches for isolated widget tests.
+  @visibleForTesting
+  static void resetDownloadTrackingForTest() {
+    _ModelSelectionPageState._notifiedReadyRequestIds.clear();
+    _ModelSelectionPageState._abortedRequestIds.clear();
+  }
 }
 
 class _ModelSelectionPageState extends State<ModelSelectionPage> {
+  // Isolate-wide monotonic request ID so recreated page instances never collide.
+  static int _nextDownloadRequestId = 1;
+  static const int _maxTrackedDownloadIds = 64;
+  static final Set<int> _notifiedReadyRequestIds = <int>{};
+  static final Set<int> _abortedRequestIds = <int>{};
+
+  static bool _claimReadyNotification(int? requestId) {
+    if (requestId == null) return true;
+    if (_abortedRequestIds.contains(requestId) ||
+        _notifiedReadyRequestIds.contains(requestId)) {
+      return false;
+    }
+    _notifiedReadyRequestIds.add(requestId);
+    while (_notifiedReadyRequestIds.length > _maxTrackedDownloadIds) {
+      _notifiedReadyRequestIds.remove(_notifiedReadyRequestIds.first);
+    }
+    return true;
+  }
+
+  static void _recordAbortedRequestId(int requestId) {
+    _abortedRequestIds.add(requestId);
+    while (_abortedRequestIds.length > _maxTrackedDownloadIds) {
+      _abortedRequestIds.remove(_abortedRequestIds.first);
+    }
+  }
+
   ModelCatalog _bundledCatalog = ModelCatalog.bundled;
   ModelCatalog _catalog = ModelCatalog.bundled;
   final Map<_ModelSource, ModelCatalog> _remoteCatalogBySource = {};
@@ -93,8 +126,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   int _guideReqGen = 0;
   bool _importing = false;
   bool _downloading = false;
+  bool _ownsActiveDownloadFuture = false;
   bool _cancelling = false;
-  int _downloadGen = 0;
+  int _downloadSessionGen = 0;
+  int? _activeDownloadRequestId;
+  int _lastSeenDownloadSeq = 0;
   int _selectGen = 0;
   int _engineStatusGen = 0;
   bool _manageShowAcquire = false;
@@ -124,6 +160,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
     _syncSelectionWithVisibleCatalog();
     _downloadSub = widget.bridge.modelDownloadEvents.listen(_onDownloadEvent);
+    unawaited(_syncActiveDownload());
     unawaited(_loadInitialData());
   }
 
@@ -131,11 +168,19 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   void didUpdateWidget(covariant ModelSelectionPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.guide != oldWidget.guide) {
+      final wasSupported = _isChipSupported;
       _guideReqGen++;
       _guide = widget.guide;
-      if (_guide.chipSupportState != ChipSupportState.supported &&
-          _downloading) {
+      if (!_isChipSupported && _downloading) {
         _abortDownloadForUnsupportedChip();
+      } else if (_downloading &&
+          !_ownsActiveDownloadFuture &&
+          _activeDownloadRequestId != null &&
+          _abortedRequestIds.contains(_activeDownloadRequestId)) {
+        _downloadSessionGen++;
+        _clearDownloadUiState();
+      } else if (!wasSupported && _isChipSupported && !_downloading) {
+        unawaited(_syncActiveDownload());
       }
     }
     if (widget.engineStatus != oldWidget.engineStatus) {
@@ -144,9 +189,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     }
   }
 
-  void _abortDownloadForUnsupportedChip() {
-    _downloadGen++;
+  void _clearDownloadUiState() {
     _downloading = false;
+    _ownsActiveDownloadFuture = false;
     _cancelling = false;
     _downloadProgress = 0.0;
     _downloadStage = ModelDownloadStage.downloading;
@@ -154,7 +199,26 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     _downloadedBytes = 0;
     _totalBytes = -1;
     _bytesPerSecond = 0;
+    _activeDownloadRequestId = null;
     _activeDownloadFileName = null;
+  }
+
+  bool _isReattachedToRequest(ModelDownloadProgress event) =>
+      _downloading &&
+      !_ownsActiveDownloadFuture &&
+      (_activeDownloadRequestId == event.requestId ||
+          (_activeDownloadRequestId == null &&
+              _activeDownloadFileName != null &&
+              event.fileName.isNotEmpty &&
+              _activeDownloadFileName == event.fileName));
+
+  void _abortDownloadForUnsupportedChip() {
+    final abortedId = _activeDownloadRequestId;
+    if (abortedId != null) {
+      _recordAbortedRequestId(abortedId);
+    }
+    _downloadSessionGen++;
+    _clearDownloadUiState();
     unawaited(widget.bridge.cancelModelDownload());
   }
 
@@ -185,37 +249,223 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     super.dispose();
   }
 
+  int _stepForActiveStage(ModelDownloadStage stage) => switch (stage) {
+    ModelDownloadStage.downloading => 0,
+    ModelDownloadStage.verifying || ModelDownloadStage.extracting => 1,
+    ModelDownloadStage.initializing => 2,
+    ModelDownloadStage.completed ||
+    ModelDownloadStage.failed ||
+    ModelDownloadStage.cancelled => _lastActiveDownloadStep,
+  };
+
+  void _applyActiveSnapshot(
+    ModelDownloadProgress snapshot, {
+    required bool reattach,
+  }) {
+    if (snapshot.seq != null && snapshot.seq! > _lastSeenDownloadSeq) {
+      _lastSeenDownloadSeq = snapshot.seq!;
+    }
+    final stage = snapshot.stage;
+    if (reattach) {
+      _downloading = true;
+      _ownsActiveDownloadFuture = false;
+      _cancelling = false;
+      _activeDownloadRequestId = snapshot.requestId;
+      _activeDownloadFileName = snapshot.fileName.isNotEmpty
+          ? snapshot.fileName
+          : null;
+    }
+    _downloadProgress = snapshot.progress;
+    _downloadStage = stage;
+    _lastActiveDownloadStep = _stepForActiveStage(stage);
+    _downloadedBytes = snapshot.downloadedBytes;
+    _totalBytes = snapshot.totalBytes;
+    _bytesPerSecond = snapshot.bytesPerSecond;
+  }
+
+  Future<void> _syncActiveDownload() async {
+    if (!_isChipSupported || _ownsActiveDownloadFuture) return;
+    final sessionGen = _downloadSessionGen;
+    final snapshot = await widget.bridge.getActiveModelDownload();
+    if (!mounted ||
+        snapshot == null ||
+        snapshot.isTerminal ||
+        sessionGen != _downloadSessionGen ||
+        _ownsActiveDownloadFuture ||
+        !_isChipSupported) {
+      return;
+    }
+    final seq = snapshot.seq;
+    if (seq != null && seq <= _lastSeenDownloadSeq) return;
+    if (snapshot.requestId != null &&
+        _abortedRequestIds.contains(snapshot.requestId)) {
+      if (_isReattachedToRequest(snapshot)) {
+        _downloadSessionGen++;
+        setState(_clearDownloadUiState);
+      }
+      return;
+    }
+    if (_downloading && seq == null) return;
+    setState(() => _applyActiveSnapshot(snapshot, reattach: true));
+  }
+
+  Future<void> _finalizeReattachedTerminal(
+    ModelDownloadProgress event, {
+    required int sessionGen,
+    required Future<void> Function()? onModelReady,
+    bool showResultSnack = true,
+  }) async {
+    final stage = event.stage;
+    final installSucceededNotActive =
+        stage == ModelDownloadStage.failed &&
+        event.code == 'OK' &&
+        event.initialized == false;
+    if (stage == ModelDownloadStage.completed || installSucceededNotActive) {
+      if (_claimReadyNotification(event.requestId)) {
+        await onModelReady?.call();
+      }
+      if (!mounted || sessionGen != _downloadSessionGen) {
+        return;
+      }
+      await Future.wait([
+        _refreshInstalledLocal(),
+        _refreshBenchmarks(),
+        _refreshEngineStatus(),
+      ]);
+      if (!mounted ||
+          sessionGen != _downloadSessionGen ||
+          _guide.chipSupportState != ChipSupportState.supported ||
+          !showResultSnack) {
+        return;
+      }
+      final s = AppStrings.of(context);
+      if (stage == ModelDownloadStage.completed) {
+        _showSnack(s.modelDownloadSuccessSnack);
+      } else {
+        _showSnack(
+          event.requiresRestart == true
+              ? s.modelSelectedRestartSnack
+              : s.modelSavedNeedsRestartSnack,
+        );
+      }
+      return;
+    }
+    if (!mounted || sessionGen != _downloadSessionGen) return;
+    await Future.wait([
+      _refreshInstalledLocal(),
+      _refreshBenchmarks(),
+      _refreshEngineStatus(),
+    ]);
+    if (!mounted || sessionGen != _downloadSessionGen || !showResultSnack) {
+      return;
+    }
+    if (stage == ModelDownloadStage.failed) {
+      final s = AppStrings.of(context);
+      _showSnack(s.modelErrorMessage(event.code));
+    }
+  }
+
   void _onDownloadEvent(ModelDownloadProgress event) {
-    // Never clear `_downloading` here; only the `downloadModel()` future owns
-    // terminal busy-state reset to prevent premature re-entry / stale overwrites.
-    if (!mounted || !_downloading) return;
-    if (event.requestId != null && event.requestId != _downloadGen) return;
+    if (!mounted) return;
+    final seq = event.seq;
+    if (seq != null && seq <= _lastSeenDownloadSeq) return;
+    if (event.requestId != null &&
+        _abortedRequestIds.contains(event.requestId)) {
+      if (seq != null) _lastSeenDownloadSeq = seq;
+      if (_isReattachedToRequest(event)) {
+        _downloadSessionGen++;
+        setState(_clearDownloadUiState);
+      }
+      return;
+    }
+
+    if (!_downloading) {
+      if (event.isTerminal) {
+        // Record terminal seq so an older getActiveModelDownload() response cannot resurrect it.
+        if (seq != null) _lastSeenDownloadSeq = seq;
+        final stage = event.stage;
+        final installSucceededNotActive =
+            stage == ModelDownloadStage.failed &&
+            event.code == 'OK' &&
+            event.initialized == false;
+        final sessionGen = _downloadSessionGen;
+        final onModelReady = widget.onModelReady;
+        if (!widget.onboarding &&
+            (stage == ModelDownloadStage.completed ||
+                installSucceededNotActive)) {
+          setState(() => _manageShowAcquire = false);
+        }
+        unawaited(
+          _finalizeReattachedTerminal(
+            event,
+            sessionGen: sessionGen,
+            onModelReady: onModelReady,
+            showResultSnack: _isChipSupported,
+          ),
+        );
+        return;
+      }
+      if (!_isChipSupported) return;
+      setState(() => _applyActiveSnapshot(event, reattach: true));
+      return;
+    }
+
+    if (_activeDownloadRequestId != null &&
+        event.requestId != null &&
+        event.requestId != _activeDownloadRequestId) {
+      return;
+    }
     if (_activeDownloadFileName != null &&
         event.fileName.isNotEmpty &&
         event.fileName != _activeDownloadFileName) {
       return;
     }
-    final stage = event.stage;
-    setState(() {
-      _downloadProgress = event.progress;
-      _downloadStage = stage;
-      switch (stage) {
-        case ModelDownloadStage.downloading:
-          _lastActiveDownloadStep = 0;
-        case ModelDownloadStage.verifying:
-        case ModelDownloadStage.extracting:
-          _lastActiveDownloadStep = 1;
-        case ModelDownloadStage.initializing:
-          _lastActiveDownloadStep = 2;
-        case ModelDownloadStage.completed:
-        case ModelDownloadStage.failed:
-        case ModelDownloadStage.cancelled:
-          break;
-      }
-      _downloadedBytes = event.downloadedBytes;
-      _totalBytes = event.totalBytes;
-      _bytesPerSecond = event.bytesPerSecond;
-    });
+
+    if (_ownsActiveDownloadFuture) {
+      // Local `downloadModel()` future owns terminal busy-state reset.
+      setState(() => _applyActiveSnapshot(event, reattach: false));
+      return;
+    }
+
+    if (event.isTerminal) {
+      if (seq != null) _lastSeenDownloadSeq = seq;
+      final sessionGen = _downloadSessionGen;
+      final onModelReady = widget.onModelReady;
+      final stage = event.stage;
+      final installSucceededNotActive =
+          stage == ModelDownloadStage.failed &&
+          event.code == 'OK' &&
+          event.initialized == false;
+      setState(() {
+        _downloading = false;
+        _ownsActiveDownloadFuture = false;
+        _cancelling = false;
+        _activeDownloadRequestId = null;
+        _activeDownloadFileName = null;
+        _downloadStage = stage;
+        if (stage == ModelDownloadStage.completed ||
+            installSucceededNotActive) {
+          _downloadProgress = 1.0;
+          if (installSucceededNotActive) _lastActiveDownloadStep = 2;
+          if (!widget.onboarding) {
+            _manageShowAcquire = false;
+          }
+        } else {
+          _downloadProgress = event.progress;
+        }
+        _bytesPerSecond = 0;
+      });
+      unawaited(
+        _finalizeReattachedTerminal(
+          event,
+          sessionGen: sessionGen,
+          onModelReady: onModelReady,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _applyActiveSnapshot(event, reattach: false));
   }
 
   Future<void> _loadInitialData() async {
@@ -296,6 +546,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   Future<void> _refreshGuide() async {
     final gen = ++_guideReqGen;
+    final wasSupported = _isChipSupported;
     final info = await widget.bridge.getDeviceModelGuideInfo();
     if (!mounted || gen != _guideReqGen) return;
     setState(() {
@@ -305,6 +556,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         _abortDownloadForUnsupportedChip();
       }
     });
+    if (!wasSupported && _isChipSupported && !_downloading) {
+      unawaited(_syncActiveDownload());
+    }
   }
 
   Future<void> _loadBundledFallback() async {
@@ -724,11 +978,14 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     required String expectedSha256,
     int? expectedBytes,
   }) async {
-    final gen = ++_downloadGen;
+    final requestId = _nextDownloadRequestId++;
+    final sessionGen = ++_downloadSessionGen;
     final onModelReady = widget.onModelReady;
     setState(() {
       _downloading = true;
+      _ownsActiveDownloadFuture = true;
       _cancelling = false;
+      _activeDownloadRequestId = requestId;
       _downloadProgress = 0.0;
       _downloadStage = ModelDownloadStage.downloading;
       _lastActiveDownloadStep = 0;
@@ -743,17 +1000,17 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         fileName: fileName,
         expectedSha256: expectedSha256,
         expectedBytes: expectedBytes,
-        requestId: gen,
+        requestId: requestId,
       );
-      if (gen != _downloadGen ||
+      if (sessionGen != _downloadSessionGen ||
           _guide.chipSupportState != ChipSupportState.supported) {
         return;
       }
-      if (res.ok) {
+      if (res.ok && _claimReadyNotification(requestId)) {
         await onModelReady?.call();
       }
       if (!mounted ||
-          gen != _downloadGen ||
+          sessionGen != _downloadSessionGen ||
           _guide.chipSupportState != ChipSupportState.supported) {
         return;
       }
@@ -776,7 +1033,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           _refreshEngineStatus(),
         ]);
         if (!mounted ||
-            gen != _downloadGen ||
+            sessionGen != _downloadSessionGen ||
             _guide.chipSupportState != ChipSupportState.supported) {
           return;
         }
@@ -794,10 +1051,12 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       if (res.code == 'CANCELLED') return;
       _showSnack(s.modelErrorMessage(res.code));
     } finally {
-      if (mounted && gen == _downloadGen) {
+      if (mounted && sessionGen == _downloadSessionGen) {
         setState(() {
           _downloading = false;
+          _ownsActiveDownloadFuture = false;
           _cancelling = false;
+          _activeDownloadRequestId = null;
           _activeDownloadFileName = null;
         });
       }

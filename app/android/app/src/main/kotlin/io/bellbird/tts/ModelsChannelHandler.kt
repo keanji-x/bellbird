@@ -9,16 +9,75 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+internal data class DownloadTerminalOutcome(
+    val terminalEvent: Map<String, Any?>,
+    val replyPayload: Map<String, Any?>,
+)
+
+/**
+ * Runs a single-flight tracked download with strict finalization ordering across normal,
+ * cancelled, and exceptional exits:
+ * 1. Stop foreground service (`stopService`).
+ * 2. Atomically record terminal `seq` and clear the active tracker snapshot.
+ * 3. Release single-flight ownership (`releaseToken`).
+ * 4. Dispatch the terminal event and complete the MethodChannel reply exactly once.
+ */
+internal fun runDownloadWithOrderedFinalization(
+    token: Any,
+    tracker: ActiveDownloadTracker,
+    isCancelled: () -> Boolean,
+    isEngineInitialized: () -> Boolean,
+    buildFallbackEvent: (state: String, code: String, initialized: Boolean) -> Map<String, Any?>,
+    fileName: String,
+    stopService: () -> Unit,
+    releaseToken: () -> Unit,
+    completeReply: (Map<String, Any?>) -> Unit,
+    block: () -> DownloadTerminalOutcome,
+) {
+    val outcome = try {
+        block()
+    } catch (_: Throwable) {
+        val cancelled = runCatching(isCancelled).getOrDefault(false)
+        val fallbackCode = if (cancelled) "CANCELLED" else "INTERNAL_ERROR"
+        val fallbackState = if (cancelled) "cancelled" else "failed"
+        val initializedNow = runCatching(isEngineInitialized).getOrDefault(false)
+        DownloadTerminalOutcome(
+            terminalEvent = buildFallbackEvent(fallbackState, fallbackCode, initializedNow),
+            replyPayload = mapOf(
+                "ok" to false,
+                "code" to fallbackCode,
+                "fileName" to fileName,
+                "initialized" to initializedNow,
+                "requiresRestart" to false,
+            ),
+        )
+    }
+    var prepared: Pair<Long, Map<String, Any?>>? = null
+    try {
+        runCatching(stopService)
+        prepared = runCatching {
+            tracker.clearAndPrepareTerminal(token, outcome.terminalEvent)
+        }.getOrNull()
+    } finally {
+        runCatching(releaseToken)
+    }
+    if (prepared != null) {
+        tracker.dispatchEvent(prepared.first, prepared.second)
+    }
+    completeReply(outcome.replyPayload)
+}
 
 internal class ModelsChannelHandler(
     private val activity: Activity,
     private val appContext: Context,
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
-    private val emitDownloadEvent: (Map<String, Any?>) -> Unit,
     private val stopPreview: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
+    private val activeDownloadTracker: ActiveDownloadTracker = ActiveDownloadTracker.shared,
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_IMPORT_MODEL_FOLDER = 4105
@@ -339,6 +398,10 @@ internal class ModelsChannelHandler(
                     )
                 }
             }
+            "getActiveModelDownload" -> {
+                // Synchronous lock-free read on caller thread so an active worker never blocks it.
+                result.success(activeDownloadTracker.currentSnapshot())
+            }
             "downloadModel" -> {
                 val url = call.argument<String>("url").orEmpty()
                 val fileName = call.argument<String>("fileName").orEmpty()
@@ -359,6 +422,12 @@ internal class ModelsChannelHandler(
                     return true
                 }
                 ownedDownloadToken.set(token)
+                activeDownloadTracker.begin(
+                    token = token,
+                    fileName = fileName,
+                    expectedBytes = expectedBytes,
+                    requestId = requestId,
+                )
                 // Capture switch sequence at download acceptance so a newer user selection made
                 // while transferring is never overwritten when this download finishes.
                 val downloadSwitchSeq = modelSwitchCoordinator.allocateSeq()
@@ -373,53 +442,108 @@ internal class ModelsChannelHandler(
                     isDestroyed = activityDestroyed::get,
                     onRejected = {
                         ownedDownloadToken.compareAndSet(token, null)
+                        activeDownloadTracker.clear(
+                            token,
+                            ActiveDownloadTracker.buildEvent(
+                                state = "cancelled",
+                                fileName = fileName,
+                                downloadedBytes = 0L,
+                                totalBytes = expectedBytes.takeIf { it > 0L } ?: -1L,
+                                progress = 0.0,
+                                requestId = requestId,
+                                code = "CANCELLED",
+                                initialized = EngineBridge.isInitialized(),
+                                requiresRestart = false,
+                            ),
+                        )
                         downloader.releaseDownloadToken(token)
                         completeReply(pending, cancelPayload, synchronous = true)
                     },
                 ) {
-                    val fgsToken = ModelDownloadService.start(appContext, fileName)
-                    try {
+                    var fgsToken = 0L
+                    val lastDownloaded = AtomicLong(0L)
+                    val lastTotal = AtomicLong(expectedBytes.takeIf { it > 0L } ?: -1L)
+                    val lastProgress = AtomicReference(0.0)
+                    fun stageEvent(
+                        state: String,
+                        progress: Double,
+                        downloadedBytes: Long = lastDownloaded.get(),
+                        totalBytes: Long = lastTotal.get(),
+                        code: String? = null,
+                        initialized: Boolean? = null,
+                        requiresRestart: Boolean? = null,
+                    ): Map<String, Any?> = ActiveDownloadTracker.buildEvent(
+                        state = state,
+                        fileName = fileName,
+                        downloadedBytes = downloadedBytes,
+                        totalBytes = totalBytes,
+                        progress = progress,
+                        bytesPerSecond = 0L,
+                        requestId = requestId,
+                        code = code,
+                        initialized = initialized,
+                        requiresRestart = requiresRestart,
+                    )
+                    runDownloadWithOrderedFinalization(
+                        token = token,
+                        tracker = activeDownloadTracker,
+                        isCancelled = token::isCancelled,
+                        isEngineInitialized = { EngineBridge.isInitialized() },
+                        buildFallbackEvent = { state, code, initializedNow ->
+                            stageEvent(
+                                state = state,
+                                progress = lastProgress.get(),
+                                code = code,
+                                initialized = initializedNow,
+                                requiresRestart = false,
+                            )
+                        },
+                        fileName = fileName,
+                        stopService = {
+                            if (fgsToken != 0L) {
+                                ModelDownloadService.stop(appContext, fgsToken)
+                            }
+                        },
+                        releaseToken = {
+                            ownedDownloadToken.compareAndSet(token, null)
+                            downloader.releaseDownloadToken(token)
+                        },
+                        completeReply = { payload -> completeReply(pending, payload) },
+                    ) {
+                        fgsToken = ModelDownloadService.start(appContext, fileName)
                         val emitUiProgress: (Map<String, Any?>) -> Unit = { progress ->
                             val state = (progress["state"] as? String).orEmpty().ifEmpty { "downloading" }
                             val ratio = (progress["progress"] as? Number)?.toDouble() ?: 0.0
-                            if (state == "downloading" || state == "verifying" || state == "extracting" || state == "initializing") {
-                                ModelDownloadService.updateProgress(appContext, fgsToken, fileName, ratio, state)
-                            }
-                            activity.runOnUiThread {
-                                if (!activityDestroyed.get()) emitDownloadEvent(progress)
-                            }
-                        }
-                        fun stageEvent(state: String, progress: Double): Map<String, Any?> =
-                            HashMap<String, Any?>(7).apply {
-                                put("state", state)
-                                put("fileName", fileName)
-                                put("downloadedBytes", 0L)
-                                put("totalBytes", 0L)
-                                put("progress", progress)
-                                put("bytesPerSecond", 0L)
-                                if (requestId != null) {
-                                    put("requestId", requestId)
+                            val downloaded = (progress["downloadedBytes"] as? Number)?.toLong() ?: lastDownloaded.get()
+                            val total = (progress["totalBytes"] as? Number)?.toLong() ?: lastTotal.get()
+                            // Hold terminal events from ModelDownloadManager until transfer code and
+                            // engine init outcome are finalized, avoiding duplicate or code-less terminals.
+                            if (!ActiveDownloadTracker.isTerminalState(state)) {
+                                lastDownloaded.set(downloaded)
+                                lastTotal.set(total)
+                                lastProgress.set(ratio)
+                                if (state == "downloading" || state == "verifying" || state == "extracting" || state == "initializing") {
+                                    ModelDownloadService.updateProgress(appContext, fgsToken, fileName, ratio, state)
                                 }
+                                activeDownloadTracker.update(token, progress)
                             }
-                        val transfer = try {
-                            downloader.downloadModel(
-                                url = url,
-                                fileName = fileName,
-                                expectedSha256 = expectedSha256,
-                                modelsDir = modelsDir(),
-                                boundaryDir = appContext.filesDir,
-                                expectedBytes = expectedBytes,
-                                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                                currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                                deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
-                                preAcquiredToken = token,
-                                emitCompletedOnFinish = false,
-                                requestId = requestId,
-                                onProgress = emitUiProgress,
-                            )
-                        } finally {
-                            ownedDownloadToken.compareAndSet(token, null)
                         }
+                        val transfer = downloader.downloadModel(
+                            url = url,
+                            fileName = fileName,
+                            expectedSha256 = expectedSha256,
+                            modelsDir = modelsDir(),
+                            boundaryDir = appContext.filesDir,
+                            expectedBytes = expectedBytes,
+                            trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                            currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                            preAcquiredToken = token,
+                            emitCompletedOnFinish = false,
+                            releaseTokenOnExit = false,
+                            requestId = requestId,
+                            onProgress = emitUiProgress,
+                        )
                         var initialized = EngineBridge.isInitialized()
                         var requiresRestart = false
                         if (transfer["ok"] == true) {
@@ -511,17 +635,29 @@ internal class ModelsChannelHandler(
                             }
                             initialized = switchOutcome.first
                             requiresRestart = switchOutcome.second
-                            emitUiProgress(
-                                stageEvent(if (initialized) "completed" else "failed", 1.0),
-                            )
                         }
+                        val transferOk = transfer["ok"] == true
+                        val transferCode = (transfer["code"] as? String).orEmpty()
+                        val terminalState = when {
+                            transferOk && initialized -> "completed"
+                            transferCode == "CANCELLED" -> "cancelled"
+                            else -> "failed"
+                        }
+                        val terminalEvent = stageEvent(
+                            state = terminalState,
+                            progress = if (transferOk) 1.0 else lastProgress.get(),
+                            code = transferCode.ifEmpty { if (initialized) "OK" else "FAILED" },
+                            initialized = initialized,
+                            requiresRestart = requiresRestart,
+                        )
                         val response = HashMap<String, Any?>(transfer).apply {
                             put("initialized", initialized)
                             put("requiresRestart", requiresRestart)
                         }
-                        completeReply(pending, response)
-                    } finally {
-                        ModelDownloadService.stop(appContext, fgsToken)
+                        DownloadTerminalOutcome(
+                            terminalEvent = terminalEvent,
+                            replyPayload = response,
+                        )
                     }
                 }
             }

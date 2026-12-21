@@ -349,30 +349,32 @@ internal class ModelDownloadManager(
         preAcquiredToken: CancelToken? = null,
         beforeCommitHook: ((CancelToken) -> Unit)? = null,
         emitCompletedOnFinish: Boolean = true,
+        releaseTokenOnExit: Boolean = true,
         requestId: Int? = null,
         onProgress: (Map<String, Any?>) -> Unit,
     ): Map<String, Any?> {
         if (!isAllowedBellbirdWebUrl(url)) {
-            if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
+            if (preAcquiredToken != null && releaseTokenOnExit) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "INVALID_URL", "fileName" to fileName)
         }
         if (!isSafeModelFilename(fileName)) {
-            if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
+            if (preAcquiredToken != null && releaseTokenOnExit) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "INVALID_FILENAME", "fileName" to fileName)
         }
         val isBbpack = isBbpackFilename(fileName)
         val isQtts = isQttsFilename(fileName)
         if (!isQtts && !isBbpack) {
-            if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
+            if (preAcquiredToken != null && releaseTokenOnExit) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "UNSUPPORTED_FORMAT", "fileName" to fileName)
         }
         if (!isValidSha256Hex(expectedSha256)) {
-            if (preAcquiredToken != null) releaseDownloadToken(preAcquiredToken)
+            if (preAcquiredToken != null && releaseTokenOnExit) releaseDownloadToken(preAcquiredToken)
             return mapOf("ok" to false, "code" to "INVALID_SHA256", "fileName" to fileName)
         }
 
         val token = preAcquiredToken ?: acquireDownloadToken()
             ?: return mapOf("ok" to false, "code" to "BUSY", "fileName" to fileName)
+        val shouldReleaseTokenOnExit = preAcquiredToken == null || releaseTokenOnExit
 
         var committed = false
         var terminalEmitted = false
@@ -1230,7 +1232,9 @@ internal class ModelDownloadManager(
                     emit(if (finalCancelled) "cancelled" else "failed", ratio)
                 }
             } finally {
-                releaseDownloadToken(token)
+                if (shouldReleaseTokenOnExit) {
+                    releaseDownloadToken(token)
+                }
             }
         }
     }

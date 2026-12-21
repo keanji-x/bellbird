@@ -73,6 +73,7 @@ class HomePlaybackController extends ChangeNotifier {
   Timer? _loadingHintTimer;
   VoiceItem? _pendingVoice;
   int _selectionRevision = 0;
+  int _voiceActionEpoch = 0;
   late Future<void> _voiceLoad;
   final ReadingSetupState reading = ReadingSetupState();
   Timer? _confirmationTimer;
@@ -321,6 +322,11 @@ class HomePlaybackController extends ChangeNotifier {
       final modelGuide = await bridge.getDeviceModelGuideInfo();
       if (_disposed) return;
       final languageCode = _languageCode();
+      final needsCanvasReset = _engineStatus.ready ||
+          _fromPalette != MorandiPalette.defaultSurface ||
+          playback.value.voice != VoiceItem.placeholder ||
+          _voices.isNotEmpty ||
+          _catalog != null;
       if (revision == _refreshRevision) {
         _engineStatus = status;
         _modelGuideInfo = modelGuide;
@@ -328,15 +334,24 @@ class HomePlaybackController extends ChangeNotifier {
       }
       _catalog = null;
       _voices = const [];
+      _voiceActionEpoch++;
+      _selectionRevision++;
+      _pendingVoice = null;
       _stopLoadingHintTimer();
       _loading = false;
       _fromPalette = MorandiPalette.defaultSurface;
-      _paletteEpoch++;
-      playback.value = (
-        voice: VoiceItem.placeholder,
-        phase: PreviewPhase.ready,
-        amplitude: 0.0,
-      );
+      if (needsCanvasReset) {
+        _paletteEpoch++;
+      }
+      if (playback.value.voice != VoiceItem.placeholder ||
+          playback.value.phase != PreviewPhase.ready ||
+          playback.value.amplitude != 0.0) {
+        playback.value = (
+          voice: VoiceItem.placeholder,
+          phase: PreviewPhase.ready,
+          amplitude: 0.0,
+        );
+      }
       if (!passage.isCustom) {
         _timeline = PassageTimeline(
           _defaultPassageFor(VoiceItem.placeholder, languageCode),
@@ -455,15 +470,31 @@ class HomePlaybackController extends ChangeNotifier {
                 (prevStatus.modelName != status.modelName ||
                     prevStatus.modelSourceKey != status.modelSourceKey)));
     if (!status.ready) {
+      // Preserve the active onboarding subtree (e.g. an in-flight download UI)
+      // when already settled in the neutral missing-model state.
+      final needsCanvasReset = prevStatus.ready ||
+          _fromPalette != MorandiPalette.defaultSurface ||
+          playback.value.voice != VoiceItem.placeholder ||
+          _voices.isNotEmpty ||
+          _catalog != null;
       _catalog = null;
       _voices = const [];
+      _voiceActionEpoch++;
+      _selectionRevision++;
+      _pendingVoice = null;
       _fromPalette = MorandiPalette.defaultSurface;
-      _paletteEpoch++;
-      playback.value = (
-        voice: VoiceItem.placeholder,
-        phase: PreviewPhase.ready,
-        amplitude: 0.0,
-      );
+      if (needsCanvasReset) {
+        _paletteEpoch++;
+      }
+      if (playback.value.voice != VoiceItem.placeholder ||
+          playback.value.phase != PreviewPhase.ready ||
+          playback.value.amplitude != 0.0) {
+        playback.value = (
+          voice: VoiceItem.placeholder,
+          phase: PreviewPhase.ready,
+          amplitude: 0.0,
+        );
+      }
     }
     _notify();
     _confirmationTimer?.cancel();
@@ -559,6 +590,7 @@ class HomePlaybackController extends ChangeNotifier {
     // MethodChannel writes are ordered. Only the latest tap should start audio.
     final requestAtSelection = _requestId;
     final revision = ++_selectionRevision;
+    final voiceEpoch = _voiceActionEpoch;
     _pendingVoice = voice;
     try {
       if (voice.style != null) {
@@ -567,13 +599,19 @@ class HomePlaybackController extends ChangeNotifier {
         await bridge.setDefaultVoiceId(voice.voiceId);
       }
     } on PlatformException {
-      return revision == _selectionRevision && !_disposed
+      return revision == _selectionRevision &&
+              voiceEpoch == _voiceActionEpoch &&
+              _engineStatus.ready &&
+              !_disposed
           ? VoiceSelectOutcome.failed
           : VoiceSelectOutcome.blocked;
     } finally {
       if (revision == _selectionRevision) _pendingVoice = null;
     }
-    if (_disposed || revision != _selectionRevision) {
+    if (_disposed ||
+        revision != _selectionRevision ||
+        voiceEpoch != _voiceActionEpoch ||
+        !_engineStatus.ready) {
       return VoiceSelectOutcome.blocked;
     }
 
@@ -690,6 +728,7 @@ class HomePlaybackController extends ChangeNotifier {
   }
 
   void applyCatalogAfterRoleChange(RoleCatalog next) {
+    if (_disposed || !_engineStatus.ready) return;
     _fromPalette = currentVoice.palette;
     _catalog = next;
     _voices = next.voices;
