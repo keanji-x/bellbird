@@ -30,6 +30,8 @@ class InfinityFmCanvas extends StatefulWidget {
     required this.saveFailedBanner,
     required this.segmentsPlayed,
     required this.errorMessage,
+    this.thermalLevel = 'normal',
+    this.rollingContinuation = false,
     required this.onOpenTune,
   });
 
@@ -48,6 +50,8 @@ class InfinityFmCanvas extends StatefulWidget {
   final bool saveFailedBanner;
   final int segmentsPlayed;
   final String? errorMessage;
+  final String thermalLevel;
+  final bool rollingContinuation;
   final VoidCallback onOpenTune;
 
   @override
@@ -285,30 +289,45 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
       case MusicPlaybackState.generating:
         return _buildStageStepper(s, pal);
       case MusicPlaybackState.playing:
+        final thermalHint = widget.thermalLevel == 'critical'
+            ? s.radioThermalCriticalHint
+            : widget.thermalLevel == 'severe'
+            ? s.radioThermalSevereHint
+            : null;
+        final isThermalDegraded = thermalHint != null && widget.playingFavoriteId == null;
+        final bufferedSecs = (widget.bufferedMs > 0
+                ? widget.bufferedMs / 1000
+                : widget.tune.effectiveDurationSecs)
+            .round();
         final text = widget.playingFavoriteId != null
             ? s.radioStatusPlayingFavorite
+            : isThermalDegraded
+            ? thermalHint
             : widget.bufferedNext
-            ? s.radioStatusPlayingBuffered(
-                (widget.bufferedMs > 0
-                        ? widget.bufferedMs / 1000
-                        : widget.tune.effectiveDurationSecs)
-                    .round(),
-              )
-            : s.radioStatusPlayingPreparing;
+            ? (widget.rollingContinuation
+                  ? s.radioStatusRollingBuffered(bufferedSecs)
+                  : s.radioStatusPlayingBuffered(bufferedSecs))
+            : (widget.rollingContinuation
+                  ? s.radioStatusRollingPreparing
+                  : s.radioStatusPlayingPreparing);
         return Semantics(
           liveRegion: true,
           child: Text(
             text,
-            key: const Key('music_status_text'),
+            key: Key(
+              isThermalDegraded ? 'music_thermal_hint' : 'music_status_text',
+            ),
             textAlign: TextAlign.center,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              color: widget.bufferedNext
+              color: isThermalDegraded
+                  ? const Color(0xFFF3C99F)
+                  : widget.bufferedNext
                   ? pal.accent.withValues(alpha: 0.94)
                   : pal.inkSecondary.withValues(alpha: 0.90),
               fontSize: 12.5,
-              fontWeight: widget.bufferedNext
+              fontWeight: widget.bufferedNext && !isThermalDegraded
                   ? FontWeight.w500
                   : FontWeight.w400,
               letterSpacing: 0.25,

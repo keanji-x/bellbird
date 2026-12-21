@@ -9,7 +9,9 @@ pub mod ffi;
 pub mod music;
 pub mod prosody;
 
-use music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MUSIC_SAMPLE_RATE};
+use music::{
+    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingLatentAnchor, MUSIC_SAMPLE_RATE,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -105,6 +107,7 @@ struct DefaultMusicBinding {
     protected: ProtectedHandle,
     model: Arc<dyn LoadedModel>,
     runner: Arc<dyn MusicRunner>,
+    rolling_anchor: Arc<Mutex<Option<RollingLatentAnchor>>>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
 }
@@ -306,8 +309,18 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                 if let Some(b) = binding {
                     match runtime().unload_protected_take(b.protected) {
                         Ok(removed) => {
+                            if let Ok(mut guard) = b.rolling_anchor.lock() {
+                                *guard = None;
+                            }
                             drop(_init_guard);
-                            drop((b.model, b.runner, b.thermal, b.source, removed));
+                            drop((
+                                b.model,
+                                b.runner,
+                                b.rolling_anchor,
+                                b.thermal,
+                                b.source,
+                                removed,
+                            ));
                             return Ok(());
                         }
                         Err((tok, err)) => {
@@ -316,6 +329,7 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                                 protected: tok,
                                 model: b.model,
                                 runner: b.runner,
+                                rolling_anchor: b.rolling_anchor,
                                 thermal: b.thermal,
                                 source: b.source,
                             });
@@ -425,6 +439,7 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                             protected: tok,
                             model: b.model,
                             runner: b.runner,
+                            rolling_anchor: b.rolling_anchor,
                             thermal: b.thermal,
                             source: b.source,
                         });
@@ -570,6 +585,7 @@ fn init_with_output(
                     protected,
                     model,
                     runner,
+                    rolling_anchor: Arc::new(Mutex::new(None)),
                     thermal,
                     source: key,
                 });
@@ -638,6 +654,19 @@ pub fn open_music_stream(
     params: MusicRequestParams,
     cancel: CancelToken,
 ) -> Result<MusicStreamHandle, TtsError> {
+    open_music_stream_internal(params, cancel, true)
+}
+
+/// Open a public isolated music self-check stream that never reads or mutates Rolling Latent state.
+pub fn open_music_self_check(cancel: CancelToken) -> Result<MusicStreamHandle, TtsError> {
+    open_music_stream_internal(MusicRequestParams::self_check(), cancel, false)
+}
+
+fn open_music_stream_internal(
+    params: MusicRequestParams,
+    cancel: CancelToken,
+    allow_rolling: bool,
+) -> Result<MusicStreamHandle, TtsError> {
     params.validate()?;
     // Acquire and drop DEFAULT_MUSIC_SLOT read lock BEFORE checking DEFAULT_TTS_SLOT
     // so we never recursively lock the same RwLock when a writer is waiting.
@@ -645,9 +674,19 @@ pub fn open_music_stream(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|b| (b.protected.handle(), Arc::clone(&b.runner)));
-    let (handle, runner) = match music_entry {
-        Some(pair) => pair,
+        .map(|b| {
+            (
+                b.protected.handle(),
+                Arc::clone(&b.runner),
+                if allow_rolling {
+                    Some(Arc::clone(&b.rolling_anchor))
+                } else {
+                    None
+                },
+            )
+        });
+    let (handle, runner, rolling_anchor) = match music_entry {
+        Some(triple) => triple,
         None => {
             let is_tts = DEFAULT_TTS_SLOT
                 .read()
@@ -661,7 +700,7 @@ pub fn open_music_stream(
         }
     };
     let lease = runtime().acquire_npu_lease(handle)?;
-    MusicStreamHandle::spawn(runner, params, cancel, Some(lease))
+    MusicStreamHandle::spawn(runner, params, cancel, rolling_anchor, Some(lease))
 }
 
 fn current_engine() -> Result<DefaultTtsView, TtsError> {

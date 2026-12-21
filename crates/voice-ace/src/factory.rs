@@ -33,6 +33,10 @@ pub trait AceMusicRunner: Send + Sync {
     fn model_id(&self) -> &str {
         "ace-flash"
     }
+
+    fn window_frames(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl AceMusicRunner for AceMusicPipeline {
@@ -48,6 +52,10 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn is_healthy(&self) -> bool {
         AceMusicPipeline::is_healthy(self)
+    }
+
+    fn window_frames(&self) -> Option<usize> {
+        Some(self.config().frames)
     }
 }
 

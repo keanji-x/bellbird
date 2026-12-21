@@ -47,6 +47,7 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
   late String _presetId;
   late int? _bpm;
   late bool _lyricsEdited;
+  late bool _rollingContinuation;
   late final TextEditingController _captionCtrl;
   late final TextEditingController _lyricsCtrl;
 
@@ -56,6 +57,7 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
     _presetId = widget.initialTune.presetId;
     _bpm = widget.initialTune.bpm;
     _lyricsEdited = widget.initialTune.customLyrics != null;
+    _rollingContinuation = widget.initialTune.rollingContinuation;
     _captionCtrl = TextEditingController(text: widget.initialTune.customCaption);
     _lyricsCtrl = TextEditingController(
       text:
@@ -80,6 +82,7 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
         customLyrics: _lyricsEdited ? _lyricsCtrl.text.trim() : null,
         bpm: _bpm,
         durationSecs: widget.initialTune.durationSecs,
+        rollingContinuation: _rollingContinuation,
       ),
     );
   }
@@ -286,7 +289,74 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
                   contentPadding: const EdgeInsets.symmetric(vertical: 8),
                 ),
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 16),
+              Divider(height: 1, thickness: 0.8, color: hairline),
+              const SizedBox(height: 4),
+              InkWell(
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() => _rollingContinuation = !_rollingContinuation);
+                },
+                borderRadius: BorderRadius.circular(10),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 56),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                s.radioTuneRollingLabel,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: sheetInk,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                s.radioTuneRollingHint,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: sheetMuted,
+                                  fontSize: 11.5,
+                                  height: 1.3,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          key: const Key('radio_tune_rolling_switch'),
+                          value: _rollingContinuation,
+                          activeThumbColor: pal.accent,
+                          activeTrackColor: pal.accent.withValues(alpha: 0.35),
+                          inactiveThumbColor: sheetMuted,
+                          inactiveTrackColor: Colors.transparent,
+                          trackOutlineColor: WidgetStateProperty.resolveWith(
+                            (states) => states.contains(WidgetState.selected)
+                                ? pal.accent
+                                : hairline,
+                          ),
+                          onChanged: (v) {
+                            HapticFeedback.selectionClick();
+                            setState(() => _rollingContinuation = v);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
               FilledButton(
                 key: const Key('radio_tune_apply_btn'),
                 onPressed: _apply,

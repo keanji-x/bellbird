@@ -704,6 +704,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         saveFailedBanner: _musicCtrl.saveFailedBanner,
         segmentsPlayed: _musicCtrl.segmentsPlayed,
         errorMessage: _musicCtrl.errorMessage,
+        thermalLevel: _musicCtrl.thermalLevel,
+        rollingContinuation: _musicCtrl.tune.rollingContinuation,
         onOpenTune: _openRadioTuneSheet,
       ),
     };
