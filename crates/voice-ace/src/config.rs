@@ -253,6 +253,15 @@ impl AceConfig {
         }
         self.dit_seq.checked_mul(DIT_HIDDEN_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
             .ok_or_else(|| invalid("dit_seq * DIT_HIDDEN_DIM overflow or exceeds MAX_TENSOR_LEN"))?;
+        for (label, len, dim) in [
+            ("prompt_max * TEXT_DIM", self.prompt_max, TEXT_DIM),
+            ("prompt_max * DIT_HIDDEN_DIM", self.prompt_max, DIT_HIDDEN_DIM),
+            ("lyrics_max * TEXT_DIM", self.lyrics_max, TEXT_DIM),
+            ("lyrics_max * DIT_HIDDEN_DIM", self.lyrics_max, DIT_HIDDEN_DIM),
+        ] {
+            len.checked_mul(dim).filter(|&n| n <= MAX_TENSOR_LEN)
+                .ok_or_else(|| invalid(format!("{label} overflow or exceeds MAX_TENSOR_LEN")))?;
+        }
         if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_cache > 2 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }

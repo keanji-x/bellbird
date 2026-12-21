@@ -193,7 +193,29 @@ fn fill_window_silence(assets: &AceAssets, frames: usize) -> Result<Vec<f32>, Tt
 #[allow(clippy::too_many_arguments)]
 pub fn render_multi_window_latents(
     model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, mut on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
+    music_tokens: &[usize], seed: u64, on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
+) -> Result<Vec<f32>, TtsError> {
+    render_multi_window_latents_streaming(
+        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
+        None, on_progress, &mut |_, _, _| Ok(()), cancel,
+    )
+}
+
+/// Callback invoked after each DiT window with the immutable finalized latent prefix.
+pub type WindowFinalizedCallback<'a> = &'a mut dyn FnMut(&[f32], usize, bool) -> Result<(), TtsError>;
+
+/// Streaming variant of [`render_multi_window_latents`] with optional `initial_reference`
+/// (for Rolling Latent continuation) and per-window finalized latent callback.
+///
+/// After each non-final window ending at `end`, frames `[0 .. end - 16)` are immutable and
+/// passed to `on_window_finalized`; the final window commits all `total_frames`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_multi_window_latents_streaming(
+    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
+    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
+    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    on_window_finalized: WindowFinalizedCallback<'_>,
+    cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
     model.verify_bound_assets(cfg, assets)?;
     if !cfg.varlen { return Err(invalid("render_multi_window_latents requires varlen AceConfig")); }
@@ -203,10 +225,25 @@ pub fn render_multi_window_latents(
     if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len.checked_add(l_len).is_none_or(|s| s > cfg.text_budget) {
         return Err(invalid("projected prompt/lyrics exceed text_budget or misaligned"));
     }
+    let (mut retained, mut rendered) = match initial_reference {
+        Some(ref_lat) => {
+            if !ref_lat.len().is_multiple_of(LATENT_DIM) || ref_lat.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("initial_reference must be finite and aligned to LATENT_DIM"));
+            }
+            let ref_frames = ref_lat.len() / LATENT_DIM;
+            if ref_frames >= total_frames {
+                return Err(invalid(format!("initial_reference frames ({ref_frames}) must be < total_frames ({total_frames})")));
+            }
+            let mut v = Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?);
+            v.extend_from_slice(ref_lat);
+            (v, ref_frames)
+        }
+        None => (Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize),
+    };
     let (pad_left, max_overlap, null_tok) = (cfg.text_budget - (p_len + l_len), (frames / 2).min(256), assets.dit_null_token());
-    let (mut r, mut total_windows) = (0usize, 0usize);
+    let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let (mut retained, mut rendered, mut win_idx) = (Vec::<f32>::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize, 0usize);
+    let mut win_idx = 0usize;
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
     while rendered < total_frames {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -248,6 +285,11 @@ pub fn render_multi_window_latents(
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
         rendered = end; win_idx += 1;
         if let Some(cb) = on_progress.as_deref_mut() { cb(win_idx, total_windows); }
+        let is_final = end == total_frames;
+        let finalized_frames = if is_final { total_frames } else { end.saturating_sub(16) };
+        if is_final || finalized_frames > 0 {
+            on_window_finalized(&retained[..finalized_frames * LATENT_DIM], finalized_frames, is_final)?;
+        }
     }
     retained.truncate(total_frames * LATENT_DIM);
     Ok(retained)

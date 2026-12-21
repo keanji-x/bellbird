@@ -8,7 +8,7 @@ use voice_nn::EmbeddingTable;
 use voice_runtime::package::QttsContainer;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 
-use crate::{config::{DIT_HIDDEN_DIM, LATENT_DIM, LM_MUSIC_FIRST, LM_VOCAB, LM_WIDTH, MUSIC_EMB_DIM, TEXT_DIM, TEXT_VOCAB_ROWS}, invalid};
+use crate::{config::{DIT_HIDDEN_DIM, LATENT_DIM, LM_MUSIC_FIRST, LM_VOCAB, LM_WIDTH, MAX_TENSOR_LEN, MUSIC_EMB_DIM, TEXT_DIM, TEXT_VOCAB_ROWS}, invalid};
 
 pub const ACE_ARCH: &str = "ace_music";
 pub const VK_DECODER_MAGIC: &[u8; 8] = b"ACEDEC01";
@@ -173,7 +173,9 @@ impl AceAssets {
     fn embed_padded_text(&self, tensor: &str, ids: &[u32], padded_len: usize) -> Result<Vec<f32>, TtsError> {
         if ids.len() > padded_len { return Err(invalid(format!("{tensor} token count {} > padded_len {padded_len}", ids.len()))); }
         let table = self.container.load_embedding(tensor)?;
-        let mut out = vec![0.0f32; padded_len.checked_mul(TEXT_DIM).ok_or_else(|| invalid("embed size overflow"))?];
+        let len = padded_len.checked_mul(TEXT_DIM).filter(|&n| n <= MAX_TENSOR_LEN)
+            .ok_or_else(|| invalid("embed size overflow or exceeds MAX_TENSOR_LEN"))?;
+        let mut out = vec![0.0f32; len];
         for (i, &id) in ids.iter().enumerate() { lookup_row(&table, id as usize, &mut out[i * TEXT_DIM..(i + 1) * TEXT_DIM])?; }
         Ok(out)
     }

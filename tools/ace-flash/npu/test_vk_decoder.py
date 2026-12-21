@@ -166,3 +166,192 @@ int main() {{
     )
     subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_vk_ace_decoder_header_c_and_cpp_and_toc_f16(tmp_path):
+    # 1. Verify vk_ace_decoder.h compiles cleanly as both strict C11 and C++17.
+    c_src = tmp_path / "check_c.c"
+    c_obj = tmp_path / "check_c.o"
+    c_src.write_text(
+        """#include "vk_ace_decoder.h"
+#if VK_ACE_DECODER_ABI_VERSION != 1u
+#error unexpected ABI version
+#endif
+#if VK_ACE_DECODER_SPEC_FLOATS != (2u * 2u * 512u * 2048u)
+#error unexpected SPEC_FLOATS
+#endif
+int check_c(VkAceDecoderHandle* h, const uint8_t* b, const float* l, float* s) {
+    (void)vk_ace_decoder_abi_version();
+    (void)vk_ace_decoder_open_memory(b, 0, VK_ACE_MODE_FP32, NULL, 0);
+    (void)vk_ace_decoder_decode_128(h, l, VK_ACE_DECODER_LATENT_FLOATS, s, VK_ACE_DECODER_SPEC_FLOATS, NULL, 0);
+    vk_ace_decoder_close(h);
+    return VK_ACE_OK + VK_ACE_ERR_INVALID + VK_ACE_ERR_UNSUP + VK_ACE_ERR_RUNTIME;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", f"-I{VK_DIR}", str(c_src), "-o", str(c_obj)], check=True)
+
+    cpp_src = tmp_path / "check_cpp.cpp"
+    cpp_exe = tmp_path / "check_cpp"
+    # 2. Verify parse_toc_memory (valid/truncated/oob/dup/illegal name) and portable f32_to_f16.
+    toc_entries = []
+    cur = 4096
+    for name in REQUIRED_NAMES:
+        nb = _expected_bytes(name, EXPECTED_SHAPES[name])
+        enc = name.encode("utf-8")
+        toc_entries.append((enc, cur, nb))
+        cur = (cur + nb + 255) & ~255
+    valid_blob = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for enc, off, nb in toc_entries:
+        valid_blob.extend(struct.pack("<IQQ", len(enc), off, nb) + enc)
+    blob_path = tmp_path / "valid_toc.bin"
+    blob_path.write_bytes(valid_blob)
+    total_fake = cur
+
+    # Corrupt variants
+    bad_dup = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        e = toc_entries[0][0] if idx == 1 else enc
+        bad_dup.extend(struct.pack("<IQQ", len(e), off, nb) + e)
+    (tmp_path / "dup_toc.bin").write_bytes(bad_dup)
+
+    bad_name = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        e = b"evil.tensor" if idx == 0 else enc
+        bad_name.extend(struct.pack("<IQQ", len(e), off, nb) + e)
+    (tmp_path / "bad_name_toc.bin").write_bytes(bad_name)
+
+    bad_oob = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        o = total_fake if idx == 0 else off
+        bad_oob.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
+    (tmp_path / "oob_toc.bin").write_bytes(bad_oob)
+
+    bad_hdr_overlap = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        o = 256 if idx == 0 else off
+        bad_hdr_overlap.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
+    (tmp_path / "hdr_overlap_toc.bin").write_bytes(bad_hdr_overlap)
+
+    bad_overlap = bytearray(MAGIC + struct.pack("<I", len(toc_entries)))
+    for idx, (enc, off, nb) in enumerate(toc_entries):
+        o = toc_entries[0][1] if idx == 1 else off
+        bad_overlap.extend(struct.pack("<IQQ", len(enc), o, nb) + enc)
+    (tmp_path / "overlap_toc.bin").write_bytes(bad_overlap)
+
+    cpp_src.write_text(
+        f"""#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <fcntl.h>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+#include "vk_ace_decoder.h"
+#include "vk_caps.h"
+
+struct SparseMmap {{
+    int fd = -1;
+    void* ptr = nullptr;
+    size_t len = 0;
+    SparseMmap(const char* src_path, size_t total_len) : len(total_len) {{
+        std::ifstream f(src_path, std::ios::binary | std::ios::ate);
+        auto n = static_cast<size_t>(f.tellg());
+        assert(n <= total_len);
+        f.seekg(0);
+        std::vector<uint8_t> hdr(n);
+        f.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(n));
+        std::string tmp = std::string(src_path) + ".sparse";
+        fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        assert(fd >= 0);
+        assert(::ftruncate(fd, static_cast<off_t>(total_len)) == 0);
+        assert(::pwrite(fd, hdr.data(), n, 0) == static_cast<ssize_t>(n));
+        ptr = ::mmap(nullptr, total_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        assert(ptr != MAP_FAILED);
+    }}
+    const uint8_t* data() const {{ return static_cast<const uint8_t*>(ptr); }}
+    ~SparseMmap() {{
+        if (ptr && ptr != MAP_FAILED) ::munmap(ptr, len);
+        if (fd >= 0) ::close(fd);
+    }}
+}};
+
+int main() {{
+    assert(VK_ACE_DECODER_ABI_VERSION == 1u);
+    assert(VK_ACE_DECODER_FRAMES == 128u && VK_ACE_DECODER_LATENT_DIM == 128u);
+    assert(VK_ACE_DECODER_SPEC_FLOATS == 4194304u);
+    assert(VK_ACE_MODE_FP32 == 0 && VK_ACE_MODE_MIX == 1 && VK_ACE_MODE_FP16 == 2);
+
+    std::vector<AcedecTocEntry> entries;
+    uint64_t mx = 0;
+    std::string err;
+    assert(!parse_toc_memory(nullptr, 0, &entries, &mx, &err));
+    const uint8_t bad_magic[] = "BADMAGIC1234";
+    assert(!parse_toc_memory(bad_magic, sizeof(bad_magic), &entries, &mx, &err) && err.find("magic") != std::string::npos);
+
+    {{
+        SparseMmap ok("{blob_path}", {total_fake}ull);
+        assert(parse_toc_memory(ok.data(), ok.len, &entries, &mx, &err) && err.empty());
+        assert(entries.size() == 68u && mx == 8192ull * 8192ull * 2ull);
+        assert(!parse_toc_memory(ok.data(), 24, &entries, &mx, &err) && err.find("truncated") != std::string::npos);
+        assert(!parse_toc_memory(ok.data(), ok.len - 256, &entries, &mx, &err) && err.find("bounds") != std::string::npos);
+    }}
+    {{
+        SparseMmap dup("{tmp_path / 'dup_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(dup.data(), dup.len, &entries, &mx, &err) && err.find("duplicate") != std::string::npos);
+    }}
+    {{
+        SparseMmap badn("{tmp_path / 'bad_name_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(badn.data(), badn.len, &entries, &mx, &err) && err.find("unexpected") != std::string::npos);
+    }}
+    {{
+        SparseMmap oob("{tmp_path / 'oob_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(oob.data(), oob.len, &entries, &mx, &err) && err.find("bounds") != std::string::npos);
+    }}
+    {{
+        SparseMmap hov("{tmp_path / 'hdr_overlap_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(hov.data(), hov.len, &entries, &mx, &err) && err.find("header/TOC") != std::string::npos);
+    }}
+    {{
+        SparseMmap ov("{tmp_path / 'overlap_toc.bin'}", {total_fake}ull);
+        assert(!parse_toc_memory(ov.data(), ov.len, &entries, &mx, &err) && err.find("overlapping") != std::string::npos);
+    }}
+
+    assert(f32_to_f16(0.0f) == 0x0000u);
+    assert(f32_to_f16(-0.0f) == 0x8000u);
+    assert(f32_to_f16(1.0f) == 0x3C00u);
+    assert(f32_to_f16(-1.0f) == 0xBC00u);
+    assert(f32_to_f16(1.5f) == 0x3E00u);
+    assert(f32_to_f16(65504.0f) == 0x7BFFu);
+    assert(f32_to_f16(-65504.0f) == 0xFBFFu);
+    // Overflow -> +-Inf
+    assert(f32_to_f16(65520.0f) == 0x7C00u);
+    assert(f32_to_f16(1e9f) == 0x7C00u);
+    assert(f32_to_f16(-1e9f) == 0xFC00u);
+    // Explicit Inf and NaN
+    assert(f32_to_f16(std::numeric_limits<float>::infinity()) == 0x7C00u);
+    assert(f32_to_f16(-std::numeric_limits<float>::infinity()) == 0xFC00u);
+    uint16_t nan_h = f32_to_f16(std::numeric_limits<float>::quiet_NaN());
+    assert((nan_h & 0x7C00u) == 0x7C00u && (nan_h & 0x03FFu) != 0u);
+    // Subnormals & underflow
+    assert(f32_to_f16(5.960464477539063e-8f) == 0x0001u);  // min positive subnormal 2^-24
+    assert(f32_to_f16(-5.960464477539063e-8f) == 0x8001u);
+    assert(f32_to_f16(6.097555160522461e-5f) == 0x03FFu);  // max subnormal
+    assert(f32_to_f16(6.103515625e-5f) == 0x0400u);        // min positive normal 2^-14
+    assert(f32_to_f16(1e-12f) == 0x0000u);
+    assert(f32_to_f16(-1e-12f) == 0x8000u);
+    // Round-to-nearest-even halfway tie at 1.0 + 2^-11 (rounds to even 1.0) vs 1.0 + 3*2^-11 (rounds to 1.0 + 2^-9)
+    assert(f32_to_f16(1.0f + 1.0f / 2048.0f) == 0x3C00u);
+    assert(f32_to_f16(1.0f + 3.0f / 2048.0f) == 0x3C02u);
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(cpp_src), "-o", str(cpp_exe)], check=True)
+    subprocess.run([str(cpp_exe)], check=True)
