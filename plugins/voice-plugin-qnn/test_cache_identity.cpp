@@ -4,6 +4,7 @@
 #include "cache_identity.h"
 #include "graph_plan.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -1511,28 +1512,150 @@ int main() {
         assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_4 + kGuardNs).empty());
         assert(!hit);
 
-        // c5: Capacity limit (512 entries) clears cleanly without unbounded growth.
+        // c5: Capacity limit (512 entries) clears cleanly and evicts old entries while retaining new ones.
         voice_qnn::clear_verified_sha256_cache();
         std::string first_cap_p;
         std::string first_cap_sha;
+        std::string last_cap_p;
+        std::string last_cap_sha;
         int64_t cap_now = 0;
-        for (size_t i = 0; i < voice_qnn::VerifiedSha256Cache::kMaxEntries + 1u; ++i) {
+        for (size_t i = 0; i < voice_qnn::VerifiedSha256Cache::kMaxEntries; ++i) {
             const std::string cp = sc_dir + "/cap_" + std::to_string(i) + ".bin";
             const std::string body = "CAP_" + std::to_string(i);
             write_file(cp, body);
             if (i == 0) {
                 first_cap_p = cp;
                 first_cap_sha = voice_qnn::sha256_file_hex(cp);
-                cap_now = stat_max_ns(cp) + 10LL * kNsPerSec;
+                cap_now = stat_max_ns(cp) + int64_t{10} * kNsPerSec;
             }
-            const int64_t cur_now = std::max(cap_now, static_cast<int64_t>(stat_max_ns(cp) + int64_t{10} * kNsPerSec));
-            cap_now = cur_now;
-            assert(!voice_qnn::sha256_file_hex_cached(cp, &hit, kGuardNs, cur_now).empty());
+            cap_now = std::max(cap_now, static_cast<int64_t>(stat_max_ns(cp) + int64_t{10} * kNsPerSec));
+            assert(!voice_qnn::sha256_file_hex_cached(cp, &hit, kGuardNs, cap_now).empty());
             assert(!hit);
         }
-        // After the 513th distinct entry triggered clear(), entry 0 MUST miss again.
+        // Exactly at 512 entries, entry 0 MUST still hit.
+        assert(voice_qnn::sha256_file_hex_cached(first_cap_p, &hit, kGuardNs, cap_now) == first_cap_sha);
+        assert(hit);
+        // 513th distinct entry triggers clear() and inserts itself.
+        last_cap_p = sc_dir + "/cap_" + std::to_string(voice_qnn::VerifiedSha256Cache::kMaxEntries) + ".bin";
+        write_file(last_cap_p, "CAP_OVERFLOW");
+        last_cap_sha = voice_qnn::sha256_file_hex(last_cap_p);
+        cap_now = std::max(cap_now, static_cast<int64_t>(stat_max_ns(last_cap_p) + int64_t{10} * kNsPerSec));
+        assert(voice_qnn::sha256_file_hex_cached(last_cap_p, &hit, kGuardNs, cap_now) == last_cap_sha);
+        assert(!hit);
+        // New entry hits while evicted entry 0 misses.
+        assert(voice_qnn::sha256_file_hex_cached(last_cap_p, &hit, kGuardNs, cap_now) == last_cap_sha);
+        assert(hit);
         assert(voice_qnn::sha256_file_hex_cached(first_cap_p, &hit, kGuardNs, cap_now) == first_cap_sha);
         assert(!hit);
+
+        // 9e. Clock rollback invalidates the ENTIRE cache (not just the queried path).
+        voice_qnn::clear_verified_sha256_cache();
+        const std::string rb_a = sc_dir + "/rollback_a.bin";
+        const std::string rb_b = sc_dir + "/rollback_b.bin";
+        write_file(rb_a, "ROLLBACK_A_DATA");
+        write_file(rb_b, "ROLLBACK_B_DATA");
+        const std::string rb_a_sha = voice_qnn::sha256_file_hex(rb_a);
+        const std::string rb_b_sha = voice_qnn::sha256_file_hex(rb_b);
+        const int64_t rb_base = std::max(stat_max_ns(rb_a), stat_max_ns(rb_b)) + int64_t{10} * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_base) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_base) == rb_b_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_base) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_base) == rb_b_sha && hit);
+        // Inject a 1s clock rollback on rb_a -> MUST clear BOTH rb_a and rb_b!
+        const int64_t rb_back = rb_base - kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_back) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_back) == rb_b_sha && !hit);
+        // Next stable calls at rb_back hit again.
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_back) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_back) == rb_b_sha && hit);
+        // clear_verified_sha256_cache() resets last_observed_realtime_ns so a lower timestamp can cache cleanly.
+        voice_qnn::clear_verified_sha256_cache();
+        const int64_t rb_reset_t = rb_base - int64_t{5} * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && hit);
+
+        // 9f. Timestamp nanosecond conversion extreme overflow & invalid-input bounds.
+        {
+            const int64_t i64_max = std::numeric_limits<int64_t>::max();
+            const int64_t i64_min = std::numeric_limits<int64_t>::min();
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_max, 0, i64_max, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_max / kNsPerSec, kNsPerSec - 1, i64_max, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(-1, 0, 10LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_min, 0, 10LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, -1, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, kNsPerSec, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, i64_max, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 0, -1, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 0, 20LL * kNsPerSec, -1));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 500, 10LL * kNsPerSec + 500 + kGuardNs - 1, kGuardNs));
+            assert(voice_qnn::is_timestamp_stable_ns(10, 500, 10LL * kNsPerSec + 500 + kGuardNs, kGuardNs));
+        }
+
+        // 9g. Multi-threaded concurrent verification, invalidation, and rollback safety.
+        {
+            voice_qnn::clear_verified_sha256_cache();
+            const std::string mt_s0 = sc_dir + "/mt_stable_0.bin";
+            const std::string mt_s1 = sc_dir + "/mt_stable_1.bin";
+            const std::string mt_rw = sc_dir + "/mt_rw.bin";
+            write_file(mt_s0, std::string(16384, 'M'));
+            write_file(mt_s1, std::string(16384, 'T'));
+            write_file(mt_rw, "MT_PAYLOAD_A");
+            const std::string sha_s0 = voice_qnn::sha256_file_hex(mt_s0);
+            const std::string sha_s1 = voice_qnn::sha256_file_hex(mt_s1);
+            const std::string sha_rw_a = voice_qnn::sha256_file_hex(mt_rw);
+            write_file(mt_rw, "MT_PAYLOAD_B");
+            const std::string sha_rw_b = voice_qnn::sha256_file_hex(mt_rw);
+            const int64_t mt_now = std::max({stat_max_ns(mt_s0), stat_max_ns(mt_s1), stat_max_ns(mt_rw)}) +
+                                   int64_t{10} * kNsPerSec;
+
+            std::atomic<bool> stop{false};
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> workers;
+            for (int t = 0; t < 4; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int i = 0; i < 150; ++i) {
+                        bool thit = false;
+                        const std::string& p = ((t + i) % 2 == 0) ? mt_s0 : mt_s1;
+                        const std::string& exp = ((t + i) % 2 == 0) ? sha_s0 : sha_s1;
+                        const std::string got = voice_qnn::sha256_file_hex_cached(p, &thit, kGuardNs, mt_now);
+                        if (got != exp) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                });
+            }
+            workers.emplace_back([&]() {
+                for (int i = 0; i < 100 && !stop.load(); ++i) {
+                    if (i % 3 == 0) {
+                        voice_qnn::clear_verified_sha256_cache();
+                    } else if (i % 3 == 1) {
+                        // Trigger clock rollback check against a smaller valid timestamp.
+                        bool thit = false;
+                        const std::string got =
+                            voice_qnn::sha256_file_hex_cached(mt_s0, &thit, kGuardNs, mt_now - kNsPerSec);
+                        if (got != sha_s0) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else {
+                        overwrite_in_place(mt_rw, (i % 2 == 0) ? "MT_PAYLOAD_A" : "MT_PAYLOAD_B");
+                        bool thit = false;
+                        const std::string got =
+                            voice_qnn::sha256_file_hex_cached(mt_rw, &thit, kGuardNs, mt_now);
+                        if (!got.empty() && got != sha_rw_a && got != sha_rw_b) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                }
+            });
+            for (auto& w : workers) {
+                w.join();
+            }
+            stop.store(true);
+            assert(!failed.load());
+        }
 
         // 9d. verify_precompiled_bundle_manifest() hits cache on repeated stable calls
         //     and immediately fails when the artifact is tampered in place.

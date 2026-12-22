@@ -60,6 +60,16 @@ inline int open_regular_nofollow(const std::string& path, struct stat* st_out) {
     return fd;
 }
 
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ~ScopedFd() noexcept {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+};
+
 inline bool file_readable_regular(const std::string& path) {
     int fd = open_regular_nofollow(path, nullptr);
     if (fd < 0) return false;
@@ -157,11 +167,9 @@ public:
     }
 
     bool update_file(const std::string& path) {
-        int fd = open_regular_nofollow(path, nullptr);
-        if (fd < 0) return false;
-        const bool ok = update_fd(fd);
-        ::close(fd);
-        return ok;
+        ScopedFd fd(open_regular_nofollow(path, nullptr));
+        if (fd.fd < 0) return false;
+        return update_fd(fd.fd);
     }
 
     bool update_file_fingerprint(const std::string& path) {
@@ -472,11 +480,14 @@ inline bool is_timestamp_stable_ns(
 struct VerifiedSha256CacheEntry {
     FileStatKey key;
     std::string sha256_hex;
+    int64_t cached_at_ns = -1;
 };
 
 struct VerifiedSha256Cache {
     static constexpr size_t kMaxEntries = 512u;
     std::mutex mu;
+    int64_t last_observed_realtime_ns = -1;
+    uint64_t clock_epoch = 0;
     std::unordered_map<std::string, VerifiedSha256CacheEntry> entries;
 };
 
@@ -489,12 +500,14 @@ inline void clear_verified_sha256_cache() {
     VerifiedSha256Cache& cache = verified_sha256_cache();
     std::lock_guard<std::mutex> lock(cache.mu);
     cache.entries.clear();
+    cache.last_observed_realtime_ns = -1;
+    ++cache.clock_epoch;
 }
 
 // Compute SHA-256 of a regular non-symlink file with process-local stat-keyed caching
 // and racy-stat protection. Every call still enforces `open_regular_nofollow` + `fstat`;
-// files modified or metadata-changed within `racy_guard_ns` (or under clock rollback)
-// always bypass the cache and are never inserted.
+// files modified or metadata-changed within `racy_guard_ns` always bypass the cache,
+// real clock rollbacks invalidate the entire cache, and read/post-fstat mismatches fail closed.
 inline std::string sha256_file_hex_cached(
     const std::string& path,
     bool* out_cache_hit = nullptr,
@@ -505,63 +518,87 @@ inline std::string sha256_file_hex_cached(
         *out_cache_hit = false;
     }
     struct stat st {};
-    const int fd = open_regular_nofollow(path, &st);
-    if (fd < 0) {
+    ScopedFd fd(open_regular_nofollow(path, &st));
+    if (fd.fd < 0) {
         VerifiedSha256Cache& cache = verified_sha256_cache();
         std::lock_guard<std::mutex> lock(cache.mu);
         cache.entries.erase(path);
         return std::string();
     }
 
-    const FileStatKey key = make_file_stat_key(st);
+    const FileStatKey pre_key = make_file_stat_key(st);
     const int64_t now_ns = (now_realtime_ns >= 0) ? now_realtime_ns : current_realtime_ns();
     const bool cacheable =
-        (now_ns >= 0) && (racy_guard_ns >= 0) && (key.size >= 0) &&
-        is_timestamp_stable_ns(key.mtim_sec, key.mtim_nsec, now_ns, racy_guard_ns) &&
-        is_timestamp_stable_ns(key.ctim_sec, key.ctim_nsec, now_ns, racy_guard_ns);
+        (now_ns >= 0) && (racy_guard_ns >= 0) && (pre_key.size >= 0) &&
+        is_timestamp_stable_ns(pre_key.mtim_sec, pre_key.mtim_nsec, now_ns, racy_guard_ns) &&
+        is_timestamp_stable_ns(pre_key.ctim_sec, pre_key.ctim_nsec, now_ns, racy_guard_ns);
 
     VerifiedSha256Cache& cache = verified_sha256_cache();
-    if (cacheable) {
+    uint64_t observed_epoch = 0;
+    {
         std::string cached_hex;
         bool hit = false;
         {
             std::lock_guard<std::mutex> lock(cache.mu);
-            const auto it = cache.entries.find(path);
-            if (it != cache.entries.end() && it->second.key == key) {
-                cached_hex = it->second.sha256_hex;
-                hit = true;
+            bool rolled_back = false;
+            if (now_ns >= 0) {
+                if (cache.last_observed_realtime_ns >= 0 &&
+                    now_ns < cache.last_observed_realtime_ns) {
+                    // System clock moved backwards: invalidate all cached digests.
+                    cache.entries.clear();
+                    cache.last_observed_realtime_ns = now_ns;
+                    ++cache.clock_epoch;
+                    rolled_back = true;
+                } else {
+                    cache.last_observed_realtime_ns =
+                        std::max(cache.last_observed_realtime_ns, now_ns);
+                }
+            }
+            observed_epoch = cache.clock_epoch;
+            if (!rolled_back && cacheable) {
+                const auto it = cache.entries.find(path);
+                if (it != cache.entries.end() && it->second.key == pre_key &&
+                    now_ns >= it->second.cached_at_ns) {
+                    cached_hex = it->second.sha256_hex;
+                    hit = true;
+                }
+            } else if (!cacheable) {
+                cache.entries.erase(path);
             }
         }
         if (hit) {
-            ::close(fd);
             if (out_cache_hit != nullptr) {
                 *out_cache_hit = true;
             }
             return cached_hex;
         }
-    } else {
-        std::lock_guard<std::mutex> lock(cache.mu);
-        cache.entries.erase(path);
     }
 
     // Never hold the cache mutex while performing disk I/O / SHA-256 hashing.
     Sha256 h;
-    const bool read_ok = h.update_fd(fd);
+    const bool read_ok = h.update_fd(fd.fd);
     struct stat post_st {};
-    const bool post_stat_ok = read_ok && (::fstat(fd, &post_st) == 0) &&
-                              (make_file_stat_key(post_st) == key);
-    ::close(fd);
-    if (!read_ok) {
+    const bool post_stat_ok =
+        read_ok && (::fstat(fd.fd, &post_st) == 0) && S_ISREG(post_st.st_mode) &&
+        (make_file_stat_key(post_st) == pre_key);
+    if (!read_ok || !post_stat_ok) {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        const auto it = cache.entries.find(path);
+        if (it != cache.entries.end() && it->second.key == pre_key) {
+            cache.entries.erase(it);
+        }
         return std::string();
     }
     const std::string hex = h.final_hex(64);
-    if (cacheable && post_stat_ok && hex.size() == 64u) {
+    if (cacheable && hex.size() == 64u) {
         std::lock_guard<std::mutex> lock(cache.mu);
-        if (cache.entries.size() >= VerifiedSha256Cache::kMaxEntries &&
-            cache.entries.find(path) == cache.entries.end()) {
-            cache.entries.clear();
+        if (cache.clock_epoch == observed_epoch) {
+            if (cache.entries.size() >= VerifiedSha256Cache::kMaxEntries &&
+                cache.entries.find(path) == cache.entries.end()) {
+                cache.entries.clear();
+            }
+            cache.entries[path] = VerifiedSha256CacheEntry{pre_key, hex, now_ns};
         }
-        cache.entries[path] = VerifiedSha256CacheEntry{key, hex};
     }
     return hex;
 }
@@ -762,15 +799,6 @@ inline bool read_regular_file_bounded(
     std::string* out,
     std::string* err_out
 ) {
-    struct ScopedFd {
-        int fd;
-        explicit ScopedFd(int f) noexcept : fd(f) {}
-        ~ScopedFd() noexcept {
-            if (fd >= 0) ::close(fd);
-        }
-        ScopedFd(const ScopedFd&) = delete;
-        ScopedFd& operator=(const ScopedFd&) = delete;
-    };
     struct stat st {};
     ScopedFd fd(open_regular_nofollow(path, &st));
     if (fd.fd < 0) {
