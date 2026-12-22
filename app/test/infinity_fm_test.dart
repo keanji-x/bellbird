@@ -543,6 +543,467 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 2);
     });
 
+    test('late streaming handoff triggers Seg 3 prebuffer immediately on Seg 2 first playing event at 0ms when npuReleased is true', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Seg 1 releases NPU and triggers Seg 2 prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final seg2 = fake.musicPrebufferCalls.first.segmentId;
+
+      // Seg 1 ends into idle while Seg 2 is still draining GPU -> waitingForLatePrebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          positionMs: 28160,
+          durationMs: 28160,
+          segmentId: seg1,
+          bufferedNext: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Seg 2 hits readyForStreamingHandoff -> Android reports bufferedNext=true -> Flutter calls crossfadeToNext().
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          prebufferSegmentId: seg2,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+
+      // Seg 2 takes over with VERY FIRST playing event at positionMs=0 and inherited npuReleased=true!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: seg2,
+          seed: 1002,
+          bufferedNext: false,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentId, seg2);
+      expect(ctrl.waitingForLatePrebuffer, isFalse);
+      expect(ctrl.npuReleased, isTrue);
+      // Seg 3 prebuffer MUST fire immediately on positionMs=0 without waiting for 30%!
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      // Subsequent ticks past 30% on Seg 2 MUST NOT duplicate Seg 3 prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 28160,
+          segmentId: seg2,
+          seed: 1002,
+          bufferedNext: false,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+    });
+
+    test('promoted streaming handoff with npuReleased=true at 0ms still obeys moderate/severe/critical thermal thresholds', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Seg 1 prebuffers Seg 2 (normal thermal), then hands off into Seg 2 under moderate thermal.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final segMod = fake.musicPrebufferCalls.last.segmentId;
+
+      // Moderate: transitioning into segMod at 0ms with npuReleased=true does NOT fire until 50%.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: segMod,
+          bufferedNext: false,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 11264, // 40%
+          durationMs: 28160,
+          segmentId: segMod,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 14080, // 50%
+          durationMs: 28160,
+          segmentId: segMod,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+      final segSev = fake.musicPrebufferCalls.last.segmentId;
+
+      // Severe: transitioning into segSev at 0ms with npuReleased=true does NOT fire until 70%.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: segSev,
+          bufferedNext: false,
+          thermalLevel: 'severe',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 19712, // 70%
+          durationMs: 28160,
+          segmentId: segSev,
+          thermalLevel: 'severe',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 3);
+      final segCrit = fake.musicPrebufferCalls.last.segmentId;
+
+      // Critical: transitioning into segCrit at 0ms with npuReleased=true never fires.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: segCrit,
+          bufferedNext: false,
+          thermalLevel: 'critical',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 26000,
+          durationMs: 28160,
+          segmentId: segCrit,
+          thermalLevel: 'critical',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 3);
+    });
+
+    test('P1-4: automatic handoff sends automatic=true and PAUSED response preserves buffer without restarting', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Native pause races ahead of automatic handoff and returns code: 'PAUSED'.
+      fake.musicCrossfadeResult = (ok: false, code: 'PAUSED');
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeAutomaticCalls, [true]);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferedNext, isTrue);
+
+      // Explicit manual skipNext() sends automatic=false.
+      fake.musicCrossfadeResult = (ok: true, code: 'OK');
+      await ctrl.skipNext();
+      expect(fake.musicCrossfadeAutomaticCalls.last, isFalse);
+    });
+
+    test('R2 P1-2: automatic handoff returning STOPPED before remote stop event does not restart or prebuffer', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Remote Stop races ahead on native and replies code: 'STOPPED' BEFORE
+      // the remoteAction='stop' event arrives on EventChannel.
+      fake.musicCrossfadeResult = (ok: false, code: 'STOPPED');
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeAutomaticCalls, [true]);
+      expect(fake.musicStartCalls.length, 1);
+      expect(fake.musicPrebufferCalls, isEmpty);
+
+      // Trailing remote stop event completes teardown cleanly.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          remoteAction: 'stop',
+          remoteHandled: true,
+          remoteActionSeq: 77,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.continuousRadioActive, isFalse);
+      expect(fake.musicStartCalls.length, 1);
+      expect(fake.musicPrebufferCalls, isEmpty);
+    });
+
+    test('R2 P2-1: unhandled remote play after bufferingPaused candidate cancellation restarts cleanly or waits when critical', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Enter bufferingPaused while waiting on late prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 28160,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 50,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isTrue);
+
+      // Candidate cancels right before remote Play -> Android emits idle with remoteHandled=false.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          remoteAction: 'play',
+          remoteHandled: false,
+          remoteActionSeq: 51,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      // Flutter recovers immediately by starting a fresh segment instead of stalling idle.
+      expect(fake.musicStartCalls.length, 2);
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // Under critical thermal throttling, unhandled remote play enters wait without starting.
+      final seg2 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg2,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 52,
+          bufferingPaused: true,
+          thermalLevel: 'critical',
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg2,
+          bufferedNext: false,
+          remoteAction: 'play',
+          remoteHandled: false,
+          remoteActionSeq: 53,
+          bufferingPaused: false,
+          thermalLevel: 'critical',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 2);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+    });
+
+    test('R3 P1: remote Play and repeat Play during live in-flight prebuffer keep waiting and hand off to B without restarting', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Seg 1 releases NPU -> Seg 2 prebuffer is in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final seg2 = fake.musicPrebufferCalls.first.segmentId;
+
+      // Seg 1 finishes into idle while Seg 2 is still in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+      expect(ctrl.prebuffering, isTrue);
+
+      // First remote Play arrives while Seg 2 is live (even if remoteHandled=false).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          remoteAction: 'play',
+          remoteHandled: false,
+          remoteActionSeq: 60,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.prebuffering, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Second repeat remote Play arrives while Seg 2 is still live.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 61,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.prebuffering, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Seg 2 becomes ready -> automatic handoff to Seg 2 succeeds cleanly!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          prebufferSegmentId: seg2,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: seg2,
+          bufferedNext: false,
+          npuReleased: true,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentId, seg2);
+      expect(ctrl.waitingForLatePrebuffer, isFalse);
+      expect(ctrl.state, MusicPlaybackState.playing);
+    });
+
     test('npuReleased does not trigger prebuffer when paused, stopped, or playing favorite', () async {
       await ctrl.togglePlayPause();
       final segId = fake.musicStartCalls.first.segmentId;

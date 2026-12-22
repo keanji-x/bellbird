@@ -818,12 +818,23 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (remote == 'play') {
       // R3 P1-2 & R4 P1-2: Android owns remote play execution (never double-consume bufferedNext).
+      // R2 P2-1: If Android returns remoteHandled=false on idle with no buffer to resume
+      // (candidate vanished right before remote Play), recover cleanly here while respecting
+      // thermal/stop limits.
       _bufferingPaused = event.bufferingPaused;
       if (event.state != MusicPlaybackState.idle) {
         _explicitlyStopped = false;
       }
       if (_playingFavoriteId == null) _continuousRadioActive = true;
+      final unhandledIdleRecovery =
+          !event.remoteHandled &&
+          event.state == MusicPlaybackState.idle &&
+          !event.bufferedNext &&
+          event.prebufferSegmentId.isEmpty &&
+          !_explicitlyStopped &&
+          _playingFavoriteId == null;
       final resumingIntoWait =
+          !unhandledIdleRecovery &&
           _prebuffer.prebuffering &&
           !_prebuffer.bufferedNext &&
           !event.bufferedNext &&
@@ -839,6 +850,20 @@ class MusicRadioController extends ChangeNotifier {
         _enterLatePrebufferWait();
         if (_state == MusicPlaybackState.idle) {
           _state = MusicPlaybackState.generating;
+        }
+      } else if (unhandledIdleRecovery) {
+        _prebuffer.failInFlightPrebuffer();
+        if (!allowAutoPrebuffer) {
+          _prebuffer.setAwaitingStartSegmentId(null);
+          _enterLatePrebufferWait();
+        } else {
+          _prebuffer.cancelWait();
+          unawaited(
+            _startNewSegment(
+              ++_opGen,
+              continueRolling: _tune.rollingContinuation,
+            ),
+          );
         }
       }
       _notify();
@@ -948,10 +973,11 @@ class MusicRadioController extends ChangeNotifier {
       _notify();
       return;
     }
-    // Trigger early NPU->GPU overlap prebuffer (normal thermal only) or fall
-    // back to thermal-adaptive progress-ratio prebuffer on in-segment updates.
-    if (!segmentChanged &&
-        allowAutoPrebuffer &&
+    // Trigger early NPU->GPU overlap prebuffer (normal thermal only) — including
+    // immediately on the first `playing` event of a promoted streaming segment
+    // that already inherited `npuReleased == true` — or fall back to the
+    // thermal-adaptive progress-ratio prebuffer on in-segment updates.
+    if (allowAutoPrebuffer &&
         _playingFavoriteId == null &&
         _continuousRadioActive &&
         !_bufferingPaused &&
@@ -966,7 +992,8 @@ class MusicRadioController extends ChangeNotifier {
           !_prebuffer.prebuffering &&
           !_prebuffer.hasPrebufferedFor(event.segmentId)) {
         _triggerPrebuffer(event.segmentId);
-      } else if (_state == MusicPlaybackState.playing &&
+      } else if (!segmentChanged &&
+          _state == MusicPlaybackState.playing &&
           _prebuffer.shouldAutoPrebuffer(
             segmentId: event.segmentId,
             positionMs: _positionMs,
@@ -1074,11 +1101,31 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> _crossfadeOrRestart(int expectedGen) async {
     _prebuffer.setAwaitingStartSegmentId(_prebuffer.prebufferedSegmentId);
-    final res = await bridge.musicCrossfadeToNext();
+    final res = await bridge.musicCrossfadeToNext(automatic: true);
     if (_disposed || expectedGen != _opGen) return;
     if (res.ok) {
       // Keep wait state & prebufferedSegmentId alive until target B emits playing/generating.
       _prebuffer.markCrossfadeStarted();
+      _notify();
+      return;
+    }
+    if (res.code == 'STOPPED' ||
+        _explicitlyStopped ||
+        !_continuousRadioActive) {
+      // Stop raced ahead of automatic handoff: do NOT restart or prebuffer.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.setContinuingForSegmentId(null);
+      _prebuffer.cancelTimer();
+      _notify();
+      return;
+    }
+    if (res.code == 'PAUSED' ||
+        _bufferingPaused ||
+        _state == MusicPlaybackState.paused) {
+      // Pause raced ahead of automatic handoff: stay paused and preserve buffered candidate.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.setContinuingForSegmentId(null);
+      _prebuffer.cancelTimer();
       _notify();
       return;
     }
