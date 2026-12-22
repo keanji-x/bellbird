@@ -363,57 +363,7 @@ impl AccelBackendHealth {
 /// Fast IEEE-754 float32 finiteness check (exponent bits 23..30 are all-ones iff NaN or Inf).
 #[inline]
 pub(crate) fn all_f32_finite(vals: &[f32]) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        use core::arch::aarch64::*;
-        let n = vals.len();
-        let ptr = vals.as_ptr();
-        let mut i = 0usize;
-        unsafe {
-            let exp_mask = vdupq_n_u32(0x7F80_0000u32);
-            let mut bad = vdupq_n_u32(0u32);
-            while i + 16 <= n {
-                let v0 = vceqq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i))), exp_mask),
-                    exp_mask,
-                );
-                let v1 = vceqq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 4))), exp_mask),
-                    exp_mask,
-                );
-                let v2 = vceqq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 8))), exp_mask),
-                    exp_mask,
-                );
-                let v3 = vceqq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 12))), exp_mask),
-                    exp_mask,
-                );
-                bad = vorrq_u32(bad, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
-                i += 16;
-            }
-            while i + 4 <= n {
-                let v0 = vceqq_u32(
-                    vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i))), exp_mask),
-                    exp_mask,
-                );
-                bad = vorrq_u32(bad, v0);
-                i += 4;
-            }
-            if vmaxvq_u32(bad) != 0 {
-                return false;
-            }
-        }
-        vals[i..].iter().all(|v| (v.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut bad = 0u32;
-        for v in vals {
-            bad |= u32::from((v.to_bits() & 0x7F80_0000u32) == 0x7F80_0000u32);
-        }
-        bad == 0
-    }
+    voice_hal::f16_kernels::all_f32_finite(vals)
 }
 
 /// Model-agnostic handle to a compiled AOT accelerator subgraph (QNN HTP, LiteRT, Vulkan, etc.).

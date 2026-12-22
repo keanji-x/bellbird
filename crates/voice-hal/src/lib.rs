@@ -1,30 +1,28 @@
 //! Layer 0: Model-agnostic Multi-Device Voice Hardware Abstraction Layer (`voice-hal`).
 //!
-//! Responsibilities:
-//! - Runtime hardware topology & ISA auto-discovery (`getauxval(AT_HWCAP/AT_HWCAP2)` on ARM64)
-//! - Affinity-pinned cluster thread pool (`ClusterThreadPool`, excluding little cores)
-//! - Canonical-to-device weight layout online repack cache (`RepackCache`, `.qtts` -> `.repack`)
-//! - Arm KleidiAI v1.34.0 C/ASM static microkernel bridge (`SME2 -> i8mm -> sdot -> portable`)
-//! - Core Voice operator primitives (`StaticArena`, `RMSNorm`, `RoPE`, `SwiGLU`, `L<=16 GQA`,
-//!   `CausalConv1D`, `Snake`).
+//! Organized into domain folders:
+//! - `cpu/`: Arm KleidiAI bridge, NEON/FP16 kernels, quantization formats, and repack cache
+//! - `runtime/`: hardware topology & ISA auto-discovery, cluster thread pool, ADPF, and arena
+//! - `abi/`: standalone ABI v3 NPU plugin loader and safe runner (`plugin_abi`)
+//! - `device/`: SoC registry & accelerator authorization (`soc_registry`)
+//! - `probe_report/`: zero-permission hardware profiler (`--features device-probe`)
 
-pub mod adpf;
-pub mod arena;
-pub mod kleidiai;
-pub mod neon_attn;
-pub mod ops;
-pub mod plugin_abi;
+pub mod abi;
+pub mod cpu;
+pub mod device;
 #[cfg(feature = "device-probe")]
 pub mod probe_report;
-pub mod quant;
-pub mod row_q8;
-pub mod repack;
-pub mod soc_registry;
-pub mod thread_pool;
-pub mod topology;
+pub mod runtime;
+
+// Backward-compatible flat re-exports for downstream crates.
+pub use abi::plugin_abi;
+pub use cpu::{f16_kernels, kleidiai, neon_attn, ops, quant, repack, row_q8};
+pub use device::soc_registry;
+pub use runtime::{adpf, arena, thread_pool, topology};
 
 pub use adpf::{query_thermal_headroom, AdpfHintSession, ThermalHeadroom};
 pub use arena::StaticArena;
+pub use f16_kernels::{all_f32_finite, has_arm_fp16};
 pub use kleidiai::{has_arm_kleidiai_kernels, KleidiCpuBackend, RepackedQ4Matrix, RepackedQ4View};
 pub use quant::{CanonicalQ4G32, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
 pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};

@@ -1048,6 +1048,18 @@ fn reset_default_engine_rejected_during_active_custom_voice_operation() {
         crate::reset_default_engine(),
         Err(TtsError::Internal(_))
     ));
+    // unload_model(default_handle) must enforce the same active_streams guard.
+    let active_handle = crate::DEFAULT_TTS_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .unwrap()
+        .protected
+        .handle();
+    assert!(matches!(
+        crate::unload_model(active_handle),
+        Err(TtsError::Internal(_))
+    ));
     assert_eq!(
         bellbird_output_sample_rate(),
         voice_contract::AUDIO_SAMPLE_RATE
@@ -1055,7 +1067,7 @@ fn reset_default_engine_rejected_during_active_custom_voice_operation() {
     release.wait();
     assert!(worker.join().unwrap().unwrap());
 
-    assert!(crate::reset_default_engine().is_ok());
+    assert!(crate::unload_model(active_handle).is_ok());
     assert_eq!(bellbird_output_sample_rate(), 0);
 
     if let Some(binding) = prev {
@@ -1134,6 +1146,79 @@ fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
     assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, sentence_index), 4);
     assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, sentence_done), 8);
     assert_eq!(std::mem::offset_of!(BellbirdBatchChunkMeta, is_final), 9);
+
+    // Assert BellbirdMusicProgress layout AND exact ordered C field declarations match bellbird_bridge.h.
+    use crate::music::BellbirdMusicProgress;
+    assert_eq!(std::mem::size_of::<BellbirdMusicProgress>(), 24);
+    assert_eq!(std::mem::align_of::<BellbirdMusicProgress>(), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, stage), 0);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, flags), 1);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, current), 4);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, total), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, emitted_samples), 16);
+    let progress_start = header
+        .find("typedef struct BellbirdMusicProgress {")
+        .expect("BellbirdMusicProgress struct definition missing from bellbird_bridge.h");
+    let progress_body_start = progress_start + "typedef struct BellbirdMusicProgress {".len();
+    let progress_end = header[progress_body_start..]
+        .find("} BellbirdMusicProgress;")
+        .expect("BellbirdMusicProgress closing typedef missing from bellbird_bridge.h");
+    let progress_fields: Vec<String> = header[progress_body_start..progress_body_start + progress_end]
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        progress_fields,
+        vec![
+            "uint8_t stage;",
+            "uint8_t flags;",
+            "uint8_t _pad[2];",
+            "uint32_t current;",
+            "uint32_t total;",
+            "uint32_t _pad2;",
+            "uint64_t emitted_samples;",
+        ],
+        "BellbirdMusicProgress C field order/types drifted in bellbird_bridge.h"
+    );
+
+    // Assert modality & music stage/flag macros match Rust enums/constants.
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MODALITY_UNKNOWN  {}u",
+        crate::ModelModality::Unknown as u8
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MODALITY_TTS      {}u",
+        crate::ModelModality::Tts as u8
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MODALITY_MUSIC    {}u",
+        crate::ModelModality::Music as u8
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_STAGE_ENCODING_TEXT  {}u",
+        crate::music::MUSIC_STAGE_ENCODING_TEXT
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_STAGE_COMPOSING_LM   {}u",
+        crate::music::MUSIC_STAGE_COMPOSING_LM
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_STAGE_RENDERING_FLOW {}u",
+        crate::music::MUSIC_STAGE_RENDERING_FLOW
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_STAGE_DECODING_AUDIO {}u",
+        crate::music::MUSIC_STAGE_DECODING_AUDIO
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_STAGE_DONE           {}u",
+        crate::music::MUSIC_STAGE_DONE
+    )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_FLAG_NPU_RELEASED    {}u",
+        crate::music::MUSIC_FLAG_NPU_RELEASED
+    )));
 
     // Assert key numeric macros in bellbird_bridge.h match Rust constants.
     assert!(header.contains(&format!(

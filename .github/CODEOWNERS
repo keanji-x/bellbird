@@ -9,8 +9,8 @@
 /crates/voice-hal/include/ @keanji-x
 /crates/voice-hal/soc_registry.toml @keanji-x
 /crates/voice-hal/build.rs @keanji-x
-/crates/voice-hal/src/plugin_abi.rs @keanji-x
-/crates/voice-hal/src/topology.rs @keanji-x
+/crates/voice-hal/src/abi/plugin_abi.rs @keanji-x
+/crates/voice-hal/src/runtime/topology.rs @keanji-x
 
 # CI/CD, branch governance & release automation
 /.github/ @keanji-x

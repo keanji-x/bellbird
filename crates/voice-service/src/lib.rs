@@ -32,9 +32,11 @@ use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
 use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
 #[cfg(any(feature = "voxcpm", feature = "ming"))]
-use voice_runtime::package::{ModelArch, QttsContainer};
+use voice_runtime::package::ModelArch;
+#[cfg(any(feature = "voxcpm", feature = "ming", feature = "ace"))]
+use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
-#[cfg(any(feature = "voxcpm", feature = "ming"))]
+#[cfg(any(feature = "voxcpm", feature = "ming", feature = "ace"))]
 use voice_runtime::ModelLoadRequest;
 pub use voice_runtime::{
     EngineRuntime, LoadedModel, LoadedModelInfo, ModelHandle, ModelLoadConfig, NpuLeaseGuard,
@@ -259,7 +261,9 @@ pub fn load_model(
 
 /// Unload a model from the global [`EngineRuntime`], clearing the default TTS binding if matched.
 ///
-/// Serialized with [`init_engine`] via `INIT_MUTEX` only for the default TTS binding.
+/// Serialized with [`init_engine`] via `INIT_MUTEX` only for the default binding.
+/// When unloading `DEFAULT_TTS_SLOT`, acquires `VOICES_DIR_APPLY_MUTEX` (matching
+/// [`reset_default_engine`]) and rejects if `active_streams > 0` before taking the slot.
 /// Non-default handles drop `INIT_MUTEX` BEFORE calling [`EngineRuntime::unload_take`], so
 /// arbitrary model destructors never execute under `INIT_MUTEX`. Service-owned handles that are
 /// NOT the default TTS binding (such as the active prosody proxy handle) remain protected and
@@ -273,10 +277,26 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
             .as_ref()
             .is_some_and(|b| b.protected.handle() == handle);
         if is_tts {
-            let binding = DEFAULT_TTS_SLOT
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let _apply_guard = VOICES_DIR_APPLY_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let binding = {
+                let mut slot = DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(b) = slot.as_ref() {
+                    if b.protected.handle() == handle {
+                        if b.active_streams.load(Ordering::Acquire) > 0 {
+                            return Err(TtsError::Internal(
+                                "cannot unload model while synthesis stream is active".into(),
+                            ));
+                        }
+                        slot.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
             match binding {
                 Some(b) => match runtime().unload_protected_take(b.protected) {
                     Ok(removed) => Some((b.pipeline, b.thermal, b.source, removed)),
