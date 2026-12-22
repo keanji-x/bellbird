@@ -153,10 +153,16 @@ impl Drop for PipelineReentrantGuard {
     }
 }
 
-/// Cancellable NPU stage gate allowing cross-segment NPU || GPU overlap while failing fast
+struct NpuStageState {
+    holder: Option<ThreadId>,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
+
+/// Cancellable FIFO NPU stage gate allowing cross-segment NPU || GPU overlap while failing fast
 /// on same-thread reentrancy and waking waiters promptly on cancellation.
 struct NpuStageGate {
-    holder: Mutex<Option<ThreadId>>,
+    state: Mutex<NpuStageState>,
     cv: Condvar,
 }
 
@@ -166,39 +172,67 @@ struct NpuStageGuard<'a> {
 
 impl Drop for NpuStageGuard<'_> {
     fn drop(&mut self) {
-        let mut holder = self.gate.holder.lock().unwrap_or_else(|e| e.into_inner());
-        *holder = None;
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.holder = None;
         self.gate.cv.notify_all();
     }
 }
 
 impl NpuStageGate {
     fn new() -> Self {
-        Self { holder: Mutex::new(None), cv: Condvar::new() }
+        Self {
+            state: Mutex::new(NpuStageState {
+                holder: None,
+                next_ticket: 0,
+                queue: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
     }
 
     fn acquire(&self, cancel: &CancelToken) -> Result<NpuStageGuard<'_>, TtsError> {
         let me = std::thread::current().id();
-        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.holder == Some(me) {
+            return Err(TtsError::Internal(
+                "AceMusicPipeline generation already in progress".into(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        st.queue.push_back(ticket);
         loop {
-            if *holder == Some(me) {
+            if st.holder == Some(me) {
+                st.queue.retain(|&t| t != ticket);
+                self.cv.notify_all();
                 return Err(TtsError::Internal(
                     "AceMusicPipeline generation already in progress".into(),
                 ));
             }
             if cancel.is_cancelled() {
+                st.queue.retain(|&t| t != ticket);
+                self.cv.notify_all();
                 return Err(TtsError::Cancelled);
             }
-            if holder.is_none() {
-                *holder = Some(me);
+            if st.holder.is_none() && st.queue.front().copied() == Some(ticket) {
+                st.queue.pop_front();
+                st.holder = Some(me);
                 return Ok(NpuStageGuard { gate: self });
             }
             let (next, _) = self
                 .cv
-                .wait_timeout(holder, Duration::from_millis(10))
+                .wait_timeout(st, Duration::from_millis(10))
                 .unwrap_or_else(|e| e.into_inner());
-            holder = next;
+            st = next;
         }
+    }
+
+    #[cfg(test)]
+    fn is_held(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).holder.is_some()
     }
 }
 
@@ -1481,7 +1515,7 @@ mod tests {
             &mut |lat| {
                 // on_npu_released runs after all DiT windows finished and FLOW_SHARDS are parked,
                 // while npu_guard is still held so waiters cannot wake before publication completes.
-                let gate_held = pipe.npu_gate.holder.lock().unwrap().is_some();
+                let gate_held = pipe.npu_gate.is_held();
                 release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_held));
             },
         ).unwrap();

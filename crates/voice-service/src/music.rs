@@ -118,8 +118,16 @@ impl RollingAnchorStore {
             let Some(node) = self.nodes.get(&seq) else {
                 return false;
             };
-            if matches!(node.state, AnchorNodeState::RolledBack) {
-                return false;
+            match node.state {
+                AnchorNodeState::RolledBack => return false,
+                AnchorNodeState::InFlight | AnchorNodeState::Pending(_) => {
+                    if node.cancel.is_cancelled() {
+                        return false;
+                    }
+                }
+                AnchorNodeState::ReadyToCommit(_)
+                | AnchorNodeState::Committed
+                | AnchorNodeState::Cleared => {}
             }
             match node.dep_seq {
                 None => return true,
@@ -129,6 +137,10 @@ impl RollingAnchorStore {
     }
 
     /// Resolve the reference latent for `my_seq` (called only after acquiring the NPU gate).
+    ///
+    /// Ignores `cancel.is_cancelled()` on nodes that cleanly consumed EOF (`ReadyToCommit`,
+    /// `Committed`, `Cleared`) because `MusicStreamHandle::drop()` unconditionally cancels the
+    /// stream token even after normal EOF completion.
     fn resolve_reference(&mut self, my_seq: u64) -> Option<Vec<f32>> {
         let sid = {
             let me = self.nodes.get(&my_seq)?;
@@ -140,35 +152,43 @@ impl RollingAnchorStore {
 
         let mut picked_dep: Option<u64> = None;
         let mut picked_latents: Option<Vec<f32>> = None;
-        let mut blocked = false;
-        let mut stop_at_committed = false;
 
         for (&seq, node) in self.nodes.range(..my_seq).rev() {
-            if matches!(node.state, AnchorNodeState::RolledBack) || node.cancel.is_cancelled() {
-                continue;
-            }
-            if matches!(node.state, AnchorNodeState::Cleared) {
-                blocked = true;
-                break;
-            }
-            if node.session_id.as_deref() != Some(sid.as_str()) {
-                blocked = true;
-                break;
-            }
             match &node.state {
-                AnchorNodeState::Pending(anchor) | AnchorNodeState::ReadyToCommit(anchor) => {
-                    if anchor.is_valid() && self.ancestors_healthy(seq) {
+                AnchorNodeState::RolledBack | AnchorNodeState::InFlight => continue,
+                AnchorNodeState::Cleared => return None,
+                AnchorNodeState::Committed => {
+                    if node.session_id.as_deref() != Some(sid.as_str()) {
+                        return None;
+                    }
+                    break;
+                }
+                AnchorNodeState::ReadyToCommit(anchor) => {
+                    if !self.ancestors_healthy(seq) {
+                        continue;
+                    }
+                    if node.session_id.as_deref() != Some(sid.as_str()) {
+                        return None;
+                    }
+                    if anchor.is_valid() {
                         picked_dep = Some(seq);
                         picked_latents = Some(anchor.latents.clone());
                         break;
                     }
                 }
-                AnchorNodeState::Committed => {
-                    stop_at_committed = true;
-                    break;
+                AnchorNodeState::Pending(anchor) => {
+                    if node.cancel.is_cancelled() || !self.ancestors_healthy(seq) {
+                        continue;
+                    }
+                    if node.session_id.as_deref() != Some(sid.as_str()) {
+                        return None;
+                    }
+                    if anchor.is_valid() {
+                        picked_dep = Some(seq);
+                        picked_latents = Some(anchor.latents.clone());
+                        break;
+                    }
                 }
-                AnchorNodeState::InFlight => continue,
-                AnchorNodeState::Cleared | AnchorNodeState::RolledBack => unreachable!(),
             }
         }
 
@@ -178,17 +198,29 @@ impl RollingAnchorStore {
             }
             return Some(latents);
         }
-        if blocked {
-            return None;
-        }
-        let _ = stop_at_committed;
         if let Some((c_seq, c_anchor)) = self.committed.as_ref() {
             if *c_seq < my_seq
                 && *c_seq > self.last_cleared_seq
                 && c_anchor.session_id == sid
                 && c_anchor.is_valid()
             {
-                return Some(c_anchor.latents.clone());
+                let blocked_after_committed = self
+                    .nodes
+                    .range((c_seq.saturating_add(1))..my_seq)
+                    .any(|(_, n)| match &n.state {
+                        AnchorNodeState::Cleared => true,
+                        AnchorNodeState::RolledBack | AnchorNodeState::InFlight => false,
+                        AnchorNodeState::Pending(_) => {
+                            !n.cancel.is_cancelled()
+                                && n.session_id.as_deref() != Some(sid.as_str())
+                        }
+                        AnchorNodeState::ReadyToCommit(_) | AnchorNodeState::Committed => {
+                            n.session_id.as_deref() != Some(sid.as_str())
+                        }
+                    });
+                if !blocked_after_committed {
+                    return Some(c_anchor.latents.clone());
+                }
             }
         }
         None
@@ -234,6 +266,20 @@ impl RollingAnchorStore {
         self.gc_nodes();
     }
 
+    fn mark_committed_and_detach(&mut self, seq: u64) {
+        if let Some(node) = self.nodes.get_mut(&seq) {
+            node.state = AnchorNodeState::Committed;
+            node.dep_seq = None;
+        }
+        // Detach direct children once the parent is permanently committed so older
+        // ancestors can be GC'd immediately and long rolling chains stay O(1).
+        for child in self.nodes.values_mut() {
+            if child.dep_seq == Some(seq) {
+                child.dep_seq = None;
+            }
+        }
+    }
+
     fn commit_eof(&mut self, my_seq: u64, tail_candidate: Option<RollingLatentAnchor>) {
         let Some(kind) = self.nodes.get(&my_seq).map(|n| n.kind) else {
             return;
@@ -245,6 +291,7 @@ impl RollingAnchorStore {
                         return;
                     }
                     node.state = AnchorNodeState::Cleared;
+                    node.dep_seq = None;
                 }
                 if my_seq > self.last_cleared_seq {
                     self.last_cleared_seq = my_seq;
@@ -256,10 +303,12 @@ impl RollingAnchorStore {
                 self.gc_nodes();
             }
             AnchorNodeKind::Neutral => {
-                if let Some(node) = self.nodes.get_mut(&my_seq) {
-                    if !matches!(node.state, AnchorNodeState::RolledBack) {
-                        node.state = AnchorNodeState::Committed;
-                    }
+                if self
+                    .nodes
+                    .get(&my_seq)
+                    .is_some_and(|n| !matches!(n.state, AnchorNodeState::RolledBack))
+                {
+                    self.mark_committed_and_detach(my_seq);
                 }
                 self.drain_promotable();
                 self.gc_nodes();
@@ -279,15 +328,20 @@ impl RollingAnchorStore {
                             _ => None,
                         })
                     });
-                let Some(node) = self.nodes.get_mut(&my_seq) else {
-                    return;
-                };
-                if matches!(node.state, AnchorNodeState::RolledBack) {
+                let is_rolled_back = self
+                    .nodes
+                    .get(&my_seq)
+                    .is_none_or(|n| matches!(n.state, AnchorNodeState::RolledBack));
+                if is_rolled_back {
                     return;
                 }
                 match candidate {
-                    Some(anchor) => node.state = AnchorNodeState::ReadyToCommit(anchor),
-                    None => node.state = AnchorNodeState::Committed,
+                    Some(anchor) => {
+                        if let Some(node) = self.nodes.get_mut(&my_seq) {
+                            node.state = AnchorNodeState::ReadyToCommit(anchor);
+                        }
+                    }
+                    None => self.mark_committed_and_detach(my_seq),
                 }
                 self.drain_promotable();
                 self.gc_nodes();
@@ -319,9 +373,7 @@ impl RollingAnchorStore {
             if !parent_ready {
                 continue;
             }
-            if let Some(node) = self.nodes.get_mut(&seq) {
-                node.state = AnchorNodeState::Committed;
-            }
+            self.mark_committed_and_detach(seq);
             let newer_than_clear = seq > self.last_cleared_seq;
             let newer_than_committed = self.committed.as_ref().is_none_or(|(c_seq, _)| seq > *c_seq);
             if newer_than_clear && newer_than_committed && ready_anchor.is_valid() {
@@ -378,6 +430,11 @@ impl RollingAnchorStore {
         self.nodes
             .values()
             .any(|n| matches!(n.state, AnchorNodeState::Pending(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 }
 
@@ -1075,7 +1132,14 @@ impl MusicStreamHandle {
                     }
                 }
             })
-            .map_err(|e| TtsError::Internal(format!("spawn music worker failed: {e}")))?;
+            .map_err(|e| {
+                if let (Some(store), Some(seq)) = (rolling_anchor.as_ref(), my_seq) {
+                    if let Ok(mut guard) = store.lock() {
+                        guard.rollback(seq);
+                    }
+                }
+                TtsError::Internal(format!("spawn music worker failed: {e}"))
+            })?;
 
         Ok(Self {
             queue,
@@ -2348,5 +2412,229 @@ mod tests {
         drop(hd);
         assert_eq!(err, TtsError::Cancelled);
         assert!(t0.elapsed() < Duration::from_millis(100), "cancel+join took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn dropped_completed_nodes_preserve_boundaries_and_gc_stays_bounded() {
+        let mk_lat = |val: f32| vec![val; 4 * ROLLING_LATENT_DIM];
+
+        struct SimpleRefRunner {
+            tag: f32,
+            seen_ref: Arc<Mutex<Option<Vec<f32>>>>,
+            after_release: Option<Arc<WaitGate>>,
+        }
+        impl MusicRunner for SimpleRefRunner {
+            fn run_streaming(
+                &self,
+                _: &MusicRequestParams,
+                _: Option<&[f32]>,
+                _: &CancelToken,
+                _: &mut dyn FnMut(u8, u32, u32),
+                _: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                unreachable!()
+            }
+            fn run_streaming_with_hooks(
+                &self,
+                _: &MusicRequestParams,
+                initial_reference: Option<&[f32]>,
+                cancel: &CancelToken,
+                _: &mut dyn FnMut(u8, u32, u32),
+                on_pcm_f32: &mut dyn FnMut(&[f32]),
+                on_npu_released: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
+                let lat = vec![self.tag; 4 * ROLLING_LATENT_DIM];
+                on_npu_released(&lat);
+                if let Some(g) = &self.after_release {
+                    assert!(g.wait_timeout(Duration::from_secs(5)));
+                }
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                on_pcm_f32(&[0.1, -0.1]);
+                Ok(Some(RollingLatentTail { latents: lat, frames: 4 }))
+            }
+        }
+        let drain_and_drop = |h: MusicStreamHandle| {
+            let mut buf = [0u8; 32];
+            while h.read_pcm_into(&mut buf).unwrap().is_some() {}
+            drop(h); // unconditionally cancels token after clean EOF
+        };
+        let wait_rel = |h: &MusicStreamHandle| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while h.progress().flags & MUSIC_FLAG_NPU_RELEASED == 0 {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for NPU_RELEASED");
+                std::thread::yield_now();
+            }
+        };
+        let p_roll = |cont: bool, sid: &str| {
+            parse_music_request_json(&format!(
+                r#"{{"caption":"rolling","duration_secs":10.0,"continue_rolling":{cont},"rolling_session_id":"{sid}"}}"#
+            ))
+            .unwrap()
+        };
+        let p_clear = || parse_music_request_json(r#"{"caption":"clear","duration_secs":10.0}"#).unwrap();
+
+        // 1. Channel switch: A(s1) pending -> B(s2) EOF & Drop -> C(s2) MUST read B (not blocked by A).
+        {
+            let store = Arc::new(Mutex::new(RollingAnchorStore::default()));
+            let ga = Arc::new(WaitGate::new());
+            let ha = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 1.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&ga)) }),
+                p_roll(false, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&ha);
+            let hb = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 2.0, seen_ref: Arc::new(Mutex::new(None)), after_release: None }),
+                p_roll(false, "s2"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hb);
+
+            let seen_c = Arc::new(Mutex::new(None));
+            let hc = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 3.0, seen_ref: Arc::clone(&seen_c), after_release: None }),
+                p_roll(true, "s2"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hc);
+            assert_eq!(seen_c.lock().unwrap().as_deref(), Some(mk_lat(2.0).as_slice()));
+            ga.open();
+            drain_and_drop(ha);
+        }
+
+        // 2. Non-rolling clear: A(s1) pending -> B clear & Drop -> C(s1) MUST see None (not re-read A).
+        {
+            let store = Arc::new(Mutex::new(RollingAnchorStore::default()));
+            let ga = Arc::new(WaitGate::new());
+            let ha = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 1.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&ga)) }),
+                p_roll(false, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&ha);
+            let hb = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 2.0, seen_ref: Arc::new(Mutex::new(None)), after_release: None }),
+                p_clear(),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hb);
+
+            let seen_c = Arc::new(Mutex::new(None));
+            let hc = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 3.0, seen_ref: Arc::clone(&seen_c), after_release: None }),
+                p_roll(true, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hc);
+            assert!(seen_c.lock().unwrap().is_none(), "C must not cross Cleared boundary to re-read A");
+            ga.open();
+            drain_and_drop(ha);
+        }
+
+        // 3. Child completes first: A(s1) pending -> B(s1) EOF & Drop -> C(s1) MUST read B (not skip back to A).
+        {
+            let store = Arc::new(Mutex::new(RollingAnchorStore::default()));
+            let ga = Arc::new(WaitGate::new());
+            let ha = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 1.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&ga)) }),
+                p_roll(false, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&ha);
+            let hb = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 2.0, seen_ref: Arc::new(Mutex::new(None)), after_release: None }),
+                p_roll(true, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hb);
+
+            let seen_c = Arc::new(Mutex::new(None));
+            let hc = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 3.0, seen_ref: Arc::clone(&seen_c), after_release: None }),
+                p_roll(true, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hc);
+            assert_eq!(seen_c.lock().unwrap().as_deref(), Some(mk_lat(2.0).as_slice()));
+            ga.open();
+            drain_and_drop(ha);
+            assert_eq!(store.lock().unwrap().committed_ref().unwrap().latents, mk_lat(3.0));
+        }
+
+        // 4. P2-1: Ancestor A cancelled (not yet rolled back) while B(dep=A) is Pending ->
+        //          C must NOT read B's derived anchor.
+        {
+            let mut store = RollingAnchorStore::default();
+            let ca = CancelToken::new();
+            let cb = CancelToken::new();
+            let cc = CancelToken::new();
+            let sa = store.register_stream(Some("s1".into()), ca.clone(), AnchorNodeKind::RollingSet);
+            store.publish_pending(sa, RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(1.0), frames: 4 });
+            let sb = store.register_stream(Some("s1".into()), cb, AnchorNodeKind::RollingSet);
+            assert_eq!(store.resolve_reference(sb).as_deref(), Some(mk_lat(1.0).as_slice()));
+            store.publish_pending(sb, RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(2.0), frames: 4 });
+
+            // Cancel A without calling rollback(sa) yet.
+            ca.cancel();
+            let sc = store.register_stream(Some("s1".into()), cc, AnchorNodeKind::RollingSet);
+            assert!(store.resolve_reference(sc).is_none(), "descendant of cancelled pending ancestor must be ignored");
+        }
+
+        // 5. P2-4: 50 consecutive overlapping rolling segments keep store.node_count() <= 4.
+        {
+            let mut store = RollingAnchorStore::default();
+            let mut prev: Option<(u64, f32)> = None;
+            for i in 1..=50u32 {
+                let seq = store.register_stream(Some("s1".into()), CancelToken::new(), AnchorNodeKind::RollingSet);
+                let seen = store.resolve_reference(seq);
+                if let Some((_, ptag)) = prev {
+                    assert_eq!(seen.as_deref(), Some(mk_lat(ptag).as_slice()));
+                } else {
+                    assert!(seen.is_none());
+                }
+                let anchor = RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(i as f32), frames: 4 };
+                store.publish_pending(seq, anchor.clone());
+                if let Some((pseq, _)) = prev {
+                    store.commit_eof(pseq, None);
+                }
+                prev = Some((seq, i as f32));
+                assert!(store.node_count() <= 4, "step {i}: node_count={} exceeded 4", store.node_count());
+            }
+            if let Some((last_seq, last_tag)) = prev {
+                store.commit_eof(last_seq, None);
+                assert_eq!(store.committed_ref().unwrap().latents, mk_lat(last_tag));
+                assert!(store.node_count() <= 4);
+            }
+        }
     }
 }
