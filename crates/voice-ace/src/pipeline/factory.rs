@@ -183,6 +183,7 @@ impl LoadedModel for AceLoadedModel {
     }
 
     fn park_npu(&self) -> Result<(), TtsError> {
+        self.pipeline.park_resident_npu()?;
         self.active.store(false, Ordering::Release);
         Ok(())
     }

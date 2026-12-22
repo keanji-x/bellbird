@@ -721,139 +721,284 @@ pub fn generate_dspark_in_memory(
     )
 }
 
+/// Stateful incremental lossless DSpark speculative decoding session.
+pub struct DsparkSession {
+    b: usize,
+    v: usize,
+    cap: usize,
+    n_visits: usize,
+    gdn_layers: usize,
+    exp_gdn: usize,
+    exp_tr: usize,
+    prefix_len: usize,
+    max_tokens: usize,
+    history: Vec<usize>,
+    prev_gdn: Vec<Vec<f32>>,
+    has_override: bool,
+    rng: u64,
+    stats: DsparkStats,
+    finished: bool,
+    initial_progress_emitted: bool,
+    gdn_scratch: Vec<Vec<f32>>,
+    verify: VerifyOutput,
+    draft_row: Vec<f32>,
+    draft_probs: Vec<Vec<f32>>,
+    target_row: Vec<f32>,
+    target_probs: Vec<f32>,
+    order_scratch: Vec<usize>,
+    block_toks: Vec<usize>,
+    draft_hist: Vec<usize>,
+    pool: DsparkWorkerPool,
+}
+
+impl DsparkSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        backend: &dyn DsparkBackend,
+        markov: &MarkovHead,
+        prefix_len: usize,
+        first_token: usize,
+        mut prev_gdn: Vec<Vec<f32>>,
+        initial_has_override: bool,
+        max_tokens: usize,
+        seed: u64,
+    ) -> Result<Self, TtsError> {
+        let (b, v, cap, n_visits, gdn_layers) = (
+            backend.block_size(),
+            backend.vocab_size(),
+            backend.capacity(),
+            backend.num_visits(),
+            backend.gdn_layers_per_shard(),
+        );
+        if b < 2 || v == 0 || markov.vocab() != v || prefix_len == 0 || max_tokens == 0 || first_token >= v || n_visits == 0 || gdn_layers == 0 {
+            return Err(invalid("invalid DSpark generation dimensions or first_token"));
+        }
+        if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cap) {
+            return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({cap})")));
+        }
+        let exp_gdn = gdn_layers.checked_mul(GDN_LAYER_ELEMS).ok_or_else(|| invalid("gdn size overflow"))?;
+        let exp_tr = gdn_layers.checked_mul(TRACE_LAYER_ELEMS).ok_or_else(|| invalid("trace size overflow"))?;
+        if prev_gdn.len() != n_visits || prev_gdn.iter().any(|s| s.len() != exp_gdn) {
+            return Err(invalid("initial GDN state count or shape mismatch"));
+        }
+        for s in &mut prev_gdn {
+            roundtrip_f16_vec(s)?;
+        }
+        let mut history = Vec::with_capacity(max_tokens);
+        history.push(first_token);
+        let finished = history.len() >= max_tokens;
+        Ok(Self {
+            b,
+            v,
+            cap,
+            n_visits,
+            gdn_layers,
+            exp_gdn,
+            exp_tr,
+            prefix_len,
+            max_tokens,
+            history,
+            prev_gdn,
+            has_override: initial_has_override,
+            rng: seed,
+            stats: DsparkStats::default(),
+            finished,
+            initial_progress_emitted: false,
+            gdn_scratch: vec![vec![0.0f32; exp_gdn]; n_visits],
+            verify: VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() },
+            draft_row: vec![0.0f32; v],
+            draft_probs: vec![vec![0.0f32; v]; b - 1],
+            target_row: vec![0.0f32; v + 2],
+            target_probs: vec![0.0f32; v + 2],
+            order_scratch: Vec::with_capacity(v + 2),
+            block_toks: Vec::with_capacity(b),
+            draft_hist: Vec::with_capacity(max_tokens + b),
+            pool: DsparkWorkerPool::new(3),
+        })
+    }
+
+    pub fn tokens(&self) -> &[usize] { &self.history }
+    pub fn is_finished(&self) -> bool { self.finished }
+    pub fn into_result(self) -> DsparkResult { DsparkResult { tokens: self.history, stats: self.stats } }
+
+    /// Advance speculative decoding until `tokens().len() >= target_tokens.min(max_tokens)`
+    /// or EOS/completion. Returns `true` iff generation has finished.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_until<'p, 's>(
+        &mut self,
+        backend: &mut dyn DsparkBackend,
+        markov: &MarkovHead,
+        target_tokens: usize,
+        params: SampleParams,
+        mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+        mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+        cancel: &CancelToken,
+    ) -> Result<bool, TtsError> {
+        params.validate()?;
+        if backend.block_size() != self.b
+            || backend.vocab_size() != self.v
+            || backend.capacity() != self.cap
+            || backend.num_visits() != self.n_visits
+            || backend.gdn_layers_per_shard() != self.gdn_layers
+            || markov.vocab() != self.v
+        {
+            return Err(invalid("DSpark backend or Markov dims changed across step_until calls"));
+        }
+        if !self.initial_progress_emitted {
+            self.initial_progress_emitted = true;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(self.history.len(), self.max_tokens);
+            }
+        }
+        if self.finished {
+            return Ok(true);
+        }
+        let (b, v, cap, n_visits, gdn_layers, exp_gdn, exp_tr) =
+            (self.b, self.v, self.cap, self.n_visits, self.gdn_layers, self.exp_gdn, self.exp_tr);
+        let limit = target_tokens.min(self.max_tokens);
+        while self.history.len() < limit && !self.finished {
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            let pos = self.prefix_len + self.history.len() - 1;
+            let anchor = *self.history.last().unwrap();
+            let ov: Vec<Option<&[f32]>> = if self.has_override {
+                self.prev_gdn.iter().map(|s| Some(s.as_slice())).collect()
+            } else {
+                vec![None; n_visits]
+            };
+            // Single-step tail when remaining capacity < block_size (target-only, no taps/append_kv).
+            if pos + b > cap {
+                let single = backend.verify_single(pos, anchor, &ov, cancel)?;
+                if single.logits.len() != v || single.gdn_outs.len() != n_visits || single.gdn_outs.iter().any(|o| o.len() != exp_gdn) {
+                    return Err(invalid("verify_single returned malformed tensor dimensions"));
+                }
+                ensure_finite("single logits", &single.logits)?;
+                if !single.eos_logit.0.is_finite() || !single.eos_logit.1.is_finite() { return Err(invalid("non-finite single eos_logit")); }
+                copy_roundtrip_f16_parallel(&single.gdn_outs, &mut self.gdn_scratch, Some(&self.pool))?;
+                fill_target_row_with_eos(&single.logits, self.history.len(), single.eos_logit, &mut self.target_row)?;
+                sampling_probs_into(&mut self.target_row, &self.history, &params, &mut self.target_probs, &mut self.order_scratch)?;
+                let next = sample_weights(&self.target_probs, 1.0, &mut self.rng);
+                self.stats.tail_steps += 1;
+                std::mem::swap(&mut self.prev_gdn, &mut self.gdn_scratch);
+                self.has_override = false;
+                if next >= v {
+                    self.finished = true;
+                    if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+                    break;
+                }
+                self.history.push(next);
+                if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
+                if self.history.len() >= self.max_tokens {
+                    self.finished = true;
+                }
+                if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+                continue;
+            }
+            let draft_base = backend.draft_logits(pos, anchor, cancel)?;
+            if draft_base.len() != b * v { return Err(invalid(format!("draft_logits len {} != {}", draft_base.len(), b * v))); }
+            ensure_finite("draft logits", &draft_base)?;
+            self.block_toks.clear();
+            self.block_toks.push(anchor);
+            self.draft_hist.clear();
+            self.draft_hist.extend_from_slice(&self.history);
+            for (idx, q_buf) in self.draft_probs.iter_mut().enumerate() {
+                self.draft_row.copy_from_slice(&draft_base[idx * v..(idx + 1) * v]);
+                markov.add_bias_with_pool(self.block_toks[idx], &mut self.draft_row, Some(&self.pool))?;
+                sampling_probs_into(&mut self.draft_row, &self.draft_hist, &params, q_buf, &mut self.order_scratch)?;
+                let tok = sample_weights(q_buf, 1.0, &mut self.rng);
+                self.block_toks.push(tok);
+                self.draft_hist.push(tok);
+            }
+            backend.verify_block_into(pos, &self.block_toks, &ov, &mut self.verify, cancel)?;
+            if self.verify.logits.len() != b * v || self.verify.eos_logits.len() != b || self.verify.gdn_outs.len() != n_visits
+                || self.verify.gdn_outs.iter().any(|o| o.len() != exp_gdn) || self.verify.gdn_traces.len() != n_visits
+                || self.verify.gdn_traces.iter().any(|t| t.len() != exp_tr) || self.verify.taps.is_empty() || !self.verify.taps.len().is_multiple_of(b)
+            {
+                return Err(invalid("verify_block returned malformed tensor dimensions"));
+            }
+            // Validate every raw verify tensor before acceptance, progress callbacks, or append_kv.
+            ensure_finite("verify logits", &self.verify.logits)?;
+            if self.verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
+            ensure_finite("verify taps", &self.verify.taps)?;
+            ensure_all_finite_parallel("verify gdn_out", &self.verify.gdn_outs, Some(&self.pool))?;
+            ensure_all_finite_parallel("verify gdn_trace", &self.verify.gdn_traces, Some(&self.pool))?;
+            let taps_dim = self.verify.taps.len() / b;
+            self.stats.rounds += 1;
+            self.stats.drafted += b - 1;
+            let (mut m, mut stopped) = (0usize, false);
+            for slot in 0..b {
+                // Keep exact block boundaries relative to max_tokens (not step target_tokens).
+                if self.history.len() >= self.max_tokens { break; }
+                fill_target_row_with_eos(&self.verify.logits[slot * v..(slot + 1) * v], self.history.len(), self.verify.eos_logits[slot], &mut self.target_row)?;
+                sampling_probs_into(&mut self.target_row, &self.history, &params, &mut self.target_probs, &mut self.order_scratch)?;
+                if slot + 1 < b {
+                    let (d_tok, q) = (self.block_toks[slot + 1], &self.draft_probs[slot]);
+                    let accept = if params.temperature <= 0.0 {
+                        self.target_probs[d_tok] >= 1.0 && self.target_probs[v] == 0.0 && self.target_probs[v + 1] == 0.0
+                    } else {
+                        q[d_tok] > 0.0 && next_uniform(&mut self.rng) < (self.target_probs[d_tok] / q[d_tok]).min(1.0)
+                    };
+                    m = slot + 1;
+                    if accept {
+                        self.history.push(d_tok);
+                        self.stats.accepted += 1;
+                        if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
+                        continue;
+                    }
+                    let repl = if params.temperature <= 0.0 {
+                        sample_weights(&self.target_probs, 1.0, &mut self.rng)
+                    } else {
+                        sample_residual(&self.target_probs, q, &mut self.rng)
+                    };
+                    if repl >= v {
+                        stopped = true;
+                    } else {
+                        self.history.push(repl);
+                        if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
+                    }
+                    break;
+                }
+                m = b;
+                let bonus = sample_weights(&self.target_probs, 1.0, &mut self.rng);
+                if bonus >= v {
+                    stopped = true;
+                } else {
+                    self.history.push(bonus);
+                    if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
+                }
+            }
+            if m == b {
+                copy_roundtrip_f16_parallel(&self.verify.gdn_outs, &mut self.prev_gdn, Some(&self.pool))?;
+                self.has_override = false;
+            } else {
+                rollback_gdn_states_parallel(&mut self.prev_gdn, &self.verify.gdn_traces, m, gdn_layers, &mut self.gdn_scratch, false, Some(&self.pool))?;
+                self.has_override = true;
+                self.stats.rollbacks += 1;
+            }
+            backend.append_kv(pos, &self.verify.taps[..m * taps_dim], m, cancel)?;
+            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+            if stopped || self.history.len() >= self.max_tokens {
+                self.finished = true;
+                break;
+            }
+        }
+        Ok(self.finished)
+    }
+}
+
 /// Run lossless DSpark speculative decoding with an explicit initial GDN override flag
 /// (required when a non-multiple-of-8 prefix rolled back the final `.v8` prefill block).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_dspark_in_memory_with_override(
     backend: &mut dyn DsparkBackend, markov: &MarkovHead, prefix_len: usize, first_token: usize,
-    mut prev_gdn: Vec<Vec<f32>>, initial_has_override: bool, max_tokens: usize, seed: u64, params: SampleParams,
-    mut on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
+    prev_gdn: Vec<Vec<f32>>, initial_has_override: bool, max_tokens: usize, seed: u64, params: SampleParams,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>, cancel: &CancelToken,
 ) -> Result<DsparkResult, TtsError> {
     params.validate()?;
-    let (b, v, cap, n_visits, gdn_layers) = (backend.block_size(), backend.vocab_size(), backend.capacity(), backend.num_visits(), backend.gdn_layers_per_shard());
-    if b < 2 || v == 0 || markov.vocab() != v || prefix_len == 0 || max_tokens == 0 || first_token >= v || n_visits == 0 || gdn_layers == 0 {
-        return Err(invalid("invalid DSpark generation dimensions or first_token"));
-    }
-    if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cap) {
-        return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({cap})")));
-    }
-    let exp_gdn = gdn_layers.checked_mul(GDN_LAYER_ELEMS).ok_or_else(|| invalid("gdn size overflow"))?;
-    let exp_tr = gdn_layers.checked_mul(TRACE_LAYER_ELEMS).ok_or_else(|| invalid("trace size overflow"))?;
-    if prev_gdn.len() != n_visits || prev_gdn.iter().any(|s| s.len() != exp_gdn) {
-        return Err(invalid("initial GDN state count or shape mismatch"));
-    }
-    for s in &mut prev_gdn { roundtrip_f16_vec(s)?; }
-
-    let mut history = Vec::with_capacity(max_tokens);
-    history.push(first_token);
-    if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
-    let (mut stats, mut rng, mut has_override) = (DsparkStats::default(), seed, initial_has_override);
-    let mut gdn_scratch: Vec<Vec<f32>> = vec![vec![0.0f32; exp_gdn]; n_visits];
-    let mut verify = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
-    let mut draft_row = vec![0.0f32; v];
-    let mut draft_probs = vec![vec![0.0f32; v]; b - 1];
-    let mut target_row = vec![0.0f32; v + 2];
-    let mut target_probs = vec![0.0f32; v + 2];
-    let mut order_scratch = Vec::with_capacity(v + 2);
-    let mut block_toks = Vec::with_capacity(b);
-    let mut draft_hist = Vec::with_capacity(max_tokens + b);
-    let pool = DsparkWorkerPool::new(3);
-
-    while history.len() < max_tokens {
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let pos = prefix_len + history.len() - 1;
-        let anchor = *history.last().unwrap();
-        let ov: Vec<Option<&[f32]>> = if has_override { prev_gdn.iter().map(|s| Some(s.as_slice())).collect() } else { vec![None; n_visits] };
-        // Single-step tail when remaining capacity < block_size (target-only, no taps/append_kv).
-        if pos + b > cap {
-            let single = backend.verify_single(pos, anchor, &ov, cancel)?;
-            if single.logits.len() != v || single.gdn_outs.len() != n_visits || single.gdn_outs.iter().any(|o| o.len() != exp_gdn) {
-                return Err(invalid("verify_single returned malformed tensor dimensions"));
-            }
-            ensure_finite("single logits", &single.logits)?;
-            if !single.eos_logit.0.is_finite() || !single.eos_logit.1.is_finite() { return Err(invalid("non-finite single eos_logit")); }
-            copy_roundtrip_f16_parallel(&single.gdn_outs, &mut gdn_scratch, Some(&pool))?;
-            fill_target_row_with_eos(&single.logits, history.len(), single.eos_logit, &mut target_row)?;
-            sampling_probs_into(&mut target_row, &history, &params, &mut target_probs, &mut order_scratch)?;
-            let next = sample_weights(&target_probs, 1.0, &mut rng);
-            stats.tail_steps += 1;
-            std::mem::swap(&mut prev_gdn, &mut gdn_scratch);
-            has_override = false;
-            if next >= v { break; }
-            history.push(next);
-            if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
-            continue;
-        }
-        let draft_base = backend.draft_logits(pos, anchor, cancel)?;
-        if draft_base.len() != b * v { return Err(invalid(format!("draft_logits len {} != {}", draft_base.len(), b * v))); }
-        ensure_finite("draft logits", &draft_base)?;
-        block_toks.clear();
-        block_toks.push(anchor);
-        draft_hist.clear();
-        draft_hist.extend_from_slice(&history);
-        for (idx, q_buf) in draft_probs.iter_mut().enumerate() {
-            draft_row.copy_from_slice(&draft_base[idx * v..(idx + 1) * v]);
-            markov.add_bias_with_pool(block_toks[idx], &mut draft_row, Some(&pool))?;
-            sampling_probs_into(&mut draft_row, &draft_hist, &params, q_buf, &mut order_scratch)?;
-            let tok = sample_weights(q_buf, 1.0, &mut rng);
-            block_toks.push(tok);
-            draft_hist.push(tok);
-        }
-        backend.verify_block_into(pos, &block_toks, &ov, &mut verify, cancel)?;
-        if verify.logits.len() != b * v || verify.eos_logits.len() != b || verify.gdn_outs.len() != n_visits
-            || verify.gdn_outs.iter().any(|o| o.len() != exp_gdn) || verify.gdn_traces.len() != n_visits
-            || verify.gdn_traces.iter().any(|t| t.len() != exp_tr) || verify.taps.is_empty() || !verify.taps.len().is_multiple_of(b)
-        {
-            return Err(invalid("verify_block returned malformed tensor dimensions"));
-        }
-        // Validate every raw verify tensor before acceptance, progress callbacks, or append_kv.
-        ensure_finite("verify logits", &verify.logits)?;
-        if verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
-        ensure_finite("verify taps", &verify.taps)?;
-        ensure_all_finite_parallel("verify gdn_out", &verify.gdn_outs, Some(&pool))?;
-        ensure_all_finite_parallel("verify gdn_trace", &verify.gdn_traces, Some(&pool))?;
-        let taps_dim = verify.taps.len() / b;
-        stats.rounds += 1;
-        stats.drafted += b - 1;
-        let (mut m, mut stopped) = (0usize, false);
-        for slot in 0..b {
-            if history.len() >= max_tokens { break; }
-            fill_target_row_with_eos(&verify.logits[slot * v..(slot + 1) * v], history.len(), verify.eos_logits[slot], &mut target_row)?;
-            sampling_probs_into(&mut target_row, &history, &params, &mut target_probs, &mut order_scratch)?;
-            if slot + 1 < b {
-                let (d_tok, q) = (block_toks[slot + 1], &draft_probs[slot]);
-                let accept = if params.temperature <= 0.0 {
-                    target_probs[d_tok] >= 1.0 && target_probs[v] == 0.0 && target_probs[v + 1] == 0.0
-                } else {
-                    q[d_tok] > 0.0 && next_uniform(&mut rng) < (target_probs[d_tok] / q[d_tok]).min(1.0)
-                };
-                m = slot + 1;
-                if accept {
-                    history.push(d_tok);
-                    stats.accepted += 1;
-                    if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
-                    continue;
-                }
-                let repl = if params.temperature <= 0.0 { sample_weights(&target_probs, 1.0, &mut rng) } else { sample_residual(&target_probs, q, &mut rng) };
-                if repl >= v { stopped = true; } else { history.push(repl); if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); } }
-                break;
-            }
-            m = b;
-            let bonus = sample_weights(&target_probs, 1.0, &mut rng);
-            if bonus >= v { stopped = true; } else { history.push(bonus); if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); } }
-        }
-        if m == b {
-            copy_roundtrip_f16_parallel(&verify.gdn_outs, &mut prev_gdn, Some(&pool))?;
-            has_override = false;
-        } else {
-            rollback_gdn_states_parallel(&mut prev_gdn, &verify.gdn_traces, m, gdn_layers, &mut gdn_scratch, false, Some(&pool))?;
-            has_override = true;
-            stats.rollbacks += 1;
-        }
-        backend.append_kv(pos, &verify.taps[..m * taps_dim], m, cancel)?;
-        if stopped { break; }
-    }
-    Ok(DsparkResult { tokens: history, stats })
+    let mut session = DsparkSession::new(
+        backend, markov, prefix_len, first_token, prev_gdn, initial_has_override, max_tokens, seed,
+    )?;
+    let _ = session.step_until(backend, markov, max_tokens, params, on_progress, None, cancel)?;
+    Ok(session.into_result())
 }
 
 pub mod flash;

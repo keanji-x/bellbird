@@ -459,4 +459,177 @@ class StreamingStartGateTest {
             ),
         )
     }
+
+    @Test
+    fun aceV3BackToBackChunk1And2WhileNpuActiveDoesNotOpenPrematurely() {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 30_000L,
+            streamStartMs = 1_000L,
+        )
+        // Cold text encode finishes at 1,500ms, ComposingLm starts.
+        gate.onNpuActive(1_500L)
+        // Window 1 NPU takes ~10s, then chunks 1 & 2 arrive back-to-back in 0ms while !npuReleased.
+        assertFalse(gate.onReadResult(1_500L, 11_500L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(11_500L, 11_500L, 8_000L, eof = false, npuReleased = false))
+        assertFalse(gate.isOpened)
+        // Once NPU releases (fast GPU), gate opens immediately.
+        assertTrue(gate.onReadResult(11_500L, 11_500L, 8_000L, eof = false, npuReleased = true))
+        assertTrue(gate.isOpened)
+    }
+
+    @Test
+    fun aceV3FastMultiWindowStreamingSimulatesAll8BlocksWithZeroUnderrun() {
+        // Exact discrete 256f/32ov/16lock 30s (750f) simulation matching Astra's scenario:
+        // onNpuActive=2s, windowNpu=10s (windows ready at 12s, 22s, 32s, 42s), Vulkan block=3.5s.
+        val totalDurationMs = 30_000L
+        val winReadyMs = longArrayOf(12_000L, 22_000L, 32_000L, 42_000L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 3, 3)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 27_200L, 30_000L)
+        val blockDecodeMs = 3_500L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1_000L)
+        gate.onNpuActive(2_000L)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            val eof = (i == blockAudioAfter.lastIndex)
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = eof, npuReleased = npuRel)) {
+                openCount++
+                openTimeMs = endMs
+                openAudioMs = audioMs
+            }
+            if (i == 1) {
+                // Must NOT prematurely open at 19s with 8,000ms buffered (would underrun at block 5!).
+                assertFalse("Must NOT open at 19s with 8s buffered", gate.isOpened)
+            }
+        }
+
+        assertEquals(1, openCount)
+        assertTrue("Gate must open before EOF on fast ace-v3 stream", openTimeMs > 0L && openTimeMs < arrivals.last().first)
+
+        // Verify zero underrun at every single one of the 8 discrete block arrivals through 30s EOF.
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(arrivals.last().first - openTimeMs < totalDurationMs)
+    }
+
+    @Test
+    fun aceV3SlowStudioMultiWindowWaitsSafelyWhileNpuActive() {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 30_000L,
+            streamStartMs = 1_000L,
+        )
+        gate.onNpuActive(1_000L)
+        // Studio window 1 NPU ~22s + first Vulkan block 4s -> ready at 27,000ms.
+        assertFalse(gate.onReadResult(1_000L, 27_000L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(27_000L, 31_000L, 8_000L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(31_000L, 35_000L, 11_840L, eof = false, npuReleased = false))
+        assertFalse(gate.isOpened)
+        // Once final window finishes (npuReleased = true), GPU-only deficit allows opening safely.
+        assertTrue(gate.onReadResult(35_000L, 39_000L, 15_680L, eof = false, npuReleased = true))
+    }
+
+    @Test
+    fun aceV2SingleWindowNpuReleasedTrueAndMissingTimestampRefusesEarlyOpen() {
+        // ace-v2 single-window (npuReleased = true) keeps exact existing GPU-only behavior.
+        val v2Gate = StreamingStartGate(estimatedDurationMs = 30_000L, streamStartMs = 1_000L)
+        assertFalse(v2Gate.onReadResult(0L, 1_600L, 4_160L, eof = false, npuReleased = true))
+        assertTrue(v2Gate.onReadResult(1_600L, 3_400L, 8_000L, eof = false, npuReleased = true))
+
+        // Missing streamStartMs / onNpuActive while !npuReleased refuses early open until npuReleased || eof.
+        val noStartGate = StreamingStartGate(estimatedDurationMs = 30_000L, streamStartMs = 0L)
+        assertFalse(noStartGate.onReadResult(0L, 1_600L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(noStartGate.onReadResult(1_600L, 3_400L, 8_000L, eof = false, npuReleased = false))
+        assertTrue(noStartGate.onReadResult(3_400L, 3_400L, 8_000L, eof = true, npuReleased = false))
+    }
+
+    @Test
+    fun aceV3CrossWindowNpuStallDoesNotShrinkEstWindowNpuMsOrOpenAt35s() {
+        // Exact Astra R3 timeline: 30s (750f), onNpuActive=2s, window=13.5s, block=3.0s
+        // Arrivals: 18.5 / 21.5 / 32 / 35 / 45.5 / 48.5 / 59 / 62s.
+        val totalDurationMs = 30_000L
+        val winReadyMs = longArrayOf(15_500L, 29_000L, 42_500L, 56_000L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 3, 3)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 27_200L, 30_000L)
+        val blockDecodeMs = 3_000L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1_000L)
+        gate.onNpuActive(2_000L)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            val eof = (i == blockAudioAfter.lastIndex)
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = eof, npuReleased = npuRel)) {
+                openCount++
+                openTimeMs = endMs
+                openAudioMs = audioMs
+            }
+            if (i == 3) {
+                assertFalse("Must NOT prematurely open at 35s (Block 4)", gate.isOpened)
+            }
+        }
+
+        assertEquals(1, openCount)
+        assertTrue("Gate must open before EOF", openTimeMs > 35_000L && openTimeMs < arrivals.last().first)
+
+        // Verify zero underrun across all 8 discrete block arrivals through 62s EOF.
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(arrivals.last().first - openTimeMs < totalDurationMs)
+    }
+
+    @Test
+    fun aceV3Exact320FrameAlignmentBudgets3DecodesNot4() {
+        // Discriminating Astra R4 case: 320f = 12,800ms, onNpuActive=1s, w0=11.3s, w1=21.6s,
+        // block=4.8s (inflated=5.52s). Exact 3-block deadline at 20.9s:
+        // (21,600 + 5,520 - 20,900) + 1,500 = 7,720ms <= 8,000ms -> MUST open (true).
+        // Both a phantom 4th decode AND approximate requiredGpuBufferMs=8,700ms would fail!
+        val gate = StreamingStartGate(estimatedDurationMs = 12_800L, streamStartMs = 1_000L)
+        gate.onNpuActive(1_000L)
+        assertFalse(gate.onReadResult(11_300L, 16_100L, 4_160L, eof = false, npuReleased = false))
+        assertTrue(gate.onReadResult(16_100L, 20_900L, 8_000L, eof = false, npuReleased = false))
+        assertTrue(gate.isOpened)
+        // 3rd (final) block arrives at 21,600 + 4,800 = 26,400ms: consumed=5,500ms < 8,000ms.
+        val block3ReadyMs = 21_600L + 4_800L
+        assertTrue(block3ReadyMs - 20_900L < 8_000L)
+        assertFalse(gate.onReadResult(21_600L, block3ReadyMs, 12_800L, eof = true, npuReleased = true))
+    }
 }

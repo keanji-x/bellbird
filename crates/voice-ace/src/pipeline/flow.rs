@@ -1,7 +1,11 @@
 //! Threefry Gaussian noise, varlen masked DiT packing, and multi-window AB3 flow renderer.
 
 use voice_contract::{CancelToken, TtsError};
-use crate::{assets::AceAssets, config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, MAX_TENSOR_LEN, MUSIC_EMB_DIM, TIME_ROWS}, invalid, Flash};
+use crate::{
+    assets::AceAssets,
+    config::{AceConfig, ShortDitMeta, DIT_HIDDEN_DIM, LATENT_DIM, MAX_TENSOR_LEN, MUSIC_EMB_DIM, TIME_ROWS},
+    invalid, Flash,
+};
 
 pub const VARLEN_AUDIO_ROW_MULT: usize = 37;
 const BASE_FLOW_SHARDS: [&str; 6] = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
@@ -17,8 +21,22 @@ impl FlowShards {
     pub(crate) fn long() -> Self {
         Self { names: BASE_FLOW_SHARDS.map(str::to_string) }
     }
-    pub(crate) fn short(frames: usize) -> Self {
-        Self { names: BASE_FLOW_SHARDS.map(|id| format!("{id}_s{frames}")) }
+    pub(crate) fn short_for(cfg: &AceConfig, sd: &ShortDitMeta) -> Self {
+        if sd.frames == cfg.frames {
+            // ace-v3 dual-text mode shares primary front_cond / front_step to save 46 MB & CDSP VA.
+            Self {
+                names: [
+                    "front_cond".to_string(),
+                    "front_step".to_string(),
+                    format!("dit0_s{}", sd.frames),
+                    format!("dit1_s{}", sd.frames),
+                    format!("dit2_s{}", sd.frames),
+                    format!("tail_s{}", sd.frames),
+                ],
+            }
+        } else {
+            Self { names: BASE_FLOW_SHARDS.map(|id| format!("{id}_s{}", sd.frames)) }
+        }
     }
     pub(crate) fn as_refs(&self) -> [&str; 6] {
         std::array::from_fn(|i| self.names[i].as_str())
@@ -29,6 +47,15 @@ impl FlowShards {
     fn dit1(&self) -> &str { &self.names[3] }
     fn dit2(&self) -> &str { &self.names[4] }
     fn tail(&self) -> &str { &self.names[5] }
+}
+
+/// Multi-window latent overlap in frames (`32` for `frames <= 256` -> 16 locked + 16 redo blend).
+pub(crate) fn window_overlap(frames: usize) -> usize {
+    if frames <= 256 {
+        32.min(frames / 2)
+    } else {
+        (frames / 2).min(256)
+    }
 }
 const THREEFRY_ROTS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
 
@@ -279,6 +306,103 @@ pub(crate) fn render_multi_window_latents_streaming_with_step(
     )
 }
 
+/// Shared immutable context for rendering one DiT flow window via [`render_flow_window`].
+pub(crate) struct FlowWindowCtx<'a> {
+    pub(crate) model: &'a Flash,
+    pub(crate) assets: &'a AceAssets,
+    pub(crate) cfg: &'a AceConfig,
+    pub(crate) shards: &'a FlowShards,
+    pub(crate) prompt_proj: &'a [f32],
+    pub(crate) lyrics_proj: &'a [f32],
+    pub(crate) frames: usize,
+    pub(crate) dit_seq: usize,
+    pub(crate) pad_left: usize,
+    pub(crate) seed: u64,
+    pub(crate) total_nfe_steps: usize,
+}
+
+/// Render a single varlen masked DiT flow window using AB3 + RK2 midpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_flow_window<'p, 's>(
+    ctx: &FlowWindowCtx<'_>,
+    window_tokens: &[usize],
+    reference: &[f32],
+    redo: usize,
+    step_in: &mut [f32],
+    dit_in: &mut [f32],
+    done_nfe_steps: &mut usize,
+    mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+    mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+    cancel: &CancelToken,
+) -> Result<Vec<f32>, TtsError> {
+    if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+    let (h, frames, dit_seq, pad_left) = (DIT_HIDDEN_DIM, ctx.frames, ctx.dit_seq, ctx.pad_left);
+    let audio_len = window_tokens.len();
+    if audio_len == 0 || audio_len > frames {
+        return Err(invalid("render_flow_window audio_len out of bounds"));
+    }
+    let pad_right = frames - audio_len;
+    let valid_mask = build_valid_mask(dit_seq, pad_left, pad_right)?;
+    let source = fill_window_silence(ctx.assets, frames)?;
+    let mut codes: Vec<usize> = window_tokens.to_vec();
+    codes.resize(frames, *codes.last().unwrap_or(&0));
+    let audio_base = ctx.model.run(
+        ctx.shards.front_cond(),
+        &pack_varlen_audio_cond(ctx.assets, &codes, &source, audio_len, frames)?,
+        cancel,
+    )?;
+    if audio_base.len() != frames * h { return Err(invalid("front_cond output size mismatch")); }
+    let mut random = threefry_noise(frames, ctx.seed)?;
+    if audio_len < frames {
+        random[audio_len * LATENT_DIM..].copy_from_slice(&source[audio_len * LATENT_DIM..]);
+    }
+    let null_tok = ctx.assets.dit_null_token();
+    let mut cached_mid: Option<Vec<f32>> = None;
+    solve_window_ab3(
+        &random,
+        &source,
+        reference,
+        audio_len,
+        frames,
+        redo,
+        ctx.cfg.dit_steps,
+        ctx.cfg.dit_cache,
+        |x_cur, t, allow_cache| {
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
+            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t)?;
+            let delta = ctx.model.run(ctx.shards.front_step(), step_in, cancel)?;
+            if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
+            pack_varlen_dit_in(
+                dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
+                null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
+            )?;
+            let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", dit_in), ("valid_mask", &valid_mask)], cancel)?;
+            let h1 = if ctx.cfg.dit_cache > 0 && allow_cache {
+                match &cached_mid {
+                    Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
+                    _ => {
+                        let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
+                        cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                        y
+                    }
+                }
+            } else {
+                let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
+                if ctx.cfg.dit_cache > 0 { cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect()); }
+                y
+            };
+            let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
+            let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
+            if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
+            *done_nfe_steps += 1;
+            if let Some(cb) = on_progress.as_deref_mut() { cb(*done_nfe_steps, ctx.total_nfe_steps); }
+            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+            Ok(v)
+        },
+    )
+}
+
 /// Internal streaming variant allowing an explicit `short_dit` shard group without weakening `verify_bound_assets`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_multi_window_latents_streaming_with_shards(
@@ -293,17 +417,17 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
 ) -> Result<Vec<f32>, TtsError> {
     model.verify_bound_assets(cfg, assets)?;
     if !cfg.varlen { return Err(invalid("render_multi_window_latents requires varlen AceConfig")); }
-    let (frames, dit_seq) = if use_short_dit {
+    let (frames, dit_seq, eff_text_budget) = if use_short_dit {
         let sd = cfg.short_dit.as_ref().ok_or_else(|| invalid("short_dit requested but missing in AceConfig"))?;
         sd.validate(cfg)?;
-        (sd.frames, sd.dit_seq)
+        (sd.frames, sd.dit_seq, sd.effective_text_budget(cfg))
     } else {
-        (cfg.frames, cfg.dit_seq)
+        (cfg.frames, cfg.dit_seq, cfg.text_budget)
     };
     let (h, total_frames) = (DIT_HIDDEN_DIM, music_tokens.len());
     if total_frames < 2 || frames < 4 { return Err(invalid("need >= 2 music tokens and window frames >= 4")); }
     let (p_len, l_len) = (prompt_proj.len() / h, lyrics_proj.len() / h);
-    if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len.checked_add(l_len).is_none_or(|s| s > cfg.text_budget) {
+    if !prompt_proj.len().is_multiple_of(h) || !lyrics_proj.len().is_multiple_of(h) || p_len.checked_add(l_len).is_none_or(|s| s > eff_text_budget) {
         return Err(invalid("projected prompt/lyrics exceed text_budget or misaligned"));
     }
     let (mut retained, mut rendered) = match initial_reference {
@@ -321,54 +445,35 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         }
         None => (Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize),
     };
-    let (pad_left, max_overlap, null_tok) = (cfg.text_budget - (p_len + l_len), (frames / 2).min(256), assets.dit_null_token());
+    let (pad_left, max_overlap) = (eff_text_budget - (p_len + l_len), window_overlap(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
     let nfe_per_window = cfg.dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))?;
     let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
     let mut done_nfe_steps = 0usize;
     if let Some(cb) = on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
+    let ctx = FlowWindowCtx {
+        model, assets, cfg, shards, prompt_proj, lyrics_proj,
+        frames, dit_seq, pad_left, seed, total_nfe_steps,
+    };
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
     while rendered < total_frames {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
-        let (audio_len, pad_right, redo) = (end - start, frames - (end - start), overlap.min(16));
-        let valid_mask = build_valid_mask(dit_seq, pad_left, pad_right)?;
-        let source = fill_window_silence(assets, frames)?;
-        let mut codes: Vec<usize> = music_tokens[start..end].to_vec();
-        codes.resize(frames, *codes.last().unwrap_or(&0));
-        let audio_base = model.run(shards.front_cond(), &pack_varlen_audio_cond(assets, &codes, &source, audio_len, frames)?, cancel)?;
-        if audio_base.len() != frames * h { return Err(invalid("front_cond output size mismatch")); }
-        let mut random = threefry_noise(frames, seed)?;
-        if audio_len < frames { random[audio_len * LATENT_DIM..].copy_from_slice(&source[audio_len * LATENT_DIM..]); }
-        let mut cached_mid: Option<Vec<f32>> = None;
-        let win_latents = solve_window_ab3(&random, &source, &retained[start * LATENT_DIM..], audio_len, frames, redo, cfg.dit_steps, cfg.dit_cache, |x_cur, t, allow_cache| {
-            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
-            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t)?;
-            let delta = model.run(shards.front_step(), &step_in, cancel)?;
-            if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
-            pack_varlen_dit_in(&mut dit_in, dit_seq, pad_left, prompt_proj, lyrics_proj, null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames)?;
-            let h0 = model.run_multi(shards.dit0(), &[("x", &dit_in), ("valid_mask", &valid_mask)], cancel)?;
-            let h1 = if cfg.dit_cache > 0 && allow_cache {
-                match &cached_mid {
-                    Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
-                    _ => { let y = model.run_multi(shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?; cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect()); y }
-                }
-            } else {
-                let y = model.run_multi(shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                if cfg.dit_cache > 0 { cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect()); }
-                y
-            };
-            let h2 = model.run_multi(shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
-            let v = model.run_multi(shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
-            if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
-            done_nfe_steps += 1;
-            if let Some(cb) = on_progress.as_deref_mut() { cb(done_nfe_steps, total_nfe_steps); }
-            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
-            Ok(v)
-        })?;
+        let redo = overlap.min(16);
+        let win_latents = render_flow_window(
+            &ctx,
+            &music_tokens[start..end],
+            &retained[start * LATENT_DIM..],
+            redo,
+            &mut step_in,
+            &mut dit_in,
+            &mut done_nfe_steps,
+            on_progress.as_deref_mut(),
+            on_step.as_deref_mut(),
+            cancel,
+        )?;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
         rendered = end;
         let is_final = end == total_frames;
