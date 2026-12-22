@@ -6,46 +6,93 @@ namespace voice_qnn_plugin {
 
 namespace {
 
-void setup_stateless_buffers(
-    const Ort::MemoryInfo&           mem_info,
-    const voice_qnn::StatelessPlan&  plan,
-    std::vector<std::vector<float>>& in_bufs,
-    std::vector<const char*>&        in_names,
-    std::vector<Ort::Value>&         in_tensors,
-    std::vector<std::vector<float>>& out_bufs,
-    std::vector<const char*>&        out_names,
-    std::vector<Ort::Value>&         out_tensors
+bool setup_stateless_buffers(
+    const Ort::MemoryInfo&            cpu_mem_info,
+    const OrtMemoryInfo*              shared_mem_info,
+    OrtAllocator*                     shared_alloc,
+    const std::string&                sg,
+    const char*                       role,
+    const voice_qnn::StatelessPlan&   plan,
+    std::vector<voice_qnn::FloatBuf>& in_bufs,
+    std::vector<const char*>&         in_names,
+    std::vector<Ort::Value>&          in_tensors,
+    std::vector<voice_qnn::FloatBuf>& out_bufs,
+    std::vector<const char*>&         out_names,
+    std::vector<Ort::Value>&          out_tensors
 ) {
     const size_t n_in = plan.inputs.size();
-    in_bufs.resize(n_in);
+    const size_t n_out = plan.outputs.size();
+    const auto alloc_ops = make_ort_float_alloc_ops(shared_alloc);
+
+    auto alloc_all = [&](bool use_shared) -> bool {
+        in_bufs.clear();
+        out_bufs.clear();
+        in_bufs.resize(n_in);
+        out_bufs.resize(n_out);
+        for (size_t i = 0; i < n_in; ++i) {
+            if (use_shared) {
+                if (!in_bufs[i].try_assign_shared(alloc_ops, plan.inputs[i].numel, 0.0f)) {
+                    return false;
+                }
+            } else {
+                in_bufs[i].assign_cpu(plan.inputs[i].numel, 0.0f);
+            }
+        }
+        for (size_t i = 0; i < n_out; ++i) {
+            if (use_shared) {
+                if (!out_bufs[i].try_assign_shared(alloc_ops, plan.outputs[i].numel, 0.0f)) {
+                    return false;
+                }
+            } else {
+                out_bufs[i].assign_cpu(plan.outputs[i].numel, 0.0f);
+            }
+        }
+        return true;
+    };
+
+    bool uses_shared = false;
+    if (shared_mem_info != nullptr && alloc_ops.valid()) {
+        if (alloc_all(/*use_shared=*/true)) {
+            uses_shared = true;
+        } else {
+            VOICE_QNN_LOGW("%s: QnnHtpShared stateless buffer allocation failed (%s); falling back to CPU buffers",
+                           sg.c_str(), role);
+            alloc_all(/*use_shared=*/false);
+        }
+    } else {
+        alloc_all(/*use_shared=*/false);
+    }
+
+    const OrtMemoryInfo* bind_mi =
+        uses_shared ? shared_mem_info : static_cast<const OrtMemoryInfo*>(cpu_mem_info);
+
     in_names.resize(n_in);
+    in_tensors.clear();
     in_tensors.reserve(n_in);
     for (size_t i = 0; i < n_in; ++i) {
         const auto& slot = plan.inputs[i];
-        in_bufs[i].assign(slot.numel, 0.0f);
         in_names[i] = slot.name.c_str();
         in_tensors.push_back(Ort::Value::CreateTensor<float>(
-            mem_info,
+            bind_mi,
             in_bufs[i].data(),
             in_bufs[i].size(),
             slot.shape.data(),
             slot.shape.size()));
     }
-    const size_t n_out = plan.outputs.size();
-    out_bufs.resize(n_out);
     out_names.resize(n_out);
+    out_tensors.clear();
     out_tensors.reserve(n_out);
     for (size_t i = 0; i < n_out; ++i) {
         const auto& slot = plan.outputs[i];
-        out_bufs[i].assign(slot.numel, 0.0f);
         out_names[i] = slot.name.c_str();
         out_tensors.push_back(Ort::Value::CreateTensor<float>(
-            mem_info,
+            bind_mi,
             out_bufs[i].data(),
             out_bufs[i].size(),
             slot.shape.data(),
             slot.shape.size()));
     }
+    return uses_shared;
 }
 
 }  // namespace
@@ -55,6 +102,7 @@ int32_t init_stateless_executor(
     const std::vector<voice_qnn::TensorDesc>& in_descs,
     const std::vector<voice_qnn::TensorDesc>& out_descs,
     bool                                      aux_is_v8,
+    bool                                      htp_shared_enabled,
     std::string*                              err_out
 ) {
     if (!aux_is_v8) h->aux_session.reset();
@@ -67,8 +115,11 @@ int32_t init_stateless_executor(
     }
     h->static_batch = st->plan.static_batch;
 
-    setup_stateless_buffers(
-        h->mem_info,
+    try_init_htp_shared(*h->session, htp_shared_enabled, h->subgraph_id.c_str(), "primary",
+                        &st->shared_mem_info, &st->shared_alloc, /*allow_input_probe=*/true);
+    st->uses_shared = setup_stateless_buffers(
+        h->mem_info, st->shared_mem_info, st->shared_alloc,
+        h->subgraph_id, "primary",
         st->plan,
         st->in_bufs, st->in_names, st->in_tensors,
         st->out_bufs, st->out_names, st->out_tensors);
@@ -91,8 +142,12 @@ int32_t init_stateless_executor(
             }
             alt->session = sess;
             alt->last_perf_hint = perf_ptr;
-            setup_stateless_buffers(
-                h->mem_info, alt->plan,
+            try_init_htp_shared(*sess, htp_shared_enabled, h->subgraph_id.c_str(), label,
+                                &alt->shared_mem_info, &alt->shared_alloc, /*allow_input_probe=*/true);
+            alt->uses_shared = setup_stateless_buffers(
+                h->mem_info, alt->shared_mem_info, alt->shared_alloc,
+                h->subgraph_id, label,
+                alt->plan,
                 alt->in_bufs, alt->in_names, alt->in_tensors,
                 alt->out_bufs, alt->out_names, alt->out_tensors);
             max_in_slots = std::max(max_in_slots, alt->plan.inputs.size());
@@ -184,6 +239,7 @@ int32_t run_stateless(
     const voice_qnn::StatelessPlan* active_plan = &st.plan;
     Ort::Session* active_session = h->session.get();
     uint32_t* active_last_perf_ptr = &h->session_last_perf_hint;
+    bool active_uses_shared = st.uses_shared;
     auto* active_in_bufs = &st.in_bufs;
     auto* active_out_bufs = &st.out_bufs;
     auto* active_in_names = &st.in_names;
@@ -195,6 +251,7 @@ int32_t run_stateless(
         active_plan = &alt.plan;
         active_session = alt.session;
         active_last_perf_ptr = alt.last_perf_hint;
+        active_uses_shared = alt.uses_shared;
         active_in_bufs = &alt.in_bufs;
         active_out_bufs = &alt.out_bufs;
         active_in_names = &alt.in_names;
@@ -205,7 +262,9 @@ int32_t run_stateless(
 
     const size_t n_slots_in = active_plan->inputs.size();
     const size_t n_slots_out = active_plan->outputs.size();
-    bool exact_zero_copy = true;
+    // When pre-bound `QnnHtpShared` tensors are active, stage into the shared FastRPC
+    // buffers so QNN EP avoids per-step CPU->RPCMem copies and Ort::Value churn.
+    bool exact_zero_copy = !active_uses_shared;
     for (size_t s = 0; s < n_slots_in; ++s) {
         const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
         const size_t copy_n = st.scratch_in_copy[s];
@@ -294,7 +353,9 @@ int32_t run_stateless(
                 const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
                 const size_t copy_n = st.scratch_in_copy[s];
                 auto& dst = (*active_in_bufs)[s];
-                std::memcpy(dst.data(), caller.data, copy_n * sizeof(float));
+                if (copy_n > 0u) {
+                    std::memcpy(dst.data(), caller.data, copy_n * sizeof(float));
+                }
                 if (copy_n < dst.size()) {
                     std::fill(dst.begin() + static_cast<std::ptrdiff_t>(copy_n), dst.end(), 0.0f);
                 }
@@ -316,8 +377,11 @@ int32_t run_stateless(
 
             for (size_t s = 0; s < n_slots_out; ++s) {
                 const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
-                std::memcpy(caller.data, (*active_out_bufs)[s].data(),
-                            st.scratch_out_copy[s] * sizeof(float));
+                const size_t copy_n = st.scratch_out_copy[s];
+                if (copy_n > 0u) {
+                    std::memcpy(caller.data, (*active_out_bufs)[s].data(),
+                                copy_n * sizeof(float));
+                }
             }
         }
         h->last_error[0] = '\0';

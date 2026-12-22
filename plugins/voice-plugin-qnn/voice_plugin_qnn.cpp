@@ -691,7 +691,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             case voice_qnn::ExecMode::KvStateful:
                 irc = init_kv_executor(
                     h.get(), in_descs, out_descs, std::move(pending_b4_session),
-                    paths.is_precompiled, paths.manifest_lm_max_seq, &init_err);
+                    paths.is_precompiled, paths.manifest_lm_max_seq, htp_shared_enabled, &init_err);
                 break;
             case voice_qnn::ExecMode::RecurrentStateful:
                 irc = init_recurrent_executor(
@@ -704,7 +704,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 break;
             case voice_qnn::ExecMode::Stateless:
                 irc = init_stateless_executor(
-                    h.get(), in_descs, out_descs, paths.aux_is_v8, &init_err);
+                    h.get(), in_descs, out_descs, paths.aux_is_v8, htp_shared_enabled, &init_err);
                 break;
         }
         if (irc != VOICE_ACCEL_OK) {
@@ -719,7 +719,17 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             aux_tag = "b4";
         }
         std::string htp_shared_tag = "na";
-        if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
+        if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
+            const char* p_tag = (*kv)->uses_shared ? "ok" : "fallback";
+            if ((*kv)->b4 != nullptr) {
+                const char* b_tag = (*kv)->b4->uses_shared ? "ok" : "fallback";
+                htp_shared_tag = std::string(p_tag) + "/" + b_tag;
+            } else {
+                htp_shared_tag = p_tag;
+            }
+        } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
+            htp_shared_tag = (*st)->uses_shared ? "ok" : "fallback";
+        } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
             htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : "fallback";
         } else if (auto* kp = std::get_if<std::unique_ptr<KvPairState>>(&h->state); kp && *kp) {
             const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : "fallback";
