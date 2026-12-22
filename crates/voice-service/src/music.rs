@@ -50,6 +50,7 @@ enum AnchorNodeKind {
 enum AnchorNodeState {
     InFlight,
     Pending(RollingLatentAnchor),
+    PendingClear,
     ReadyToCommit(RollingLatentAnchor),
     Cleared,
     Committed,
@@ -84,6 +85,7 @@ impl RollingAnchorStore {
                 node.state,
                 AnchorNodeState::InFlight
                     | AnchorNodeState::Pending(_)
+                    | AnchorNodeState::PendingClear
                     | AnchorNodeState::ReadyToCommit(_)
             ) {
                 node.state = AnchorNodeState::RolledBack;
@@ -120,7 +122,9 @@ impl RollingAnchorStore {
             };
             match node.state {
                 AnchorNodeState::RolledBack => return false,
-                AnchorNodeState::InFlight | AnchorNodeState::Pending(_) => {
+                AnchorNodeState::InFlight
+                | AnchorNodeState::Pending(_)
+                | AnchorNodeState::PendingClear => {
                     if node.cancel.is_cancelled() {
                         return false;
                     }
@@ -156,6 +160,11 @@ impl RollingAnchorStore {
         for (&seq, node) in self.nodes.range(..my_seq).rev() {
             match &node.state {
                 AnchorNodeState::RolledBack | AnchorNodeState::InFlight => continue,
+                AnchorNodeState::PendingClear => {
+                    if !node.cancel.is_cancelled() {
+                        return None;
+                    }
+                }
                 AnchorNodeState::Cleared => return None,
                 AnchorNodeState::Committed => {
                     if node.session_id.as_deref() != Some(sid.as_str()) {
@@ -209,6 +218,7 @@ impl RollingAnchorStore {
                     .range((c_seq.saturating_add(1))..my_seq)
                     .any(|(_, n)| match &n.state {
                         AnchorNodeState::Cleared => true,
+                        AnchorNodeState::PendingClear => !n.cancel.is_cancelled(),
                         AnchorNodeState::RolledBack | AnchorNodeState::InFlight => false,
                         AnchorNodeState::Pending(_) => {
                             !n.cancel.is_cancelled()
@@ -242,6 +252,18 @@ impl RollingAnchorStore {
         }
         if node.kind == AnchorNodeKind::RollingSet {
             node.state = AnchorNodeState::Pending(anchor);
+        }
+    }
+
+    fn publish_pending_clear(&mut self, my_seq: u64) {
+        let Some(node) = self.nodes.get_mut(&my_seq) else {
+            return;
+        };
+        if node.cancel.is_cancelled() || !matches!(node.state, AnchorNodeState::InFlight) {
+            return;
+        }
+        if node.kind == AnchorNodeKind::ClearOnEof {
+            node.state = AnchorNodeState::PendingClear;
         }
     }
 
@@ -390,6 +412,7 @@ impl RollingAnchorStore {
                 node.state,
                 AnchorNodeState::InFlight
                     | AnchorNodeState::Pending(_)
+                    | AnchorNodeState::PendingClear
                     | AnchorNodeState::ReadyToCommit(_)
             ) {
                 stack.push(seq);
@@ -1054,23 +1077,27 @@ impl MusicStreamHandle {
                     if worker_cancel.is_cancelled() {
                         return;
                     }
-                    // Publish speculative Pending BEFORE setting NPU_RELEASED flag or unblocking
-                    // bounded GPU backpressure so any waiter sees the anchor atomically.
-                    if let (Some(store), Some(seq), Some(sid)) =
-                        (worker_anchor_arc.as_ref(), my_seq, active_sid.as_deref())
-                    {
-                        if let Some(tail) = RollingLatentTail::from_full_latents(
-                            latents,
-                            latents.len() / ROLLING_LATENT_DIM,
-                            window_frames_hook,
-                        ) {
-                            let candidate = RollingLatentAnchor {
-                                session_id: sid.to_owned(),
-                                latents: tail.latents,
-                                frames: tail.frames,
-                            };
+                    // Publish speculative Pending / PendingClear BEFORE setting NPU_RELEASED flag
+                    // or unblocking bounded GPU backpressure so any waiter sees the boundary atomically.
+                    if let (Some(store), Some(seq)) = (worker_anchor_arc.as_ref(), my_seq) {
+                        if let Some(sid) = active_sid.as_deref() {
+                            if let Some(tail) = RollingLatentTail::from_full_latents(
+                                latents,
+                                latents.len() / ROLLING_LATENT_DIM,
+                                window_frames_hook,
+                            ) {
+                                let candidate = RollingLatentAnchor {
+                                    session_id: sid.to_owned(),
+                                    latents: tail.latents,
+                                    frames: tail.frames,
+                                };
+                                if let Ok(mut guard) = store.lock() {
+                                    guard.publish_pending(seq, candidate);
+                                }
+                            }
+                        } else if node_kind == AnchorNodeKind::ClearOnEof {
                             if let Ok(mut guard) = store.lock() {
-                                guard.publish_pending(seq, candidate);
+                                guard.publish_pending_clear(seq);
                             }
                         }
                     }
@@ -2635,6 +2662,70 @@ mod tests {
                 assert_eq!(store.committed_ref().unwrap().latents, mk_lat(last_tag));
                 assert!(store.node_count() <= 4);
             }
+        }
+
+        // 6. PendingClear barrier: A(s1) pending -> B non-rolling releases NPU (PendingClear, not EOF yet)
+        //    -> C(s1) must get None; after B is cancelled, C2(s1) can read still-valid A(s1).
+        {
+            let store = Arc::new(Mutex::new(RollingAnchorStore::default()));
+            let ga = Arc::new(WaitGate::new());
+            let gb = Arc::new(WaitGate::new());
+            let cancel_b = CancelToken::new();
+
+            let ha = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 1.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&ga)) }),
+                p_roll(false, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&ha);
+
+            let hb = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 2.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&gb)) }),
+                p_clear(),
+                cancel_b.clone(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&hb);
+
+            let seen_c = Arc::new(Mutex::new(None));
+            let hc = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 3.0, seen_ref: Arc::clone(&seen_c), after_release: None }),
+                p_roll(true, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            wait_rel(&hc);
+            assert!(seen_c.lock().unwrap().is_none(), "C must not cross active PendingClear barrier to read A");
+            // Drop C without consuming EOF so it does not place a newer ReadyToCommit(3.0) ahead of A.
+            drop(hc);
+
+            // Cancel B while still in PendingClear -> C2 can read still-valid A again.
+            cancel_b.cancel();
+            let seen_c2 = Arc::new(Mutex::new(None));
+            let hc2 = MusicStreamHandle::spawn(
+                Arc::new(SimpleRefRunner { tag: 4.0, seen_ref: Arc::clone(&seen_c2), after_release: None }),
+                p_roll(true, "s1"),
+                CancelToken::new(),
+                Some(Arc::clone(&store)),
+                None,
+            )
+            .unwrap();
+            drain_and_drop(hc2);
+            assert_eq!(seen_c2.lock().unwrap().as_deref(), Some(mk_lat(1.0).as_slice()));
+
+            gb.open();
+            let mut buf = [0u8; 32];
+            assert_eq!(hb.read_pcm_into(&mut buf).unwrap_err(), TtsError::Cancelled);
+            drop(hb);
+            ga.open();
+            drain_and_drop(ha);
         }
     }
 }
