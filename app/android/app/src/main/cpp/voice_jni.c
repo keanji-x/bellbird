@@ -1323,19 +1323,47 @@ Java_io_bellbird_tts_EngineBridge_nativeModelModality(JNIEnv* env, jclass clazz)
     return (jint)bellbird_model_modality();
 }
 
-static int is_buffer_readonly(JNIEnv* env, jobject buf) {
+static jmethodID g_buffer_is_readonly_mid = NULL;
+
+static jmethodID get_buffer_is_readonly_mid(JNIEnv* env) {
+    jmethodID mid = __atomic_load_n(&g_buffer_is_readonly_mid, __ATOMIC_ACQUIRE);
+    if (mid) {
+        return mid;
+    }
     jclass buf_cls = (*env)->FindClass(env, "java/nio/Buffer");
     if (!buf_cls || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        if (buf_cls) {
+            (*env)->DeleteLocalRef(env, buf_cls);
+        }
+        return NULL;
+    }
+    mid = (*env)->GetMethodID(env, buf_cls, "isReadOnly", "()Z");
+    (*env)->DeleteLocalRef(env, buf_cls);
+    if (!mid || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return NULL;
+    }
+    // java/nio/Buffer is a bootstrap class kept loaded for the lifetime of the JVM.
+    __atomic_store_n(&g_buffer_is_readonly_mid, mid, __ATOMIC_RELEASE);
+    return mid;
+}
+
+static int is_buffer_readonly(JNIEnv* env, jobject buf) {
+    if (!buf || (*env)->ExceptionCheck(env)) {
         return 1;
     }
-    jmethodID mid = (*env)->GetMethodID(env, buf_cls, "isReadOnly", "()Z");
-    if (!mid || (*env)->ExceptionCheck(env)) {
-        (*env)->DeleteLocalRef(env, buf_cls);
+    jmethodID mid = get_buffer_is_readonly_mid(env);
+    if (!mid) {
         return 1;
     }
     jboolean ro = (*env)->CallBooleanMethod(env, buf, mid);
-    (*env)->DeleteLocalRef(env, buf_cls);
     if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
         return 1;
     }
     return ro == JNI_TRUE;

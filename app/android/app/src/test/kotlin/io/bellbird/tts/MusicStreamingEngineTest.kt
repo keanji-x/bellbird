@@ -12,11 +12,14 @@ import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.abortPlaybackFailureState
+import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.retireForegroundProducerIfCurrent
 import io.bellbird.tts.music.runAfterPrebufferHandoff
 import io.bellbird.tts.music.runMusicStreamLoop
+import io.bellbird.tts.music.shouldEnterBufferingPaused
+import io.bellbird.tts.music.startCrossfadeTrackIfAllowed
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -805,5 +808,119 @@ class MusicStreamingEngineTest {
         )
         assertEquals(StreamingExitAction.ExitSilent, staleExit)
         assertFalse("stale playGenA must NOT mark playLoopExiting for playGenB", markedForB)
+    }
+
+    @Test
+    fun shouldEnterBufferingPausedMatchesLatePrebufferStatesOnly() {
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = false))
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = true))
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = false))
+        assertFalse(shouldEnterBufferingPaused("playing", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("paused", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("generating", prebufferInFlight = true, hasBufferedNext = false))
+        assertFalse(shouldEnterBufferingPaused("error", prebufferInFlight = false, hasBufferedNext = true))
+    }
+
+    @Test
+    fun initialTrackPlayGuardBlocksConcurrentPauseStopAndDestroy() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val pauseSignal = PauseCrossfadeSignal()
+        val playGen = guard.nextPlayback()
+        var trackPlays = 0
+
+        // Unpaused & current starting from "idle" (favorite) or "generating" (streaming) -> plays.
+        for (initialState in listOf("idle", "generating")) {
+            assertTrue(
+                startCrossfadeTrackIfAllowed(
+                    lock = lock,
+                    canStart = {
+                        canTransitionCrossfadeToPlaying(
+                            isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                            isSameTrack = true,
+                            isDestroyed = false,
+                            isPaused = pauseSignal.paused,
+                            currentState = initialState,
+                        )
+                    },
+                    onStart = { trackPlays++ },
+                ),
+            )
+        }
+        assertEquals(2, trackPlays)
+
+        // Concurrent pause() before initial track.play() -> must NOT start audio.
+        pauseSignal.pause()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = "generating",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
+
+        // Concurrent stop() invalidating playGen -> must NOT start audio.
+        pauseSignal.reset()
+        guard.invalidateAll()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
+
+        // Destroyed or replaced track -> must NOT start audio.
+        val playGen2 = guard.nextPlayback()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen2),
+                        isSameTrack = true,
+                        isDestroyed = true,
+                        isPaused = false,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen2),
+                        isSameTrack = false,
+                        isDestroyed = false,
+                        isPaused = false,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
     }
 }

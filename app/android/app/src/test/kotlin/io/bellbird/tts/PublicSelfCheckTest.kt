@@ -2,9 +2,13 @@ package io.bellbird.tts
 
 import io.bellbird.tts.diagnostics.PublicSelfCheck
 import io.bellbird.tts.diagnostics.SelfCheckGate
+import io.bellbird.tts.engine.PlaybackAdmission
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -45,6 +49,83 @@ class PublicSelfCheckTest {
 
     @Test fun wavIsBoundedMonoPcmWithoutMetadata() {
         for (rate in listOf(24_000, 44_100, 48_000)) checkHeader(rate)
+    }
+
+    @Test fun executeWithAdmissionSerializesTimesOutAndHonorsCancellation() {
+        val gate = PlaybackAdmission(waitMs = 50L)
+        assertTrue(gate.enter { false })
+        try {
+            val timeoutCalled = AtomicBoolean(false)
+            val blockCalled = AtomicBoolean(false)
+            val busy = PublicSelfCheck.executeWithAdmission(
+                admission = gate,
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { timeoutCalled.set(true) },
+            ) {
+                blockCalled.set(true)
+                "should-not-run"
+            }
+            assertNull(busy)
+            assertTrue(timeoutCalled.get())
+            assertFalse(blockCalled.get())
+
+            val cancelTimeout = AtomicBoolean(false)
+            val cancelBlock = AtomicBoolean(false)
+            val cancelled = PublicSelfCheck.executeWithAdmission(
+                admission = gate,
+                enabled = true,
+                cancelled = { true },
+                onTimeout = { cancelTimeout.set(true) },
+            ) {
+                cancelBlock.set(true)
+                "should-not-run"
+            }
+            assertNull(cancelled)
+            assertFalse(cancelTimeout.get())
+            assertFalse(cancelBlock.get())
+        } finally {
+            gate.leave()
+        }
+
+        val longGate = PlaybackAdmission(waitMs = 1_500L)
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondRanAfterFirst = AtomicBoolean(false)
+        val firstDone = AtomicBoolean(false)
+        val t1 = Thread {
+            PublicSelfCheck.executeWithAdmission(
+                admission = longGate,
+                enabled = true,
+                cancelled = { false },
+            ) {
+                firstEntered.countDown()
+                assertTrue(releaseFirst.await(2, TimeUnit.SECONDS))
+                firstDone.set(true)
+                "first"
+            }
+        }
+        t1.start()
+        assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+        val t2 = Thread {
+            val res = PublicSelfCheck.executeWithAdmission(
+                admission = longGate,
+                enabled = true,
+                cancelled = { false },
+            ) {
+                secondRanAfterFirst.set(firstDone.get())
+                "second"
+            }
+            assertEquals("second", res)
+        }
+        t2.start()
+        Thread.sleep(30L)
+        releaseFirst.countDown()
+        t1.join(2_000)
+        t2.join(2_000)
+        assertFalse(t1.isAlive)
+        assertFalse(t2.isAlive)
+        assertTrue(secondRanAfterFirst.get())
     }
 
     private fun checkHeader(rate: Int) {

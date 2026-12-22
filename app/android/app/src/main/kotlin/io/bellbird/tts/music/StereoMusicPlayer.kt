@@ -68,7 +68,6 @@ internal class StereoMusicPlayer(
                     powerManager = pm
                     val initialStatus = pm.currentThermalStatus
                     thermalGate.updateStatus(initialStatus)
-                    EngineBridge.nativeNotifyThermalStatus(initialStatus)
                     val listener = PowerManager.OnThermalStatusChangedListener { status ->
                         handleThermalStatusChanged(status)
                     }
@@ -190,7 +189,6 @@ internal class StereoMusicPlayer(
                 Triple(null, false, false)
             }
         }
-        runCatching { EngineBridge.nativeNotifyThermalStatus(status) }
         if (cancelledTask != null) {
             emitPrebufferCancelledOnce(cancelledTask, "thermal_critical")
         } else {
@@ -395,9 +393,19 @@ internal class StereoMusicPlayer(
     }
 
     override fun onRemotePause() {
+        pauseUnified(remoteAction = "pause", emitEvent = true)
+    }
+
+    private fun pauseUnified(remoteAction: String?, emitEvent: Boolean) {
         if (destroyed.get()) return
+        val isLatePrebufferPause: Boolean
         synchronized(stateLock) {
-            if (state == "idle" && (prebufferInFlight || bufferedNext != null)) {
+            isLatePrebufferPause = shouldEnterBufferingPaused(
+                state = state,
+                prebufferInFlight = prebufferInFlight,
+                hasBufferedNext = bufferedNext != null,
+            )
+            if (isLatePrebufferPause) {
                 // R3 P1-3: bufferingPaused is ONLY true when pausing during idle late-prebuffer wait.
                 bufferingPaused = true
             } else {
@@ -410,7 +418,13 @@ internal class StereoMusicPlayer(
                 }
             }
         }
-        pushState(remoteAction = "pause", remoteHandled = true, forceServiceSync = true)
+        if (emitEvent) {
+            pushState(
+                remoteAction = remoteAction,
+                remoteHandled = remoteAction != null,
+                forceServiceSync = (remoteAction != null || isLatePrebufferPause),
+            )
+        }
     }
 
     override fun onRemoteSkipNext() {
@@ -835,15 +849,7 @@ internal class StereoMusicPlayer(
     }
 
     fun pause(emitEvent: Boolean = true) {
-        synchronized(stateLock) {
-            pauseSignal.pause()
-            runCatching { currentTrack?.pause() }
-            if (state == "playing") {
-                state = "paused"
-                amplitude = 0.0
-            }
-        }
-        if (emitEvent) pushState()
+        pauseUnified(remoteAction = null, emitEvent = emitEvent)
     }
 
     fun resume(emitEvent: Boolean = true) {
@@ -1429,9 +1435,8 @@ internal class StereoMusicPlayer(
         var nextOffset = 0
         var lastEmitMs = 0L
         try {
-            runCatching { track.play() }
             val stillCurrent = synchronized(stateLock) {
-                if (!genGuard.isPlaybackCurrent(myPlayGen)) {
+                if (!genGuard.isPlaybackCurrent(myPlayGen) || destroyed.get()) {
                     false
                 } else {
                     launchingBufferedNext = false
@@ -1439,8 +1444,18 @@ internal class StereoMusicPlayer(
                     activePresetId = streaming.presetId
                     activeSeed = streaming.seed
                     durationMs = streaming.exactDurationMs
-                    state = if (pauseSignal.paused) "paused" else "playing"
+                    val shouldPlay = canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = true,
+                        isSameTrack = currentTrack === track,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                    )
+                    state = if (shouldPlay) "playing" else "paused"
                     stage = "done"
+                    if (shouldPlay) {
+                        runCatching { track.play() }
+                    }
                     true
                 }
             }
@@ -1646,7 +1661,21 @@ internal class StereoMusicPlayer(
             return
         }
         try {
-            runCatching { track.play() }
+            startCrossfadeTrackIfAllowed(
+                lock = stateLock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
+                        isSameTrack = currentTrack === track,
+                        isDestroyed = destroyed.get(),
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                    )
+                },
+                onStart = {
+                    runCatching { track.play() }
+                },
+            )
             playLoopBody(track, initial, 0, myPlayGen, isPrebufferedRadio = isPrebufferedRadio)
         } finally {
             synchronized(stateLock) {

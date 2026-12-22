@@ -64,8 +64,38 @@ internal data class EngineSnapshot(
     val supportsVoiceCloning: Boolean = false,
     val voices: List<VoiceEntry> = emptyList(),
     val voiceRevision: Long = 0L,
+    val modality: Int = EngineBridge.MODALITY_UNKNOWN,
 ) {
     val chunkBytes: Int get() = outputHz / 5 * 2 // 200 ms mono PCM16
+    val isMusic: Boolean get() = modality == EngineBridge.MODALITY_MUSIC
+    val modalityString: String
+        get() = when (modality) {
+            EngineBridge.MODALITY_MUSIC -> "music"
+            EngineBridge.MODALITY_TTS -> "tts"
+            else -> "unknown"
+        }
+}
+
+internal fun buildEngineStatusMap(
+    ready: Boolean,
+    snap: EngineSnapshot?,
+    error: String?,
+): Map<String, Any?> {
+    val effectiveReady = ready && snap != null
+    val isMusic = effectiveReady && snap.isMusic
+    return hashMapOf(
+        "ready" to effectiveReady,
+        "modality" to if (effectiveReady) snap.modalityString else "unknown",
+        "engineGeneration" to (snap?.generation ?: 0L),
+        "modelName" to snap?.modelName.orEmpty(),
+        "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
+        "localFileStamp" to snap?.localFileStamp.orEmpty(),
+        "error" to error,
+        "htpActive" to (effectiveReady && snap.htpActive),
+        "supportsBatch4" to (effectiveReady && !isMusic && snap.supportsBatch4),
+        "supportsStyleControl" to (effectiveReady && !isMusic && snap.supportsStyleControl),
+        "supportsVoiceCloning" to (effectiveReady && !isMusic && snap.supportsVoiceCloning),
+    )
 }
 
 /**
@@ -517,16 +547,15 @@ object EngineBridge {
     @JvmStatic
     external fun nativeMusicStreamFree(streamPtr: Long)
 
-    fun isMusicModalityActive(): Boolean =
-        initGate.initialized && nativeModelModality() == MODALITY_MUSIC
+    fun isMusicModalityActive(): Boolean {
+        val snap = activeSnapshot
+        return initGate.initialized && snap != null && snap.isMusic
+    }
 
     fun activeModalityString(): String {
-        if (!initGate.initialized) return "unknown"
-        return when (nativeModelModality()) {
-            MODALITY_MUSIC -> "music"
-            MODALITY_TTS -> "tts"
-            else -> "unknown"
-        }
+        val snap = activeSnapshot
+        if (!initGate.initialized || snap == null) return "unknown"
+        return snap.modalityString
     }
 
     internal fun resolveBundledAccelBackends(appCtx: Context): List<String> =
@@ -669,7 +698,7 @@ object EngineBridge {
         }
         Diagnostics.engine = Diagnostics.engine.copy(
             pack = packState,
-            signatureRejected = installedBbpacks.any { it.incompatibleReason == "UNTRUSTED_SIGNATURE" },
+            signatureRejected = installedBbpacks.any { it.isSignatureRejected },
             packCode = installedBbpacks.singleOrNull()?.manifest?.minAppVersionCode?.takeIf { it > 0L },
         )
         val privateFiles = EngineAccelCoordinator.listQttsFilesInDir(modelsRoot, preferredLocal)
@@ -897,7 +926,8 @@ object EngineBridge {
             onModelOpened = { source, modelName ->
                 // Sync bundled built-in voice anchors only for TTS models; music models skip
                 // speaker-anchor seeding and voicesDir reload so empty voices never warn or fail.
-                val isMusic = nativeModelModality() == MODALITY_MUSIC
+                val loadedModality = nativeModelModality()
+                val isMusic = loadedModality == MODALITY_MUSIC
                 if (!isMusic) {
                     when (val payload = source.payload) {
                         is ModelSourcePayload.AssetPayload -> {
@@ -960,6 +990,7 @@ object EngineBridge {
                         supportsVoiceCloning = loadedVoiceCloning,
                         voices = loadedVoices,
                         voiceRevision = loadedVoiceRev,
+                        modality = loadedModality,
                     )
                 }
                 lastInitError = null
@@ -1002,24 +1033,11 @@ object EngineBridge {
     }
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
-    fun getCachedEngineStatus(): Map<String, Any?> {
-        val snap = activeSnapshot
-        val ready = initGate.initialized && snap != null
-        val isMusic = ready && nativeModelModality() == MODALITY_MUSIC
-        return hashMapOf(
-            "ready" to ready,
-            "modality" to activeModalityString(),
-            "engineGeneration" to (snap?.generation ?: 0L),
-            "modelName" to snap?.modelName.orEmpty(),
-            "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
-            "localFileStamp" to snap?.localFileStamp.orEmpty(),
-            "error" to lastInitError,
-            "htpActive" to (ready && snap.htpActive),
-            "supportsBatch4" to (ready && !isMusic && snap.supportsBatch4),
-            "supportsStyleControl" to (ready && !isMusic && snap.supportsStyleControl),
-            "supportsVoiceCloning" to (ready && !isMusic && snap.supportsVoiceCloning),
-        )
-    }
+    fun getCachedEngineStatus(): Map<String, Any?> = buildEngineStatusMap(
+        ready = initGate.initialized,
+        snap = activeSnapshot,
+        error = lastInitError,
+    )
 
     /** Non-blocking voice list snapshot safe for Binder threads (zero locks, zero JNI). */
     fun listCachedVoices(): List<VoiceEntry> = initGate.listCachedVoices()
@@ -1098,25 +1116,17 @@ object EngineBridge {
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
         val snap = refreshRuntimeCapabilities() ?: activeSnapshot
-        val ready = initGate.initialized && snap != null
-        val isMusic = ready && nativeModelModality() == MODALITY_MUSIC
-        return hashMapOf(
-            "ready" to ready,
-            "modality" to activeModalityString(),
-            "engineGeneration" to (snap?.generation ?: 0L),
-            "modelName" to snap?.modelName.orEmpty(),
-            "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
-            "localFileStamp" to snap?.localFileStamp.orEmpty(),
-            "error" to lastInitError,
-            "supportsStyleControl" to (ready && !isMusic && snap.supportsStyleControl),
-            "supportsVoiceCloning" to (ready && !isMusic && snap.supportsVoiceCloning),
-            "htpActive" to (ready && snap.htpActive),
+        return buildEngineStatusMap(
+            ready = initGate.initialized,
+            snap = snap,
+            error = lastInitError,
         )
     }
 
     fun supportsVoiceCloning(context: Context): Boolean {
         if (!ensureInitialized(context)) return false
-        return nativeSupportsVoiceCloning()
+        val snap = activeSnapshot ?: return false
+        return !snap.isMusic && snap.supportsVoiceCloning
     }
 
     internal fun currentInitError(): String? = lastInitError
@@ -1229,12 +1239,15 @@ object EngineBridge {
 
     fun supportsStyleControl(context: Context): Boolean {
         if (!ensureInitialized(context)) return false
-        return nativeSupportsStyleControl()
+        val snap = activeSnapshot ?: return false
+        return !snap.isMusic && snap.supportsStyleControl
     }
 
     /** Non-blocking check for callers already on the UI thread (e.g. initial duration estimate). */
-    fun isStyleControlActiveIfInitialized(): Boolean =
-        initGate.initialized && nativeSupportsStyleControl()
+    fun isStyleControlActiveIfInitialized(): Boolean {
+        val snap = activeSnapshot
+        return initGate.initialized && snap != null && !snap.isMusic && snap.supportsStyleControl
+    }
 
     fun listBuiltinStylePresetsJson(): String = nativeListStylePresetsJson()
 

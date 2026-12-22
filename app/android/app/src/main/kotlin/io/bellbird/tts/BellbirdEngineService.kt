@@ -62,6 +62,30 @@ import org.json.JSONObject
  * - Adaptive B=1 / Hybrid B=4 wave scheduling gated by real playback runway from
  *   `IBellbirdSession.reportPlaybackProgress` and per-item style boundaries.
  */
+internal data class AidlTtsReadiness(
+    val ready: Boolean,
+    val isMusic: Boolean,
+    val error: String?,
+)
+
+internal fun evaluateAidlTtsReadiness(
+    initialized: Boolean,
+    snap: EngineSnapshot?,
+    initError: String?,
+): AidlTtsReadiness {
+    val rawReady = initialized && snap != null && snap.outputHz > 0
+    val isMusic = rawReady && snap.isMusic
+    return AidlTtsReadiness(
+        ready = rawReady && !isMusic,
+        isMusic = isMusic,
+        error = when {
+            rawReady && !isMusic -> null
+            isMusic -> "Loaded model is music-only and does not support TTS"
+            else -> initError
+        },
+    )
+}
+
 class BellbirdEngineService : Service() {
     companion object {
         private const val TAG = "BellbirdEngineService"
@@ -189,15 +213,20 @@ class BellbirdEngineService : Service() {
             // Non-blocking on Binder threads: trigger background init if needed, then read ONE atomic snapshot.
             EngineBridge.triggerAsyncInit(applicationContext)
             val snap = EngineBridge.currentSnapshot()
-            val ready = EngineBridge.isInitialized() && snap != null && snap.outputHz > 0
-            val currentGen = if (ready) snap.generation else 0L
-            val modelName = if (ready) snap.modelName else ""
-            val error = if (ready) null else EngineBridge.currentInitError()
-            val htpActive = ready && snap.htpActive
-            val supportsBatch4 = ready && snap.supportsBatch4
-            val supportsStyleControl = ready && snap.supportsStyleControl
-            val sampleRate = if (ready) snap.outputHz else 0
-            val voices = if (ready) snap.voices else emptyList()
+            val readiness = evaluateAidlTtsReadiness(
+                initialized = EngineBridge.isInitialized(),
+                snap = snap,
+                initError = EngineBridge.currentInitError(),
+            )
+            val ready = readiness.ready
+            val currentGen = if (ready) snap!!.generation else 0L
+            val modelName = if (ready || readiness.isMusic) snap?.modelName.orEmpty() else ""
+            val error = readiness.error
+            val htpActive = ready && snap!!.htpActive
+            val supportsBatch4 = ready && snap!!.supportsBatch4
+            val supportsStyleControl = ready && snap!!.supportsStyleControl
+            val sampleRate = if (ready) snap!!.outputHz else 0
+            val voices = if (ready) snap!!.voices else emptyList()
 
             val voicesArr = JSONArray()
             for (v in voices) {
@@ -265,7 +294,11 @@ class BellbirdEngineService : Service() {
         override fun warmupVoice(voiceId: String?, optionsJson: String?): Boolean {
             val callingUid = Binder.getCallingUid()
             val requested = voiceId?.trim().orEmpty()
-            val currentGen = EngineBridge.currentSnapshot()?.generation ?: 0L
+            val currentSnap = EngineBridge.currentSnapshot()
+            if (currentSnap?.isMusic == true) {
+                return false
+            }
+            val currentGen = currentSnap?.generation ?: 0L
             if (requested.isNotEmpty() && isVoiceWarmedForGeneration(currentGen, requested)) {
                 return true
             }
@@ -329,6 +362,9 @@ class BellbirdEngineService : Service() {
             }
             val openSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
                 ?: return reject(ERR_ENGINE_NOT_READY, "Voice engine is reloading")
+            if (openSnap.isMusic) {
+                return reject(ERR_ENGINE_NOT_READY, "Loaded model is music-only and does not support TTS")
+            }
             val currentSampleRate = openSnap.outputHz
             if (parsed.has("expectedSampleRate") && parsed.opt("expectedSampleRate") != currentSampleRate) {
                 return reject(ERR_INVALID_REQUEST, "Output rate does not match expectedSampleRate")
@@ -605,7 +641,7 @@ class BellbirdEngineService : Service() {
             if (task.cancelToken.isCancelled()) return
             if (!EngineBridge.ensureInitialized(applicationContext)) return
             if (task.cancelToken.isCancelled()) return
-            val startSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 } ?: return
+            val startSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 && !it.isMusic } ?: return
             taskGeneration = startSnap.generation
             val resolvedVoice = startSnap.voices.resolveVoiceId(
                 VoicePreferences.getDefaultVoiceId(applicationContext),
@@ -662,6 +698,7 @@ class BellbirdEngineService : Service() {
             if (isSessionStopped(session)) return
             val activeSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
             if (activeSnap == null ||
+                activeSnap.isMusic ||
                 (session.expectedGeneration > 0L && activeSnap.generation != session.expectedGeneration) ||
                 (session.expectedSampleRate > 0 && activeSnap.outputHz != session.expectedSampleRate)
             ) {
@@ -669,7 +706,11 @@ class BellbirdEngineService : Service() {
                     callback.onSessionError(
                         session.sessionId,
                         ERR_ENGINE_NOT_READY,
-                        "Engine reloaded before session started",
+                        if (activeSnap?.isMusic == true) {
+                            "Loaded model is music-only and does not support TTS"
+                        } else {
+                            "Engine reloaded before session started"
+                        },
                     )
                 }
                 return
@@ -680,7 +721,10 @@ class BellbirdEngineService : Service() {
             val directBuf = ByteBuffer.allocateDirect(sessionChunkBytes)
             val pcmBytes = ByteArray(sessionChunkBytes)
 
-            val resolvedVoice = resolveVoiceId(request.voiceId)
+            val resolvedVoice = activeSnap.voices.resolveVoiceId(
+                VoicePreferences.getDefaultVoiceId(applicationContext),
+                request.voiceId,
+            )
             val resolvedItems = BatchStreamValidator.suppressBakedDesignedPrompts(
                 items = request.items,
                 resolvedVoiceId = resolvedVoice,
@@ -704,8 +748,8 @@ class BellbirdEngineService : Service() {
             }
 
             val batchMode = request.batchMode.forVoice(resolvedVoice)
-            val batch4Supported = EngineBridge.nativeSupportsBatch4()
-            val supportsStyle = EngineBridge.nativeSupportsStyleControl()
+            val batch4Supported = activeSnap.supportsBatch4
+            val supportsStyle = activeSnap.supportsStyleControl
 
             val writer = SlicePcmWriter(
                 request, ParcelFileDescriptor.AutoCloseOutputStream(session.pipe), session.runway, sessionOutputHz,
@@ -1243,11 +1287,6 @@ class BellbirdEngineService : Service() {
 
     private fun isSessionStopped(session: ActiveBatchSession): Boolean =
         session.cancelToken.isCancelled() || generation.get() != session.gen
-
-    private fun resolveVoiceId(requested: String?): String =
-        EngineBridge.listVoices(applicationContext).resolveVoiceId(
-            VoicePreferences.getDefaultVoiceId(applicationContext), requested,
-        )
 
     private fun listStylePresetsSafe(): List<StylePresetEntry> = try {
         VoicePreferences.listAllStylePresets(

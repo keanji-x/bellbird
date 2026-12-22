@@ -229,6 +229,18 @@ class MusicRadioController extends ChangeNotifier {
     switch (_state) {
       case MusicPlaybackState.idle:
       case MusicPlaybackState.error:
+        if (_state == MusicPlaybackState.idle && waitingForLatePrebuffer) {
+          final gen = ++_opGen;
+          _bufferingPaused = true;
+          _continuousRadioActive = false;
+          _prebuffer.cancelTimer();
+          _state = MusicPlaybackState.paused;
+          _amplitude = 0.0;
+          _notify();
+          await bridge.musicPause();
+          if (_disposed || gen != _opGen) return;
+          return;
+        }
         final gen = ++_opGen;
         _bufferingPaused = false;
         _continuousRadioActive = true;

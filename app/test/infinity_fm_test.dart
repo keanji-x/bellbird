@@ -1753,6 +1753,64 @@ void main() {
       expect(fake.musicStartCalls.length, 1);
     });
 
+    test('UI togglePlayPause during idle late-prebuffer wait pauses without discarding prebuffer', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> prebuffer in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      // Natural segment end while prebuffer is still running -> idle + waitingForLatePrebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Tapping Pause/Play from Flutter UI MUST pause the wait instead of starting a new segment.
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+      expect(ctrl.prebuffering, isTrue);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      // Late prebuffer arrives while paused -> stays paused and keeps bufferedNext.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferedNext, isTrue);
+      expect(fake.musicCrossfadeCount, 0);
+
+      // Tapping Play again resumes via musicResume() without starting a fresh segment.
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(fake.musicResumeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+    });
+
     test('R3 P2-2: prebuffer error receipt allows at most one automatic retry per segment', () async {
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;

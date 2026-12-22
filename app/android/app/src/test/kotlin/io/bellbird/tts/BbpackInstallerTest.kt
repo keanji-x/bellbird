@@ -1236,4 +1236,66 @@ class BbpackInstallerTest {
             assertFalse("Target dir must be gone after safeDeleteRecursively on iteration $i", target.exists())
         }
     }
+
+    @Test
+    fun signatureRejectedDistinguishesUntrustedFromUnsignedCpuAndValidSignedPacks() {
+        val base = tempFolder.newFolder("sig_rejected_diag")
+        val modelsDir = File(base, "models")
+
+        // 1. Valid signed NPU pack -> NOT rejected.
+        val npuZip = validSignedNpuZip(File(base, "npu.bbpack"))
+        assertTrue(BbpackInstaller.installFromZip(npuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        val npuPackDir = File(modelsDir, "voxcpm2-v4-v79")
+        val validNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertTrue(validNpu.signatureVerified)
+        assertFalse(validNpu.isSignatureRejected)
+
+        // 2. Valid signed NPU pack on incompatible arch -> NOT misblamed as signature rejection.
+        val wrongArchNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v75")!!
+        assertEquals("ARCH_INCOMPATIBLE", wrongArchNpu.incompatibleReason)
+        assertTrue(wrongArchNpu.signatureVerified)
+        assertFalse(wrongArchNpu.isSignatureRejected)
+
+        // 3. NPU pack with corrupted signature -> signatureRejected = true.
+        val sigFile = File(npuPackDir, "pack_manifest.sig")
+        sigFile.writeText("0".repeat(128))
+        val badSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(badSigNpu.signatureVerified)
+        assertFalse(badSigNpu.allowsSourceAccel)
+        assertTrue(badSigNpu.isSignatureRejected)
+
+        // 4. NPU pack with missing signature -> signatureRejected = true (still CPU-compatible).
+        assertTrue(sigFile.delete())
+        val noSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(noSigNpu.signatureVerified)
+        assertFalse(noSigNpu.allowsSourceAccel)
+        assertTrue(noSigNpu.compatible)
+        assertTrue(noSigNpu.isSignatureRejected)
+
+        // 5. Unsigned CPU pack (accelBackend = "none", no sig file) -> NO false positive.
+        val cpuZip = unsignedCpuZip(File(base, "cpu.bbpack"))
+        assertTrue(BbpackInstaller.installFromZip(cpuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        val cpuPackDir = File(modelsDir, "voxcpm2-cpu")
+        val unsignedCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(unsignedCpu.signatureVerified)
+        assertFalse(unsignedCpu.signaturePresent)
+        assertFalse(unsignedCpu.isSignatureRejected)
+
+        // 6. CPU pack with an invalid signature file present -> signatureRejected = true.
+        val cpuSigFile = File(cpuPackDir, "pack_manifest.sig")
+        cpuSigFile.writeText("deadbeef")
+        val badSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(badSigCpu.signatureVerified)
+        assertTrue(badSigCpu.signaturePresent)
+        assertTrue(badSigCpu.isSignatureRejected)
+
+        // 7. CPU pack where pack_manifest.sig is replaced by a symlink -> signatureRejected = true.
+        assertTrue(cpuSigFile.delete())
+        val dummyTarget = File(base, "dummy.sig").apply { writeText("0".repeat(128)) }
+        Files.createSymbolicLink(cpuSigFile.toPath(), dummyTarget.toPath())
+        val symSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        assertFalse(symSigCpu.signatureVerified)
+        assertTrue(symSigCpu.signaturePresent)
+        assertTrue(symSigCpu.isSignatureRejected)
+    }
 }

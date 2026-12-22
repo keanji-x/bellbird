@@ -169,6 +169,13 @@ internal class PauseCrossfadeSignal {
     }
 }
 
+/** Returns `true` when pausing should enter `bufferingPaused` without setting `pauseSignal.paused`. */
+internal fun shouldEnterBufferingPaused(
+    state: String,
+    prebufferInFlight: Boolean,
+    hasBufferedNext: Boolean,
+): Boolean = state == "idle" && (prebufferInFlight || hasBufferedNext)
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,
