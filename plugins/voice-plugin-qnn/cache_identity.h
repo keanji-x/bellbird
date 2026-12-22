@@ -70,6 +70,17 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
+// Retry POSIX ::read(2) across signal interruptions (EINTR).
+inline ssize_t read_retry_eintr(int fd, void* buf, size_t len) noexcept {
+    while (true) {
+        const ssize_t rc = ::read(fd, buf, len);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        return rc;
+    }
+}
+
 inline bool file_readable_regular(const std::string& path) {
     int fd = open_regular_nofollow(path, nullptr);
     if (fd < 0) return false;
@@ -153,13 +164,11 @@ public:
         if (fd < 0) return false;
         std::vector<uint8_t> chunk(1u << 20);  // 1 MiB streaming buffer
         while (true) {
-            const ssize_t got = ::read(fd, chunk.data(), chunk.size());
+            const ssize_t got = read_retry_eintr(fd, chunk.data(), chunk.size());
             if (got > 0) {
                 update(chunk.data(), static_cast<size_t>(got));
             } else if (got == 0) {
                 return true;
-            } else if (errno == EINTR) {
-                continue;
             } else {
                 return false;
             }
@@ -174,37 +183,38 @@ public:
 
     bool update_file_fingerprint(const std::string& path) {
         struct stat st {};
-        int fd = open_regular_nofollow(path, &st);
-        if (fd < 0) return false;
+        ScopedFd fd(open_regular_nofollow(path, &st));
+        if (fd.fd < 0 || st.st_size < 0) return false;
         const uint64_t sz = static_cast<uint64_t>(st.st_size);
         uint8_t le[8];
         for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>((sz >> (8 * i)) & 0xFFu);
         update(le, 8);
         uint8_t sample[4096];
-        const ssize_t first_got = ::read(fd, sample, sizeof(sample));
-        if (first_got < 0) {
-            ::close(fd);
-            return false;
+        const size_t head_target = std::min<size_t>(static_cast<size_t>(sz), sizeof(sample));
+        size_t head_read = 0;
+        while (head_read < head_target) {
+            const ssize_t r = read_retry_eintr(fd.fd, sample + head_read, head_target - head_read);
+            if (r <= 0) {
+                return false;
+            }
+            head_read += static_cast<size_t>(r);
         }
-        if (first_got > 0) update(sample, static_cast<size_t>(first_got));
+        if (head_read > 0) update(sample, head_read);
         if (st.st_size > static_cast<off_t>(sizeof(sample))) {
             const off_t tail_off = st.st_size - static_cast<off_t>(sizeof(sample));
-            if (::lseek(fd, tail_off, SEEK_SET) != tail_off) {
-                ::close(fd);
+            if (::lseek(fd.fd, tail_off, SEEK_SET) != tail_off) {
                 return false;
             }
             size_t tail_read = 0;
             while (tail_read < sizeof(sample)) {
-                const ssize_t r = ::read(fd, sample + tail_read, sizeof(sample) - tail_read);
+                const ssize_t r = read_retry_eintr(fd.fd, sample + tail_read, sizeof(sample) - tail_read);
                 if (r <= 0) {
-                    ::close(fd);
                     return false;
                 }
                 tail_read += static_cast<size_t>(r);
             }
             update(sample, sizeof(sample));
         }
-        ::close(fd);
         return true;
     }
 
@@ -827,7 +837,7 @@ inline bool read_regular_file_bounded(
     out->assign(expected, '\0');
     size_t got_total = 0;
     while (got_total < expected) {
-        const ssize_t r = ::read(fd.fd, &(*out)[got_total], expected - got_total);
+        const ssize_t r = read_retry_eintr(fd.fd, &(*out)[got_total], expected - got_total);
         if (r <= 0) {
             if (err_out) *err_out = "short read on file: " + path;
             return false;

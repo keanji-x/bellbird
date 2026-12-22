@@ -8,10 +8,12 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <pthread.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1866,6 +1868,255 @@ int main() {
             }
             assert(threw && !seen_use_htp && !append_htp && calls == 1 && warns == 1);
         }
+    }
+
+    // 11. Pure fail-closed shared EP context semantics (using the graph-map fake).
+    {
+        using Role = voice_qnn::SharedSessionRole;
+        struct FakeSess { Role role; bool htp; };
+        struct Faults {
+            bool pf_pre_s = false, pf_pre_c = false, pf_post_s = false, pf_post_c = false;
+            bool b4_pre_s = false, b4_pre_c = false, b4_post_s = false, b4_post_c = false;
+        };
+        auto make_open_fn = [](bool has_b4, Faults fl, std::vector<std::string>* gmap,
+                               int* m1_opens, int* total_opens) {
+            return [has_b4, fl, gmap, m1_opens, total_opens](
+                       Role r, bool share, bool stop, bool htp) -> std::unique_ptr<FakeSess> {
+                auto has_g = [&](const std::string& k) {
+                    return std::find(gmap->begin(), gmap->end(), k) != gmap->end();
+                };
+                auto reg_g = [&](const std::string& k) {
+                    if (has_g(k)) throw std::runtime_error("dup graph " + k);
+                    gmap->push_back(k);
+                };
+                auto pop_g = [&](const std::string& k) {
+                    auto it = std::find(gmap->begin(), gmap->end(), k);
+                    if (it == gmap->end()) throw std::runtime_error("missing graph " + k);
+                    gmap->erase(it);
+                };
+                ++(*total_opens);
+                if (r == Role::Primary) {
+                    ++(*m1_opens);
+                    if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
+                } else if (r == Role::Prefill) {
+                    if ((htp && fl.pf_pre_s) || (!htp && fl.pf_pre_c)) throw std::runtime_error("pf pre");
+                    pop_g("pf");
+                    if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c)) throw std::runtime_error("pf post");
+                } else {
+                    (void)stop;
+                    if ((htp && fl.b4_pre_s) || (!htp && fl.b4_pre_c)) throw std::runtime_error("b4 pre");
+                    pop_g("b4");
+                    if ((htp && fl.b4_post_s) || (!htp && fl.b4_post_c)) throw std::runtime_error("b4 post");
+                }
+                return std::make_unique<FakeSess>(FakeSess{r, htp});
+            };
+        };
+
+        // 11a. Trailing pf16 fails pre-consumption (both attempts):
+        //   - Primary NEVER reopened (m1_opens == 1)
+        //   - open fails closed (returns false, all sessions dropped)
+        //   - dangling latches true
+        //   - subsequent shared open fails closed immediately without touching graph map
+        //   - intervening standalone non-shared open does NOT clear dangling
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl; fl.pf_pre_s = true; fl.pf_pre_c = true;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
+            assert(gm.size() == 1 && gm[0] == "pf");
+
+            // Subsequent shared-group open fails closed immediately without touching graph map.
+            const std::vector<std::string> gm_snap = gm;
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && !g.m1 && !g.pf16 && total_opens == opens_before && gm == gm_snap && dangling);
+
+            // Intervening standalone non-shared open (e.g., standalone .append) does NOT clear dangling.
+            const bool ok_standalone = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/false, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(ok_standalone && g.m1 && g.share_group_closed && dangling && gm == gm_snap);
+        }
+
+        // 11b. Trailing pf16 fails post-consumption -> same pure fail-closed invariant.
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl; fl.pf_post_s = true; fl.pf_post_c = true;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && m1_opens == 1 && dangling && warns == 1);
+
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && total_opens == opens_before && dangling);
+        }
+
+        // 11c. Trailing b4 fails (pre-consumption and post-consumption) -> Primary never reopened,
+        //      all opened sessions (m1 + pf16) dropped, dangling latched, next shared open blocked.
+        for (bool post_fail : {false, true}) {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl;
+            if (post_fail) { fl.b4_post_s = true; fl.b4_post_c = true; }
+            else { fl.b4_pre_s = true; fl.b4_pre_c = true; }
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
+
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && total_opens == opens_before && dangling);
+        }
+
+        // 11d. Healthy trailing sibling delivers stop_share -> share_group_closed=true, dangling=false.
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(ok && g.m1 && g.pf16 && g.b4 && g.share_group_closed && !dangling && gm.empty() && warns == 0);
+        }
+    }
+
+    // 12. KvStateful output finiteness checks (`all_f32_finite`, `validate_kv_outputs_finite`,
+    //     `validate_kv_chunk_outputs_finite`) reject non-finite k_out/v_out before KV scatter.
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+
+        std::vector<float> x_ok(20, 0.25f);
+        assert(voice_qnn::all_f32_finite(x_ok.data(), x_ok.size()));
+        assert(!voice_qnn::all_f32_finite(nullptr, 1u));
+        x_ok[19] = qnan;
+        assert(!voice_qnn::all_f32_finite(x_ok.data(), x_ok.size()));
+        x_ok[19] = 0.25f;
+
+        // Decode / B4 contiguous validation across 2 layers.
+        std::vector<std::vector<float>> k_outs(2, std::vector<float>(8, 1.0f));
+        std::vector<std::vector<float>> v_outs(2, std::vector<float>(8, -1.0f));
+        assert(voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_outs, 8u));
+
+        // Poison x_out
+        x_ok[0] = pinf;
+        assert(!voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_outs, 8u));
+        x_ok[0] = 0.25f;
+
+        // Poison layer-1 k_out with NaN
+        k_outs[1][7] = qnan;
+        assert(!voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_outs, 8u));
+        k_outs[1][7] = 1.0f;
+
+        // Poison layer-1 v_out with -Inf
+        v_outs[1][3] = ninf;
+        assert(!voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_outs, 8u));
+        v_outs[1][3] = -1.0f;
+
+        // Mismatched layer count / undersized buffers fail closed.
+        std::vector<std::vector<float>> v_short(1, std::vector<float>(8, 0.0f));
+        assert(!voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_short, 8u));
+        assert(!voice_qnn::validate_kv_outputs_finite(x_ok.data(), x_ok.size(), k_outs, v_outs, 9u));
+
+        // Chunked prefill strided validation: kv_heads=2, chunk_seq=4, valid_seq=2, head_dim=2.
+        // Per-head stride = 8 floats; valid slice per head = [0..4), padding = [4..8).
+        std::vector<std::vector<float>> ck(2, std::vector<float>(16, 0.5f));
+        std::vector<std::vector<float>> cv(2, std::vector<float>(16, -0.5f));
+        assert(voice_qnn::validate_kv_chunk_outputs_finite(
+            x_ok.data(), 8u, ck, cv, /*kv_heads=*/2u, /*chunk_seq=*/4u, /*valid_seq=*/2u, /*head_dim=*/2u));
+        // Non-finite in unused padding tail MUST be ignored.
+        ck[0][5] = qnan;
+        cv[1][14] = pinf;
+        assert(voice_qnn::validate_kv_chunk_outputs_finite(
+            x_ok.data(), 8u, ck, cv, 2u, 4u, 2u, 2u));
+        // Non-finite inside valid slice of head 1 MUST be rejected.
+        ck[1][8 + 3] = qnan;
+        assert(!voice_qnn::validate_kv_chunk_outputs_finite(
+            x_ok.data(), 8u, ck, cv, 2u, 4u, 2u, 2u));
+        ck[1][8 + 3] = 0.5f;
+        cv[0][1] = ninf;
+        assert(!voice_qnn::validate_kv_chunk_outputs_finite(
+            x_ok.data(), 8u, ck, cv, 2u, 4u, 2u, 2u));
+        // valid_seq > chunk_seq fails closed.
+        assert(!voice_qnn::validate_kv_chunk_outputs_finite(
+            x_ok.data(), 8u, ck, cv, 2u, 4u, 5u, 2u));
+    }
+
+    // 13. POSIX ::read EINTR retry (`read_retry_eintr`, `Sha256::update_fd`).
+    {
+        // Invalid fd returns -1 immediately without looping.
+        uint8_t dummy = 0u;
+        errno = 0;
+        assert(voice_qnn::read_retry_eintr(-1, &dummy, 1u) == -1);
+        assert(errno == EBADF);
+
+        static std::atomic<int> s_sigusr1_hits{0};
+        auto handler = [](int) { s_sigusr1_hits.fetch_add(1, std::memory_order_relaxed); };
+        struct sigaction sa {};
+        struct sigaction old_sa {};
+        sa.sa_handler = handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;  // Disable SA_RESTART so blocking ::read returns EINTR.
+        assert(::sigaction(SIGUSR1, &sa, &old_sa) == 0);
+
+        int pipefd[2]{-1, -1};
+        assert(::pipe(pipefd) == 0);
+        const std::string payload = "BELLBIRD_EINTR_RETRY_PAYLOAD_0123456789ABCDEF";
+        voice_qnn::Sha256 exp_h;
+        exp_h.update(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+        const std::string exp_sha = exp_h.final_hex(64);
+
+        const pthread_t reader_tid = ::pthread_self();
+        std::thread writer([&]() {
+            for (int i = 0; i < 5; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                ::pthread_kill(reader_tid, SIGUSR1);
+            }
+            const size_t half = payload.size() / 2u;
+            assert(::write(pipefd[1], payload.data(), half) == static_cast<ssize_t>(half));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ::pthread_kill(reader_tid, SIGUSR1);
+            assert(::write(pipefd[1], payload.data() + half, payload.size() - half) ==
+                   static_cast<ssize_t>(payload.size() - half));
+            ::close(pipefd[1]);
+        });
+
+        voice_qnn::Sha256 got_h;
+        const bool ok = got_h.update_fd(pipefd[0]);
+        ::close(pipefd[0]);
+        writer.join();
+        assert(::sigaction(SIGUSR1, &old_sa, nullptr) == 0);
+        assert(ok);
+        assert(s_sigusr1_hits.load() > 0);
+        assert(got_h.final_hex(64) == exp_sha);
     }
 
     // Cleanup temp files

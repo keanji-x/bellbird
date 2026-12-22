@@ -76,6 +76,8 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -fvisibility-inlines-hidden \
     -Wall -Wextra -Werror -Wno-unused-parameter \
     -I"${REPO_ROOT}/crates/voice-hal/include" \
+    -I"${SCRIPT_DIR}" \
+    -I"${SCRIPT_DIR}/src" \
     -I"${ORT_HEADERS}" \
     -shared \
     -static-libstdc++ \
@@ -86,6 +88,10 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -Wl,--exclude-libs,ALL \
     -L"${ORT_LIBS}" \
     "${SCRIPT_DIR}/voice_plugin_qnn.cpp" \
+    "${SCRIPT_DIR}/src/exec_stateless.cpp" \
+    "${SCRIPT_DIR}/src/exec_kv.cpp" \
+    "${SCRIPT_DIR}/src/exec_recurrent.cpp" \
+    "${SCRIPT_DIR}/src/exec_kv_pair.cpp" \
     -lonnxruntime \
     -llog \
     -ldl \

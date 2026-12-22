@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -158,11 +159,14 @@ struct SharedSessionGroup {
     SessionPtr pf16{};
     SessionPtr b4{};
     bool       htp_shared_enabled = false;
+    bool       share_group_closed = true;
 };
 
-// Per-session no-reopen fallback state machine for ORT weight-shared session groups.
-// Never destroys or reopens an already-opened Primary session, avoiding ORT 1.29
-// duplicate-graph registration collisions in `ep_context_model_graph_map`.
+// Pure fail-closed helper for ORT weight-shared session groups.
+// Never destroys or reopens an already-opened Primary session (avoiding ORT 1.29
+// duplicate-graph registration collisions in `ep_context_model_graph_map`), and never
+// replays an old context path. Tracks whether `ep.stop_share_ep_contexts=1` was actually
+// delivered by a successful trailing sibling open (`out.share_group_closed`).
 template <typename OpenFn, typename WarnFn>
 inline auto open_shared_session_group(
     bool     has_pf16,
@@ -173,20 +177,37 @@ inline auto open_shared_session_group(
     using SessionPtr = decltype(open_fn(SharedSessionRole::Primary, false, false, true));
     SharedSessionGroup<SessionPtr> out{};
     out.htp_shared_enabled = true;
+    out.share_group_closed = true;
+    bool share_group_open = false;
+
+    // Finalize `out.share_group_closed` strictly before return-value initialization
+    // (safe even under C++17 `-fno-elide-constructors`).
+    struct FinalizeGuard {
+        bool* open;
+        bool* closed;
+        bool  active = true;
+        void run() noexcept {
+            if (!active) return;
+            active = false;
+            *closed = !*open;
+        }
+        ~FinalizeGuard() noexcept { run(); }
+    };
+    FinalizeGuard guard{&share_group_open, &out.share_group_closed};
 
     auto try_open = [&](SharedSessionRole role, bool share_ctx, bool stop_share,
-                        SessionPtr* dst, const char* warn_msg) {
+                        SessionPtr* dst, const char* warn_msg) -> bool {
         try {
             SessionPtr s = open_fn(role, share_ctx, stop_share, out.htp_shared_enabled);
             *dst = std::move(s);
-            return;
+            return true;
         } catch (...) {
             if (out.htp_shared_enabled) {
                 out.htp_shared_enabled = false;
                 try {
                     SessionPtr s = open_fn(role, share_ctx, stop_share, false);
                     *dst = std::move(s);
-                    return;
+                    return true;
                 } catch (...) {
                     if (role == SharedSessionRole::Primary) {
                         throw;
@@ -197,24 +218,79 @@ inline auto open_shared_session_group(
             }
             dst->reset();
             on_warn(warn_msg);
+            return false;
         }
     };
 
     const bool share_any = has_pf16 || has_b4;
     if (!share_any) {
         try_open(SharedSessionRole::Primary, false, false, &out.m1, "");
-        return out;
+    } else {
+        if (try_open(SharedSessionRole::Primary, true, false, &out.m1, "")) {
+            share_group_open = true;
+        }
+        if (has_pf16) {
+            const bool pf_stop = !has_b4;
+            const bool pf_ok = try_open(
+                SharedSessionRole::Prefill, true, pf_stop, &out.pf16,
+                "optional prefill sibling failed; shared EP context group left open");
+            if (pf_ok && pf_stop) {
+                share_group_open = false;
+            }
+        }
+        if (has_b4) {
+            const bool b4_ok = try_open(
+                SharedSessionRole::Batch4, true, true, &out.b4,
+                "optional sibling session failed; shared EP context group left open");
+            if (b4_ok) {
+                share_group_open = false;
+            }
+        }
     }
-    try_open(SharedSessionRole::Primary, true, false, &out.m1, "");
-    if (has_pf16) {
-        try_open(SharedSessionRole::Prefill, true, !has_b4, &out.pf16,
-                 "optional prefill sibling failed; keeping primary session");
-    }
-    if (has_b4) {
-        try_open(SharedSessionRole::Batch4, true, true, &out.b4,
-                 "optional sibling session failed; keeping opened sessions");
-    }
+    guard.run();
     return out;
+}
+
+// Fail-closed orchestrator matching `voice_accel_open_v3` under `g_ort_share_mu`.
+// - If `plan_needs_share && *dangling`, fails closed immediately without opening any session
+//   or replaying any old context path.
+// - If `plan_needs_share && !group.share_group_closed`, latches `*dangling = true`, drops all
+//   sessions opened during this call, leaves `*out_group` empty, and returns `false`.
+// - Non-shared opens (`!plan_needs_share`) never touch or clear `*dangling`.
+template <typename OpenFn, typename WarnFn, typename SessionPtr>
+inline bool try_open_shared_session_group_fail_closed(
+    bool                            has_pf16,
+    bool                            has_b4,
+    bool*                           dangling,
+    OpenFn&&                        open_fn,
+    WarnFn&&                        on_warn,
+    SharedSessionGroup<SessionPtr>* out_group
+) {
+    const bool plan_needs_share = has_pf16 || has_b4;
+    if (out_group != nullptr) {
+        *out_group = SharedSessionGroup<SessionPtr>{};
+    }
+    if (plan_needs_share && dangling != nullptr && *dangling) {
+        on_warn("prior shared EP context group is dangling; failing closed");
+        return false;
+    }
+    auto group = open_shared_session_group(
+        has_pf16, has_b4,
+        std::forward<OpenFn>(open_fn),
+        std::forward<WarnFn>(on_warn));
+    if (plan_needs_share && !group.share_group_closed) {
+        if (dangling != nullptr) {
+            *dangling = true;
+        }
+        group.b4.reset();
+        group.pf16.reset();
+        group.m1.reset();
+        return false;
+    }
+    if (out_group != nullptr) {
+        *out_group = std::move(group);
+    }
+    return true;
 }
 
 struct RecurrentSpec {
@@ -305,6 +381,95 @@ inline bool checked_shape_bytes(
         return false;
     }
     *out_bytes = numel * elem_bytes;
+    return true;
+}
+
+inline bool all_f32_finite(const float* data, size_t n) noexcept {
+    if (n > 0u && data == nullptr) return false;
+    // IEEE-754 float32: exponent bits 23..30 all-ones iff NaN or Inf.
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    uint32x4_t acc = vdupq_n_u32(0u);
+    for (; i + 16u <= n; i += 16u) {
+        const uint32x4_t v0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i)), exp_mask), exp_mask);
+        const uint32x4_t v1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 4u)), exp_mask), exp_mask);
+        const uint32x4_t v2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 8u)), exp_mask), exp_mask);
+        const uint32x4_t v3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(data + i + 12u)), exp_mask), exp_mask);
+        acc = vorrq_u32(acc, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
+    }
+    if (vmaxvq_u32(acc) != 0u) return false;
+#endif
+    uint32_t bad = 0u;
+    for (; i < n; ++i) {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, data + i, sizeof(bits));
+        bad |= ((bits & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad == 0u;
+}
+
+// Validate finiteness of ALL KvStateful outputs (x_out + every layer's k_out/v_out)
+// before committing any slice into the persistent KV cache.
+inline bool validate_kv_outputs_finite(
+    const float*                           x_out,
+    size_t                                 x_elems,
+    const std::vector<std::vector<float>>& k_outs,
+    const std::vector<std::vector<float>>& v_outs,
+    size_t                                 kv_elems_per_layer
+) noexcept {
+    if (!all_f32_finite(x_out, x_elems)) return false;
+    if (k_outs.size() != v_outs.size()) return false;
+    for (size_t l = 0u; l < k_outs.size(); ++l) {
+        if (k_outs[l].size() < kv_elems_per_layer || v_outs[l].size() < kv_elems_per_layer) {
+            return false;
+        }
+        if (!all_f32_finite(k_outs[l].data(), kv_elems_per_layer) ||
+            !all_f32_finite(v_outs[l].data(), kv_elems_per_layer)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Strided variant for chunked prefill outputs shaped [1, kv_heads, chunk_seq, head_dim],
+// validating only the active [0..valid_seq) prefix per head that will be scattered into KV.
+inline bool validate_kv_chunk_outputs_finite(
+    const float*                           x_out,
+    size_t                                 x_valid_elems,
+    const std::vector<std::vector<float>>& k_outs,
+    const std::vector<std::vector<float>>& v_outs,
+    size_t                                 kv_heads,
+    size_t                                 chunk_seq,
+    size_t                                 valid_seq,
+    size_t                                 head_dim
+) noexcept {
+    if (valid_seq > chunk_seq) return false;
+    if (valid_seq == chunk_seq) {
+        if (kv_heads != 0u && chunk_seq > std::numeric_limits<size_t>::max() / kv_heads) return false;
+        const size_t hk = kv_heads * chunk_seq;
+        if (head_dim != 0u && hk > std::numeric_limits<size_t>::max() / head_dim) return false;
+        return validate_kv_outputs_finite(x_out, x_valid_elems, k_outs, v_outs, hk * head_dim);
+    }
+    if (!all_f32_finite(x_out, x_valid_elems)) return false;
+    if (k_outs.size() != v_outs.size()) return false;
+    if (head_dim != 0u && chunk_seq > std::numeric_limits<size_t>::max() / head_dim) return false;
+    const size_t head_stride = chunk_seq * head_dim;
+    const size_t valid_elems = valid_seq * head_dim;
+    if (kv_heads != 0u && head_stride > std::numeric_limits<size_t>::max() / kv_heads) return false;
+    const size_t layer_elems = kv_heads * head_stride;
+    for (size_t l = 0u; l < k_outs.size(); ++l) {
+        if (k_outs[l].size() < layer_elems || v_outs[l].size() < layer_elems) {
+            return false;
+        }
+        for (size_t head = 0u; head < kv_heads; ++head) {
+            const size_t off = head * head_stride;
+            if (!all_f32_finite(k_outs[l].data() + off, valid_elems) ||
+                !all_f32_finite(v_outs[l].data() + off, valid_elems)) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
