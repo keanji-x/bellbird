@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
-import 'package:bellbird/services/role_api.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
 
 class FakeRoles extends RoleApi {
   String active = 'night0';

@@ -1,12 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
-import 'package:bellbird/widgets/player_controls.dart';
-import 'package:bellbird/widgets/reading_settings_sheet.dart';
-import 'package:bellbird/widgets/voice_header.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/tts_reading/player_controls.dart';
+import 'package:bellbird/shell/reading_settings_sheet.dart';
+import 'package:bellbird/shell/voice_header.dart';
 
 import 'fake_voice_platform_bridge.dart';
 

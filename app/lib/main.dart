@@ -1,11 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
-import 'l10n/app_strings.dart';
-import 'screens/braun_voice_home.dart';
-import 'services/role_api.dart';
-import 'services/tts_platform_channel.dart';
-import 'theme/morandi_palettes.dart';
+import 'core/l10n/app_strings.dart';
+import 'shell/braun_voice_home.dart';
+import 'features/voice_studio/role_api.dart';
+import 'core/platform/tts_platform_channel.dart';
+import 'core/design/morandi_palettes.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();

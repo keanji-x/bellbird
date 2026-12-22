@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:bellbird/main.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
-import 'package:bellbird/services/role_api.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
-import 'package:bellbird/widgets/reading_window.dart';
-import 'package:bellbird/widgets/voice_header.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/tts_reading/reading_window.dart';
+import 'package:bellbird/shell/voice_header.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';

@@ -3,13 +3,13 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:bellbird/l10n/app_strings.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
-import 'package:bellbird/widgets/excerpt_editor_sheet.dart';
-import 'package:bellbird/widgets/player_symbol.dart';
-import 'package:bellbird/widgets/sheet_container.dart';
-import 'package:bellbird/widgets/voice_list_sheet.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/tts_reading/excerpt_editor_sheet.dart';
+import 'package:bellbird/core/design/player_symbol.dart';
+import 'package:bellbird/core/design/sheet_container.dart';
+import 'package:bellbird/features/tts_reading/voice_list_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 

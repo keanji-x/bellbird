@@ -24,7 +24,9 @@ DEVICE_GUIDE_KT_PATH = (
     / "packaging"
     / "DeviceModelGuide.kt"
 )
-MODEL_GUIDE_DART_PATH = REPO_ROOT / "app" / "lib" / "models" / "model_guide_info.dart"
+MODEL_GUIDE_DART_PATH = (
+    REPO_ROOT / "app" / "lib" / "features" / "models" / "model_guide_info.dart"
+)
 
 
 def _load_codegen_module():

@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
