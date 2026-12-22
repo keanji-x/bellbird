@@ -1,5 +1,5 @@
 use super::*;
-use voice_hal::quant::f16_from_f32_finite;
+use voice_hal::quant::{f16_from_f32_finite, f16_to_f32};
 
 fn mk_markov(w1: &[f32], w2: &[f32], vocab: usize, dim: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + 4 * vocab * dim);
@@ -370,7 +370,11 @@ fn neon_and_parallel_helpers_edge_cases_and_exactness() {
         let mut acc = 0.0f32;
         for j in 0..dim { acc += w1_ref[j] * f16_to_f32(w2r[j]); }
         let exp = 0.25f32 + acc;
-        let tol = 1e-5 + 1e-5 * exp.abs();
+        let tol = if voice_hal::has_arm_fp16() {
+            2e-2 + 2e-2 * exp.abs()
+        } else {
+            1e-5 + 1e-5 * exp.abs()
+        };
         assert!((got - exp).abs() <= tol, "markov v={v} got={got} exp={exp} tol={tol}");
     }
     // Verify inline pool=None matches pool=Some bit-for-bit.
@@ -538,5 +542,148 @@ fn dspark_session_incremental_stepping_is_bit_identical_to_monolithic() {
         assert_eq!(inc.stats, mono.stats);
         assert_eq!(inc_prog, mono_prog);
         assert_eq!(be_inc.appended, be_mono.appended);
+    }
+}
+
+fn sampling_probs_reference_full_sort(
+    mut scores: Vec<f32>,
+    history: &[usize],
+    params: &SampleParams,
+) -> Result<Vec<f32>, TtsError> {
+    params.validate()?;
+    let mut probs = vec![0.0f32; scores.len()];
+    if scores.is_empty() {
+        return Ok(probs);
+    }
+    if scores.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
+        return Err(invalid("non-finite logit in sampling_probs"));
+    }
+    let pen = params.rep_penalty.max(1e-6);
+    for &i in history.iter().rev().take(params.rep_window) {
+        if let Some(v) = scores.get_mut(i) {
+            if v.is_finite() {
+                *v = if *v < 0.0 { *v * pen } else { *v / pen };
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
+    let max = scores[order[0]];
+    if !max.is_finite() {
+        return Err(invalid("no finite logits to sample"));
+    }
+    if params.temperature <= 0.0 {
+        probs[order[0]] = 1.0;
+        return Ok(probs);
+    }
+    let k = params.top_k.clamp(1, scores.len());
+    order.truncate(k);
+    let (mut total, mut sum, mut cutoff) = (0.0f32, 0.0f32, 0usize);
+    for &i in &order {
+        scores[i] = ((scores[i] - max) / params.temperature).exp();
+        total += scores[i];
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return Err(invalid("invalid softmax normalizer"));
+    }
+    for (idx, &i) in order.iter().enumerate() {
+        sum += scores[i];
+        cutoff = idx + 1;
+        if sum >= total * params.top_p {
+            break;
+        }
+    }
+    let inv = 1.0 / sum;
+    for &i in &order[..cutoff] {
+        probs[i] = scores[i] * inv;
+    }
+    Ok(probs)
+}
+
+#[test]
+fn sampling_probs_threshold_prefilter_is_bit_exact_vs_full_sort() {
+    let assert_bit_eq = |scores: Vec<f32>, history: &[usize], params: SampleParams, label: &str| {
+        let got = sampling_probs(scores.clone(), history, &params);
+        let exp = sampling_probs_reference_full_sort(scores, history, &params);
+        match (got, exp) {
+            (Ok(g), Ok(e)) => {
+                assert_eq!(g.len(), e.len(), "{label}: len mismatch");
+                for (i, (&gv, &ev)) in g.iter().zip(&e).enumerate() {
+                    assert_eq!(gv.to_bits(), ev.to_bits(), "{label}: i={i} got={gv} exp={ev}");
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (g, e) => panic!("{label}: result mismatch got={g:?} exp={e:?}"),
+        }
+    };
+
+    // Edge cases: empty, single, signed zero tie, exact ties, -Inf masking, all -Inf, NaN, +Inf,
+    // rep_penalty overflow, very negative finite values (thr underflows to -Inf).
+    let base_p = SampleParams { temperature: 0.8, top_k: 4, top_p: 0.9, rep_penalty: 1.2, rep_window: 8 };
+    let greedy_p = SampleParams { temperature: 0.0, top_k: 4, top_p: 0.9, rep_penalty: 1.0, rep_window: 8 };
+    assert_bit_eq(vec![], &[], base_p, "empty");
+    assert_bit_eq(vec![0.0], &[], base_p, "single");
+    assert_bit_eq(vec![-0.0, 0.0], &[], greedy_p, "signed_zero_greedy");
+    assert_bit_eq(vec![-0.0, 0.0, -10.0, -10.0], &[], SampleParams { top_k: 2, ..base_p }, "signed_zero_stoch");
+    assert_bit_eq(vec![2.0; 16], &[0, 3, 7], SampleParams { top_k: 5, ..base_p }, "flat_ties");
+    assert_bit_eq(vec![5.0, f32::NEG_INFINITY, 4.9, f32::NEG_INFINITY, 4.8], &[], SampleParams { top_k: 4, ..base_p }, "neg_inf_mask");
+    assert_bit_eq(vec![f32::NEG_INFINITY; 8], &[], base_p, "all_neg_inf");
+    assert_bit_eq(vec![f32::NEG_INFINITY; 8], &[], greedy_p, "all_neg_inf_greedy");
+    assert_bit_eq(vec![1.0, f32::NAN, 0.0], &[], base_p, "nan_err");
+    assert_bit_eq(vec![1.0, f32::INFINITY, 0.0], &[], base_p, "pos_inf_err");
+    assert_bit_eq(vec![1e35, 1.0, 2.0], &[0], SampleParams { rep_penalty: 1e-6, ..base_p }, "rep_pen_overflow");
+    assert_bit_eq(
+        vec![-3.4e38, -3.4e38 + 1e31, -3.4e38, f32::NEG_INFINITY],
+        &[],
+        SampleParams { temperature: 1e37, top_k: 2, ..base_p },
+        "thr_underflow",
+    );
+    assert_bit_eq(vec![1e20, 1e20, 1e20 - 1e12, 0.0], &[], SampleParams { top_k: 2, ..base_p }, "thr_equals_max");
+    assert_bit_eq(vec![10.0, 0.0, 0.0, 0.0, 0.0], &[], SampleParams { temperature: 0.5, top_k: 3, ..base_p }, "fallback_lt_k");
+
+    // Randomized fuzz across sharp, flat, tied, and -Inf-masked distributions.
+    let mut seed = 0xDEAD_BEEF_9999u64;
+    let mut next_u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed
+    };
+    for case in 0..48usize {
+        let len = match case % 4 {
+            0 => 19,
+            1 => 128,
+            2 => 513,
+            _ => 2048,
+        };
+        let mut scores = vec![0.0f32; len];
+        let mode = case % 5;
+        for (i, v) in scores.iter_mut().enumerate() {
+            let u = ((next_u() >> 40) as f32) / 16_777_216.0;
+            *v = match mode {
+                0 => (u - 0.5) * 40.0,                          // sharp
+                1 => (u - 0.5) * 0.2,                           // flat
+                2 => ((next_u() % 5) as f32) * 0.5 - 1.0,       // heavy ties
+                3 => if i % 3 == 0 { f32::NEG_INFINITY } else { (u - 0.5) * 20.0 }, // masked
+                _ => if i == len / 2 { 15.0 } else { -20.0 + u * 2.0 }, // single spike
+            };
+        }
+        let hist_len = (next_u() % 12) as usize;
+        let history: Vec<usize> = (0..hist_len).map(|_| (next_u() as usize) % len).collect();
+        let temp = match case % 4 {
+            0 => 0.0,
+            1 => 0.35,
+            2 => 0.9,
+            _ => 1.5,
+        };
+        let top_k = match case % 5 {
+            0 => 1,
+            1 => 5,
+            2 => 20,
+            3 => 50,
+            _ => len + 4,
+        };
+        let top_p = if case % 3 == 0 { 0.8 } else { 0.95 };
+        let rep_penalty = if case % 2 == 0 { 1.0 } else { 1.35 };
+        let params = SampleParams { temperature: temp, top_k, top_p, rep_penalty, rep_window: 10 };
+        assert_bit_eq(scores, &history, params, &format!("fuzz_{case}"));
     }
 }

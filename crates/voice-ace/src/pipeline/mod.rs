@@ -12,7 +12,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     thread::ThreadId,
     time::Duration,
 };
@@ -245,6 +248,304 @@ impl NpuStageGate {
     }
 }
 
+struct GpuDecodeState {
+    in_use: bool,
+    waiters: Vec<u64>,
+    reserved: Vec<(u64, CancelToken, CancelToken)>,
+}
+
+/// Lowest-ticket-first (foreground-priority) GPU decode gate with ready-work reservation.
+///
+/// Each `generate_streaming_*` call allocates a monotonically increasing ticket; earlier
+/// (foreground playing) segments always acquire the next `decode_128` call ahead of newer
+/// (background prebuffer) segments, including across consecutive ready chunks and queued latent
+/// messages via `GpuReadyReservation`. Cancelled waiters and cancelled reservations (via either
+/// external `cancel` or worker-local `local_cancel`) vacate promptly without leaking, and
+/// blocking PCM backpressure yields the reservation.
+struct GpuDecodeGate {
+    next_ticket: AtomicU64,
+    state: Mutex<GpuDecodeState>,
+    cv: Condvar,
+}
+
+struct GpuReadyReservation<'a> {
+    gate: &'a GpuDecodeGate,
+    ticket: u64,
+}
+
+impl Drop for GpuReadyReservation<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.reserved.iter().position(|(t, _, _)| *t == self.ticket) {
+            st.reserved.swap_remove(pos);
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+struct GpuDecodeGuard<'a> {
+    gate: &'a GpuDecodeGate,
+}
+
+impl Drop for GpuDecodeGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_use = false;
+        self.gate.cv.notify_all();
+    }
+}
+
+impl GpuDecodeGate {
+    fn new() -> Self {
+        Self {
+            next_ticket: AtomicU64::new(0),
+            state: Mutex::new(GpuDecodeState {
+                in_use: false,
+                waiters: Vec::new(),
+                reserved: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn allocate_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn reserve_ready(
+        &self,
+        ticket: u64,
+        cancel: &CancelToken,
+        local_cancel: &CancelToken,
+    ) -> GpuReadyReservation<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tok, ltok)) = st.reserved.iter_mut().find(|(t, _, _)| *t == ticket) {
+            *tok = cancel.clone();
+            *ltok = local_cancel.clone();
+        } else {
+            st.reserved
+                .push((ticket, cancel.clone(), local_cancel.clone()));
+        }
+        self.cv.notify_all();
+        GpuReadyReservation { gate: self, ticket }
+    }
+
+    fn acquire(
+        &self,
+        ticket: u64,
+        cancel: &CancelToken,
+        local_cancel: &CancelToken,
+    ) -> Result<GpuDecodeGuard<'_>, TtsError> {
+        if cancel.is_cancelled() || local_cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        struct WaiterGuard<'a> {
+            gate: &'a GpuDecodeGate,
+            ticket: u64,
+            armed: bool,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = st.waiters.iter().position(|&t| t == self.ticket) {
+                        st.waiters.swap_remove(pos);
+                    }
+                    self.gate.cv.notify_all();
+                }
+            }
+        }
+        let mut waiter_guard = WaiterGuard {
+            gate: self,
+            ticket,
+            armed: true,
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiters.push(ticket);
+        loop {
+            if cancel.is_cancelled() || local_cancel.is_cancelled() {
+                if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
+                    st.waiters.swap_remove(pos);
+                }
+                waiter_guard.armed = false;
+                self.cv.notify_all();
+                return Err(TtsError::Cancelled);
+            }
+            let has_lower_reserved = st
+                .reserved
+                .iter()
+                .any(|(t, c, lc)| *t < ticket && !c.is_cancelled() && !lc.is_cancelled());
+            if !st.in_use && !has_lower_reserved && st.waiters.iter().min().copied() == Some(ticket)
+            {
+                if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
+                    st.waiters.swap_remove(pos);
+                }
+                st.in_use = true;
+                waiter_guard.armed = false;
+                return Ok(GpuDecodeGuard { gate: self });
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(st, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+    }
+}
+
+struct PrioritizedDecoder {
+    inner: Arc<dyn LatentDecoder>,
+    gate: Arc<GpuDecodeGate>,
+    ticket: u64,
+    cancel: CancelToken,
+    local_cancel: CancelToken,
+}
+
+impl LatentDecoder for PrioritizedDecoder {
+    fn decode_128(&self, latents_128x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
+        let _guard = self
+            .gate
+            .acquire(self.ticket, &self.cancel, &self.local_cancel)?;
+        self.inner.decode_128(latents_128x128, spectrum_out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_decode_worker<F>(
+    scope_lat_rx: mpsc::Receiver<LatentStreamMsg>,
+    pcm_tx: mpsc::SyncSender<Result<Vec<f32>, TtsError>>,
+    worker_dec: Arc<dyn LatentDecoder>,
+    worker_gate: Arc<GpuDecodeGate>,
+    worker_ticket: u64,
+    worker_cancel: CancelToken,
+    local_cancel: CancelToken,
+    mut silence_fn: F,
+) -> f64
+where
+    F: FnMut(usize, &mut [f32]) -> Result<(), TtsError>,
+{
+    let prioritized_dec: Arc<dyn LatentDecoder> = Arc::new(PrioritizedDecoder {
+        inner: worker_dec,
+        gate: worker_gate.clone(),
+        ticket: worker_ticket,
+        cancel: worker_cancel.clone(),
+        local_cancel: local_cancel.clone(),
+    });
+    let mut stream_dec = StreamingLatentDecoder::new(prioritized_dec);
+    let mut remaining_skip = 0usize;
+    let mut worker_decode_ms = 0.0f64;
+    let mut ready_res: Option<GpuReadyReservation<'_>> = None;
+    loop {
+        let msg = match scope_lat_rx.try_recv() {
+            Ok(msg) => msg,
+            Err(mpsc::TryRecvError::Empty) => {
+                // Never hold ready reservation while idle waiting for NPU.
+                drop(ready_res.take());
+                match scope_lat_rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+        };
+        let (finalized, is_final, skip_opt) = msg;
+        if let Some(s) = skip_opt {
+            remaining_skip = s;
+        }
+        if worker_cancel.is_cancelled() || local_cancel.is_cancelled() {
+            drop(ready_res.take());
+            if worker_cancel.is_cancelled() {
+                let _ = pcm_tx.send(Err(TtsError::Cancelled));
+            }
+            break;
+        }
+        if ready_res.is_none() {
+            ready_res = Some(worker_gate.reserve_ready(
+                worker_ticket,
+                &worker_cancel,
+                &local_cancel,
+            ));
+        }
+        let mut send_aborted = false;
+        let mut send_wait_ms = 0.0f64;
+        let mut on_chunk = |chunk: &[f32]| {
+            if send_aborted {
+                return;
+            }
+            if worker_cancel.is_cancelled() {
+                drop(ready_res.take());
+                local_cancel.cancel();
+                return;
+            }
+            let slice = if remaining_skip >= chunk.len() {
+                remaining_skip -= chunk.len();
+                return;
+            } else if remaining_skip > 0 {
+                let s = &chunk[remaining_skip..];
+                remaining_skip = 0;
+                s
+            } else {
+                chunk
+            };
+            if !slice.is_empty() {
+                match pcm_tx.try_send(Ok(slice.to_vec())) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        drop(ready_res.take());
+                        send_aborted = true;
+                        local_cancel.cancel();
+                    }
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        // Yield ready reservation while backpressured on blocking PCM send
+                        // so background decoding is not starved.
+                        drop(ready_res.take());
+                        let ts = wall_ms();
+                        if pcm_tx.send(returned).is_err() {
+                            send_aborted = true;
+                            local_cancel.cancel();
+                        }
+                        send_wait_ms += wall_ms() - ts;
+                        if !send_aborted
+                            && !worker_cancel.is_cancelled()
+                            && !local_cancel.is_cancelled()
+                        {
+                            ready_res = Some(worker_gate.reserve_ready(
+                                worker_ticket,
+                                &worker_cancel,
+                                &local_cancel,
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        let td = wall_ms();
+        let res = stream_dec.push_finalized_latents(
+            &finalized,
+            is_final,
+            &mut silence_fn,
+            &local_cancel,
+            &mut on_chunk,
+        );
+        drop(on_chunk);
+        // Exclude channel backpressure wait from GPU compute decode_ms.
+        worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
+        if let Err(err) = res {
+            drop(ready_res.take());
+            if !send_aborted {
+                let _ = pcm_tx.send(Err(err));
+            }
+            break;
+        }
+        if send_aborted || is_final {
+            drop(ready_res.take());
+            break;
+        }
+    }
+    drop(ready_res);
+    worker_decode_ms
+}
+
 #[derive(Clone, Copy)]
 enum NpuGroupSlot {
     Lm,
@@ -444,6 +745,7 @@ pub struct AceMusicPipeline {
     text_cache: Mutex<TextCondCache>,
     resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
+    gpu_gate: Arc<GpuDecodeGate>,
 }
 
 impl AceMusicPipeline {
@@ -453,10 +755,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     #[cfg(test)]
     fn with_backend_factory_and_decoder(
@@ -466,7 +768,7 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -724,6 +1026,7 @@ impl AceMusicPipeline {
     ) -> Result<GeneratedSongInfo, TtsError> {
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
+        let gpu_ticket = self.gpu_gate.allocate_ticket();
         let resolved_reference = resolve_reference();
         let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
         req.sample_params.validate()?;
@@ -755,61 +1058,22 @@ impl AceMusicPipeline {
         let spawn_gpu_worker = |scope_lat_rx: mpsc::Receiver<LatentStreamMsg>,
                                 pcm_tx: mpsc::SyncSender<Result<Vec<f32>, TtsError>>,
                                 worker_dec: Arc<dyn LatentDecoder>,
+                                worker_gate: Arc<GpuDecodeGate>,
+                                worker_ticket: u64,
                                 worker_assets: Arc<AceAssets>,
                                 worker_cancel: CancelToken| {
+            let local_cancel = CancelToken::new();
             move || -> f64 {
-                let mut stream_dec = StreamingLatentDecoder::new(worker_dec);
-                let mut remaining_skip = 0usize;
-                let mut worker_decode_ms = 0.0f64;
-                while let Ok((finalized, is_final, skip_opt)) = scope_lat_rx.recv() {
-                    if let Some(s) = skip_opt {
-                        remaining_skip = s;
-                    }
-                    if worker_cancel.is_cancelled() {
-                        let _ = pcm_tx.send(Err(TtsError::Cancelled));
-                        break;
-                    }
-                    let mut send_aborted = false;
-                    let mut send_wait_ms = 0.0f64;
-                    let mut on_chunk = |chunk: &[f32]| {
-                        if send_aborted { return; }
-                        let slice = if remaining_skip >= chunk.len() {
-                            remaining_skip -= chunk.len();
-                            return;
-                        } else if remaining_skip > 0 {
-                            let s = &chunk[remaining_skip..];
-                            remaining_skip = 0;
-                            s
-                        } else {
-                            chunk
-                        };
-                        if !slice.is_empty() {
-                            let ts = wall_ms();
-                            if pcm_tx.send(Ok(slice.to_vec())).is_err() {
-                                send_aborted = true;
-                            }
-                            send_wait_ms += wall_ms() - ts;
-                        }
-                    };
-                    let td = wall_ms();
-                    let res = stream_dec.push_finalized_latents(
-                        &finalized,
-                        is_final,
-                        |f, dst| worker_assets.silence_latent_row(f, dst),
-                        &worker_cancel,
-                        &mut on_chunk,
-                    );
-                    // Exclude channel backpressure wait from GPU compute decode_ms.
-                    worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
-                    if let Err(err) = res {
-                        let _ = pcm_tx.send(Err(err));
-                        break;
-                    }
-                    if send_aborted || is_final {
-                        break;
-                    }
-                }
-                worker_decode_ms
+                run_gpu_decode_worker(
+                    scope_lat_rx,
+                    pcm_tx,
+                    worker_dec,
+                    worker_gate,
+                    worker_ticket,
+                    worker_cancel,
+                    local_cancel,
+                    |f, dst| worker_assets.silence_latent_row(f, dst),
+                )
             }
         };
 
@@ -915,7 +1179,7 @@ impl AceMusicPipeline {
                     let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
                     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
                     let gpu_handle = scope.spawn(spawn_gpu_worker(
-                        lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+                        lat_rx, pcm_tx, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel.clone(),
                     ));
                     let mut lat_tx_opt = Some(lat_tx);
                     let mut pcm_rx_opt = Some(pcm_rx);
@@ -1338,7 +1602,7 @@ impl AceMusicPipeline {
             let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
             let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
             let gpu_handle = scope.spawn(spawn_gpu_worker(
-                lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+                lat_rx, pcm_tx, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel.clone(),
             ));
 
             let mut lat_tx_opt = Some(lat_tx);
@@ -3425,5 +3689,506 @@ mod tests {
         );
         assert!(f_pipe.warmup(&req, &CancelToken::new()).is_ok());
         assert_eq!(f_counts.lock().unwrap().get("music0").copied(), Some(1));
+    }
+
+    #[test]
+    fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_panic() {
+        let gate = Arc::new(GpuDecodeGate::new());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        struct GateTestDec {
+            label: &'static str,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            hold: Option<Arc<(Mutex<bool>, Condvar)>>,
+            entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+            panic: bool,
+        }
+        impl LatentDecoder for GateTestDec {
+            fn decode_128(&self, _lat: &[f32], _out: &mut [f32]) -> Result<(), TtsError> {
+                if let Some(entered) = &self.entered {
+                    let (mu, cv) = &**entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                self.order.lock().unwrap().push(self.label);
+                if let Some(hold) = &self.hold {
+                    let (mu, cv) = &**hold;
+                    let mut g = mu.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                if self.panic {
+                    panic!("simulated decode panic");
+                }
+                Ok(())
+            }
+        }
+
+        let dummy_lat = vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM];
+        let dummy_spec = vec![0.0f32; 8];
+
+        // 1. Lower ticket (foreground=0) always acquires next decode_128 ahead of waiting higher ticket (background=2).
+        let t_fg = gate.allocate_ticket();
+        let t_holder = gate.allocate_ticket();
+        let t_bg = gate.allocate_ticket();
+        assert!(t_fg < t_holder && t_holder < t_bg);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let holder_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "holder",
+                order: order.clone(),
+                hold: Some(release.clone()),
+                entered: Some(entered.clone()),
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_holder,
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let bg_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "bg",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_bg,
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let fg_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "fg",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_fg,
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+
+        let (lat_h, lat_b, lat_f) = (dummy_lat.clone(), dummy_lat.clone(), dummy_lat.clone());
+        let h_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            holder_dec.decode_128(&lat_h, &mut out).unwrap();
+        });
+        {
+            let (mu, cv) = &*entered;
+            let mut g = mu.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // Enqueue bg FIRST, then fg, while holder is still inside decode_128.
+        let b_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            bg_dec.decode_128(&lat_b, &mut out).unwrap();
+        });
+        wait_for_waiters(&gate, 1);
+
+        let f_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            fg_dec.decode_128(&lat_f, &mut out).unwrap();
+        });
+        wait_for_waiters(&gate, 2);
+
+        // Release holder; fg (ticket 0) must run before bg (ticket 2).
+        {
+            let (mu, cv) = &*release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        h_thread.join().unwrap();
+        f_thread.join().unwrap();
+        b_thread.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["holder", "fg", "bg"]);
+        assert!(gate.state.lock().unwrap().waiters.is_empty());
+
+        // 2. Cancelling a waiting lower ticket wakes promptly (bounded latency) before holder releases.
+        let t_holder2 = gate.allocate_ticket();
+        let t_low = gate.allocate_ticket();
+        let t_high = gate.allocate_ticket();
+        let low_cancel = CancelToken::new();
+        let holder_guard = gate
+            .acquire(t_holder2, &CancelToken::new(), &CancelToken::new())
+            .unwrap();
+        let (low_tx, low_rx) = mpsc::channel();
+        let low_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "low_cancelled",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_low,
+            cancel: low_cancel.clone(),
+            local_cancel: CancelToken::new(),
+        };
+        let lat_l = dummy_lat.clone();
+        let low_handle = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            let _ = low_tx.send(low_dec.decode_128(&lat_l, &mut out));
+        });
+        let gate_h = gate.clone();
+        let high_handle = std::thread::spawn(move || {
+            let _g = gate_h
+                .acquire(t_high, &CancelToken::new(), &CancelToken::new())
+                .unwrap();
+        });
+        wait_for_waiters(&gate, 2);
+        // Cancel the waiting lower ticket while holder is still active; it must exit promptly
+        // and vacate `waiters` so `t_high` can proceed as soon as holder drops.
+        low_cancel.cancel();
+        assert!(matches!(
+            low_rx.recv_timeout(Duration::from_millis(500)),
+            Ok(Err(TtsError::Cancelled))
+        ));
+        low_handle.join().unwrap();
+        assert_eq!(gate.state.lock().unwrap().waiters, vec![t_high]);
+        drop(holder_guard);
+        high_handle.join().unwrap();
+        assert!(gate.state.lock().unwrap().waiters.is_empty());
+
+        // 3. Panic inside decode_128 releases the gate cleanly so subsequent callers proceed.
+        let panic_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "panic",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: true,
+            }),
+            gate: gate.clone(),
+            ticket: gate.allocate_ticket(),
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let mut out_p = dummy_spec.clone();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = panic_dec.decode_128(&dummy_lat, &mut out_p);
+        }))
+        .is_err());
+        assert!(!gate.state.lock().unwrap().in_use);
+        let ok_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "after_panic",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: gate.allocate_ticket(),
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let mut out_ok = dummy_spec;
+        ok_dec.decode_128(&dummy_lat, &mut out_ok).unwrap();
+        assert_eq!(order.lock().unwrap().last().copied(), Some("after_panic"));
+    }
+
+    #[test]
+    fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() {
+        struct RecordingDec {
+            prefix: &'static str,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            order: Arc<Mutex<Vec<String>>>,
+            first_entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+            first_release: Option<Arc<(Mutex<bool>, Condvar)>>,
+        }
+        impl LatentDecoder for RecordingDec {
+            fn decode_128(&self, _lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    if let Some(entered) = &self.first_entered {
+                        let (mu, cv) = &**entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                }
+                self.order.lock().unwrap().push(format!("{}{n}", self.prefix));
+                out.fill(0.0);
+                if n == 1 {
+                    if let Some(release) = &self.first_release {
+                        let (mu, cv) = &**release;
+                        let mut g = mu.lock().unwrap();
+                        while !*g {
+                            g = cv.wait(g).unwrap();
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // (1) Real production worker: 2 queued latent messages keep reservation across try_recv().
+        //     BG enters decode_128 while FG decodes message 1; exact order must be FG1 -> FG2 -> BG1.
+        let gate = Arc::new(GpuDecodeGate::new());
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let t_fg = gate.allocate_ticket();
+        let t_bg = gate.allocate_ticket();
+        let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(4);
+        lat_tx.send((vec![0.0f32; 128 * LATENT_DIM], false, Some(0))).unwrap();
+        lat_tx.send((vec![0.0f32; 224 * LATENT_DIM], true, None)).unwrap();
+        drop(lat_tx);
+
+        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+        let fg_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg_dec: Arc<dyn LatentDecoder> = Arc::new(RecordingDec {
+            prefix: "FG",
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            order: order.clone(),
+            first_entered: Some(fg_entered.clone()),
+            first_release: Some(fg_release.clone()),
+        });
+        let bg_dec: Arc<dyn LatentDecoder> = Arc::new(RecordingDec {
+            prefix: "BG",
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            order: order.clone(),
+            first_entered: None,
+            first_release: None,
+        });
+        let (gate_f, gate_b) = (gate.clone(), gate.clone());
+        let fg_handle = std::thread::spawn(move || {
+            run_gpu_decode_worker(
+                lat_rx,
+                pcm_tx,
+                fg_dec,
+                gate_f,
+                t_fg,
+                CancelToken::new(),
+                CancelToken::new(),
+                |_, dst| {
+                    dst.fill(0.0);
+                    Ok(())
+                },
+            );
+        });
+        {
+            let (mu, cv) = &*fg_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let bg_prioritized = PrioritizedDecoder {
+            inner: bg_dec,
+            gate: gate_b,
+            ticket: t_bg,
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let bg_handle = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; crate::audio::DECODER_SPEC_FLOATS];
+            bg_prioritized
+                .decode_128(&vec![0.0f32; 128 * LATENT_DIM], &mut out)
+                .unwrap();
+        });
+        wait_for_waiters(&gate, 1);
+        {
+            let (mu, cv) = &*fg_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        fg_handle.join().unwrap();
+        bg_handle.join().unwrap();
+        let chunks_q: Vec<_> = pcm_rx.into_iter().collect();
+        assert_eq!(chunks_q.len(), 2);
+        assert!(chunks_q.iter().all(Result::is_ok));
+        assert_eq!(*order.lock().unwrap(), vec!["FG1", "FG2", "BG1"]);
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+
+        // (2) Cancelling FG while holding ready reservation unblocks BG promptly.
+        let t_fg2 = gate.allocate_ticket();
+        let t_bg2 = gate.allocate_ticket();
+        let fg2_cancel = CancelToken::new();
+        let fg2_res = gate.reserve_ready(t_fg2, &fg2_cancel, &CancelToken::new());
+        let (bg2_tx, bg2_rx) = mpsc::channel();
+        let gate_b2 = gate.clone();
+        let bg2_handle = std::thread::spawn(move || {
+            let _g = gate_b2
+                .acquire(t_bg2, &CancelToken::new(), &CancelToken::new())
+                .unwrap();
+            let _ = bg2_tx.send(());
+        });
+        wait_for_waiters(&gate, 1);
+        assert!(
+            bg2_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "BG must stay blocked while lower-ticket FG holds uncancelled ready reservation"
+        );
+        fg2_cancel.cancel();
+        assert!(
+            bg2_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "BG must unblock promptly once FG reservation is cancelled"
+        );
+        bg2_handle.join().unwrap();
+        drop(fg2_res);
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+
+        // (3) Real production worker backpressure: pre-filled sync_channel(1) forces TrySendError::Full
+        //     and blocking pcm_tx.send; BG must acquire decode_128 while FG is blocked, then FG finishes.
+        let t_fg3 = gate.allocate_ticket();
+        let t_bg3 = gate.allocate_ticket();
+        let (lat_tx3, lat_rx3) = mpsc::sync_channel::<LatentStreamMsg>(2);
+        lat_tx3.send((vec![0.0f32; 224 * LATENT_DIM], true, Some(0))).unwrap();
+        drop(lat_tx3);
+        let (pcm_tx3, pcm_rx3) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(1);
+        // Fill the single PCM slot so FG's first chunk hits TrySendError::Full and blocks.
+        pcm_tx3.send(Ok(vec![0.1f32; 4])).unwrap();
+
+        let (bg3_done_tx, bg3_done_rx) = mpsc::channel();
+        let fg3_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fg3_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fg3_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg3_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg3_dec: Arc<dyn LatentDecoder> = Arc::new(RecordingDec {
+            prefix: "FG",
+            calls: fg3_calls.clone(),
+            order: fg3_order.clone(),
+            first_entered: Some(fg3_entered.clone()),
+            first_release: Some(fg3_release.clone()),
+        });
+        let bg3_dec: Arc<dyn LatentDecoder> = Arc::new(RecordingDec {
+            prefix: "BG",
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            order: fg3_order.clone(),
+            first_entered: None,
+            first_release: None,
+        });
+        let (gate_f3, gate_b3) = (gate.clone(), gate.clone());
+        let fg3_handle = std::thread::spawn(move || {
+            run_gpu_decode_worker(
+                lat_rx3,
+                pcm_tx3,
+                fg3_dec,
+                gate_f3,
+                t_fg3,
+                CancelToken::new(),
+                CancelToken::new(),
+                |_, dst| {
+                    dst.fill(0.0);
+                    Ok(())
+                },
+            );
+        });
+        {
+            let (mu, cv) = &*fg3_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let bg3_pri = PrioritizedDecoder {
+            inner: bg3_dec,
+            gate: gate_b3,
+            ticket: t_bg3,
+            cancel: CancelToken::new(),
+            local_cancel: CancelToken::new(),
+        };
+        let bg3_handle = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; crate::audio::DECODER_SPEC_FLOATS];
+            bg3_pri
+                .decode_128(&vec![0.0f32; 128 * LATENT_DIM], &mut out)
+                .unwrap();
+            let _ = bg3_done_tx.send(());
+        });
+        wait_for_waiters(&gate, 1);
+        {
+            let (mu, cv) = &*fg3_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        // FG will finish chunk 1 (iSTFT takes longer in debug builds), hit Full on pcm_tx3,
+        // yield its reservation, and block. BG must acquire and complete while pcm_rx3 is still full.
+        assert!(
+            bg3_done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "BG must run while FG is backpressured on blocking pcm_tx.send"
+        );
+        bg3_handle.join().unwrap();
+        // Now drain PCM so FG unblocks and completes chunk 2 cleanly.
+        let mut drained = Vec::new();
+        while let Ok(item) = pcm_rx3.recv() {
+            drained.push(item.unwrap());
+        }
+        fg3_handle.join().unwrap();
+        assert_eq!(drained.len(), 3, "expected 1 pre-filled item + 2 FG PCM chunks");
+        assert_eq!(fg3_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*fg3_order.lock().unwrap(), vec!["FG1", "BG1", "FG2"]);
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+
+        // (4) Disconnecting pcm_rx aborts remaining chunks via local_cancel without mutating external cancel.
+        let t_fg4 = gate.allocate_ticket();
+        let fg4_ext_cancel = CancelToken::new();
+        let fg4_local_cancel = CancelToken::new();
+        let fg4_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fg4_dec: Arc<dyn LatentDecoder> = Arc::new(RecordingDec {
+            prefix: "FG",
+            calls: fg4_calls.clone(),
+            order: Arc::new(Mutex::new(Vec::new())),
+            first_entered: None,
+            first_release: None,
+        });
+        let (lat_tx4, lat_rx4) = mpsc::sync_channel::<LatentStreamMsg>(2);
+        lat_tx4.send((vec![0.0f32; 224 * LATENT_DIM], true, Some(0))).unwrap();
+        drop(lat_tx4);
+        let (pcm_tx4, pcm_rx4) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(1);
+        drop(pcm_rx4);
+        run_gpu_decode_worker(
+            lat_rx4,
+            pcm_tx4,
+            fg4_dec,
+            gate.clone(),
+            t_fg4,
+            fg4_ext_cancel.clone(),
+            fg4_local_cancel.clone(),
+            |_, dst| {
+                dst.fill(0.0);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            fg4_calls.load(Ordering::SeqCst),
+            1,
+            "worker must abort via local_cancel before decoding chunk 2 after PCM disconnect"
+        );
+        assert!(fg4_local_cancel.is_cancelled());
+        assert!(
+            !fg4_ext_cancel.is_cancelled(),
+            "PCM disconnect must NEVER mutate caller's external CancelToken"
+        );
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+    }
+
+    fn wait_for_waiters(gate: &GpuDecodeGate, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while gate.state.lock().unwrap().waiters.len() < expected {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {expected} GPU gate waiters");
+            std::thread::yield_now();
+        }
     }
 }
