@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace voice_qnn {
 
 struct TensorDesc {
@@ -257,7 +261,22 @@ inline constexpr bool is_f16_finite_bits(uint16_t h) noexcept {
 
 inline bool all_f16_finite(const uint16_t* data, size_t count) noexcept {
     if (count > 0u && data == nullptr) return false;
-    for (size_t i = 0; i < count; ++i) {
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7C00u);
+    uint16x8_t acc = vdupq_n_u16(0u);
+    for (; i + 16u <= count; i += 16u) {
+        const uint16x8_t v0 = vceqq_u16(vandq_u16(vld1q_u16(data + i), exp_mask), exp_mask);
+        const uint16x8_t v1 = vceqq_u16(vandq_u16(vld1q_u16(data + i + 8u), exp_mask), exp_mask);
+        acc = vorrq_u16(acc, vorrq_u16(v0, v1));
+    }
+    for (; i + 8u <= count; i += 8u) {
+        const uint16x8_t v0 = vceqq_u16(vandq_u16(vld1q_u16(data + i), exp_mask), exp_mask);
+        acc = vorrq_u16(acc, v0);
+    }
+    if (vmaxvq_u16(acc) != 0u) return false;
+#endif
+    for (; i < count; ++i) {
         if (!is_f16_finite_bits(data[i])) return false;
     }
     return true;
@@ -290,7 +309,20 @@ inline uint16_t f32_to_f16_bits(float value) noexcept {
 
 inline bool convert_f32_to_f16_checked(const float* src, uint16_t* dst, size_t n) noexcept {
     if (n > 0u && (src == nullptr || dst == nullptr)) return false;
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t limit = vdupq_n_f32(65520.0f);
+    uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+    for (; i + 4u <= n; i += 4u) {
+        const float32x4_t v = vld1q_f32(src + i);
+        ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v), limit));
+        float16x4_t h;
+        __asm__("fcvtn %0.4h, %1.4s" : "=w"(h) : "w"(v));
+        vst1_u16(dst + i, vreinterpret_u16_f16(h));
+    }
+    if (vminvq_u32(ok) != 0xFFFFFFFFu) return false;
+#endif
+    for (; i < n; ++i) {
         const uint16_t h = f32_to_f16_bits(src[i]);
         if (!is_f16_finite_bits(h)) return false;
         dst[i] = h;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1148,6 +1149,48 @@ int main() {
                 const float ok_f32[4] = {0.0f, -0.0f, 65504.0f, -1.5e-5f};
                 assert(voice_qnn::convert_f32_to_f16_checked(ok_f32, f16_tmp, 4u) &&
                        voice_qnn::all_f16_finite(f16_tmp, 4u));
+                // Exhaustive boundary & tail-length checks for NEON/scalar FP16 conversion & finiteness.
+                {
+                    constexpr float kMinSub = 5.960464477539063e-8f; // 2^-24
+                    const float edge_ok[19] = {
+                        0.0f, -0.0f, 65504.0f, -65504.0f,
+                        std::nextafter(65520.0f, 0.0f), std::nextafter(-65520.0f, 0.0f),
+                        1.0f + 1.0f / 4096.0f, 1.0f + 3.0f / 4096.0f, 1.0f + 5.0f / 4096.0f,
+                        0.5f * kMinSub, -0.5f * kMinSub, kMinSub, 1.5f * kMinSub,
+                        2.5f * kMinSub, 3.5f * kMinSub, 1023.5f * kMinSub,
+                        std::numeric_limits<float>::min(), -std::numeric_limits<float>::min(),
+                        -1.5e-5f,
+                    };
+                    for (size_t len = 0u; len <= 19u; ++len) {
+                        uint16_t got[19]{};
+                        assert(voice_qnn::convert_f32_to_f16_checked(edge_ok, got, len));
+                        assert(voice_qnn::all_f16_finite(got, len));
+                        for (size_t i = 0u; i < len; ++i) {
+                            assert(got[i] == voice_qnn::f32_to_f16_bits(edge_ok[i]));
+                        }
+                    }
+                    const float edge_bad[6] = {
+                        65520.0f, -65520.0f, 65536.0f,
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                    };
+                    for (float bv : edge_bad) {
+                        for (size_t pos : {0u, 3u, 4u, 7u, 8u, 15u, 16u}) {
+                            float arr[17]{};
+                            arr[pos] = bv;
+                            uint16_t out[17]{};
+                            assert(!voice_qnn::convert_f32_to_f16_checked(arr, out, 17u));
+                        }
+                    }
+                    for (uint16_t bh : {uint16_t{0x7C00u}, uint16_t{0xFC00u}, uint16_t{0x7E00u}, uint16_t{0x7C01u}}) {
+                        for (size_t pos : {0u, 7u, 8u, 15u, 16u}) {
+                            uint16_t arr[17]{};
+                            arr[pos] = bh;
+                            assert(!voice_qnn::all_f16_finite(arr, 17u));
+                        }
+                    }
+                }
 
                 // Failed rollback override preserves live (parity, valid_len); retry succeeds.
                 int parity = 1;
