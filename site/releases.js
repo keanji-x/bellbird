@@ -5,14 +5,14 @@ const RELEASES = {
       "id": "core_qcom",
       "kind": "core",
       "status": "available",
-      "version": "v0.4.0",
-      "fileName": "bellbird-v0.4.0-qcom-arm64.apk",
-      "bytes": 61424681,
+      "version": "v0.4.1",
+      "fileName": "bellbird-v0.4.1-qcom-arm64.apk",
+      "bytes": 61424661,
       "size": "61.4 MB",
-      "sha256": "9e9da0244b4724ff6400086992da38b484376bc7f9689ffaa4fa9e68e58a34f0",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.4.0/bellbird-v0.4.0-qcom-arm64.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.4.0/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.4.0"
+      "sha256": "be6cc4a58a13770491ea03fa8581bb54fe32bf05d186be0bbb9b8bd0b85579eb",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.4.1/bellbird-v0.4.1-qcom-arm64.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.4.1/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.4.1"
     },
     "detect": {
       "id": "detect",
