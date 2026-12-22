@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bbpack  # noqa: E402
 
 
@@ -515,6 +515,56 @@ def test_stdlib_ed25519_matches_rfc8032_vectors_without_cryptography():
     assert bbpack._ed25519_verify_raw(identity_pub, bytes(64), b"") is False
 
 
+def test_bbpack_total_bytes_cap_matches_android():
+    assert bbpack.MAX_ENTRY_BYTES == 6 * 1024 * 1024 * 1024
+    assert bbpack.MAX_TOTAL_BYTES == 12 * 1024 * 1024 * 1024
+
+
+def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("cryptography")
+    import builtins
+
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    other_seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    msg = b'{"packId":"parity-test","files":[]}'
+
+    priv = tmp_path / "ed25519.pem"
+    priv.write_bytes(bbpack._encode_ed25519_pkcs8_pem(seed))
+    os.chmod(priv, 0o600)
+    pub_hex = bbpack._ed25519_public_bytes_from_seed(seed).hex()
+    other_pub_hex = bbpack._ed25519_public_bytes_from_seed(other_seed).hex()
+
+    # Path 1: cryptography (constant-time OpenSSL backend)
+    sig_crypto = bbpack._sign_manifest_bytes(msg, priv)
+    bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
+
+    # Path 2: simulate missing `cryptography` -> pure-Python stdlib fallback
+    real_import = builtins.__import__
+
+    def _block_cryptography(name, *args, **kwargs):
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("simulated missing cryptography")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_cryptography)
+    sig_stdlib = bbpack._sign_manifest_bytes(msg, priv)
+    assert sig_crypto == sig_stdlib
+    bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
+
+    # Re-enable cryptography and cross-verify stdlib signature + rejection cases.
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    bbpack._verify_ed25519_signature(msg, sig_stdlib, pub_hex)
+
+    tampered = bytearray(bytes.fromhex(sig_crypto.decode("ascii")))
+    tampered[0] ^= 0x01
+    with pytest.raises(bbpack.BbpackError, match="verification failed"):
+        bbpack._verify_ed25519_signature(msg, tampered.hex().encode("ascii"), pub_hex)
+    with pytest.raises(bbpack.BbpackError, match="verification failed"):
+        bbpack._verify_ed25519_signature(msg, sig_crypto, other_pub_hex)
+    with pytest.raises(bbpack.BbpackError, match="verification failed"):
+        bbpack._verify_ed25519_signature(msg + b" ", sig_crypto, pub_hex)
+
+
 def test_litert_bbpack_requires_bundle_manifest_and_accepts_litert_npu_arch(tmp_path: Path):
     import hashlib, json
 
@@ -622,7 +672,7 @@ def test_read_qtts_header_rejects_bad_crc_and_bad_version(tmp_path: Path):
 
 
 def test_read_qtts_header_zero_copy_sparse_file(tmp_path: Path):
-    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    tools_dir = str(Path(__file__).resolve().parents[2] / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     from bellbird_tools.qtts_header import read_qtts_header
@@ -657,7 +707,7 @@ def test_read_qtts_header_zero_copy_sparse_file(tmp_path: Path):
 
 
 def test_fs_safe_rejects_symlink_dir_dotdot_escape(tmp_path: Path):
-    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    tools_dir = str(Path(__file__).resolve().parents[2] / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     from bellbird_tools.fs_safe import assert_no_symlink_ancestors
@@ -680,7 +730,7 @@ def test_fs_safe_rejects_symlink_dir_dotdot_escape(tmp_path: Path):
 def test_bellbird_tools_qtts_header_imports_without_numpy():
     import subprocess
 
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parents[2]
     tools_dir = str(repo_root / "tools")
     code = (
         "import sys; "

@@ -40,32 +40,30 @@ flowchart TB
     Contract["crates/voice-contract (冻结 6-API C-ABI, 0 改动)"]
     Service["crates/voice-service (单例 / 并发准入 / 温控 / 插件目录配置)"]
 
-    subgraph Models["crates/voice-models"]
-        Subgraph["runtime/subgraph.rs (ExecutionProfile / resolve_voxcpm_accel_bundle / Stage Traits)"]
-        Decoder["runtime/decoder.rs (StreamingDecoder Trait) + code2wav/cache.rs"]
-        Pipe["qwen3_tts / voxcpm15 (只认 Stage Trait, 跳过被 NPU 接管的权重绑定)"]
+    subgraph Models["14-crate 分层 (见 crates/README.md)"]
+        Runtime["voice-runtime (ExecutionProfile / AccelBackend / Stage Traits / observation)"]
+        ModelCrates["voice-voxcpm · voice-ming · voice-ace · voice-prosody"]
+        Shared["voice-models · voice-tokenizer · voice-nn · voice-dsp"]
     end
 
     subgraph HAL["crates/voice-hal (~1.7 MB 核心内置)"]
-        Topo["topology.rs (CPU 拓扑 + NpuCapability / soc_registry)"]
-        PAbi["plugin_abi.rs (6 函数 C-ABI v3 + dlopen 懒加载器)"]
-        CPU["KleidiAI Q4/Q8 + W8A8 i8mm + RepackCache (100% 全平台内置兜底)"]
+        Topo["runtime/topology.rs (CPU 拓扑 + NpuCapability / soc_registry)"]
+        PAbi["abi/plugin_abi.rs (6 函数 C-ABI v3 + dlopen 懒加载器)"]
+        CPU["cpu/ (KleidiAI Q4/Q8 + W8A8 i8mm + RepackCache v3, 100% 内置兜底)"]
     end
 
     subgraph Plugins["可选独立插件 .so (不编进 libvoice_engine.so)"]
-        QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81 + cache_identity.h)"]
-        Future["未来可扩展: NeuroPilot / CoreML / Vulkan"]
+        QNN["libvoice_plugin_qnn.so (src/ 4 模式执行器: Stateless/KvStateful/RecurrentStateful/KvPairStateful + cache_identity.h)"]
+        Future["LiteRT (voice-plugin-litert) / 未来可扩展: CoreML / Vulkan"]
     end
 
-    App --> Contract --> Service --> Models
-    Subgraph --> Topo
-    Subgraph --> PAbi
-    Pipe --> Subgraph
-    Pipe --> Decoder
-    Subgraph --> CPU
-    Decoder --> CPU
-    Subgraph -. "命中时走插件" .-> PAbi
-    Decoder -. "远期可选走插件" .-> PAbi
+    App --> Contract --> Service --> ModelCrates
+    ModelCrates --> Runtime
+    ModelCrates --> Shared
+    Runtime --> Topo
+    Runtime --> PAbi
+    Runtime --> CPU
+    Runtime -. "命中时走插件" .-> PAbi
     PAbi -. "dlopen" .-> QNN
     PAbi -. "dlopen" .-> Future
 ```
@@ -96,7 +94,7 @@ sequenceDiagram
 
 设计哲学：**对安全与资源做硬约束，对落点、步数、批大小、内存句柄与厂商 SDK 留活口。**
 
-### 4.1 `crates/voice-hal/src/topology.rs`：只读硬件探针 `NpuCapability`
+### 4.1 `crates/voice-hal/src/runtime/topology.rs`：只读硬件探针 `NpuCapability`
 
 不引入任何第三方库，仅用标准 Linux/Android 文件、`soc_registry.toml` 权威映射与系统属性只读探测：
 
@@ -182,7 +180,7 @@ pub enum ExecutionProfile {
 }
 
 impl ExecutionProfile {
-    pub const fn offloads_loc_dit(&self) -> bool {
+    pub const fn uses_accel(&self) -> bool {
         matches!(self, Self::HybridAccel(_) | Self::FullAccel(_))
     }
 
@@ -197,7 +195,7 @@ impl ExecutionProfile {
    - 仅当 **同时满足** `NpuCapability` 授权通过 + 对应 `libvoice_plugin_<backend>.so` `dlopen` 成功 + `voice_accel_probe_v3` 通过 + 经 SHA-256 清单核验的 `LocDiT` 上下文图打开成功时，才选定 `HybridAccel(target)` 或 `FullAccel(target)`；
    - **可选 LM 分片失败不拖垮 `HybridAccel`**：在支持原生 `W4A16` 的目标上，若 3 个可选 LM 分片（`base_lm.p0` / `base_lm.p1` / `res_lm`）缺失、未在清单声明或打开失败，决议保持在 **`ExecutionProfile::HybridAccel(target)`**（仅 `LocDiT` 或基础插件探测失败才降级至 `ExecutionProfile::CpuOnly`）。
 2. 紧接着绑定权重时：
-   - 若 `profile.offloads_loc_dit()` 为 `true`：**CPU 跳过 `feat_decoder.*` 权重绑定**（`LocEnc` 命中时同样跳过 `feat_encoder.*` 绑定）；
+   - 若 `profile.uses_accel()` 为 `true`：**CPU 跳过 `feat_decoder.*` 权重绑定**（`LocEnc` 命中时同样跳过 `feat_encoder.*` 绑定）；
    - 若 `profile.offloads_lm()` 为 `true`：**CPU 跳过 `base_lm.layers.*` 与 `residual_lm.layers.*` 权重绑定**，仅保留词表嵌入 `base_lm.embed_tokens.weight` 与轻量标量胶水（`FSQ` / `fusion_concat_proj` / `stop_head`），由插件独占持有设备端 LM 权重！
 
 ### 4.4 `crates/voice-hal/include/voice_accel_plugin.h`：6 函数纯 C-ABI 插件协议（ABI v3）
@@ -302,11 +300,11 @@ int32_t voice_accel_prepare_cache_v3(
 
 ## 5. 资产与缓存体系：`.qtts` 单一真相源 + 零投毒
 
-当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/repack.rs` 的 `QRPK0002`、`crates/voice-models/src/code2wav/cache.rs` 的 `C2WI8P01` 与 `plugins/voice-plugin-qnn/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）：
+当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003`、`crates/voice-models/src/code2wav/cache.rs` 的 `C2WI8P01` 与 `plugins/voice-plugin-qnn/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
 
 ```text
 <cache_dir>/
-  ├── <fp>_arm_i8mm_v2.repack                            # CPU KleidiAI 2D Q4 权重缓存（<fp>_<isa>_v2.repack，只读 mmap 按需缺页）
+  ├── <fp>_arm_i8mm_v3.repack                            # CPU KleidiAI 2D Q4 权重缓存（QRPK0003, <fp>_<isa>_v3.repack，只读 mmap 按需缺页）
   ├── <fp>_c2w_i8p_v1.bin                                # CPU INT8 声码器缓存（<fp>_c2w_<key>_v1.bin，可选）
   └── accel/qnn/gen_<stamp>/                             # Android 预编译加速资产（fail-closed 隔离目录）
         ├── accel_bundle_manifest.json                   # model_fp + target_tag + runtime_abi=3 + 全文件 SHA-256

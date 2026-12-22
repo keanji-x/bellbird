@@ -1,10 +1,18 @@
 """Numerical regression tests for the static FP16-friendly lowering."""
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import onnxruntime as ort
 import pytest
 from onnx import helper as h
-from tower import Graph
+
+NPU_DIR = Path(__file__).resolve().parents[1]
+if str(NPU_DIR) not in sys.path:
+    sys.path.insert(0, str(NPU_DIR))
+
+from tower import Graph  # noqa: E402
 
 
 @pytest.mark.parametrize("n", [1, 7, 27, 64, 65, 279, 328, 863])

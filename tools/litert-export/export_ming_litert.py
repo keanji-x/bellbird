@@ -145,8 +145,11 @@ _UNARY_FOLD_OPS: Dict[str, Callable[[np.ndarray], np.ndarray]] = {
 
 _SAFE_SUBGRAPH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MODEL_FP_RE = re.compile(r"^[0-9a-f]{32}$")
-_QTTS_MAGIC = b"QTTS0001"
-_QTTS_HEADER_BYTES = 128
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from bellbird_tools.qtts_header import read_qtts_header as _read_qtts_header  # noqa: E402
 
 
 def sha256_file(path: Path) -> str:
@@ -158,11 +161,8 @@ def sha256_file(path: Path) -> str:
 
 
 def read_qtts_model_fp(qtts_path: Path) -> str:
-    with qtts_path.open("rb") as f:
-        hdr = f.read(_QTTS_HEADER_BYTES)
-    if len(hdr) < _QTTS_HEADER_BYTES or hdr[:8] != _QTTS_MAGIC:
-        raise ValueError(f"Invalid QTTS0001 header in {qtts_path}")
-    return hdr[16:32].hex()
+    info = _read_qtts_header(qtts_path, verify_crc=True)
+    return info["model_fp_hex"]
 
 
 def get_node_attr(node: onnx.NodeProto, name: str, default: Any = None) -> Any:

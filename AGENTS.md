@@ -28,5 +28,5 @@ python3 scripts/gen_soc_arches_header.py --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p voice-hal --features device-probe
-pytest -q tools/qtts-packer/tests tools/qnn-locdit-export/test_compile_htp_offline.py scripts/test_verify_npu_summary.py
+pytest -q tools/qtts-packer/tests tools/qnn-locdit-export/test_compile_htp_offline.py scripts/tests/test_verify_npu_summary.py
 ```

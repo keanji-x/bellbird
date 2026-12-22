@@ -4,7 +4,6 @@ import json
 import re
 import subprocess
 import sys
-import tomllib
 import urllib.parse
 from pathlib import Path
 
@@ -13,6 +12,7 @@ _TOOLS_DIR = str(ROOT / "tools")
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 from bellbird_tools.fs_safe import no_dup_object_pairs_hook  # noqa: E402
+from bellbird_tools.soc_registry import load_soc_registry  # noqa: E402
 MANIFEST = ROOT / "build/release-manifest.json"
 SITE_MODELS = ROOT / "site/models.json"
 ASSET_MODELS = ROOT / "app/assets/models.json"
@@ -663,7 +663,7 @@ def _published_model_arches(models_doc: dict | None, core_vc: int) -> set[str]:
 
 
 def catalog(data, models_doc=None):
-    registry = tomllib.loads((ROOT / "crates/voice-hal/soc_registry.toml").read_text())
+    registry = load_soc_registry(ROOT / "crates/voice-hal/soc_registry.toml")
     socs = {s["id"]: s for s in registry["soc"]}
     arches = {a["arch"]: a for a in registry["hexagon_arch"]}
     base = "archive" if "archive" in data else "stable"

@@ -32,7 +32,11 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 | `voxcpm2-npu-v79`（**默认**） | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 精简（`slim_npu=true`，5 子图全上 NPU） | 精简 `voxcpm2.qtts`（`~490 MiB`，保留克隆，裁 1.41 GiB 冗余 CPU 权重）+ 压缩 `v79` 图 + ABI v3 QNN 插件（约 `1.72 GiB`） |
 | `voxcpm2-npu-v75` | 骁龙 8 Gen 3（`SM8650` / Hexagon `v75`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v75` 图 + ABI v3 QNN 插件 |
 | `voxcpm2-npu-v81` | 骁龙 8 Elite Gen 5（`SM8850` / Hexagon `v81`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v81` 图 + ABI v3 QNN 插件 |
+| `voxcpm2-npu-v85` | 骁龙 8 Elite Gen 6 / Extreme Gen 6（`SM8950`/`SM8975` / Hexagon `v85`） | Full-NPU 精简（`slim_npu=true`，8 MB VTCM 目标） | 精简 `voxcpm2.qtts` + 压缩 `v85` 图 + ABI v3 QNN 插件 |
+| `voxcpm2-core-litert`（**实验性**） | 联发科天玑 / Google Tensor / GPU（`arm64-v8a`） | LiteRT Core（默认 `--mode core`、`--release-naming`） | 实验性 LiteRT 2.5.0 Core APK（`libvoice_plugin_litert.so` + LiteRT 运行时）；零 `.qtts` / `.tflite` |
+| `voxcpm2-litert-hybrid`（**实验性**） | 联发科天玑 / Google Tensor / GPU（`litert:npu`） | LiteRT Hybrid（`LocDiT` + `LocEnc` `.tflite`） | 完整 `voxcpm2.qtts` + 无状态 `.tflite` 子图（经 ABI v3 LiteRT 插件） |
 | `ming-npu-v79` | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Hybrid Q8_ROW CPU 主干 + 14 子图 HTP（`ming.dit`、`ming.feedback`、6 段 W8A16 AudioVAE、6 段 NPU prefill） | `ming.qtts` + 压缩 `v79` Ming 图（`--mode bbpack` 默认芯片 slug 为 `ming-sd8elite-v79`） |
+| `ming-litert-npu`（**实验性**） | 联发科天玑 / Google Pixel Tensor（`litert:npu`） | Full-NPU 20 子图无状态 LiteRT `.tflite`（默认 `--mode bbpack`、`--release-naming`） | `ming.qtts` + 20 个 `.tflite` 子图（DiT、feedback、6 段 AudioVAE、6 段 prefill、6 段 W8A16 decode） |
 | `ace-npu-v79` | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | ACE Music Flash 18 子图 varlen HTP（默认 `--mode bbpack`、`--release-naming`） | `ace_flash.qtts`（Vulkan 解码器）+ flat `accel_qnn/` 包与 `accel_bundle_manifest.json`（`--mode bbpack` 默认芯片 slug 为 `ace-sd8elite-v79`） |
 | `voxcpm2-npu-v69`（**旧版 / 实验性**） | 骁龙 8+ Gen 1（`SM8475` / Hexagon `v69`） | Hybrid W8A16（`LocDiT`+`LocEnc`；缺少原生 `W4A16`） | 完整 `voxcpm2.qtts`（LM 走 CPU）+ 压缩 `v69` 图；**不纳入正式发版** |
 | `shell` | 任意 arm64-v8a（仅限本地 UI/Kotlin 调试） | 无（约 19 MB 轻壳） | 从应用外部目录加载 `.qtts`；**不作为通用纯 CPU 分发轨道** |

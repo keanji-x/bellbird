@@ -7,7 +7,7 @@ import re
 import tomllib
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SOC_REGISTRY_PATH = REPO_ROOT / "crates" / "voice-hal" / "soc_registry.toml"
 GEN_SCRIPT_PATH = REPO_ROOT / "scripts" / "gen_soc_arches_header.py"
 DEVICE_GUIDE_KT_PATH = (

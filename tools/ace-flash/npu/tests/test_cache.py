@@ -1,15 +1,23 @@
 """Regression tests for StatefulCachedGraph, export isolation, and compile_htp."""
 
-import compile_htp
+import sys
+from pathlib import Path
+
 import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from cache_graph import (
+from onnx import TensorProto, helper as h
+
+NPU_DIR = Path(__file__).resolve().parents[1]
+if str(NPU_DIR) not in sys.path:
+    sys.path.insert(0, str(NPU_DIR))
+
+import compile_htp  # noqa: E402
+from cache_graph import (  # noqa: E402
     DEFAULT_CAPACITY, DSPARK_SHARD_TAP_LAYER, GDN_ROWS, TRACE_ROWS_PER_LAYER,
     WIDTH, StatefulCachedGraph, build, controls, export_shard_set, layout, main as cache_main,
 )
-from onnx import TensorProto, helper as h
 
 
 class _FakeTensor:

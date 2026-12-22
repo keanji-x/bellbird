@@ -11,17 +11,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import (
-    COMMON_QNN_RUNTIME_LIBS,
     HOST_PACKAGE_NAME,
     QNN_ARCH_LIB_REGEX,
     RuntimeLibDiscovery,
-    _assert_direct_regular_file,
     _assert_no_symlink_in_path,
     _assert_non_symlink_dir,
     _check_unique_so_list,
-    _iter_direct_regular_files,
-    _repo_root,
-    validate_so_basename,
 )
 
 def discover_runtime_libs(

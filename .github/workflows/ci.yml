@@ -59,14 +59,11 @@ jobs:
             tools/qnn-locdit-export/test_model_recipe.py \
             tools/qnn-locdit-export/test_lm_prefill.py \
             tools/qnn-locdit-export/test_export_common.py \
-            scripts/test_verify_npu_summary.py \
-            scripts/test_release_catalog.py \
-            scripts/test_device_guide_sync.py \
-            scripts/test_bbpack.py \
-            scripts/test_build_apk.py \
-            scripts/test_docs_links.py \
+            scripts/tests \
             tools/ming-export/test_ming_export.py \
-            tools/litert-export/test_export_ming_litert.py
+            tools/litert-export/test_export_ming_litert.py \
+            tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
+            tools/ace-flash/npu/tests/test_vk_decoder.py
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

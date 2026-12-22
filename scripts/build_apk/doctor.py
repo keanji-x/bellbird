@@ -5,9 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import stat
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -17,30 +15,21 @@ from . import (
     LITERT_DUAL_ACCELERATOR_LIBS,
     LITERT_DUAL_OPTIONAL_LIBS,
     LITERT_DUAL_REQUIRED_LIBS,
-    QNN_ARCH_LIB_REGEX,
     QttsInfo,
     ResolvedPlan,
     _assert_direct_regular_file,
-    _assert_no_symlink_in_path,
     _assert_non_symlink_dir,
-    _collect_builtin_voice_anchors,
-    _iter_direct_regular_files,
     _read_qtts_header,
     _repo_root,
     _sha256_file,
     inspect_qtts_header,
     model_recipe,
     release_catalog,
-    validate_accel_backend_id,
     validate_safe_basename,
 )
-from .profiles import _load_soc_registry_hexagon_arches
 from .toolchains import (
     _expected_keystore_sha256,
-    _find_android_jar,
     _find_build_tools,
-    _resolve_flutter_cmd,
-    _resolve_java_home,
     discover_runtime_libs,
     list_online_adb_devices,
     query_installed_version_code,

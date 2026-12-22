@@ -40,7 +40,6 @@ from . import (
     release_catalog,
     validate_accel_backend_id,
     validate_safe_basename,
-    validate_so_basename,
 )
 from .toolchains import _resolve_flutter_cmd, _resolve_java_home
 
