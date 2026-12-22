@@ -126,7 +126,14 @@ pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, se
     for &i in history.iter().rev().take(params.rep_window) {
         if let Some(v) = scores.get_mut(i) {
             if v.is_finite() {
-                *v = if *v < 0.0 { *v * pen } else { *v / pen };
+                let updated = if *v < 0.0 { *v * pen } else { *v / pen };
+                *v = if updated.is_finite() {
+                    updated
+                } else if updated.is_sign_positive() {
+                    f32::MAX
+                } else {
+                    f32::MIN
+                };
             }
         }
     }
@@ -528,6 +535,41 @@ mod tests {
         assert_eq!(
             choose(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &[], &SampleParams::default(), &mut 1),
             0
+        );
+
+        // Repeated tiny rep_penalty must saturate overflow instead of producing +Inf/-Inf that breaks selection.
+        let overflow_hist = [1usize; 7];
+        for scores in [vec![f32::NAN, 1.0, 2.0], vec![-5.0, 1.0, 2.0]] {
+            assert_eq!(
+                choose(
+                    scores.clone(),
+                    &overflow_hist,
+                    &SampleParams { temperature: 0.0, rep_penalty: 1e-6, rep_window: 50, ..Default::default() },
+                    &mut 7,
+                ),
+                1
+            );
+            for s in 0..16u64 {
+                assert_eq!(
+                    choose(
+                        scores.clone(),
+                        &overflow_hist,
+                        &SampleParams { temperature: 1.0, top_k: 3, top_p: 1.0, rep_penalty: 1e-6, rep_window: 50 },
+                        &mut s.clone(),
+                    ),
+                    1
+                );
+            }
+        }
+        // Huge rep_penalty on a negative finite logit must saturate to f32::MIN rather than turning into -Inf.
+        assert_eq!(
+            choose(
+                vec![f32::NAN, -1e30, f32::NEG_INFINITY],
+                &[1],
+                &SampleParams { temperature: 0.0, rep_penalty: 1e20, rep_window: 50, ..Default::default() },
+                &mut 3,
+            ),
+            1
         );
 
         let (mut state, mut update, decay) = (vec![0.0; LM_WIDTH], vec![0.0; LM_WIDTH], vec![1.0; LM_WIDTH]);
