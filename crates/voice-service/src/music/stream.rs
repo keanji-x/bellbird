@@ -483,4 +483,3 @@ impl Drop for MusicStreamHandle {
         }
     }
 }
-
