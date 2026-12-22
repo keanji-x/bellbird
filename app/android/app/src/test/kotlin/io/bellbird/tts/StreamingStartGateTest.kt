@@ -1,5 +1,6 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.parseContinueRolling
 import io.bellbird.tts.music.shouldDispatchSnapshot
@@ -631,5 +632,92 @@ class StreamingStartGateTest {
         val block3ReadyMs = 21_600L + 4_800L
         assertTrue(block3ReadyMs - 20_900L < 8_000L)
         assertFalse(gate.onReadResult(21_600L, block3ReadyMs, 12_800L, eof = true, npuReleased = true))
+    }
+
+    @Test
+    fun startGateCoordinatorLatchesNpuReleasedAcrossStaleOnChunkSample() {
+        // Unknown duration requires BOTH npuReleased == true AND post-first PCM to open.
+        val coord = StartGateCoordinator(estimatedDurationMs = 0L, streamStartMs = 0L)
+        var openCount = 0
+
+        // Block 1 latches first-block baseline (not enough post-first PCM yet).
+        assertFalse(
+            coord.onChunk(
+                readStartMs = 1_000L,
+                readEndMs = 5_000L,
+                appendedTotalMs = 4_160L,
+                eof = false,
+                npuReleased = false,
+                onOpened = { openCount++ },
+            ),
+        )
+
+        // Poller delivers NPU release before Block 2 arrives: cannot open yet on 4,160ms,
+        // but must monotonically latch npuReleased inside the coordinator lock.
+        assertFalse(coord.onNpuReleased(onOpened = { openCount++ }))
+        assertFalse(coord.isOpened)
+        assertEquals(0, openCount)
+
+        // Block 2 enters lock with a stale pre-lock sample npuReleased = false:
+        // must still open via latched npuReleased and invoke onOpened strictly once.
+        assertTrue(
+            coord.onChunk(
+                readStartMs = 5_000L,
+                readEndMs = 6_500L,
+                appendedTotalMs = 8_000L,
+                eof = false,
+                npuReleased = false,
+                onOpened = { openCount++ },
+            ),
+        )
+        assertTrue(coord.isOpened)
+        assertEquals(1, openCount)
+
+        // Subsequent calls must not re-fire onOpened.
+        assertFalse(coord.onNpuReleased(onOpened = { openCount++ }))
+        assertFalse(
+            coord.onChunk(
+                readStartMs = 6_500L,
+                readEndMs = 8_000L,
+                appendedTotalMs = 11_840L,
+                eof = true,
+                npuReleased = true,
+                onOpened = { openCount++ },
+            ),
+        )
+        assertEquals(1, openCount)
+    }
+
+    @Test
+    fun startGateCoordinatorOpensWhenNpuReleasedAfterSufficientChunk() {
+        val coord = StartGateCoordinator(estimatedDurationMs = 0L, streamStartMs = 0L)
+        var openCount = 0
+
+        assertFalse(
+            coord.onChunk(
+                readStartMs = 1_000L,
+                readEndMs = 5_000L,
+                appendedTotalMs = 4_160L,
+                eof = false,
+                npuReleased = false,
+                onOpened = { openCount++ },
+            ),
+        )
+        assertFalse(
+            coord.onChunk(
+                readStartMs = 5_000L,
+                readEndMs = 6_500L,
+                appendedTotalMs = 8_000L,
+                eof = false,
+                npuReleased = false,
+                onOpened = { openCount++ },
+            ),
+        )
+        assertEquals(0, openCount)
+
+        // NPU release re-evaluates using atomically latched chunk timing/duration.
+        assertTrue(coord.onNpuReleased(onOpened = { openCount++ }))
+        assertTrue(coord.isOpened)
+        assertEquals(1, openCount)
     }
 }
