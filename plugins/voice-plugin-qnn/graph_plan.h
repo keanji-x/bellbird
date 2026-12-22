@@ -103,16 +103,36 @@ inline constexpr bool aux_shares_ep_context(bool aux_is_v8, bool aux_is_append) 
     return aux_is_v8 && !aux_is_append;
 }
 
+// On ORT 1.29 + QNN HTP v79 (verified on Xiaomi 15), `dspark_draft.append.ctx.onnx` silently
+// corrupts `rope_in` (`k_new` cosine drops from 1.000000 to 0.783435, max_abs=11.41, while
+// `v_new` stays 1.000000) when `taps_in` uses `QnnHtpShared` and `rope_in` uses CPU memory.
+// Uniform CPU I/O matches CPU FP16 to cos=1.000000, max_abs=0.0078, and total append I/O is
+// ~31 KB (20 KB taps_in + 1 KB rope_in + 5 KB k_new + 5 KB v_new), so CPU I/O adds no overhead.
+inline constexpr bool kv_pair_append_uses_htp_shared() noexcept {
+    return false;
+}
+
 // Open an independent non-weight-shared session (e.g. `dspark_draft.append.ctx.onnx`).
-// Tries `use_htp_shared=true`, then falls back to `false` without touching any other session.
-// Failures propagate so callers never return a broken handle.
+// When `allow_htp_shared` is true, tries `use_htp_shared=true`, then falls back to `false`
+// without touching any other session. When false, skips the shared attempt and opens straight
+// with `use_htp_shared=false`. Failures propagate so callers never return a broken handle.
 template <typename OpenFn, typename WarnFn>
 inline auto open_standalone_session(
     OpenFn&& open_fn,
     bool*    out_htp_shared,
-    WarnFn&& on_warn
-) -> decltype(open_fn(true)) {
-    using SessionPtr = decltype(open_fn(true));
+    WarnFn&& on_warn,
+    bool     allow_htp_shared = true
+) -> decltype(open_fn(false)) {
+    using SessionPtr = decltype(open_fn(false));
+    if (!allow_htp_shared) {
+        if (out_htp_shared != nullptr) *out_htp_shared = false;
+        try {
+            return open_fn(false);
+        } catch (...) {
+            on_warn("mandatory standalone session failed");
+            throw;
+        }
+    }
     try {
         SessionPtr s = open_fn(true);
         if (out_htp_shared != nullptr) *out_htp_shared = true;
