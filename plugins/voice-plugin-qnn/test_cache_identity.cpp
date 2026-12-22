@@ -1921,6 +1921,77 @@ int main() {
                 [&]() -> bool { ++close_calls; throw std::runtime_error("sentinel error"); });
             assert(g.m1 && !g.b4 && close_calls == 1 && !g.share_group_closed && warns == 2);
         }
+        // 11f. Dangling recovery state machine:
+        //   (a) two consecutive opens when cleanup is unavailable or throws must fail closed
+        //       on the second open and preserve the dangling flag + recovery path.
+        //   (b) an intervening standalone append open (share_any=false) must NOT clear the
+        //       dangling flag unless confirmed cleanup actually succeeded.
+        {
+            voice_qnn::SharedEpContextState st;
+            const std::string primary_ctx = "/bundle/primary.ctx.onnx";
+
+            // First shared open: trailing sibling fails and fallback close returns false.
+            int close_calls = 0; int warns = 0;
+            auto g1 = voice_qnn::open_shared_session_group(
+                /*has_pf16=*/true, /*has_b4=*/false,
+                [&](Role r, bool, bool, bool) -> std::unique_ptr<MockSess> {
+                    if (r == Role::Primary) return std::make_unique<MockSess>(MockSess{r});
+                    throw std::runtime_error("pf16 failed");
+                },
+                [&](const char*) { ++warns; },
+                [&]() -> bool { ++close_calls; return false; });
+            assert(g1.m1 && !g1.pf16 && !g1.share_group_closed && close_calls == 1);
+            voice_qnn::record_shared_ep_context_result(&st, g1.share_group_closed, primary_ctx);
+            assert(st.dangling && st.recovery_ctx_path == primary_ctx);
+
+            // Second open with unavailable/failing cleanup fails closed and retains state.
+            std::string seen_path;
+            int retry_calls = 0;
+            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) {
+                ++retry_calls;
+                seen_path = p;
+                return false;
+            }));
+            assert(retry_calls == 1 && seen_path == primary_ctx && st.dangling && st.recovery_ctx_path == primary_ctx);
+
+            // Second open where cleanup throws also fails closed and retains state.
+            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) -> bool {
+                ++retry_calls;
+                seen_path = p;
+                throw std::runtime_error("stop_share threw");
+            }));
+            assert(retry_calls == 2 && seen_path == primary_ctx && st.dangling && st.recovery_ctx_path == primary_ctx);
+
+            // Intervening standalone append open (`share_any=false`) does NOT call
+            // record_shared_ep_context_result and leaves `st.dangling == true`.
+            const bool standalone_share_any = false;
+            auto g_append = voice_qnn::open_shared_session_group(
+                /*has_pf16=*/false, /*has_b4=*/false,
+                [&](Role r, bool share, bool stop, bool) -> std::unique_ptr<MockSess> {
+                    assert(r == Role::Primary && !share && !stop);
+                    return std::make_unique<MockSess>(MockSess{r});
+                },
+                [&](const char*) { ++warns; },
+                [&]() -> bool { ++close_calls; return true; });
+            assert(g_append.m1 && g_append.share_group_closed && close_calls == 1);
+            if (standalone_share_any) {
+                voice_qnn::record_shared_ep_context_result(&st, g_append.share_group_closed, "/bundle/append.ctx.onnx");
+            }
+            assert(st.dangling && st.recovery_ctx_path == primary_ctx);
+
+            // Subsequent open where precompiled recovery succeeds clears dangling state.
+            assert(voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) {
+                ++retry_calls;
+                seen_path = p;
+                return true;
+            }));
+            assert(retry_calls == 3 && seen_path == primary_ctx && !st.dangling && st.recovery_ctx_path.empty());
+
+            // Empty recovery path fails closed when dangling is somehow set directly.
+            st.dangling = true;
+            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string&) { return true; }));
+            assert(st.dangling);
+        }
     }
 
     // 12. KvStateful output finiteness checks (`all_f32_finite`, `validate_kv_outputs_finite`,

@@ -15,18 +15,6 @@ namespace {
 
 thread_local char g_last_error[kLastErrorCap] = "";
 
-// Minimal valid ONNX IR v7 (opset 13) float32 Identity graph (`x:[1] -> y:[1]`, zero weights).
-// Used solely to flush `ep.stop_share_ep_contexts=1` when a trailing shared-context sibling fails
-// to open on devices where `libQnnHtpPrepare.so` is available.
-alignas(8) constexpr uint8_t kStopShareIdentityOnnx[] = {
-    0x08, 0x07, 0x3a, 0x37, 0x0a, 0x10, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79,
-    0x22, 0x08, 0x49, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x12, 0x01,
-    0x73, 0x5a, 0x0f, 0x0a, 0x01, 0x78, 0x12, 0x0a, 0x0a, 0x08, 0x08, 0x01,
-    0x12, 0x04, 0x0a, 0x02, 0x08, 0x01, 0x62, 0x0f, 0x0a, 0x01, 0x79, 0x12,
-    0x0a, 0x0a, 0x08, 0x08, 0x01, 0x12, 0x04, 0x0a, 0x02, 0x08, 0x01, 0x42,
-    0x04, 0x0a, 0x00, 0x10, 0x0d,
-};
-
 bool file_readable(const std::string& path) {
     return voice_qnn::file_readable_regular(path);
 }
@@ -180,23 +168,33 @@ Ort::SessionOptions make_qnn_session_opts(
     return opts;
 }
 
-bool close_shared_ep_contexts(const std::string& rdir, const char* init_perf, const char* sg) {
-    if (!file_readable(join_path(rdir, "libQnnHtpPrepare.so"))) {
-        VOICE_QNN_LOGW("%s: cannot flush ep.stop_share_ep_contexts without libQnnHtpPrepare.so", sg);
+// Close a dangling ORT shared EP context group by opening the verified precompiled
+// primary `.ctx.onnx` with `ep.share_ep_contexts=1` and `ep.stop_share_ep_contexts=1`
+// and immediately destroying the temporary session. Works on precompiled-only Core APKs
+// that do not ship `libQnnHtpPrepare.so`.
+bool close_shared_ep_contexts(
+    const std::string& rdir,
+    const std::string& recovery_ctx_path,
+    const char*        init_perf,
+    const char*        sg
+) {
+    if (recovery_ctx_path.empty() || !file_nonempty(recovery_ctx_path)) {
+        VOICE_QNN_LOGW("%s: cannot flush ep.stop_share_ep_contexts; recovery ctx unavailable", sg);
         return false;
     }
     try {
         auto opts = make_qnn_session_opts(
             rdir, init_perf, /*share_ctx=*/true, /*stop_share=*/true, /*use_htp_shared=*/false);
-        Ort::Session sentinel(
-            get_ort_env(), kStopShareIdentityOnnx, sizeof(kStopShareIdentityOnnx), opts);
+        Ort::Session sentinel(get_ort_env(), recovery_ctx_path.c_str(), opts);
         (void)sentinel;
         return true;
     } catch (const std::exception& e) {
-        VOICE_QNN_LOGW("%s: stop_share sentinel failed: %s", sg, e.what());
+        VOICE_QNN_LOGW("%s: stop_share sentinel failed on '%s': %s",
+                       sg, recovery_ctx_path.c_str(), e.what());
         return false;
     } catch (...) {
-        VOICE_QNN_LOGW("%s: stop_share sentinel failed with unknown exception", sg);
+        VOICE_QNN_LOGW("%s: stop_share sentinel failed on '%s' with unknown exception",
+                       sg, recovery_ctx_path.c_str());
         return false;
     }
 }
@@ -616,21 +614,32 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         std::unique_ptr<Ort::Session> pending_b4_session;
         {
             static std::mutex g_ort_share_mu;
-            static bool g_share_group_dangling = false;
+            static voice_qnn::SharedEpContextState g_share_state;
 
             const bool has_pf16 = !paths.pf16_path.empty();
             const bool has_b4 = !paths.b4_path.empty();
             const bool has_aux = !paths.aux_path.empty();
             const bool aux_shared = voice_qnn::aux_shares_ep_context(paths.aux_is_v8, paths.aux_is_append);
             const bool has_shared_third = has_b4 || (has_aux && aux_shared);
+            const bool share_any = has_pf16 || has_shared_third;
             const std::string& third_path = has_b4 ? paths.b4_path : paths.aux_path;
 
             std::unique_lock<std::mutex> share_lock(g_ort_share_mu, std::defer_lock);
-            if (has_pf16 || has_shared_third || (has_aux && paths.aux_is_append)) {
+            if (share_any || (has_aux && paths.aux_is_append)) {
                 share_lock.lock();
             }
-            if (share_lock.owns_lock() && g_share_group_dangling) {
-                g_share_group_dangling = !close_shared_ep_contexts(rdir, init_perf, sg.c_str());
+            if (share_lock.owns_lock() && g_share_state.dangling) {
+                if (!voice_qnn::ensure_shared_ep_context_clean(
+                        &g_share_state,
+                        [&](const std::string& recovery_ctx_path) -> bool {
+                            return close_shared_ep_contexts(
+                                rdir, recovery_ctx_path, init_perf, sg.c_str());
+                        })) {
+                    set_global_error(
+                        "voice_accel_open_v3(" + sg +
+                        "): prior shared EP context group remains dangling; cleanup failed");
+                    return VOICE_ACCEL_ERR_RUNTIME;
+                }
             }
 
             auto group = voice_qnn::open_shared_session_group(
@@ -653,11 +662,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                 },
                 [&]() -> bool {
-                    return close_shared_ep_contexts(rdir, init_perf, sg.c_str());
+                    return close_shared_ep_contexts(rdir, paths.load_path, init_perf, sg.c_str());
                 });
 
-            if (share_lock.owns_lock()) {
-                g_share_group_dangling = !group.share_group_closed;
+            if (share_lock.owns_lock() && share_any) {
+                voice_qnn::record_shared_ep_context_result(
+                    &g_share_state, group.share_group_closed, paths.load_path);
             }
             h->session = std::move(group.m1);
             h->lm_pf16_session = std::move(group.pf16);

@@ -427,6 +427,7 @@ int32_t run_kv_batch(
     const VoiceTensorOut*      out,
     uint32_t                   no
 ) {
+    std::lock_guard<std::mutex> lock(h->run_mu);
     auto* kv_ptr = std::get_if<std::unique_ptr<KvState>>(&h->state);
     if (!kv_ptr || !*kv_ptr) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 state missing");
@@ -439,7 +440,6 @@ int32_t run_kv_batch(
     // ABI v3 max_batch is library-wide. This read-only query reports the actual
     // per-shard capability after optional session creation and binding.
     if (ni == 1 && no == 1 && valid(in[0], "query_b4", 1) && valid(out[0], "b4_ready", 1)) {
-        std::lock_guard<std::mutex> lock(h->run_mu);
         out[0].data[0] = kv.b4 ? 1.0f : 0.0f;
         h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
@@ -447,7 +447,6 @@ int32_t run_kv_batch(
     if (!kv.b4 || no != 1 || !out->data || !out->name || ni == 0) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 unavailable or invalid descriptors");
     }
-    std::lock_guard<std::mutex> lock(h->run_mu);
     CallTimerGuard timer(h);
     auto& b = *kv.b4;
     const size_t S = kv.spec.max_seq;

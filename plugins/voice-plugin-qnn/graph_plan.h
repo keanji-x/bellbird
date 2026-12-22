@@ -143,6 +143,57 @@ struct SharedSessionGroup {
     bool       share_group_closed = true;
 };
 
+// Tracks whether a shared EP context group remained dangling after a trailing sibling
+// and fallback stop_share close failed. Stores the verified precompiled primary context
+// path that opened the group so subsequent opens can recover on precompiled-only runtimes
+// (without libQnnHtpPrepare.so) and fail closed until closure is confirmed.
+struct SharedEpContextState {
+    bool        dangling = false;
+    std::string recovery_ctx_path;
+};
+
+template <typename CloseShareFn>
+inline bool ensure_shared_ep_context_clean(
+    SharedEpContextState* state,
+    CloseShareFn&&        close_share_fn
+) {
+    if (state == nullptr || !state->dangling) {
+        return true;
+    }
+    if (state->recovery_ctx_path.empty()) {
+        return false;
+    }
+    bool closed = false;
+    try {
+        closed = static_cast<bool>(close_share_fn(state->recovery_ctx_path));
+    } catch (...) {
+        closed = false;
+    }
+    if (closed) {
+        state->dangling = false;
+        state->recovery_ctx_path.clear();
+        return true;
+    }
+    return false;
+}
+
+inline void record_shared_ep_context_result(
+    SharedEpContextState* state,
+    bool                  share_group_closed,
+    const std::string&    primary_ctx_path
+) {
+    if (state == nullptr) {
+        return;
+    }
+    if (share_group_closed) {
+        state->dangling = false;
+        state->recovery_ctx_path.clear();
+    } else {
+        state->dangling = true;
+        state->recovery_ctx_path = primary_ctx_path;
+    }
+}
+
 namespace graph_plan_detail {
 
 struct NoopCloseShare {};
@@ -204,8 +255,14 @@ inline auto open_shared_session_group(
         bool*         closed;
         CloseShareFn& close_fn;
         WarnFn&       warn_fn;
-        ~ShareGroupGuard() {
+        bool          active = true;
+        void finalize() {
+            if (!active) return;
+            active = false;
             graph_plan_detail::close_shared_group_if_open(open, closed, close_fn, warn_fn);
+        }
+        ~ShareGroupGuard() {
+            finalize();
         }
     };
     ShareGroupGuard share_guard{&share_group_open, &out.share_group_closed, close_share_fn, on_warn};
@@ -240,28 +297,31 @@ inline auto open_shared_session_group(
     const bool share_any = has_pf16 || has_b4;
     if (!share_any) {
         try_open(SharedSessionRole::Primary, false, false, &out.m1, "");
-        return out;
-    }
-    if (try_open(SharedSessionRole::Primary, true, false, &out.m1, "")) {
-        share_group_open = true;
-    }
-    if (has_pf16) {
-        const bool pf_stop = !has_b4;
-        const bool pf_ok = try_open(
-            SharedSessionRole::Prefill, true, pf_stop, &out.pf16,
-            "optional prefill sibling failed; keeping primary session");
-        if (pf_ok && pf_stop) {
-            share_group_open = false;
+    } else {
+        if (try_open(SharedSessionRole::Primary, true, false, &out.m1, "")) {
+            share_group_open = true;
+        }
+        if (has_pf16) {
+            const bool pf_stop = !has_b4;
+            const bool pf_ok = try_open(
+                SharedSessionRole::Prefill, true, pf_stop, &out.pf16,
+                "optional prefill sibling failed; keeping primary session");
+            if (pf_ok && pf_stop) {
+                share_group_open = false;
+            }
+        }
+        if (has_b4) {
+            const bool b4_ok = try_open(
+                SharedSessionRole::Batch4, true, true, &out.b4,
+                "optional sibling session failed; keeping opened sessions");
+            if (b4_ok) {
+                share_group_open = false;
+            }
         }
     }
-    if (has_b4) {
-        const bool b4_ok = try_open(
-            SharedSessionRole::Batch4, true, true, &out.b4,
-            "optional sibling session failed; keeping opened sessions");
-        if (b4_ok) {
-            share_group_open = false;
-        }
-    }
+    // Finalize BEFORE `return out;` so `out.share_group_closed` is settled before
+    // return value initialization (even under `-fno-elide-constructors`).
+    share_guard.finalize();
     return out;
 }
 
