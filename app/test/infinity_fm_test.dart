@@ -14,6 +14,7 @@ import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/services/tts_platform_channel.dart';
 import 'package:bellbird/theme/morandi_palettes.dart';
 import 'package:bellbird/widgets/braun_play_button.dart';
+import 'package:bellbird/widgets/infinity_fm_canvas.dart';
 import 'package:bellbird/widgets/player_controls.dart';
 import 'package:bellbird/widgets/reading_window.dart';
 import 'package:bellbird/widgets/voice_header.dart';
@@ -1751,6 +1752,463 @@ void main() {
       expect(ctrl.state, MusicPlaybackState.playing);
       expect(fake.musicCrossfadeCount, 0);
       expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('UI togglePlayPause during idle late-prebuffer wait pauses without discarding prebuffer', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Cross 30% -> prebuffer in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      // Natural segment end while prebuffer is still running -> idle + waitingForLatePrebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Tapping Pause/Play from Flutter UI MUST pause the wait instead of starting a new segment.
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+      expect(ctrl.prebuffering, isTrue);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      // Late prebuffer arrives while paused -> stays paused and keeps bufferedNext.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferedNext, isTrue);
+      expect(fake.musicCrossfadeCount, 0);
+
+      // Tapping Play again resumes via musicResume() without starting a fresh segment.
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(fake.musicResumeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('quick UI pause then resume during late-prebuffer ignores stale paused(true) and starts B once', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // User taps Pause then Resume quickly before Android's paused(true) event arrives.
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.musicResumeCount, 1);
+
+      // In-order stale paused(bufferingPaused=true) arrives AFTER optimistic resume.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, isNot(MusicPlaybackState.paused));
+
+      // Next idle(false) settles resume ack; subsequent bufferedNext starts B exactly once.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      // Duplicate bufferedNext snapshot must not start B a second time.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+    });
+
+    test('fresh remote pause during optimistic buffering resume still pauses immediately', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Pause then quick Resume -> awaiting resume ack.
+      await ctrl.togglePlayPause();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Fresh remote pause overrides optimistic resume immediately.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 99,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.state, MusicPlaybackState.paused);
+    });
+
+    test('eventSeq resume floor ignores pre-pause heartbeat and queued paused(true) then starts B once', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          eventSeq: 8,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          eventSeq: 9,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Pause then quick Resume; native resume emits post-resume floor eventSeq = 12.
+      fake.musicResumeEventSeq = 12;
+      await ctrl.togglePlayPause();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Deliver [idle(false, heartbeat), paused(true), idle(false, resume), bufferedNext].
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferingPaused: false,
+          eventSeq: 10,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferingPaused: true,
+          eventSeq: 11,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, isNot(MusicPlaybackState.paused));
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferingPaused: false,
+          eventSeq: 12,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+          eventSeq: 13,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('stale paused(true, bufferedNext=true) after native already consumed B triggers no crossfade or segment C', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          eventSeq: 18,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          eventSeq: 19,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Pause while waiting; B finishes and Android already consumes B on resume (floor = 22).
+      fake.musicResumeEventSeq = 22;
+      await ctrl.togglePlayPause();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Stale paused(true, bufferedNext=true, eventSeq=21) arrives after native already consumed B.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: true,
+          eventSeq: 21,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Post-resume snapshot confirms native launched B (bufferedNext=false).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: seg1,
+          bufferedNext: false,
+          bufferingPaused: false,
+          eventSeq: 22,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, MusicPlaybackState.generating);
+    });
+
+    test('buffers ordinary status events while musicResume() is in flight and replays only >= resumeSeq', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+          eventSeq: 18,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          eventSeq: 19,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Pause first, then start a delayed musicResume() via Completer.
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+      final resumeGate = Completer<int?>();
+      fake.musicResumeGate = resumeGate;
+      final resumeFuture = ctrl.togglePlayPause();
+      await pumpEventQueue();
+      expect(fake.musicResumeCount, 1);
+
+      // While musicResume() is still in flight, send stale seq=20 idle(false, bufferedNext=true)
+      // and seq=21 paused(true). Neither may trigger crossfade, segment C, or re-pause!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+          eventSeq: 20,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferingPaused: true,
+          eventSeq: 21,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Now complete musicResume() with floor = 22. Queued seq=20 and seq=21 must both be dropped.
+      resumeGate.complete(22);
+      await resumeFuture;
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, isNot(MusicPlaybackState.paused));
+
+      // Deliver B's post-resume playing snapshot at seq=22 using the actual prebuffered segmentId.
+      final prebufSeg = fake.musicPrebufferCalls.first.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: prebufSeg,
+          bufferedNext: false,
+          bufferingPaused: false,
+          eventSeq: 22,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 0);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.segmentId, prebufSeg);
+    });
+
+    testWidgets('InfinityFmControls shows Pause icon and semantics while waitingForLatePrebuffer', (tester) async {
+      Widget buildControls(MusicPlaybackState state, bool waiting) =>
+          MaterialApp(
+            home: Scaffold(
+              body: InfinityFmControls(
+                palette: RadioPreset.defaultPresets.first.palette,
+                compact: false,
+                state: state,
+                waitingForLatePrebuffer: waiting,
+                isFavorited: false,
+                savingFavorite: false,
+                onTune: () {},
+                onSkip: () {},
+                onPlayPause: () {},
+                onFavorite: () {},
+                onLibrary: () {},
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.idle, true));
+      final waitingKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(waitingKey.icon, Icons.pause_rounded);
+      expect(
+        waitingKey.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioPauseTooltip,
+      );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.paused, true));
+      final pausedKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(pausedKey.icon, Icons.play_arrow_rounded);
+      expect(
+        pausedKey.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioPlayTooltip,
+      );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.idle, false));
+      final idleKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(idleKey.icon, Icons.play_arrow_rounded);
     });
 
     test('R3 P2-2: prebuffer error receipt allows at most one automatic retry per segment', () async {

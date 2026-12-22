@@ -527,6 +527,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int musicCrossfadeCount = 0;
   int musicPauseCount = 0;
   int musicResumeCount = 0;
+  int? musicResumeEventSeq;
   int musicStopCount = 0;
   int musicSaveFavoriteCount = 0;
   bool musicStartResult = true;
@@ -539,6 +540,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Completer<bool>? musicStartGate;
   Completer<bool>? musicPrebufferGate;
   Completer<({bool ok, String code})>? musicPlayFavoriteGate;
+  Completer<int?>? musicResumeGate;
   MusicPlaybackEvent? musicState;
   List<MusicFavorite> musicFavorites = [];
 
@@ -598,8 +600,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<void> musicResume() async {
+  Future<int?> musicResume() async {
     musicResumeCount++;
+    final gate = musicResumeGate;
+    if (gate != null) return gate.future;
+    return musicResumeEventSeq;
   }
 
   @override

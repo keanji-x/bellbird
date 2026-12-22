@@ -51,8 +51,13 @@ internal class MusicChannelHandler(
                 result.success(mapOf("ok" to true, "code" to "OK"))
             }
             "musicResume" -> {
-                musicPlayer.resume()
-                result.success(mapOf("ok" to true, "code" to "OK"))
+                val eventSeq = musicPlayer.resume()
+                val payload = buildMap<String, Any?> {
+                    put("ok", true)
+                    put("code", "OK")
+                    if (eventSeq != null) put("eventSeq", eventSeq)
+                }
+                result.success(payload)
             }
             "musicStop" -> {
                 musicPlayer.stop(emitIdle = true)

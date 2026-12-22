@@ -369,8 +369,12 @@ class BellbirdTtsService : TextToSpeechService() {
             return
         }
         val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
-        if (snapshot == null) {
-            callback.error()
+        if (snapshot == null || snapshot.isMusic) {
+            if (snapshot?.isMusic == true) {
+                callback.error(TextToSpeech.ERROR_SERVICE)
+            } else {
+                callback.error()
+            }
             return
         }
         if (generation.get() != myGen) {
@@ -378,8 +382,13 @@ class BellbirdTtsService : TextToSpeechService() {
             return
         }
 
-        val voiceId = resolveVoiceId(request)
-        val supportsStyleControl = EngineBridge.supportsStyleControl(applicationContext)
+        val voiceId = TtsMetadataResolver.resolveSynthesisVoiceName(
+            initializedVoices = snapshot.voices,
+            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+            requestedVoiceName = request.voiceName,
+            lang = request.language,
+        )
+        val supportsStyleControl = snapshot.supportsStyleControl
         val controlPrompt = if (supportsStyleControl) {
             VoicePreferences.resolveActiveControlPrompt(
                 applicationContext,
@@ -590,15 +599,6 @@ class BellbirdTtsService : TextToSpeechService() {
     override fun onDestroy() {
         onStop()
         super.onDestroy()
-    }
-
-    private fun resolveVoiceId(request: SynthesisRequest): String {
-        return TtsMetadataResolver.resolveSynthesisVoiceName(
-            initializedVoices = EngineBridge.listVoices(applicationContext),
-            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
-            requestedVoiceName = request.voiceName,
-            lang = request.language,
-        )
     }
 
     private fun acquireSynthesisWakeLock(): PowerManager.WakeLock? = try {

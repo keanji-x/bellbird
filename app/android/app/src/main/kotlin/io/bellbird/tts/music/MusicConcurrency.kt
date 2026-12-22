@@ -169,6 +169,97 @@ internal class PauseCrossfadeSignal {
     }
 }
 
+/** Returns `true` when pausing should enter `bufferingPaused` without setting `pauseSignal.paused`. */
+internal fun shouldEnterBufferingPaused(
+    state: String,
+    prebufferInFlight: Boolean,
+    hasBufferedNext: Boolean,
+): Boolean = state == "idle" && (prebufferInFlight || hasBufferedNext)
+
+internal enum class MusicResumeAction {
+    NONE,
+    LAUNCH_BUFFERED,
+    WAIT_FOR_PREBUFFER,
+    CLEAR_LAUNCHING_PAUSE,
+    RESUME_TRACK,
+}
+
+internal data class InitialTrackStartDecision(
+    val isCurrent: Boolean,
+    val shouldPlay: Boolean,
+    val nextState: String,
+)
+
+/** Atomically checks generation/track/pause, publishes state, and starts initial `track.play()`. */
+internal fun beginInitialTrackLocked(
+    isPlaybackCurrent: Boolean,
+    isSameTrack: Boolean,
+    isDestroyed: Boolean,
+    isPaused: Boolean,
+    currentState: String,
+    onPublish: (nextState: String) -> Unit,
+    onPlay: () -> Unit,
+): InitialTrackStartDecision {
+    if (!isPlaybackCurrent || isDestroyed) {
+        return InitialTrackStartDecision(isCurrent = false, shouldPlay = false, nextState = currentState)
+    }
+    val shouldPlay = canTransitionCrossfadeToPlaying(
+        isPlaybackCurrent = true,
+        isSameTrack = isSameTrack,
+        isDestroyed = false,
+        isPaused = isPaused,
+        currentState = currentState,
+    )
+    val nextState = if (shouldPlay) "playing" else "paused"
+    onPublish(nextState)
+    if (shouldPlay) {
+        onPlay()
+    }
+    return InitialTrackStartDecision(isCurrent = true, shouldPlay = shouldPlay, nextState = nextState)
+}
+
+/**
+ * Atomically handles track-reuse handoff (`startTrackInitially == false`):
+ * derives published state strictly from [isPaused] (`pauseSignal.paused`), never stale
+ * `currentState == "paused"`, and pauses the reused track if a pause raced in.
+ */
+internal fun reuseTrackHandoffLocked(
+    isPlaybackCurrent: Boolean,
+    isSameTrack: Boolean,
+    isDestroyed: Boolean,
+    isPaused: Boolean,
+    currentState: String,
+    onPublish: (nextState: String) -> Unit,
+    onPauseTrack: () -> Unit,
+): InitialTrackStartDecision {
+    if (!isPlaybackCurrent || isDestroyed || !isSameTrack) {
+        return InitialTrackStartDecision(isCurrent = false, shouldPlay = false, nextState = currentState)
+    }
+    val nextState = if (isPaused) "paused" else "playing"
+    onPublish(nextState)
+    if (isPaused) {
+        onPauseTrack()
+    }
+    return InitialTrackStartDecision(isCurrent = true, shouldPlay = !isPaused, nextState = nextState)
+}
+
+/** Resolves unified resume action under `stateLock`, including committed-but-unstarted launches. */
+internal fun resolveMusicResumeAction(
+    bufferingPaused: Boolean,
+    hasBufferedNext: Boolean,
+    prebufferInFlight: Boolean,
+    state: String,
+    launchingBufferedNext: Boolean,
+    pauseSignalPaused: Boolean,
+): MusicResumeAction = when {
+    bufferingPaused && hasBufferedNext -> MusicResumeAction.LAUNCH_BUFFERED
+    bufferingPaused && prebufferInFlight -> MusicResumeAction.WAIT_FOR_PREBUFFER
+    bufferingPaused -> MusicResumeAction.NONE
+    state == "paused" -> MusicResumeAction.RESUME_TRACK
+    launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
+    else -> MusicResumeAction.NONE
+}
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,

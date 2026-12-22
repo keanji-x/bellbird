@@ -592,6 +592,7 @@ class InfinityFmControls extends StatelessWidget {
     required this.palette,
     required this.compact,
     required this.state,
+    this.waitingForLatePrebuffer = false,
     required this.isFavorited,
     required this.savingFavorite,
     required this.onTune,
@@ -604,6 +605,7 @@ class InfinityFmControls extends StatelessWidget {
   final MorandiPalette palette;
   final bool compact;
   final MusicPlaybackState state;
+  final bool waitingForLatePrebuffer;
   final bool isFavorited;
   final bool savingFavorite;
   final VoidCallback onTune;
@@ -616,15 +618,19 @@ class InfinityFmControls extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final secondaryColor = palette.ink.withValues(alpha: 0.80);
+    final showPauseForLateWait =
+        state == MusicPlaybackState.idle && waitingForLatePrebuffer;
     final playIcon = switch (state) {
       MusicPlaybackState.playing => Icons.pause_rounded,
       MusicPlaybackState.generating => Icons.stop_rounded,
-      _ => Icons.play_arrow_rounded,
+      _ => showPauseForLateWait
+          ? Icons.pause_rounded
+          : Icons.play_arrow_rounded,
     };
     final playLabel = switch (state) {
       MusicPlaybackState.playing => s.radioPauseTooltip,
       MusicPlaybackState.generating => s.radioStopGeneratingTooltip,
-      _ => s.radioPlayTooltip,
+      _ => showPauseForLateWait ? s.radioPauseTooltip : s.radioPlayTooltip,
     };
 
     return Padding(

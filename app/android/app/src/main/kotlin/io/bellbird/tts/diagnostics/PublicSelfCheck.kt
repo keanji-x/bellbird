@@ -1,6 +1,7 @@
 package io.bellbird.tts.diagnostics
 
 import android.content.Context
+import android.util.Log
 import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.EngineSnapshot
 import io.bellbird.tts.engine.PlaybackAdmission
@@ -143,30 +144,57 @@ internal class PublicSelfCheck private constructor(
             }
         }
 
+        private const val TAG = "PublicSelfCheck"
+
+        internal fun <T> executeWithAdmission(
+            admission: PlaybackAdmission,
+            enabled: Boolean,
+            cancelled: () -> Boolean,
+            onTimeout: () -> Unit = {},
+            block: () -> T?,
+        ): T? = admission.withPermit(
+            enabled = enabled,
+            cancelled = cancelled,
+            onTimeout = onTimeout,
+            block = block,
+        )
+
         fun run(context: Context): PublicSelfCheck? {
             // Keep cold initialization out of the standardized synthesis timer.
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
             if (!ready) return null
-            val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 } ?: return null
-            val measurement = Diagnostics.streams.begin(Route.SELF_CHECK, snapshot.outputHz)
-            var handle = 0L
-            try {
-                measurement.outcome = Outcome.REJECTED
-                handle = EngineBridge.openSelfCheckStream(expectedGeneration = snapshot.generation)
-                if (handle == 0L) return null
-                measurement.outcome = Outcome.READ_FAILED
-                return read(handle, snapshot, measurement)
-            } finally {
+            val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 && !it.isMusic }
+                ?: return null
+            return executeWithAdmission(
+                admission = PlaybackAdmission.npu,
+                // Conservatively always acquire the NPU permit for TTS self-check even when
+                // isHtpActiveIfInitialized() is transiently false during slim poison/rebuild.
+                enabled = true,
+                cancelled = { Thread.currentThread().isInterrupted },
+                onTimeout = {
+                    Log.w(TAG, "Self-check timed out waiting for NPU permit")
+                },
+            ) {
+                val measurement = Diagnostics.streams.begin(Route.SELF_CHECK, snapshot.outputHz)
+                var handle = 0L
                 try {
-                    if (handle != 0L) {
-                        try {
-                            measurement.capture(handle)
-                        } finally {
-                            EngineBridge.nativeStreamFree(handle)
-                        }
-                    }
+                    measurement.outcome = Outcome.REJECTED
+                    handle = EngineBridge.openSelfCheckStream(expectedGeneration = snapshot.generation)
+                    if (handle == 0L) return@executeWithAdmission null
+                    measurement.outcome = Outcome.READ_FAILED
+                    read(handle, snapshot, measurement)
                 } finally {
-                    Diagnostics.selfCheck = measurement.finish(false)
+                    try {
+                        if (handle != 0L) {
+                            try {
+                                measurement.capture(handle)
+                            } finally {
+                                EngineBridge.nativeStreamFree(handle)
+                            }
+                        }
+                    } finally {
+                        Diagnostics.selfCheck = measurement.finish(false)
+                    }
                 }
             }
         }

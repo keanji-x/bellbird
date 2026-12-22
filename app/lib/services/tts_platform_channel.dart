@@ -465,7 +465,7 @@ abstract class VoicePlatformBridge {
   });
   Future<({bool ok, String code})> musicCrossfadeToNext();
   Future<void> musicPause();
-  Future<void> musicResume();
+  Future<int?> musicResume();
   Future<void> musicStop();
   Future<MusicPlaybackEvent?> musicGetState();
   Future<({bool ok, String code, MusicFavorite? favorite})>
@@ -1153,12 +1153,18 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<void> musicResume() async {
+  Future<int?> musicResume() async {
     try {
-      await _channel.invokeMethod<void>('musicResume');
+      final res = await _channel.invokeMethod<dynamic>('musicResume');
+      if (res is Map) {
+        final raw = res['eventSeq'];
+        if (raw is int) return raw;
+        if (raw is num) return raw.toInt();
+      }
     } on Exception {
       // Best-effort resume.
     }
+    return null;
   }
 
   @override

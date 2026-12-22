@@ -8,7 +8,11 @@ import io.bellbird.tts.speech.WarmedVoiceTracker
 import io.bellbird.tts.speech.isLocalQttsTargetActive
 import io.bellbird.tts.speech.resolveVoiceId
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoiceCatalogTest {
@@ -483,5 +487,125 @@ class VoiceCatalogTest {
         assertEquals(false to false, downloadOutcomeB)
         assertEquals("C", preferred)
         assertEquals("C", active)
+    }
+
+    @Test
+    fun engineSnapshotModalityStatusMapSymmetryAndAidlMusicGuard() {
+        val ttsSnap = EngineSnapshot(
+            generation = 7L,
+            outputHz = 48_000,
+            modelName = "voxcpm2.qtts",
+            modelSourceKey = "bbpack:vox:7",
+            localFileStamp = "",
+            htpActive = true,
+            supportsBatch4 = true,
+            supportsStyleControl = true,
+            supportsVoiceCloning = true,
+            voices = listOf(builtin),
+            voiceRevision = 2L,
+            modality = EngineBridge.MODALITY_TTS,
+        )
+        assertFalse(ttsSnap.isMusic)
+        assertEquals("tts", ttsSnap.modalityString)
+        val ttsMap = buildEngineStatusMap(ready = true, snap = ttsSnap, error = null)
+        assertEquals(true, ttsMap["ready"])
+        assertEquals("tts", ttsMap["modality"])
+        assertEquals(true, ttsMap["htpActive"])
+        assertEquals(true, ttsMap["supportsBatch4"])
+        assertEquals(true, ttsMap["supportsStyleControl"])
+        assertEquals(true, ttsMap["supportsVoiceCloning"])
+        val ttsReadiness = evaluateAidlTtsReadiness(initialized = true, snap = ttsSnap, initError = null)
+        assertTrue(ttsReadiness.ready)
+        assertFalse(ttsReadiness.isMusic)
+        assertNull(ttsReadiness.error)
+
+        val musicSnap = ttsSnap.copy(
+            generation = 8L,
+            modelName = "ace-flash.qtts",
+            modality = EngineBridge.MODALITY_MUSIC,
+        )
+        assertTrue(musicSnap.isMusic)
+        assertEquals("music", musicSnap.modalityString)
+        val musicMap = buildEngineStatusMap(ready = true, snap = musicSnap, error = null)
+        assertEquals(true, musicMap["ready"])
+        assertEquals("music", musicMap["modality"])
+        assertEquals(true, musicMap["htpActive"])
+        assertEquals(false, musicMap["supportsBatch4"])
+        assertEquals(false, musicMap["supportsStyleControl"])
+        assertEquals(false, musicMap["supportsVoiceCloning"])
+        val musicReadiness = evaluateAidlTtsReadiness(initialized = true, snap = musicSnap, initError = null)
+        assertFalse(musicReadiness.ready)
+        assertTrue(musicReadiness.isMusic)
+        assertNotNull(musicReadiness.error)
+
+        // Both cold/unready and ready maps carry the exact same key set (including supportsBatch4).
+        val coldMap = buildEngineStatusMap(ready = false, snap = null, error = "missing")
+        assertEquals("unknown", coldMap["modality"])
+        assertEquals(false, coldMap["ready"])
+        assertEquals(false, coldMap["supportsBatch4"])
+        assertEquals(ttsMap.keys, musicMap.keys)
+        assertEquals(ttsMap.keys, coldMap.keys)
+
+        // readStatusSnapshot never leaks an error alongside ready=true, and returns unknown when cold.
+        val lock = Any()
+        val mixed = readStatusSnapshot(
+            lock = lock,
+            readInitialized = { true },
+            readSnapshot = { ttsSnap },
+            readError = { "stale-reload-error" },
+        )
+        assertEquals(true, mixed["ready"])
+        assertEquals("tts", mixed["modality"])
+        assertNull(mixed["error"])
+        val failed = readStatusSnapshot(
+            lock = lock,
+            readInitialized = { false },
+            readSnapshot = { ttsSnap },
+            readError = { "reload-failed" },
+        )
+        assertEquals(false, failed["ready"])
+        assertEquals("unknown", failed["modality"])
+        assertEquals("reload-failed", failed["error"])
+    }
+
+    @Test
+    fun selectWaveDispatchPlanDowngradesPoisonedB4AndRejectsReloadedGeneration() {
+        val b4Snap = EngineSnapshot(
+            generation = 4L,
+            outputHz = 48_000,
+            modelName = "vox.qtts",
+            modelSourceKey = "bbpack:vox:4",
+            localFileStamp = "",
+            htpActive = true,
+            supportsBatch4 = true,
+            modality = EngineBridge.MODALITY_TTS,
+        )
+        assertEquals(
+            WaveDispatchPlan.Batch(0..3),
+            selectWaveDispatchPlan(b4Snap, expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.Single,
+            selectWaveDispatchPlan(b4Snap, expectedGeneration = 4L) { IntRange.EMPTY },
+        )
+        // Same-generation B4 poison/fallback -> downgrade cleanly to single-sentence wave.
+        val poisonedSnap = b4Snap.copy(supportsBatch4 = false, htpActive = false)
+        assertEquals(
+            WaveDispatchPlan.Single,
+            selectWaveDispatchPlan(poisonedSnap, expectedGeneration = 4L) { 0..3 },
+        )
+        // Generation changed, null, or switched to music -> reject wave.
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(null, expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(b4Snap.copy(generation = 5L), expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(b4Snap.copy(modality = EngineBridge.MODALITY_MUSIC), expectedGeneration = 4L) { 0..3 },
+        )
     }
 }

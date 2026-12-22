@@ -63,7 +63,11 @@ internal data class InstalledBbpack(
     val incompatibleReason: String? = null,
     val totalSizeBytes: Long = 0L,
     val signedAccelFiles: Map<String, String> = emptyMap(),
+    val signaturePresent: Boolean = false,
 ) {
+    val isSignatureRejected: Boolean
+        get() = (manifest.hasAccel || signaturePresent) && !signatureVerified
+
     val sourceKey: String
         get() = "bbpack:${manifest.packId}:${manifestSha256.take(12)}"
 
@@ -1057,6 +1061,11 @@ internal object BbpackInstaller {
         if (modelFp != manifest.modelFp) return null
 
         val sigFile = File(packDir, SIGNATURE_NAME)
+        val sigPresent = try {
+            Files.exists(sigFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            false
+        }
         val sigVerified = if (!hasSymlinkInRelativeChain(packDir, SIGNATURE_NAME) && sigFile.isFile) {
             val sigBytes = try {
                 sigFile.inputStream().use { readBoundedBytes(it, MAX_SIGNATURE_BYTES) }
@@ -1130,6 +1139,7 @@ internal object BbpackInstaller {
             incompatibleReason = incompatibleReason,
             totalSizeBytes = computeDirSizeBytes(packDir),
             signedAccelFiles = if (allowsSourceAccel) signedAccelMap else emptyMap(),
+            signaturePresent = sigPresent,
         )
     }
 

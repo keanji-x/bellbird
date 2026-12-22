@@ -4,6 +4,7 @@ import io.bellbird.tts.engine.PlaybackAdmission
 import io.bellbird.tts.music.BufferedMusicSegment
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicReadResult
+import io.bellbird.tts.music.MusicResumeAction
 import io.bellbird.tts.music.MusicStreamLoopResult
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.NpuReleaseSignal
@@ -12,11 +13,17 @@ import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.abortPlaybackFailureState
+import io.bellbird.tts.music.beginInitialTrackLocked
+import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
+import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
+import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.retireForegroundProducerIfCurrent
 import io.bellbird.tts.music.runAfterPrebufferHandoff
 import io.bellbird.tts.music.runMusicStreamLoop
+import io.bellbird.tts.music.shouldEnterBufferingPaused
+import io.bellbird.tts.music.startCrossfadeTrackIfAllowed
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -805,5 +812,396 @@ class MusicStreamingEngineTest {
         )
         assertEquals(StreamingExitAction.ExitSilent, staleExit)
         assertFalse("stale playGenA must NOT mark playLoopExiting for playGenB", markedForB)
+    }
+
+    @Test
+    fun shouldEnterBufferingPausedMatchesLatePrebufferStatesOnly() {
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = false))
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = true))
+        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = false))
+        assertFalse(shouldEnterBufferingPaused("playing", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("paused", prebufferInFlight = true, hasBufferedNext = true))
+        assertFalse(shouldEnterBufferingPaused("generating", prebufferInFlight = true, hasBufferedNext = false))
+        assertFalse(shouldEnterBufferingPaused("error", prebufferInFlight = false, hasBufferedNext = true))
+    }
+
+    @Test
+    fun initialTrackPlayGuardBlocksConcurrentPauseStopAndDestroy() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val pauseSignal = PauseCrossfadeSignal()
+        val playGen = guard.nextPlayback()
+        var trackPlays = 0
+
+        // Unpaused & current starting from "idle" (favorite) or "generating" (streaming) -> plays.
+        for (initialState in listOf("idle", "generating")) {
+            assertTrue(
+                startCrossfadeTrackIfAllowed(
+                    lock = lock,
+                    canStart = {
+                        canTransitionCrossfadeToPlaying(
+                            isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                            isSameTrack = true,
+                            isDestroyed = false,
+                            isPaused = pauseSignal.paused,
+                            currentState = initialState,
+                        )
+                    },
+                    onStart = { trackPlays++ },
+                ),
+            )
+        }
+        assertEquals(2, trackPlays)
+
+        // Concurrent pause() before initial track.play() -> must NOT start audio.
+        pauseSignal.pause()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = "generating",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
+
+        // Concurrent stop() invalidating playGen -> must NOT start audio.
+        pauseSignal.reset()
+        guard.invalidateAll()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
+
+        // Destroyed or replaced track -> must NOT start audio.
+        val playGen2 = guard.nextPlayback()
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen2),
+                        isSameTrack = true,
+                        isDestroyed = true,
+                        isPaused = false,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertFalse(
+            startCrossfadeTrackIfAllowed(
+                lock = lock,
+                canStart = {
+                    canTransitionCrossfadeToPlaying(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(playGen2),
+                        isSameTrack = false,
+                        isDestroyed = false,
+                        isPaused = false,
+                        currentState = "idle",
+                    )
+                },
+                onStart = { trackPlays++ },
+            ),
+        )
+        assertEquals(2, trackPlays)
+    }
+
+    @Test
+    fun resumeDuringCommittedLaunchingWindowClearsPauseWithoutWakingOldTrack() {
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = true,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.NONE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.LAUNCH_BUFFERED,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = true,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.WAIT_FOR_PREBUFFER,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = false,
+                prebufferInFlight = true,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.RESUME_TRACK,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "paused",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+            ),
+        )
+
+        // Simulate blocking playback executor between crossfadeToNext() commit and playLoopBody start.
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val pauseSignal = PauseCrossfadeSignal()
+        val playExecutor = Executors.newSingleThreadExecutor { Thread(it, "TestBlockedPlay") }
+        try {
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            val loopStarted = CountDownLatch(1)
+            val loopFinished = CountDownLatch(1)
+            val oldTrackPlays = AtomicInteger(0)
+            val newTrackPlays = AtomicInteger(0)
+            var state = "idle"
+            var launchingBufferedNext = false
+            var finalState = ""
+
+            playExecutor.execute {
+                blockerStarted.countDown()
+                releaseBlocker.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerStarted.await(2, TimeUnit.SECONDS))
+
+            // 1. crossfadeToNext() dequeued B and queued playLoop(B) behind blocked executor.
+            val launchGen = synchronized(lock) {
+                launchingBufferedNext = true
+                guard.nextPlayback()
+            }
+            playExecutor.execute {
+                loopStarted.countDown()
+                synchronized(lock) {
+                    beginInitialTrackLocked(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(launchGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                        onPublish = { nextState ->
+                            launchingBufferedNext = false
+                            state = nextState
+                            finalState = nextState
+                        },
+                        onPlay = {
+                            newTrackPlays.incrementAndGet()
+                        },
+                    )
+                }
+                loopFinished.countDown()
+            }
+
+            // 2. Quick pause() before playLoop(B) starts sets pauseSignal.paused while state == "idle".
+            synchronized(lock) {
+                pauseSignal.pause()
+            }
+            // 3. Quick resume() clears pauseSignal via CLEAR_LAUNCHING_PAUSE without calling oldTrack.play().
+            synchronized(lock) {
+                val action = resolveMusicResumeAction(
+                    bufferingPaused = false,
+                    hasBufferedNext = false,
+                    prebufferInFlight = false,
+                    state = state,
+                    launchingBufferedNext = launchingBufferedNext,
+                    pauseSignalPaused = pauseSignal.paused,
+                )
+                assertEquals(MusicResumeAction.CLEAR_LAUNCHING_PAUSE, action)
+                pauseSignal.resume()
+            }
+
+            // 4. Release blocking executor -> B must start PLAYING exactly once, never paused, with old track untouched.
+            releaseBlocker.countDown()
+            assertTrue(loopStarted.await(2, TimeUnit.SECONDS))
+            assertTrue(loopFinished.await(2, TimeUnit.SECONDS))
+            assertEquals("playing", finalState)
+            assertEquals(0, oldTrackPlays.get())
+            assertEquals(1, newTrackPlays.get())
+
+            // Verify beginInitialTrackLocked never publishes "playing" without starting the track,
+            // and never calls play() when paused/stale/destroyed.
+            var publishedState = ""
+            var startedCount = 0
+            val pausedDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = true,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = true,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertTrue(pausedDecision.isCurrent)
+            assertFalse(pausedDecision.shouldPlay)
+            assertEquals("paused", publishedState)
+            assertEquals(0, startedCount)
+
+            val staleDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = false,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = false,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertFalse(staleDecision.isCurrent)
+            assertEquals("paused", publishedState)
+            assertEquals(0, startedCount)
+
+            val playingDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = true,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = false,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertTrue(playingDecision.isCurrent)
+            assertTrue(playingDecision.shouldPlay)
+            assertEquals("playing", publishedState)
+            assertEquals(1, startedCount)
+        } finally {
+            playExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun reuseTrackHandoffDerivesStateFromPauseSignalAndPausesIfRaced() {
+        val lock = Any()
+        val pauseSignal = PauseCrossfadeSignal()
+        val guard = MusicGenerationGuard()
+        val playGen = guard.nextPlayback()
+        var state = "paused" // Stale state from paused segment A.
+        var launchingBufferedNext = true
+        var trackPauses = 0
+        var trackPlaying = false
+
+        // 1. Skip to buffered B while A was paused: crossfadeToNext() cleared pauseSignal and resumed track.
+        pauseSignal.requestCrossfadeAndWake()
+        trackPlaying = true
+        val resumedDecision = synchronized(lock) {
+            reuseTrackHandoffLocked(
+                isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = pauseSignal.paused,
+                currentState = state,
+                onPublish = { nextState ->
+                    launchingBufferedNext = false
+                    state = nextState
+                },
+                onPauseTrack = {
+                    trackPauses++
+                    trackPlaying = false
+                },
+            )
+        }
+        assertTrue(resumedDecision.isCurrent)
+        assertTrue(resumedDecision.shouldPlay)
+        assertEquals("playing", state)
+        assertFalse(launchingBufferedNext)
+        assertTrue("reused track must remain playing", trackPlaying)
+        assertEquals(0, trackPauses)
+
+        // 2. Pausing again during handoff publishes "paused" AND pauses the reused track.
+        pauseSignal.pause()
+        val repausedDecision = synchronized(lock) {
+            reuseTrackHandoffLocked(
+                isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = pauseSignal.paused,
+                currentState = state,
+                onPublish = { nextState -> state = nextState },
+                onPauseTrack = {
+                    trackPauses++
+                    trackPlaying = false
+                },
+            )
+        }
+        assertTrue(repausedDecision.isCurrent)
+        assertFalse(repausedDecision.shouldPlay)
+        assertEquals("paused", state)
+        assertFalse("reused track must be paused when pauseSignal is paused", trackPlaying)
+        assertEquals(1, trackPauses)
+
+        // 3. Stale generation, replaced track, or destroyed player performs no publish or pause.
+        val stale = reuseTrackHandoffLocked(
+            isPlaybackCurrent = false,
+            isSameTrack = true,
+            isDestroyed = false,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        val wrongTrack = reuseTrackHandoffLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = false,
+            isDestroyed = false,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        val destroyed = reuseTrackHandoffLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = true,
+            isDestroyed = true,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        assertFalse(stale.isCurrent)
+        assertFalse(wrongTrack.isCurrent)
+        assertFalse(destroyed.isCurrent)
+        assertEquals("paused", state)
+        assertEquals(1, trackPauses)
     }
 }
