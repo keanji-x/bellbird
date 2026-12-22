@@ -13,6 +13,7 @@ import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.abortPlaybackFailureState
+import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
 import io.bellbird.tts.music.resolveMusicResumeAction
@@ -1014,14 +1015,21 @@ class MusicStreamingEngineTest {
             playExecutor.execute {
                 loopStarted.countDown()
                 synchronized(lock) {
-                    if (guard.isPlaybackCurrent(launchGen)) {
-                        launchingBufferedNext = false
-                        state = if (pauseSignal.paused) "paused" else "playing"
-                        if (!pauseSignal.paused) {
+                    beginInitialTrackLocked(
+                        isPlaybackCurrent = guard.isPlaybackCurrent(launchGen),
+                        isSameTrack = true,
+                        isDestroyed = false,
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                        onPublish = { nextState ->
+                            launchingBufferedNext = false
+                            state = nextState
+                            finalState = nextState
+                        },
+                        onPlay = {
                             newTrackPlays.incrementAndGet()
-                        }
-                        finalState = state
-                    }
+                        },
+                    )
                 }
                 loopFinished.countDown()
             }
@@ -1044,13 +1052,58 @@ class MusicStreamingEngineTest {
                 pauseSignal.resume()
             }
 
-            // 4. Release blocking executor -> B must start PLAYING, never paused, with old track untouched.
+            // 4. Release blocking executor -> B must start PLAYING exactly once, never paused, with old track untouched.
             releaseBlocker.countDown()
             assertTrue(loopStarted.await(2, TimeUnit.SECONDS))
             assertTrue(loopFinished.await(2, TimeUnit.SECONDS))
             assertEquals("playing", finalState)
             assertEquals(0, oldTrackPlays.get())
             assertEquals(1, newTrackPlays.get())
+
+            // Verify beginInitialTrackLocked never publishes "playing" without starting the track,
+            // and never calls play() when paused/stale/destroyed.
+            var publishedState = ""
+            var startedCount = 0
+            val pausedDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = true,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = true,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertTrue(pausedDecision.isCurrent)
+            assertFalse(pausedDecision.shouldPlay)
+            assertEquals("paused", publishedState)
+            assertEquals(0, startedCount)
+
+            val staleDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = false,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = false,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertFalse(staleDecision.isCurrent)
+            assertEquals("paused", publishedState)
+            assertEquals(0, startedCount)
+
+            val playingDecision = beginInitialTrackLocked(
+                isPlaybackCurrent = true,
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = false,
+                currentState = "idle",
+                onPublish = { publishedState = it },
+                onPlay = { startedCount++ },
+            )
+            assertTrue(playingDecision.isCurrent)
+            assertTrue(playingDecision.shouldPlay)
+            assertEquals("playing", publishedState)
+            assertEquals(1, startedCount)
         } finally {
             playExecutor.shutdownNow()
         }

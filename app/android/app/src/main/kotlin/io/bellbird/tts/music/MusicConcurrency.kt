@@ -184,6 +184,40 @@ internal enum class MusicResumeAction {
     RESUME_TRACK,
 }
 
+internal data class InitialTrackStartDecision(
+    val isCurrent: Boolean,
+    val shouldPlay: Boolean,
+    val nextState: String,
+)
+
+/** Atomically checks generation/track/pause, publishes state, and starts initial `track.play()`. */
+internal fun beginInitialTrackLocked(
+    isPlaybackCurrent: Boolean,
+    isSameTrack: Boolean,
+    isDestroyed: Boolean,
+    isPaused: Boolean,
+    currentState: String,
+    onPublish: (nextState: String) -> Unit,
+    onPlay: () -> Unit,
+): InitialTrackStartDecision {
+    if (!isPlaybackCurrent || isDestroyed) {
+        return InitialTrackStartDecision(isCurrent = false, shouldPlay = false, nextState = currentState)
+    }
+    val shouldPlay = canTransitionCrossfadeToPlaying(
+        isPlaybackCurrent = true,
+        isSameTrack = isSameTrack,
+        isDestroyed = false,
+        isPaused = isPaused,
+        currentState = currentState,
+    )
+    val nextState = if (shouldPlay) "playing" else "paused"
+    onPublish(nextState)
+    if (shouldPlay) {
+        onPlay()
+    }
+    return InitialTrackStartDecision(isCurrent = true, shouldPlay = shouldPlay, nextState = nextState)
+}
+
 /** Resolves unified resume action under `stateLock`, including committed-but-unstarted launches. */
 internal fun resolveMusicResumeAction(
     bufferingPaused: Boolean,

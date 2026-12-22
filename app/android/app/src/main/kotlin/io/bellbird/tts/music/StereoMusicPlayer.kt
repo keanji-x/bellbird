@@ -237,25 +237,25 @@ internal class StereoMusicPlayer(
         expectedPrebufferGen: Long? = null,
         forceServiceSync: Boolean = false,
         onlyIfGenerating: Boolean = false,
-    ) {
+    ): Long? {
         // R2 P1-1 / R3 P2-2 / R3 P1-2: Verify playback/prebuffer generations, build snapshots,
         // allocate state-only monotonic eventSeq, and enqueue mainHandler.post strictly inside
         // stateLock so state snapshots never overtake each other in the main Looper.
         // One-shot commands (remoteAction, prebufferCancelled) carry no state eventSeq and are
         // never dropped by late-arriving regular state snapshots.
         val isOneShot = remoteAction != null || prebufferCancelled
-        synchronized(stateLock) {
-            if (destroyed.get()) return
+        return synchronized(stateLock) {
+            if (destroyed.get()) return@synchronized null
             if (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
-                return
+                return@synchronized null
             }
             if (expectedPrebufferGen != null &&
                 (expectedPlaybackGen == null || !genGuard.isPrebufferCurrent(expectedPlaybackGen, expectedPrebufferGen))
             ) {
-                return
+                return@synchronized null
             }
             if (onlyIfGenerating && state != "generating") {
-                return
+                return@synchronized null
             }
             val currentGen = genGuard.currentPlayback()
             val stateSeq: Long? = if (isOneShot) null else ++snapshotSeq
@@ -343,6 +343,7 @@ internal class StereoMusicPlayer(
                     emitEvent(snapshot)
                 }
             }
+            stateSeq
         }
     }
 
@@ -351,8 +352,8 @@ internal class StereoMusicPlayer(
     }
 
     // R4 P1-1: Single unified resume path shared by Android remote MediaSession and Flutter UI.
-    private fun resumeUnified(remoteAction: String?, emitEvent: Boolean) {
-        if (destroyed.get()) return
+    private fun resumeUnified(remoteAction: String?, emitEvent: Boolean): Long? {
+        if (destroyed.get()) return null
         var launchBuffered = false
         var remoteHandled = false
         var changedToWait = false
@@ -397,7 +398,7 @@ internal class StereoMusicPlayer(
                     } else if (state == "idle" || state == "error") {
                         remoteHandled = false
                     } else if (remoteAction != null) {
-                        return
+                        return null
                     }
                 }
             }
@@ -405,12 +406,14 @@ internal class StereoMusicPlayer(
         if (launchBuffered) {
             crossfadeToNext()
         }
-        if (emitEvent) {
+        return if (emitEvent) {
             pushState(
                 remoteAction = remoteAction,
                 remoteHandled = remoteHandled,
                 forceServiceSync = (remoteAction != null || launchBuffered || changedToWait),
             )
+        } else {
+            synchronized(stateLock) { snapshotSeq }
         }
     }
 
@@ -874,9 +877,8 @@ internal class StereoMusicPlayer(
         pauseUnified(remoteAction = null, emitEvent = emitEvent)
     }
 
-    fun resume(emitEvent: Boolean = true) {
+    fun resume(emitEvent: Boolean = true): Long? =
         resumeUnified(remoteAction = null, emitEvent = emitEvent)
-    }
 
     fun stop(emitIdle: Boolean = true) {
         synchronized(stateLock) {
@@ -1458,28 +1460,25 @@ internal class StereoMusicPlayer(
         var lastEmitMs = 0L
         try {
             val stillCurrent = synchronized(stateLock) {
-                if (!genGuard.isPlaybackCurrent(myPlayGen) || destroyed.get()) {
-                    false
-                } else {
-                    launchingBufferedNext = false
-                    activeSegmentId = streaming.segmentId
-                    activePresetId = streaming.presetId
-                    activeSeed = streaming.seed
-                    durationMs = streaming.exactDurationMs
-                    val shouldPlay = canTransitionCrossfadeToPlaying(
-                        isPlaybackCurrent = true,
-                        isSameTrack = currentTrack === track,
-                        isDestroyed = false,
-                        isPaused = pauseSignal.paused,
-                        currentState = state,
-                    )
-                    state = if (shouldPlay) "playing" else "paused"
-                    stage = "done"
-                    if (shouldPlay) {
+                beginInitialTrackLocked(
+                    isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
+                    isSameTrack = currentTrack === track,
+                    isDestroyed = destroyed.get(),
+                    isPaused = pauseSignal.paused,
+                    currentState = state,
+                    onPublish = { nextState ->
+                        launchingBufferedNext = false
+                        activeSegmentId = streaming.segmentId
+                        activePresetId = streaming.presetId
+                        activeSeed = streaming.seed
+                        durationMs = streaming.exactDurationMs
+                        state = nextState
+                        stage = "done"
+                    },
+                    onPlay = {
                         runCatching { track.play() }
-                    }
-                    true
-                }
+                    },
+                ).isCurrent
             }
             if (stillCurrent) {
                 pushState(expectedPlaybackGen = myPlayGen)
@@ -1683,22 +1682,14 @@ internal class StereoMusicPlayer(
             return
         }
         try {
-            startCrossfadeTrackIfAllowed(
-                lock = stateLock,
-                canStart = {
-                    canTransitionCrossfadeToPlaying(
-                        isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
-                        isSameTrack = currentTrack === track,
-                        isDestroyed = destroyed.get(),
-                        isPaused = pauseSignal.paused,
-                        currentState = state,
-                    )
-                },
-                onStart = {
-                    runCatching { track.play() }
-                },
+            playLoopBody(
+                track = track,
+                initial = initial,
+                initialOffset = 0,
+                myPlayGen = myPlayGen,
+                isPrebufferedRadio = isPrebufferedRadio,
+                startTrackInitially = true,
             )
-            playLoopBody(track, initial, 0, myPlayGen, isPrebufferedRadio = isPrebufferedRadio)
         } finally {
             synchronized(stateLock) {
                 if (currentTrack === track) {
@@ -1719,27 +1710,41 @@ internal class StereoMusicPlayer(
         initialOffset: Int,
         myPlayGen: Long,
         isPrebufferedRadio: Boolean = true,
+        startTrackInitially: Boolean = false,
     ) {
         val stepBytes = StereoCrossfadeMixer.SAMPLE_RATE / 50 * StereoCrossfadeMixer.FRAME_BYTES
         var writeFailed = false
         var current: BufferedMusicSegment? = initial
         var offset = initialOffset
         var currentIsPrebuffered = isPrebufferedRadio
+        var needInitialPlay = startTrackInitially
         while (current != null && genGuard.isPlaybackCurrent(myPlayGen) && !writeFailed) {
+            val activeSeg = current
+            val shouldStartTrack = needInitialPlay
+            needInitialPlay = false
             val stillCurrent = synchronized(stateLock) {
-                if (!genGuard.isPlaybackCurrent(myPlayGen)) {
-                    false
-                } else {
-                    launchingBufferedNext = false
-                    npuReleased = currentIsPrebuffered
-                    activeSegmentId = current.segmentId
-                    activePresetId = current.presetId
-                    activeSeed = current.seed
-                    durationMs = current.durationMs
-                    state = if (pauseSignal.paused) "paused" else "playing"
-                    stage = "done"
-                    true
-                }
+                beginInitialTrackLocked(
+                    isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
+                    isSameTrack = currentTrack === track,
+                    isDestroyed = destroyed.get(),
+                    isPaused = pauseSignal.paused,
+                    currentState = state,
+                    onPublish = { nextState ->
+                        launchingBufferedNext = false
+                        npuReleased = currentIsPrebuffered
+                        activeSegmentId = activeSeg.segmentId
+                        activePresetId = activeSeg.presetId
+                        activeSeed = activeSeg.seed
+                        durationMs = activeSeg.durationMs
+                        state = nextState
+                        stage = "done"
+                    },
+                    onPlay = {
+                        if (shouldStartTrack) {
+                            runCatching { track.play() }
+                        }
+                    },
+                ).isCurrent
             }
             if (!stillCurrent) break
             pushState(expectedPlaybackGen = myPlayGen)
