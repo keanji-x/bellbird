@@ -58,6 +58,10 @@ class BbpackZipReaderTest {
         val lfhMethod: Int = method,
         val lfhNameBytes: ByteArray = nameBytes,
         val lfhExtraBytes: ByteArray = ByteArray(0),
+        val lfhCrcOverride: Long? = null,
+        val lfhCompSizeOverride: Long? = null,
+        val lfhUncompSizeOverride: Long? = null,
+        val dataDescriptorBytes: ByteArray? = null,
         val cenExternalAttr: Int = (0x81A4 shl 16), // regular file 0644
         val cenDiskStart16: Int = 0,
         val cenCrcOverride: Long? = null,
@@ -136,6 +140,9 @@ class BbpackZipReaderTest {
                 val compSize = spec.cenCompressedSizeOverride ?: compressed.size.toLong()
                 val uncompSize = spec.cenUncompressedSizeOverride ?: spec.uncompressed.size.toLong()
 
+                val lfhCrc = spec.lfhCrcOverride ?: if ((spec.lfhFlags and 0x0008) != 0) 0L else crc
+                val lfhComp = spec.lfhCompSizeOverride ?: if ((spec.lfhFlags and 0x0008) != 0) 0L else compSize
+                val lfhUncomp = spec.lfhUncompSizeOverride ?: if ((spec.lfhFlags and 0x0008) != 0) 0L else uncompSize
                 val lfh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN)
                     .putInt(0x04034b50)
                     .putShort(45)
@@ -143,9 +150,9 @@ class BbpackZipReaderTest {
                     .putShort(spec.lfhMethod.toShort())
                     .putShort(0)
                     .putShort(0)
-                    .putInt((crc and 0xFFFFFFFFL).toInt())
-                    .putInt((if (compSize >= UINT32_MAX) UINT32_MAX else compSize).toInt())
-                    .putInt((if (uncompSize >= UINT32_MAX) UINT32_MAX else uncompSize).toInt())
+                    .putInt((lfhCrc and 0xFFFFFFFFL).toInt())
+                    .putInt((if (lfhComp >= UINT32_MAX) UINT32_MAX else lfhComp).toInt())
+                    .putInt((if (lfhUncomp >= UINT32_MAX) UINT32_MAX else lfhUncomp).toInt())
                     .putShort(spec.lfhNameBytes.size.toShort())
                     .putShort(spec.lfhExtraBytes.size.toShort())
                     .array()
@@ -154,6 +161,9 @@ class BbpackZipReaderTest {
                 raf.write(spec.lfhNameBytes)
                 raf.write(spec.lfhExtraBytes)
                 raf.write(compressed)
+                if (spec.dataDescriptorBytes != null) {
+                    raf.write(spec.dataDescriptorBytes)
+                }
                 val end = raf.filePointer
                 if (end > maxEnd) maxEnd = end
                 written.add(WrittenEntry(spec, spec.offset, crc, compSize, uncompSize))
@@ -582,8 +592,8 @@ class BbpackZipReaderTest {
             listOf(RawEntrySpec("a.txt", uncompressed = sample, method = 0, offset = 0L)),
             cdOffsetOverride = 32L,
         )
-        BbpackZipReader.open(overlap).use { reader ->
-            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.txt") }
+        assertZipCode("INVALID_ARCHIVE") {
+            BbpackZipReader.open(overlap).use { reader -> readAllBytes(reader, "a.txt") }
         }
 
         // Symlink Unix mode preserves SYMLINK_REJECTED priority
@@ -759,5 +769,323 @@ class BbpackZipReaderTest {
             },
         )
         assertTrue(logged.isEmpty())
+    }
+
+    @Test
+    fun rejectsOverlappingEntryRangesAndTrailingDeflateBytes() {
+        val payloadA = ByteArray(100) { 'A'.code.toByte() }
+        val payloadB = "second-entry".toByteArray(StandardCharsets.UTF_8)
+
+        // (a) Entry A [0, 30+5+100=135) overlaps Entry B starting at 100.
+        val overlappingEntries = buildSparseArchive(
+            tempFolder.newFile("overlap_entries.zip"),
+            listOf(
+                RawEntrySpec("a.bin", uncompressed = payloadA, method = BbpackZipReader.METHOD_STORED, offset = 0L),
+                RawEntrySpec("b.bin", uncompressed = payloadB, method = BbpackZipReader.METHOD_STORED, offset = 100L),
+            ),
+            cdOffsetOverride = 500L,
+        )
+        assertZipCode("INVALID_ARCHIVE") {
+            BbpackZipReader.open(overlappingEntries).use { it.entries }
+        }
+
+        // Duplicate identical localHeaderOffset rejected immediately.
+        val sameOffset = buildSparseArchive(
+            tempFolder.newFile("same_offset.zip"),
+            listOf(
+                RawEntrySpec("a.bin", uncompressed = payloadB, method = BbpackZipReader.METHOD_STORED, offset = 0L),
+                RawEntrySpec("b.bin", uncompressed = payloadB, method = BbpackZipReader.METHOD_STORED, offset = 0L),
+            ),
+            cdOffsetOverride = 500L,
+        )
+        assertZipCode("INVALID_ARCHIVE") {
+            BbpackZipReader.open(sameOffset).use { it.entries }
+        }
+
+        // (b) DEFLATED stream with buffered trailing bytes after zlib end (fits in 8192B buffer).
+        val smallPlain = "hello deflate trailing check".toByteArray(StandardCharsets.UTF_8)
+        val smallWithTrailing = deflateRaw(smallPlain) + byteArrayOf(0x00, 0x11, 0x22, 0x33)
+        val bufferedTrailingZip = buildSparseArchive(
+            tempFolder.newFile("deflate_trailing_buffered.zip"),
+            listOf(
+                RawEntrySpec(
+                    "t.bin",
+                    uncompressed = smallPlain,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    compressedPayloadOverride = smallWithTrailing,
+                    cenCompressedSizeOverride = smallWithTrailing.size.toLong(),
+                ),
+            ),
+        )
+        BbpackZipReader.open(bufferedTrailingZip).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "t.bin") }
+        }
+
+        // (c) DEFLATED stream with unread suffix bytes beyond the 8192B inflater input buffer.
+        val largeRandom = ByteArray(20_000)
+        java.util.Random(42L).nextBytes(largeRandom)
+        val largeDeflated = deflateRaw(largeRandom)
+        assertTrue("Expected compressed stream > 8192B, got ${largeDeflated.size}", largeDeflated.size > 8192)
+        val largeWithSuffix = largeDeflated + ByteArray(500) { 0x5A.toByte() }
+        val suffixTrailingZip = buildSparseArchive(
+            tempFolder.newFile("deflate_trailing_suffix.zip"),
+            listOf(
+                RawEntrySpec(
+                    "big.bin",
+                    uncompressed = largeRandom,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    compressedPayloadOverride = largeWithSuffix,
+                    cenCompressedSizeOverride = largeWithSuffix.size.toLong(),
+                ),
+            ),
+        )
+        BbpackZipReader.open(suffixTrailingZip).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "big.bin") }
+        }
+    }
+
+    @Test
+    fun enforcesLfhConsistencyBit3DataDescriptorsAndExactZip64ExtraLen() {
+        val data = "data-descriptor-and-lfh-check".toByteArray(StandardCharsets.UTF_8)
+        val compressed = deflateRaw(data)
+        val crc = crc32Of(data)
+
+        val dd16Valid = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x08074b50)
+            .putInt(crc.toInt())
+            .putInt(compressed.size)
+            .putInt(data.size)
+            .array()
+
+        // Conflicting bit 3 between CEN and LFH
+        val bit3Mismatch = buildSparseArchive(
+            tempFolder.newFile("bit3_mismatch.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    flags = 0x0008,
+                    lfhFlags = 0x0000,
+                    dataDescriptorBytes = dd16Valid,
+                ),
+            ),
+        )
+        BbpackZipReader.open(bit3Mismatch).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.bin") }
+        }
+
+        // Non-bit-3 LFH CRC mismatch vs CEN
+        val lfhCrcMismatch = buildSparseArchive(
+            tempFolder.newFile("lfh_crc_mismatch.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_STORED,
+                    offset = 0L,
+                    lfhCrcOverride = 0xCAFEBABEL,
+                ),
+            ),
+        )
+        BbpackZipReader.open(lfhCrcMismatch).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.bin") }
+        }
+
+        // Non-bit-3 LFH with valid 16B ZIP64 sizes extra field passes; mismatched fails.
+        val lfhZ64Ok = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(16)
+            .putLong(data.size.toLong())
+            .putLong(data.size.toLong())
+            .array()
+        val lfhZ64ValidZip = buildSparseArchive(
+            tempFolder.newFile("lfh_z64_ok.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_STORED,
+                    offset = 0L,
+                    lfhCompSizeOverride = UINT32_MAX,
+                    lfhUncompSizeOverride = UINT32_MAX,
+                    lfhExtraBytes = lfhZ64Ok,
+                ),
+            ),
+        )
+        BbpackZipReader.open(lfhZ64ValidZip).use { reader ->
+            assertArrayEquals(data, readAllBytes(reader, "a.bin"))
+        }
+
+        val lfhZ64Bad = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(16)
+            .putLong(data.size.toLong() + 1L)
+            .putLong(data.size.toLong())
+            .array()
+        val lfhZ64MismatchZip = buildSparseArchive(
+            tempFolder.newFile("lfh_z64_bad.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_STORED,
+                    offset = 0L,
+                    lfhCompSizeOverride = UINT32_MAX,
+                    lfhUncompSizeOverride = UINT32_MAX,
+                    lfhExtraBytes = lfhZ64Bad,
+                ),
+            ),
+        )
+        BbpackZipReader.open(lfhZ64MismatchZip).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.bin") }
+        }
+
+        // Bit 3 with non-zero LFH CRC rejected
+        val bit3NonZeroLfh = buildSparseArchive(
+            tempFolder.newFile("bit3_nonzero_lfh.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    flags = 0x0008,
+                    lfhCrcOverride = crc,
+                    dataDescriptorBytes = dd16Valid,
+                ),
+            ),
+        )
+        BbpackZipReader.open(bit3NonZeroLfh).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.bin") }
+        }
+
+        // Bit 3 valid unsigned 12B, signed 16B, unsigned 20B, signed 24B data descriptors all accepted.
+        val dd12 = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(crc.toInt()).putInt(compressed.size).putInt(data.size).array()
+        val dd20 = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(crc.toInt()).putLong(compressed.size.toLong()).putLong(data.size.toLong()).array()
+        val dd24 = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x08074b50).putInt(crc.toInt()).putLong(compressed.size.toLong()).putLong(data.size.toLong()).array()
+        for ((idx, ddBytes) in listOf(dd12, dd16Valid, dd20, dd24).withIndex()) {
+            val z = buildSparseArchive(
+                tempFolder.newFile("dd_ok_$idx.zip"),
+                listOf(
+                    RawEntrySpec(
+                        "a.bin",
+                        uncompressed = data,
+                        method = BbpackZipReader.METHOD_DEFLATED,
+                        offset = 0L,
+                        flags = 0x0008,
+                        dataDescriptorBytes = ddBytes,
+                    ),
+                ),
+            )
+            BbpackZipReader.open(z).use { reader ->
+                assertArrayEquals(data, readAllBytes(reader, "a.bin"))
+            }
+        }
+
+        // Bit 3 tampered data descriptor rejected
+        val dd16Bad = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x08074b50).putInt(0x11223344).putInt(compressed.size).putInt(data.size).array()
+        val ddBadZip = buildSparseArchive(
+            tempFolder.newFile("dd_bad.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    flags = 0x0008,
+                    dataDescriptorBytes = dd16Bad,
+                ),
+            ),
+        )
+        BbpackZipReader.open(ddBadZip).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "a.bin") }
+        }
+
+        // P2-2: Surplus bytes in CEN 0x0001 extra field rejected (16B when only offset sentinel = 8B expected).
+        val surplusZ64 = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(16)
+            .putLong(0L)
+            .putLong(0L)
+            .array()
+        val surplusZip = buildSparseArchive(
+            tempFolder.newFile("surplus_z64_extra.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_STORED,
+                    offset = 0L,
+                    forceZip64OffsetField = true,
+                    cenExtraOverride = surplusZ64,
+                ),
+            ),
+        )
+        assertEquals("INVALID_ARCHIVE", BbpackZipReader.validateCentralDirectory(surplusZip))
+
+        // P2-2: Unneeded payload bytes in CEN 0x0001 extra field when no 32-bit sentinel is set rejected.
+        val unneededZ64 = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(8)
+            .putLong(0L)
+            .array()
+        val unneededZip = buildSparseArchive(
+            tempFolder.newFile("unneeded_z64_extra.zip"),
+            listOf(
+                RawEntrySpec(
+                    "a.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_STORED,
+                    offset = 0L,
+                    cenExtraOverride = unneededZ64,
+                ),
+            ),
+        )
+        assertEquals("INVALID_ARCHIVE", BbpackZipReader.validateCentralDirectory(unneededZip))
+    }
+
+    @Test
+    fun symlinkRejectedPriorityNotMaskedByEarlierEncryptedOrUnsupportedMethodEntry() {
+        val sample = "payload".toByteArray(StandardCharsets.UTF_8)
+
+        val encThenSym = buildSparseArchive(
+            tempFolder.newFile("enc_then_sym.zip"),
+            listOf(
+                RawEntrySpec("enc.txt", uncompressed = sample, method = 0, offset = 0L, flags = 0x0001),
+                RawEntrySpec(
+                    "link.txt",
+                    uncompressed = sample,
+                    method = 0,
+                    offset = 100L,
+                    cenExternalAttr = (0xA1FF shl 16),
+                ),
+            ),
+        )
+        assertEquals("SYMLINK_REJECTED", BbpackZipReader.validateCentralDirectory(encThenSym))
+        assertZipCode("SYMLINK_REJECTED") { BbpackZipReader.open(encThenSym) }
+
+        val methodThenSym = buildSparseArchive(
+            tempFolder.newFile("method_then_sym.zip"),
+            listOf(
+                RawEntrySpec("bz2.txt", uncompressed = sample, method = 12, offset = 0L),
+                RawEntrySpec(
+                    "link.txt",
+                    uncompressed = sample,
+                    method = 0,
+                    offset = 100L,
+                    cenExternalAttr = (0xA1FF shl 16),
+                ),
+            ),
+        )
+        assertEquals("SYMLINK_REJECTED", BbpackZipReader.validateCentralDirectory(methodThenSym))
+        assertZipCode("SYMLINK_REJECTED") { BbpackZipReader.open(methodThenSym) }
     }
 }

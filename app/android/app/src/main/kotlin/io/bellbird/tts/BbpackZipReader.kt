@@ -10,6 +10,7 @@ import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.IdentityHashMap
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -28,6 +29,8 @@ internal class BbpackZipEntry(
     val compressedSize: Long,
     val uncompressedSize: Long,
     val localHeaderOffset: Long,
+    val hasDataDescriptor: Boolean = false,
+    val usesZip64Sizes: Boolean = false,
 ) {
     val isDirectory: Boolean
         get() = name.endsWith("/")
@@ -43,6 +46,7 @@ internal class BbpackZipReader private constructor(
     private val raf: RandomAccessFile,
     val cdOffset: Long,
     val entries: List<BbpackZipEntry>,
+    private val entryEndLimits: IdentityHashMap<BbpackZipEntry, Long>,
 ) : Closeable {
 
     private val rafLock = Any()
@@ -56,6 +60,7 @@ internal class BbpackZipReader private constructor(
         private const val SIG_LFH = 0x04034b50L
         private const val SIG_CEN = 0x02014b50L
         private const val SIG_EOCD = 0x06054b50L
+        private const val SIG_DATA_DESCRIPTOR = 0x08074b50L
         private const val SIG_ZIP64_EOCD = 0x06064b50L
         private const val SIG_ZIP64_LOCATOR = 0x07064b50L
 
@@ -68,7 +73,13 @@ internal class BbpackZipReader private constructor(
         private const val LFH_FIXED_BYTES = 30
         private const val EXTRA_ZIP64_ID = 0x0001
 
+        private const val DD_32_UNSIGNED_BYTES = 12L
+        private const val DD_32_SIGNED_BYTES = 16L
+        private const val DD_64_UNSIGNED_BYTES = 20L
+        private const val DD_64_SIGNED_BYTES = 24L
+
         private const val FLAG_ENCRYPTED = 0x0001
+        private const val FLAG_DATA_DESCRIPTOR = 0x0008
         private const val UNIX_FILE_TYPE_MASK = 0xF000
         private const val UNIX_FILE_TYPE_REGULAR = 0x8000
 
@@ -103,7 +114,8 @@ internal class BbpackZipReader private constructor(
         }
 
         /**
-         * Opens and validates a ZIP/ZIP64 archive from disk.
+         * Opens and validates a ZIP/ZIP64 archive from disk, including disjoint physical range
+         * validation across all entries sorted by `localHeaderOffset`.
          * Throws [BbpackZipException] with the specific error code on any validation failure.
          */
         fun open(
@@ -118,7 +130,10 @@ internal class BbpackZipReader private constructor(
             }
             return try {
                 when (val parsed = parseCentralDirectory(raf, maxEntries, maxCdBytes)) {
-                    is ParseResult.Ok -> BbpackZipReader(raf, parsed.cdOffset, parsed.entries)
+                    is ParseResult.Ok -> {
+                        val endLimits = validateDisjointEntryRanges(raf, parsed.entries, parsed.cdOffset)
+                        BbpackZipReader(raf, parsed.cdOffset, parsed.entries, endLimits)
+                    }
                     is ParseResult.Err -> {
                         runCatching { raf.close() }
                         throw BbpackZipException(parsed.code)
@@ -131,6 +146,62 @@ internal class BbpackZipReader private constructor(
                 runCatching { raf.close() }
                 throw BbpackZipException("INVALID_ARCHIVE", "Malformed archive", e)
             }
+        }
+
+        /**
+         * Verifies that every entry's `[localHeaderOffset, recordEnd)` strictly does not overlap
+         * the following entry's `localHeaderOffset` (or `cdOffset` for the last entry), where
+         * `recordEnd` covers LFH + name + extra + compressed payload (+ minimum data descriptor
+         * width when bit 3 is set).
+         */
+        private fun validateDisjointEntryRanges(
+            raf: RandomAccessFile,
+            entries: List<BbpackZipEntry>,
+            cdOffset: Long,
+        ): IdentityHashMap<BbpackZipEntry, Long> {
+            val endLimits = IdentityHashMap<BbpackZipEntry, Long>(entries.size)
+            if (entries.isEmpty()) return endLimits
+
+            val sorted = entries.sortedBy { it.localHeaderOffset }
+            val lfh = ByteArray(LFH_FIXED_BYTES)
+            for (i in sorted.indices) {
+                val entry = sorted[i]
+                val nextLimit = if (i + 1 < sorted.size) sorted[i + 1].localHeaderOffset else cdOffset
+                val lfhOff = entry.localHeaderOffset
+                if (lfhOff < 0L || nextLimit < LFH_FIXED_BYTES.toLong() || lfhOff > nextLimit - LFH_FIXED_BYTES.toLong()) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "Entry local header out of bounds or overlapping")
+                }
+                raf.seek(lfhOff)
+                raf.readFully(lfh)
+                if (readUInt32LE(lfh, 0) != SIG_LFH) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "Invalid local file header signature")
+                }
+                val lfhNameLen = readUInt16LE(lfh, 26)
+                val lfhExtraLen = readUInt16LE(lfh, 28)
+                val headerEnd = lfhOff + LFH_FIXED_BYTES.toLong()
+                if (lfhNameLen.toLong() > nextLimit - headerEnd) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "LFH filename overlaps next entry or Central Directory")
+                }
+                val afterName = headerEnd + lfhNameLen.toLong()
+                if (lfhExtraLen.toLong() > nextLimit - afterName) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "LFH extra field overlaps next entry or Central Directory")
+                }
+                val dataOffset = afterName + lfhExtraLen.toLong()
+                if (entry.compressedSize < 0L || entry.compressedSize > nextLimit - dataOffset) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "Entry data overlaps next entry or Central Directory")
+                }
+                val dataEnd = dataOffset + entry.compressedSize
+                val minDdBytes = if (entry.hasDataDescriptor) {
+                    if (entry.usesZip64Sizes) DD_64_UNSIGNED_BYTES else DD_32_UNSIGNED_BYTES
+                } else {
+                    0L
+                }
+                if (minDdBytes > nextLimit - dataEnd) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "Entry data descriptor overlaps next entry or Central Directory")
+                }
+                endLimits[entry] = nextLimit
+            }
+            return endLimits
         }
 
         private fun parseCentralDirectory(
@@ -245,11 +316,9 @@ internal class BbpackZipReader private constructor(
 
             val cdEnd = cdOffset + cdSize
             val hdr = ByteArray(CEN_FIXED_BYTES)
-            val entries = ArrayList<BbpackZipEntry>(totalEntries.toInt())
-            val utf8Decoder = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
 
+            // Pass 1: Verify CD structure and Unix file type across ALL entries first so an
+            // earlier entry's encryption/method error never masks a later SYMLINK_REJECTED.
             var pos = cdOffset
             var seen = 0L
             while (seen < totalEntries) {
@@ -257,6 +326,36 @@ internal class BbpackZipReader private constructor(
                 raf.seek(pos)
                 raf.readFully(hdr)
                 if (readUInt32LE(hdr, 0) != SIG_CEN) return ParseResult.Err("INVALID_ARCHIVE")
+
+                val nameLen = readUInt16LE(hdr, 28)
+                val extraLen = readUInt16LE(hdr, 30)
+                val commentLen = readUInt16LE(hdr, 32)
+                val externalAttr = readUInt32LE(hdr, 38)
+                val unixMode = (externalAttr ushr 16).toInt()
+                val fileType = unixMode and UNIX_FILE_TYPE_MASK
+                if (fileType != 0 && fileType != UNIX_FILE_TYPE_REGULAR) {
+                    return ParseResult.Err("SYMLINK_REJECTED")
+                }
+                val nextPos = pos + CEN_FIXED_BYTES.toLong() + nameLen + extraLen + commentLen
+                if (nextPos <= pos || nextPos > cdEnd) return ParseResult.Err("INVALID_ARCHIVE")
+                pos = nextPos
+                seen += 1L
+            }
+            if (pos != cdEnd || seen != totalEntries) {
+                return ParseResult.Err("INVALID_ARCHIVE")
+            }
+
+            // Pass 2: Validate flags, compression method, strict UTF-8 names, and ZIP64 fields.
+            val entries = ArrayList<BbpackZipEntry>(totalEntries.toInt())
+            val utf8Decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+
+            pos = cdOffset
+            seen = 0L
+            while (seen < totalEntries) {
+                raf.seek(pos)
+                raf.readFully(hdr)
 
                 val flags = readUInt16LE(hdr, 8)
                 val method = readUInt16LE(hdr, 10)
@@ -267,22 +366,14 @@ internal class BbpackZipReader private constructor(
                 val extraLen = readUInt16LE(hdr, 30)
                 val commentLen = readUInt16LE(hdr, 32)
                 val diskStart16 = readUInt16LE(hdr, 34)
-                val externalAttr = readUInt32LE(hdr, 38)
                 val localHeaderOffset32 = readUInt32LE(hdr, 42)
-
-                // Preserve exact error code priority: reject symlink/non-regular Unix entries first.
-                val unixMode = (externalAttr ushr 16).toInt()
-                val fileType = unixMode and UNIX_FILE_TYPE_MASK
-                if (fileType != 0 && fileType != UNIX_FILE_TYPE_REGULAR) {
-                    return ParseResult.Err("SYMLINK_REJECTED")
-                }
-
                 val nextPos = pos + CEN_FIXED_BYTES.toLong() + nameLen + extraLen + commentLen
-                if (nextPos <= pos || nextPos > cdEnd) return ParseResult.Err("INVALID_ARCHIVE")
+
                 if ((flags and FLAG_ENCRYPTED) != 0) return ParseResult.Err("INVALID_ARCHIVE")
                 if (method != METHOD_STORED && method != METHOD_DEFLATED) {
                     return ParseResult.Err("INVALID_ARCHIVE")
                 }
+                val hasDataDescriptor = (flags and FLAG_DATA_DESCRIPTOR) != 0
 
                 val nameBytes = ByteArray(nameLen)
                 if (nameLen > 0) raf.readFully(nameBytes)
@@ -308,6 +399,11 @@ internal class BbpackZipReader private constructor(
                 if (method == METHOD_STORED && resolved.compressedSize != resolved.uncompressedSize) {
                     return ParseResult.Err("INVALID_ARCHIVE")
                 }
+                val usesZip64Sizes =
+                    uncompressedSize32 == UINT32_MAX ||
+                        compressedSize32 == UINT32_MAX ||
+                        resolved.uncompressedSize >= UINT32_MAX ||
+                        resolved.compressedSize >= UINT32_MAX
 
                 entries.add(
                     BbpackZipEntry(
@@ -318,14 +414,12 @@ internal class BbpackZipReader private constructor(
                         compressedSize = resolved.compressedSize,
                         uncompressedSize = resolved.uncompressedSize,
                         localHeaderOffset = resolved.localHeaderOffset,
+                        hasDataDescriptor = hasDataDescriptor,
+                        usesZip64Sizes = usesZip64Sizes,
                     ),
                 )
                 pos = nextPos
                 seen += 1L
-            }
-
-            if (pos != cdEnd || seen != totalEntries) {
-                return ParseResult.Err("INVALID_ARCHIVE")
             }
             return ParseResult.Ok(cdOffset, entries)
         }
@@ -339,8 +433,8 @@ internal class BbpackZipReader private constructor(
 
         /**
          * Parses PKWARE APPNOTE §4.5.3 ZIP64 Extended Information Extra Field (`0x0001`).
-         * Returns `null` on malformed TLV bounds, duplicate `0x0001` blocks, missing/truncated
-         * required 64-bit fields, or negative signed-Long overflow values.
+         * Requires the payload length to match the exact sum of fields indicated by the 32-bit
+         * sentinel values (rejecting both truncated and surplus/unneeded payload bytes).
          */
         private fun resolveZip64CenFields(
             extraBytes: ByteArray,
@@ -372,7 +466,7 @@ internal class BbpackZipReader private constructor(
             val needComp = compressedSize32 == UINT32_MAX
             val needOffset = localHeaderOffset32 == UINT32_MAX
             val needDisk = diskStart16 == UINT16_MAX
-            val requiredBytes =
+            val expectedBytes =
                 (if (needUncomp) 8 else 0) +
                     (if (needComp) 8 else 0) +
                     (if (needOffset) 8 else 0) +
@@ -383,8 +477,10 @@ internal class BbpackZipReader private constructor(
             var localHeaderOffset = localHeaderOffset32
             var diskStart = diskStart16.toLong()
 
-            if (requiredBytes > 0) {
-                if (!z64Found || z64DataSize < requiredBytes) return null
+            if (expectedBytes == 0) {
+                if (z64Found && z64DataSize != 0) return null
+            } else {
+                if (!z64Found || z64DataSize != expectedBytes) return null
                 var p = z64DataOff
                 if (needUncomp) {
                     uncompressedSize = readUInt64LE(extraBytes, p)
@@ -413,6 +509,57 @@ internal class BbpackZipReader private constructor(
             )
         }
 
+        /**
+         * Parses an LFH `0x0001` ZIP64 Extended Information Extra Field (APPNOTE §4.5.3:
+         * `uncompressedSize` then `compressedSize` when the corresponding 32-bit field is `0xFFFFFFFF`).
+         */
+        private fun resolveZip64LfhSizes(
+            extraBytes: ByteArray,
+            uncompressedSize32: Long,
+            compressedSize32: Long,
+        ): Pair<Long, Long>? {
+            var z64Found = false
+            var z64DataOff = 0
+            var z64DataSize = 0
+            var off = 0
+            while (off < extraBytes.size) {
+                if (extraBytes.size - off < 4) return null
+                val headerId = readUInt16LE(extraBytes, off)
+                val dataSize = readUInt16LE(extraBytes, off + 2)
+                off += 4
+                if (dataSize > extraBytes.size - off) return null
+                if (headerId == EXTRA_ZIP64_ID) {
+                    if (z64Found) return null
+                    z64Found = true
+                    z64DataOff = off
+                    z64DataSize = dataSize
+                }
+                off += dataSize
+            }
+
+            val needUncomp = uncompressedSize32 == UINT32_MAX
+            val needComp = compressedSize32 == UINT32_MAX
+            val expectedBytes = (if (needUncomp) 8 else 0) + (if (needComp) 8 else 0)
+            if (expectedBytes == 0) {
+                if (z64Found && z64DataSize != 0) return null
+                return uncompressedSize32 to compressedSize32
+            }
+            if (!z64Found || z64DataSize != expectedBytes) return null
+            var p = z64DataOff
+            val uncompressedSize = if (needUncomp) {
+                readUInt64LE(extraBytes, p).also { p += 8 }
+            } else {
+                uncompressedSize32
+            }
+            val compressedSize = if (needComp) {
+                readUInt64LE(extraBytes, p)
+            } else {
+                compressedSize32
+            }
+            if (uncompressedSize < 0L || compressedSize < 0L) return null
+            return uncompressedSize to compressedSize
+        }
+
         private fun readUInt16LE(buf: ByteArray, offset: Int): Int =
             (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
 
@@ -431,19 +578,28 @@ internal class BbpackZipReader private constructor(
     /**
      * Opens a verified, bounded [InputStream] for [entry].
      *
-     * Validates the Local File Header against CEN (`method`, non-encrypted, exact `nameBytes`),
-     * guarantees `dataOffset + compressedSize <= cdOffset` with overflow-safe arithmetic, and
-     * enforces exact uncompressed length and IEEE CRC32 at EOF.
+     * Validates full LFH vs CEN consistency (`method`, encryption, bit 3 data descriptor flag,
+     * `nameBytes`, and either LFH CRC/sizes or the trailing bit-3 data descriptor), enforces
+     * disjoint bounds against the next entry / Central Directory, and verifies exact compressed
+     * byte consumption, uncompressed length, and IEEE CRC32 at EOF.
      */
     fun openEntryStream(entry: BbpackZipEntry): InputStream {
         if (closed) throw IOException("ZIP archive is closed")
+        val nextLimit = entryEndLimits[entry]
+            ?: throw BbpackZipException("INVALID_ARCHIVE", "Entry not registered in archive")
         val lfhOff = entry.localHeaderOffset
-        if (lfhOff < 0L || cdOffset < LFH_FIXED_BYTES.toLong() || lfhOff > cdOffset - LFH_FIXED_BYTES.toLong()) {
+        if (lfhOff < 0L || nextLimit < LFH_FIXED_BYTES.toLong() || lfhOff > nextLimit - LFH_FIXED_BYTES.toLong()) {
             throw BbpackZipException("INVALID_ARCHIVE", "Local file header out of bounds")
         }
         val lfh = ByteArray(LFH_FIXED_BYTES)
         val lfhNameBytes: ByteArray
+        val lfhExtraBytes: ByteArray
         val dataOffset: Long
+        val lfhCrc32: Long
+        val lfhComp32: Long
+        val lfhUncomp32: Long
+        val ddBuf: ByteArray?
+        val ddGap: Long
         synchronized(rafLock) {
             if (closed) throw IOException("ZIP archive is closed")
             raf.seek(lfhOff)
@@ -453,11 +609,18 @@ internal class BbpackZipReader private constructor(
             }
             val lfhFlags = readUInt16LE(lfh, 6)
             val lfhMethod = readUInt16LE(lfh, 8)
+            lfhCrc32 = readUInt32LE(lfh, 14)
+            lfhComp32 = readUInt32LE(lfh, 18)
+            lfhUncomp32 = readUInt32LE(lfh, 22)
             val lfhNameLen = readUInt16LE(lfh, 26)
             val lfhExtraLen = readUInt16LE(lfh, 28)
 
             if ((lfhFlags and FLAG_ENCRYPTED) != 0) {
                 throw BbpackZipException("INVALID_ARCHIVE", "Encrypted local file header")
+            }
+            val lfhHasDd = (lfhFlags and FLAG_DATA_DESCRIPTOR) != 0
+            if (lfhHasDd != entry.hasDataDescriptor) {
+                throw BbpackZipException("INVALID_ARCHIVE", "LFH/CEN data descriptor flag mismatch")
             }
             if (lfhMethod != entry.method) {
                 throw BbpackZipException("INVALID_ARCHIVE", "LFH/CEN compression method mismatch")
@@ -466,33 +629,110 @@ internal class BbpackZipReader private constructor(
                 throw BbpackZipException("INVALID_ARCHIVE", "LFH/CEN filename length mismatch")
             }
             val headerEnd = lfhOff + LFH_FIXED_BYTES.toLong()
-            if (lfhNameLen.toLong() > cdOffset - headerEnd) {
-                throw BbpackZipException("INVALID_ARCHIVE", "LFH filename overlaps Central Directory")
+            if (lfhNameLen.toLong() > nextLimit - headerEnd) {
+                throw BbpackZipException("INVALID_ARCHIVE", "LFH filename overlaps next entry or Central Directory")
             }
             val afterName = headerEnd + lfhNameLen.toLong()
-            if (lfhExtraLen.toLong() > cdOffset - afterName) {
-                throw BbpackZipException("INVALID_ARCHIVE", "LFH extra field overlaps Central Directory")
+            if (lfhExtraLen.toLong() > nextLimit - afterName) {
+                throw BbpackZipException("INVALID_ARCHIVE", "LFH extra field overlaps next entry or Central Directory")
             }
             dataOffset = afterName + lfhExtraLen.toLong()
-            if (entry.compressedSize < 0L || entry.compressedSize > cdOffset - dataOffset) {
-                throw BbpackZipException("INVALID_ARCHIVE", "Entry data overlaps Central Directory")
+            if (entry.compressedSize < 0L || entry.compressedSize > nextLimit - dataOffset) {
+                throw BbpackZipException("INVALID_ARCHIVE", "Entry data overlaps next entry or Central Directory")
             }
             lfhNameBytes = ByteArray(lfhNameLen)
             if (lfhNameLen > 0) {
                 raf.seek(headerEnd)
                 raf.readFully(lfhNameBytes)
             }
+            lfhExtraBytes = if (!entry.hasDataDescriptor && lfhExtraLen > 0) {
+                ByteArray(lfhExtraLen).also {
+                    raf.seek(afterName)
+                    raf.readFully(it)
+                }
+            } else {
+                ByteArray(0)
+            }
+            if (entry.hasDataDescriptor) {
+                val ddOffset = dataOffset + entry.compressedSize
+                ddGap = nextLimit - ddOffset
+                if (ddGap < DD_32_UNSIGNED_BYTES) {
+                    throw BbpackZipException("INVALID_ARCHIVE", "Missing or overlapping data descriptor")
+                }
+                val readLen = minOf(ddGap, DD_64_SIGNED_BYTES).toInt()
+                ddBuf = ByteArray(readLen)
+                raf.seek(ddOffset)
+                raf.readFully(ddBuf)
+            } else {
+                ddBuf = null
+                ddGap = 0L
+            }
         }
         if (!lfhNameBytes.contentEquals(entry.nameBytes)) {
             throw BbpackZipException("INVALID_ARCHIVE", "LFH/CEN filename mismatch")
         }
 
+        if (entry.hasDataDescriptor) {
+            if (lfhCrc32 != 0L || lfhComp32 != 0L || lfhUncomp32 != 0L) {
+                throw BbpackZipException("INVALID_ARCHIVE", "Non-zero LFH CRC/size fields with bit 3 data descriptor")
+            }
+            if (!matchesDataDescriptor(ddBuf!!, ddGap, entry)) {
+                throw BbpackZipException("INVALID_ARCHIVE", "Data descriptor mismatch")
+            }
+        } else {
+            val lfhSizes = resolveZip64LfhSizes(lfhExtraBytes, lfhUncomp32, lfhComp32)
+                ?: throw BbpackZipException("INVALID_ARCHIVE", "Invalid LFH ZIP64 extra field")
+            if (lfhCrc32 != entry.crc32 ||
+                lfhSizes.first != entry.uncompressedSize ||
+                lfhSizes.second != entry.compressedSize
+            ) {
+                throw BbpackZipException("INVALID_ARCHIVE", "LFH/CEN CRC or size mismatch")
+            }
+        }
+
         val raw = BoundedRafInputStream(dataOffset, entry.compressedSize)
         return when (entry.method) {
             METHOD_STORED -> StoredEntryInputStream(raw, entry.uncompressedSize, entry.crc32)
-            METHOD_DEFLATED -> DeflatedEntryInputStream(raw, entry.uncompressedSize, entry.crc32)
+            METHOD_DEFLATED -> DeflatedEntryInputStream(
+                raw = raw,
+                expectedCompressedSize = entry.compressedSize,
+                expectedSize = entry.uncompressedSize,
+                expectedCrc = entry.crc32,
+            )
             else -> throw BbpackZipException("INVALID_ARCHIVE", "Unsupported compression method")
         }
+    }
+
+    private fun matchesDataDescriptor(
+        buf: ByteArray,
+        gap: Long,
+        entry: BbpackZipEntry,
+    ): Boolean {
+        fun match64(signed: Boolean): Boolean {
+            val need = if (signed) DD_64_SIGNED_BYTES else DD_64_UNSIGNED_BYTES
+            if (gap < need || buf.size < need.toInt()) return false
+            if (signed && readUInt32LE(buf, 0) != SIG_DATA_DESCRIPTOR) return false
+            val off = if (signed) 4 else 0
+            return readUInt32LE(buf, off) == entry.crc32 &&
+                readUInt64LE(buf, off + 4) == entry.compressedSize &&
+                readUInt64LE(buf, off + 12) == entry.uncompressedSize
+        }
+
+        fun match32(signed: Boolean): Boolean {
+            if (entry.usesZip64Sizes) return false
+            val need = if (signed) DD_32_SIGNED_BYTES else DD_32_UNSIGNED_BYTES
+            if (gap < need || buf.size < need.toInt()) return false
+            if (signed && readUInt32LE(buf, 0) != SIG_DATA_DESCRIPTOR) return false
+            val off = if (signed) 4 else 0
+            return readUInt32LE(buf, off) == entry.crc32 &&
+                readUInt32LE(buf, off + 4) == entry.compressedSize &&
+                readUInt32LE(buf, off + 8) == entry.uncompressedSize
+        }
+
+        return match64(signed = true) ||
+            match32(signed = true) ||
+            match64(signed = false) ||
+            match32(signed = false)
     }
 
     override fun close() {
@@ -512,6 +752,8 @@ internal class BbpackZipReader private constructor(
         private var remaining = length
         private val singleByte = ByteArray(1)
         private var streamClosed = false
+
+        fun remainingBytes(): Long = remaining
 
         override fun read(): Int {
             val n = read(singleByte, 0, 1)
@@ -543,7 +785,7 @@ internal class BbpackZipReader private constructor(
     }
 
     private class StoredEntryInputStream(
-        private val raw: InputStream,
+        private val raw: BoundedRafInputStream,
         private val expectedSize: Long,
         private val expectedCrc: Long,
     ) : InputStream() {
@@ -591,7 +833,8 @@ internal class BbpackZipReader private constructor(
     }
 
     private class DeflatedEntryInputStream(
-        private val raw: InputStream,
+        private val raw: BoundedRafInputStream,
+        private val expectedCompressedSize: Long,
         private val expectedSize: Long,
         private val expectedCrc: Long,
     ) : InputStream() {
@@ -637,6 +880,12 @@ internal class BbpackZipReader private constructor(
                     }
                     if (crc.value != expectedCrc) {
                         throw BbpackZipException("INVALID_ARCHIVE", "Deflated entry CRC32 mismatch")
+                    }
+                    if (inflater.bytesRead != expectedCompressedSize || raw.remainingBytes() != 0L) {
+                        throw BbpackZipException(
+                            "INVALID_ARCHIVE",
+                            "Deflated entry has trailing compressed bytes",
+                        )
                     }
                     finishedEof = true
                     return -1
