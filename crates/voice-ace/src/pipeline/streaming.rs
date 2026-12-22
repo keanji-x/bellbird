@@ -28,8 +28,10 @@ use super::{
 };
 
 struct GpuDrainBridge<'scope, 'a> {
-    lat_tx: Option<mpsc::SyncSender<LatentStreamMsg>>,
+    // Implicit unwind drop order: close `pcm_rx` first to unblock any stalled `pcm_tx.send`,
+    // then close `lat_tx` so `lat_rx.recv` exits cleanly, before `gpu_handle` drops.
     pcm_rx: Option<mpsc::Receiver<Result<Vec<f32>, TtsError>>>,
+    lat_tx: Option<mpsc::SyncSender<LatentStreamMsg>>,
     gpu_handle: Option<ScopedJoinHandle<'scope, f64>>,
     emitted: Cell<usize>,
     cancel: &'a CancelToken,
