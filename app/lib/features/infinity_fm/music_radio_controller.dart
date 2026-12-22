@@ -8,6 +8,7 @@ import '../../core/design/morandi_palettes.dart';
 import 'music_favorites_state.dart';
 import 'music_prebuffer_state.dart';
 import 'music_radio_policy.dart';
+import 'music_resume_ack_gate.dart';
 
 /// Pure [ChangeNotifier] driving Infinity FM endless radio playback,
 /// 30%-threshold automatic prebuffering, late-prebuffer continuation,
@@ -43,6 +44,7 @@ class MusicRadioController extends ChangeNotifier {
   final MusicFavoritesState _favoritesState;
   final MusicPrebufferState _prebuffer;
   final MusicRemoteActionGate _remoteActionGate;
+  final MusicResumeAckGate _resumeAckGate = MusicResumeAckGate();
 
   StreamSubscription<MusicPlaybackEvent>? _eventSub;
   bool _disposed = false;
@@ -64,15 +66,6 @@ class MusicRadioController extends ChangeNotifier {
   /// True when paused specifically while waiting for a late prebuffer (R2 P1-2):
   /// prebuffer may complete and store `bufferedNext`, but MUST stay paused until resumed.
   bool _bufferingPaused = false;
-
-  /// True after an optimistic UI resume from `_bufferingPaused` until a fresh
-  /// event at or after [_resumeSeqFloor] (or a remote command) settles it,
-  /// preventing queued pre-resume events from re-pausing or causing side-effects.
-  bool _awaitingBufferingResumeAck = false;
-  bool _awaitingResumeFuture = false;
-  int? _resumeSeqFloor;
-  bool _resumeAckResolvedWithoutFloor = false;
-  final List<MusicPlaybackEvent> _pendingResumeEvents = [];
   bool _npuReleased = false;
   bool _explicitlyStopped = false;
 
@@ -250,37 +243,7 @@ class MusicRadioController extends ChangeNotifier {
     _notify();
   }
 
-  void _clearResumeAck() {
-    _awaitingBufferingResumeAck = false;
-    _awaitingResumeFuture = false;
-    _resumeSeqFloor = null;
-    _resumeAckResolvedWithoutFloor = false;
-    _pendingResumeEvents.clear();
-  }
-
-  bool _handleAwaitingBufferingResumeEvent(MusicPlaybackEvent event) {
-    if (!_awaitingBufferingResumeAck) return false;
-    final floor = _resumeSeqFloor;
-    if (floor != null) {
-      if (event.eventSeq > 0 && event.eventSeq >= floor) {
-        _clearResumeAck();
-        return false;
-      }
-      // Strictly older than the post-resume eventSeq floor: ignore with zero side-effects.
-      return true;
-    }
-    if (_resumeAckResolvedWithoutFloor) {
-      if (event.bufferingPaused) {
-        // Stale paused(bufferingPaused=true) snapshot: zero side-effects.
-        return true;
-      }
-      _clearResumeAck();
-      return false;
-    }
-    // Still awaiting musicResume()'s eventSeq floor: drop stale paused(true) with
-    // zero side-effects and never clear the guard early on a pre-pause heartbeat.
-    return event.bufferingPaused;
-  }
+  void _clearResumeAck() => _resumeAckGate.clear();
 
   /// Zero-prompt primary transport toggle.
   Future<void> togglePlayPause() async {
@@ -324,11 +287,7 @@ class MusicRadioController extends ChangeNotifier {
           // R4 P1-1 & P1-2: Unify main-screen resume with Android remote play —
           // clear bufferingPaused natively via musicResume(), exit paused UI,
           // and re-arm the bounded late-prebuffer wait timer (unless critical).
-          _awaitingBufferingResumeAck = true;
-          _awaitingResumeFuture = true;
-          _resumeSeqFloor = null;
-          _resumeAckResolvedWithoutFloor = false;
-          _pendingResumeEvents.clear();
+          _resumeAckGate.begin();
           _bufferingPaused = false;
           _continuousRadioActive = true;
           _prebuffer.setAwaitingStartSegmentId(null);
@@ -339,26 +298,17 @@ class MusicRadioController extends ChangeNotifier {
           _notify();
           final floor = await bridge.musicResume();
           if (_disposed || gen != _opGen) {
-            _pendingResumeEvents.clear();
+            _resumeAckGate.clearPending();
             return;
           }
-          if (!_awaitingBufferingResumeAck) {
-            _pendingResumeEvents.clear();
+          if (!_resumeAckGate.awaitingAck) {
+            _resumeAckGate.clearPending();
             return;
           }
-          _awaitingResumeFuture = false;
-          final queued = List<MusicPlaybackEvent>.of(_pendingResumeEvents);
-          _pendingResumeEvents.clear();
-          if (floor != null && floor > 0) {
-            _resumeSeqFloor = floor;
-            _resumeAckResolvedWithoutFloor = false;
-            if (_lastStateEventSeq >= floor) {
-              _clearResumeAck();
-            }
-          } else {
-            _resumeSeqFloor = null;
-            _resumeAckResolvedWithoutFloor = true;
-          }
+          final queued = _resumeAckGate.settle(
+            floor: floor,
+            lastStateEventSeq: _lastStateEventSeq,
+          );
           for (final queuedEvent in queued) {
             if (_disposed || gen != _opGen) break;
             _processMusicEvent(queuedEvent, fromReplay: true);
@@ -698,14 +648,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || !_active) return;
     // Keep remote commands, prebuffer cancellations, and errors immediate while
     // buffering ordinary status events until in-flight musicResume() returns its seq floor.
-    final isBypassEvent = event.remoteAction != null ||
-        event.prebufferCancelled ||
-        event.state == MusicPlaybackState.error;
-    if (!fromReplay && _awaitingResumeFuture && !isBypassEvent) {
-      if (_pendingResumeEvents.length >= 64) {
-        _pendingResumeEvents.removeAt(0);
-      }
-      _pendingResumeEvents.add(event);
+    if (_resumeAckGate.bufferIfInFlight(event, fromReplay: fromReplay)) {
       return;
     }
     final isOneShot = event.remoteAction != null || event.prebufferCancelled;
@@ -755,7 +698,7 @@ class MusicRadioController extends ChangeNotifier {
 
     // Ignore stale pre-resume events (and never emit playback side-effects from
     // dropped stale paused snapshots); fresh remote actions already clear the guard above.
-    if (_handleAwaitingBufferingResumeEvent(event)) {
+    if (_resumeAckGate.shouldDropEvent(event)) {
       return;
     }
 
