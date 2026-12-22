@@ -439,6 +439,8 @@ pub struct AceMusicPipeline {
     bundle_dir: PathBuf,
     decoder: Arc<dyn LatentDecoder>,
     backend_override: Option<Arc<dyn AccelBackend>>,
+    #[cfg(test)]
+    backend_factory: Option<Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>>,
     text_cache: Mutex<TextCondCache>,
     resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
@@ -451,10 +453,20 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+    }
+    #[cfg(test)]
+    fn with_backend_factory_and_decoder(
+        assets: Arc<AceAssets>,
+        bundle_dir: PathBuf,
+        cfg: AceConfig,
+        factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
+        decoder: Arc<dyn LatentDecoder>,
+    ) -> Self {
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -490,6 +502,11 @@ impl AceMusicPipeline {
 
     fn open_group(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        #[cfg(test)]
+        if let Some(factory) = &self.backend_factory {
+            let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
+            return Flash::from_backend(factory(), &self.bundle_dir, ids, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())));
+        }
         match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
@@ -913,6 +930,11 @@ impl AceMusicPipeline {
                     .unwrap_or(0);
                     let tentative_ov = tentative_ref.min(max_overlap);
                     let first_want_end = (tentative_ref - tentative_ov + flow_frames).min(prepared.target_frames);
+                    // For oversized public refs (e.g. ref=255), ensure LM reaches 2 * tentative_ref (or EOS)
+                    // before resolving skip_frames so intra-song streaming matches monolithic parity.
+                    let first_lm_target = first_want_end
+                        .max(tentative_ref.saturating_mul(2))
+                        .min(prepared.target_frames);
                     let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
                     let nfe_per_window = match cfg.dit_steps.checked_add(1) {
                         Some(v) => v,
@@ -971,7 +993,7 @@ impl AceMusicPipeline {
                             break;
                         }
                         let want_end = if first_window {
-                            first_want_end
+                            first_lm_target
                         } else {
                             let ov = rendered.min(max_overlap);
                             (rendered - ov + flow_frames).min(prepared.target_frames)
@@ -2855,17 +2877,32 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         assert!(pipe.is_healthy());
 
-        // 2. Transient run error evicts failed resident slot immediately; retry opens a fresh handle.
+        // 2. Transient run error evicts failed resident slot immediately; retry opens a fresh healthy handle and succeeds.
         let runs = Arc::new(AtomicUsize::new(0));
         let t_opens = Arc::new(AtomicUsize::new(0));
-        let t_pipe = AceMusicPipeline::with_backend_and_decoder(
-            assets, tmp.0.clone(), cfg,
-            Arc::new(FlakyBe { health: Arc::new(AccelBackendHealth::new()), music0_opens: t_opens.clone(), music0_runs: runs, fail_first: true }),
+        let (runs_f, opens_f) = (runs.clone(), t_opens.clone());
+        let t_pipe = AceMusicPipeline::with_backend_factory_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(move || {
+                Arc::new(FlakyBe {
+                    health: Arc::new(AccelBackendHealth::new()),
+                    music0_opens: opens_f.clone(),
+                    music0_runs: runs_f.clone(),
+                    fail_first: true,
+                })
+            }),
             Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
         );
         assert!(t_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).is_err());
         assert!(t_pipe.resident.lock().unwrap().lm.is_none(), "failed resident LM slot must be evicted");
         assert_eq!(t_opens.load(Ordering::SeqCst), 1);
+        assert!(t_pipe.is_healthy());
+        let retry_song = t_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(!retry_song.pcm_stereo.is_empty());
+        assert_eq!(t_opens.load(Ordering::SeqCst), 2);
+        assert!(t_pipe.is_healthy());
     }
 
     #[test]
@@ -3073,24 +3110,60 @@ mod tests {
         assert_eq!(s_song.latents, m_song.latents);
         assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
 
-        // 2. Oversized ref=255 + early EOS at 260 -> skip_frames MUST be capped <= 130 (260/2).
+        // 2. Oversized ref=255 (frames=256, overlap=32, target=520) parity:
+        //    (a) without EOS: BOTH streaming and monolithic keep 255 frames and match bit-for-bit.
         let ref_255 = vec![0.02f32; 255 * LATENT_DIM];
+        let full_ref_req = MusicRequest {
+            prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255.clone()),
+        };
+        let rs_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+        let rs_song = rs_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let rm_song = rm_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let rs_skip = rs_song.frames - (rs_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
+        let rm_skip = rm_song.frames - (rm_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
+        assert_eq!((rs_skip, rm_skip), (255, 255));
+        assert_eq!(rs_song.music_tokens, rm_song.music_tokens);
+        assert_eq!(rs_song.latents, rm_song.latents);
+        assert_eq!(rs_song.pcm_stereo, rm_song.pcm_stereo);
+
+        //    (b) with early EOS at 260: BOTH streaming and monolithic cap skip to 130 and match bit-for-bit.
         let eos_req = MusicRequest {
-            prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
             seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
             dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255),
         };
-        let eos_pipe = AceMusicPipeline::with_backend_and_decoder(
+        let eos_s_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let eos_m_pipe = AceMusicPipeline::with_backend_and_decoder(
             assets, tmp.0.clone(), cfg,
             Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
             Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
         );
-        let eos_song = eos_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
-        let emitted_frames = eos_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
-        let skip_frames = eos_song.frames - emitted_frames;
-        assert!(eos_song.frames >= 259 && eos_song.frames <= 268, "got frames={}", eos_song.frames);
-        assert!(skip_frames <= eos_song.frames / 2, "skip_frames={skip_frames} exceeded half of {}", eos_song.frames);
-        assert!(emitted_frames >= eos_song.frames / 2);
+        eos_m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+        let eos_s = eos_s_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let eos_m = eos_m_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let s_skip = eos_s.frames - (eos_s.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
+        let m_skip = eos_m.frames - (eos_m.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
+        assert_eq!(eos_s.frames, 260);
+        assert_eq!((s_skip, m_skip), (130, 130));
+        assert_eq!(eos_s.music_tokens, eos_m.music_tokens);
+        assert_eq!(eos_s.latents, eos_m.latents);
+        assert_eq!(eos_s.pcm_stereo, eos_m.pcm_stereo);
     }
 
     #[test]
