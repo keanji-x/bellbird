@@ -273,11 +273,11 @@ impl<'a> FlashDsparkBackend<'a> {
             if is_partial {
                 let mut scratch = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
                 rollback_gdn_states_parallel(
-                    &mut prev_gdn, &gdn_traces, keep, DSPARK_GDN_LAYERS_PER_SHARD, &mut scratch, true,
+                    &mut prev_gdn, &gdn_traces, keep, DSPARK_GDN_LAYERS_PER_SHARD, &mut scratch, true, None,
                 )?;
                 initial_has_override = true;
             } else {
-                copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn)?;
+                copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn, None)?;
             }
         }
         Ok((last_hidden, prev_gdn, initial_has_override))

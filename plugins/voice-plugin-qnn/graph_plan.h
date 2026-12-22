@@ -97,6 +97,39 @@ inline void init_recurrent_slot_strong(
     }
 }
 
+// Only `.v8` siblings share EP contexts with the primary session; `.append` graphs reference
+// an independent external context and MUST be opened standalone to avoid ORT 1.29 collisions.
+inline constexpr bool aux_shares_ep_context(bool aux_is_v8, bool aux_is_append) noexcept {
+    return aux_is_v8 && !aux_is_append;
+}
+
+// Open an independent non-weight-shared session (e.g. `dspark_draft.append.ctx.onnx`).
+// Tries `use_htp_shared=true`, then falls back to `false` without touching any other session.
+// Failures propagate so callers never return a broken handle.
+template <typename OpenFn, typename WarnFn>
+inline auto open_standalone_session(
+    OpenFn&& open_fn,
+    bool*    out_htp_shared,
+    WarnFn&& on_warn
+) -> decltype(open_fn(true)) {
+    using SessionPtr = decltype(open_fn(true));
+    try {
+        SessionPtr s = open_fn(true);
+        if (out_htp_shared != nullptr) *out_htp_shared = true;
+        return s;
+    } catch (...) {
+        if (out_htp_shared != nullptr) *out_htp_shared = false;
+        try {
+            SessionPtr s = open_fn(false);
+            on_warn("standalone session fell back to CPU allocator (htp_shared=0)");
+            return s;
+        } catch (...) {
+            on_warn("mandatory standalone session failed");
+            throw;
+        }
+    }
+}
+
 enum class SharedSessionRole { Primary, Prefill, Batch4 };
 
 template <typename SessionPtr>
