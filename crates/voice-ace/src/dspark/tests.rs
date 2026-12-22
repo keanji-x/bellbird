@@ -498,3 +498,45 @@ fn worker_pool_repeated_dispatch_and_zero_worker_fallback() {
         pool.dispatch(0, &|_| panic!("must not run on empty dispatch"));
     }
 }
+
+#[test]
+fn dspark_session_incremental_stepping_is_bit_identical_to_monolithic() {
+    let mh = MarkovHead::from_bytes(&mk_markov(&[0.0; 16], &[0.0; 16], 8, 2)).unwrap();
+    let target: Vec<usize> = (0..64).map(|i| (i * 5 + 1) % 8).collect();
+    let mut draft = target.clone();
+    for i in [5usize, 13, 21, 30, 44, 57] {
+        draft[i] = (draft[i] + 2) % 8;
+    }
+    let stoch = SampleParams { temperature: 0.9, top_k: 4, top_p: 0.95, rep_penalty: 1.15, rep_window: 8 };
+    let greedy = SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() };
+
+    for params in [greedy, stoch] {
+        let mut be_mono = FakeDspark::new(8, 8, 128, 6, 8, target.clone(), draft.clone());
+        let c_mono = be_mono.cancel.clone();
+        let mut mono_prog = Vec::new();
+        let mono = generate_dspark_in_memory_with_override(
+            &mut be_mono, &mh, 8, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], false, 64, 99, params,
+            Some(&mut |a, b| mono_prog.push((a, b))), &c_mono,
+        ).unwrap();
+
+        let mut be_inc = FakeDspark::new(8, 8, 128, 6, 8, target.clone(), draft.clone());
+        let c_inc = be_inc.cancel.clone();
+        let mut inc_prog = Vec::new();
+        let mut sess = DsparkSession::new(
+            &be_inc, &mh, 8, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], false, 64, 99,
+        ).unwrap();
+        assert!(!sess.is_finished());
+        let d1 = sess.step_until(&mut be_inc, &mh, 20, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        assert!(!d1 && !sess.is_finished() && sess.tokens().len() >= 20);
+        let d2 = sess.step_until(&mut be_inc, &mh, 40, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        assert!(!d2 && !sess.is_finished() && sess.tokens().len() >= 40);
+        let d3 = sess.step_until(&mut be_inc, &mh, 64, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        assert!(d3 && sess.is_finished());
+        let inc = sess.into_result();
+
+        assert_eq!(inc.tokens, mono.tokens);
+        assert_eq!(inc.stats, mono.stats);
+        assert_eq!(inc_prog, mono_prog);
+        assert_eq!(be_inc.appended, be_mono.appended);
+    }
+}

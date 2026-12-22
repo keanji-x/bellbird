@@ -71,15 +71,32 @@ impl DsparkMeta {
 pub struct ShortDitMeta {
     pub frames: usize,
     pub dit_seq: usize,
+    #[serde(default)]
+    pub text_budget: Option<usize>,
 }
 
 impl ShortDitMeta {
+    pub fn effective_text_budget(&self, cfg: &AceConfig) -> usize {
+        self.text_budget.unwrap_or(cfg.text_budget)
+    }
+
     pub fn validate(&self, cfg: &AceConfig) -> Result<(), TtsError> {
         if self.frames < 4 || self.frames > cfg.frames {
             return Err(invalid(format!("short_dit.frames={} out of range 4..={}", self.frames, cfg.frames)));
         }
+        if let Some(tb) = self.text_budget {
+            if !cfg.varlen {
+                return Err(invalid("short_dit.text_budget requires varlen AceConfig"));
+            }
+            if tb == 0 || tb > cfg.text_budget {
+                return Err(invalid(format!(
+                    "short_dit.text_budget={tb} out of range 1..={}",
+                    cfg.text_budget
+                )));
+            }
+        }
         let expected = if cfg.varlen {
-            cfg.text_budget.checked_add(2).and_then(|v| v.checked_add(self.frames))
+            self.effective_text_budget(cfg).checked_add(2).and_then(|v| v.checked_add(self.frames))
         } else {
             2usize.checked_add(cfg.prompt_len).and_then(|v| v.checked_add(cfg.lyrics_len)).and_then(|v| v.checked_add(self.frames))
         }.ok_or_else(|| invalid("short_dit.dit_seq overflow"))?;
@@ -551,5 +568,30 @@ mod tests {
         assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":4,\"dit_seq\":36")).is_ok());
         assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":3,\"dit_seq\":35")).is_err());
         assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":2,\"dit_seq\":34")).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_ace_v3_dual_text_short_dit() {
+        let fp = "0123456789abcdef0123456789abcdef";
+        let v3 = format!(
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"dit_masked":true,"front_split":true,"short_dit":{{"frames":256,"text_budget":126,"dit_seq":384}}}}}}"#
+        );
+        let c3 = AceConfig::from_manifest_json(&v3).unwrap();
+        let sd = c3.short_dit.as_ref().unwrap();
+        assert_eq!((sd.frames, sd.text_budget, sd.effective_text_budget(&c3), sd.dit_seq), (256, Some(126), 126, 384));
+
+        // ace-v2 without short_dit.text_budget inherits cfg.text_budget.
+        let v2_sd = ShortDitMeta { frames: 128, dit_seq: 640, text_budget: None };
+        assert_eq!(v2_sd.effective_text_budget(&c3), 510);
+
+        for bad in [
+            v3.replace("\"text_budget\":126,\"dit_seq\":384", "\"text_budget\":0,\"dit_seq\":258"),
+            v3.replace("\"text_budget\":126,\"dit_seq\":384", "\"text_budget\":511,\"dit_seq\":769"),
+            v3.replace("\"text_budget\":126,\"dit_seq\":384", "\"text_budget\":126,\"dit_seq\":385"),
+            // Non-varlen bundle with short_dit.text_budget must fail validation.
+            r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"text_budget":12,"dit_seq":160}}"#.to_string(),
+        ] {
+            assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
+        }
     }
 }

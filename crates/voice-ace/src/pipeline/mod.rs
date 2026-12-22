@@ -21,12 +21,13 @@ use voice_runtime::{AccelBackend, LoadedModel};
 use crate::{
     assets::AceAssets,
     audio::{LatentDecoder, StreamingLatentDecoder, ACE_CHANNELS, ACE_SAMPLE_RATE, ACE_SAMPLES_PER_LATENT},
-    config::{AceConfig, DIT_HIDDEN_DIM, LM_WIDTH},
+    config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, LM_WIDTH, TIME_ROWS},
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
     flow::FlowShards, frontend::{prepare_song, SongPrompt}, invalid,
     music::SampleParams, perf_hint_from_env, vk_decoder::VkAceDecoder, wall_ms, ExpectedRecurrent, Flash,
 };
+use voice_runtime::ResidencyState;
 
 const TEXT_COND_CACHE_CAP: usize = 4;
 pub const ROLLING_REDO_FRAMES: usize = 16;
@@ -244,6 +245,191 @@ impl NpuStageGate {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NpuGroupSlot {
+    Lm,
+    Flow,
+}
+
+type ResidentSlot = Option<(Vec<String>, Flash)>;
+
+struct ResidentNpuGroups {
+    lm: ResidentSlot,
+    flow: ResidentSlot,
+    dual_residency_enabled: bool,
+}
+
+impl ResidentNpuGroups {
+    fn new() -> Self {
+        Self {
+            lm: None,
+            flow: None,
+            dual_residency_enabled: true,
+        }
+    }
+
+    fn park_and_drop(slot: &mut ResidentSlot) {
+        if let Some((_, flash)) = slot.take() {
+            let _ = flash.park_npu();
+        }
+    }
+
+    fn park_all(&mut self) {
+        Self::park_and_drop(&mut self.lm);
+        Self::park_and_drop(&mut self.flow);
+    }
+
+    fn matches(slot: &ResidentSlot, ids: &[&str]) -> bool {
+        slot.as_ref().is_some_and(|(cur, f)| {
+            f.residency() == ResidencyState::Active
+                && cur.len() == ids.len()
+                && cur.iter().zip(ids).all(|(a, &b)| a == b)
+        })
+    }
+
+    fn slot_pair(&mut self, slot: NpuGroupSlot) -> (&mut ResidentSlot, &mut ResidentSlot) {
+        match slot {
+            NpuGroupSlot::Lm => (&mut self.lm, &mut self.flow),
+            NpuGroupSlot::Flow => (&mut self.flow, &mut self.lm),
+        }
+    }
+
+    fn ensure_slot(
+        &mut self,
+        pipe: &AceMusicPipeline,
+        cfg: &AceConfig,
+        slot: NpuGroupSlot,
+        ids: &[&str],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let dual_enabled = self.dual_residency_enabled;
+        let (target, other) = self.slot_pair(slot);
+        if Self::matches(target, ids) {
+            return Ok(());
+        }
+        Self::park_and_drop(target);
+        if !dual_enabled {
+            Self::park_and_drop(other);
+        }
+        let open_and_activate = || -> Result<Flash, TtsError> {
+            let flash = pipe.open_group(cfg, ids, cancel)?;
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            flash.activate_npu()?;
+            Ok(flash)
+        };
+        let flash = match open_and_activate() {
+            Ok(f) => f,
+            Err(err) if !matches!(err, TtsError::Cancelled) && dual_enabled && other.is_some() => {
+                Self::park_and_drop(other);
+                self.dual_residency_enabled = false;
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                open_and_activate()?
+            }
+            Err(err) => return Err(err),
+        };
+        let owned_ids: Vec<String> = ids.iter().map(|&s| s.to_string()).collect();
+        match slot {
+            NpuGroupSlot::Lm => self.lm = Some((owned_ids, flash)),
+            NpuGroupSlot::Flow => self.flow = Some((owned_ids, flash)),
+        }
+        Ok(())
+    }
+
+    fn ensure_dual_resident(
+        &mut self,
+        pipe: &AceMusicPipeline,
+        cfg: &AceConfig,
+        lm_ids: &[&str],
+        flow_ids: &[&str],
+        cancel: &CancelToken,
+    ) -> Result<bool, TtsError> {
+        if !self.dual_residency_enabled {
+            return Ok(false);
+        }
+        self.ensure_slot(pipe, cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
+        self.ensure_slot(pipe, cfg, NpuGroupSlot::Flow, flow_ids, cancel)?;
+        Ok(self.dual_residency_enabled && self.lm.is_some() && self.flow.is_some())
+    }
+
+    fn get(&self, slot: NpuGroupSlot) -> Result<&Flash, TtsError> {
+        let entry = match slot {
+            NpuGroupSlot::Lm => self.lm.as_ref(),
+            NpuGroupSlot::Flow => self.flow.as_ref(),
+        };
+        entry
+            .map(|(_, f)| f)
+            .ok_or_else(|| TtsError::Internal("resident NPU slot unexpectedly empty".into()))
+    }
+
+    fn get_both(&self) -> Result<(&Flash, &Flash), TtsError> {
+        Ok((self.get(NpuGroupSlot::Lm)?, self.get(NpuGroupSlot::Flow)?))
+    }
+}
+
+impl Drop for ResidentNpuGroups {
+    fn drop(&mut self) {
+        self.park_all();
+    }
+}
+
+fn choose_flow_group(
+    cfg: &AceConfig,
+    p_len: usize,
+    l_len: usize,
+    music_tokens_len: Option<usize>,
+    resolved_reference: Option<&[f32]>,
+) -> (bool, FlowShards, usize, usize, usize) {
+    let use_short_dit = cfg.short_dit.as_ref().is_some_and(|sd| {
+        if sd.frames < 4 || p_len.checked_add(l_len).is_none_or(|s| s > sd.effective_text_budget(cfg)) {
+            return false;
+        }
+        if sd.frames == cfg.frames {
+            // ace-v3 dual-text short_dit applies to any song length (incl. multi-window).
+            return true;
+        }
+        let Some(tok_len) = music_tokens_len else {
+            return false;
+        };
+        if tok_len > sd.frames {
+            return false;
+        }
+        if resolved_reference.is_none() {
+            return true;
+        }
+        let sd_redo = flow::window_overlap(sd.frames).min(ROLLING_REDO_FRAMES);
+        let long_redo = flow::window_overlap(cfg.frames).min(ROLLING_REDO_FRAMES);
+        let short_ref = resolve_effective_reference(resolved_reference, tok_len, sd.frames, sd_redo);
+        let long_ref = resolve_effective_reference(resolved_reference, tok_len, cfg.frames, long_redo);
+        matches!((short_ref, long_ref), (None, None))
+            || matches!((short_ref, long_ref), (Some((_, sn)), Some((_, ln))) if sn == ln)
+    });
+    match (&cfg.short_dit, use_short_dit) {
+        (Some(sd), true) => (
+            true,
+            FlowShards::short_for(cfg, sd),
+            sd.frames,
+            sd.dit_seq,
+            sd.effective_text_budget(cfg),
+        ),
+        _ => (
+            false,
+            FlowShards::long(),
+            cfg.frames,
+            cfg.dit_seq,
+            cfg.text_budget,
+        ),
+    }
+}
+
+type LatentStreamMsg = (Vec<f32>, bool, Option<usize>);
+
 /// Staged ACE Music pipeline that activates and parks each subgraph group sequentially.
 pub struct AceMusicPipeline {
     assets: Arc<AceAssets>,
@@ -253,6 +439,7 @@ pub struct AceMusicPipeline {
     decoder: Arc<dyn LatentDecoder>,
     backend_override: Option<Arc<dyn AccelBackend>>,
     text_cache: Mutex<TextCondCache>,
+    resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
 }
 
@@ -263,10 +450,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -283,20 +470,38 @@ impl AceMusicPipeline {
         Ok(cfg)
     }
 
-    fn with_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+    fn open_group(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let flash = match &self.backend_override {
+        match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-                Flash::from_backend(be.clone(), &self.bundle_dir, ids, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())))?
+                Flash::from_backend(be.clone(), &self.bundle_dir, ids, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())))
             }
-            None => Flash::open_with_dirs(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets)?,
-        };
+            None => Flash::open_with_dirs(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets),
+        }
+    }
+
+    fn with_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+        let flash = self.open_group(cfg, ids, cancel)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         flash.activate_npu()?;
         let res = f(&flash);
         let _ = flash.park_npu();
         res
+    }
+
+    fn with_resident_slot<T>(
+        &self,
+        cfg: &AceConfig,
+        slot: NpuGroupSlot,
+        ids: &[&str],
+        cancel: &CancelToken,
+        f: impl FnOnce(&Flash) -> Result<T, TtsError>,
+    ) -> Result<T, TtsError> {
+        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+        guard.ensure_slot(self, cfg, slot, ids, cancel)?;
+        let flash = guard.get(slot)?;
+        f(flash)
     }
 
     /// Run all stages end-to-end, streaming interleaved 48 kHz stereo PCM chunks as windows finalize.
@@ -399,86 +604,35 @@ impl AceMusicPipeline {
         };
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
-        // Stage 2: ComposingLm (DSpark v8 when declared & fits capacity, else ace-v1 stateful LM).
-        let t_lm = wall_ms();
-        let music_tokens = if cfg.dspark.is_some() {
-            let markov = self.assets.dspark_markov()
-                .ok_or_else(|| invalid("bundle declares dspark but .qtts is missing ace.dspark.markov_blob"))?;
-            if prepared.lm_prefix_ids.len().checked_add(DSPARK_BLOCK_SIZE).is_some_and(|n| n <= cfg.capacity) {
-                self.with_group(&cfg, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
-                    let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-                    dspark_flash::generate_dspark_flash(m, &self.assets, &cfg, markov, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
-                })?.tokens
-            } else {
-                self.with_group(&cfg, music::shard_ids(), cancel, |m| {
-                    let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-                    music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
-                })?
-            }
+        // Stage 2 + 3: Fail fast if dspark is declared without Markov blob.
+        let use_dspark = cfg.dspark.is_some()
+            && prepared.lm_prefix_ids.len().checked_add(DSPARK_BLOCK_SIZE).is_some_and(|n| n <= cfg.capacity);
+        let markov_opt = if cfg.dspark.is_some() {
+            Some(
+                self.assets
+                    .dspark_markov()
+                    .ok_or_else(|| invalid("bundle declares dspark but .qtts is missing ace.dspark.markov_blob"))?,
+            )
         } else {
-            self.with_group(&cfg, music::shard_ids(), cancel, |m| {
-                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-                music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
-            })?
-        };
-        let lm_ms = wall_ms() - t_lm;
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
-
-        // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
-        // Select short_dit shard group when sequence and optional reference fit within short window.
-        let use_short_dit = cfg.short_dit.as_ref().is_some_and(|sd| {
-            if sd.frames < 4 || music_tokens.len() > sd.frames {
-                return false;
-            }
-            if resolved_reference.is_none() {
-                return true;
-            }
-            let sd_redo = (sd.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
-            let long_redo = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
-            let short_ref = resolve_effective_reference(resolved_reference.as_deref(), music_tokens.len(), sd.frames, sd_redo);
-            let long_ref = resolve_effective_reference(resolved_reference.as_deref(), music_tokens.len(), cfg.frames, long_redo);
-            matches!((short_ref, long_ref), (None, None)) || matches!((short_ref, long_ref), (Some((_, sn)), Some((_, ln))) if sn == ln)
-        });
-        let (flow_shards, flow_frames) = match (&cfg.short_dit, use_short_dit) {
-            (Some(sd), true) => (FlowShards::short(sd.frames), sd.frames),
-            _ => (FlowShards::long(), cfg.frames),
-        };
-        let flow_shard_refs = flow_shards.as_refs();
-        let redo_frames = (flow_frames / 2).min(256).min(ROLLING_REDO_FRAMES);
-        let (effective_ref, skip_frames) = match resolve_effective_reference(
-            resolved_reference.as_deref(),
-            music_tokens.len(),
-            flow_frames,
-            redo_frames,
-        ) {
-            Some((slice, frames)) => (Some(slice), frames),
-            None => (None, 0),
+            None
         };
         let samples_per_latent_f32 = ACE_SAMPLES_PER_LATENT
             .checked_mul(ACE_CHANNELS)
             .ok_or_else(|| invalid("samples_per_latent overflow"))?;
-        let initial_skip_samples = skip_frames
-            .checked_mul(samples_per_latent_f32)
-            .ok_or_else(|| invalid("skip_samples overflow"))?;
-        let target_samples = music_tokens.len()
-            .checked_sub(skip_frames)
-            .and_then(|n| n.checked_mul(samples_per_latent_f32))
-            .ok_or_else(|| invalid("target_samples overflow"))?;
 
-        let t_flow_wall = wall_ms();
-        let (latents, emitted_samples, flow_ms, decode_ms) = std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
-            let (lat_tx, lat_rx) = mpsc::sync_channel::<(Vec<f32>, bool)>(2);
-            let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
-            let worker_dec = self.decoder.clone();
-            let worker_assets = self.assets.clone();
-            let worker_cancel = cancel.clone();
-
-            let gpu_handle = scope.spawn(move || -> f64 {
+        let spawn_gpu_worker = |scope_lat_rx: mpsc::Receiver<LatentStreamMsg>,
+                                pcm_tx: mpsc::SyncSender<Result<Vec<f32>, TtsError>>,
+                                worker_dec: Arc<dyn LatentDecoder>,
+                                worker_assets: Arc<AceAssets>,
+                                worker_cancel: CancelToken| {
+            move || -> f64 {
                 let mut stream_dec = StreamingLatentDecoder::new(worker_dec);
-                let mut remaining_skip = initial_skip_samples;
+                let mut remaining_skip = 0usize;
                 let mut worker_decode_ms = 0.0f64;
-                while let Ok((finalized, is_final)) = lat_rx.recv() {
+                while let Ok((finalized, is_final, skip_opt)) = scope_lat_rx.recv() {
+                    if let Some(s) = skip_opt {
+                        remaining_skip = s;
+                    }
                     if worker_cancel.is_cancelled() {
                         let _ = pcm_tx.send(Err(TtsError::Cancelled));
                         break;
@@ -513,7 +667,7 @@ impl AceMusicPipeline {
                         &worker_cancel,
                         &mut on_chunk,
                     );
-                    // R2 P2-3: Exclude channel backpressure wait from GPU compute decode_ms.
+                    // Exclude channel backpressure wait from GPU compute decode_ms.
                     worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
                     if let Err(err) = res {
                         let _ = pcm_tx.send(Err(err));
@@ -524,70 +678,56 @@ impl AceMusicPipeline {
                     }
                 }
                 worker_decode_ms
-            });
+            }
+        };
 
-            let mut lat_tx_opt = Some(lat_tx);
-            let mut pcm_rx_opt = Some(pcm_rx);
-            let emitted_cell = Cell::new(0usize);
+        let emit_item = |item: Result<Vec<f32>, TtsError>,
+                         emitted: &Cell<usize>,
+                         total_samples: usize,
+                         on_prog: &mut dyn FnMut(MusicProgress),
+                         on_pcm: &mut dyn FnMut(&[f32])|
+         -> Result<(), TtsError> {
+            let chunk = item?;
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            on_pcm(&chunk);
+            let next_emitted = emitted.get() + chunk.len();
+            emitted.set(next_emitted);
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: next_emitted, total: total_samples });
+            Ok(())
+        };
 
-            let emit_item = |item: Result<Vec<f32>, TtsError>,
-                             emitted: &Cell<usize>,
-                             on_prog: &mut dyn FnMut(MusicProgress),
-                             on_pcm: &mut dyn FnMut(&[f32])|
-             -> Result<(), TtsError> {
-                let chunk = item?;
-                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                on_pcm(&chunk);
-                let next_emitted = emitted.get() + chunk.len();
-                emitted.set(next_emitted);
-                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: next_emitted, total: target_samples });
-                Ok(())
-            };
+        let drain_ready = |rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+                           emitted: &Cell<usize>,
+                           total_samples: usize,
+                           on_prog: &mut dyn FnMut(MusicProgress),
+                           on_pcm: &mut dyn FnMut(&[f32])|
+         -> Result<(), TtsError> {
+            while let Ok(item) = rx.try_recv() {
+                emit_item(item, emitted, total_samples, on_prog, on_pcm)?;
+            }
+            Ok(())
+        };
 
-            let drain_ready = |rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+        let send_latent_msg = |tx: &mpsc::SyncSender<LatentStreamMsg>,
+                               rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+                               mut pending: Option<LatentStreamMsg>,
                                emitted: &Cell<usize>,
+                               total_samples: usize,
                                on_prog: &mut dyn FnMut(MusicProgress),
                                on_pcm: &mut dyn FnMut(&[f32])|
-             -> Result<(), TtsError> {
-                while let Ok(item) = rx.try_recv() {
-                    emit_item(item, emitted, on_prog, on_pcm)?;
-                }
-                Ok(())
-            };
-
-            let t_flow_only = wall_ms();
-            let flow_res = self.with_group(&cfg, &flow_shard_refs, cancel, |m| {
-                let prog_cell = RefCell::new(&mut *on_progress);
-                let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
-                let mut flow_prog = |cur, tot| {
-                    (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
-                };
-                let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
-                    let rx = pcm_rx_opt.as_ref().ok_or_else(|| TtsError::Internal("PCM channel closed".into()))?;
-                    let tx = lat_tx_opt.as_ref().ok_or_else(|| TtsError::Internal("latent channel closed".into()))?;
-                    let mut pending = Some((finalized.to_vec(), is_final));
-                    while let Some(msg) = pending.take() {
-                        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
-                        match tx.try_send(msg) {
-                            Ok(()) => break,
-                            Err(mpsc::TrySendError::Full(returned)) => {
-                                pending = Some(returned);
-                                match rx.recv_timeout(Duration::from_millis(2)) {
-                                    Ok(item) => emit_item(item, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?,
-                                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                        return Err(if cancel.is_cancelled() {
-                                            TtsError::Cancelled
-                                        } else {
-                                            TtsError::Internal("GPU decoder thread disconnected".into())
-                                        });
-                                    }
-                                }
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => {
-                                drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+         -> Result<(), TtsError> {
+            while let Some(msg) = pending.take() {
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                drain_ready(rx, emitted, total_samples, on_prog, on_pcm)?;
+                match tx.try_send(msg) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        pending = Some(returned);
+                        match rx.recv_timeout(Duration::from_millis(2)) {
+                            Ok(item) => emit_item(item, emitted, total_samples, on_prog, on_pcm)?,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
                                 return Err(if cancel.is_cancelled() {
                                     TtsError::Cancelled
                                 } else {
@@ -596,12 +736,437 @@ impl AceMusicPipeline {
                             }
                         }
                     }
-                    drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
-                    Ok(())
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        drain_ready(rx, emitted, total_samples, on_prog, on_pcm)?;
+                        return Err(if cancel.is_cancelled() {
+                            TtsError::Cancelled
+                        } else {
+                            TtsError::Internal("GPU decoder thread disconnected".into())
+                        });
+                    }
+                }
+            }
+            drain_ready(rx, emitted, total_samples, on_prog, on_pcm)?;
+            Ok(())
+        };
+
+        // Fast path: Intra-song multi-window streaming LM <-> DiT when dual residency holds.
+        let can_stream_intra_song = use_dspark
+            && prepared.target_frames > cfg.frames
+            && cfg.varlen
+            && self.resident.lock().map(|g| g.dual_residency_enabled).unwrap_or(false);
+
+        if can_stream_intra_song {
+            let markov = markov_opt.expect("markov checked when dspark is enabled");
+            let (_use_short_dit, flow_shards, flow_frames, dit_seq, eff_text_budget) =
+                choose_flow_group(&cfg, p_len, l_len, None, resolved_reference.as_deref());
+            let flow_shard_refs = flow_shards.as_refs();
+            let mut res_guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            let dual_ok = res_guard.ensure_dual_resident(
+                self, &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, cancel,
+            )?;
+            if dual_ok {
+                let pad_left = eff_text_budget - (p_len + l_len);
+                let max_overlap = flow::window_overlap(flow_frames);
+                let redo_cap = max_overlap.min(ROLLING_REDO_FRAMES);
+                let t_lm_start = wall_ms();
+                let mut res_guard_opt = Some(res_guard);
+                struct IntraStreamOut {
+                    music_tokens: Vec<usize>,
+                    latents: Vec<f32>,
+                    emitted_samples: usize,
+                    lm_ms: f64,
+                    flow_ms: f64,
+                    decode_ms: f64,
+                }
+                let stream_res = std::thread::scope(|scope| -> Result<IntraStreamOut, TtsError> {
+                    let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
+                    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+                    let gpu_handle = scope.spawn(spawn_gpu_worker(
+                        lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+                    ));
+                    let mut lat_tx_opt = Some(lat_tx);
+                    let mut pcm_rx_opt = Some(pcm_rx);
+                    let emitted_cell = Cell::new(0usize);
+                    let target_samples_cell = Cell::new(prepared.target_frames.saturating_mul(samples_per_latent_f32));
+
+                    let res_guard_ref = res_guard_opt.as_ref().expect("resident guard held");
+                    let (lm_flash, flow_flash) = match res_guard_ref.get_both() {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = res_guard_ref;
+                            drop(res_guard_opt.take());
+                            drop(lat_tx_opt.take());
+                            drop(npu_guard.take());
+                            drop(pcm_rx_opt.take());
+                            let _ = gpu_handle.join();
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = flow_flash.verify_bound_assets(&cfg, &self.assets) {
+                        drop(res_guard_opt.take());
+                        drop(lat_tx_opt.take());
+                        drop(npu_guard.take());
+                        drop(pcm_rx_opt.take());
+                        let _ = gpu_handle.join();
+                        return Err(err);
+                    }
+
+                    let start_res = dspark_flash::start_dspark_flash_session(
+                        lm_flash, &self.assets, &cfg, markov, &prepared.lm_prefix_ids,
+                        prepared.target_frames, req.seed, req.sample_params, cancel,
+                    );
+                    let (mut lm_backend, mut lm_session) = match start_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            drop(res_guard_opt.take());
+                            drop(lat_tx_opt.take());
+                            drop(npu_guard.take());
+                            drop(pcm_rx_opt.take());
+                            let _ = gpu_handle.join();
+                            return Err(err);
+                        }
+                    };
+                    let mut lm_ms_acc = (wall_ms() - t_lm_start).max(0.0);
+                    let mut flow_ms_acc = 0.0f64;
+
+                    let mut sim_r = 0usize;
+                    let mut est_windows = 0usize;
+                    while sim_r < prepared.target_frames {
+                        sim_r = (sim_r - sim_r.min(max_overlap) + flow_frames).min(prepared.target_frames);
+                        est_windows += 1;
+                    }
+                    let nfe_per_window = match cfg.dit_steps.checked_add(1) {
+                        Some(v) => v,
+                        None => {
+                            drop(lm_backend);
+                            drop(res_guard_opt.take());
+                            drop(lat_tx_opt.take());
+                            drop(npu_guard.take());
+                            drop(pcm_rx_opt.take());
+                            let _ = gpu_handle.join();
+                            return Err(invalid("dit_steps overflow"));
+                        }
+                    };
+                    let total_nfe_steps = match est_windows.checked_mul(nfe_per_window) {
+                        Some(v) => v,
+                        None => {
+                            drop(lm_backend);
+                            drop(res_guard_opt.take());
+                            drop(lat_tx_opt.take());
+                            drop(npu_guard.take());
+                            drop(pcm_rx_opt.take());
+                            let _ = gpu_handle.join();
+                            return Err(invalid("total_nfe_steps overflow"));
+                        }
+                    };
+                    let mut done_nfe_steps = 0usize;
+                    let ctx = flow::FlowWindowCtx {
+                        model: flow_flash,
+                        assets: &self.assets,
+                        cfg: &cfg,
+                        shards: &flow_shards,
+                        prompt_proj: &prompt_proj,
+                        lyrics_proj: &lyrics_proj,
+                        frames: flow_frames,
+                        dit_seq,
+                        pad_left,
+                        seed: req.seed,
+                        total_nfe_steps,
+                    };
+                    let step_in_len = (flow_frames + TIME_ROWS).checked_mul(LATENT_DIM).ok_or_else(|| invalid("step_in overflow"))?;
+                    let dit_in_len = dit_seq.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("dit_in overflow"))?;
+                    let mut step_in = vec![0.0f32; step_in_len];
+                    let mut dit_in = vec![0.0f32; dit_in_len];
+                    let mut retained: Vec<f32> = Vec::with_capacity(prepared.target_frames.saturating_mul(LATENT_DIM));
+                    let mut rendered = 0usize;
+                    let mut skip_frames = 0usize;
+                    let mut initial_skip_samples = 0usize;
+                    let mut initial_skip_sent = false;
+                    let mut first_window = true;
+                    let mut lm_done = lm_session.is_finished();
+                    let mut loop_err: Option<TtsError> = None;
+
+                    loop {
+                        if cancel.is_cancelled() {
+                            loop_err = Some(TtsError::Cancelled);
+                            break;
+                        }
+                        let want_end = if first_window {
+                            flow_frames.min(prepared.target_frames)
+                        } else {
+                            let ov = rendered.min(max_overlap);
+                            (rendered - ov + flow_frames).min(prepared.target_frames)
+                        };
+                        if !lm_done {
+                            let t_w = wall_ms();
+                            let prog_cell = RefCell::new(&mut *on_progress);
+                            let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                            let mut lm_prog = |cur, tot| {
+                                (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                            };
+                            match lm_session.step_until(&mut lm_backend, markov, want_end, req.sample_params, Some(&mut lm_prog), cancel) {
+                                Ok(done) => lm_done = done,
+                                Err(err) => { loop_err = Some(err); break; }
+                            }
+                            lm_ms_acc += (wall_ms() - t_w).max(0.0);
+                            if let Some(rx) = pcm_rx_opt.as_ref() {
+                                if let Err(err) = drain_ready(rx, &emitted_cell, target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut()) {
+                                    loop_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            loop_err = Some(TtsError::Cancelled);
+                            break;
+                        }
+                        let lm_tokens = lm_session.tokens();
+                        if first_window {
+                            if lm_tokens.len() < 2 {
+                                loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
+                                break;
+                            }
+                            let ref_bound = if lm_done { lm_tokens.len() } else { prepared.target_frames };
+                            if let Some((ref_slice, ref_frames)) = resolve_effective_reference(
+                                resolved_reference.as_deref(),
+                                ref_bound,
+                                flow_frames,
+                                redo_cap,
+                            ) {
+                                retained.extend_from_slice(ref_slice);
+                                rendered = ref_frames;
+                                skip_frames = ref_frames;
+                            }
+                            initial_skip_samples = skip_frames.saturating_mul(samples_per_latent_f32);
+                            let est_total = if lm_done { lm_tokens.len() } else { prepared.target_frames };
+                            target_samples_cell.set(est_total.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: total_nfe_steps });
+                        } else if lm_done {
+                            target_samples_cell.set(lm_tokens.len().saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                        }
+
+                        let (overlap, start, end) = if first_window {
+                            (skip_frames, 0usize, flow_frames.min(lm_tokens.len()))
+                        } else {
+                            let ov = rendered.min(max_overlap);
+                            let s = rendered - ov;
+                            (ov, s, (s + flow_frames).min(lm_tokens.len()))
+                        };
+                        let redo = overlap.min(16);
+                        let t_f = wall_ms();
+                        let prog_cell = RefCell::new(&mut *on_progress);
+                        let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                        let mut flow_prog = |cur, tot| {
+                            (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
+                        };
+                        let mut flow_step = || -> Result<(), TtsError> {
+                            if let Some(rx) = pcm_rx_opt.as_ref() {
+                                drain_ready(rx, &emitted_cell, target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                            }
+                            Ok(())
+                        };
+                        let win_lat = match flow::render_flow_window(
+                            &ctx,
+                            &lm_tokens[start..end],
+                            &retained[start * LATENT_DIM..],
+                            redo,
+                            &mut step_in,
+                            &mut dit_in,
+                            &mut done_nfe_steps,
+                            Some(&mut flow_prog),
+                            Some(&mut flow_step),
+                            cancel,
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => { loop_err = Some(err); break; }
+                        };
+                        flow_ms_acc += (wall_ms() - t_f).max(0.0);
+                        retained.truncate(start * LATENT_DIM);
+                        retained.extend_from_slice(&win_lat);
+                        rendered = end;
+                        first_window = false;
+                        let is_final = lm_done && end == lm_tokens.len();
+                        let finalized_frames = if is_final { lm_tokens.len() } else { end.saturating_sub(16) };
+                        if is_final || finalized_frames > 0 {
+                            let skip_opt = if !initial_skip_sent {
+                                initial_skip_sent = true;
+                                Some(initial_skip_samples)
+                            } else {
+                                None
+                            };
+                            if let (Some(tx), Some(rx)) = (lat_tx_opt.as_ref(), pcm_rx_opt.as_ref()) {
+                                if let Err(err) = send_latent_msg(
+                                    tx, rx,
+                                    Some((retained[..finalized_frames * LATENT_DIM].to_vec(), is_final, skip_opt)),
+                                    &emitted_cell, target_samples_cell.get(),
+                                    *prog_cell.borrow_mut(), *pcm_cell.borrow_mut(),
+                                ) {
+                                    loop_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if is_final {
+                            break;
+                        }
+                    }
+
+                    drop(lm_backend);
+                    if let Some(err) = loop_err {
+                        drop(res_guard_opt.take());
+                        drop(lat_tx_opt.take());
+                        drop(npu_guard.take());
+                        drop(pcm_rx_opt.take());
+                        let _ = gpu_handle.join();
+                        return Err(err);
+                    }
+                    let music_tokens = lm_session.into_result().tokens;
+                    retained.truncate(music_tokens.len() * LATENT_DIM);
+                    let final_target_samples = music_tokens
+                        .len()
+                        .checked_sub(skip_frames)
+                        .and_then(|n| n.checked_mul(samples_per_latent_f32))
+                        .ok_or_else(|| invalid("target_samples overflow"))?;
+
+                    // Drop resident mutex BEFORE on_npu_released and drop(npu_guard) so the next
+                    // segment can immediately acquire npu_guard and reuse resident sessions in 0 ms.
+                    drop(res_guard_opt.take());
+                    drop(lat_tx_opt.take());
+                    if !cancel.is_cancelled() {
+                        on_npu_released(&retained);
+                    }
+                    drop(npu_guard.take());
+
+                    let mut drain_err: Option<TtsError> = None;
+                    if let Some(rx) = pcm_rx_opt.as_ref() {
+                        while let Ok(item) = rx.recv() {
+                            if let Err(err) = emit_item(item, &emitted_cell, final_target_samples, &mut *on_progress, &mut *on_pcm_chunk) {
+                                drain_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    drop(pcm_rx_opt.take());
+                    let worker_decode_ms = gpu_handle
+                        .join()
+                        .map_err(|_| TtsError::Internal("GPU decoder thread panicked".into()))?;
+                    if let Some(err) = drain_err {
+                        return Err(err);
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let emitted_samples = emitted_cell.get();
+                    if emitted_samples != final_target_samples {
+                        return Err(invalid(format!(
+                            "decoded sample count mismatch: emitted {emitted_samples} != expected {final_target_samples}"
+                        )));
+                    }
+                    Ok(IntraStreamOut {
+                        music_tokens,
+                        latents: retained,
+                        emitted_samples,
+                        lm_ms: lm_ms_acc,
+                        flow_ms: flow_ms_acc,
+                        decode_ms: worker_decode_ms,
+                    })
+                })?;
+
+                let timings = StageTimings {
+                    text_ms,
+                    lm_ms: stream_res.lm_ms,
+                    flow_ms: stream_res.flow_ms,
+                    decode_ms: stream_res.decode_ms,
+                    total_ms: wall_ms() - t_total,
+                };
+                return Ok(GeneratedSongInfo {
+                    sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: stream_res.music_tokens.len(),
+                    total_samples: stream_res.emitted_samples, music_tokens: stream_res.music_tokens,
+                    latents: stream_res.latents, timings, resolved_language: prepared.resolved_language,
+                });
+            }
+            // Dual residency fell back to single-group: drop lock and run monolithic LM-then-DiT.
+            drop(res_guard);
+        }
+
+        // Monolithic path: Stage 2 (ComposingLm) then Stage 3 (RenderingFlow || DecodingAudio).
+        let t_lm = wall_ms();
+        let music_tokens = if use_dspark {
+            let markov = markov_opt.expect("markov checked when dspark is enabled");
+            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
+                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                dspark_flash::generate_dspark_flash(m, &self.assets, &cfg, markov, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+            })?.tokens
+        } else {
+            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), cancel, |m| {
+                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+            })?
+        };
+        let lm_ms = wall_ms() - t_lm;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
+
+        // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
+        let (use_short_dit, flow_shards, flow_frames, _dit_seq, _eff_text_budget) =
+            choose_flow_group(&cfg, p_len, l_len, Some(music_tokens.len()), resolved_reference.as_deref());
+        let flow_shard_refs = flow_shards.as_refs();
+        let redo_frames = flow::window_overlap(flow_frames).min(ROLLING_REDO_FRAMES);
+        let (effective_ref, skip_frames) = match resolve_effective_reference(
+            resolved_reference.as_deref(),
+            music_tokens.len(),
+            flow_frames,
+            redo_frames,
+        ) {
+            Some((slice, frames)) => (Some(slice), frames),
+            None => (None, 0),
+        };
+        let initial_skip_samples = skip_frames
+            .checked_mul(samples_per_latent_f32)
+            .ok_or_else(|| invalid("skip_samples overflow"))?;
+        let target_samples = music_tokens.len()
+            .checked_sub(skip_frames)
+            .and_then(|n| n.checked_mul(samples_per_latent_f32))
+            .ok_or_else(|| invalid("target_samples overflow"))?;
+
+        let (latents, emitted_samples, flow_ms, decode_ms) = std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
+            let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
+            let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+            let gpu_handle = scope.spawn(spawn_gpu_worker(
+                lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+            ));
+
+            let mut lat_tx_opt = Some(lat_tx);
+            let mut pcm_rx_opt = Some(pcm_rx);
+            let emitted_cell = Cell::new(0usize);
+            let initial_skip_sent = Cell::new(false);
+
+            let t_flow_only = wall_ms();
+            let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, cancel, |m| {
+                let prog_cell = RefCell::new(&mut *on_progress);
+                let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                let mut flow_prog = |cur, tot| {
+                    (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
+                };
+                let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
+                    let rx = pcm_rx_opt.as_ref().ok_or_else(|| TtsError::Internal("PCM channel closed".into()))?;
+                    let tx = lat_tx_opt.as_ref().ok_or_else(|| TtsError::Internal("latent channel closed".into()))?;
+                    let skip_opt = if !initial_skip_sent.get() {
+                        initial_skip_sent.set(true);
+                        Some(initial_skip_samples)
+                    } else {
+                        None
+                    };
+                    send_latent_msg(
+                        tx, rx, Some((finalized.to_vec(), is_final, skip_opt)),
+                        &emitted_cell, target_samples,
+                        *prog_cell.borrow_mut(), *pcm_cell.borrow_mut(),
+                    )
                 };
                 let mut flow_step = || -> Result<(), TtsError> {
                     if let Some(rx) = pcm_rx_opt.as_ref() {
-                        drain_ready(rx, &emitted_cell, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                        drain_ready(rx, &emitted_cell, target_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
                     }
                     Ok(())
                 };
@@ -612,8 +1177,7 @@ impl AceMusicPipeline {
                 )
             });
 
-            // DiT NPU subgraphs are now parked & freed (~1 GB Hexagon RAM reclaimed)
-            // before we block to drain any remaining GPU-decoded PCM chunks.
+            // `with_resident_slot` has already dropped the resident mutex; drop `lat_tx` now.
             let flow_ms = (wall_ms() - t_flow_only).max(0.0);
             drop(lat_tx_opt.take());
 
@@ -627,9 +1191,9 @@ impl AceMusicPipeline {
                 }
             };
 
-            // Invoke on_npu_released BEFORE dropping npu_guard (FLOW_SHARDS are already parked &
-            // dropped) so any waiter awakened by drop(npu_guard) is guaranteed to observe published
-            // speculative anchors and flags.
+            // Invoke on_npu_released BEFORE dropping npu_guard (resident mutex is already dropped)
+            // so any waiter awakened by drop(npu_guard) observes published anchors and reuses
+            // resident NPU sessions in 0 ms.
             if !cancel.is_cancelled() {
                 on_npu_released(&latents);
             }
@@ -638,7 +1202,7 @@ impl AceMusicPipeline {
             let mut drain_err: Option<TtsError> = None;
             if let Some(rx) = pcm_rx_opt.as_ref() {
                 while let Ok(item) = rx.recv() {
-                    if let Err(err) = emit_item(item, &emitted_cell, &mut *on_progress, &mut *on_pcm_chunk) {
+                    if let Err(err) = emit_item(item, &emitted_cell, target_samples, &mut *on_progress, &mut *on_pcm_chunk) {
                         drain_err = Some(err);
                         break;
                     }
@@ -664,7 +1228,6 @@ impl AceMusicPipeline {
             Ok((latents, emitted_samples, flow_ms, worker_decode_ms))
         })?;
 
-        let _ = t_flow_wall;
         let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
         Ok(GeneratedSongInfo {
             sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
@@ -1170,7 +1733,7 @@ mod tests {
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
-            short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq }),
+            short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }),
         };
         write_audits(&tmp.0, &cfg);
         write_flow_audits(&tmp.0, sd_frames, sd_seq, &format!("_s{sd_frames}"));
@@ -1534,5 +2097,372 @@ mod tests {
         assert!(tails >= 3, "expected >= 3 DiT window tail runs before release, got {tails}");
         assert_eq!(flow_prog, Some((9, 9))); // 3 windows * (dit_steps=2 + 1) = 9
         assert!(gate_held, "on_npu_released must run before dropping npu_guard to order waiters");
+    }
+
+    #[test]
+    fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = crate::TempTestDir::new("pipe_dual_res");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+
+        struct TrackSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, active: Arc<Mutex<HashSet<String>>> }
+        impl Drop for TrackSg {
+            fn drop(&mut self) {
+                self.active.lock().unwrap().remove(&self.id);
+            }
+        }
+        impl CompiledSubgraph for TrackSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct TrackBe {
+            health: Arc<AccelBackendHealth>,
+            open_counts: Arc<Mutex<HashMap<String, usize>>>,
+            active: Arc<Mutex<HashSet<String>>>,
+            reject_dual: bool,
+            saw_dual_reject: Arc<AtomicBool>,
+        }
+        impl AccelBackend for TrackBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if self.reject_dual && id == "dit0" && self.active.lock().unwrap().contains("music0") {
+                    self.saw_dual_reject.store(true, Ordering::SeqCst);
+                    return Err(TtsError::Internal("simulated CDSP VA limit".into()));
+                }
+                *self.open_counts.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+                self.active.lock().unwrap().insert(id.to_string());
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(TrackSg { id: id.to_string(), health: self.health.clone(), info, active: self.active.clone() }))
+            }
+        }
+
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "dual residency reuse".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. Dual residency enabled: 2 consecutive songs open LM & DiT subgraphs ONCE total.
+        let (counts, active) = (Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashSet::new())));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: counts.clone(), active, reject_dual: false, saw_dual_reject: Arc::new(AtomicBool::new(false)) }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(counts.lock().unwrap().get("music0").copied(), Some(1));
+        assert_eq!(counts.lock().unwrap().get("dit0").copied(), Some(1));
+        assert_eq!(counts.lock().unwrap().get("front_cond").copied(), Some(1));
+        assert_eq!(counts.lock().unwrap().get("lyrics0").copied(), Some(1)); // TextCondCache hit on song 2.
+
+        // 2. Rejecting simultaneous open triggers clean fallback (parks LM, disables dual residency, retries).
+        let (fb_counts, fb_active, saw_rej) = (Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashSet::new())), Arc::new(AtomicBool::new(false)));
+        let fb_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: fb_counts.clone(), active: fb_active, reject_dual: true, saw_dual_reject: saw_rej.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        fb_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(saw_rej.load(Ordering::SeqCst));
+        assert!(!fb_pipe.resident.lock().unwrap().dual_residency_enabled);
+        fb_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(fb_counts.lock().unwrap().get("music0").copied(), Some(2));
+        assert_eq!(fb_counts.lock().unwrap().get("dit0").copied(), Some(2));
+    }
+
+    #[test]
+    fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic() {
+        use crate::dspark::{DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD, MARKOV_MAGIC};
+        use crate::dspark_flash::DSPARK_TAP_TOTAL_DIM;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = crate::TempTestDir::new("pipe_intra_stream");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x55; 16]);
+        let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
+        mk_bytes.extend_from_slice(MARKOV_MAGIC);
+        mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+        mk_bytes.extend_from_slice(&1u32.to_le_bytes());
+        mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+            &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&mk_bytes),
+        ));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(crate::config::DsparkMeta {
+                block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
+                width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
+            }),
+            short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
+        let (gr, tr) = (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
+        for i in 0..6 {
+            let id = format!("music{i}");
+            let tap = if matches!(i, 0 | 1 | 4 | 5) { format!(r#","tap_out":[8,{LM_WIDTH}]"#) } else { String::new() };
+            let audit = format!(
+                r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256]{tap},"gdn_trace":[{tr},128]}}}}"#
+            );
+            std::fs::write(tmp.0.join(format!("{id}.audit.json")), audit).unwrap();
+            std::fs::write(tmp.0.join(format!("{id}.v8.ctx.onnx")), b"stub").unwrap();
+        }
+        std::fs::write(tmp.0.join("write.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}}}"#)).unwrap();
+        std::fs::write(tmp.0.join("head_raw.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}},"v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_VOCAB}]}}}}"#)).unwrap();
+        std::fs::write(tmp.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+        std::fs::write(tmp.0.join("dspark_draft.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{LM_WIDTH}]}},"append_inputs":{{"taps_in":[1,{DSPARK_TAP_TOTAL_DIM}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#)).unwrap();
+        std::fs::write(tmp.0.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+
+        struct StreamDec {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            max_draft_pos: Arc<std::sync::atomic::AtomicUsize>,
+            saw_early_decode: Arc<AtomicBool>,
+            early_decode_gate: Arc<(Mutex<bool>, Condvar)>,
+            threshold_pos: usize,
+        }
+        impl LatentDecoder for StreamDec {
+            fn decode_128(&self, lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                assert_eq!((lat.len(), out.len()), (DECODER_CHUNK_FRAMES * LATENT_DIM, DECODER_SPEC_FLOATS));
+                let c = self.calls.fetch_add(1, Ordering::SeqCst);
+                if c == 0 {
+                    if self.max_draft_pos.load(Ordering::SeqCst) < self.threshold_pos {
+                        self.saw_early_decode.store(true, Ordering::SeqCst);
+                    }
+                    let (mu, cv) = &*self.early_decode_gate;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                out.fill(0.0);
+                let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+                for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+                Ok(())
+            }
+        }
+
+        struct DsSg {
+            id: String,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            max_draft_pos: Arc<std::sync::atomic::AtomicUsize>,
+            early_decode_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+            threshold_pos: usize,
+        }
+        impl CompiledSubgraph for DsSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                if self.id == "dspark_draft" && !outs.is_empty() {
+                    let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+                    // On Window 4 LM start, wait briefly for the concurrently spawned Window 3 GPU decode
+                    // to prove Window 3 was dispatched to Vulkan BEFORE Window 4 LM even ran.
+                    if pos >= self.threshold_pos {
+                        if let Some(gate) = &self.early_decode_gate {
+                            let (mu, cv) = &**gate;
+                            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                            let mut g = mu.lock().unwrap();
+                            while !*g {
+                                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                    break;
+                                };
+                                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                                g = ng;
+                            }
+                        }
+                    }
+                    self.max_draft_pos.fetch_max(pos, Ordering::SeqCst);
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    match o.name.to_str().unwrap_or("") {
+                        "y" if self.id == "head_raw" => {
+                            let rows = o.data.len() / LM_VOCAB;
+                            for r in 0..rows { o.data[r * LM_VOCAB + 2] = 10.0; }
+                        }
+                        "y" if self.id == "tail" => o.data.fill(0.1),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct DsBe {
+            health: Arc<AccelBackendHealth>,
+            max_draft_pos: Arc<std::sync::atomic::AtomicUsize>,
+            early_decode_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+            threshold_pos: usize,
+        }
+        impl AccelBackend for DsBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(DsSg {
+                    id: id.to_string(),
+                    health: self.health.clone(),
+                    info,
+                    max_draft_pos: self.max_draft_pos.clone(),
+                    early_decode_gate: self.early_decode_gate.clone(),
+                    threshold_pos: self.threshold_pos,
+                }))
+            }
+        }
+
+        // 7.2s -> 180 frames (> 72 window). Window 3 finalizes 136 frames >= 128 -> GPU decode #1
+        // starts BEFORE Window 4 LM runs (prefix_len + 152).
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), duration_secs: 7.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+        let threshold_pos = prefix_len + 152;
+
+        let max_draft_stream = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_early_decode = Arc::new(AtomicBool::new(false));
+        let early_decode_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let stream_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(DsBe {
+                health: Arc::new(AccelBackendHealth::new()),
+                max_draft_pos: max_draft_stream.clone(),
+                early_decode_gate: Some(early_decode_gate.clone()),
+                threshold_pos,
+            }),
+            Arc::new(StreamDec {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_draft_pos: max_draft_stream,
+                saw_early_decode: saw_early_decode.clone(),
+                early_decode_gate,
+                threshold_pos,
+            }),
+        );
+        let mut stream_pcm = Vec::new();
+        let stream_info = stream_pipe.generate_streaming(
+            &req,
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut |c| stream_pcm.extend_from_slice(c),
+        ).unwrap();
+        assert_eq!(stream_info.frames, 180);
+        assert_eq!(stream_pcm.len(), 180 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+        assert!(saw_early_decode.load(Ordering::SeqCst), "expected Window 3 GPU decode BEFORE Window 4 LM ran");
+
+        // Compare bit-for-bit against monolithic path (dual_residency_enabled = false).
+        let mono_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(DsBe {
+                health: Arc::new(AccelBackendHealth::new()),
+                max_draft_pos: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                early_decode_gate: None,
+                threshold_pos,
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        mono_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+        let mono = mono_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(stream_info.music_tokens, mono.music_tokens);
+        assert_eq!(stream_info.latents, mono.latents);
+        assert_eq!(stream_pcm, mono.pcm_stereo);
+    }
+
+    #[test]
+    fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
+        let tmp = crate::TempTestDir::new("pipe_v3_dual_txt");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 260, 260, 400, [0x66; 16]);
+        let (short_tb, short_seq) = (260usize, 260 + 2 + frames);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
+            short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }),
+        };
+        write_audits(&tmp.0, &cfg);
+        // Only write dit0..2_s72 and tail_s72 (NO front_cond_s72 / front_step_s72) to verify shared front reuse!
+        for id in ["dit0", "dit1", "dit2"] {
+            std::fs::write(
+                tmp.0.join(format!("{id}_s{frames}.audit.json")),
+                format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{short_seq},{DIT_HIDDEN_DIM}],"valid_mask":[{short_seq},1]}},"outputs":{{"y":[{short_seq},{DIT_HIDDEN_DIM}]}}}}"#),
+            ).unwrap();
+        }
+        std::fs::write(
+            tmp.0.join(format!("tail_s{frames}.audit.json")),
+            format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[{short_seq},{DIT_HIDDEN_DIM}],"valid_mask":[{short_seq},1]}},"outputs":{{"y":[{frames},{LATENT_DIM}]}}}}"#),
+        ).unwrap();
+
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+
+        // Multi-window 5.5s (137 > 72 frames) with SHORT text (<= 260) -> dit0_s72..tail_s72 + primary front_cond/front_step!
+        let short_req = MusicRequest {
+            prompt: SongPrompt { caption: "short text".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let short_prep = prepare_song(&short_req.prompt, pipe.assets.tokenizer(), pipe.assets.special_tokens(), pipe.config(), 640).unwrap();
+        assert!(short_prep.prompt_ids.len() + short_prep.lyrics_ids.len() <= short_tb);
+        let short_song = pipe.generate_song(&short_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(short_song.frames, 137);
+        {
+            let o = opened.lock().unwrap();
+            assert!(o.iter().any(|s| s == "front_cond") && o.iter().any(|s| s == "front_step"));
+            assert!(!o.iter().any(|s| s.starts_with("front_cond_s") || s.starts_with("front_step_s")));
+            assert!(o.iter().any(|s| s == &format!("dit0_s{frames}")) && o.iter().any(|s| s == &format!("tail_s{frames}")));
+            assert!(!o.iter().any(|s| s == "dit0" || s == "tail"));
+        }
+
+        // Long text (> 260 tokens) -> primary dit0..tail (dit_seq = 400 + 2 + 72 = 474).
+        opened.lock().unwrap().clear();
+        let long_req = MusicRequest {
+            prompt: SongPrompt {
+                caption: "warm acoustic ambient piano ".repeat(2),
+                lyrics: "a".repeat(80),
+                duration_secs: 5.5,
+                bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None,
+            },
+            seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let long_prep = prepare_song(&long_req.prompt, pipe.assets.tokenizer(), pipe.assets.special_tokens(), pipe.config(), 640).unwrap();
+        assert!(long_prep.prompt_ids.len() + long_prep.lyrics_ids.len() > short_tb);
+        let long_song = pipe.generate_song(&long_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(long_song.frames, 137);
+        {
+            let o = opened.lock().unwrap();
+            assert!(o.iter().any(|s| s == "dit0" || s == "tail"));
+            assert!(!o.iter().any(|s| s == &format!("dit0_s{frames}") || s == &format!("tail_s{frames}")));
+        }
     }
 }

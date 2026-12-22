@@ -6,9 +6,9 @@ use crate::{
     assets::AceAssets,
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
     dspark::{
-        copy_roundtrip_f16_parallel, dspark_draft_ctrl, generate_dspark_in_memory_with_override,
-        rollback_gdn_states_parallel, DsparkBackend, DsparkResult, MarkovHead, VerifyOutput,
-        VerifySingleOutput, DSPARK_BLOCK_SIZE, DSPARK_GDN_HEAD_DIM, DSPARK_GDN_LAYERS_PER_SHARD,
+        copy_roundtrip_f16_parallel, dspark_draft_ctrl, rollback_gdn_states_parallel,
+        DsparkBackend, DsparkResult, DsparkSession, MarkovHead, VerifyOutput, VerifySingleOutput,
+        DSPARK_BLOCK_SIZE, DSPARK_GDN_HEAD_DIM, DSPARK_GDN_LAYERS_PER_SHARD,
         DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD,
     },
     invalid,
@@ -373,20 +373,19 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     }
 }
 
-/// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
+/// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_dspark_flash(
-    model: &Flash,
-    assets: &AceAssets,
-    cfg: &AceConfig,
+pub fn start_dspark_flash_session<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
     markov: &MarkovHead,
     lm_prefix_ids: &[u32],
     max_tokens: usize,
     seed: u64,
     params: SampleParams,
-    on_progress: Option<&mut dyn FnMut(usize, usize)>,
     cancel: &CancelToken,
-) -> Result<DsparkResult, TtsError> {
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
     params.validate()?;
     let prefix_len = lm_prefix_ids.len();
     if prefix_len == 0 || max_tokens == 0 {
@@ -415,10 +414,31 @@ pub fn generate_dspark_flash(
     if first_token >= LM_VOCAB {
         return Err(invalid("invalid initial music token"));
     }
-    generate_dspark_in_memory_with_override(
-        &mut backend, markov, prefix_len, first_token, prev_gdn, initial_has_override,
-        max_tokens, rng_seed, params, on_progress, cancel,
-    )
+    let session = DsparkSession::new(
+        &backend, markov, prefix_len, first_token, prev_gdn, initial_has_override, max_tokens, rng_seed,
+    )?;
+    Ok((backend, session))
+}
+
+/// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_dspark_flash(
+    model: &Flash,
+    assets: &AceAssets,
+    cfg: &AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    cancel: &CancelToken,
+) -> Result<DsparkResult, TtsError> {
+    let (mut backend, mut session) = start_dspark_flash_session(
+        model, assets, cfg, markov, lm_prefix_ids, max_tokens, seed, params, cancel,
+    )?;
+    let _ = session.step_until(&mut backend, markov, max_tokens, params, on_progress, cancel)?;
+    Ok(session.into_result())
 }
 
 #[cfg(test)]

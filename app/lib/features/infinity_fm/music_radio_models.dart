@@ -140,7 +140,7 @@ class MusicTuneConfig {
     this.keyscale,
     this.durationSecs = 30.0,
     this.rollingContinuation = false,
-    this.fastStart = true,
+    this.fastStart = false,
     this.renderMode = MusicRenderMode.extreme,
   });
 

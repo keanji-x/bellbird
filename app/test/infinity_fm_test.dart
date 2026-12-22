@@ -110,11 +110,11 @@ void main() {
 
       final studioTune = tune.copyWith(
         renderMode: MusicRenderMode.studio,
-        fastStart: false,
+        fastStart: true,
       );
       expect(studioTune, isNot(equals(tune)));
       expect(studioTune.hashCode, isNot(equals(tune.hashCode)));
-      expect(studioTune.fastStart, isFalse);
+      expect(studioTune.fastStart, isTrue);
       final studioJson =
           jsonDecode(studioTune.toRequestJson(seed: 2052))
               as Map<String, dynamic>;
@@ -124,7 +124,7 @@ void main() {
       expect(
         studioTune.copyWith(
           renderMode: MusicRenderMode.extreme,
-          fastStart: true,
+          fastStart: false,
         ),
         equals(tune),
       );
@@ -1244,7 +1244,7 @@ void main() {
       expect(
         (jsonDecode(fake.musicStartCalls.last.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        5.12,
+        30.0,
       );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -1324,7 +1324,7 @@ void main() {
       expect(
         (jsonDecode(localFake.musicStartCalls.first.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        5.12,
+        30.0,
       );
       expect(
         (jsonDecode(localFake.musicStartCalls.last.requestJson)
@@ -1591,7 +1591,7 @@ void main() {
       expect(sid1, isNotNull);
       expect(sid1, isNotEmpty);
       expect(req1['continue_rolling'], isFalse);
-      expect(req1['duration_secs'], 5.12);
+      expect(req1['duration_secs'], 30.0);
 
       // Crossing 30% auto-prebuffers with continue_rolling=true and SAME session ID.
       final seg1 = fake.musicStartCalls.first.segmentId;
@@ -1616,7 +1616,7 @@ void main() {
       final sid2 = reqSkip['rolling_session_id'] as String?;
       expect(sid2, isNot(sid1));
       expect(reqSkip['continue_rolling'], isFalse);
-      expect(reqSkip['duration_secs'], 5.12);
+      expect(reqSkip['duration_secs'], 30.0);
 
       // Switching channel resets session ID and keeps rollingContinuation enabled.
       await ctrl.selectPreset('rainy_jazz');
@@ -1624,7 +1624,7 @@ void main() {
       final sid3 = reqPreset['rolling_session_id'] as String?;
       expect(sid3, isNot(sid2));
       expect(reqPreset['continue_rolling'], isFalse);
-      expect(reqPreset['duration_secs'], 5.12);
+      expect(reqPreset['duration_secs'], 30.0);
 
       // Disabling rollingContinuation clears rolling_session_id.
       await ctrl.applyTune(
@@ -1633,7 +1633,7 @@ void main() {
       final reqOff = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
       expect(reqOff['continue_rolling'], isFalse);
       expect(reqOff.containsKey('rolling_session_id'), isFalse);
-      expect(reqOff['duration_secs'], 5.12);
+      expect(reqOff['duration_secs'], 30.0);
     });
 
     test('M4: thermalLevel adapts prebuffer ratios (30%/50%/70%/paused) and critical blocks prebuffer', () async {
@@ -2944,7 +2944,8 @@ void main() {
         expect(appliedReq['loop_depth'], 2);
         expect(appliedReq['dit_steps'], 15);
         expect(appliedReq['dit_cache'], 0);
-        expect(appliedReq['duration_secs'], 30.0);
+        // fastStart defaults to false; tapping the switch above enabled 5.12s fast start.
+        expect(appliedReq['duration_secs'], 5.12);
         expect(appliedReq['rolling_session_id'], isNotEmpty);
 
         // Rolling continuation status & thermal backoff hint render gently in existing status band.
@@ -3513,7 +3514,7 @@ void main() {
         expect(
           (jsonDecode(localFake.musicStartCalls.first.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          5.12,
+          30.0,
         );
         expect(
           (jsonDecode(localFake.musicStartCalls.last.requestJson)
@@ -3584,7 +3585,7 @@ void main() {
         expect(
           (jsonDecode(fake.musicStartCalls.first.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          5.12,
+          30.0,
         );
         expect(
           (jsonDecode(fake.musicStartCalls.last.requestJson)
