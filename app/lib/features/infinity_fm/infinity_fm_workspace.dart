@@ -1,0 +1,78 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/capabilities/model_capabilities.dart';
+import '../../core/capabilities/terminal_workspace.dart';
+import '../../core/design/morandi_palettes.dart';
+import '../../core/l10n/app_strings.dart';
+import 'infinity_fm_canvas.dart';
+import 'music_radio_controller.dart';
+
+/// Infinity FM music radio adapter implementing the 4-slot [TerminalWorkspace] contract.
+class InfinityFmWorkspace extends TerminalWorkspace {
+  InfinityFmWorkspace({
+    required this.controller,
+    required this.onOpenTune,
+    required this.onOpenLibrary,
+    required this.onSaveFavorite,
+  }) : viewState = InfinityFmViewState.fromController(controller);
+
+  final MusicRadioController controller;
+  final InfinityFmViewState viewState;
+  final VoidCallback onOpenTune;
+  final VoidCallback onOpenLibrary;
+  final VoidCallback onSaveFavorite;
+
+  @override
+  ModelModality get modality => ModelModality.music;
+
+  @override
+  MorandiPalette get targetPalette => controller.palette;
+
+  @override
+  MorandiPalette get fromPalette => controller.fromPalette;
+
+  @override
+  String get paletteEpoch => 'music_${controller.paletteEpoch}';
+
+  @override
+  TerminalWorkspaceHeaderConfig headerConfig(BuildContext context) {
+    final s = AppStrings.of(context);
+    return TerminalWorkspaceHeaderConfig(
+      titleOverride: viewState.preset.localizedName(s),
+      isMusic: true,
+      playing: controller.isPlaying,
+      amplitude: viewState.amplitude,
+      onSelect: onOpenLibrary,
+      onCreate: null,
+    );
+  }
+
+  @override
+  Widget buildCanvas(BuildContext context, MorandiPalette palette) {
+    return InfinityFmCanvas(
+      palette: palette,
+      viewState: viewState,
+      onOpenTune: onOpenTune,
+    );
+  }
+
+  @override
+  Widget buildControls(
+    BuildContext context,
+    MorandiPalette palette,
+    bool compact,
+  ) {
+    return InfinityFmControls(
+      palette: palette,
+      compact: compact,
+      viewState: viewState,
+      onTune: onOpenTune,
+      onSkip: () => unawaited(controller.skipNext()),
+      onPlayPause: () => unawaited(controller.togglePlayPause()),
+      onFavorite: onSaveFavorite,
+      onLibrary: onOpenLibrary,
+    );
+  }
+}

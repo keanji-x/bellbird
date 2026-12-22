@@ -2074,46 +2074,6 @@ class AppStrings {
     es: 'Error al comprobar el motor: $error',
     zh: '引擎状态检查失败：$error',
   );
-  String get prosodyStatusUnavailable => _pick(
-    en: 'Unable to read prosody director status',
-    es: 'No se pudo leer el estado del director de prosodia',
-    zh: '无法读取语气导演状态',
-  );
-  String prosodyStatusReadFailed(Object error) => _pick(
-    en: 'Failed to read status: $error',
-    es: 'Error al leer el estado: $error',
-    zh: '读取状态失败：$error',
-  );
-  String get prosodyConfigNoResult => _pick(
-    en: 'Updating prosody settings returned no result',
-    es: 'La actualización de prosodia no devolvió resultado',
-    zh: '更新语气导演配置未返回结果',
-  );
-  String prosodyConfigUpdateFailed(Object error) => _pick(
-    en: 'Failed to update settings: $error',
-    es: 'Error al actualizar ajustes: $error',
-    zh: '更新配置失败：$error',
-  );
-  String get prosodyImportNoResult => _pick(
-    en: 'Import returned no result',
-    es: 'La importación no devolvió resultado',
-    zh: '导入未返回结果',
-  );
-  String prosodyImportException(Object error) => _pick(
-    en: 'Import failed: $error',
-    es: 'Error al importar: $error',
-    zh: '导入失败：$error',
-  );
-  String get prosodyDeleteNoResult => _pick(
-    en: 'Delete returned no result',
-    es: 'La eliminación no devolvió resultado',
-    zh: '删除未返回结果',
-  );
-  String prosodyDeleteException(Object error) => _pick(
-    en: 'Delete failed: $error',
-    es: 'Error al eliminar: $error',
-    zh: '删除失败：$error',
-  );
 
   // --- Infinity FM Radio & Favorites ---
   String radioPresetName(String id) => switch (id) {

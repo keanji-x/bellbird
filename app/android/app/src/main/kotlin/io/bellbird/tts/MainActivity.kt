@@ -6,7 +6,6 @@ import android.os.Looper
 import io.bellbird.tts.channels.DiagnosticsChannelHandler
 import io.bellbird.tts.channels.ModelsChannelHandler
 import io.bellbird.tts.channels.MusicChannelHandler
-import io.bellbird.tts.channels.ProsodyChannelHandler
 import io.bellbird.tts.channels.VoicesChannelHandler
 import io.bellbird.tts.engine.EngineInitProgress
 import io.bellbird.tts.engine.MonotonicInitEventGate
@@ -131,11 +130,6 @@ class MainActivity : FlutterActivity() {
             activityDestroyed = activityDestroyed,
             previewPlayer = previewPlayer,
         )
-        val prosodyHandler = ProsodyChannelHandler(
-            activity = this,
-            appContext = applicationContext,
-            activityDestroyed = activityDestroyed,
-        )
         val modelsHandler = ModelsChannelHandler(
             activity = this,
             appContext = applicationContext,
@@ -148,7 +142,7 @@ class MainActivity : FlutterActivity() {
                 }
             },
         )
-        methodHandlers = listOf(diagnosticsHandler, voicesHandler, prosodyHandler, modelsHandler, musicHandler)
+        methodHandlers = listOf(diagnosticsHandler, voicesHandler, modelsHandler, musicHandler)
 
         roleMedia = RoleMedia(
             activity = this,

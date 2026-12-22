@@ -1,0 +1,57 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../design/morandi_palettes.dart';
+import 'model_capabilities.dart';
+
+/// Slot 1 configuration for the Braun top header (`VoiceHeader`).
+class TerminalWorkspaceHeaderConfig {
+  const TerminalWorkspaceHeaderConfig({
+    this.titleOverride,
+    this.isMusic = false,
+    required this.playing,
+    required this.amplitude,
+    this.onSelect,
+    this.onCreate,
+  });
+
+  final String? titleOverride;
+  final bool isMusic;
+  final bool playing;
+  final double amplitude;
+  final VoidCallback? onSelect;
+  final VoidCallback? onCreate;
+}
+
+/// 4-slot shell contract rendered by `BraunVoiceHome`:
+/// 1. [headerConfig] — top header subtitle/title, modality icon, and tap actions
+/// 2. [buildCanvas] — expanded center stage canvas
+/// 3. [buildControls] — bottom transport control deck (gated by [showControls])
+/// 4. [buildFooter] — bottom status strip / architectural breathing space
+abstract class TerminalWorkspace {
+  const TerminalWorkspace();
+
+  ModelModality get modality;
+  MorandiPalette get targetPalette;
+  MorandiPalette get fromPalette;
+  String get paletteEpoch;
+
+  /// Whether [buildControls] should be mounted below the center stage canvas.
+  bool get showControls => true;
+
+  TerminalWorkspaceHeaderConfig headerConfig(BuildContext context);
+
+  Widget buildCanvas(BuildContext context, MorandiPalette palette);
+
+  Widget buildControls(
+    BuildContext context,
+    MorandiPalette palette,
+    bool compact,
+  );
+
+  Widget buildFooter(
+    BuildContext context,
+    MorandiPalette palette,
+    bool compact,
+    double maxHeight,
+  ) => SizedBox(height: compact ? 12 : maxHeight * 0.076);
+}

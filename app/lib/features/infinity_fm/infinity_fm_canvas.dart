@@ -3,11 +3,13 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/l10n/app_strings.dart';
-import 'music_radio_models.dart';
 import '../../core/design/morandi_palettes.dart';
-import '../../core/design/braun_play_button.dart';
-import '../../core/design/player_symbol.dart';
+import '../../core/l10n/app_strings.dart';
+import 'infinity_fm_view_state.dart';
+import 'music_radio_models.dart';
+
+export 'infinity_fm_controls.dart';
+export 'infinity_fm_view_state.dart';
 
 /// Main Infinity FM stage: geometric Braun fine-line waveform, tabular timecode,
 /// concise music theory line, optional lyric preview, and clean single-line
@@ -16,54 +18,12 @@ class InfinityFmCanvas extends StatefulWidget {
   const InfinityFmCanvas({
     super.key,
     required this.palette,
-    required this.preset,
-    required this.tune,
-    required this.state,
-    required this.stage,
-    this.stageCurrent = 0,
-    this.stageTotal = 0,
-    this.waitingForLatePrebuffer = false,
-    this.prebufferStage = MusicGenStage.none,
-    this.prebufferStageCurrent = 0,
-    this.prebufferStageTotal = 0,
-    required this.positionMs,
-    required this.durationMs,
-    required this.bufferedNext,
-    required this.bufferedMs,
-    required this.amplitude,
-    required this.playingFavoriteId,
-    required this.savedBannerActive,
-    required this.saveFailedBanner,
-    required this.segmentsPlayed,
-    required this.errorMessage,
-    this.thermalLevel = 'normal',
-    this.rollingContinuation = false,
+    required this.viewState,
     required this.onOpenTune,
   });
 
   final MorandiPalette palette;
-  final RadioPreset preset;
-  final MusicTuneConfig tune;
-  final MusicPlaybackState state;
-  final MusicGenStage stage;
-  final int stageCurrent;
-  final int stageTotal;
-  final bool waitingForLatePrebuffer;
-  final MusicGenStage prebufferStage;
-  final int prebufferStageCurrent;
-  final int prebufferStageTotal;
-  final int positionMs;
-  final int durationMs;
-  final bool bufferedNext;
-  final int bufferedMs;
-  final double amplitude;
-  final String? playingFavoriteId;
-  final bool savedBannerActive;
-  final bool saveFailedBanner;
-  final int segmentsPlayed;
-  final String? errorMessage;
-  final String thermalLevel;
-  final bool rollingContinuation;
+  final InfinityFmViewState viewState;
   final VoidCallback onOpenTune;
 
   @override
@@ -73,6 +33,8 @@ class InfinityFmCanvas extends StatefulWidget {
 class _InfinityFmCanvasState extends State<InfinityFmCanvas>
     with SingleTickerProviderStateMixin {
   late final AnimationController _phaseCtrl;
+
+  InfinityFmViewState get _vs => widget.viewState;
 
   @override
   void initState() {
@@ -84,8 +46,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
   }
 
   bool get _shouldAnimate =>
-      widget.state == MusicPlaybackState.playing ||
-      widget.state == MusicPlaybackState.generating;
+      _vs.state == MusicPlaybackState.playing ||
+      _vs.state == MusicPlaybackState.generating;
 
   void _syncTicker(bool animationsDisabled) {
     if (_shouldAnimate && !animationsDisabled) {
@@ -119,16 +81,16 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final totalMs = widget.durationMs > 0
-        ? widget.durationMs
-        : (widget.tune.effectiveDurationSecs * 1000).round();
-    final posMs = widget.positionMs.clamp(0, totalMs);
+    final totalMs = _vs.durationMs > 0
+        ? _vs.durationMs
+        : (_vs.tune.effectiveDurationSecs * 1000).round();
+    final posMs = _vs.positionMs.clamp(0, totalMs);
     final progress = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
-    final effectiveLyrics = widget.tune.effectiveLyrics;
+    final effectiveLyrics = _vs.tune.effectiveLyrics;
     final showLyrics = effectiveLyrics.isNotEmpty;
     final metaText =
-        '${widget.tune.effectiveBpm} BPM · ${widget.tune.effectiveKeyscale}'
-        '${widget.segmentsPlayed > 0 && widget.playingFavoriteId == null ? ' · ${s.radioTotalSegments(widget.segmentsPlayed)}' : ''}';
+        '${_vs.tune.effectiveBpm} BPM · ${_vs.tune.effectiveKeyscale}'
+        '${_vs.segmentsPlayed > 0 && _vs.playingFavoriteId == null ? ' · ${s.radioTotalSegments(_vs.segmentsPlayed)}' : ''}';
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -153,10 +115,10 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                         painter: _BraunWaveformPainter(
                           palette: pal,
                           phase: _phaseCtrl.value,
-                          amplitude: widget.amplitude,
+                          amplitude: _vs.amplitude,
                           progress: progress,
-                          state: widget.state,
-                          bufferedNext: widget.bufferedNext,
+                          state: _vs.state,
+                          bufferedNext: _vs.bufferedNext,
                         ),
                       ),
                     ),
@@ -261,7 +223,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
   }
 
   Widget _buildStatusBand(AppStrings s, MorandiPalette pal) {
-    if (widget.savedBannerActive) {
+    if (_vs.savedBannerActive) {
       return Semantics(
         liveRegion: true,
         child: Text(
@@ -279,7 +241,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
         ),
       );
     }
-    if (widget.saveFailedBanner) {
+    if (_vs.saveFailedBanner) {
       return Semantics(
         liveRegion: true,
         child: Text(
@@ -298,49 +260,49 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
     }
 
     final showPrebufferStepper =
-        widget.waitingForLatePrebuffer &&
-        (widget.state == MusicPlaybackState.idle ||
-            widget.state == MusicPlaybackState.generating) &&
-        widget.prebufferStage != MusicGenStage.none;
+        _vs.waitingForLatePrebuffer &&
+        (_vs.state == MusicPlaybackState.idle ||
+            _vs.state == MusicPlaybackState.generating) &&
+        _vs.prebufferStage != MusicGenStage.none;
     if (showPrebufferStepper) {
       return _buildStageStepper(
         s,
         pal,
-        stage: widget.prebufferStage,
-        stageCurrent: widget.prebufferStageCurrent,
-        stageTotal: widget.prebufferStageTotal,
+        stage: _vs.prebufferStage,
+        stageCurrent: _vs.prebufferStageCurrent,
+        stageTotal: _vs.prebufferStageTotal,
       );
     }
 
-    switch (widget.state) {
+    switch (_vs.state) {
       case MusicPlaybackState.generating:
         return _buildStageStepper(
           s,
           pal,
-          stage: widget.stage,
-          stageCurrent: widget.stageCurrent,
-          stageTotal: widget.stageTotal,
+          stage: _vs.stage,
+          stageCurrent: _vs.stageCurrent,
+          stageTotal: _vs.stageTotal,
         );
       case MusicPlaybackState.playing:
-        final thermalHint = widget.thermalLevel == 'critical'
+        final thermalHint = _vs.thermalLevel == 'critical'
             ? s.radioThermalCriticalHint
-            : widget.thermalLevel == 'severe'
+            : _vs.thermalLevel == 'severe'
             ? s.radioThermalSevereHint
             : null;
-        final isThermalDegraded = thermalHint != null && widget.playingFavoriteId == null;
-        final bufferedSecs = (widget.bufferedMs > 0
-                ? widget.bufferedMs / 1000
-                : widget.tune.effectiveDurationSecs)
+        final isThermalDegraded = thermalHint != null && _vs.playingFavoriteId == null;
+        final bufferedSecs = (_vs.bufferedMs > 0
+                ? _vs.bufferedMs / 1000
+                : _vs.tune.effectiveDurationSecs)
             .round();
-        final text = widget.playingFavoriteId != null
+        final text = _vs.playingFavoriteId != null
             ? s.radioStatusPlayingFavorite
             : isThermalDegraded
             ? thermalHint
-            : widget.bufferedNext
-            ? (widget.rollingContinuation
+            : _vs.bufferedNext
+            ? (_vs.rollingContinuation
                   ? s.radioStatusRollingBuffered(bufferedSecs)
                   : s.radioStatusPlayingBuffered(bufferedSecs))
-            : (widget.rollingContinuation
+            : (_vs.rollingContinuation
                   ? s.radioStatusRollingPreparing
                   : s.radioStatusPlayingPreparing);
         return Semantics(
@@ -356,11 +318,11 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
             style: TextStyle(
               color: isThermalDegraded
                   ? const Color(0xFFF3C99F)
-                  : widget.bufferedNext
+                  : _vs.bufferedNext
                   ? pal.accent.withValues(alpha: 0.94)
                   : pal.inkSecondary.withValues(alpha: 0.90),
               fontSize: 12.5,
-              fontWeight: widget.bufferedNext && !isThermalDegraded
+              fontWeight: _vs.bufferedNext && !isThermalDegraded
                   ? FontWeight.w500
                   : FontWeight.w400,
               letterSpacing: 0.25,
@@ -580,175 +542,4 @@ class _BraunWaveformPainter extends CustomPainter {
       oldDelegate.progress != progress ||
       oldDelegate.state != state ||
       oldDelegate.bufferedNext != bufferedNext;
-}
-
-/// Strict 5-button Infinity FM bottom transport deck.
-/// - All buttons use 1.5px Braun `PlayerIcon` symbols and `>= 48dp` tap targets.
-/// - Center primary play/pause reuses naked 48px `TransportKey(primary: true)`
-///   with zero outer circle, zero border, and zero filled background.
-class InfinityFmControls extends StatelessWidget {
-  const InfinityFmControls({
-    super.key,
-    required this.palette,
-    required this.compact,
-    required this.state,
-    this.waitingForLatePrebuffer = false,
-    required this.isFavorited,
-    required this.savingFavorite,
-    required this.onTune,
-    required this.onSkip,
-    required this.onPlayPause,
-    required this.onFavorite,
-    required this.onLibrary,
-  });
-
-  final MorandiPalette palette;
-  final bool compact;
-  final MusicPlaybackState state;
-  final bool waitingForLatePrebuffer;
-  final bool isFavorited;
-  final bool savingFavorite;
-  final VoidCallback onTune;
-  final VoidCallback onSkip;
-  final VoidCallback onPlayPause;
-  final VoidCallback onFavorite;
-  final VoidCallback onLibrary;
-
-  @override
-  Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final secondaryColor = palette.ink.withValues(alpha: 0.80);
-    final showPauseForLateWait =
-        state == MusicPlaybackState.idle && waitingForLatePrebuffer;
-    final playIcon = switch (state) {
-      MusicPlaybackState.playing => Icons.pause_rounded,
-      MusicPlaybackState.generating => Icons.stop_rounded,
-      _ => showPauseForLateWait
-          ? Icons.pause_rounded
-          : Icons.play_arrow_rounded,
-    };
-    final playLabel = switch (state) {
-      MusicPlaybackState.playing => s.radioPauseTooltip,
-      MusicPlaybackState.generating => s.radioStopGeneratingTooltip,
-      _ => showPauseForLateWait ? s.radioPauseTooltip : s.radioPlayTooltip,
-    };
-
-    return Padding(
-      key: const Key('music_controls_slot'),
-      padding: EdgeInsets.symmetric(
-        horizontal: 14,
-        vertical: compact ? 8 : 14,
-      ),
-      child: SizedBox(
-        height: 64,
-        child: Row(
-          children: [
-            Expanded(
-              child: _SecondaryKey(
-                key: const Key('music_tune_btn'),
-                label: s.radioTuneTooltip,
-                symbol: PlayerSymbol.sliders,
-                color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onTune();
-                },
-              ),
-            ),
-            Expanded(
-              child: _SecondaryKey(
-                key: const Key('music_skip_btn'),
-                label: s.radioSkipTooltip,
-                symbol: PlayerSymbol.skipNext,
-                color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onSkip();
-                },
-              ),
-            ),
-            Expanded(
-              child: SizedBox(
-                height: 64,
-                child: TransportKey(
-                  key: const Key('music_play_btn'),
-                  label: playLabel,
-                  icon: playIcon,
-                  color: palette.ink,
-                  primary: true,
-                  busy: state == MusicPlaybackState.generating,
-                  onTap: onPlayPause,
-                ),
-              ),
-            ),
-            Expanded(
-              child: _SecondaryKey(
-                key: const Key('music_favorite_btn'),
-                label: s.radioFavoriteTooltip,
-                symbol: isFavorited
-                    ? PlayerSymbol.heartFilled
-                    : PlayerSymbol.heart,
-                color: isFavorited ? palette.accent : secondaryColor,
-                onTap: savingFavorite
-                    ? null
-                    : () {
-                        HapticFeedback.heavyImpact();
-                        onFavorite();
-                      },
-              ),
-            ),
-            Expanded(
-              child: _SecondaryKey(
-                key: const Key('music_library_btn'),
-                label: s.radioLibraryTooltip,
-                symbol: PlayerSymbol.musicList,
-                color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onLibrary();
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SecondaryKey extends StatelessWidget {
-  const _SecondaryKey({
-    super.key,
-    required this.label,
-    required this.symbol,
-    required this.color,
-    required this.onTap,
-  });
-
-  final String label;
-  final PlayerSymbol symbol;
-  final Color color;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      enabled: onTap != null,
-      label: label,
-      child: Tooltip(
-        message: label,
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(14),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 56),
-            child: Center(
-              child: PlayerIcon(symbol, size: 22, color: color),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

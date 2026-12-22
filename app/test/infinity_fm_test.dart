@@ -2169,10 +2169,14 @@ void main() {
               body: InfinityFmControls(
                 palette: RadioPreset.defaultPresets.first.palette,
                 compact: false,
-                state: state,
-                waitingForLatePrebuffer: waiting,
-                isFavorited: false,
-                savingFavorite: false,
+                viewState: InfinityFmViewState(
+                  preset: RadioPreset.defaultPresets.first,
+                  tune: const MusicTuneConfig(),
+                  state: state,
+                  waitingForLatePrebuffer: waiting,
+                  isFavorited: false,
+                  savingFavorite: false,
+                ),
                 onTune: () {},
                 onSkip: () {},
                 onPlayPause: () {},
