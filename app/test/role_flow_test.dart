@@ -1047,14 +1047,8 @@ void main() {
 
         final customRow = find.byKey(const ValueKey('voice_row_night0'));
         final builtinRow = find.byKey(const ValueKey('voice_row_natural'));
-        final customPlay = find.descendant(
-          of: customRow,
-          matching: find.byIcon(Icons.play_arrow_rounded),
-        );
-        final builtinPlay = find.descendant(
-          of: builtinRow,
-          matching: find.byIcon(Icons.play_arrow_rounded),
-        );
+        final customPlay = find.byKey(const ValueKey('voice_row_symbol_night0'));
+        final builtinPlay = find.byKey(const ValueKey('voice_row_symbol_natural'));
         final customManage = find.byKey(const ValueKey('manage_night0'));
         expect(customPlay, findsOneWidget);
         expect(builtinPlay, findsOneWidget);
