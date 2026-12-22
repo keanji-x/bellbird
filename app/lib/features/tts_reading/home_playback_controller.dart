@@ -137,6 +137,7 @@ class HomePlaybackController extends ChangeNotifier {
       AppLanguage.en => 'en',
       AppLanguage.es => 'es',
       AppLanguage.zh => 'zh',
+      AppLanguage.th => 'th',
       AppLanguage.system => _resolveSystemLanguageCode(),
     };
   }
@@ -198,6 +199,16 @@ class HomePlaybackController extends ChangeNotifier {
     _languageController?.setPreference(next);
     await bridge.setAppLanguage(next.storageKey);
     if (!_disposed) _saveUiAppearance(currentVoice);
+  }
+
+  /// Re-reads the platform's per-app language preference (e.g. after returning
+  /// from Android 13+ System Settings -> App Languages) without letting stale
+  /// async responses overwrite a newer in-app selection.
+  Future<void> refreshAppLanguage() async {
+    final langRevision = _languageRevision;
+    final raw = await bridge.getAppLanguage();
+    if (_disposed || langRevision != _languageRevision) return;
+    _languageController?.setPreference(AppLanguage.fromStorageKey(raw));
   }
 
   void _setPreview(

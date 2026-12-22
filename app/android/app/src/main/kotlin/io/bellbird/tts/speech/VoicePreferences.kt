@@ -1,6 +1,9 @@
 package io.bellbird.tts.speech
 
+import android.app.LocaleManager
 import android.content.Context
+import android.os.Build
+import android.os.LocaleList
 import android.provider.Settings
 import io.bellbird.tts.engine.StrictJsonParser
 import io.bellbird.tts.packaging.BbpackInstaller
@@ -25,12 +28,14 @@ object VoicePreferences {
     private const val KEY_PREFERRED_LOCAL_MODEL = "preferred_local_model"
     private const val KEY_MODEL_BENCHMARKS_JSON = "model_benchmarks_json"
     private const val KEY_APP_LANGUAGE = "app_language"
+    private const val KEY_LOCALE_MANAGER_MIGRATED = "locale_manager_migrated"
     private const val KEY_LAST_UI_PALETTE = "last_ui_palette"
     private const val KEY_LAST_UI_TITLE = "last_ui_title"
     const val APP_LANGUAGE_SYSTEM = "system"
     const val APP_LANGUAGE_EN = "en"
     const val APP_LANGUAGE_ES = "es"
     const val APP_LANGUAGE_ZH = "zh"
+    const val APP_LANGUAGE_TH = "th"
     const val DEFAULT_VOICE_ID = "voxcpm_default"
 
     const val PROSODY_MODE_OFF = 0
@@ -73,18 +78,99 @@ object VoicePreferences {
         prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()
     }
 
-    internal fun normalizeAppLanguage(raw: String?): String = when (raw?.trim()?.lowercase()) {
-        APP_LANGUAGE_EN -> APP_LANGUAGE_EN
-        APP_LANGUAGE_ES -> APP_LANGUAGE_ES
-        APP_LANGUAGE_ZH -> APP_LANGUAGE_ZH
-        else -> APP_LANGUAGE_SYSTEM
+    internal data class AppLanguageResolution(
+        val language: String,
+        val shouldMigrateToLocaleManager: Boolean,
+    )
+
+    internal fun normalizeAppLanguage(raw: String?): String {
+        val trimmed = raw?.trim()?.lowercase().orEmpty()
+        if (trimmed.isEmpty() || trimmed == APP_LANGUAGE_SYSTEM) return APP_LANGUAGE_SYSTEM
+        val primary = trimmed.substringBefore('-').substringBefore('_')
+        return when (primary) {
+            APP_LANGUAGE_EN -> APP_LANGUAGE_EN
+            APP_LANGUAGE_ES -> APP_LANGUAGE_ES
+            APP_LANGUAGE_ZH -> APP_LANGUAGE_ZH
+            APP_LANGUAGE_TH -> APP_LANGUAGE_TH
+            else -> APP_LANGUAGE_SYSTEM
+        }
     }
 
-    fun getAppLanguage(context: Context): String =
-        normalizeAppLanguage(prefs(context).getString(KEY_APP_LANGUAGE, APP_LANGUAGE_SYSTEM))
+    internal fun resolveAppLanguageState(
+        systemPerAppTag: String?,
+        storedPref: String?,
+        migratedToLocaleManager: Boolean,
+    ): AppLanguageResolution {
+        if (!systemPerAppTag.isNullOrBlank()) {
+            return AppLanguageResolution(
+                language = normalizeAppLanguage(systemPerAppTag),
+                shouldMigrateToLocaleManager = false,
+            )
+        }
+        val storedNormalized = normalizeAppLanguage(storedPref)
+        if (!migratedToLocaleManager && storedNormalized != APP_LANGUAGE_SYSTEM) {
+            return AppLanguageResolution(
+                language = storedNormalized,
+                shouldMigrateToLocaleManager = true,
+            )
+        }
+        return AppLanguageResolution(
+            language = APP_LANGUAGE_SYSTEM,
+            shouldMigrateToLocaleManager = false,
+        )
+    }
+
+    internal fun resolveAppLanguage(
+        systemPerAppTag: String?,
+        storedPref: String?,
+        migratedToLocaleManager: Boolean,
+    ): String = resolveAppLanguageState(
+        systemPerAppTag = systemPerAppTag,
+        storedPref = storedPref,
+        migratedToLocaleManager = migratedToLocaleManager,
+    ).language
+
+    fun getAppLanguage(context: Context): String {
+        val p = prefs(context)
+        val storedPref = p.getString(KEY_APP_LANGUAGE, APP_LANGUAGE_SYSTEM)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val localeManager = context.applicationContext.getSystemService(LocaleManager::class.java)
+            val systemTag = localeManager?.applicationLocales
+                ?.takeIf { !it.isEmpty }
+                ?.get(0)
+                ?.toLanguageTag()
+            val migrated = p.getBoolean(KEY_LOCALE_MANAGER_MIGRATED, false)
+            val resolution = resolveAppLanguageState(
+                systemPerAppTag = systemTag,
+                storedPref = storedPref,
+                migratedToLocaleManager = migrated,
+            )
+            if (resolution.shouldMigrateToLocaleManager && localeManager != null) {
+                localeManager.applicationLocales = LocaleList.forLanguageTags(resolution.language)
+                p.edit().putBoolean(KEY_LOCALE_MANAGER_MIGRATED, true).apply()
+            } else if (!migrated && !systemTag.isNullOrBlank()) {
+                p.edit().putBoolean(KEY_LOCALE_MANAGER_MIGRATED, true).apply()
+            }
+            return resolution.language
+        }
+        return normalizeAppLanguage(storedPref)
+    }
 
     fun setAppLanguage(context: Context, language: String?) {
-        prefs(context).edit().putString(KEY_APP_LANGUAGE, normalizeAppLanguage(language)).apply()
+        val normalized = normalizeAppLanguage(language)
+        val editor = prefs(context).edit().putString(KEY_APP_LANGUAGE, normalized)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val localeManager = context.applicationContext.getSystemService(LocaleManager::class.java)
+            if (localeManager != null) {
+                localeManager.applicationLocales = if (normalized == APP_LANGUAGE_SYSTEM) {
+                    LocaleList.getEmptyLocaleList()
+                } else {
+                    LocaleList.forLanguageTags(normalized)
+                }
+                editor.putBoolean(KEY_LOCALE_MANAGER_MIGRATED, true)
+            }
+        }
+        editor.apply()
     }
 
     internal fun getLastUiPalette(sharedPrefs: android.content.SharedPreferences): String? =

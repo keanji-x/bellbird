@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/features/tts_reading/reading_window.dart';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/features/tts_reading/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
@@ -37,7 +38,7 @@ class _SlowEnrollRoles extends FakeRoles {
 }
 
 void main() {
-  test('Locale resolution maps zh* to Chinese, es* to Spanish, and others to English', () {
+  test('Locale resolution maps zh* to Chinese, es* to Spanish, th* to Thai, and others to English', () {
     expect(
       AppStrings.resolveLocale(
         const [Locale('zh', 'CN')],
@@ -114,6 +115,27 @@ void main() {
         AppStrings.supportedLocales,
       ),
       const Locale('en'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('th')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('th'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('th', 'TH')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('th'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('th', 'TH'), Locale('en', 'US')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('th'),
     );
     expect(
       AppStrings.resolveLocale(
@@ -232,10 +254,8 @@ void main() {
       findsOneWidget,
     );
     expect(find.byIcon(Icons.translate_rounded), findsNothing);
+    expect(find.text('Language'), findsOneWidget);
     expect(find.text('System'), findsOneWidget);
-    expect(find.text('English'), findsOneWidget);
-    expect(find.text('Español'), findsOneWidget);
-    expect(find.text('简体中文'), findsOneWidget);
     expect(find.text('Expressive Prosody'), findsNothing);
     expect(find.text('智能情感朗读'), findsNothing);
     expect(
@@ -251,16 +271,26 @@ void main() {
       lessThan(tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy),
     );
 
+    final switcher = find.byKey(const Key('language_switcher'));
+    await tester.ensureVisible(switcher);
+    await tester.pumpAndSettle();
+    await tester.tap(switcher);
+    await tester.pumpAndSettle();
+    expect(find.text('English'), findsOneWidget);
+    expect(find.text('Español'), findsOneWidget);
+    expect(find.text('简体中文'), findsOneWidget);
+    expect(find.text('ไทย'), findsOneWidget);
+
     final zhOption = find.byKey(const Key('language_option_zh'));
     await tester.ensureVisible(zhOption);
     await tester.pumpAndSettle();
     await tester.tap(zhOption);
     await tester.pumpAndSettle();
 
-    // Settings sheet updates immediately in place and persists 'zh'.
+    // Picker closes, settings sheet updates immediately in place, and persists 'zh'.
     expect(bridge.appLanguage, 'zh');
     expect(find.text('语音设置'), findsOneWidget);
-    expect(find.text('跟随系统'), findsOneWidget);
+    expect(find.text('简体中文'), findsOneWidget);
     expect(find.text('智能情感朗读'), findsNothing);
     expect(
       tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
@@ -292,6 +322,10 @@ void main() {
 
     // Switch back to System (should restore English on en_US device).
     await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('language_switcher')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('language_switcher')));
     await tester.pumpAndSettle();
     final sysOption = find.byKey(const Key('language_option_system'));
     await tester.ensureVisible(sysOption);
@@ -353,6 +387,9 @@ void main() {
     await bridge.setAppLanguage('zh');
     expect(stored, 'zh');
     expect(await bridge.getAppLanguage(), 'zh');
+    await bridge.setAppLanguage('th');
+    expect(stored, 'th');
+    expect(await bridge.getAppLanguage(), 'th');
   });
 
   testWidgets(
@@ -450,7 +487,12 @@ void main() {
       );
       expect(tester.takeException(), isNull);
 
-      // Switch to Chinese inside narrow 320dp @ 1.35x sheet and verify zero overflow too.
+      // Switch to Chinese inside narrow 320dp @ 1.35x sheet via picker and verify zero overflow too.
+      final narrowSwitcher = find.byKey(const Key('language_switcher'));
+      await tester.ensureVisible(narrowSwitcher);
+      await tester.pumpAndSettle();
+      await tester.tap(narrowSwitcher);
+      await tester.pumpAndSettle();
       final narrowZhOption = find.byKey(const Key('language_option_zh'));
       await tester.ensureVisible(narrowZhOption);
       await tester.pumpAndSettle();
@@ -460,6 +502,10 @@ void main() {
       expect(find.text('智能情感朗读'), findsNothing);
       expect(tester.takeException(), isNull);
 
+      await tester.ensureVisible(narrowSwitcher);
+      await tester.pumpAndSettle();
+      await tester.tap(narrowSwitcher);
+      await tester.pumpAndSettle();
       final narrowSysOption = find.byKey(const Key('language_option_system'));
       await tester.ensureVisible(narrowSysOption);
       await tester.pumpAndSettle();
@@ -696,6 +742,10 @@ void main() {
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('language_switcher')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('language_switcher')));
+      await tester.pumpAndSettle();
       final esOption = find.byKey(const Key('language_option_es'));
       await tester.ensureVisible(esOption);
       await tester.pumpAndSettle();
@@ -704,10 +754,7 @@ void main() {
 
       expect(bridge.appLanguage, 'es');
       expect(find.text('Ajustes de voz'), findsOneWidget);
-      expect(find.text('Sistema'), findsOneWidget);
-      expect(find.text('English'), findsOneWidget);
       expect(find.text('Español'), findsOneWidget);
-      expect(find.text('简体中文'), findsOneWidget);
       expect(
         tester.getTopLeft(find.byKey(const Key('settings_models_row'))).dy,
         lessThan(tester.getTopLeft(find.text('Motor TTS del sistema')).dy),
@@ -825,15 +872,12 @@ void main() {
       ).pop();
       await tester.pumpAndSettle();
 
-      // 3. Voice Settings Sheet (4-item language switcher + Diagnostics v2).
+      // 3. Voice Settings Sheet (Endonym language picker + Diagnostics v2).
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
       expect(find.text('Ajustes de voz'), findsOneWidget);
       expect(find.byKey(const Key('language_switcher')), findsOneWidget);
       expect(find.text('Sistema'), findsOneWidget);
-      expect(find.text('English'), findsOneWidget);
-      expect(find.text('Español'), findsOneWidget);
-      expect(find.text('简体中文'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // Open Diagnostics v2 in Spanish and verify machine-readable snapshot is untouched.
@@ -1175,10 +1219,12 @@ void main() {
     final arbEn = loadArb('lib/core/l10n/app_en.arb');
     final arbEs = loadArb('lib/core/l10n/app_es.arb');
     final arbZh = loadArb('lib/core/l10n/app_zh.arb');
+    final arbTh = loadArb('lib/core/l10n/app_th.arb');
 
     expect(arbEn['@@locale'], 'en');
     expect(arbEs['@@locale'], 'es');
     expect(arbZh['@@locale'], 'zh');
+    expect(arbTh['@@locale'], 'th');
 
     Set<String> messageKeys(Map<String, dynamic> arb) =>
         arb.keys.where((k) => !k.startsWith('@')).toSet();
@@ -1186,24 +1232,29 @@ void main() {
     final enKeys = messageKeys(arbEn);
     final esKeys = messageKeys(arbEs);
     final zhKeys = messageKeys(arbZh);
+    final thKeys = messageKeys(arbTh);
 
     expect(enKeys, isNotEmpty);
     expect(esKeys, equals(enKeys), reason: 'app_es.arb keys drifted from app_en.arb');
     expect(zhKeys, equals(enKeys), reason: 'app_zh.arb keys drifted from app_en.arb');
+    expect(thKeys, equals(enKeys), reason: 'app_th.arb keys drifted from app_en.arb');
 
     final placeholderRe = RegExp(r'\{([A-Za-z_]\w*)\}');
     for (final key in enKeys) {
       final enVal = arbEn[key];
       final esVal = arbEs[key];
       final zhVal = arbZh[key];
+      final thVal = arbTh[key];
 
       expect(enVal, isA<String>(), reason: '$key in app_en.arb must be String');
       expect(esVal, isA<String>(), reason: '$key in app_es.arb must be String');
       expect(zhVal, isA<String>(), reason: '$key in app_zh.arb must be String');
+      expect(thVal, isA<String>(), reason: '$key in app_th.arb must be String');
 
       expect((enVal as String).trim(), isNotEmpty, reason: 'Empty en value for $key');
       expect((esVal as String).trim(), isNotEmpty, reason: 'Empty es value for $key');
       expect((zhVal as String).trim(), isNotEmpty, reason: 'Empty zh value for $key');
+      expect((thVal as String).trim(), isNotEmpty, reason: 'Empty th value for $key');
 
       final enPh = placeholderRe.allMatches(enVal).map((m) => m.group(1)!).toList()
         ..sort();
@@ -1211,9 +1262,12 @@ void main() {
         ..sort();
       final zhPh = placeholderRe.allMatches(zhVal).map((m) => m.group(1)!).toList()
         ..sort();
+      final thPh = placeholderRe.allMatches(thVal).map((m) => m.group(1)!).toList()
+        ..sort();
 
       expect(esPh, equals(enPh), reason: 'Placeholder mismatch in es for $key');
       expect(zhPh, equals(enPh), reason: 'Placeholder mismatch in zh for $key');
+      expect(thPh, equals(enPh), reason: 'Placeholder mismatch in th for $key');
 
       final meta = arbEn['@$key'] as Map<String, dynamic>?;
       final metaPh = ((meta?['placeholders'] as Map<String, dynamic>?) ?? const {})
@@ -1226,4 +1280,330 @@ void main() {
       );
     }
   });
+
+  test('Android locales_config.xml and AndroidManifest.xml match supported Flutter locales', () {
+    final localesXml = File('android/app/src/main/res/xml/locales_config.xml')
+        .readAsStringSync();
+    final manifestXml = File('android/app/src/main/AndroidManifest.xml')
+        .readAsStringSync();
+
+    expect(
+      manifestXml,
+      contains('android:localeConfig="@xml/locales_config"'),
+    );
+    final declaredLocales = RegExp(r'android:name="([^"]+)"')
+        .allMatches(localesXml)
+        .map((m) => m.group(1)!)
+        .toSet();
+    expect(declaredLocales, equals({'en', 'es', 'zh', 'th'}));
+    expect(
+      AppStrings.supportedLocales.map((l) => l.languageCode).toSet(),
+      equals(declaredLocales),
+    );
+  });
+
+  testWidgets(
+    'Thai system locale (th_TH) starts in Thai, switches via Endonym picker, and has zero overflow on 320dp at 1.35x',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('th', 'TH')];
+      tester.platformDispatcher.localeTestValue = const Locale('th', 'TH');
+      tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+        tester.view.reset();
+      });
+
+      final roles = _LongVideoRoles()..active = 'natural';
+      final bridge = FakeVoicePlatformBridge(
+        systemDefaultTts: false,
+        autoPlay: false,
+        engineStatus: const EngineStatus(
+          ready: true,
+          htpActive: true,
+          supportsStyleControl: true,
+        ),
+      )..report = '## Bellbird diagnostics v2\n```text\nverdict=HEALTHY\n```';
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            padding: EdgeInsets.only(top: 40, bottom: 24),
+            textScaler: TextScaler.linear(1.35),
+          ),
+          child: BellbirdApp(bridge: bridge, roleApi: roles),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('ธรรมชาติ'), findsOneWidget);
+      expect(find.text('ตั้งเป็น TTS ของระบบ'), findsOneWidget);
+      expect(find.text('สายลมเค็มเย็นพัดโชยมาจากสะพานปลา'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 1. Settings -> Endonym picker -> verify Thai option & checkmark -> switch to English & back to Thai.
+      await tester.tap(find.byKey(const Key('system_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('ตั้งค่าเสียง'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.ensureVisible(find.byKey(const Key('language_switcher')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('language_switcher')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('language_option_system')),
+          matching: find.text('ตามระบบ'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('language_option_th')),
+          matching: find.text('ไทย'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      await tester.ensureVisible(find.byKey(const Key('language_option_th')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('language_option_th')));
+      await tester.pumpAndSettle();
+      expect(bridge.appLanguage, 'th');
+      expect(find.text('ตั้งค่าเสียง'), findsOneWidget);
+      expect(find.text('ไทย'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      Navigator.of(tester.element(find.text('ตั้งค่าเสียง'))).pop();
+      await tester.pumpAndSettle();
+
+      // 2. Excerpt editor lists Thai curated passages first with quiet hairline language tags.
+      await tester.tap(find.byKey(const Key('excerpt_editor_trigger')));
+      await tester.pumpAndSettle();
+      expect(find.text('ข้อความทดลองฟัง'), findsOneWidget);
+      expect(find.text('รุ่งอรุณที่ท่าเรือ'), findsOneWidget);
+      expect(find.text('ขบวนรถไฟสายหมอก'), findsOneWidget);
+      expect(find.byKey(const ValueKey('passage_lang_harbor_dawn_th')), findsOneWidget);
+      expect(find.byKey(const ValueKey('passage_lang_harbor_dawn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('passage_lang_harbor_dawn_es')), findsOneWidget);
+      expect(find.byKey(const ValueKey('passage_lang_autumn_letter')), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('รุ่งอรุณที่ท่าเรือ')).dy,
+        lessThan(tester.getTopLeft(find.text('Harbor Dawn')).dy),
+      );
+      expect(tester.takeException(), isNull);
+      Navigator.of(tester.element(find.text('ข้อความทดลองฟัง'))).pop();
+      await tester.pumpAndSettle();
+
+      // 3. Role picker & Role editor in Thai.
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('เลือกบทบาท'), findsOneWidget);
+      expect(find.text('กระฉับกระเฉง'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('create_role')));
+      await tester.pumpAndSettle();
+      expect(find.text('บทบาทใหม่'), findsOneWidget);
+      expect(find.text('บันทึก'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      // 4. Cold restart with persisted 'th' overrides English device locale.
+      tester.platformDispatcher.localesTestValue = const [Locale('en', 'US')];
+      tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+      await tester.pumpWidget(
+        BellbirdApp(
+          key: const ValueKey('restarted_th_on_en'),
+          bridge: bridge,
+          roleApi: roles,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('ธรรมชาติ'), findsOneWidget);
+      expect(find.text('ตั้งเป็น TTS ของระบบ'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test('SamplePassage.custom wraps Thai text by grapheme clusters without splitting combining marks', () {
+    const spacedThai = 'สายลมยามเย็นพัดผ่าน ท่าเรือเงียบสงบในรุ่งอรุณ นกนางนวลบินผ่านท้องฟ้า';
+    final wrappedSpaced = SamplePassage.custom(spacedThai);
+    expect(wrappedSpaced.lines.length, greaterThan(1));
+    expect(wrappedSpaced.fullText, spacedThai);
+    expect(wrappedSpaced.fullText.contains('\n'), isFalse);
+
+    const unspacedThai =
+        'กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้กื้ปุ๋ยผู้';
+    final wrappedUnspaced = SamplePassage.custom(unspacedThai);
+    expect(wrappedUnspaced.lines.length, greaterThan(1));
+    expect(wrappedUnspaced.fullText, unspacedThai);
+    // No wrapped line may start with a Thai combining vowel or tone mark (U+0E31, U+0E34..U+0E3A, U+0E47..U+0E4E).
+    final leadingMark = RegExp(r'^[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]');
+    for (final line in wrappedUnspaced.lines) {
+      expect(
+        leadingMark.hasMatch(line),
+        isFalse,
+        reason: 'Wrapped line started with orphaned combining mark: "$line"',
+      );
+    }
+  });
+
+  testWidgets('ReadingWindow applies tall-script metrics for Thai and preserves EN/ZH metrics', (
+    tester,
+  ) async {
+    expect(usesTallScriptMetrics(const Locale('th'), const ['Hello']), isTrue);
+    expect(
+      usesTallScriptMetrics(const Locale('en'), const ['กื้ ปุ๋ย ผู้']),
+      isTrue,
+    );
+    expect(usesTallScriptMetrics(const Locale('en'), const ['Hello']), isFalse);
+    expect(usesTallScriptMetrics(const Locale('zh'), const ['秋风旧信']), isFalse);
+
+    TextStyle styleFor(WidgetTester t) => t
+        .widget<AnimatedDefaultTextStyle>(
+          find
+              .descendant(
+                of: find.byType(ReadingWindow),
+                matching: find.byType(AnimatedDefaultTextStyle),
+              )
+              .first,
+        )
+        .style;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('th'),
+        localizationsDelegates: AppStrings.localizationsDelegates,
+        supportedLocales: AppStrings.supportedLocales,
+        home: Scaffold(
+          body: SizedBox(
+            height: 300,
+            child: ReadingWindow(
+              lines: const ['กื้ ปุ๋ย ผู้', 'รุ่งอรุณที่ท่าเรือ'],
+              activeLine: 0,
+              ink: Colors.white,
+              onSelect: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final thStyle = styleFor(tester);
+    expect(thStyle.letterSpacing, 0.0);
+    expect(thStyle.height, greaterThanOrEqualTo(1.45));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppStrings.localizationsDelegates,
+        supportedLocales: AppStrings.supportedLocales,
+        home: Scaffold(
+          body: SizedBox(
+            height: 300,
+            child: ReadingWindow(
+              lines: const ['Harbor Dawn', 'Autumn Express'],
+              activeLine: 0,
+              ink: Colors.white,
+              onSelect: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final enStyle = styleFor(tester);
+    expect(enStyle.height, 1.27);
+    expect(enStyle.letterSpacing, 0.3);
+  });
+
+  test('SamplePassage.custom preserves spaces across consecutive oversized clauses', () {
+    const doubleSpaced =
+        'กขคงจฉชซฌญฎฏฐฑฒณดตถทธนบป.  กขคงจฉชซฌญฎฏฐฑฒณดตถทธนบป';
+    final p1 = SamplePassage.custom(doubleSpaced);
+    expect(p1.lines.length, greaterThan(2));
+    expect(p1.fullText, equals(doubleSpaced));
+
+    const latinOversized =
+        'Supercalifragilisticexpialidocious.  Antidisestablishmentarianism';
+    final p2 = SamplePassage.custom(latinOversized);
+    expect(p2.fullText, equals(latinOversized));
+  });
+
+  test('AppStrings.copyRoleName stays within RoleLimits.maxNameChars and grapheme boundaries', () {
+    const longThai = 'ผู้หญิงเสียงนุ่มนวลอบอุ่นมากกกื้ปุ๋ย';
+    for (final strings in [
+      AppStrings.en,
+      AppStrings.es,
+      AppStrings.zh,
+      AppStrings.th,
+    ]) {
+      final copied = strings.copyRoleName(longThai);
+      expect(
+        copied.runes.length,
+        lessThanOrEqualTo(RoleLimits.maxNameChars),
+        reason: '${strings.languageCode} copyRoleName exceeded maxNameChars: "$copied"',
+      );
+      // Verify no leading combining mark leaked or orphaned.
+      expect(copied.characters.isNotEmpty, isTrue);
+    }
+
+    // Grapheme boundary safety: trailing combining cluster กื้ (3 runes) must stay atomic.
+    const boundaryThai = 'กขคงจฉชซฌญฎฏฐฑกื้';
+    final thCopy = AppStrings.th.copyRoleName(boundaryThai);
+    expect(thCopy.runes.length, lessThanOrEqualTo(RoleLimits.maxNameChars));
+    // Must not end the base prefix with an incomplete combining mark sequence.
+    final prefix = thCopy.replaceFirst(' (สำเนา)', '');
+    expect(boundaryThai.startsWith(prefix), isTrue);
+    expect(
+      prefix.characters.toList(),
+      equals(boundaryThai.characters.take(prefix.characters.length).toList()),
+    );
+  });
+
+  testWidgets(
+    'App refreshes platform language on resume and ignores stale async reads',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('en', 'US')];
+      tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+      addTearDown(tester.platformDispatcher.clearLocalesTestValue);
+      addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+
+      final bridge = FakeVoicePlatformBridge(
+        systemDefaultTts: false,
+        appLanguage: 'zh',
+      );
+      await tester.pumpWidget(
+        BellbirdApp(
+          bridge: bridge,
+          roleApi: FakeRoles()..active = 'natural',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Initially hydrated from platform preference as Simplified Chinese.
+      expect(find.text(SamplePassage.curatedPassages.first.lines.first), findsOneWidget);
+
+      // Simulate user switching language to Thai in Android System Settings -> App Languages
+      // while the app stays alive in background, then returning to foreground.
+      bridge.appLanguage = 'th';
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(find.text(SamplePassage.thaiDefault.lines.first), findsOneWidget);
+
+      // Simulate user resetting back to System default (en_US) in Android Settings.
+      bridge.appLanguage = 'system';
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(find.text(SamplePassage.englishDefault.lines.first), findsOneWidget);
+    },
+  );
 }

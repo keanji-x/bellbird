@@ -1,5 +1,22 @@
 import 'package:material_ui/material_ui.dart';
 
+/// Returns true when the active locale or transcript contains Southeast Asian
+/// tall-script characters (Thai, Lao, Myanmar, Khmer) whose stacked above/below
+/// vowels and tone marks clip vertically at tight CJK/Latin line metrics.
+bool usesTallScriptMetrics(Locale? locale, List<String> lines) {
+  if (locale?.languageCode.toLowerCase() == 'th') return true;
+  for (final line in lines) {
+    for (final rune in line.runes) {
+      if ((rune >= 0x0E00 && rune <= 0x0EFF) ||
+          (rune >= 0x1000 && rune <= 0x109F) ||
+          (rune >= 0x1780 && rune <= 0x17FF)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /// A scrollable transcript. Keep a little more context below the current line.
 class ReadingWindow extends StatefulWidget {
   const ReadingWindow({
@@ -56,10 +73,18 @@ class _ReadingWindowState extends State<ReadingWindow> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.textScalerOf(context).scale(19);
+    final tallScript = usesTallScriptMetrics(
+      Localizations.maybeLocaleOf(context),
+      widget.lines,
+    );
+    final lineHeight = tallScript ? 1.48 : 1.27;
+    final letterSpacing = tallScript ? 0.0 : 0.3;
     return LayoutBuilder(
       builder: (context, bounds) {
         final height = bounds.maxHeight;
-        final extent = (size * 2.6 + 2).clamp(56.0, double.infinity);
+        final extent = tallScript
+            ? (size * 3.15 + 4).clamp(68.0, double.infinity)
+            : (size * 2.6 + 2).clamp(56.0, double.infinity);
         final focus = height * 0.40;
         _align(extent);
         return ShaderMask(
@@ -110,8 +135,8 @@ class _ReadingWindowState extends State<ReadingWindow> {
                             ? FontWeight.w500
                             : FontWeight.w400,
                         fontSize: distance == 0 ? 19 : 18,
-                        height: 1.27,
-                        letterSpacing: 0.3,
+                        height: lineHeight,
+                        letterSpacing: letterSpacing,
                       ),
                       child: Text(
                         widget.lines[index],

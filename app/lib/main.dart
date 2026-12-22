@@ -57,6 +57,7 @@ class _BellbirdAppState extends State<BellbirdApp> {
               fontFamilyFallback: const [
                 'MiSans',
                 'Noto Sans CJK SC',
+                'Noto Sans Thai',
                 'PingFang SC',
                 'Roboto',
               ],

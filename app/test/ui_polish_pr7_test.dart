@@ -42,14 +42,14 @@ const _langOptionKeys = [
   Key('language_option_en'),
   Key('language_option_es'),
   Key('language_option_zh'),
+  Key('language_option_th'),
 ];
 
 void main() {
   group('PR 7: ReadingSettingsSheet v4 cardless hierarchy & privacy', () {
     testWidgets(
-      'Renders 3 grouped hairline sections, row-scoped 1.5px PlayerIcons, >=44dp targets, 1x4 language bar, and zero card boxes',
+      'Renders 3 grouped hairline sections, row-scoped 1.5px PlayerIcons, >=44dp targets, Endonym picker sheet, and zero card boxes',
       (tester) async {
-        // Wide phone viewport so language bar renders in 1x4 single row.
         tester.view.physicalSize = const Size(1080, 2340);
         tester.view.devicePixelRatio = 2.0; // 540x1170 dp
         addTearDown(tester.view.reset);
@@ -187,23 +187,30 @@ void main() {
           reason: 'viewSetupSteps hit target must be >= 44dp',
         );
 
-        // Wide viewport: language bar is 1x4 (all 4 share identical top) & each >= 44dp tall.
-        final tops = <double>[];
+        // Language row hit target >= 44dp and opens Endonym picker sheet.
+        final switcher = find.byKey(const Key('language_switcher'));
+        expect(
+          tester.getSize(switcher).height,
+          greaterThanOrEqualTo(44.0),
+          reason: 'language_switcher row height must be >= 44dp',
+        );
+        await tester.tap(switcher);
+        await tester.pumpAndSettle();
+
+        double? prevTop;
         for (final key in _langOptionKeys) {
           final finder = find.byKey(key);
+          expect(finder, findsOneWidget);
           expect(
             tester.getSize(finder).height,
             greaterThanOrEqualTo(44.0),
-            reason: '$key height must be >= 44dp in 1x4 layout',
+            reason: '$key height must be >= 44dp in picker sheet',
           );
-          tops.add(tester.getTopLeft(finder).dy);
-        }
-        for (var i = 1; i < tops.length; i++) {
-          expect(
-            tops[i],
-            closeTo(tops[0], 0.1),
-            reason: 'Expected 1x4 single-row layout on wide viewport',
-          );
+          final top = tester.getTopLeft(finder).dy;
+          if (prevTop != null) {
+            expect(top, greaterThan(prevTop));
+          }
+          prevTop = top;
         }
       },
     );
@@ -266,7 +273,12 @@ void main() {
           findsOneWidget,
         );
 
-        // Switch live to Chinese -> subtitle and section titles update instantly.
+        // Switch live to Chinese via Endonym picker sheet -> subtitle and section titles update instantly.
+        final switcher = find.byKey(const Key('language_switcher'));
+        await tester.ensureVisible(switcher);
+        await tester.pumpAndSettle();
+        await tester.tap(switcher);
+        await tester.pumpAndSettle();
         final zhBtn = find.byKey(const Key('language_option_zh'));
         await tester.ensureVisible(zhBtn);
         await tester.pumpAndSettle();
@@ -288,7 +300,11 @@ void main() {
         expect(find.text('系统朗读托管'), findsOneWidget);
         expect(find.text('通用与支持'), findsOneWidget);
 
-        // Switch live to Spanish -> subtitle and section titles update instantly.
+        // Switch live to Spanish via Endonym picker sheet -> subtitle and section titles update instantly.
+        await tester.ensureVisible(switcher);
+        await tester.pumpAndSettle();
+        await tester.tap(switcher);
+        await tester.pumpAndSettle();
         final esBtn = find.byKey(const Key('language_option_es'));
         await tester.ensureVisible(esBtn);
         await tester.pumpAndSettle();
@@ -313,7 +329,7 @@ void main() {
     );
 
     testWidgets(
-      'Zero overflow, 2x2 language grid, and >=44dp hit targets on 320dp @ 1.35x across EN / ZH / ES',
+      'Zero overflow, Endonym picker sheet, and >=44dp hit targets on 320dp @ 1.35x across EN / ZH / ES / TH',
       (tester) async {
         tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
         tester.view.devicePixelRatio = 2.0;
@@ -323,6 +339,7 @@ void main() {
           (AppLanguage.en, AppStrings.en),
           (AppLanguage.zh, AppStrings.zh),
           (AppLanguage.es, AppStrings.es),
+          (AppLanguage.th, AppStrings.th),
         ]) {
           for (final eligible in const [true, false]) {
             for (final enabled in eligible
@@ -412,27 +429,31 @@ void main() {
                 expect(find.text(strings.systemTtsEngineTitle), findsNothing);
               }
 
-              // Scroll language switcher into view and assert 2x2 geometry + >=44dp height.
-              await tester.ensureVisible(
-                find.byKey(const Key('language_switcher')),
-              );
+              // Scroll language row into view, open Endonym picker sheet, and assert >=44dp vertical layout.
+              final switcher = find.byKey(const Key('language_switcher'));
+              await tester.ensureVisible(switcher);
               await tester.pumpAndSettle();
-              final rect0 = tester.getRect(find.byKey(_langOptionKeys[0]));
-              final rect1 = tester.getRect(find.byKey(_langOptionKeys[1]));
-              final rect2 = tester.getRect(find.byKey(_langOptionKeys[2]));
-              final rect3 = tester.getRect(find.byKey(_langOptionKeys[3]));
+              expect(
+                tester.getSize(switcher).height,
+                greaterThanOrEqualTo(44.0),
+              );
+              await tester.tap(switcher);
+              await tester.pumpAndSettle();
               for (final key in _langOptionKeys) {
+                final opt = find.byKey(key);
+                await tester.ensureVisible(opt);
                 expect(
-                  tester.getSize(find.byKey(key)).height,
+                  tester.getSize(opt).height,
                   greaterThanOrEqualTo(44.0),
                   reason:
-                      '$key height must be >= 44dp in 2x2 (${pref.storageKey})',
+                      '$key height must be >= 44dp in picker (${pref.storageKey})',
                 );
               }
-              expect(rect0.top, closeTo(rect1.top, 0.1));
-              expect(rect2.top, closeTo(rect3.top, 0.1));
-              expect(rect2.top, greaterThan(rect0.bottom));
               expect(tester.takeException(), isNull);
+              Navigator.of(
+                tester.element(find.byKey(_langOptionKeys.first)),
+              ).pop();
+              await tester.pumpAndSettle();
 
               Navigator.of(
                 tester.element(find.byKey(const Key('settings_models_row'))),
