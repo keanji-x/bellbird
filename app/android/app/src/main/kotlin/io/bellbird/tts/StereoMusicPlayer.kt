@@ -1516,13 +1516,19 @@ internal class StereoMusicPlayer(
                 return
             }
             if (writeFailed) {
-                val err = synchronized(stateLock) { lastError ?: "AUDIO_WRITE_FAILED" }
+                val err = synchronized(stateLock) {
+                    if (genGuard.isPlaybackCurrent(myPlayGen)) {
+                        playLoopExiting = true
+                    }
+                    lastError ?: "AUDIO_WRITE_FAILED"
+                }
                 abortPlaybackFailure(myPlayGen, err, streaming, requireStreamingMatch = false)
                 return
             }
-            // R4 P1: Resolve exit atomically under stateLock so a confirmed manual crossfadeToNext()
-            // handoff (bufferedNext != null && isCrossfadeRequested) always wins over a racing
-            // cancellation/error from the retiring streaming segment A.
+            // R4 P1 / R5 P1: Resolve exit atomically under stateLock so a confirmed manual
+            // crossfadeToNext() handoff always wins over a racing cancel/error from A, and any
+            // non-handoff exit marks playLoopExiting = true under the same lock so a later
+            // crossfadeToNext() directly launches bufferedNext instead of stranding B.
             when (
                 val exit = resolveStreamingLoopExit(
                     lock = stateLock,
@@ -1538,8 +1544,8 @@ internal class StereoMusicPlayer(
                         bufferedNext = null
                         b
                     },
+                    onMarkExiting = { playLoopExiting = true },
                     onEmitIdle = {
-                        playLoopExiting = true
                         npuReleased = false
                         state = "idle"
                         amplitude = 0.0

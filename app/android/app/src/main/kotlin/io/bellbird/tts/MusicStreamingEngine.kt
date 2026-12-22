@@ -770,6 +770,7 @@ internal fun resolveStreamingLoopExit(
     streamErrorCode: String?,
     pauseSignal: PauseCrossfadeSignal,
     takeBufferedNext: () -> BufferedMusicSegment?,
+    onMarkExiting: () -> Unit = {},
     onEmitIdle: () -> Unit,
 ): StreamingExitAction = synchronized(lock) {
     if (destroyed() || !genGuard.isPlaybackCurrent(expectedPlayGen)) {
@@ -780,6 +781,10 @@ internal fun resolveStreamingLoopExit(
         pauseSignal.consumeCrossfade()
         return@synchronized StreamingExitAction.HandOffToBuffered(candidate)
     }
+    // R5 P1: Mark playLoopExiting atomically while still holding stateLock and after
+    // confirming expectedPlayGen is current so any subsequent crossfadeToNext()
+    // launches bufferedNext directly instead of signaling a loop that is exiting.
+    onMarkExiting()
     if (streamErrorCode != null) {
         return@synchronized if (currentSeg() === expectedSeg) {
             StreamingExitAction.AbortError(streamErrorCode)

@@ -681,4 +681,112 @@ class MusicStreamingEngineTest {
         assertEquals(StreamingExitAction.AbortError("MUSIC_READ_FAILED:99"), liveErr)
         assertFalse(emittedIdle)
     }
+
+    @Test
+    fun abortErrorMarksPlayLoopExitingUnderLockSoLateCrossfadeLaunchesBOnce() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val activeToken = NativeCancelTokenSlot(cancelFn = {}, freeFn = {})
+        val playGenA = guard.nextPlayback()
+        val segA = StreamingMusicSegment("seg_A", "lofi_piano", 1L)
+        var currentSeg: StreamingMusicSegment? = segA
+        activeToken.publish(88L)
+        val segB = BufferedMusicSegment("seg_B", "lofi_piano", 2L, ByteArray(4800))
+        var bufferedNext: BufferedMusicSegment? = segB
+        val pauseSignal = PauseCrossfadeSignal()
+        var playLoopExiting = false
+        var activePlayLoop = true
+        val launchedSegments = mutableListOf<BufferedMusicSegment>()
+        var emittedIdle = false
+
+        // 1. Play loop A hits streamErrorCode BEFORE crossfadeToNext() ran (crossfadeRequested == false).
+        //    resolveStreamingLoopExit returns AbortError AND sets playLoopExiting = true inside stateLock!
+        val exitAction = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGenA,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = "MUSIC_READ_FAILED:99",
+            pauseSignal = pauseSignal,
+            takeBufferedNext = {
+                val b = bufferedNext
+                bufferedNext = null
+                b
+            },
+            onMarkExiting = { playLoopExiting = true },
+            onEmitIdle = { emittedIdle = true },
+        )
+        assertEquals(StreamingExitAction.AbortError("MUSIC_READ_FAILED:99"), exitAction)
+        assertTrue("playLoopExiting MUST be true before releasing stateLock", playLoopExiting)
+        assertFalse(emittedIdle)
+
+        // 2. Manual crossfadeToNext() arrives AFTER exit decision released lock, BEFORE abortPlaybackFailure!
+        //    Because playLoopExiting == true, it launches B directly with a fresh playGenB.
+        var playGenB = 0L
+        val crossfadeResult = synchronized(lock) {
+            val b = bufferedNext
+            if (b == null) {
+                false to "NO_BUFFERED_SEGMENT"
+            } else {
+                retireForegroundProducerIfCurrent(
+                    lock = lock,
+                    genGuard = guard,
+                    producerGen = prodGen,
+                    expectedPlayGen = guard.currentPlayback(),
+                    expectedSeg = segA,
+                    currentSeg = { currentSeg },
+                    clearCurrentSeg = { currentSeg = null },
+                    activeToken = activeToken,
+                    cancelSeg = false,
+                )
+                pauseSignal.requestCrossfadeAndWake()
+                if (!activePlayLoop || playLoopExiting) {
+                    bufferedNext = null
+                    playLoopExiting = false
+                    playGenB = guard.nextPlayback()
+                    launchedSegments.add(b)
+                }
+                true to "OK"
+            }
+        }
+        assertEquals(true to "OK", crossfadeResult)
+        assertEquals(listOf(segB), launchedSegments)
+        assertEquals(null, bufferedNext)
+        assertTrue(guard.isPlaybackCurrent(playGenB))
+        assertFalse(guard.isPlaybackCurrent(playGenA))
+
+        // 3. Stale AbortError from A now tries to abort with playGenA -> ignored, B stays alive!
+        val staleAbortApplied = synchronized(lock) {
+            if (!guard.isPlaybackCurrent(playGenA)) {
+                false
+            } else {
+                activePlayLoop = false
+                true
+            }
+        }
+        assertFalse(staleAbortApplied)
+        assertTrue(activePlayLoop)
+        assertEquals(1, launchedSegments.size)
+
+        // 4. Stale loop from playGenA must NEVER mark playLoopExiting on newer playGenB!
+        var markedForB = false
+        val staleExit = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGenA,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = "MUSIC_CANCELLED",
+            pauseSignal = pauseSignal,
+            takeBufferedNext = { null },
+            onMarkExiting = { markedForB = true },
+            onEmitIdle = {},
+        )
+        assertEquals(StreamingExitAction.ExitSilent, staleExit)
+        assertFalse("stale playGenA must NOT mark playLoopExiting for playGenB", markedForB)
+    }
 }
