@@ -459,4 +459,66 @@ class StreamingStartGateTest {
             ),
         )
     }
+
+    @Test
+    fun aceV3BackToBackChunk1And2WhileNpuActiveDoesNotOpenPrematurely() {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 30_000L,
+            streamStartMs = 1_000L,
+        )
+        // Cold text encode finishes at 1,500ms, ComposingLm starts.
+        gate.onNpuActive(1_500L)
+        // Window 1 NPU takes ~10s, then chunks 1 & 2 arrive back-to-back in 0ms while !npuReleased.
+        assertFalse(gate.onReadResult(1_500L, 11_500L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(11_500L, 11_500L, 8_000L, eof = false, npuReleased = false))
+        assertFalse(gate.isOpened)
+        // Once NPU releases (fast GPU), gate opens immediately.
+        assertTrue(gate.onReadResult(11_500L, 11_500L, 8_000L, eof = false, npuReleased = true))
+        assertTrue(gate.isOpened)
+    }
+
+    @Test
+    fun aceV3FastMultiWindowStreamingOpensSafelyWithoutUnderrun() {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 30_000L,
+            streamStartMs = 1_000L,
+        )
+        gate.onNpuActive(2_000L)
+        // Window 1 NPU ~10s + first Vulkan block 3.5s -> ready at 15,500ms (4,160ms audio).
+        assertFalse(gate.onReadResult(2_000L, 15_500L, 4_160L, eof = false, npuReleased = false))
+        // Second Vulkan block 3.5s -> ready at 19,000ms (8,000ms audio).
+        // requiredNpuBufferMs ~ 7,980ms <= 8,000ms -> opens cleanly without underrun!
+        assertTrue(gate.onReadResult(15_500L, 19_000L, 8_000L, eof = false, npuReleased = false))
+        assertTrue(gate.isOpened)
+    }
+
+    @Test
+    fun aceV3SlowStudioMultiWindowWaitsSafelyWhileNpuActive() {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 30_000L,
+            streamStartMs = 1_000L,
+        )
+        gate.onNpuActive(1_000L)
+        // Studio window 1 NPU ~22s + first Vulkan block 4s -> ready at 27,000ms.
+        assertFalse(gate.onReadResult(1_000L, 27_000L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(27_000L, 31_000L, 8_000L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(31_000L, 35_000L, 11_840L, eof = false, npuReleased = false))
+        assertFalse(gate.isOpened)
+        // Once final window finishes (npuReleased = true), GPU-only deficit allows opening safely.
+        assertTrue(gate.onReadResult(35_000L, 39_000L, 15_680L, eof = false, npuReleased = true))
+    }
+
+    @Test
+    fun aceV2SingleWindowNpuReleasedTrueAndMissingTimestampRefusesEarlyOpen() {
+        // ace-v2 single-window (npuReleased = true) keeps exact existing GPU-only behavior.
+        val v2Gate = StreamingStartGate(estimatedDurationMs = 30_000L, streamStartMs = 1_000L)
+        assertFalse(v2Gate.onReadResult(0L, 1_600L, 4_160L, eof = false, npuReleased = true))
+        assertTrue(v2Gate.onReadResult(1_600L, 3_400L, 8_000L, eof = false, npuReleased = true))
+
+        // Missing streamStartMs / onNpuActive while !npuReleased refuses early open until npuReleased || eof.
+        val noStartGate = StreamingStartGate(estimatedDurationMs = 30_000L, streamStartMs = 0L)
+        assertFalse(noStartGate.onReadResult(0L, 1_600L, 4_160L, eof = false, npuReleased = false))
+        assertFalse(noStartGate.onReadResult(1_600L, 3_400L, 8_000L, eof = false, npuReleased = false))
+        assertTrue(noStartGate.onReadResult(3_400L, 3_400L, 8_000L, eof = true, npuReleased = false))
+    }
 }

@@ -437,7 +437,7 @@ pub fn generate_dspark_flash(
     let (mut backend, mut session) = start_dspark_flash_session(
         model, assets, cfg, markov, lm_prefix_ids, max_tokens, seed, params, cancel,
     )?;
-    let _ = session.step_until(&mut backend, markov, max_tokens, params, on_progress, cancel)?;
+    let _ = session.step_until(&mut backend, markov, max_tokens, params, on_progress, None, cancel)?;
     Ok(session.into_result())
 }
 

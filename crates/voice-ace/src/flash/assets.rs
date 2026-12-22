@@ -288,13 +288,19 @@ pub(crate) mod tests {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_synth_assets_with_markov(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16], markov: Option<&[u8]>) -> AceAssets {
-        let (s, _) = write_synth_ex(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov);
+        let time_rows = (frames / 5 + 2).max(16);
+        let (s, _) = write_synth_ex_with_time_rows(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows);
         AceAssets::from_container_with_shapes(Arc::new(QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap()), s, false).unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>) -> (ExpectedShapes, Vec<u8>) {
-        let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows: 16, silence_rows: 8, capacity };
+        write_synth_ex_with_time_rows(path, arch, bad_vk, fp, sp, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, 16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_synth_ex_with_time_rows(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
+        let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows, silence_rows: 8, capacity };
         let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
         let mut vocab = [256u32, 256, tok.len() as u32, 0].into_iter().chain(0..256).flat_map(u32::to_le_bytes).collect::<Vec<_>>();

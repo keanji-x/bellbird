@@ -1057,6 +1057,7 @@ internal class StereoMusicPlayer(
         preOpenThermalReject: (() -> String?)? = null,
         prebufferHeartbeat: ((stage: String, cur: Long, tot: Long) -> Unit)? = null,
         isStale: () -> Boolean,
+        onNpuActive: ((Long) -> Unit)? = null,
         onNpuReleased: (() -> Unit)? = null,
         onChunk: (tmp: ByteArray, length: Int, readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) -> Unit,
         onEof: (readStartMs: Long, readEndMs: Long, stopPoller: () -> Unit) -> Unit = { _, _, _ -> },
@@ -1190,6 +1191,9 @@ internal class StereoMusicPlayer(
                                                     "stage=$pollStage role=$streamRole elapsed_ms=$elapsed cur=$pollCur tot=$pollTot",
                                                 )
                                             }
+                                            if (pollProg[0] >= 1L) {
+                                                onNpuActive?.invoke(SystemClock.elapsedRealtime())
+                                            }
                                             if (!npuReleaseSignal.isSignaled) {
                                                 npuReleaseSignal.checkFlags(pollFlags, handleNpuReleased)
                                             }
@@ -1244,7 +1248,13 @@ internal class StereoMusicPlayer(
                             readEndMs = readEndMs,
                         )
                     },
-                    pollProgress = { prog -> EngineBridge.nativeMusicGetProgress(streamPtr, prog) },
+                    pollProgress = { prog ->
+                        val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
+                        if (st == EngineBridge.STATUS_OK && prog[0] >= 1L) {
+                            onNpuActive?.invoke(SystemClock.elapsedRealtime())
+                        }
+                        st
+                    },
                     onNpuReleased = handleNpuReleased,
                     onChunk = { n, readStartMs, readEndMs, eof ->
                         directBuf.position(0)
@@ -1293,16 +1303,23 @@ internal class StereoMusicPlayer(
         onFirstChunk: () -> Unit,
         isStale: () -> Boolean,
     ): String? {
+        val npuReleasedSignaled = AtomicBoolean(false)
         val startGate = StreamingStartGate(
             estimatedDurationMs = seg.estimatedDurationMs,
             hasRollingReference = seg.hasRollingReference,
+            streamStartMs = SystemClock.elapsedRealtime(),
         )
         var startTriggered = false
         fun maybeTriggerStart(readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) {
             if (startTriggered || isStale()) return
             val appendedTotalMs = bytesToDurationMs(seg.totalAppendedBytes())
-            if (startGate.onReadResult(readStartMs, readEndMs, appendedTotalMs, eof) ||
-                (eof && seg.hasFirstChunk)
+            if (startGate.onReadResult(
+                    readStartMs = readStartMs,
+                    readEndMs = readEndMs,
+                    appendedTotalMs = appendedTotalMs,
+                    eof = eof,
+                    npuReleased = npuReleasedSignaled.get(),
+                ) || (eof && seg.hasFirstChunk)
             ) {
                 startTriggered = true
                 stopPoller()
@@ -1318,7 +1335,9 @@ internal class StereoMusicPlayer(
             expectedProducerGen = expectedProducerGen,
             requireGeneratingForProgress = true,
             isStale = isStale,
+            onNpuActive = { nowMs -> startGate.onNpuActive(nowMs) },
             onNpuReleased = {
+                npuReleasedSignaled.set(true)
                 val shouldPush = synchronized(stateLock) {
                     if (destroyed.get() ||
                         !genGuard.isPlaybackCurrent(expectedPlaybackGen) ||

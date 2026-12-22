@@ -132,20 +132,29 @@ internal class StreamingStartGate(
     private val estimatedDurationMs: Long,
     private val hasRollingReference: Boolean = false,
     private val singleWindowMaxMs: Long = DEFAULT_SINGLE_WINDOW_MAX_MS,
+    private val streamStartMs: Long = 0L,
 ) {
     private var opened = false
     private var firstBlockLatched = false
     private var firstBlockEndMs = 0L
     private var firstBlockAudioMs = 0L
+    @Volatile private var npuActiveStartMs: Long = 0L
 
     val isOpened: Boolean
         get() = opened
+
+    fun onNpuActive(nowMs: Long) {
+        if (npuActiveStartMs <= 0L && nowMs > 0L) {
+            npuActiveStartMs = nowMs
+        }
+    }
 
     fun onReadResult(
         readStartMs: Long,
         readEndMs: Long,
         appendedTotalMs: Long,
         eof: Boolean,
+        npuReleased: Boolean = true,
     ): Boolean {
         if (opened) return false
 
@@ -177,7 +186,7 @@ internal class StreamingStartGate(
         val elapsedMs = (readEndMs - firstBlockEndMs).coerceAtLeast(0L)
         val decodeRtf = elapsedMs.toDouble() / postFirstAudioMs.toDouble()
         val blockTimeMs = decodeRtf * STRIDE_AUDIO_MS * DECODE_RTF_HEADROOM
-        val requiredBufferMs = if (estimatedDurationMs > 0L) {
+        val requiredGpuBufferMs = if (estimatedDurationMs > 0L) {
             val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
             val remBlocks = if (remMs == 0L) 0 else ceil(remMs / STRIDE_AUDIO_MS).toInt()
             if (remBlocks == 0) {
@@ -198,6 +207,40 @@ internal class StreamingStartGate(
             UNKNOWN_DURATION_BUFFER_MS
         }
 
+        val requiredBufferMs = if (!npuReleased) {
+            val effectiveWindowStartMs = if (npuActiveStartMs > 0L) npuActiveStartMs else streamStartMs
+            val firstWindowElapsedMs = (firstBlockEndMs - effectiveWindowStartMs).coerceAtLeast(0L)
+            if (effectiveWindowStartMs <= 0L || firstWindowElapsedMs == 0L) {
+                return false
+            }
+            val measuredBlockTimeMs = blockTimeMs
+            val estWindowNpuMs = (firstWindowElapsedMs - measuredBlockTimeMs).coerceAtLeast(0.0)
+            val gapToNextWinMs = (estWindowNpuMs - measuredBlockTimeMs).coerceAtLeast(0.0)
+            val windowCadenceMs = maxOf(
+                estWindowNpuMs,
+                (WINDOW_ADVANCE_AUDIO_MS / STRIDE_AUDIO_MS) * measuredBlockTimeMs,
+            )
+            val requiredNpuBufferMs = if (estimatedDurationMs > 0L) {
+                val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
+                val remWindows = if (remMs == 0L) 0 else ceil(remMs / WINDOW_ADVANCE_AUDIO_MS).toInt()
+                if (remWindows == 0) {
+                    0L
+                } else {
+                    var maxNpuDeficitMs = 0.0
+                    for (k in 1..remWindows) {
+                        val deficit = gapToNextWinMs + (k - 1) * (windowCadenceMs - WINDOW_ADVANCE_AUDIO_MS)
+                        if (deficit > maxNpuDeficitMs) maxNpuDeficitMs = deficit
+                    }
+                    ceil(maxNpuDeficitMs).toLong() + SAFETY_MARGIN_MS
+                }
+            } else {
+                maxOf(UNKNOWN_DURATION_BUFFER_MS, ceil(estWindowNpuMs).toLong() + SAFETY_MARGIN_MS)
+            }
+            maxOf(requiredGpuBufferMs, requiredNpuBufferMs)
+        } else {
+            requiredGpuBufferMs
+        }
+
         if (appendedTotalMs >= requiredBufferMs) {
             opened = true
             return true
@@ -210,6 +253,7 @@ internal class StreamingStartGate(
         const val SINGLE_WINDOW_MAX_MS = DEFAULT_SINGLE_WINDOW_MAX_MS
         const val FIRST_BLOCK_LATCH_MS = 4_000L
         const val STRIDE_AUDIO_MS = 3_840.0
+        const val WINDOW_ADVANCE_AUDIO_MS = 8_960.0
         const val POST_FIRST_MEASURE_MIN_MS = 3_800L
         const val FAST_DECODE_RTF_THRESHOLD = 0.85
         const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90

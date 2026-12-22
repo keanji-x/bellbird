@@ -823,13 +823,15 @@ impl DsparkSession {
 
     /// Advance speculative decoding until `tokens().len() >= target_tokens.min(max_tokens)`
     /// or EOS/completion. Returns `true` iff generation has finished.
-    pub fn step_until(
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_until<'p, 's>(
         &mut self,
         backend: &mut dyn DsparkBackend,
         markov: &MarkovHead,
         target_tokens: usize,
         params: SampleParams,
-        mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+        mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+        mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
         cancel: &CancelToken,
     ) -> Result<bool, TtsError> {
         params.validate()?;
@@ -880,6 +882,7 @@ impl DsparkSession {
                 self.has_override = false;
                 if next >= v {
                     self.finished = true;
+                    if let Some(cb) = on_step.as_deref_mut() { cb()?; }
                     break;
                 }
                 self.history.push(next);
@@ -887,6 +890,7 @@ impl DsparkSession {
                 if self.history.len() >= self.max_tokens {
                     self.finished = true;
                 }
+                if let Some(cb) = on_step.as_deref_mut() { cb()?; }
                 continue;
             }
             let draft_base = backend.draft_logits(pos, anchor, cancel)?;
@@ -971,6 +975,7 @@ impl DsparkSession {
                 self.stats.rollbacks += 1;
             }
             backend.append_kv(pos, &self.verify.taps[..m * taps_dim], m, cancel)?;
+            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
             if stopped || self.history.len() >= self.max_tokens {
                 self.finished = true;
                 break;
@@ -992,7 +997,7 @@ pub fn generate_dspark_in_memory_with_override(
     let mut session = DsparkSession::new(
         backend, markov, prefix_len, first_token, prev_gdn, initial_has_override, max_tokens, seed,
     )?;
-    let _ = session.step_until(backend, markov, max_tokens, params, on_progress, cancel)?;
+    let _ = session.step_until(backend, markov, max_tokens, params, on_progress, None, cancel)?;
     Ok(session.into_result())
 }
 

@@ -526,11 +526,11 @@ fn dspark_session_incremental_stepping_is_bit_identical_to_monolithic() {
             &be_inc, &mh, 8, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], false, 64, 99,
         ).unwrap();
         assert!(!sess.is_finished());
-        let d1 = sess.step_until(&mut be_inc, &mh, 20, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        let d1 = sess.step_until(&mut be_inc, &mh, 20, params, Some(&mut |a, b| inc_prog.push((a, b))), None, &c_inc).unwrap();
         assert!(!d1 && !sess.is_finished() && sess.tokens().len() >= 20);
-        let d2 = sess.step_until(&mut be_inc, &mh, 40, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        let d2 = sess.step_until(&mut be_inc, &mh, 40, params, Some(&mut |a, b| inc_prog.push((a, b))), None, &c_inc).unwrap();
         assert!(!d2 && !sess.is_finished() && sess.tokens().len() >= 40);
-        let d3 = sess.step_until(&mut be_inc, &mh, 64, params, Some(&mut |a, b| inc_prog.push((a, b))), &c_inc).unwrap();
+        let d3 = sess.step_until(&mut be_inc, &mh, 64, params, Some(&mut |a, b| inc_prog.push((a, b))), None, &c_inc).unwrap();
         assert!(d3 && sess.is_finished());
         let inc = sess.into_result();
 

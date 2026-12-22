@@ -282,6 +282,7 @@ impl ResidentNpuGroups {
     fn matches(slot: &ResidentSlot, ids: &[&str]) -> bool {
         slot.as_ref().is_some_and(|(cur, f)| {
             f.residency() == ResidencyState::Active
+                && f.is_healthy()
                 && cur.len() == ids.len()
                 && cur.iter().zip(ids).all(|(a, &b)| a == b)
         })
@@ -458,7 +459,24 @@ impl AceMusicPipeline {
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
     pub fn is_healthy(&self) -> bool {
-        !self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned())
+        if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {
+            return false;
+        }
+        if let Ok(guard) = self.resident.try_lock() {
+            if guard.lm.as_ref().is_some_and(|(_, f)| !f.is_healthy())
+                || guard.flow.as_ref().is_some_and(|(_, f)| !f.is_healthy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Park and drop both LM and Flow resident `Flash` handles so CDSP VA is freed immediately.
+    pub fn park_resident_npu(&self) -> Result<(), TtsError> {
+        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+        guard.park_all();
+        Ok(())
     }
 
     fn effective_config(&self, req: &MusicRequest) -> Result<AceConfig, TtsError> {
@@ -481,10 +499,43 @@ impl AceMusicPipeline {
         }
     }
 
-    fn with_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+    fn open_and_activate_group(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, TtsError> {
         let flash = self.open_group(cfg, ids, cancel)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         flash.activate_npu()?;
+        Ok(flash)
+    }
+
+    /// Open a transient Stage 1 text-encoder group. On single-group devices, proactively parks
+    /// resident LM/DiT slots first; on dual-group devices, retries once after parking resident
+    /// slots on non-cancelled open/activate failure WITHOUT disabling `dual_residency_enabled`.
+    fn with_ephemeral_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        {
+            let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            if !guard.dual_residency_enabled {
+                guard.park_all();
+            }
+        }
+        let flash = match self.open_and_activate_group(cfg, ids, cancel) {
+            Ok(f) => f,
+            Err(err) if !matches!(err, TtsError::Cancelled) => {
+                let parked_any = {
+                    let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                    let had_any = guard.lm.is_some() || guard.flow.is_some();
+                    if had_any {
+                        guard.park_all();
+                    }
+                    had_any
+                };
+                if !parked_any {
+                    return Err(err);
+                }
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                self.open_and_activate_group(cfg, ids, cancel)?
+            }
+            Err(err) => return Err(err),
+        };
         let res = f(&flash);
         let _ = flash.park_npu();
         res
@@ -501,7 +552,13 @@ impl AceMusicPipeline {
         let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
         guard.ensure_slot(self, cfg, slot, ids, cancel)?;
         let flash = guard.get(slot)?;
-        f(flash)
+        let res = f(flash);
+        let unhealthy = !flash.is_healthy();
+        if res.is_err() || unhealthy {
+            let (target, _) = guard.slot_pair(slot);
+            ResidentNpuGroups::park_and_drop(target);
+        }
+        res
     }
 
     /// Run all stages end-to-end, streaming interleaved 48 kHz stereo PCM chunks as windows finalize.
@@ -580,7 +637,7 @@ impl AceMusicPipeline {
             (pp, lp, 0.0)
         } else {
             let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
-            let mut lyrics_vec = self.with_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
+            let mut lyrics_vec = self.with_ephemeral_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
                 let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
             })?;
             if lyrics_vec.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
@@ -589,7 +646,7 @@ impl AceMusicPipeline {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
             let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
-            let mut prompt_vec = self.with_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
+            let mut prompt_vec = self.with_ephemeral_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
                 let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
             })?;
             if prompt_vec.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
@@ -804,6 +861,9 @@ impl AceMusicPipeline {
                         }
                     };
                     if let Err(err) = flow_flash.verify_bound_assets(&cfg, &self.assets) {
+                        if let Some(g) = res_guard_opt.as_mut() {
+                            ResidentNpuGroups::park_and_drop(&mut g.flow);
+                        }
                         drop(res_guard_opt.take());
                         drop(lat_tx_opt.take());
                         drop(npu_guard.take());
@@ -819,6 +879,9 @@ impl AceMusicPipeline {
                     let (mut lm_backend, mut lm_session) = match start_res {
                         Ok(pair) => pair,
                         Err(err) => {
+                            if let Some(g) = res_guard_opt.as_mut() {
+                                ResidentNpuGroups::park_and_drop(&mut g.lm);
+                            }
                             drop(res_guard_opt.take());
                             drop(lat_tx_opt.take());
                             drop(npu_guard.take());
@@ -830,12 +893,27 @@ impl AceMusicPipeline {
                     let mut lm_ms_acc = (wall_ms() - t_lm_start).max(0.0);
                     let mut flow_ms_acc = 0.0f64;
 
-                    let mut sim_r = 0usize;
-                    let mut est_windows = 0usize;
-                    while sim_r < prepared.target_frames {
-                        sim_r = (sim_r - sim_r.min(max_overlap) + flow_frames).min(prepared.target_frames);
-                        est_windows += 1;
-                    }
+                    let count_remaining_windows = |from_rendered: usize, target: usize| -> usize {
+                        let mut r = from_rendered;
+                        let mut w = 0usize;
+                        while r < target {
+                            r = (r - r.min(max_overlap) + flow_frames).min(target);
+                            w += 1;
+                        }
+                        w
+                    };
+                    // Tentative rolling ref length (bounded against target_frames) solely to pick Window 1's LM target.
+                    let tentative_ref = resolve_effective_reference(
+                        resolved_reference.as_deref(),
+                        prepared.target_frames,
+                        flow_frames,
+                        redo_cap,
+                    )
+                    .map(|(_, f)| f)
+                    .unwrap_or(0);
+                    let tentative_ov = tentative_ref.min(max_overlap);
+                    let first_want_end = (tentative_ref - tentative_ov + flow_frames).min(prepared.target_frames);
+                    let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
                     let nfe_per_window = match cfg.dit_steps.checked_add(1) {
                         Some(v) => v,
                         None => {
@@ -861,7 +939,7 @@ impl AceMusicPipeline {
                         }
                     };
                     let mut done_nfe_steps = 0usize;
-                    let ctx = flow::FlowWindowCtx {
+                    let mut ctx = flow::FlowWindowCtx {
                         model: flow_flash,
                         assets: &self.assets,
                         cfg: &cfg,
@@ -893,7 +971,7 @@ impl AceMusicPipeline {
                             break;
                         }
                         let want_end = if first_window {
-                            flow_frames.min(prepared.target_frames)
+                            first_want_end
                         } else {
                             let ov = rendered.min(max_overlap);
                             (rendered - ov + flow_frames).min(prepared.target_frames)
@@ -905,7 +983,13 @@ impl AceMusicPipeline {
                             let mut lm_prog = |cur, tot| {
                                 (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                             };
-                            match lm_session.step_until(&mut lm_backend, markov, want_end, req.sample_params, Some(&mut lm_prog), cancel) {
+                            let mut lm_step = || -> Result<(), TtsError> {
+                                if let Some(rx) = pcm_rx_opt.as_ref() {
+                                    drain_ready(rx, &emitted_cell, target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())?;
+                                }
+                                Ok(())
+                            };
+                            match lm_session.step_until(&mut lm_backend, markov, want_end, req.sample_params, Some(&mut lm_prog), Some(&mut lm_step), cancel) {
                                 Ok(done) => lm_done = done,
                                 Err(err) => { loop_err = Some(err); break; }
                             }
@@ -927,10 +1011,11 @@ impl AceMusicPipeline {
                                 loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
                                 break;
                             }
-                            let ref_bound = if lm_done { lm_tokens.len() } else { prepared.target_frames };
+                            // P2 #1: Bound actual rolling ref against lm_tokens.len() (NOT target_frames)
+                            // so keep_frames <= final_tokens / 2 even on oversized ref + early EOS.
                             if let Some((ref_slice, ref_frames)) = resolve_effective_reference(
                                 resolved_reference.as_deref(),
-                                ref_bound,
+                                lm_tokens.len(),
                                 flow_frames,
                                 redo_cap,
                             ) {
@@ -941,18 +1026,46 @@ impl AceMusicPipeline {
                             initial_skip_samples = skip_frames.saturating_mul(samples_per_latent_f32);
                             let est_total = if lm_done { lm_tokens.len() } else { prepared.target_frames };
                             target_samples_cell.set(est_total.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
-                            on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: total_nfe_steps });
+                            if lm_done {
+                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
+                            } else if rendered != tentative_ref {
+                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, prepared.target_frames) * nfe_per_window;
+                            }
+                            on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
                         } else if lm_done {
                             target_samples_cell.set(lm_tokens.len().saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            // P2 #2: EOS at exact window boundary (0 new tokens) -> skip redundant DiT render.
+                            if lm_tokens.len() <= rendered {
+                                ctx.total_nfe_steps = done_nfe_steps.max(1);
+                                on_progress(MusicProgress {
+                                    stage: MusicStage::RenderingFlow,
+                                    current: done_nfe_steps,
+                                    total: ctx.total_nfe_steps,
+                                });
+                                let skip_opt = if !initial_skip_sent {
+                                    Some(initial_skip_samples)
+                                } else {
+                                    None
+                                };
+                                if let (Some(tx), Some(rx)) = (lat_tx_opt.as_ref(), pcm_rx_opt.as_ref()) {
+                                    if let Err(err) = send_latent_msg(
+                                        tx, rx,
+                                        Some((retained[..lm_tokens.len() * LATENT_DIM].to_vec(), true, skip_opt)),
+                                        &emitted_cell, target_samples_cell.get(),
+                                        &mut *on_progress, &mut *on_pcm_chunk,
+                                    ) {
+                                        loop_err = Some(err);
+                                    }
+                                }
+                                break;
+                            }
+                            ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
                         }
 
-                        let (overlap, start, end) = if first_window {
-                            (skip_frames, 0usize, flow_frames.min(lm_tokens.len()))
-                        } else {
-                            let ov = rendered.min(max_overlap);
-                            let s = rendered - ov;
-                            (ov, s, (s + flow_frames).min(lm_tokens.len()))
-                        };
+                        // Exact same window geometry as flow.rs for BOTH Window 1 and subsequent windows.
+                        let overlap = rendered.min(max_overlap);
+                        let start = rendered - overlap;
+                        let end = (start + flow_frames).min(lm_tokens.len());
                         let redo = overlap.min(16);
                         let t_f = wall_ms();
                         let prog_cell = RefCell::new(&mut *on_progress);
@@ -1013,6 +1126,17 @@ impl AceMusicPipeline {
                     }
 
                     drop(lm_backend);
+                    // Evict any slot that errored or became unhealthy before releasing the resident lock.
+                    if let Some(g) = res_guard_opt.as_mut() {
+                        let lm_bad = loop_err.is_some() || g.lm.as_ref().is_some_and(|(_, f)| !f.is_healthy());
+                        let flow_bad = loop_err.is_some() || g.flow.as_ref().is_some_and(|(_, f)| !f.is_healthy());
+                        if lm_bad {
+                            ResidentNpuGroups::park_and_drop(&mut g.lm);
+                        }
+                        if flow_bad {
+                            ResidentNpuGroups::park_and_drop(&mut g.flow);
+                        }
+                    }
                     if let Some(err) = loop_err {
                         drop(res_guard_opt.take());
                         drop(lat_tx_opt.take());
@@ -2464,5 +2588,611 @@ mod tests {
             assert!(o.iter().any(|s| s == "dit0" || s == "tail"));
             assert!(!o.iter().any(|s| s == &format!("dit0_s{frames}") || s == &format!("tail_s{frames}")));
         }
+    }
+
+    fn write_dspark_test_audits(dir: &Path, cfg: &AceConfig) {
+        use crate::dspark::{DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD};
+        use crate::dspark_flash::DSPARK_TAP_TOTAL_DIM;
+        let (cap, cw, dcw) = (cfg.capacity, cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
+        let (gr, tr) = (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
+        for i in 0..6 {
+            let id = format!("music{i}");
+            let tap = if matches!(i, 0 | 1 | 4 | 5) { format!(r#","tap_out":[8,{LM_WIDTH}]"#) } else { String::new() };
+            let audit = format!(
+                r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256]{tap},"gdn_trace":[{tr},128]}}}}"#
+            );
+            std::fs::write(dir.join(format!("{id}.audit.json")), audit).unwrap();
+            std::fs::write(dir.join(format!("{id}.v8.ctx.onnx")), b"stub").unwrap();
+        }
+        std::fs::write(dir.join("write.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}}}"#)).unwrap();
+        std::fs::write(dir.join("head_raw.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}},"v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_VOCAB}]}}}}"#)).unwrap();
+        std::fs::write(dir.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+        std::fs::write(dir.join("dspark_draft.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{LM_WIDTH}]}},"append_inputs":{{"taps_in":[1,{DSPARK_TAP_TOTAL_DIM}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#)).unwrap();
+        std::fs::write(dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+    }
+
+    fn make_markov_blob() -> Vec<u8> {
+        let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
+        mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
+        mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+        mk_bytes.extend_from_slice(&1u32.to_le_bytes());
+        mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
+        mk_bytes
+    }
+
+    #[test]
+    fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LiveSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, live: Arc<AtomicUsize> }
+        impl Drop for LiveSg {
+            fn drop(&mut self) { self.live.fetch_sub(1, Ordering::SeqCst); }
+        }
+        impl CompiledSubgraph for LiveSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct LiveBe { health: Arc<AccelBackendHealth>, live: Arc<AtomicUsize> }
+        impl AccelBackend for LiveBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                self.live.fetch_add(1, Ordering::SeqCst);
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(LiveSg { id: id.to_string(), health: self.health.clone(), info, live: self.live.clone() }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_park_owners");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let live_a = Arc::new(AtomicUsize::new(0));
+        let live_b = Arc::new(AtomicUsize::new(0));
+        let dec = Arc::new(MockDec(Arc::new(AtomicUsize::new(0))));
+        let owner_a = AceLoadedModel::new(Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(LiveBe { health: Arc::new(AccelBackendHealth::new()), live: live_a.clone() }),
+            dec.clone(),
+        )), "a");
+        let owner_b = AceLoadedModel::new(Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(LiveBe { health: Arc::new(AccelBackendHealth::new()), live: live_b.clone() }),
+            dec,
+        )), "b");
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "park test".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        // A -> park -> B -> park -> A
+        owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(live_a.load(Ordering::SeqCst) > 0);
+        owner_a.park_npu().unwrap();
+        assert_eq!(owner_a.residency(), ResidencyState::Parked);
+        assert_eq!(live_a.load(Ordering::SeqCst), 0);
+
+        owner_b.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(live_b.load(Ordering::SeqCst) > 0);
+        owner_b.park_npu().unwrap();
+        assert_eq!(live_b.load(Ordering::SeqCst), 0);
+
+        owner_a.activate_npu().unwrap();
+        owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+        assert!(live_a.load(Ordering::SeqCst) > 0);
+        owner_a.park_npu().unwrap();
+        assert_eq!(live_a.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() {
+        use std::collections::HashSet;
+
+        struct CapSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, active_groups: Arc<Mutex<HashSet<String>>>, group: String }
+        impl Drop for CapSg {
+            fn drop(&mut self) { self.active_groups.lock().unwrap().remove(&self.group); }
+        }
+        impl CompiledSubgraph for CapSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        fn group_of(id: &str) -> &'static str {
+            if id.starts_with("lyrics") { "lyrics" }
+            else if id.starts_with("prompt") { "prompt" }
+            else if id.starts_with("music") || id == "write" || id == "head" { "lm" }
+            else { "flow" }
+        }
+        struct CapBe { health: Arc<AccelBackendHealth>, active_groups: Arc<Mutex<HashSet<String>>>, max_groups: usize }
+        impl AccelBackend for CapBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let grp = group_of(id).to_string();
+                let mut set = self.active_groups.lock().unwrap();
+                if !set.contains(&grp) && set.len() >= self.max_groups {
+                    return Err(TtsError::Internal(format!("capacity exceeded ({}) opening {grp}", self.max_groups)));
+                }
+                set.insert(grp.clone());
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(CapSg { id: id.to_string(), health: self.health.clone(), info, active_groups: self.active_groups.clone(), group: grp }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_text_cap");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let mk_req = |c: &str| MusicRequest {
+            prompt: SongPrompt { caption: c.into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. Tight dual-group capacity (max_groups=2: LM+DiT fits, LM+DiT+text fails -> parks LM+DiT, KEEPS dual_residency_enabled=true).
+        let dual_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(CapBe { health: Arc::new(AccelBackendHealth::new()), active_groups: Arc::new(Mutex::new(HashSet::new())), max_groups: 2 }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        dual_pipe.generate_song(&mk_req("first station"), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(dual_pipe.resident.lock().unwrap().dual_residency_enabled);
+        dual_pipe.generate_song(&mk_req("second station"), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(dual_pipe.resident.lock().unwrap().dual_residency_enabled);
+
+        // 2. Single-group device (max_groups=1): falls back once, then proactively parks before text encoders on song 2.
+        let single_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(CapBe { health: Arc::new(AccelBackendHealth::new()), active_groups: Arc::new(Mutex::new(HashSet::new())), max_groups: 1 }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        single_pipe.generate_song(&mk_req("first station"), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(!single_pipe.resident.lock().unwrap().dual_residency_enabled);
+        single_pipe.generate_song(&mk_req("second station"), &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(!single_pipe.resident.lock().unwrap().dual_residency_enabled);
+    }
+
+    #[test]
+    fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakySg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, music0_runs: Arc<AtomicUsize>, fail_first: bool }
+        impl CompiledSubgraph for FlakySg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.fail_first && self.id == "music0" && self.music0_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("transient NPU fault".into());
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct FlakyBe { health: Arc<AccelBackendHealth>, music0_opens: Arc<AtomicUsize>, music0_runs: Arc<AtomicUsize>, fail_first: bool }
+        impl AccelBackend for FlakyBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if id == "music0" { self.music0_opens.fetch_add(1, Ordering::SeqCst); }
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(FlakySg { id: id.to_string(), health: self.health.clone(), info, music0_runs: self.music0_runs.clone(), fail_first: self.fail_first }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_evict_poison");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "retry recover".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. Verify ResidentNpuGroups::matches rejects an explicitly poisoned Flash handle and reopens fresh.
+        let opens = Arc::new(AtomicUsize::new(0));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(FlakyBe { health: Arc::new(AccelBackendHealth::new()), music0_opens: opens.clone(), music0_runs: Arc::new(AtomicUsize::new(0)), fail_first: false }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let poisoned_h = Arc::new(AccelBackendHealth::new());
+        poisoned_h.poison();
+        let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+        let poisoned_flash = Flash::from_backend(
+            Arc::new(FlakyBe { health: poisoned_h, music0_opens: Arc::new(AtomicUsize::new(0)), music0_runs: Arc::new(AtomicUsize::new(0)), fail_first: false }),
+            &tmp.0, music::shard_ids(), perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
+        ).unwrap();
+        poisoned_flash.activate_npu().unwrap();
+        assert!(!poisoned_flash.is_healthy());
+        pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), poisoned_flash));
+        assert!(!pipe.is_healthy());
+        assert!(!ResidentNpuGroups::matches(&pipe.resident.lock().unwrap().lm, music::shard_ids()));
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(pipe.is_healthy());
+
+        // 2. Transient run error evicts failed resident slot immediately; retry opens a fresh handle.
+        let runs = Arc::new(AtomicUsize::new(0));
+        let t_opens = Arc::new(AtomicUsize::new(0));
+        let t_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(FlakyBe { health: Arc::new(AccelBackendHealth::new()), music0_opens: t_opens.clone(), music0_runs: runs, fail_first: true }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        assert!(t_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).is_err());
+        assert!(t_pipe.resident.lock().unwrap().lm.is_none(), "failed resident LM slot must be evicted");
+        assert_eq!(t_opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = crate::TempTestDir::new("pipe_lm_onstep");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x71; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+            &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+        ));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        write_dspark_test_audits(&tmp.0, &cfg);
+
+        struct WaitSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, gate: Arc<(Mutex<bool>, Condvar)>, threshold_pos: usize, hit_last_pos: Arc<AtomicBool> }
+        impl CompiledSubgraph for WaitSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                if self.id == "dspark_draft" && !outs.is_empty() {
+                    let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+                    if pos >= self.threshold_pos {
+                        let (mu, cv) = &*self.gate;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        let mut g = mu.lock().unwrap();
+                        while !*g {
+                            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break; };
+                            g = cv.wait_timeout(g, rem).unwrap().0;
+                        }
+                        if pos >= self.threshold_pos && pos < self.threshold_pos + 16 {
+                            // Give StereoIstft time to finish and enqueue Chunk #1 into pcm_rx
+                            // while step_until is still executing this DSpark round so on_step()
+                            // drains and delivers it before pos reaches threshold_pos + 16.
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        if pos >= self.threshold_pos + 16 {
+                            self.hit_last_pos.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    match o.name.to_str().unwrap_or("") {
+                        "y" if self.id == "head_raw" => { for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; } }
+                        "y" if self.id == "tail" => o.data.fill(0.1),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct WaitBe { health: Arc<AccelBackendHealth>, gate: Arc<(Mutex<bool>, Condvar)>, threshold_pos: usize, hit_last_pos: Arc<AtomicBool> }
+        impl AccelBackend for WaitBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(WaitSg { id: id.to_string(), health: self.health.clone(), info, gate: self.gate.clone(), threshold_pos: self.threshold_pos, hit_last_pos: self.hit_last_pos.clone() }))
+            }
+        }
+        struct NotifyDec(Arc<(Mutex<bool>, Condvar)>);
+        impl LatentDecoder for NotifyDec {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                out.fill(0.0);
+                let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+                for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+                let (mu, cv) = &*self.0;
+                *mu.lock().unwrap() = true;
+                cv.notify_all();
+                Ok(())
+            }
+        }
+
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), duration_secs: 7.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 5, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hit_last_pos = Arc::new(AtomicBool::new(false));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(WaitBe { health: Arc::new(AccelBackendHealth::new()), gate: gate.clone(), threshold_pos: prefix_len + 152, hit_last_pos: hit_last_pos.clone() }),
+            Arc::new(NotifyDec(gate)),
+        );
+        let mut drained_before_window_end = false;
+        let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {
+            if !hit_last_pos.load(Ordering::SeqCst) {
+                drained_before_window_end = true;
+            }
+        }).unwrap();
+        assert_eq!(info.frames, 180);
+        assert!(drained_before_window_end, "expected GPU PCM chunk to drain inside DsparkSession::step_until before last LM round");
+    }
+
+    #[test]
+    fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_eos() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RollDsSg {
+            id: String,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            eos_after_tokens: Option<usize>,
+            prefix_len: usize,
+            tail_calls: Arc<AtomicUsize>,
+        }
+        impl CompiledSubgraph for RollDsSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                if self.id == "tail" { self.tail_calls.fetch_add(1, Ordering::SeqCst); }
+                let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+                for o in outs {
+                    o.data.fill(0.0);
+                    match o.name.to_str().unwrap_or("") {
+                        "hidden_out" if self.id == "music5" => {
+                            if let Some(eos_at) = self.eos_after_tokens {
+                                let rows = o.data.len() / LM_WIDTH;
+                                for r in 0..rows {
+                                    // Trigger EOS strictly via music5 hidden_out dot product with emb_eos (row 256, idx 0 = 2.0).
+                                    let tok_idx = (pos + r).saturating_sub(self.prefix_len);
+                                    if pos + r >= self.prefix_len && tok_idx >= eos_at {
+                                        o.data[r * LM_WIDTH] = 50.0;
+                                    }
+                                }
+                            }
+                        }
+                        "y" if self.id == "head_raw" => {
+                            for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; }
+                        }
+                        "y" if self.id == "tail" => o.data.fill(0.05),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct RollDsBe { health: Arc<AccelBackendHealth>, eos_after_tokens: Option<usize>, prefix_len: usize, tail_calls: Arc<AtomicUsize> }
+        impl AccelBackend for RollDsBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(RollDsSg { id: id.to_string(), health: self.health.clone(), info, eos_after_tokens: self.eos_after_tokens, prefix_len: self.prefix_len, tail_calls: self.tail_calls.clone() }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_v3_roll256");
+        let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x88; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+            &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+        ));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        write_dspark_test_audits(&tmp.0, &cfg);
+
+        // 1. frames=256, ref=128, overlap=32, target=520 (20.8s): streaming == monolithic bit-for-bit.
+        let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
+        for (i, v) in ref_128.iter_mut().enumerate() { *v = ((i % 13) as f32) * 0.01; }
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_128),
+        };
+        let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+
+        let s_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let m_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+        let s_song = s_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let m_song = m_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(s_song.frames, 520);
+        assert_eq!(s_song.music_tokens, m_song.music_tokens);
+        assert_eq!(s_song.latents, m_song.latents);
+        assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
+
+        // 2. Oversized ref=255 + early EOS at 260 -> skip_frames MUST be capped <= 130 (260/2).
+        let ref_255 = vec![0.02f32; 255 * LATENT_DIM];
+        let eos_req = MusicRequest {
+            prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255),
+        };
+        let eos_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let eos_song = eos_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let emitted_frames = eos_song.pcm_stereo.len() / (ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+        let skip_frames = eos_song.frames - emitted_frames;
+        assert!(eos_song.frames >= 259 && eos_song.frames <= 268, "got frames={}", eos_song.frames);
+        assert!(skip_frames <= eos_song.frames / 2, "skip_frames={skip_frames} exceeded half of {}", eos_song.frames);
+        assert!(emitted_frames >= eos_song.frames / 2);
+    }
+
+    #[test]
+    fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EosDsSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, eos_at: usize, prefix_len: usize, tail_calls: Arc<AtomicUsize> }
+        impl CompiledSubgraph for EosDsSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                if self.id == "tail" { self.tail_calls.fetch_add(1, Ordering::SeqCst); }
+                let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+                for o in outs {
+                    o.data.fill(0.0);
+                    match o.name.to_str().unwrap_or("") {
+                        "hidden_out" if self.id == "music5" => {
+                            let rows = o.data.len() / LM_WIDTH;
+                            for r in 0..rows {
+                                let tok_idx = (pos + r).saturating_sub(self.prefix_len);
+                                if pos + r >= self.prefix_len && tok_idx >= self.eos_at {
+                                    o.data[r * LM_WIDTH] = 50.0;
+                                }
+                            }
+                        }
+                        "y" if self.id == "head_raw" => {
+                            for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; }
+                        }
+                        "y" if self.id == "tail" => o.data.fill(0.05),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct EosDsBe { health: Arc<AccelBackendHealth>, eos_at: usize, prefix_len: usize, tail_calls: Arc<AtomicUsize> }
+        impl AccelBackend for EosDsBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(EosDsSg { id: id.to_string(), health: self.health.clone(), info, eos_at: self.eos_at, prefix_len: self.prefix_len, tail_calls: self.tail_calls.clone() }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_v3_eos_nfe");
+        let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x99; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+            &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+        ));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        write_dspark_test_audits(&tmp.0, &cfg);
+
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "early eos nfe".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+
+        // 1. EOS right at 256 tokens (exact window boundary, 0 new tokens for Window 2):
+        //    Only 1 window (2 NFE tail calls for dit_steps=1 + RK2 midpoint), no extra DiT window!
+        let tails_b = Arc::new(AtomicUsize::new(0));
+        let pipe_b = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(EosDsBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 255, prefix_len, tail_calls: tails_b.clone() }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let mut flow_b = Vec::new();
+        let song_b = pipe_b.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::RenderingFlow { flow_b.push((p.current, p.total)); }
+        }).unwrap();
+        assert_eq!(song_b.frames, 256);
+        assert_eq!(tails_b.load(Ordering::SeqCst), 2, "must NOT run a redundant second DiT window at exact 256 boundary");
+        let last_b = flow_b.last().copied().unwrap();
+        assert_eq!(last_b, (2, 2));
+
+        // 2. Early EOS at 300/750 -> 2 windows total, RenderingFlow reconciles to exact (4, 4).
+        let tails_m = Arc::new(AtomicUsize::new(0));
+        let pipe_m = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(EosDsBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 299, prefix_len, tail_calls: tails_m.clone() }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        let mut flow_m = Vec::new();
+        let song_m = pipe_m.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::RenderingFlow { flow_m.push((p.current, p.total)); }
+        }).unwrap();
+        assert_eq!(song_m.frames, 300);
+        assert_eq!(tails_m.load(Ordering::SeqCst), 4);
+        let last_m = flow_m.last().copied().unwrap();
+        assert_eq!(last_m, (4, 4));
     }
 }
