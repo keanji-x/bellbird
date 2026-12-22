@@ -4033,5 +4033,49 @@ void main() {
       await pumpEventQueue();
       expect(uncaught, isEmpty);
     });
+
+    test('engineGeneration bump while active re-warms without deactivation and dedupes same generation', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(bridge: fake);
+
+      await ctrl.activate(engineGeneration: 1);
+      expect(fake.musicWarmupCalls.length, 1);
+
+      // Same generation notification stays deduped.
+      ctrl.onEngineGenerationChanged(1);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 1);
+
+      // Hot-reload to generation 2 while still active & idle re-dispatches warmup.
+      ctrl.onEngineGenerationChanged(2);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 2);
+      expect(fake.musicWarmupCalls.last.presetId, 'lofi_piano');
+      expect(
+        (jsonDecode(fake.musicWarmupCalls.last.requestJson)
+            as Map<String, dynamic>)['warmup_only'],
+        isTrue,
+      );
+
+      // Duplicate generation 2 stays deduped.
+      ctrl.onEngineGenerationChanged(2);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 2);
+
+      // Generation bump while playing does NOT disturb playback or fire warmup.
+      await ctrl.togglePlayPause();
+      final countWhilePlaying = fake.musicWarmupCalls.length;
+      ctrl.onEngineGenerationChanged(3);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, countWhilePlaying);
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // Deactivating resets _activeEngineGeneration so re-activating on same generation re-warms.
+      await ctrl.deactivate();
+      await ctrl.activate(engineGeneration: 3);
+      expect(fake.musicWarmupCalls.length, countWhilePlaying + 1);
+
+      ctrl.dispose();
+    });
   });
 }

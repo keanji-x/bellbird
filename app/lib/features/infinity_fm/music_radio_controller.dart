@@ -101,6 +101,7 @@ class MusicRadioController extends ChangeNotifier {
   int _rollingSeq = 0;
   String _thermalLevel = 'normal';
   String? _lastWarmupKey;
+  int _activeEngineGeneration = -1;
 
   MorandiPalette _fromPalette = RadioPreset.defaultPresets.first.palette;
   int _paletteEpoch = 0;
@@ -161,9 +162,10 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   /// Subscribes to native music events, loads saved WAV favorites, and syncs state.
-  Future<void> activate() async {
+  Future<void> activate({int engineGeneration = 0}) async {
     if (_disposed || _active) return;
     _active = true;
+    _activeEngineGeneration = engineGeneration;
     _lastWarmupKey = null;
     final gen = ++_opGen;
     _eventSub ??= bridge.musicEvents().listen(_onMusicEvent, onError: (_) {});
@@ -173,10 +175,22 @@ class MusicRadioController extends ChangeNotifier {
     _notify();
   }
 
+  /// Invalidates cached warmup state when a hot-reload switches to a new
+  /// ready music engine generation without deactivating this controller.
+  void onEngineGenerationChanged(int engineGeneration) {
+    if (_disposed || !_active || engineGeneration == _activeEngineGeneration) {
+      return;
+    }
+    _activeEngineGeneration = engineGeneration;
+    _lastWarmupKey = null;
+    _triggerWarmup();
+  }
+
   /// Unsubscribes from native music events, cancels timers, and stops native audio.
   Future<void> deactivate() async {
     if (_disposed || !_active) return;
     _active = false;
+    _activeEngineGeneration = -1;
     _lastWarmupKey = null;
     ++_opGen;
     _explicitlyStopped = true;

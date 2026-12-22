@@ -118,7 +118,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _ctrl.engineStatus.ready &&
         _ctrl.capabilities.modality == ModelModality.music;
     if (isMusic && !_musicCtrl.active) {
-      unawaited(_musicCtrl.activate());
+      unawaited(
+        _musicCtrl.activate(
+          engineGeneration: _ctrl.engineStatus.engineGeneration,
+        ),
+      );
+    } else if (isMusic && _musicCtrl.active) {
+      _musicCtrl.onEngineGenerationChanged(
+        _ctrl.engineStatus.engineGeneration,
+      );
     } else if (!isMusic && _musicCtrl.active) {
       unawaited(_musicCtrl.deactivate());
     }
