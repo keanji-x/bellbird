@@ -65,6 +65,7 @@ class MusicRadioController extends ChangeNotifier {
   /// prebuffer may complete and store `bufferedNext`, but MUST stay paused until resumed.
   bool _bufferingPaused = false;
   bool _npuReleased = false;
+  bool _explicitlyStopped = false;
 
   /// True only after the active favorite clip has emitted a matching `playing`
   /// event; prevents loading-time/paused `idle` snapshots from clearing it.
@@ -165,6 +166,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || !_active) return;
     _active = false;
     ++_opGen;
+    _explicitlyStopped = true;
     _continuousRadioActive = false;
     _favoritesState.clearBanner();
     final sub = _eventSub;
@@ -404,6 +406,7 @@ class MusicRadioController extends ChangeNotifier {
     _continuousRadioActive = false;
     _clearBufferState();
     _hasInteractedWithNative = true;
+    _explicitlyStopped = false;
     _npuReleased = false;
     _playingFavoriteId = id;
     _favoriteHasStartedPlaying = false;
@@ -445,6 +448,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> stop() async {
     if (_disposed) return;
     final gen = ++_opGen;
+    _explicitlyStopped = true;
     _continuousRadioActive = false;
     await _stopInternal(gen, clearError: true);
     if (_disposed || gen != _opGen) return;
@@ -461,6 +465,7 @@ class MusicRadioController extends ChangeNotifier {
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     _npuReleased = false;
+    _segmentId = '';
     _state = MusicPlaybackState.idle;
     _stage = MusicGenStage.none;
     _stageCurrent = 0;
@@ -486,6 +491,7 @@ class MusicRadioController extends ChangeNotifier {
     final shouldContinue = continueRolling && activeSid != null;
     _clearBufferState();
     _hasInteractedWithNative = true;
+    _explicitlyStopped = false;
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     _npuReleased = false;
@@ -555,6 +561,9 @@ class MusicRadioController extends ChangeNotifier {
       _handlePrebufferCancelledEvent(event);
       return;
     }
+    if (_explicitlyStopped) {
+      return;
+    }
 
     final prevThermal = _thermalLevel;
 
@@ -622,6 +631,7 @@ class MusicRadioController extends ChangeNotifier {
     _thermalLevel = event.thermalLevel;
     if (remote == 'stop') {
       ++_opGen;
+      _explicitlyStopped = true;
       _continuousRadioActive = false;
       _resetToIdleSnapshot(clearError: false);
       _notify();
@@ -644,6 +654,9 @@ class MusicRadioController extends ChangeNotifier {
     if (remote == 'play') {
       // R3 P1-2 & R4 P1-2: Android owns remote play execution (never double-consume bufferedNext).
       _bufferingPaused = event.bufferingPaused;
+      if (event.state != MusicPlaybackState.idle) {
+        _explicitlyStopped = false;
+      }
       if (_playingFavoriteId == null) _continuousRadioActive = true;
       final resumingIntoWait =
           _prebuffer.prebuffering &&

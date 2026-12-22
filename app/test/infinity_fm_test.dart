@@ -495,8 +495,9 @@ void main() {
       await pumpEventQueue();
       expect(fake.musicPrebufferCalls, isEmpty);
 
-      // Stopped session ignores npuReleased.
+      // Stopped session clears segmentId and ignores late same-segment generating/playing/npuReleased snapshots.
       await ctrl.stop();
+      expect(ctrl.segmentId, isEmpty);
       expect(ctrl.npuReleased, isFalse);
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -506,8 +507,19 @@ void main() {
           npuReleased: true,
         ),
       );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: segId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
       await pumpEventQueue();
       expect(fake.musicPrebufferCalls, isEmpty);
+      expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
     });
 

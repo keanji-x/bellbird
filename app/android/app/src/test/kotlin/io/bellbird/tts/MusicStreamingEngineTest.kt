@@ -382,4 +382,194 @@ class MusicStreamingEngineTest {
         assertFalse(returned)
         assertTrue("stale wakeup should be prompt (took ${elapsedMs}ms)", elapsedMs < 500L)
     }
+
+    @Test
+    fun stalePlayLoopRetireNeverCancelsNewerStartSegmentC() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val cancelledTokens = mutableListOf<Long>()
+        val activeToken = NativeCancelTokenSlot(cancelFn = { cancelledTokens.add(it) }, freeFn = {})
+
+        // Segment A starts.
+        val playGenA = guard.nextPlayback()
+        val segA = StreamingMusicSegment("seg_A", "lofi_piano", 1L)
+        var currentSeg: StreamingMusicSegment? = segA
+        activeToken.publish(11L)
+
+        // Before old loop A calls retire, startSegment(C) replaces generation and active segment.
+        val playGenC = guard.nextPlayback()
+        val prodGenC = prodGen.incrementAndGet()
+        val segC = StreamingMusicSegment("seg_C", "rainy_jazz", 2L)
+        currentSeg = segC
+        activeToken.publish(22L)
+
+        val retiredA = retireForegroundProducerIfCurrent(
+            lock = lock,
+            genGuard = guard,
+            producerGen = prodGen,
+            expectedPlayGen = playGenA,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            clearCurrentSeg = { currentSeg = null },
+            activeToken = activeToken,
+            cancelSeg = true,
+        )
+        assertFalse("stale A handoff must NOT retire C", retiredA)
+        assertEquals(prodGenC, prodGen.get())
+        assertTrue(guard.isPlaybackCurrent(playGenC))
+        assertTrue(currentSeg === segC)
+        assertFalse(segC.isCancelled())
+        assertTrue(cancelledTokens.isEmpty())
+
+        // Even with matching playGen, mismatched streaming identity (already replaced/retired) does nothing.
+        val retiredMismatched = retireForegroundProducerIfCurrent(
+            lock = lock,
+            genGuard = guard,
+            producerGen = prodGen,
+            expectedPlayGen = playGenC,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            clearCurrentSeg = { currentSeg = null },
+            activeToken = activeToken,
+            cancelSeg = true,
+        )
+        assertFalse(retiredMismatched)
+        assertFalse(segC.isCancelled())
+        assertTrue(cancelledTokens.isEmpty())
+
+        // Matching C generation and identity retires C atomically.
+        val retiredC = retireForegroundProducerIfCurrent(
+            lock = lock,
+            genGuard = guard,
+            producerGen = prodGen,
+            expectedPlayGen = playGenC,
+            expectedSeg = segC,
+            currentSeg = { currentSeg },
+            clearCurrentSeg = { currentSeg = null },
+            activeToken = activeToken,
+            cancelSeg = true,
+        )
+        assertTrue(retiredC)
+        assertEquals(prodGenC + 1L, prodGen.get())
+        assertTrue(segC.isCancelled())
+        assertEquals(listOf(22L), cancelledTokens)
+    }
+
+    @Test
+    fun runAfterPrebufferHandoffReturnsTimeoutErrorAndNeverFallsThroughToNpuBusy() {
+        val handoff = PrebufferNpuHandoff(maxWaitMs = 50L)
+        handoff.markAcquired()
+        var reportedError: String? = null
+        var enteredAcquire = false
+        var staleCalled = false
+
+        val outcome = runAfterPrebufferHandoff(
+            handoff = handoff,
+            isStale = { false },
+            onStale = {
+                staleCalled = true
+                "ABORTED"
+            },
+            onHandoffTimeout = { err ->
+                reportedError = err
+                err
+            },
+            block = {
+                enteredAcquire = true
+                "ACQUIRED"
+            },
+        )
+        assertEquals("PREBUFFER_HANDOFF_TIMEOUT", outcome)
+        assertEquals("PREBUFFER_HANDOFF_TIMEOUT", reportedError)
+        assertFalse("must NEVER fall through to NPU_BUSY after internal handoff timeout", enteredAcquire)
+        assertFalse(staleCalled)
+
+        // When prebuffer unwinds at 2,000 ms (> default 1,500 ms external timeout), handoff succeeds cleanly!
+        val gate = PlaybackAdmission(waitMs = 1_500L)
+        val realHandoff = PrebufferNpuHandoff()
+        val prebufHolding = CountDownLatch(1)
+        val fgStart = CountDownLatch(1)
+        val prebufDone = AtomicBoolean(false)
+        var fgError: String? = null
+        var fgOk = false
+
+        val prebuf = Thread({
+            gate.withReleasablePermit(enabled = true, cancelled = { false }) {
+                realHandoff.markAcquired()
+                prebufHolding.countDown()
+                assertTrue(fgStart.await(1, TimeUnit.SECONDS))
+                Thread.sleep(2_000L)
+                prebufDone.set(true)
+            }
+            realHandoff.markReleased()
+        }, "BellbirdMusicPrebuf")
+
+        val fg = Thread({
+            fgStart.countDown()
+            val res = runAfterPrebufferHandoff(
+                handoff = realHandoff,
+                isStale = { false },
+                onStale = { "ABORTED" },
+                onHandoffTimeout = { err ->
+                    fgError = err
+                    err
+                },
+                block = {
+                    gate.withReleasablePermit(
+                        enabled = true,
+                        cancelled = { false },
+                        onTimeout = { fgError = "NPU_BUSY" },
+                    ) {
+                        assertTrue(prebufDone.get())
+                        "OK"
+                    } ?: "FAIL"
+                },
+            )
+            fgOk = res == "OK"
+        }, "BellbirdMusicGen")
+
+        prebuf.start()
+        assertTrue(prebufHolding.await(1, TimeUnit.SECONDS))
+        fg.start()
+        prebuf.join(4_000L)
+        fg.join(4_000L)
+
+        assertFalse(prebuf.isAlive)
+        assertFalse(fg.isAlive)
+        assertTrue("foreground must succeed after 2s own-prebuffer unwind", fgOk)
+        assertEquals(null, fgError)
+    }
+
+    @Test
+    fun prebufferThermalRejectionReasonEnforcesPlayingThresholds() {
+        assertEquals(
+            "thermal_critical",
+            prebufferThermalRejectionReason(false, "critical", "playing", 29_000L, 30_000L),
+        )
+        assertEquals(
+            "thermal_moderate",
+            prebufferThermalRejectionReason(true, "moderate", "generating", 0L, 30_000L),
+        )
+        assertEquals(
+            "thermal_moderate",
+            prebufferThermalRejectionReason(true, "moderate", "playing", 14_999L, 30_000L),
+        )
+        assertEquals(
+            null,
+            prebufferThermalRejectionReason(true, "moderate", "playing", 15_000L, 30_000L),
+        )
+        assertEquals(
+            "thermal_severe",
+            prebufferThermalRejectionReason(true, "severe", "playing", 20_999L, 30_000L),
+        )
+        assertEquals(
+            null,
+            prebufferThermalRejectionReason(true, "severe", "playing", 21_000L, 30_000L),
+        )
+        assertEquals(
+            null,
+            prebufferThermalRejectionReason(true, "normal", "generating", 0L, 0L),
+        )
+    }
 }

@@ -689,8 +689,80 @@ internal class PrebufferNpuHandoff(
     }
 
     companion object {
-        const val DEFAULT_MAX_WAIT_MS = 12_000L
+        const val DEFAULT_MAX_WAIT_MS = 20_000L
     }
+}
+
+/**
+ * Atomically verifies playback generation and streaming segment identity under [lock]
+ * before retiring the foreground producer, preventing a stale playLoop handoff from
+ * cancelling a newer `startSegment(C)`.
+ */
+internal fun retireForegroundProducerIfCurrent(
+    lock: Any,
+    genGuard: MusicGenerationGuard,
+    producerGen: java.util.concurrent.atomic.AtomicLong,
+    expectedPlayGen: Long,
+    expectedSeg: StreamingMusicSegment,
+    currentSeg: () -> StreamingMusicSegment?,
+    clearCurrentSeg: () -> Unit,
+    activeToken: NativeCancelTokenSlot,
+    cancelSeg: Boolean = true,
+): Boolean = synchronized(lock) {
+    if (!genGuard.isPlaybackCurrent(expectedPlayGen) || currentSeg() !== expectedSeg) {
+        return@synchronized false
+    }
+    producerGen.incrementAndGet()
+    activeToken.cancel()
+    clearCurrentSeg()
+    if (cancelSeg) {
+        expectedSeg.cancel()
+    }
+    true
+}
+
+/**
+ * Evaluates whether a background prebuffer should be rejected after cooldown due to
+ * thermal escalation relative to the current foreground playback state and position.
+ */
+internal fun prebufferThermalRejectionReason(
+    allowPrebuffer: Boolean,
+    levelName: String,
+    playerState: String,
+    positionMs: Long,
+    durationMs: Long,
+): String? {
+    if (!allowPrebuffer) return "thermal_critical"
+    if (playerState == "generating" && levelName != "normal") {
+        return "thermal_$levelName"
+    }
+    if (playerState == "playing" && durationMs > 0L) {
+        if (levelName == "moderate" && positionMs * 100L < durationMs * 50L) {
+            return "thermal_moderate"
+        }
+        if (levelName == "severe" && positionMs * 100L < durationMs * 70L) {
+            return "thermal_severe"
+        }
+    }
+    return null
+}
+
+/**
+ * Waits for this player's cancelled background prebuffer to release the NPU permit
+ * before entering [PlaybackAdmission.npu]. Distinguishes internal handoff timeout
+ * (`"PREBUFFER_HANDOFF_TIMEOUT"`) from external-caller `"NPU_BUSY"`.
+ */
+internal inline fun <T> runAfterPrebufferHandoff(
+    handoff: PrebufferNpuHandoff,
+    noinline isStale: () -> Boolean,
+    onStale: () -> T,
+    onHandoffTimeout: (errorCode: String) -> T,
+    block: () -> T,
+): T {
+    val released = handoff.awaitRelease(isStale)
+    if (isStale()) return onStale()
+    if (!released) return onHandoffTimeout("PREBUFFER_HANDOFF_TIMEOUT")
+    return block()
 }
 
 /**
