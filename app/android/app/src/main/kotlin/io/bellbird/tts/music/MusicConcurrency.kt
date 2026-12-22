@@ -218,6 +218,31 @@ internal fun beginInitialTrackLocked(
     return InitialTrackStartDecision(isCurrent = true, shouldPlay = shouldPlay, nextState = nextState)
 }
 
+/**
+ * Atomically handles track-reuse handoff (`startTrackInitially == false`):
+ * derives published state strictly from [isPaused] (`pauseSignal.paused`), never stale
+ * `currentState == "paused"`, and pauses the reused track if a pause raced in.
+ */
+internal fun reuseTrackHandoffLocked(
+    isPlaybackCurrent: Boolean,
+    isSameTrack: Boolean,
+    isDestroyed: Boolean,
+    isPaused: Boolean,
+    currentState: String,
+    onPublish: (nextState: String) -> Unit,
+    onPauseTrack: () -> Unit,
+): InitialTrackStartDecision {
+    if (!isPlaybackCurrent || isDestroyed || !isSameTrack) {
+        return InitialTrackStartDecision(isCurrent = false, shouldPlay = false, nextState = currentState)
+    }
+    val nextState = if (isPaused) "paused" else "playing"
+    onPublish(nextState)
+    if (isPaused) {
+        onPauseTrack()
+    }
+    return InitialTrackStartDecision(isCurrent = true, shouldPlay = !isPaused, nextState = nextState)
+}
+
 /** Resolves unified resume action under `stateLock`, including committed-but-unstarted launches. */
 internal fun resolveMusicResumeAction(
     bufferingPaused: Boolean,

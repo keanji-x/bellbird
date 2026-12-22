@@ -69,8 +69,10 @@ class MusicRadioController extends ChangeNotifier {
   /// event at or after [_resumeSeqFloor] (or a remote command) settles it,
   /// preventing queued pre-resume events from re-pausing or causing side-effects.
   bool _awaitingBufferingResumeAck = false;
+  bool _awaitingResumeFuture = false;
   int? _resumeSeqFloor;
   bool _resumeAckResolvedWithoutFloor = false;
+  final List<MusicPlaybackEvent> _pendingResumeEvents = [];
   bool _npuReleased = false;
   bool _explicitlyStopped = false;
 
@@ -232,8 +234,10 @@ class MusicRadioController extends ChangeNotifier {
 
   void _clearResumeAck() {
     _awaitingBufferingResumeAck = false;
+    _awaitingResumeFuture = false;
     _resumeSeqFloor = null;
     _resumeAckResolvedWithoutFloor = false;
+    _pendingResumeEvents.clear();
   }
 
   bool _handleAwaitingBufferingResumeEvent(MusicPlaybackEvent event) {
@@ -303,8 +307,10 @@ class MusicRadioController extends ChangeNotifier {
           // clear bufferingPaused natively via musicResume(), exit paused UI,
           // and re-arm the bounded late-prebuffer wait timer (unless critical).
           _awaitingBufferingResumeAck = true;
+          _awaitingResumeFuture = true;
           _resumeSeqFloor = null;
           _resumeAckResolvedWithoutFloor = false;
+          _pendingResumeEvents.clear();
           _bufferingPaused = false;
           _continuousRadioActive = true;
           _prebuffer.setAwaitingStartSegmentId(null);
@@ -314,19 +320,30 @@ class MusicRadioController extends ChangeNotifier {
               : MusicPlaybackState.playing;
           _notify();
           final floor = await bridge.musicResume();
-          if (_disposed || gen != _opGen) return;
-          if (_awaitingBufferingResumeAck) {
-            if (floor != null && floor > 0) {
-              if (_lastStateEventSeq >= floor) {
-                _clearResumeAck();
-              } else {
-                _resumeSeqFloor = floor;
-                _resumeAckResolvedWithoutFloor = false;
-              }
-            } else {
-              _resumeSeqFloor = null;
-              _resumeAckResolvedWithoutFloor = true;
+          if (_disposed || gen != _opGen) {
+            _pendingResumeEvents.clear();
+            return;
+          }
+          if (!_awaitingBufferingResumeAck) {
+            _pendingResumeEvents.clear();
+            return;
+          }
+          _awaitingResumeFuture = false;
+          final queued = List<MusicPlaybackEvent>.of(_pendingResumeEvents);
+          _pendingResumeEvents.clear();
+          if (floor != null && floor > 0) {
+            _resumeSeqFloor = floor;
+            _resumeAckResolvedWithoutFloor = false;
+            if (_lastStateEventSeq >= floor) {
+              _clearResumeAck();
             }
+          } else {
+            _resumeSeqFloor = null;
+            _resumeAckResolvedWithoutFloor = true;
+          }
+          for (final queuedEvent in queued) {
+            if (_disposed || gen != _opGen) break;
+            _processMusicEvent(queuedEvent, fromReplay: true);
           }
           return;
         }
@@ -611,7 +628,23 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   void _onMusicEvent(MusicPlaybackEvent event) {
+    _processMusicEvent(event, fromReplay: false);
+  }
+
+  void _processMusicEvent(MusicPlaybackEvent event, {required bool fromReplay}) {
     if (_disposed || !_active) return;
+    // Keep remote commands, prebuffer cancellations, and errors immediate while
+    // buffering ordinary status events until in-flight musicResume() returns its seq floor.
+    final isBypassEvent = event.remoteAction != null ||
+        event.prebufferCancelled ||
+        event.state == MusicPlaybackState.error;
+    if (!fromReplay && _awaitingResumeFuture && !isBypassEvent) {
+      if (_pendingResumeEvents.length >= 64) {
+        _pendingResumeEvents.removeAt(0);
+      }
+      _pendingResumeEvents.add(event);
+      return;
+    }
     final isOneShot = event.remoteAction != null || event.prebufferCancelled;
     if (!isOneShot && event.eventSeq > 0) {
       if (event.eventSeq <= _lastStateEventSeq) return;
@@ -944,6 +977,7 @@ class MusicRadioController extends ChangeNotifier {
     _errorMessage = event.error;
 
     if (event.state == MusicPlaybackState.error) {
+      _clearResumeAck();
       _npuReleased = false;
       _continuousRadioActive = false;
       _prebuffer.cancelWait();
@@ -1059,6 +1093,7 @@ class MusicRadioController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     ++_opGen;
+    _clearResumeAck();
     _favoritesState.dispose();
     _prebuffer.dispose();
     final sub = _eventSub;

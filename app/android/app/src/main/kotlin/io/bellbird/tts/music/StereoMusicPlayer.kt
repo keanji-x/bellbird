@@ -1722,29 +1722,39 @@ internal class StereoMusicPlayer(
             val activeSeg = current
             val shouldStartTrack = needInitialPlay
             needInitialPlay = false
+            val publish: (String) -> Unit = { nextState ->
+                launchingBufferedNext = false
+                npuReleased = currentIsPrebuffered
+                activeSegmentId = activeSeg.segmentId
+                activePresetId = activeSeg.presetId
+                activeSeed = activeSeg.seed
+                durationMs = activeSeg.durationMs
+                state = nextState
+                stage = "done"
+            }
             val stillCurrent = synchronized(stateLock) {
-                beginInitialTrackLocked(
-                    isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
-                    isSameTrack = currentTrack === track,
-                    isDestroyed = destroyed.get(),
-                    isPaused = pauseSignal.paused,
-                    currentState = state,
-                    onPublish = { nextState ->
-                        launchingBufferedNext = false
-                        npuReleased = currentIsPrebuffered
-                        activeSegmentId = activeSeg.segmentId
-                        activePresetId = activeSeg.presetId
-                        activeSeed = activeSeg.seed
-                        durationMs = activeSeg.durationMs
-                        state = nextState
-                        stage = "done"
-                    },
-                    onPlay = {
-                        if (shouldStartTrack) {
-                            runCatching { track.play() }
-                        }
-                    },
-                ).isCurrent
+                val decision = if (shouldStartTrack) {
+                    beginInitialTrackLocked(
+                        isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
+                        isSameTrack = currentTrack === track,
+                        isDestroyed = destroyed.get(),
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                        onPublish = publish,
+                        onPlay = { runCatching { track.play() } },
+                    )
+                } else {
+                    reuseTrackHandoffLocked(
+                        isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
+                        isSameTrack = currentTrack === track,
+                        isDestroyed = destroyed.get(),
+                        isPaused = pauseSignal.paused,
+                        currentState = state,
+                        onPublish = publish,
+                        onPauseTrack = { runCatching { track.pause() } },
+                    )
+                }
+                decision.isCurrent
             }
             if (!stillCurrent) break
             pushState(expectedPlaybackGen = myPlayGen)

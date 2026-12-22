@@ -18,6 +18,7 @@ import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
 import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
+import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.retireForegroundProducerIfCurrent
 import io.bellbird.tts.music.runAfterPrebufferHandoff
 import io.bellbird.tts.music.runMusicStreamLoop
@@ -1107,5 +1108,100 @@ class MusicStreamingEngineTest {
         } finally {
             playExecutor.shutdownNow()
         }
+    }
+
+    @Test
+    fun reuseTrackHandoffDerivesStateFromPauseSignalAndPausesIfRaced() {
+        val lock = Any()
+        val pauseSignal = PauseCrossfadeSignal()
+        val guard = MusicGenerationGuard()
+        val playGen = guard.nextPlayback()
+        var state = "paused" // Stale state from paused segment A.
+        var launchingBufferedNext = true
+        var trackPauses = 0
+        var trackPlaying = false
+
+        // 1. Skip to buffered B while A was paused: crossfadeToNext() cleared pauseSignal and resumed track.
+        pauseSignal.requestCrossfadeAndWake()
+        trackPlaying = true
+        val resumedDecision = synchronized(lock) {
+            reuseTrackHandoffLocked(
+                isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = pauseSignal.paused,
+                currentState = state,
+                onPublish = { nextState ->
+                    launchingBufferedNext = false
+                    state = nextState
+                },
+                onPauseTrack = {
+                    trackPauses++
+                    trackPlaying = false
+                },
+            )
+        }
+        assertTrue(resumedDecision.isCurrent)
+        assertTrue(resumedDecision.shouldPlay)
+        assertEquals("playing", state)
+        assertFalse(launchingBufferedNext)
+        assertTrue("reused track must remain playing", trackPlaying)
+        assertEquals(0, trackPauses)
+
+        // 2. Pausing again during handoff publishes "paused" AND pauses the reused track.
+        pauseSignal.pause()
+        val repausedDecision = synchronized(lock) {
+            reuseTrackHandoffLocked(
+                isPlaybackCurrent = guard.isPlaybackCurrent(playGen),
+                isSameTrack = true,
+                isDestroyed = false,
+                isPaused = pauseSignal.paused,
+                currentState = state,
+                onPublish = { nextState -> state = nextState },
+                onPauseTrack = {
+                    trackPauses++
+                    trackPlaying = false
+                },
+            )
+        }
+        assertTrue(repausedDecision.isCurrent)
+        assertFalse(repausedDecision.shouldPlay)
+        assertEquals("paused", state)
+        assertFalse("reused track must be paused when pauseSignal is paused", trackPlaying)
+        assertEquals(1, trackPauses)
+
+        // 3. Stale generation, replaced track, or destroyed player performs no publish or pause.
+        val stale = reuseTrackHandoffLocked(
+            isPlaybackCurrent = false,
+            isSameTrack = true,
+            isDestroyed = false,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        val wrongTrack = reuseTrackHandoffLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = false,
+            isDestroyed = false,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        val destroyed = reuseTrackHandoffLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = true,
+            isDestroyed = true,
+            isPaused = true,
+            currentState = "playing",
+            onPublish = { state = it },
+            onPauseTrack = { trackPauses++ },
+        )
+        assertFalse(stale.isCurrent)
+        assertFalse(wrongTrack.isCurrent)
+        assertFalse(destroyed.isCurrent)
+        assertEquals("paused", state)
+        assertEquals(1, trackPauses)
     }
 }
