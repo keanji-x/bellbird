@@ -4,6 +4,7 @@ import io.bellbird.tts.engine.PlaybackAdmission
 import io.bellbird.tts.music.BufferedMusicSegment
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicReadResult
+import io.bellbird.tts.music.MusicResumeAction
 import io.bellbird.tts.music.MusicStreamLoopResult
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.NpuReleaseSignal
@@ -14,6 +15,7 @@ import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.abortPlaybackFailureState
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
+import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.retireForegroundProducerIfCurrent
 import io.bellbird.tts.music.runAfterPrebufferHandoff
@@ -922,5 +924,135 @@ class MusicStreamingEngineTest {
             ),
         )
         assertEquals(2, trackPlays)
+    }
+
+    @Test
+    fun resumeDuringCommittedLaunchingWindowClearsPauseWithoutWakingOldTrack() {
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = true,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.NONE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.LAUNCH_BUFFERED,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = true,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.WAIT_FOR_PREBUFFER,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = false,
+                prebufferInFlight = true,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.RESUME_TRACK,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "paused",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+            ),
+        )
+
+        // Simulate blocking playback executor between crossfadeToNext() commit and playLoopBody start.
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val pauseSignal = PauseCrossfadeSignal()
+        val playExecutor = Executors.newSingleThreadExecutor { Thread(it, "TestBlockedPlay") }
+        try {
+            val blockerStarted = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            val loopStarted = CountDownLatch(1)
+            val loopFinished = CountDownLatch(1)
+            val oldTrackPlays = AtomicInteger(0)
+            val newTrackPlays = AtomicInteger(0)
+            var state = "idle"
+            var launchingBufferedNext = false
+            var finalState = ""
+
+            playExecutor.execute {
+                blockerStarted.countDown()
+                releaseBlocker.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerStarted.await(2, TimeUnit.SECONDS))
+
+            // 1. crossfadeToNext() dequeued B and queued playLoop(B) behind blocked executor.
+            val launchGen = synchronized(lock) {
+                launchingBufferedNext = true
+                guard.nextPlayback()
+            }
+            playExecutor.execute {
+                loopStarted.countDown()
+                synchronized(lock) {
+                    if (guard.isPlaybackCurrent(launchGen)) {
+                        launchingBufferedNext = false
+                        state = if (pauseSignal.paused) "paused" else "playing"
+                        if (!pauseSignal.paused) {
+                            newTrackPlays.incrementAndGet()
+                        }
+                        finalState = state
+                    }
+                }
+                loopFinished.countDown()
+            }
+
+            // 2. Quick pause() before playLoop(B) starts sets pauseSignal.paused while state == "idle".
+            synchronized(lock) {
+                pauseSignal.pause()
+            }
+            // 3. Quick resume() clears pauseSignal via CLEAR_LAUNCHING_PAUSE without calling oldTrack.play().
+            synchronized(lock) {
+                val action = resolveMusicResumeAction(
+                    bufferingPaused = false,
+                    hasBufferedNext = false,
+                    prebufferInFlight = false,
+                    state = state,
+                    launchingBufferedNext = launchingBufferedNext,
+                    pauseSignalPaused = pauseSignal.paused,
+                )
+                assertEquals(MusicResumeAction.CLEAR_LAUNCHING_PAUSE, action)
+                pauseSignal.resume()
+            }
+
+            // 4. Release blocking executor -> B must start PLAYING, never paused, with old track untouched.
+            releaseBlocker.countDown()
+            assertTrue(loopStarted.await(2, TimeUnit.SECONDS))
+            assertTrue(loopFinished.await(2, TimeUnit.SECONDS))
+            assertEquals("playing", finalState)
+            assertEquals(0, oldTrackPlays.get())
+            assertEquals(1, newTrackPlays.get())
+        } finally {
+            playExecutor.shutdownNow()
+        }
     }
 }

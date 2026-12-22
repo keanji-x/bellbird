@@ -357,27 +357,49 @@ internal class StereoMusicPlayer(
         var remoteHandled = false
         var changedToWait = false
         synchronized(stateLock) {
-            when {
-                bufferingPaused -> {
+            when (
+                resolveMusicResumeAction(
+                    bufferingPaused = bufferingPaused,
+                    hasBufferedNext = bufferedNext != null,
+                    prebufferInFlight = prebufferInFlight,
+                    state = state,
+                    launchingBufferedNext = launchingBufferedNext,
+                    pauseSignalPaused = pauseSignal.paused,
+                )
+            ) {
+                MusicResumeAction.LAUNCH_BUFFERED -> {
                     bufferingPaused = false
-                    if (bufferedNext != null) {
-                        launchBuffered = true
-                        remoteHandled = true
-                    } else if (prebufferInFlight) {
-                        remoteHandled = true
-                        changedToWait = true
-                    }
+                    launchBuffered = true
+                    remoteHandled = true
                 }
-                state == "paused" -> {
+                MusicResumeAction.WAIT_FOR_PREBUFFER -> {
+                    bufferingPaused = false
+                    remoteHandled = true
+                    changedToWait = true
+                }
+                MusicResumeAction.CLEAR_LAUNCHING_PAUSE -> {
+                    // B is already committed onto playExecutor for this playback generation:
+                    // clear pauseSignal without calling track.play() on any retiring track.
+                    pauseSignal.resume()
+                    remoteHandled = true
+                    changedToWait = true
+                }
+                MusicResumeAction.RESUME_TRACK -> {
                     pauseSignal.resume()
                     runCatching { currentTrack?.play() }
                     state = "playing"
                     remoteHandled = true
                 }
-                state == "idle" || state == "error" -> {
-                    remoteHandled = false
+                MusicResumeAction.NONE -> {
+                    if (bufferingPaused) {
+                        bufferingPaused = false
+                        remoteHandled = false
+                    } else if (state == "idle" || state == "error") {
+                        remoteHandled = false
+                    } else if (remoteAction != null) {
+                        return
+                    }
                 }
-                else -> if (remoteAction != null) return
             }
         }
         if (launchBuffered) {

@@ -742,6 +742,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         palette: pal,
         compact: compact,
         state: _musicCtrl.state,
+        waitingForLatePrebuffer: _musicCtrl.waitingForLatePrebuffer,
         isFavorited: _musicCtrl.isCurrentSegmentFavorited,
         savingFavorite: _musicCtrl.savingFavorite,
         onTune: _openRadioTuneSheet,

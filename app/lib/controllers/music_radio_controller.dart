@@ -64,6 +64,11 @@ class MusicRadioController extends ChangeNotifier {
   /// True when paused specifically while waiting for a late prebuffer (R2 P1-2):
   /// prebuffer may complete and store `bufferedNext`, but MUST stay paused until resumed.
   bool _bufferingPaused = false;
+
+  /// True after an optimistic UI resume from `_bufferingPaused` until a fresh
+  /// non-`bufferingPaused` event or remote command settles it, preventing an
+  /// already-queued `paused(bufferingPaused=true)` snapshot from re-pausing.
+  bool _awaitingBufferingResumeAck = false;
   bool _npuReleased = false;
   bool _explicitlyStopped = false;
 
@@ -231,6 +236,7 @@ class MusicRadioController extends ChangeNotifier {
       case MusicPlaybackState.error:
         if (_state == MusicPlaybackState.idle && waitingForLatePrebuffer) {
           final gen = ++_opGen;
+          _awaitingBufferingResumeAck = false;
           _bufferingPaused = true;
           _continuousRadioActive = false;
           _prebuffer.cancelTimer();
@@ -242,11 +248,13 @@ class MusicRadioController extends ChangeNotifier {
           return;
         }
         final gen = ++_opGen;
+        _awaitingBufferingResumeAck = false;
         _bufferingPaused = false;
         _continuousRadioActive = true;
         await _startNewSegment(gen);
       case MusicPlaybackState.playing:
         final gen = ++_opGen;
+        _awaitingBufferingResumeAck = false;
         _bufferingPaused = false;
         _continuousRadioActive = false;
         _prebuffer.cancelWait();
@@ -262,6 +270,7 @@ class MusicRadioController extends ChangeNotifier {
           // R4 P1-1 & P1-2: Unify main-screen resume with Android remote play —
           // clear bufferingPaused natively via musicResume(), exit paused UI,
           // and re-arm the bounded late-prebuffer wait timer (unless critical).
+          _awaitingBufferingResumeAck = true;
           _bufferingPaused = false;
           _continuousRadioActive = true;
           _prebuffer.setAwaitingStartSegmentId(null);
@@ -294,6 +303,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed) return;
     final gen = ++_opGen;
     _continuousRadioActive = true;
+    _awaitingBufferingResumeAck = false;
     _bufferingPaused = false;
     _prebuffer.clearErrorRetries();
     _prebuffer.cancelWait();
@@ -469,6 +479,7 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   void _clearBufferState() {
+    _awaitingBufferingResumeAck = false;
     _bufferingPaused = false;
     _prebuffer.clearAll();
   }
@@ -599,6 +610,32 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
 
+    // Ignore stale native paused(bufferingPaused=true) snapshots queued before a
+    // fast UI resume settles; fresh remote actions already clear this flag above.
+    if (_awaitingBufferingResumeAck) {
+      if (event.bufferingPaused) {
+        _thermalLevel = event.thermalLevel;
+        if (event.bufferedNext) {
+          _prebuffer.absorbBufferedNext(event.bufferedMs);
+          if (_continuousRadioActive &&
+              _playingFavoriteId == null &&
+              !_prebuffer.isContinuingFor(_segmentId)) {
+            _prebuffer.setContinuingForSegmentId(_segmentId);
+            unawaited(_crossfadeOrRestart(_opGen));
+          }
+        } else if (_matchesPendingPrebufferHeartbeat(event)) {
+          _prebuffer.recordPrebufferProgress(
+            stage: event.prebufferStage,
+            current: event.prebufferStageCurrent,
+            total: event.prebufferStageTotal,
+          );
+        }
+        _notify();
+        return;
+      }
+      _awaitingBufferingResumeAck = false;
+    }
+
     // P1-1: Drop stale playing/generating/idle events from old ended segment (A) while awaiting (B).
     final isActiveOrIdle =
         event.state == MusicPlaybackState.playing ||
@@ -643,6 +680,7 @@ class MusicRadioController extends ChangeNotifier {
     )) {
       return false;
     }
+    _awaitingBufferingResumeAck = false;
     _thermalLevel = event.thermalLevel;
     if (remote == 'stop') {
       ++_opGen;

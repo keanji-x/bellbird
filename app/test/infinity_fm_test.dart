@@ -14,6 +14,7 @@ import 'package:bellbird/screens/braun_voice_home.dart';
 import 'package:bellbird/services/tts_platform_channel.dart';
 import 'package:bellbird/theme/morandi_palettes.dart';
 import 'package:bellbird/widgets/braun_play_button.dart';
+import 'package:bellbird/widgets/infinity_fm_canvas.dart';
 import 'package:bellbird/widgets/player_controls.dart';
 import 'package:bellbird/widgets/reading_window.dart';
 import 'package:bellbird/widgets/voice_header.dart';
@@ -1809,6 +1810,180 @@ void main() {
       expect(ctrl.bufferingPaused, isFalse);
       expect(fake.musicResumeCount, 1);
       expect(fake.musicStartCalls.length, 1);
+    });
+
+    test('quick UI pause then resume during late-prebuffer ignores stale paused(true) and starts B once', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.prebuffering, isTrue);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // User taps Pause then Resume quickly before Android's paused(true) event arrives.
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.musicResumeCount, 1);
+
+      // In-order stale paused(bufferingPaused=true) arrives AFTER optimistic resume.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, isNot(MusicPlaybackState.paused));
+
+      // Next idle(false) settles resume ack; subsequent bufferedNext starts B exactly once.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      // Duplicate bufferedNext snapshot must not start B a second time.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          bufferingPaused: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+    });
+
+    test('fresh remote pause during optimistic buffering resume still pauses immediately', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Pause then quick Resume -> awaiting resume ack.
+      await ctrl.togglePlayPause();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isFalse);
+
+      // Fresh remote pause overrides optimistic resume immediately.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: seg1,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 99,
+          bufferingPaused: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.state, MusicPlaybackState.paused);
+    });
+
+    testWidgets('InfinityFmControls shows Pause icon and semantics while waitingForLatePrebuffer', (tester) async {
+      Widget buildControls(MusicPlaybackState state, bool waiting) =>
+          MaterialApp(
+            home: Scaffold(
+              body: InfinityFmControls(
+                palette: RadioPreset.defaultPresets.first.palette,
+                compact: false,
+                state: state,
+                waitingForLatePrebuffer: waiting,
+                isFavorited: false,
+                savingFavorite: false,
+                onTune: () {},
+                onSkip: () {},
+                onPlayPause: () {},
+                onFavorite: () {},
+                onLibrary: () {},
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.idle, true));
+      final waitingKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(waitingKey.icon, Icons.pause_rounded);
+      expect(
+        waitingKey.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioPauseTooltip,
+      );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.paused, true));
+      final pausedKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(pausedKey.icon, Icons.play_arrow_rounded);
+      expect(
+        pausedKey.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioPlayTooltip,
+      );
+
+      await tester.pumpWidget(buildControls(MusicPlaybackState.idle, false));
+      final idleKey = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(idleKey.icon, Icons.play_arrow_rounded);
     });
 
     test('R3 P2-2: prebuffer error receipt allows at most one automatic retry per segment', () async {

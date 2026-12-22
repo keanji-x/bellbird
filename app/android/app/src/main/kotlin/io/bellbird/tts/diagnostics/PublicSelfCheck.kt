@@ -167,7 +167,9 @@ internal class PublicSelfCheck private constructor(
                 ?: return null
             return executeWithAdmission(
                 admission = PlaybackAdmission.npu,
-                enabled = EngineBridge.isHtpActiveIfInitialized(),
+                // Conservatively always acquire the NPU permit for TTS self-check even when
+                // isHtpActiveIfInitialized() is transiently false during slim poison/rebuild.
+                enabled = true,
                 cancelled = { Thread.currentThread().isInterrupted },
                 onTimeout = {
                     Log.w(TAG, "Self-check timed out waiting for NPU permit")

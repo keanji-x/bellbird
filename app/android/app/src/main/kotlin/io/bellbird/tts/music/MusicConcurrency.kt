@@ -176,6 +176,31 @@ internal fun shouldEnterBufferingPaused(
     hasBufferedNext: Boolean,
 ): Boolean = state == "idle" && (prebufferInFlight || hasBufferedNext)
 
+internal enum class MusicResumeAction {
+    NONE,
+    LAUNCH_BUFFERED,
+    WAIT_FOR_PREBUFFER,
+    CLEAR_LAUNCHING_PAUSE,
+    RESUME_TRACK,
+}
+
+/** Resolves unified resume action under `stateLock`, including committed-but-unstarted launches. */
+internal fun resolveMusicResumeAction(
+    bufferingPaused: Boolean,
+    hasBufferedNext: Boolean,
+    prebufferInFlight: Boolean,
+    state: String,
+    launchingBufferedNext: Boolean,
+    pauseSignalPaused: Boolean,
+): MusicResumeAction = when {
+    bufferingPaused && hasBufferedNext -> MusicResumeAction.LAUNCH_BUFFERED
+    bufferingPaused && prebufferInFlight -> MusicResumeAction.WAIT_FOR_PREBUFFER
+    bufferingPaused -> MusicResumeAction.NONE
+    state == "paused" -> MusicResumeAction.RESUME_TRACK
+    launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
+    else -> MusicResumeAction.NONE
+}
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,

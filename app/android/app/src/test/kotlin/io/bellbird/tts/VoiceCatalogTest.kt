@@ -545,5 +545,67 @@ class VoiceCatalogTest {
         assertEquals(false, coldMap["supportsBatch4"])
         assertEquals(ttsMap.keys, musicMap.keys)
         assertEquals(ttsMap.keys, coldMap.keys)
+
+        // readStatusSnapshot never leaks an error alongside ready=true, and returns unknown when cold.
+        val lock = Any()
+        val mixed = readStatusSnapshot(
+            lock = lock,
+            readInitialized = { true },
+            readSnapshot = { ttsSnap },
+            readError = { "stale-reload-error" },
+        )
+        assertEquals(true, mixed["ready"])
+        assertEquals("tts", mixed["modality"])
+        assertNull(mixed["error"])
+        val failed = readStatusSnapshot(
+            lock = lock,
+            readInitialized = { false },
+            readSnapshot = { ttsSnap },
+            readError = { "reload-failed" },
+        )
+        assertEquals(false, failed["ready"])
+        assertEquals("unknown", failed["modality"])
+        assertEquals("reload-failed", failed["error"])
+    }
+
+    @Test
+    fun selectWaveDispatchPlanDowngradesPoisonedB4AndRejectsReloadedGeneration() {
+        val b4Snap = EngineSnapshot(
+            generation = 4L,
+            outputHz = 48_000,
+            modelName = "vox.qtts",
+            modelSourceKey = "bbpack:vox:4",
+            localFileStamp = "",
+            htpActive = true,
+            supportsBatch4 = true,
+            modality = EngineBridge.MODALITY_TTS,
+        )
+        assertEquals(
+            WaveDispatchPlan.Batch(0..3),
+            selectWaveDispatchPlan(b4Snap, expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.Single,
+            selectWaveDispatchPlan(b4Snap, expectedGeneration = 4L) { IntRange.EMPTY },
+        )
+        // Same-generation B4 poison/fallback -> downgrade cleanly to single-sentence wave.
+        val poisonedSnap = b4Snap.copy(supportsBatch4 = false, htpActive = false)
+        assertEquals(
+            WaveDispatchPlan.Single,
+            selectWaveDispatchPlan(poisonedSnap, expectedGeneration = 4L) { 0..3 },
+        )
+        // Generation changed, null, or switched to music -> reject wave.
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(null, expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(b4Snap.copy(generation = 5L), expectedGeneration = 4L) { 0..3 },
+        )
+        assertEquals(
+            WaveDispatchPlan.GenerationChanged,
+            selectWaveDispatchPlan(b4Snap.copy(modality = EngineBridge.MODALITY_MUSIC), expectedGeneration = 4L) { 0..3 },
+        )
     }
 }

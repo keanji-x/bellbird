@@ -86,6 +86,27 @@ internal fun evaluateAidlTtsReadiness(
     )
 }
 
+internal sealed class WaveDispatchPlan {
+    object GenerationChanged : WaveDispatchPlan()
+    data class Batch(val range: IntRange) : WaveDispatchPlan()
+    object Single : WaveDispatchPlan()
+}
+
+internal fun selectWaveDispatchPlan(
+    refreshedSnap: EngineSnapshot?,
+    expectedGeneration: Long,
+    planBatchRange: () -> IntRange,
+): WaveDispatchPlan {
+    if (refreshedSnap == null || refreshedSnap.generation != expectedGeneration || refreshedSnap.isMusic) {
+        return WaveDispatchPlan.GenerationChanged
+    }
+    if (!refreshedSnap.supportsBatch4) {
+        return WaveDispatchPlan.Single
+    }
+    val range = planBatchRange()
+    return if (!range.isEmpty()) WaveDispatchPlan.Batch(range) else WaveDispatchPlan.Single
+}
+
 class BellbirdEngineService : Service() {
     companion object {
         private const val TAG = "BellbirdEngineService"
@@ -748,7 +769,6 @@ class BellbirdEngineService : Service() {
             }
 
             val batchMode = request.batchMode.forVoice(resolvedVoice)
-            val batch4Supported = activeSnap.supportsBatch4
             val supportsStyle = activeSnap.supportsStyleControl
 
             val writer = SlicePcmWriter(
@@ -809,12 +829,26 @@ class BellbirdEngineService : Service() {
                         continue
                     }
 
-                    // Stream a contiguous style run. Native scheduling chooses the actual
-                    // width at every inference boundary using the latest playback feedback.
-                    val waveRange = if (batch4Supported) {
-                        BatchStreamValidator.planStreamRange(resolvedItems, itemIdx, batchMode)
-                    } else IntRange.EMPTY
-                    if (!waveRange.isEmpty()) {
+                    // Refresh live capabilities before choosing each wave path so mid-session
+                    // B4 poison/fallback on the same generation cleanly routes to single-item.
+                    val waveSnap = EngineBridge.refreshRuntimeCapabilities(expectedGeneration = sessionGeneration)
+                    val dispatchPlan = selectWaveDispatchPlan(
+                        refreshedSnap = waveSnap,
+                        expectedGeneration = sessionGeneration,
+                        planBatchRange = { BatchStreamValidator.planStreamRange(resolvedItems, itemIdx, batchMode) },
+                    )
+                    if (dispatchPlan is WaveDispatchPlan.GenerationChanged) {
+                        safeCallback {
+                            callback.onSessionError(
+                                session.sessionId,
+                                ERR_ENGINE_NOT_READY,
+                                "Engine reloaded during batch session",
+                            )
+                        }
+                        return
+                    }
+                    if (dispatchPlan is WaveDispatchPlan.Batch) {
+                        val waveRange = dispatchPlan.range
                         val waveStart = waveRange.first
                         val waveEndExclusive = waveRange.last + 1
                         val waveItems = resolvedItems.subList(waveStart, waveEndExclusive)
@@ -832,8 +866,10 @@ class BellbirdEngineService : Service() {
                                 "(runway=${"%.1f".format(session.runway.bufferedSeconds())}s)",
                         )
 
+                        var fallbackToSingle = false
+                        var generationChangedAfterPermit = false
                         PlaybackAdmission.npu.withPermit(
-                            enabled = EngineBridge.isHtpActiveIfInitialized(),
+                            enabled = waveSnap?.htpActive == true,
                             cancelled = { isSessionStopped(session) },
                             onTimeout = {
                                 if (!isSessionStopped(session)) {
@@ -847,6 +883,19 @@ class BellbirdEngineService : Service() {
                                 }
                             },
                         ) {
+                            // Re-confirm live B4 support and generation after waiting on the NPU permit.
+                            val postPermitSnap = EngineBridge.refreshRuntimeCapabilities(expectedGeneration = sessionGeneration)
+                            when (selectWaveDispatchPlan(postPermitSnap, sessionGeneration) { waveRange }) {
+                                WaveDispatchPlan.GenerationChanged -> {
+                                    generationChangedAfterPermit = true
+                                    return@withPermit
+                                }
+                                WaveDispatchPlan.Single -> {
+                                    fallbackToSingle = true
+                                    return@withPermit
+                                }
+                                is WaveDispatchPlan.Batch -> Unit
+                            }
                             val rawToken = EngineBridge.nativeCancelTokenNew()
                             session.cancelToken.useStream(
                                 token = rawToken,
@@ -999,8 +1048,20 @@ class BellbirdEngineService : Service() {
                             }
                         } ?: return
 
-                        itemIdx = waveEndExclusive
-                        continue
+                        if (generationChangedAfterPermit) {
+                            safeCallback {
+                                callback.onSessionError(
+                                    session.sessionId,
+                                    ERR_ENGINE_NOT_READY,
+                                    "Engine reloaded during batch session",
+                                )
+                            }
+                            return
+                        }
+                        if (!fallbackToSingle) {
+                            itemIdx = waveEndExclusive
+                            continue
+                        }
                     }
 
                     // Low-latency B=1 single-item path (initial runway builder, low_latency mode, or style boundary).

@@ -90,11 +90,26 @@ internal fun buildEngineStatusMap(
         "modelName" to snap?.modelName.orEmpty(),
         "modelSourceKey" to snap?.modelSourceKey.orEmpty(),
         "localFileStamp" to snap?.localFileStamp.orEmpty(),
-        "error" to error,
+        "error" to if (effectiveReady) null else error,
         "htpActive" to (effectiveReady && snap.htpActive),
         "supportsBatch4" to (effectiveReady && !isMusic && snap.supportsBatch4),
         "supportsStyleControl" to (effectiveReady && !isMusic && snap.supportsStyleControl),
         "supportsVoiceCloning" to (effectiveReady && !isMusic && snap.supportsVoiceCloning),
+    )
+}
+
+internal fun readStatusSnapshot(
+    lock: Any,
+    readInitialized: () -> Boolean,
+    readSnapshot: () -> EngineSnapshot?,
+    readError: () -> String?,
+): Map<String, Any?> = synchronized(lock) {
+    val snap = readSnapshot()
+    val ready = readInitialized() && snap != null
+    buildEngineStatusMap(
+        ready = ready,
+        snap = snap,
+        error = if (ready) null else readError(),
     )
 }
 
@@ -741,8 +756,11 @@ object EngineBridge {
                 sourceLabel = "empty",
             )
             Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
-            activeSnapshot = null
-            lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+            val missingErr = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+            synchronized(snapshotLock) {
+                activeSnapshot = null
+                lastInitError = missingErr
+            }
             emitInitProgress(EngineInitProgress.STAGE_MISSING)
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return false
@@ -992,8 +1010,8 @@ object EngineBridge {
                         voiceRevision = loadedVoiceRev,
                         modality = loadedModality,
                     )
+                    lastInitError = null
                 }
-                lastInitError = null
                 registerThermalObserver(appCtx)
                 if (source.sourceKey.isNotEmpty()) {
                     VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
@@ -1014,8 +1032,11 @@ object EngineBridge {
         if (Diagnostics.engine.init == InitState.LOADING) {
             Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
         }
-        activeSnapshot = null
-        lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+        val failureErr = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+        synchronized(snapshotLock) {
+            activeSnapshot = null
+            lastInitError = failureErr
+        }
         emitInitProgress(EngineInitProgress.STAGE_FAILED)
         Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
         return false
@@ -1033,10 +1054,11 @@ object EngineBridge {
     }
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
-    fun getCachedEngineStatus(): Map<String, Any?> = buildEngineStatusMap(
-        ready = initGate.initialized,
-        snap = activeSnapshot,
-        error = lastInitError,
+    fun getCachedEngineStatus(): Map<String, Any?> = readStatusSnapshot(
+        lock = snapshotLock,
+        readInitialized = initGate::initialized,
+        readSnapshot = { activeSnapshot },
+        readError = { lastInitError },
     )
 
     /** Non-blocking voice list snapshot safe for Binder threads (zero locks, zero JNI). */
@@ -1115,11 +1137,12 @@ object EngineBridge {
 
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
-        val snap = refreshRuntimeCapabilities() ?: activeSnapshot
-        return buildEngineStatusMap(
-            ready = initGate.initialized,
-            snap = snap,
-            error = lastInitError,
+        refreshRuntimeCapabilities()
+        return readStatusSnapshot(
+            lock = snapshotLock,
+            readInitialized = initGate::initialized,
+            readSnapshot = { activeSnapshot },
+            readError = { lastInitError },
         )
     }
 
