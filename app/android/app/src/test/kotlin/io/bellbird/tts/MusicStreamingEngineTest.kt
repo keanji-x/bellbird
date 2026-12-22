@@ -572,4 +572,113 @@ class MusicStreamingEngineTest {
             prebufferThermalRejectionReason(true, "normal", "generating", 0L, 0L),
         )
     }
+
+    @Test
+    fun resolveStreamingLoopExitHandsOffToBufferedNextEvenOnRacingCancelOrError() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val activeToken = NativeCancelTokenSlot(cancelFn = {}, freeFn = {})
+        val playGen = guard.nextPlayback()
+        val segA = StreamingMusicSegment("seg_A", "lofi_piano", 1L)
+        var currentSeg: StreamingMusicSegment? = segA
+        activeToken.publish(77L)
+        val segB = BufferedMusicSegment("seg_B", "lofi_piano", 2L, ByteArray(4800))
+        var bufferedNext: BufferedMusicSegment? = segB
+        val pauseSignal = PauseCrossfadeSignal()
+        var emittedIdle = false
+
+        // Simulate manual crossfadeToNext(): retires A (clears activeStreamingSeg) and sets crossfadeRequested.
+        assertTrue(
+            retireForegroundProducerIfCurrent(
+                lock = lock,
+                genGuard = guard,
+                producerGen = prodGen,
+                expectedPlayGen = playGen,
+                expectedSeg = segA,
+                currentSeg = { currentSeg },
+                clearCurrentSeg = { currentSeg = null },
+                activeToken = activeToken,
+                cancelSeg = false,
+            ),
+        )
+        pauseSignal.requestCrossfadeAndWake()
+
+        // Racing MUSIC_CANCELLED / error arrives in playStreamingLoop -> MUST still hand off to B!
+        val actionOnErr = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = "MUSIC_CANCELLED",
+            pauseSignal = pauseSignal,
+            takeBufferedNext = {
+                val b = bufferedNext
+                bufferedNext = null
+                b
+            },
+            onEmitIdle = { emittedIdle = true },
+        )
+        assertTrue("expected HandOffToBuffered(B), got $actionOnErr", actionOnErr is StreamingExitAction.HandOffToBuffered)
+        assertEquals(segB, (actionOnErr as StreamingExitAction.HandOffToBuffered).segment)
+        assertEquals(null, bufferedNext)
+        assertFalse(pauseSignal.isCrossfadeRequested)
+        assertFalse(emittedIdle)
+
+        // Same guarantee when loop exits via Cancelled (streamErrorCode == null).
+        bufferedNext = segB
+        pauseSignal.requestCrossfadeAndWake()
+        val actionOnCancel = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = null,
+            pauseSignal = pauseSignal,
+            takeBufferedNext = {
+                val b = bufferedNext
+                bufferedNext = null
+                b
+            },
+            onEmitIdle = { emittedIdle = true },
+        )
+        assertEquals(StreamingExitAction.HandOffToBuffered(segB), actionOnCancel)
+        assertFalse(emittedIdle)
+
+        // Without a pending crossfade: retired A error exits silently; live A error returns AbortError.
+        val retiredErr = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = "MUSIC_READ_FAILED:99",
+            pauseSignal = pauseSignal,
+            takeBufferedNext = { null },
+            onEmitIdle = { emittedIdle = true },
+        )
+        assertEquals(StreamingExitAction.ExitSilent, retiredErr)
+        assertFalse(emittedIdle)
+
+        currentSeg = segA
+        val liveErr = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen,
+            expectedSeg = segA,
+            currentSeg = { currentSeg },
+            streamErrorCode = "MUSIC_READ_FAILED:99",
+            pauseSignal = pauseSignal,
+            takeBufferedNext = { null },
+            onEmitIdle = { emittedIdle = true },
+        )
+        assertEquals(StreamingExitAction.AbortError("MUSIC_READ_FAILED:99"), liveErr)
+        assertFalse(emittedIdle)
+    }
 }

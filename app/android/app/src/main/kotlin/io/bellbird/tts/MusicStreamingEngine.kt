@@ -747,6 +747,50 @@ internal fun prebufferThermalRejectionReason(
     return null
 }
 
+internal sealed class StreamingExitAction {
+    data class HandOffToBuffered(val segment: BufferedMusicSegment) : StreamingExitAction()
+    data class AbortError(val errorCode: String) : StreamingExitAction()
+    object EmitIdle : StreamingExitAction()
+    object ExitSilent : StreamingExitAction()
+}
+
+/**
+ * Atomically resolves `playStreamingLoop` exit under [lock].
+ * A confirmed manual `crossfadeToNext()` handoff (`isCrossfadeRequested && bufferedNext != null`)
+ * always takes precedence over a racing error/cancellation from the retiring streaming segment A
+ * so segment B is never dropped.
+ */
+internal fun resolveStreamingLoopExit(
+    lock: Any,
+    destroyed: () -> Boolean,
+    genGuard: MusicGenerationGuard,
+    expectedPlayGen: Long,
+    expectedSeg: StreamingMusicSegment,
+    currentSeg: () -> StreamingMusicSegment?,
+    streamErrorCode: String?,
+    pauseSignal: PauseCrossfadeSignal,
+    takeBufferedNext: () -> BufferedMusicSegment?,
+    onEmitIdle: () -> Unit,
+): StreamingExitAction = synchronized(lock) {
+    if (destroyed() || !genGuard.isPlaybackCurrent(expectedPlayGen)) {
+        return@synchronized StreamingExitAction.ExitSilent
+    }
+    val candidate = if (pauseSignal.isCrossfadeRequested) takeBufferedNext() else null
+    if (candidate != null) {
+        pauseSignal.consumeCrossfade()
+        return@synchronized StreamingExitAction.HandOffToBuffered(candidate)
+    }
+    if (streamErrorCode != null) {
+        return@synchronized if (currentSeg() === expectedSeg) {
+            StreamingExitAction.AbortError(streamErrorCode)
+        } else {
+            StreamingExitAction.ExitSilent
+        }
+    }
+    onEmitIdle()
+    StreamingExitAction.EmitIdle
+}
+
 /**
  * Waits for this player's cancelled background prebuffer to release the NPU permit
  * before entering [PlaybackAdmission.npu]. Distinguishes internal handoff timeout

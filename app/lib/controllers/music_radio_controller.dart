@@ -245,6 +245,7 @@ class MusicRadioController extends ChangeNotifier {
         if (_disposed || gen != _opGen) return;
       case MusicPlaybackState.paused:
         final gen = ++_opGen;
+        _explicitlyStopped = false;
         if (_bufferingPaused) {
           // R4 P1-1 & P1-2: Unify main-screen resume with Android remote play —
           // clear bufferingPaused natively via musicResume(), exit paused UI,
@@ -531,6 +532,8 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
+    _explicitlyStopped = true;
+    _continuousRadioActive = false;
     _resetToIdleSnapshot(clearError: clearError);
     _hasInteractedWithNative = false;
     await bridge.musicStop();

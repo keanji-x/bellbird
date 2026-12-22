@@ -523,6 +523,61 @@ void main() {
       expect(ctrl.npuReleased, isFalse);
     });
 
+    test('R4 P2-1: stopping mid-generating or deleting active favorite blocks late same-segment snapshots', () async {
+      // 1. Stop mid-generating via togglePlayPause() (goes through _stopInternal).
+      await ctrl.togglePlayPause();
+      final genSegId = fake.musicStartCalls.first.segmentId;
+      expect(ctrl.state, MusicPlaybackState.generating);
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.segmentId, isEmpty);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: genSegId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: genSegId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.npuReleased, isFalse);
+      expect(fake.musicPrebufferCalls, isEmpty);
+
+      // 2. Delete active favorite (goes through _stopInternal).
+      await ctrl.togglePlayPause();
+      await ctrl.saveCurrentClip(title: 'Fav To Delete');
+      final favId = ctrl.favorites.first.id;
+      expect(await ctrl.playFavorite(favId), isTrue);
+      expect(await ctrl.deleteFavorite(favId), isTrue);
+      expect(ctrl.state, MusicPlaybackState.idle);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 30000,
+          segmentId: favId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.npuReleased, isFalse);
+      expect(fake.musicPrebufferCalls, isEmpty);
+    });
+
     test('R2 P1-1: repeated early prebuffer errors while A is generating never restart A', () async {
       await ctrl.togglePlayPause();
       final segA = fake.musicStartCalls.first.segmentId;
