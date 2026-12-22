@@ -246,6 +246,7 @@ internal class StartGateCoordinator(
         streamStartMs = streamStartMs,
     )
     private var opened = false
+    private var npuReleasedLatched = false
     private var lastReadStartMs = 0L
     private var lastReadEndMs = 0L
     private var lastAppendedDurationMs = 0L
@@ -321,13 +322,14 @@ internal class StartGateCoordinator(
         npuReleased: Boolean,
         onOpened: () -> Unit,
     ): Boolean {
+        if (npuReleased) npuReleasedLatched = true
         if (opened) return false
         val ok = gate.onReadResult(
             readStartMs = readStartMs,
             readEndMs = readEndMs,
             appendedTotalMs = lastAppendedDurationMs,
             eof = eof,
-            npuReleased = npuReleased,
+            npuReleased = npuReleasedLatched,
         )
         if (ok) {
             opened = true
