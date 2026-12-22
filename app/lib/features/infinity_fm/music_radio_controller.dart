@@ -287,7 +287,7 @@ class MusicRadioController extends ChangeNotifier {
         _clearResumeAck();
         _bufferingPaused = false;
         _continuousRadioActive = true;
-        await _startNewSegment(gen);
+        await _startNewSegment(gen, fastStart: true);
       case MusicPlaybackState.playing:
         final gen = ++_opGen;
         _clearResumeAck();
@@ -384,7 +384,7 @@ class MusicRadioController extends ChangeNotifier {
         return;
       }
     }
-    await _startNewSegment(gen, continueRolling: false);
+    await _startNewSegment(gen, continueRolling: false, fastStart: true);
   }
 
   /// Switches curated radio channel and restarts immediately if a session is active.
@@ -395,6 +395,8 @@ class MusicRadioController extends ChangeNotifier {
         presetId: nextPreset.id,
         durationSecs: _tune.durationSecs,
         rollingContinuation: _tune.rollingContinuation,
+        fastStart: _tune.fastStart,
+        renderMode: _tune.renderMode,
       ),
     );
   }
@@ -417,7 +419,7 @@ class MusicRadioController extends ChangeNotifier {
     _favoriteHasStartedPlaying = false;
     if (wasActive) {
       _continuousRadioActive = true;
-      await _startNewSegment(gen, continueRolling: false);
+      await _startNewSegment(gen, continueRolling: false, fastStart: true);
     } else {
       _notify();
     }
@@ -570,13 +572,24 @@ class MusicRadioController extends ChangeNotifier {
         : null;
   }
 
-  Future<void> _startNewSegment(int gen, {bool continueRolling = false}) async {
+  Future<void> _startNewSegment(
+    int gen, {
+    bool continueRolling = false,
+    bool fastStart = false,
+  }) async {
     if (_disposed || gen != _opGen) return;
     final seed = _nextSeed++;
     final segId = 'seg_${++_segmentCounter}';
     if (!continueRolling || _rollingSessionId == null) _resetRollingSession();
     final activeSid = _tune.rollingContinuation ? _rollingSessionId : null;
     final shouldContinue = continueRolling && activeSid != null;
+    final reqDuration =
+        (fastStart &&
+            _tune.fastStart &&
+            !continueRolling &&
+            _tune.effectiveDurationSecs > MusicTuneConfig.fastStartDurationSecs)
+        ? MusicTuneConfig.fastStartDurationSecs
+        : _tune.effectiveDurationSecs;
     _clearBufferState();
     _hasInteractedWithNative = true;
     _explicitlyStopped = false;
@@ -593,7 +606,7 @@ class MusicRadioController extends ChangeNotifier {
     _stageTotal = 0;
     _positionMs = 0;
     _lastObservedPosMs = 0;
-    _durationMs = (_tune.effectiveDurationSecs * 1000).round();
+    _durationMs = (reqDuration * 1000).round();
     _amplitude = 0.0;
     _segmentsPlayed++;
     _notify();
@@ -603,6 +616,7 @@ class MusicRadioController extends ChangeNotifier {
         seed: seed,
         rollingSessionId: activeSid,
         continueRolling: shouldContinue,
+        durationSecsOverride: reqDuration,
       ),
       segmentId: segId,
       presetId: _tune.presetId,
