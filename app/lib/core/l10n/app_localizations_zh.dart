@@ -1,0 +1,1412 @@
+// ignore: unused_import
+import 'package:intl/intl.dart' as intl;
+
+import 'app_localizations.dart';
+
+// ignore_for_file: type=lint
+
+/// The translations for Chinese (`zh`).
+class AppLocalizationsZh extends AppLocalizations {
+  AppLocalizationsZh([String locale = 'zh']) : super(locale);
+
+  @override
+  String get voiceTitleNatural => '标准自然';
+
+  @override
+  String get voiceTitleBrisk => '轻快流畅';
+
+  @override
+  String get voiceTitleFastCrisp => '紧凑利落';
+
+  @override
+  String get voiceTitleCalmLow => '沉稳低声';
+
+  @override
+  String get voiceTitleWarmGentle => '温暖舒缓';
+
+  @override
+  String copyRoleName(String name) {
+    return '$name 副本';
+  }
+
+  @override
+  String newRoleName(int index) {
+    return '新角色 $index';
+  }
+
+  @override
+  String get customPassageTitle => '自定义试听';
+
+  @override
+  String get npuActiveTooltip => '当前引擎使用 NPU 加速';
+
+  @override
+  String get cpuActiveTooltip => '当前引擎使用 CPU';
+
+  @override
+  String get systemSettingsTooltip => '系统语音与息屏设置';
+
+  @override
+  String get modelInfoTooltip => '音色与模型信息';
+
+  @override
+  String get modelInfoTitle => '音色与模型信息';
+
+  @override
+  String get modelInfoActiveVoiceLabel => '当前音色';
+
+  @override
+  String get modelInfoActiveModelLabel => '当前模型';
+
+  @override
+  String get modelInfoLocalModelFallback => '本地模型';
+
+  @override
+  String get modelInfoBackendLabel => '计算后端';
+
+  @override
+  String get modelInfoSingleVoiceNote =>
+      '当前模型内置 1 个音色，不支持音色克隆。可切换至其他模型体验多角色与克隆。';
+
+  @override
+  String get modelInfoSingleVoiceCloningUnavailableNote =>
+      '当前模型内置 1 个音色，当前会话暂不可管理自定义角色。可切换模型或稍后重试。';
+
+  @override
+  String get modelInfoMusicNote => '当前模型用于离线音乐生成，不支持设为系统朗读引擎。';
+
+  @override
+  String get modelInfoSwitchModelBtn => '切换模型';
+
+  @override
+  String get musicCanvasTitle => '音乐创作台';
+
+  @override
+  String get musicCanvasSubtitle => '自适应画布已就绪，接入端侧音乐模型后在此呈现波形与词曲。';
+
+  @override
+  String get chooseRoleHint => '选择角色';
+
+  @override
+  String get chooseVoiceHint => '选择音色';
+
+  @override
+  String get missingModelDefaultError => '未找到内置模型文件（.qtts）';
+
+  @override
+  String missingModelNotice(String msg) {
+    return '$msg · 请安装含模型版本或放入 models/ 目录';
+  }
+
+  @override
+  String get modelSelectTitle => '选择模型';
+
+  @override
+  String get modelSelectSubtitle => '本机尚未安装模型，选好后即可开始使用。';
+
+  @override
+  String get modelManageSubtitle => '切换或获取本地模型。';
+
+  @override
+  String get modelInstalledSection => '已安装';
+
+  @override
+  String get modelAvailableSection => '可获取';
+
+  @override
+  String get modelCapTts => '文字转语音';
+
+  @override
+  String get modelCapVoiceClone => '音色克隆';
+
+  @override
+  String get modelCapMusicGen => '音乐生成';
+
+  @override
+  String get modelComingSoon => '即将支持';
+
+  @override
+  String get modelInstalledTag => '已安装';
+
+  @override
+  String get modelActiveTag => '当前使用';
+
+  @override
+  String get modelPendingRestartTag => '重启生效';
+
+  @override
+  String get modelGetAction => '获取';
+
+  @override
+  String get modelSourceTitle => '获取方式';
+
+  @override
+  String get modelSourceCn => '国内站';
+
+  @override
+  String get modelSourceIntl => '国际站';
+
+  @override
+  String get modelSourceLocal => '本地文件';
+
+  @override
+  String get modelSourceCnHint => '魔搭中国版 modelscope.cn';
+
+  @override
+  String get modelSourceIntlHint => 'Hugging Face · huggingface.co';
+
+  @override
+  String get modelSourceLocalHint =>
+      '直接选择手机中的 .bbpack / .qtts 文件（支持 Download 目录），或从文件夹导入';
+
+  @override
+  String get modelCtaCn => '从国内站下载';
+
+  @override
+  String get modelCtaIntl => '从国际站下载';
+
+  @override
+  String get modelCtaLocal => '选择模型文件 (.bbpack / .qtts)';
+
+  @override
+  String get modelImportFileBtn => '导入模型文件 (.bbpack / .qtts)';
+
+  @override
+  String get modelImportFolderSecondaryBtn => '或从文件夹批量导入';
+
+  @override
+  String get modelImportFolderBtn => '从本地文件夹导入模型';
+
+  @override
+  String get modelRecheckLink => '已安装模型包？重新检测';
+
+  @override
+  String get modelRecheckingLabel => '正在检测…';
+
+  @override
+  String get modelDownloadingLabel => '正在下载…';
+
+  @override
+  String get modelStageDownload => '下载';
+
+  @override
+  String get modelStageExtractVerify => '解压校验';
+
+  @override
+  String get modelStageInit => '装载引擎';
+
+  @override
+  String get modelStageDownloadingStatus => '正在下载模型包 (1/3)';
+
+  @override
+  String get modelStageVerifyingStatus => '正在校验完整性… (2/3)';
+
+  @override
+  String get modelStageExtractingStatus => '正在解压并校验 (2/3)';
+
+  @override
+  String get modelStageInitializingStatus => '正在装载引擎… (3/3)';
+
+  @override
+  String get modelStageCompletedStatus => '已完成';
+
+  @override
+  String get modelStageInitFailedStatus => '引擎装载失败';
+
+  @override
+  String get modelStageFailedStatus => '下载失败';
+
+  @override
+  String get modelStageCancelledStatus => '已取消下载';
+
+  @override
+  String get modelCancelDownloadBtn => '取消下载';
+
+  @override
+  String get modelImportStageRead => '读取导入';
+
+  @override
+  String get modelImportStageVerifyExtract => '校验解压';
+
+  @override
+  String get modelImportFailedStatus => '导入失败';
+
+  @override
+  String get modelImportCancelledStatus => '已取消导入';
+
+  @override
+  String get modelCancelImportBtn => '取消导入';
+
+  @override
+  String get modelImportingLabel => '正在导入…';
+
+  @override
+  String get modelImportCopyingLabel => '正在读取模型文件…';
+
+  @override
+  String get modelImportVerifyingLabel => '正在校验模型包…';
+
+  @override
+  String get modelImportInstallingLabel => '正在解压安装…';
+
+  @override
+  String get modelImportInitializingLabel => '正在装载引擎…';
+
+  @override
+  String modelImportSuccessSnack(int count) {
+    return '已导入 $count 个模型';
+  }
+
+  @override
+  String get modelImportEmptySnack => '文件夹中未找到可用的 .bbpack 或 .qtts 模型';
+
+  @override
+  String get modelImportFailedSnack => '导入模型失败，请确认文件完整后重试';
+
+  @override
+  String get modelUpdateRequiredNotice => '需更新 Bellbird 主程序后使用';
+
+  @override
+  String get modelVersionUnknownNotice => '无法确认当前应用版本，请重新检测或升级 Bellbird 主程序';
+
+  @override
+  String get modelVersionRecheckBtn => '重新检测版本';
+
+  @override
+  String get modelSourceUnpublishedNotice => '该来源暂未发布，请切换来源或本地导入 .bbpack';
+
+  @override
+  String get modelDeleteTooltip => '删除模型';
+
+  @override
+  String get modelDeleteConfirmTitle => '删除模型？';
+
+  @override
+  String modelDeleteConfirmBody(String name) {
+    return '将从本机存储删除「$name」以释放空间。';
+  }
+
+  @override
+  String get modelDeleteActiveWarning => '该模型当前正在使用，删除将在切换模型或重启后生效。';
+
+  @override
+  String get modelDeleteConfirmBtn => '删除';
+
+  @override
+  String get modelDeletedSnack => '已删除模型';
+
+  @override
+  String get modelDeleteFailedSnack => '删除模型失败';
+
+  @override
+  String get modelIncompatibleUpdateRequired => '需更新主程序';
+
+  @override
+  String get modelIncompatibleArch => '芯片不匹配';
+
+  @override
+  String get modelIncompatibleUntrustedSignature => '签名不可信';
+
+  @override
+  String get modelIncompatibleGeneric => '不兼容';
+
+  @override
+  String get modelErrorArchIncompatible => '该模型与本机芯片架构不匹配';
+
+  @override
+  String get modelErrorUntrustedSignature => '模型包签名校验未通过';
+
+  @override
+  String get modelErrorInsufficientStorage => '存储空间不足，请清理空间后重试';
+
+  @override
+  String get modelErrorFileTooLarge => '模型文件超出大小上限';
+
+  @override
+  String get modelErrorSha256Mismatch => '文件完整性校验（SHA-256）失败，请重试';
+
+  @override
+  String get modelErrorConflictWithFile => '已存在同名冲突模型文件，请先删除后重试';
+
+  @override
+  String get modelDownloadSuccessSnack => '模型下载完成';
+
+  @override
+  String get modelDownloadFailedSnack => '下载失败，请稍后重试或切换来源';
+
+  @override
+  String get modelSavedNeedsRestartSnack => '模型文件已保存，请重启或检查芯片匹配';
+
+  @override
+  String get modelSelectedRestartSnack => '已设为默认模型，重启应用后生效';
+
+  @override
+  String get modelSelectedActiveSnack => '已切换模型';
+
+  @override
+  String get modelSelectFailedSnack => '无法切换该模型，请确认文件存在';
+
+  @override
+  String get modelGuideBrowserFallbackSnack => '未能打开系统浏览器，已复制下载链接';
+
+  @override
+  String get modelGuideStillMissingSnack => '仍未检测到可用模型，请确认已完成安装';
+
+  @override
+  String get chipUnknownFallbackName => '当前设备芯片';
+
+  @override
+  String get chipUnsupportedTitle => '暂不支持此芯片';
+
+  @override
+  String chipUnsupportedV69NoW4a16(String chip) {
+    return '当前芯片（$chip）缺少原生 W4A16 NPU 指令，暂不支持运行端侧语音模型。已禁用下载，避免白耗 1.6 GB 流量与空间。';
+  }
+
+  @override
+  String chipUnsupportedMediatekNpuClosed(String chip) {
+    return '当前芯片（$chip）的 NPU 暂未向第三方应用开放，目前无法启用 NPU 加速。我们计划后续通过 Vulkan GPU 后端支持天玑旗舰芯片。';
+  }
+
+  @override
+  String chipUnsupportedGeneric(String chip) {
+    return 'Bellbird 当前仅支持具备原生 W4A16 加速的高通骁龙 NPU，暂不支持 $chip。已禁用下载，避免白耗 1.6 GB 流量与空间。';
+  }
+
+  @override
+  String get chipDetectedLabel => '本机芯片';
+
+  @override
+  String get chipSupportedRangeLabel => '当前支持范围';
+
+  @override
+  String get chipSupportedRangeValue =>
+      '骁龙 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)';
+
+  @override
+  String get chipViewSupportedDevicesBtn => '查看支持机型与适配进度';
+
+  @override
+  String get chipRequestDeviceBtn => '反馈机型需求';
+
+  @override
+  String get chipDetectOnlyTitle => '芯片待适配验证';
+
+  @override
+  String get chipUnknownTitle => '暂未识别本机芯片';
+
+  @override
+  String chipDetectOnlyBody(String chip) {
+    return '已识别到 $chip，尚未完成实机 soc_id 与 NPU 验证。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。';
+  }
+
+  @override
+  String get chipUnknownBody =>
+      '未能将本机芯片匹配到已适配列表。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。';
+
+  @override
+  String get chipSanitizedInfoLabel => '脱敏硬件信息（无 IMEI / 设备 ID / 序列号）';
+
+  @override
+  String get chipCopyHardwareBtn => '复制脱敏硬件信息';
+
+  @override
+  String get chipHardwareCopiedSnack => '已复制脱敏硬件信息';
+
+  @override
+  String get chipSubmitReportBtn => '前往 GitHub 提交设备报告';
+
+  @override
+  String get chipDownloadDetectBtn => '下载 Bellbird-Detect.apk';
+
+  @override
+  String get chipLinkCopiedSnack => '未能打开系统浏览器，已复制链接';
+
+  @override
+  String get chipManageUnsupportedV69NoW4a16 =>
+      '当前芯片缺少原生 W4A16 NPU 指令，已禁用在线下载模型包。';
+
+  @override
+  String get chipManageUnsupportedMediatekNpuClosed =>
+      '天玑芯片 NPU 暂未向第三方应用开放，已禁用在线下载模型包。';
+
+  @override
+  String get chipManageUnsupportedGeneric => '当前芯片暂不支持 NPU 加速，已禁用在线下载模型包。';
+
+  @override
+  String get chipManageNeedsAdaptationNotice => '当前芯片尚未完成适配验证，已禁用在线下载模型包。';
+
+  @override
+  String get chipManageViewDevicesLink => '查看支持机型 ›';
+
+  @override
+  String get chipManageCopyHardwareLink => '复制脱敏硬件信息 ›';
+
+  @override
+  String get settingsModelsTitle => '选择模型';
+
+  @override
+  String get settingsModelsSubtitle => '切换、下载或导入本地模型';
+
+  @override
+  String get settingsBenchmarkTitle => '不服跑个分';
+
+  @override
+  String get settingsBenchmarkSubtitle => '测测当前模型在本机的生成速度';
+
+  @override
+  String get benchmarkTitle => '不服跑个分';
+
+  @override
+  String get benchmarkIdleHeading => '测试该模型在本机的速度';
+
+  @override
+  String get benchmarkRtfDefinition =>
+      'RTF（实时率）：生成 1 秒语音需要多少秒，越小越快。复用 5 秒标准自检，结果仅代表当前模型。';
+
+  @override
+  String get benchmarkIdleMeta => '预计耗时约 5 秒 · 仅本机运行';
+
+  @override
+  String get benchmarkStartBtn => '开始测试';
+
+  @override
+  String get benchmarkRunning => '正在测试…';
+
+  @override
+  String get benchmarkRerunBtn => '再测一次';
+
+  @override
+  String get benchmarkCopyBtn => '复制结果';
+
+  @override
+  String get benchmarkCopiedSnack => '已复制跑分结果';
+
+  @override
+  String get benchmarkTierSmooth => '流畅';
+
+  @override
+  String get benchmarkTierMarginal => '勉强';
+
+  @override
+  String get benchmarkTierSlow => '跟不上';
+
+  @override
+  String get benchmarkTierSmoothDesc => '生成快于播放';
+
+  @override
+  String get benchmarkTierMarginalDesc => '接近实时速度';
+
+  @override
+  String get benchmarkTierSlowDesc => '可能出现卡顿';
+
+  @override
+  String benchmarkResultExplain(String rtfText) {
+    return '生成 1 秒语音仅需 $rtfText 秒，越小越快。';
+  }
+
+  @override
+  String get benchmarkTtfaLabel => '首包延迟（TTFA）';
+
+  @override
+  String get benchmarkBackendLabel => '加速后端';
+
+  @override
+  String get benchmarkBackendNpu => 'NPU 已启用';
+
+  @override
+  String get benchmarkBackendCpu => '仅 CPU';
+
+  @override
+  String get benchmarkBackendUnknown => '未知';
+
+  @override
+  String get benchmarkNoModelLabel => '当前模型';
+
+  @override
+  String get benchmarkNotTested => '未跑分';
+
+  @override
+  String get benchmarkTriggerAction => '跑分';
+
+  @override
+  String get benchmarkSwitchToModelBtn => '切换此模型以跑分';
+
+  @override
+  String get benchmarkSwitchPickerTitle => '选择要测试的模型';
+
+  @override
+  String get benchmarkInactiveHint => '当前正在运行其他模型，需先切换到此模型才能实测。';
+
+  @override
+  String get benchmarkBusyError => '正在执行自检或跑分，请稍候再试。';
+
+  @override
+  String get benchmarkNotReadyError => '当前没有可测试的就绪模型。';
+
+  @override
+  String get benchmarkCancelledError => '测试已取消。';
+
+  @override
+  String get benchmarkFailedError => '测试失败，请重试。';
+
+  @override
+  String get preparingVoice => '正在准备声音';
+
+  @override
+  String get engineLoadingBadge => '装载中';
+
+  @override
+  String get engineStepVerify => '校验模型';
+
+  @override
+  String get engineStepLoad => '装载引擎';
+
+  @override
+  String get engineStepReady => '就绪';
+
+  @override
+  String get engineStatusDiscovering => '正在扫描本地模型…';
+
+  @override
+  String get engineStatusVerifying => '正在校验模型…';
+
+  @override
+  String engineStatusVerifyingModel(String modelName) {
+    return '正在校验模型…（$modelName）';
+  }
+
+  @override
+  String get engineStatusLoadingEngine => '正在装载模型引擎…';
+
+  @override
+  String engineStatusLoadingEngineModel(String modelName) {
+    return '正在装载模型引擎…（$modelName）';
+  }
+
+  @override
+  String get engineStatusCompilingNpu => '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…';
+
+  @override
+  String engineStatusCompilingNpuModel(String modelName) {
+    return '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（$modelName）';
+  }
+
+  @override
+  String get engineStatusReady => '引擎已就绪';
+
+  @override
+  String get queuedPlaybackHint => '引擎就绪后将自动开始朗读…';
+
+  @override
+  String get playbackFailed => '暂时无法播放';
+
+  @override
+  String get diagnostics => '诊断报告';
+
+  @override
+  String get diagnosticsHint => '先预览，再决定是否分享';
+
+  @override
+  String get localOnly => '仅在本机生成';
+
+  @override
+  String get diagnosticsPrivacy => '仅含状态和统计，无正文、音频、音色名或设备标识。不会自动上传。';
+
+  @override
+  String get diagnosticsClipboard => '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。';
+
+  @override
+  String get runSelfCheck => '运行 5 秒标准自检';
+
+  @override
+  String get selfCheckRunning => '正在自检…';
+
+  @override
+  String get selfCheckSummaryHealthy => '标准自检通过';
+
+  @override
+  String get selfCheckSummarySubgraphAnomaly => '模型计算异常';
+
+  @override
+  String get selfCheckSummaryAnchorIssue => '音色锚点异常';
+
+  @override
+  String get selfCheckSummaryStreamBoundaryArtifact => '检测到音频接缝突变';
+
+  @override
+  String get selfCheckSummaryPcmAnomaly => '输出音频异常';
+
+  @override
+  String get selfCheckSummarySlowOrFallback => '合成较慢或使用了回退路径';
+
+  @override
+  String get selfCheckSummaryEngineNotReady => '引擎尚未就绪';
+
+  @override
+  String get selfCheckHint => '固定公开文本和内置音色。可单独导出自检音频。';
+
+  @override
+  String get selfCheckFailed => '自检未完成，请稍后重试';
+
+  @override
+  String get exportSelfCheck => '导出自检 WAV';
+
+  @override
+  String get selfCheckSaved => '已保存自检 WAV';
+
+  @override
+  String get selfCheckSaveFailed => '无法保存自检 WAV';
+
+  @override
+  String get copyReport => '复制报告';
+
+  @override
+  String get openIssue => '打开 GitHub 议题页';
+
+  @override
+  String get reportCopied => '报告已复制';
+
+  @override
+  String get reportFailed => '暂时无法生成报告';
+
+  @override
+  String get copyFailed => '复制失败，请重试';
+
+  @override
+  String get issueFailed => '无法打开 GitHub';
+
+  @override
+  String get voicesUnavailable => '暂时无法加载音色';
+
+  @override
+  String get retry => '重试';
+
+  @override
+  String get systemTtsEnabledShort => '已设置';
+
+  @override
+  String get systemTtsEnabledSemantics => '已将 Bellbird 设为手机朗读引擎';
+
+  @override
+  String get setupPromptEnable => '设为手机朗读引擎';
+
+  @override
+  String get setupPromptResume => '继续设置朗读引擎';
+
+  @override
+  String get setupPromptUnknown => '未能确认 · 重新检测';
+
+  @override
+  String get editAuditionTextTooltip => '编辑试听文本';
+
+  @override
+  String get cancelPreviewLabel => '取消试听';
+
+  @override
+  String get pausePreviewLabel => '暂停试听';
+
+  @override
+  String get startPreviewLabel => '开始试听';
+
+  @override
+  String get prevRoleLabel => '上一个角色';
+
+  @override
+  String get prevVoiceLabel => '上一个音色';
+
+  @override
+  String get nextRoleLabel => '下一个角色';
+
+  @override
+  String get nextVoiceLabel => '下一个音色';
+
+  @override
+  String get switchRoleTooltip => '切换角色';
+
+  @override
+  String get switchVoiceTooltip => '切换音色';
+
+  @override
+  String get switchVoiceFailedSnack => '未能切换音色，请重试';
+
+  @override
+  String get updateRoleFailedSnack => '角色更新失败，请重试';
+
+  @override
+  String get voiceSettingsTitle => '语音设置';
+
+  @override
+  String get settingsEngineSectionTitle => '引擎与算力';
+
+  @override
+  String get settingsSystemReadingSectionTitle => '系统朗读托管';
+
+  @override
+  String get settingsGeneralSectionTitle => '通用与支持';
+
+  @override
+  String get openAppInfoFallbackSnack => '无法打开，请在系统设置中查找 Bellbird 的应用信息';
+
+  @override
+  String get systemTtsEngineTitle => '手机朗读引擎';
+
+  @override
+  String get systemTtsSelectAction => '选择引擎';
+
+  @override
+  String get systemTtsRecheckAction => '重新检测';
+
+  @override
+  String get systemTtsSubtitleEnabled => '当前使用 Bellbird';
+
+  @override
+  String get systemTtsSubtitleDisabled => '选择 Bellbird，在阅读应用中听书';
+
+  @override
+  String get systemTtsSubtitleUnknown => '暂时无法确认系统使用的朗读引擎';
+
+  @override
+  String get viewSetupSteps => '查看设置步骤';
+
+  @override
+  String get lockScreenSectionTitle => '锁屏后朗读中断？';
+
+  @override
+  String get batterySettingsTitle => '电池设置';
+
+  @override
+  String get batterySettingsSubtitle => '检查 Bellbird 的后台耗电限制';
+
+  @override
+  String get autoStartTitle => '后台自启动';
+
+  @override
+  String get autoStartSubtitle => '允许阅读应用唤醒 Bellbird';
+
+  @override
+  String get languageSectionTitle => '界面语言';
+
+  @override
+  String get languageSystemLabel => '跟随系统';
+
+  @override
+  String get guideTitleFailed => '无法打开设置';
+
+  @override
+  String get guideTitleManual => '手动查找朗读设置';
+
+  @override
+  String get guideTitleDefault => '让手机用 Bellbird 朗读';
+
+  @override
+  String get guideSubtitleFailed => '可以按以下步骤手动设置，或重新尝试。';
+
+  @override
+  String get guideSubtitleManual => '未能直达朗读设置，请在系统设置中搜索。';
+
+  @override
+  String get guideSubtitleDefault => '支持系统语音的应用可使用当前音色。';
+
+  @override
+  String get guideStepSearchTitle => '搜索「文字转语音」';
+
+  @override
+  String get guideStepSearchDesc => '打开手机设置，在搜索框输入关键词';
+
+  @override
+  String get guideStepPreferredTitle => '找到「首选引擎」';
+
+  @override
+  String get guideStepPreferredDesc => '在手机的「文字转语音」设置中查找';
+
+  @override
+  String get guideStepSelectTitle => '选择 Bellbird';
+
+  @override
+  String get guideStepSelectDesc => '按系统提示确认，返回这里查看结果';
+
+  @override
+  String get guideStepReaderTitle => '回到阅读应用';
+
+  @override
+  String get guideStepReaderDesc => '在朗读设置中选择系统语音';
+
+  @override
+  String get guideActionManual => '打开系统设置首页';
+
+  @override
+  String get guideActionDefault => '前往系统设置';
+
+  @override
+  String get excerptSheetTitle => '试听文本';
+
+  @override
+  String get excerptInputHint => '输入或粘贴文字';
+
+  @override
+  String get excerptPreviewAction => '试听';
+
+  @override
+  String get curatedPassagesTitle => '精选片段';
+
+  @override
+  String get selectVoiceTitle => '选择音色';
+
+  @override
+  String get selectRoleTitle => '选择角色';
+
+  @override
+  String get createRoleAction => '新建';
+
+  @override
+  String get myRolesSection => '我的角色';
+
+  @override
+  String get builtinStylesSection => '内置风格';
+
+  @override
+  String manageRoleTooltip(String title) {
+    return '管理$title';
+  }
+
+  @override
+  String get voiceRowPauseHint => '暂停';
+
+  @override
+  String get voiceRowPlayHint => '播放';
+
+  @override
+  String get voiceRowSwitchAndPlayHint => '切换并播放';
+
+  @override
+  String get roleLockedTimbre => '已锁定专属音色';
+
+  @override
+  String get roleLinkedReference => '已绑定参考声音';
+
+  @override
+  String get roleOriginalVoice => '沿用原声';
+
+  @override
+  String get roleActionEdit => '编辑角色';
+
+  @override
+  String get roleActionDuplicate => '复制为新角色';
+
+  @override
+  String get roleActionDelete => '删除角色';
+
+  @override
+  String deleteRoleConfirmTitle(String title) {
+    return '删除「$title」？';
+  }
+
+  @override
+  String get deleteAction => '删除';
+
+  @override
+  String get cancelAction => '取消';
+
+  @override
+  String get backTooltip => '返回';
+
+  @override
+  String get editRoleTitle => '编辑角色';
+
+  @override
+  String get newRoleTitle => '新建角色';
+
+  @override
+  String get savingSemantics => '保存中';
+
+  @override
+  String get saveAction => '保存';
+
+  @override
+  String get roleNameHint => '名称';
+
+  @override
+  String get rolePromptDesignHint => '描述声音、情绪或语速';
+
+  @override
+  String get rolePromptCloneHint => '补充语气或语速（可选）';
+
+  @override
+  String get roleGuideDesignFormula => '音色 · 情绪 · 语速';
+
+  @override
+  String get roleGuideCloneFormula => '原声已锁定 · 轻点微调腔调';
+
+  @override
+  String get roleValidationInvalidPrompt => '请用文字描述说话风格';
+
+  @override
+  String roleValidationNameTooLong(int max) {
+    return '名称最多 $max 个字';
+  }
+
+  @override
+  String roleValidationPromptTooLong(int max) {
+    return '说话风格最多 $max 个字';
+  }
+
+  @override
+  String get roleValidationDuplicateName => '这个名称已被使用';
+
+  @override
+  String roleValidationMaxRoles(int max) {
+    return '已保存 $max 个角色，请先删除不再使用的角色';
+  }
+
+  @override
+  String get discardChangesTitle => '放弃修改？';
+
+  @override
+  String get discardChangesDetail => '未保存的内容会丢失。';
+
+  @override
+  String get discardAction => '放弃';
+
+  @override
+  String get saveRoleFailedError => '没有保存成功，内容已保留，请重试';
+
+  @override
+  String get editLineTitle => '换一句';
+
+  @override
+  String get editLineHint => '输入朗读句子';
+
+  @override
+  String get doneAction => '完成';
+
+  @override
+  String get referenceAudioTitle => '参考声音';
+
+  @override
+  String get retrimAction => '重新截取';
+
+  @override
+  String get replaceFileAction => '更换文件';
+
+  @override
+  String get importAnchorAction => '导入标准音源';
+
+  @override
+  String get importAnchorFailedError => '无法导入：仅支持单声道 16-bit、≤10 秒的标准 WAV 音源。';
+
+  @override
+  String get roleActionExportAnchor => '导出标准音源 (.wav)';
+
+  @override
+  String get exportAnchorSuccessSnack => '标准音源 (.wav) 已导出。';
+
+  @override
+  String get exportAnchorFailedSnack => '导出标准音源失败，请稍后重试。';
+
+  @override
+  String get recordVoiceAction => '录制声音';
+
+  @override
+  String get rerecordVoiceAction => '重新录制';
+
+  @override
+  String get recordingInProgressLabel => '正在录音';
+
+  @override
+  String get recordingHintLine => '自然读 3–10 秒：「今天风很轻，适合慢慢读完一本书。」';
+
+  @override
+  String get recordingConsentNote => '本地离线 · 仅限本人或已授权声音';
+
+  @override
+  String get recordingMinDurationHint => '再说一会儿…';
+
+  @override
+  String get recordingFinishAndCloneAction => '完成并克隆';
+
+  @override
+  String get recordingCloningLabel => '正在提取音色…';
+
+  @override
+  String get recordingDefaultClipName => '本地录音';
+
+  @override
+  String get recordingPermissionDeniedError => '需要麦克风权限才能录制声音';
+
+  @override
+  String get openSettingsAction => '前往设置';
+
+  @override
+  String get recordingNoSpeechError => '声音太短或太轻，请靠近麦克风重试';
+
+  @override
+  String get recordingFailedError => '录音失败，请检查麦克风后重试';
+
+  @override
+  String get importLoadingLabel => '正在读取…';
+
+  @override
+  String get importAudioVideoLabel => '导入视频或音频';
+
+  @override
+  String get replaceReferenceLabel => '更换参考声音';
+
+  @override
+  String get savedVoiceLabel => '已保存的声音';
+
+  @override
+  String clipDurationLabel(String seconds) {
+    return '  $seconds 秒';
+  }
+
+  @override
+  String get removeReferenceTooltip => '移除参考声音';
+
+  @override
+  String get removeReferenceTitle => '移除参考声音？';
+
+  @override
+  String get removeReferenceDetail => '保留名称和描述，改用内置音色。';
+
+  @override
+  String get removeAction => '移除';
+
+  @override
+  String get importNoSpeechError => '请选一段更长、更清晰的人声';
+
+  @override
+  String get importReadFailedError => '无法读取声音，请选择带声音的视频或音频';
+
+  @override
+  String get rolePreviewFailedHint => '暂时无法播放，轻点波形重试';
+
+  @override
+  String get cancelGenerationLabel => '取消生成';
+
+  @override
+  String get pausePlaybackLabel => '暂停播放';
+
+  @override
+  String get playThisLineLabel => '播放这句话';
+
+  @override
+  String get cloningVoiceTitle => '克隆声音';
+
+  @override
+  String get trimVoiceTitle => '截取人声';
+
+  @override
+  String get cancelProcessingAction => '取消处理';
+
+  @override
+  String get trimHeading => '选一段清晰的独白';
+
+  @override
+  String get trimSubheading => '拖动两端，选取清晰的单人独白。最多取其中 4.8 秒作为参考。';
+
+  @override
+  String get trimStartLabel => '起点';
+
+  @override
+  String get trimEndLabel => '终点';
+
+  @override
+  String get trimEarlierTooltip => '提前 0.1 秒';
+
+  @override
+  String get trimLaterTooltip => '延后 0.1 秒';
+
+  @override
+  String get trimPrevSegmentTooltip => '上一段';
+
+  @override
+  String get trimNextSegmentTooltip => '下一段';
+
+  @override
+  String trimSelectedDuration(String seconds) {
+    return '已选 $seconds 秒';
+  }
+
+  @override
+  String get stopOriginalTooltip => '停止原声';
+
+  @override
+  String get playOriginalTooltip => '播放原声';
+
+  @override
+  String get voiceConsentLabel => '这是我的声音，或已获本人授权';
+
+  @override
+  String get useThisClipAction => '使用这段声音';
+
+  @override
+  String get trimPlayError => '原声播放失败，请重新选择片段';
+
+  @override
+  String get trimSeekError => '无法读取这一段，请换一个位置';
+
+  @override
+  String get trimEnrollError => '未能提取声音，请换一段清晰的独白';
+
+  @override
+  String engineStatusCheckFailed(String error) {
+    return '引擎状态检查失败：$error';
+  }
+
+  @override
+  String get radioPresetLofiPiano => '深夜钢琴 · Lo-Fi';
+
+  @override
+  String get radioPresetRainyJazz => '雨夜爵士 · Jazz';
+
+  @override
+  String get radioPresetMorningFolk => '晨光木吉他 · Folk';
+
+  @override
+  String get radioPresetFocusAmbient => '专注白噪 · Ambient';
+
+  @override
+  String get radioPresetCityPop => '日落合成器 · City Pop';
+
+  @override
+  String get radioPresetTeaChamber => '茶室弦乐 · Chamber';
+
+  @override
+  String get radioPresetIndieVocal => '轻吟民谣 · Vocal';
+
+  @override
+  String get radioPresetDefault => 'Infinity FM';
+
+  @override
+  String get radioChooseChannelHint => '选择电台频道或收藏';
+
+  @override
+  String get radioStageArrange => '编曲';
+
+  @override
+  String get radioStageRender => '渲染';
+
+  @override
+  String get radioStageDecode => '解码';
+
+  @override
+  String get radioStatusIdle => '轻触播放 · 开启无尽电台';
+
+  @override
+  String get radioStatusPaused => '已暂停 · 点击继续';
+
+  @override
+  String radioStatusPlayingBuffered(int bufferedSecs) {
+    return '∞ 无极续写中 · 已预缓冲 +${bufferedSecs}s';
+  }
+
+  @override
+  String get radioStatusPlayingPreparing => '∞ 无极续写中 · 正在准备下一段…';
+
+  @override
+  String get radioStatusPlayingFavorite => '正在播放本地收藏片段';
+
+  @override
+  String get radioStatusSavedClip => '已收藏当下 30s 至本地 WAV';
+
+  @override
+  String get radioStatusSaveFailed => '暂无可收藏的音频缓冲';
+
+  @override
+  String get radioStatusError => '生成异常 · 点击播放重试';
+
+  @override
+  String get radioTuneTooltip => '调频';
+
+  @override
+  String get radioSkipTooltip => '换一段';
+
+  @override
+  String get radioPlayTooltip => '播放电台';
+
+  @override
+  String get radioPauseTooltip => '暂停电台';
+
+  @override
+  String get radioStopGeneratingTooltip => '取消生成';
+
+  @override
+  String get radioFavoriteTooltip => '收藏当下 30s';
+
+  @override
+  String get radioLibraryTooltip => '收藏与电台';
+
+  @override
+  String get radioTuneSheetTitle => '调频设置';
+
+  @override
+  String get radioTunePresetsLabel => '精选频道';
+
+  @override
+  String get radioTunePromptLabel => '风格描述词（选填）';
+
+  @override
+  String get radioTunePromptHint => '留空沿用当前频道精选提示词';
+
+  @override
+  String get radioTuneBpmLabel => '速度（BPM）';
+
+  @override
+  String get radioTuneBpmAuto => '自动';
+
+  @override
+  String get radioTuneLyricsLabel => '歌词（选填，留空为纯器乐）';
+
+  @override
+  String get radioTuneLyricsHint => '留空将自动生成纯器乐';
+
+  @override
+  String get radioTuneApplyBtn => '应用并编曲';
+
+  @override
+  String get radioTuneRollingLabel => '无限单曲续写';
+
+  @override
+  String get radioTuneRollingHint => '衔接上一段尾音潜变量，延续同一旋律';
+
+  @override
+  String get radioTuneRenderModeLabel => '渲染模式';
+
+  @override
+  String get radioTuneRenderExtremeLabel => '极限';
+
+  @override
+  String get radioTuneRenderTurboLabel => '极速 9 步';
+
+  @override
+  String get radioTuneRenderStudioLabel => '无损 16 步';
+
+  @override
+  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损完整 16 步 DiT';
+
+  @override
+  String get radioTuneFastStartLabel => '首段快开（5s）';
+
+  @override
+  String get radioTuneFastStartHint => '首段先播 5 秒抢先出声，后续自动接 30 秒';
+
+  @override
+  String radioStatusRollingBuffered(int bufferedSecs) {
+    return '∞ 单曲续写中 · 已预缓冲 +${bufferedSecs}s';
+  }
+
+  @override
+  String get radioStatusRollingPreparing => '∞ 单曲续写中 · 正在续写下一段…';
+
+  @override
+  String get radioThermalSevereHint => '机身偏热 · 已放缓下一段预缓冲';
+
+  @override
+  String get radioThermalCriticalHint => '机身过热 · 已暂停自动预缓冲以散热';
+
+  @override
+  String get radioLibrarySheetTitle => '电台与收藏';
+
+  @override
+  String get radioTabChannels => '电台频道';
+
+  @override
+  String get radioTabFavorites => '本地收藏 WAV';
+
+  @override
+  String get radioFavoritesEmptyTitle => '还没有收藏的片段';
+
+  @override
+  String get radioFavoritesEmptyHint => '听歌时轻触爱心按钮，即可把当下 30 秒存为本地 WAV。';
+
+  @override
+  String get radioDeleteFavoriteTooltip => '删除收藏片段';
+
+  @override
+  String get radioFavoritePlayFailed => '无法播放该收藏片段';
+
+  @override
+  String get radioActiveTag => '当前';
+
+  @override
+  String radioTotalSegments(int count) {
+    return '第 $count 段';
+  }
+
+  @override
+  String get benchmarkMusicIdleHeading => '测试端侧音乐续写速度';
+
+  @override
+  String get benchmarkMusicRtfDefinition =>
+      '音乐 RTF（实时率）：生成 1 秒 48 kHz 立体声音频耗时。配合 30% 双缓冲策略，≤ 0.70 即可在本机无极无缝续写。';
+
+  @override
+  String get benchmarkMusicIdleMeta => '采用公开 10 秒纯器乐测试预设 · 仅本机运行';
+
+  @override
+  String get benchmarkMusicTierSmoothDesc => '端侧无极无缝续写';
+
+  @override
+  String get benchmarkMusicTierMarginalDesc => '实时可生成';
+
+  @override
+  String get benchmarkMusicTierSlowDesc => '离线生成';
+
+  @override
+  String get deleteRoleConfirmDetailActive => '将切回「标准自然」。删除后无法恢复。';
+
+  @override
+  String get deleteRoleConfirmDetail => '删除后无法恢复。';
+
+  @override
+  String get roleDesignExample1 => '年轻甜美少女，嗓音清脆软萌，轻快俏皮';
+
+  @override
+  String get roleDesignExample2 => '沉稳中年男声，低沉磁性，语速舒缓';
+
+  @override
+  String get roleDesignExample3 => '青年女声，清亮自然，语速偏快利落';
+
+  @override
+  String get roleDesignExample4 => '温润青年男声，吐字柔和，停顿自然';
+
+  @override
+  String get roleDesignExample5 => '低沉女声，语速缓慢，带一点悬疑感';
+
+  @override
+  String get roleDesignExample6 => '年长男声，略带沙哑，像在讲旧故事';
+
+  @override
+  String get roleDesignExample7 => '明亮男声，节奏轻快，略带笑意';
+
+  @override
+  String get roleDesignExample8 => '中年女声，温暖沉静，像深夜电台主持人';
+
+  @override
+  String get roleDesignExample9 => '清冷女声，吐字干净，情绪克制';
+
+  @override
+  String get roleCloneExample1 => '语速很快，紧凑利落';
+
+  @override
+  String get roleCloneExample2 => '语速偏快，语调轻快上扬';
+
+  @override
+  String get roleCloneExample3 => '温柔舒缓，娓娓道来';
+
+  @override
+  String benchmarkMusicResultExplainSmooth(String rtfText) {
+    return '生成 1 秒立体声音乐仅需 $rtfText 秒，配合 30% 双缓冲可在本机无极无缝续写。';
+  }
+
+  @override
+  String benchmarkMusicResultExplainMarginal(String rtfText) {
+    return '生成 1 秒立体声音乐需 $rtfText 秒，实时可生成，段间可能出现轻微等待。';
+  }
+
+  @override
+  String benchmarkMusicResultExplainSlow(String rtfText) {
+    return '生成 1 秒立体声音乐需 $rtfText 秒，适合离线生成（段间需等待缓冲）。';
+  }
+}

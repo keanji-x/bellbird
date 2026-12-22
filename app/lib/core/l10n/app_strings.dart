@@ -3,6 +3,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../features/diagnostics/diagnostic_snapshot.dart';
 import '../platform/voice_models.dart';
+import 'app_localizations.dart';
+import 'app_localizations_en.dart';
+import 'app_localizations_es.dart';
+import 'app_localizations_zh.dart';
 
 /// User-selectable UI language preference persisted in platform preferences.
 enum AppLanguage {
@@ -83,7 +87,7 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
   bool shouldReload(_AppStringsDelegate old) => false;
 }
 
-/// Lightweight English / Spanish / Simplified Chinese localization catalog for Bellbird.
+/// Thin facade over official Flutter `gen-l10n` [AppLocalizations].
 ///
 /// Primary `zh*` system locales resolve to Simplified Chinese, primary `es*`
 /// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, and all other
@@ -95,6 +99,10 @@ class AppStrings {
   static const AppStrings es = AppStrings._(languageCode: 'es');
   static const AppStrings zh = AppStrings._(languageCode: 'zh');
 
+  static final AppLocalizations _l10nEn = AppLocalizationsEn();
+  static final AppLocalizations _l10nEs = AppLocalizationsEs();
+  static final AppLocalizations _l10nZh = AppLocalizationsZh();
+
   static const List<Locale> supportedLocales = [
     Locale('en'),
     Locale('es'),
@@ -105,21 +113,21 @@ class AppStrings {
       _AppStringsDelegate();
 
   static List<LocalizationsDelegate<dynamic>> get localizationsDelegates => [
+    AppLocalizations.delegate,
     delegate,
     ...GlobalMaterialLocalizations.delegates,
   ];
 
   final String languageCode;
 
+  AppLocalizations get _l10n => switch (languageCode) {
+    'zh' => _l10nZh,
+    'es' => _l10nEs,
+    _ => _l10nEn,
+  };
+
   bool get isZh => languageCode == 'zh';
   bool get isEs => languageCode == 'es';
-
-  String _pick({required String en, required String es, required String zh}) =>
-      switch (languageCode) {
-        'zh' => zh,
-        'es' => es,
-        _ => en,
-      };
 
   static bool isChineseLocale(Locale? locale) =>
       locale != null && locale.languageCode.toLowerCase() == 'zh';
@@ -180,141 +188,24 @@ class AppStrings {
   String voiceTitle(VoiceItem voice) {
     if (voice.isPlaceholder || voice.style?.custom == true) return voice.title;
     if (isZh) return voice.title;
-    if (isEs) {
-      return switch (voice.voiceId) {
-        'natural' => 'Natural',
-        'brisk' => 'Ágil',
-        'fast_crisp' => 'Rápida y nítida',
-        'calm_low' => 'Serena y grave',
-        'warm_gentle' => 'Cálida y suave',
-        _ => voice.title,
-      };
-    }
     return switch (voice.voiceId) {
-      'natural' => 'Natural',
-      'brisk' => 'Brisk',
-      'fast_crisp' => 'Fast & Crisp',
-      'calm_low' => 'Calm & Deep',
-      'warm_gentle' => 'Warm & Gentle',
+      'natural' => _l10n.voiceTitleNatural,
+      'brisk' => _l10n.voiceTitleBrisk,
+      'fast_crisp' => _l10n.voiceTitleFastCrisp,
+      'calm_low' => _l10n.voiceTitleCalmLow,
+      'warm_gentle' => _l10n.voiceTitleWarmGentle,
       _ => voice.title,
     };
   }
 
-  String newRoleName(int index) => _pick(
-    en: 'New Role $index',
-    es: 'Nuevo rol $index',
-    zh: '新角色 $index',
-  );
-
   String copyRoleName(String original) {
-    if (isZh) {
-      return '${String.fromCharCodes(original.runes.take(20))} 副本';
-    }
-    if (isEs) {
-      return '${String.fromCharCodes(original.runes.take(18))} copia';
-    }
-    return '${String.fromCharCodes(original.runes.take(19))} Copy';
+    final limit = switch (languageCode) {
+      'zh' => 20,
+      'es' => 18,
+      _ => 19,
+    };
+    return _l10n.copyRoleName(String.fromCharCodes(original.runes.take(limit)));
   }
-
-  String get customPassageTitle => _pick(
-    en: 'Custom Excerpt',
-    es: 'Texto personalizado',
-    zh: '自定义试听',
-  );
-
-  // --- Voice Header ---
-  String get npuActiveTooltip => _pick(
-    en: 'Engine accelerated by NPU',
-    es: 'Motor acelerado por NPU',
-    zh: '当前引擎使用 NPU 加速',
-  );
-  String get cpuActiveTooltip => _pick(
-    en: 'Engine running on CPU',
-    es: 'Motor ejecutándose en CPU',
-    zh: '当前引擎使用 CPU',
-  );
-  String get systemSettingsTooltip => _pick(
-    en: 'Voice & system settings',
-    es: 'Ajustes de voz y sistema',
-    zh: '系统语音与息屏设置',
-  );
-  String get modelInfoTooltip => _pick(
-    en: 'Voice & model info',
-    es: 'Info de voz y modelo',
-    zh: '音色与模型信息',
-  );
-  String get modelInfoTitle => _pick(
-    en: 'Voice & Model Info',
-    es: 'Info de voz y modelo',
-    zh: '音色与模型信息',
-  );
-  String get modelInfoActiveVoiceLabel => _pick(
-    en: 'Active voice',
-    es: 'Voz activa',
-    zh: '当前音色',
-  );
-  String get modelInfoActiveModelLabel => _pick(
-    en: 'Active model',
-    es: 'Modelo activo',
-    zh: '当前模型',
-  );
-  String get modelInfoLocalModelFallback => _pick(
-    en: 'Local model',
-    es: 'Modelo local',
-    zh: '本地模型',
-  );
-  String get modelInfoBackendLabel => _pick(
-    en: 'Compute backend',
-    es: 'Motor de cálculo',
-    zh: '计算后端',
-  );
-  String get modelInfoSingleVoiceNote => _pick(
-    en: 'This model includes 1 built-in voice and does not support voice cloning. Switch to another model for multiple roles and cloning.',
-    es: 'Este modelo incluye 1 voz integrada y no admite clonación. Cambia a otro modelo para usar varios roles y clonación.',
-    zh: '当前模型内置 1 个音色，不支持音色克隆。可切换至其他模型体验多角色与克隆。',
-  );
-  String get modelInfoSingleVoiceCloningUnavailableNote => _pick(
-    en: 'This model includes 1 built-in voice. Role management is currently unavailable for this session; switch models or retry later.',
-    es: 'Este modelo incluye 1 voz integrada. La gestión de roles no está disponible en esta sesión; cambia de modelo o inténtalo más tarde.',
-    zh: '当前模型内置 1 个音色，当前会话暂不可管理自定义角色。可切换模型或稍后重试。',
-  );
-  String get modelInfoMusicNote => _pick(
-    en: 'This model generates music offline and cannot be set as a system TTS engine.',
-    es: 'Este modelo genera música sin conexión y no puede usarse como motor TTS del sistema.',
-    zh: '当前模型用于离线音乐生成，不支持设为系统朗读引擎。',
-  );
-  String get modelInfoSwitchModelBtn => _pick(
-    en: 'Switch Model',
-    es: 'Cambiar modelo',
-    zh: '切换模型',
-  );
-  String get musicCanvasTitle => _pick(
-    en: 'Music Studio',
-    es: 'Estudio musical',
-    zh: '音乐创作台',
-  );
-  String get musicCanvasSubtitle => _pick(
-    en: 'Adaptive canvas ready for on-device music models.',
-    es: 'Lienzo adaptable listo para modelos musicales locales.',
-    zh: '自适应画布已就绪，接入端侧音乐模型后在此呈现波形与词曲。',
-  );
-  String get chooseRoleHint => _pick(
-    en: 'Choose role',
-    es: 'Elegir rol',
-    zh: '选择角色',
-  );
-  String get chooseVoiceHint => _pick(
-    en: 'Choose voice',
-    es: 'Elegir voz',
-    zh: '选择音色',
-  );
-
-  // --- Home & Player Controls ---
-  String get missingModelDefaultError => _pick(
-    en: 'No built-in model (.qtts) found',
-    es: 'No se encontró el modelo (.qtts)',
-    zh: '未找到内置模型文件（.qtts）',
-  );
 
   String localizeEngineError(String? raw) {
     final trimmed = raw?.trim() ?? '';
@@ -326,2100 +217,495 @@ class AppStrings {
     return trimmed;
   }
 
-  String missingModelNotice(String? rawError) {
-    final msg = localizeEngineError(rawError);
-    return _pick(
-      en: '$msg · Install a model build or place .qtts in models/',
-      es: '$msg · Instala un paquete de modelo o coloca .qtts en models/',
-      zh: '$msg · 请安装含模型版本或放入 models/ 目录',
-    );
-  }
+  String missingModelNotice(String? rawError) =>
+      _l10n.missingModelNotice(localizeEngineError(rawError));
 
-  // --- Model Selection Page (v4 cardless functionalist UI) ---
-  String get modelSelectTitle => _pick(
-    en: 'Select Model',
-    es: 'Elegir modelo',
-    zh: '选择模型',
-  );
-  String get modelSelectSubtitle => _pick(
-    en: 'No model installed yet. Pick one to get started.',
-    es: 'Aún no hay modelo instalado. Elige uno para empezar.',
-    zh: '本机尚未安装模型，选好后即可开始使用。',
-  );
-  String get modelManageSubtitle => _pick(
-    en: 'Switch or get on-device models.',
-    es: 'Cambia u obtén modelos locales.',
-    zh: '切换或获取本地模型。',
-  );
-  String get modelInstalledSection => _pick(
-    en: 'Installed',
-    es: 'Instalados',
-    zh: '已安装',
-  );
-  String get modelAvailableSection => _pick(
-    en: 'Available',
-    es: 'Disponibles',
-    zh: '可获取',
-  );
-  String get modelCapTts => _pick(
-    en: 'Text to speech',
-    es: 'Texto a voz',
-    zh: '文字转语音',
-  );
-  String get modelCapVoiceClone => _pick(
-    en: 'Voice cloning',
-    es: 'Clonación de voz',
-    zh: '音色克隆',
-  );
-  String get modelCapMusicGen => _pick(
-    en: 'Music generation',
-    es: 'Generación musical',
-    zh: '音乐生成',
-  );
-  String get modelComingSoon => _pick(
-    en: 'Coming soon',
-    es: 'Próximamente',
-    zh: '即将支持',
-  );
-  String get modelInstalledTag => _pick(
-    en: 'Installed',
-    es: 'Instalado',
-    zh: '已安装',
-  );
-  String get modelActiveTag => _pick(
-    en: 'Active',
-    es: 'Activo',
-    zh: '当前使用',
-  );
-  String get modelPendingRestartTag => _pick(
-    en: 'Applies on restart',
-    es: 'Aplica al reiniciar',
-    zh: '重启生效',
-  );
-  String get modelGetAction => _pick(
-    en: 'Get',
-    es: 'Obtener',
-    zh: '获取',
-  );
-  String get modelSourceTitle => _pick(
-    en: 'Source',
-    es: 'Origen',
-    zh: '获取方式',
-  );
-  String get modelSourceCn => _pick(
-    en: 'CN Mirror',
-    es: 'Espejo CN',
-    zh: '国内站',
-  );
-  String get modelSourceIntl => _pick(
-    en: 'Global',
-    es: 'Global',
-    zh: '国际站',
-  );
-  String get modelSourceLocal => _pick(
-    en: 'Local File',
-    es: 'Archivo local',
-    zh: '本地文件',
-  );
-  String get modelSourceCnHint => _pick(
-    en: 'ModelScope China · modelscope.cn',
-    es: 'ModelScope China · modelscope.cn',
-    zh: '魔搭中国版 modelscope.cn',
-  );
-  String get modelSourceIntlHint => _pick(
-    en: 'Hugging Face · huggingface.co',
-    es: 'Hugging Face · huggingface.co',
-    zh: 'Hugging Face · huggingface.co',
-  );
-  String get modelSourceLocalHint => _pick(
-    en: 'Pick a .bbpack or .qtts file (including Downloads), or batch import a folder',
-    es: 'Elige un archivo .bbpack o .qtts (incl. Descargas), o importa una carpeta',
-    zh: '直接选择手机中的 .bbpack / .qtts 文件（支持 Download 目录），或从文件夹导入',
-  );
-  String get modelCtaCn => _pick(
-    en: 'Download from CN Mirror',
-    es: 'Descargar desde CN',
-    zh: '从国内站下载',
-  );
-  String get modelCtaIntl => _pick(
-    en: 'Download from Global',
-    es: 'Descargar desde Global',
-    zh: '从国际站下载',
-  );
-  String get modelCtaLocal => _pick(
-    en: 'Choose Model File (.bbpack / .qtts)',
-    es: 'Elegir archivo (.bbpack / .qtts)',
-    zh: '选择模型文件 (.bbpack / .qtts)',
-  );
-  String get modelImportFileBtn => _pick(
-    en: 'Import Model File (.bbpack / .qtts)',
-    es: 'Importar archivo (.bbpack / .qtts)',
-    zh: '导入模型文件 (.bbpack / .qtts)',
-  );
-  String get modelImportFolderSecondaryBtn => _pick(
-    en: 'Or batch import from folder',
-    es: 'O importar carpeta por lotes',
-    zh: '或从文件夹批量导入',
-  );
-  String get modelImportFolderBtn => _pick(
-    en: 'Import Model from Folder',
-    es: 'Importar modelo desde carpeta',
-    zh: '从本地文件夹导入模型',
-  );
-  String get modelRecheckLink => _pick(
-    en: 'Already installed? Recheck',
-    es: '¿Ya instalado? Comprobar',
-    zh: '已安装模型包？重新检测',
-  );
-  String get modelRecheckingLabel => _pick(
-    en: 'Checking…',
-    es: 'Comprobando…',
-    zh: '正在检测…',
-  );
-  String get modelDownloadingLabel => _pick(
-    en: 'Downloading…',
-    es: 'Descargando…',
-    zh: '正在下载…',
-  );
-  String get modelStageDownload => _pick(
-    en: 'Download',
-    es: 'Descargar',
-    zh: '下载',
-  );
-  String get modelStageExtractVerify => _pick(
-    en: 'Verify & Extract',
-    es: 'Verificar y extraer',
-    zh: '解压校验',
-  );
-  String get modelStageInit => _pick(
-    en: 'Load Engine',
-    es: 'Cargar motor',
-    zh: '装载引擎',
-  );
-  String get modelStageDownloadingStatus => _pick(
-    en: 'Downloading package (1/3)',
-    es: 'Descargando paquete (1/3)',
-    zh: '正在下载模型包 (1/3)',
-  );
-  String get modelStageVerifyingStatus => _pick(
-    en: 'Verifying integrity… (2/3)',
-    es: 'Verificando integridad… (2/3)',
-    zh: '正在校验完整性… (2/3)',
-  );
-  String get modelStageExtractingStatus => _pick(
-    en: 'Extracting & verifying (2/3)',
-    es: 'Extrayendo y verificando (2/3)',
-    zh: '正在解压并校验 (2/3)',
-  );
-  String get modelStageInitializingStatus => _pick(
-    en: 'Loading engine… (3/3)',
-    es: 'Cargando motor… (3/3)',
-    zh: '正在装载引擎… (3/3)',
-  );
-  String get modelStageCompletedStatus => _pick(
-    en: 'Completed',
-    es: 'Completado',
-    zh: '已完成',
-  );
-  String get modelStageInitFailedStatus => _pick(
-    en: 'Engine load failed',
-    es: 'Error al cargar el motor',
-    zh: '引擎装载失败',
-  );
-  String get modelStageFailedStatus => _pick(
-    en: 'Download failed',
-    es: 'Error en la descarga',
-    zh: '下载失败',
-  );
-  String get modelStageCancelledStatus => _pick(
-    en: 'Download cancelled',
-    es: 'Descarga cancelada',
-    zh: '已取消下载',
-  );
-  String get modelCancelDownloadBtn => _pick(
-    en: 'Cancel',
-    es: 'Cancelar',
-    zh: '取消下载',
-  );
-  String get modelImportStageRead => _pick(
-    en: 'Read Import',
-    es: 'Leer archivo',
-    zh: '读取导入',
-  );
-  String get modelImportStageVerifyExtract => _pick(
-    en: 'Verify & Extract',
-    es: 'Verificar y extraer',
-    zh: '校验解压',
-  );
-  String get modelImportFailedStatus => _pick(
-    en: 'Import failed',
-    es: 'Error al importar',
-    zh: '导入失败',
-  );
-  String get modelImportCancelledStatus => _pick(
-    en: 'Import cancelled',
-    es: 'Importación cancelada',
-    zh: '已取消导入',
-  );
-  String get modelCancelImportBtn => _pick(
-    en: 'Cancel Import',
-    es: 'Cancelar importación',
-    zh: '取消导入',
-  );
-  String get modelImportingLabel => _pick(
-    en: 'Importing…',
-    es: 'Importando…',
-    zh: '正在导入…',
-  );
-  String get modelImportCopyingLabel => _pick(
-    en: 'Reading package…',
-    es: 'Leyendo paquete…',
-    zh: '正在读取模型文件…',
-  );
-  String get modelImportVerifyingLabel => _pick(
-    en: 'Verifying package…',
-    es: 'Verificando paquete…',
-    zh: '正在校验模型包…',
-  );
-  String get modelImportInstallingLabel => _pick(
-    en: 'Installing model…',
-    es: 'Instalando modelo…',
-    zh: '正在解压安装…',
-  );
-  String get modelImportInitializingLabel => _pick(
-    en: 'Loading engine…',
-    es: 'Cargando motor…',
-    zh: '正在装载引擎…',
-  );
-  String modelImportSuccessSnack(int count) => _pick(
-    en: 'Imported $count model(s)',
-    es: 'Se importaron $count modelo(s)',
-    zh: '已导入 $count 个模型',
-  );
-  String get modelImportEmptySnack => _pick(
-    en: 'No valid .bbpack or .qtts model found in that folder',
-    es: 'No se encontró un modelo .bbpack o .qtts válido en esa carpeta',
-    zh: '文件夹中未找到可用的 .bbpack 或 .qtts 模型',
-  );
-  String get modelImportFailedSnack => _pick(
-    en: 'Model import failed. Check the file and retry.',
-    es: 'Falló la importación. Verifica el archivo e inténtalo de nuevo.',
-    zh: '导入模型失败，请确认文件完整后重试',
-  );
-  String get modelUpdateRequiredNotice => _pick(
-    en: 'Update Bellbird app to use this model',
-    es: 'Actualiza Bellbird para usar este modelo',
-    zh: '需更新 Bellbird 主程序后使用',
-  );
-  String get modelVersionUnknownNotice => _pick(
-    en: 'Unable to verify app version. Recheck or update Bellbird.',
-    es: 'No se pudo verificar la versión de la app. Vuelve a comprobar o actualiza Bellbird.',
-    zh: '无法确认当前应用版本，请重新检测或升级 Bellbird 主程序',
-  );
-  String get modelVersionRecheckBtn => _pick(
-    en: 'Recheck app version',
-    es: 'Comprobar versión',
-    zh: '重新检测版本',
-  );
-  String get modelSourceUnpublishedNotice => _pick(
-    en: 'Not published for this source yet. Switch source or import a local .bbpack.',
-    es: 'Aún no publicado para este origen. Cambia de origen o importa un .bbpack local.',
-    zh: '该来源暂未发布，请切换来源或本地导入 .bbpack',
-  );
-  String get modelDeleteTooltip => _pick(
-    en: 'Delete model',
-    es: 'Eliminar modelo',
-    zh: '删除模型',
-  );
-  String get modelDeleteConfirmTitle => _pick(
-    en: 'Delete model?',
-    es: '¿Eliminar modelo?',
-    zh: '删除模型？',
-  );
-  String modelDeleteConfirmBody(String name) => _pick(
-    en: 'Remove "$name" from device storage to free space.',
-    es: 'Elimina "$name" del almacenamiento para liberar espacio.',
-    zh: '将从本机存储删除「$name」以释放空间。',
-  );
-  String get modelDeleteActiveWarning => _pick(
-    en: 'This model is currently active. Removal takes effect after switching models or restarting.',
-    es: 'Este modelo está activo. La eliminación surtirá efecto al cambiar o reiniciar.',
-    zh: '该模型当前正在使用，删除将在切换模型或重启后生效。',
-  );
-  String get modelDeleteConfirmBtn => _pick(
-    en: 'Delete',
-    es: 'Eliminar',
-    zh: '删除',
-  );
-  String get modelDeletedSnack => _pick(
-    en: 'Model deleted',
-    es: 'Modelo eliminado',
-    zh: '已删除模型',
-  );
-  String get modelDeleteFailedSnack => _pick(
-    en: 'Failed to delete model',
-    es: 'No se pudo eliminar el modelo',
-    zh: '删除模型失败',
-  );
   String modelIncompatibleTag(String? reason) => switch (reason) {
-    'APP_UPDATE_REQUIRED' => _pick(
-      en: 'App update required',
-      es: 'Requiere actualizar',
-      zh: '需更新主程序',
-    ),
-    'ARCH_INCOMPATIBLE' => _pick(
-      en: 'Chip incompatible',
-      es: 'Chip incompatible',
-      zh: '芯片不匹配',
-    ),
-    'UNTRUSTED_SIGNATURE' => _pick(
-      en: 'Untrusted signature',
-      es: 'Firma no confiable',
-      zh: '签名不可信',
-    ),
-    _ => _pick(
-      en: 'Incompatible',
-      es: 'Incompatible',
-      zh: '不兼容',
-    ),
+    'APP_UPDATE_REQUIRED' => _l10n.modelIncompatibleUpdateRequired,
+    'ARCH_INCOMPATIBLE' => _l10n.modelIncompatibleArch,
+    'UNTRUSTED_SIGNATURE' => _l10n.modelIncompatibleUntrustedSignature,
+    _ => _l10n.modelIncompatibleGeneric,
   };
-  String modelErrorMessage(String? code, {bool isImport = false}) => switch (code) {
-    'APP_UPDATE_REQUIRED' => modelUpdateRequiredNotice,
-    'ARCH_INCOMPATIBLE' => _pick(
-      en: 'This model does not match your device chip architecture.',
-      es: 'Este modelo no coincide con la arquitectura del chip.',
-      zh: '该模型与本机芯片架构不匹配',
-    ),
-    'UNTRUSTED_SIGNATURE' => _pick(
-      en: 'Model package signature verification failed.',
-      es: 'Falló la verificación de firma del paquete.',
-      zh: '模型包签名校验未通过',
-    ),
-    'INSUFFICIENT_STORAGE' => _pick(
-      en: 'Not enough storage space to install this model.',
-      es: 'No hay suficiente espacio para instalar este modelo.',
-      zh: '存储空间不足，请清理空间后重试',
-    ),
-    'FILE_TOO_LARGE' => _pick(
-      en: 'Model file exceeds the allowed size limit.',
-      es: 'El archivo excede el tamaño máximo permitido.',
-      zh: '模型文件超出大小上限',
-    ),
-    'SHA256_MISMATCH' => _pick(
-      en: 'Model integrity check (SHA-256) failed. Please retry.',
-      es: 'Falló la comprobación de integridad (SHA-256). Reintenta.',
-      zh: '文件完整性校验（SHA-256）失败，请重试',
-    ),
-    'CONFLICT_WITH_FILE' => _pick(
-      en: 'A conflicting model file with the same name already exists.',
-      es: 'Ya existe un archivo de modelo con el mismo nombre.',
-      zh: '已存在同名冲突模型文件，请先删除后重试',
-    ),
-    'NO_QTTS_FOUND' => modelImportEmptySnack,
-    _ => isImport ? modelImportFailedSnack : modelDownloadFailedSnack,
-  };
-  String get modelDownloadSuccessSnack => _pick(
-    en: 'Model downloaded',
-    es: 'Modelo descargado',
-    zh: '模型下载完成',
-  );
-  String get modelDownloadFailedSnack => _pick(
-    en: 'Download failed. Retry or switch source.',
-    es: 'Error de descarga. Reintenta o cambia de origen.',
-    zh: '下载失败，请稍后重试或切换来源',
-  );
-  String get modelSavedNeedsRestartSnack => _pick(
-    en: 'Model file saved; restart or check chip compatibility',
-    es: 'Archivo guardado; reinicia o revisa compatibilidad',
-    zh: '模型文件已保存，请重启或检查芯片匹配',
-  );
-  String get modelSelectedRestartSnack => _pick(
-    en: 'Selected as default model; restart app to switch',
-    es: 'Modelo predeterminado elegido; reinicia para cambiar',
-    zh: '已设为默认模型，重启应用后生效',
-  );
-  String get modelSelectedActiveSnack => _pick(
-    en: 'Model switched',
-    es: 'Modelo cambiado',
-    zh: '已切换模型',
-  );
-  String get modelSelectFailedSnack => _pick(
-    en: 'Could not select model. Check that the file exists.',
-    es: 'No se pudo elegir el modelo. Verifica el archivo.',
-    zh: '无法切换该模型，请确认文件存在',
-  );
-  String get modelGuideBrowserFallbackSnack => _pick(
-    en: "Couldn't open browser — download link copied",
-    es: 'No se pudo abrir el navegador; enlace copiado',
-    zh: '未能打开系统浏览器，已复制下载链接',
-  );
-  String get modelGuideStillMissingSnack => _pick(
-    en: 'No compatible model found yet. Check your installation.',
-    es: 'Aún no se detecta un modelo compatible. Revisa la instalación.',
-    zh: '仍未检测到可用模型，请确认已完成安装',
-  );
 
-  // --- Chipset Guidance (unsupported / detect_only / unknown) ---
-  String get chipUnknownFallbackName => _pick(
-    en: 'this chipset',
-    es: 'este chip',
-    zh: '当前设备芯片',
-  );
-  String get chipUnsupportedTitle => _pick(
-    en: 'Chipset not yet supported',
-    es: 'Chip aún no compatible',
-    zh: '暂不支持此芯片',
-  );
+  String modelErrorMessage(String? code, {bool isImport = false}) =>
+      switch (code) {
+        'APP_UPDATE_REQUIRED' => modelUpdateRequiredNotice,
+        'ARCH_INCOMPATIBLE' => _l10n.modelErrorArchIncompatible,
+        'UNTRUSTED_SIGNATURE' => _l10n.modelErrorUntrustedSignature,
+        'INSUFFICIENT_STORAGE' => _l10n.modelErrorInsufficientStorage,
+        'FILE_TOO_LARGE' => _l10n.modelErrorFileTooLarge,
+        'SHA256_MISMATCH' => _l10n.modelErrorSha256Mismatch,
+        'CONFLICT_WITH_FILE' => _l10n.modelErrorConflictWithFile,
+        'NO_QTTS_FOUND' => modelImportEmptySnack,
+        _ => isImport ? modelImportFailedSnack : modelDownloadFailedSnack,
+      };
+
   String chipUnsupportedBody(String reason, String chip) => switch (reason) {
-    'v69_no_w4a16' => _pick(
-      en: 'This chipset ($chip) lacks native W4A16 NPU instructions required for on-device speech models. Downloads are disabled to avoid wasting 1.6 GB of data and storage.',
-      es: 'Este chip ($chip) carece de instrucciones NPU W4A16 nativas necesarias para los modelos locales. La descarga está desactivada para evitar gastar 1.6 GB.',
-      zh: '当前芯片（$chip）缺少原生 W4A16 NPU 指令，暂不支持运行端侧语音模型。已禁用下载，避免白耗 1.6 GB 流量与空间。',
-    ),
-    'mediatek_npu_closed' => _pick(
-      en: 'The NPU on this chipset ($chip) is not open to third-party apps yet, so NPU acceleration cannot be enabled. We plan to support Dimensity flagships via a Vulkan GPU backend later.',
-      es: 'La NPU de este chip ($chip) aún no está abierta a apps de terceros, por lo que no se puede activar la aceleración NPU. Planeamos añadir soporte mediante Vulkan GPU más adelante.',
-      zh: '当前芯片（$chip）的 NPU 暂未向第三方应用开放，目前无法启用 NPU 加速。我们计划后续通过 Vulkan GPU 后端支持天玑旗舰芯片。',
-    ),
-    _ => _pick(
-      en: 'Bellbird currently supports only Qualcomm Snapdragon NPUs with native W4A16 acceleration, not $chip. Downloads are disabled to avoid wasting 1.6 GB of data and storage.',
-      es: 'Bellbird actualmente solo admite NPUs Qualcomm Snapdragon con aceleración W4A16 nativa, no $chip. La descarga está desactivada para evitar gastar 1.6 GB.',
-      zh: 'Bellbird 当前仅支持具备原生 W4A16 加速的高通骁龙 NPU，暂不支持 $chip。已禁用下载，避免白耗 1.6 GB 流量与空间。',
-    ),
+    'v69_no_w4a16' => _l10n.chipUnsupportedV69NoW4a16(chip),
+    'mediatek_npu_closed' => _l10n.chipUnsupportedMediatekNpuClosed(chip),
+    _ => _l10n.chipUnsupportedGeneric(chip),
   };
-  String get chipDetectedLabel => _pick(
-    en: 'Detected chip',
-    es: 'Chip detectado',
-    zh: '本机芯片',
-  );
-  String get chipSupportedRangeLabel => _pick(
-    en: 'Supported range',
-    es: 'Chips compatibles',
-    zh: '当前支持范围',
-  );
-  String get chipSupportedRangeValue => _pick(
-    en: 'Snapdragon 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
-    es: 'Snapdragon 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
-    zh: '骁龙 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)',
-  );
-  String get chipViewSupportedDevicesBtn => _pick(
-    en: 'View supported devices & progress',
-    es: 'Ver dispositivos compatibles y progreso',
-    zh: '查看支持机型与适配进度',
-  );
-  String get chipRequestDeviceBtn => _pick(
-    en: 'Request device support',
-    es: 'Solicitar soporte para dispositivo',
-    zh: '反馈机型需求',
-  );
-  String get chipDetectOnlyTitle => _pick(
-    en: 'Chipset awaiting verification',
-    es: 'Chip pendiente de verificación',
-    zh: '芯片待适配验证',
-  );
-  String get chipUnknownTitle => _pick(
-    en: 'Unrecognized chipset',
-    es: 'Chip no reconocido',
-    zh: '暂未识别本机芯片',
-  );
-  String chipDetectOnlyBody(String chip) => _pick(
-    en: 'Detected $chip, pending real-device soc_id and NPU verification. Copy the brief hardware summary below, or run zero-permission Bellbird-Detect.apk to generate the full device report for GitHub.',
-    es: 'Se detectó $chip, pendiente de verificación en dispositivo real. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.',
-    zh: '已识别到 $chip，尚未完成实机 soc_id 与 NPU 验证。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。',
-  );
-  String get chipUnknownBody => _pick(
-    en: 'Could not match this chipset to the supported list. Copy the brief hardware summary below, or run zero-permission Bellbird-Detect.apk to generate the full device report for GitHub.',
-    es: 'No se pudo emparejar este chip con la lista compatible. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.',
-    zh: '未能将本机芯片匹配到已适配列表。可复制下方脱敏硬件简报，或用零权限 Bellbird-Detect.apk 生成完整探测报告后前往 GitHub 提交。',
-  );
-  String get chipSanitizedInfoLabel => _pick(
-    en: 'Sanitized hardware info (no IMEI / device ID / serial)',
-    es: 'Info de hardware sanitizada (sin IMEI / ID / serie)',
-    zh: '脱敏硬件信息（无 IMEI / 设备 ID / 序列号）',
-  );
-  String get chipCopyHardwareBtn => _pick(
-    en: 'Copy sanitized hardware info',
-    es: 'Copiar info sanitizada',
-    zh: '复制脱敏硬件信息',
-  );
-  String get chipHardwareCopiedSnack => _pick(
-    en: 'Sanitized hardware info copied',
-    es: 'Info de hardware sanitizada copiada',
-    zh: '已复制脱敏硬件信息',
-  );
-  String get chipSubmitReportBtn => _pick(
-    en: 'Submit device report on GitHub',
-    es: 'Enviar reporte en GitHub',
-    zh: '前往 GitHub 提交设备报告',
-  );
-  String get chipDownloadDetectBtn => _pick(
-    en: 'Download Bellbird-Detect.apk',
-    es: 'Descargar Bellbird-Detect.apk',
-    zh: '下载 Bellbird-Detect.apk',
-  );
-  String get chipLinkCopiedSnack => _pick(
-    en: "Couldn't open browser — link copied",
-    es: 'No se pudo abrir el navegador; enlace copiado',
-    zh: '未能打开系统浏览器，已复制链接',
-  );
-  String chipManageUnsupportedNotice(String reason) => switch (reason) {
-    'v69_no_w4a16' => _pick(
-      en: 'This chipset lacks native W4A16 NPU instructions. Online model downloads are disabled.',
-      es: 'Este chip carece de NPU W4A16 nativa. Las descargas en línea están desactivadas.',
-      zh: '当前芯片缺少原生 W4A16 NPU 指令，已禁用在线下载模型包。',
-    ),
-    'mediatek_npu_closed' => _pick(
-      en: 'MediaTek NPU is not open to third-party apps yet. Online model downloads are disabled.',
-      es: 'La NPU de MediaTek aún no está abierta. Las descargas en línea están desactivadas.',
-      zh: '天玑芯片 NPU 暂未向第三方应用开放，已禁用在线下载模型包。',
-    ),
-    _ => _pick(
-      en: 'This chipset is not yet supported for NPU acceleration. Online downloads are disabled.',
-      es: 'Este chip aún no admite aceleración NPU. Las descargas en línea están desactivadas.',
-      zh: '当前芯片暂不支持 NPU 加速，已禁用在线下载模型包。',
-    ),
-  };
-  String get chipManageNeedsAdaptationNotice => _pick(
-    en: 'This chipset is awaiting verification. Online model downloads are disabled.',
-    es: 'Este chip está pendiente de verificación. Las descargas en línea están desactivadas.',
-    zh: '当前芯片尚未完成适配验证，已禁用在线下载模型包。',
-  );
-  String get chipManageViewDevicesLink => _pick(
-    en: 'Supported devices ›',
-    es: 'Dispositivos compatibles ›',
-    zh: '查看支持机型 ›',
-  );
-  String get chipManageCopyHardwareLink => _pick(
-    en: 'Copy hardware info ›',
-    es: 'Copiar info ›',
-    zh: '复制脱敏硬件信息 ›',
-  );
-  String get settingsModelsTitle => _pick(
-    en: 'Models',
-    es: 'Modelos',
-    zh: '选择模型',
-  );
-  String get settingsModelsSubtitle => _pick(
-    en: 'Switch, download, or import local models',
-    es: 'Cambia, descarga o importa modelos locales',
-    zh: '切换、下载或导入本地模型',
-  );
-  String get settingsBenchmarkTitle => _pick(
-    en: 'Benchmark',
-    es: 'Rendimiento',
-    zh: '不服跑个分',
-  );
-  String get settingsBenchmarkSubtitle => _pick(
-    en: 'Measure speed for the active model',
-    es: 'Mide la velocidad del modelo activo',
-    zh: '测测当前模型在本机的生成速度',
-  );
-  String get benchmarkTitle => _pick(
-    en: 'Benchmark',
-    es: 'Rendimiento',
-    zh: '不服跑个分',
-  );
-  String get benchmarkIdleHeading => _pick(
-    en: 'Measure this model on device',
-    es: 'Mide este modelo en tu móvil',
-    zh: '测试该模型在本机的速度',
-  );
-  String get benchmarkRtfDefinition => _pick(
-    en: 'RTF (Real-Time Factor): seconds to generate 1 second of speech. Lower is faster. Uses the 5-second self-check for the current model only.',
-    es: 'RTF (factor en tiempo real): segundos para generar 1 segundo de voz. Cuanto menor, más rápido. Usa la autocomprobación de 5 s solo para este modelo.',
-    zh: 'RTF（实时率）：生成 1 秒语音需要多少秒，越小越快。复用 5 秒标准自检，结果仅代表当前模型。',
-  );
-  String get benchmarkIdleMeta => _pick(
-    en: 'Takes about 5 seconds · Runs locally',
-    es: 'Tarda unos 5 segundos · Solo en local',
-    zh: '预计耗时约 5 秒 · 仅本机运行',
-  );
-  String get benchmarkStartBtn => _pick(
-    en: 'Start Benchmark',
-    es: 'Iniciar prueba',
-    zh: '开始测试',
-  );
-  String get benchmarkRunning => _pick(
-    en: 'Testing…',
-    es: 'Probando…',
-    zh: '正在测试…',
-  );
-  String get benchmarkRerunBtn => _pick(
-    en: 'Run Again',
-    es: 'Probar de nuevo',
-    zh: '再测一次',
-  );
-  String get benchmarkCopyBtn => _pick(
-    en: 'Copy Result',
-    es: 'Copiar resultado',
-    zh: '复制结果',
-  );
-  String get benchmarkCopiedSnack => _pick(
-    en: 'Benchmark summary copied',
-    es: 'Resumen copiado',
-    zh: '已复制跑分结果',
-  );
-  String get benchmarkTierSmooth => _pick(
-    en: 'Smooth',
-    es: 'Fluido',
-    zh: '流畅',
-  );
-  String get benchmarkTierMarginal => _pick(
-    en: 'Marginal',
-    es: 'Justo',
-    zh: '勉强',
-  );
-  String get benchmarkTierSlow => _pick(
-    en: 'Too slow',
-    es: 'Lento',
-    zh: '跟不上',
-  );
-  String get benchmarkTierSmoothDesc => _pick(
-    en: 'Faster than playback',
-    es: 'Más rápido que la lectura',
-    zh: '生成快于播放',
-  );
-  String get benchmarkTierMarginalDesc => _pick(
-    en: 'Close to real time',
-    es: 'Cerca del tiempo real',
-    zh: '接近实时速度',
-  );
-  String get benchmarkTierSlowDesc => _pick(
-    en: 'May stall during playback',
-    es: 'Puede entrecortarse',
-    zh: '可能出现卡顿',
-  );
-  String benchmarkResultExplain(String rtfText) => _pick(
-    en: 'Generates 1 second of speech in $rtfText seconds. Lower is faster.',
-    es: 'Genera 1 segundo de voz en $rtfText segundos. Menor es más rápido.',
-    zh: '生成 1 秒语音仅需 $rtfText 秒，越小越快。',
-  );
-  String get benchmarkTtfaLabel => _pick(
-    en: 'First Audio (TTFA)',
-    es: 'Primer audio (TTFA)',
-    zh: '首包延迟（TTFA）',
-  );
-  String get benchmarkBackendLabel => _pick(
-    en: 'Acceleration Backend',
-    es: 'Motor de aceleración',
-    zh: '加速后端',
-  );
-  String get benchmarkBackendNpu => _pick(
-    en: 'NPU Enabled',
-    es: 'NPU activa',
-    zh: 'NPU 已启用',
-  );
-  String get benchmarkBackendCpu => _pick(
-    en: 'CPU Only',
-    es: 'Solo CPU',
-    zh: '仅 CPU',
-  );
-  String get benchmarkBackendUnknown => _pick(
-    en: 'Unknown',
-    es: 'Desconocido',
-    zh: '未知',
-  );
-  String get benchmarkNoModelLabel => _pick(
-    en: 'Current model',
-    es: 'Modelo actual',
-    zh: '当前模型',
-  );
-  String get benchmarkNotTested => _pick(
-    en: 'Not tested',
-    es: 'Sin probar',
-    zh: '未跑分',
-  );
-  String get benchmarkTriggerAction => _pick(
-    en: 'Benchmark',
-    es: 'Probar',
-    zh: '跑分',
-  );
-  String get benchmarkSwitchToModelBtn => _pick(
-    en: 'Switch to this model to benchmark',
-    es: 'Cambiar a este modelo para probar',
-    zh: '切换此模型以跑分',
-  );
-  String get benchmarkSwitchPickerTitle => _pick(
-    en: 'Select model to benchmark',
-    es: 'Elegir modelo a probar',
-    zh: '选择要测试的模型',
-  );
-  String get benchmarkInactiveHint => _pick(
-    en: 'Currently running a different model. Switch to this model first to run a live benchmark.',
-    es: 'Actualmente se ejecuta otro modelo. Cambia primero a este modelo para probarlo.',
-    zh: '当前正在运行其他模型，需先切换到此模型才能实测。',
-  );
-  String get benchmarkBusyError => _pick(
-    en: 'A self-check or benchmark is already running.',
-    es: 'Ya hay una prueba en curso.',
-    zh: '正在执行自检或跑分，请稍候再试。',
-  );
-  String get benchmarkNotReadyError => _pick(
-    en: 'No ready model to benchmark.',
-    es: 'No hay ningún modelo listo para probar.',
-    zh: '当前没有可测试的就绪模型。',
-  );
-  String get benchmarkCancelledError => _pick(
-    en: 'Benchmark cancelled.',
-    es: 'Prueba cancelada.',
-    zh: '测试已取消。',
-  );
-  String get benchmarkFailedError => _pick(
-    en: 'Benchmark failed. Please try again.',
-    es: 'La prueba falló. Inténtalo de nuevo.',
-    zh: '测试失败，请重试。',
-  );
 
-  String get preparingVoice => _pick(
-    en: 'Preparing voice',
-    es: 'Preparando voz',
-    zh: '正在准备声音',
-  );
-  String get engineLoadingBadge => _pick(
-    en: 'Loading',
-    es: 'Cargando',
-    zh: '装载中',
-  );
-  String get engineStepVerify => _pick(
-    en: 'Verify',
-    es: 'Verificar',
-    zh: '校验模型',
-  );
-  String get engineStepLoad => _pick(
-    en: 'Load',
-    es: 'Cargar',
-    zh: '装载引擎',
-  );
-  String get engineStepReady => _pick(
-    en: 'Ready',
-    es: 'Listo',
-    zh: '就绪',
-  );
-  String get engineStatusDiscovering => _pick(
-    en: 'Scanning local models…',
-    es: 'Buscando modelos locales…',
-    zh: '正在扫描本地模型…',
-  );
+  String chipManageUnsupportedNotice(String reason) => switch (reason) {
+    'v69_no_w4a16' => _l10n.chipManageUnsupportedV69NoW4a16,
+    'mediatek_npu_closed' => _l10n.chipManageUnsupportedMediatekNpuClosed,
+    _ => _l10n.chipManageUnsupportedGeneric,
+  };
+
   String engineStatusVerifying(String modelName) => modelName.isEmpty
-      ? _pick(
-          en: 'Verifying model…',
-          es: 'Verificando modelo…',
-          zh: '正在校验模型…',
-        )
-      : _pick(
-          en: 'Verifying model… ($modelName)',
-          es: 'Verificando modelo… ($modelName)',
-          zh: '正在校验模型…（$modelName）',
-        );
+      ? _l10n.engineStatusVerifying
+      : _l10n.engineStatusVerifyingModel(modelName);
+
   String engineStatusLoadingEngine(String modelName) => modelName.isEmpty
-      ? _pick(
-          en: 'Loading model engine…',
-          es: 'Cargando motor del modelo…',
-          zh: '正在装载模型引擎…',
-        )
-      : _pick(
-          en: 'Loading model engine… ($modelName)',
-          es: 'Cargando motor del modelo… ($modelName)',
-          zh: '正在装载模型引擎…（$modelName）',
-        );
+      ? _l10n.engineStatusLoadingEngine
+      : _l10n.engineStatusLoadingEngineModel(modelName);
+
   String engineStatusCompilingNpu(String modelName) => modelName.isEmpty
-      ? _pick(
-          en: 'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)…',
-          es: 'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)…',
-          zh: '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…',
-        )
-      : _pick(
-          en: 'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)… ($modelName)',
-          es: 'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… ($modelName)',
-          zh: '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（$modelName）',
-        );
-  String get engineStatusReady => _pick(
-    en: 'Engine ready',
-    es: 'Motor listo',
-    zh: '引擎已就绪',
-  );
-  String get queuedPlaybackHint => _pick(
-    en: 'Will start playing once engine is ready…',
-    es: 'Se reproducirá en cuanto el motor esté listo…',
-    zh: '引擎就绪后将自动开始朗读…',
-  );
-  String get playbackFailed => _pick(
-    en: 'Playback failed',
-    es: 'Error de reproducción',
-    zh: '暂时无法播放',
-  );
-  String get diagnostics => _pick(
-    en: 'Diagnostics',
-    es: 'Diagnóstico',
-    zh: '诊断报告',
-  );
-  String get diagnosticsHint => _pick(
-    en: 'Review before sharing',
-    es: 'Revisa antes de compartir',
-    zh: '先预览，再决定是否分享',
-  );
-  String get localOnly => _pick(
-    en: 'Generated on this device',
-    es: 'Generado en este dispositivo',
-    zh: '仅在本机生成',
-  );
-  String get diagnosticsPrivacy => _pick(
-    en: 'Stats only. No text, audio, voice names or device IDs. No uploads.',
-    es: 'Solo estadísticas. Sin texto, audio, nombres de voz ni IDs del dispositivo. Sin envíos automáticos.',
-    zh: '仅含状态和统计，无正文、音频、音色名或设备标识。不会自动上传。',
-  );
-  String get diagnosticsClipboard => _pick(
-    en: 'Copy uses your clipboard. GitHub opens a blank issue. You choose what to paste.',
-    es: 'Copiar usa el portapapeles. GitHub abre un reporte vacío; tú eliges qué pegar.',
-    zh: '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。',
-  );
-  String get runSelfCheck => _pick(
-    en: 'Run 5s Self-Check',
-    es: 'Ejecutar autoprueba de 5 s',
-    zh: '运行 5 秒标准自检',
-  );
-  String get selfCheckRunning => _pick(
-    en: 'Running…',
-    es: 'Ejecutando…',
-    zh: '正在自检…',
-  );
+      ? _l10n.engineStatusCompilingNpu
+      : _l10n.engineStatusCompilingNpuModel(modelName);
+
   String selfCheckSummary(SelfCheckVerdict verdict) => switch (verdict) {
-    SelfCheckVerdict.healthy => _pick(
-      en: 'Self-check passed',
-      es: 'Autoprueba superada',
-      zh: '标准自检通过',
-    ),
-    SelfCheckVerdict.subgraphAnomaly => _pick(
-      en: 'Model computation anomaly',
-      es: 'Anomalía de cálculo del modelo',
-      zh: '模型计算异常',
-    ),
+    SelfCheckVerdict.healthy => _l10n.selfCheckSummaryHealthy,
+    SelfCheckVerdict.subgraphAnomaly => _l10n.selfCheckSummarySubgraphAnomaly,
     SelfCheckVerdict.anchorFailed ||
-    SelfCheckVerdict.anchorContaminated => _pick(
-      en: 'Voice anchor issue',
-      es: 'Problema con el ancla de voz',
-      zh: '音色锚点异常',
-    ),
-    SelfCheckVerdict.streamBoundaryArtifact => _pick(
-      en: 'Audio jump at a block boundary',
-      es: 'Salto de audio entre bloques',
-      zh: '检测到音频接缝突变',
-    ),
-    SelfCheckVerdict.pcmAnomaly => _pick(
-      en: 'Audio output anomaly',
-      es: 'Anomalía en la salida de audio',
-      zh: '输出音频异常',
-    ),
-    SelfCheckVerdict.slowOrFallback => _pick(
-      en: 'Slow synthesis or fallback',
-      es: 'Síntesis lenta o ruta de respaldo',
-      zh: '合成较慢或使用了回退路径',
-    ),
-    SelfCheckVerdict.engineNotReady => _pick(
-      en: 'Engine unavailable',
-      es: 'Motor no disponible',
-      zh: '引擎尚未就绪',
-    ),
+    SelfCheckVerdict.anchorContaminated => _l10n.selfCheckSummaryAnchorIssue,
+    SelfCheckVerdict.streamBoundaryArtifact =>
+      _l10n.selfCheckSummaryStreamBoundaryArtifact,
+    SelfCheckVerdict.pcmAnomaly => _l10n.selfCheckSummaryPcmAnomaly,
+    SelfCheckVerdict.slowOrFallback => _l10n.selfCheckSummarySlowOrFallback,
+    SelfCheckVerdict.engineNotReady => _l10n.selfCheckSummaryEngineNotReady,
     SelfCheckVerdict.synthesisFailed ||
     SelfCheckVerdict.incomplete => selfCheckFailed,
   };
-  String get selfCheckHint => _pick(
-    en: 'Fixed public text and built-in voice. Only the test clip can be saved.',
-    es: 'Texto público fijo y voz integrada. Solo se puede guardar el clip de prueba.',
-    zh: '固定公开文本和内置音色。可单独导出自检音频。',
-  );
-  String get selfCheckFailed => _pick(
-    en: 'Check incomplete. Try again later.',
-    es: 'Prueba incompleta. Inténtalo más tarde.',
-    zh: '自检未完成，请稍后重试',
-  );
-  String get exportSelfCheck => _pick(
-    en: 'Save test WAV',
-    es: 'Guardar WAV de prueba',
-    zh: '导出自检 WAV',
-  );
-  String get selfCheckSaved => _pick(
-    en: 'Test WAV saved',
-    es: 'WAV de prueba guardado',
-    zh: '已保存自检 WAV',
-  );
-  String get selfCheckSaveFailed => _pick(
-    en: 'Could not save test WAV',
-    es: 'No se pudo guardar el WAV de prueba',
-    zh: '无法保存自检 WAV',
-  );
-  String get copyReport => _pick(
-    en: 'Copy report',
-    es: 'Copiar informe',
-    zh: '复制报告',
-  );
-  String get openIssue => _pick(
-    en: 'Open GitHub Issues',
-    es: 'Abrir incidencias en GitHub',
-    zh: '打开 GitHub 议题页',
-  );
-  String get reportCopied => _pick(
-    en: 'Report copied',
-    es: 'Informe copiado',
-    zh: '报告已复制',
-  );
-  String get reportFailed => _pick(
-    en: 'Report unavailable',
-    es: 'Informe no disponible',
-    zh: '暂时无法生成报告',
-  );
-  String get copyFailed => _pick(
-    en: 'Could not copy the report',
-    es: 'No se pudo copiar el informe',
-    zh: '复制失败，请重试',
-  );
-  String get issueFailed => _pick(
-    en: 'Could not open GitHub',
-    es: 'No se pudo abrir GitHub',
-    zh: '无法打开 GitHub',
-  );
 
-  String get voicesUnavailable => _pick(
-    en: 'Could not load voices.',
-    es: 'No se pudieron cargar las voces.',
-    zh: '暂时无法加载音色',
-  );
+  String deleteRoleConfirmDetail(bool active) => active
+      ? _l10n.deleteRoleConfirmDetailActive
+      : _l10n.deleteRoleConfirmDetail;
 
-  String get retry => _pick(en: 'Retry', es: 'Reintentar', zh: '重试');
-  String get systemTtsEnabledShort => _pick(
-    en: 'Enabled',
-    es: 'Activado',
-    zh: '已设置',
-  );
-  String get systemTtsEnabledSemantics => _pick(
-    en: 'Bellbird is set as system TTS engine',
-    es: 'Bellbird es el motor TTS del sistema',
-    zh: '已将 Bellbird 设为手机朗读引擎',
-  );
-  String get setupPromptEnable => _pick(
-    en: 'Set as system TTS',
-    es: 'Usar como TTS del sistema',
-    zh: '设为手机朗读引擎',
-  );
-  String get setupPromptResume => _pick(
-    en: 'Finish TTS setup',
-    es: 'Completar ajuste de TTS',
-    zh: '继续设置朗读引擎',
-  );
-  String get setupPromptUnknown => _pick(
-    en: 'Not verified · Recheck',
-    es: 'Sin verificar · Comprobar',
-    zh: '未能确认 · 重新检测',
-  );
-  String get editAuditionTextTooltip => _pick(
-    en: 'Edit audition text',
-    es: 'Editar texto de prueba',
-    zh: '编辑试听文本',
-  );
-  String get cancelPreviewLabel => _pick(
-    en: 'Cancel preview',
-    es: 'Cancelar prueba',
-    zh: '取消试听',
-  );
-  String get pausePreviewLabel => _pick(
-    en: 'Pause preview',
-    es: 'Pausar prueba',
-    zh: '暂停试听',
-  );
-  String get startPreviewLabel => _pick(
-    en: 'Play preview',
-    es: 'Reproducir prueba',
-    zh: '开始试听',
-  );
-  String get prevRoleLabel => _pick(
-    en: 'Previous role',
-    es: 'Rol anterior',
-    zh: '上一个角色',
-  );
-  String get prevVoiceLabel => _pick(
-    en: 'Previous voice',
-    es: 'Voz anterior',
-    zh: '上一个音色',
-  );
-  String get nextRoleLabel => _pick(
-    en: 'Next role',
-    es: 'Siguiente rol',
-    zh: '下一个角色',
-  );
-  String get nextVoiceLabel => _pick(
-    en: 'Next voice',
-    es: 'Siguiente voz',
-    zh: '下一个音色',
-  );
-  String get switchRoleTooltip => _pick(
-    en: 'Switch role',
-    es: 'Cambiar rol',
-    zh: '切换角色',
-  );
-  String get switchVoiceTooltip => _pick(
-    en: 'Switch voice',
-    es: 'Cambiar voz',
-    zh: '切换音色',
-  );
+  List<String> get roleDesignExamples => [
+    _l10n.roleDesignExample1,
+    _l10n.roleDesignExample2,
+    _l10n.roleDesignExample3,
+    _l10n.roleDesignExample4,
+    _l10n.roleDesignExample5,
+    _l10n.roleDesignExample6,
+    _l10n.roleDesignExample7,
+    _l10n.roleDesignExample8,
+    _l10n.roleDesignExample9,
+  ];
 
-  String get switchVoiceFailedSnack => _pick(
-    en: "Couldn't switch voice. Please retry.",
-    es: 'No se pudo cambiar la voz. Reintenta.',
-    zh: '未能切换音色，请重试',
-  );
-  String get updateRoleFailedSnack => _pick(
-    en: "Couldn't update role. Please retry.",
-    es: 'No se pudo actualizar el rol. Reintenta.',
-    zh: '角色更新失败，请重试',
-  );
+  List<String> get roleCloneExamples => [
+    _l10n.roleCloneExample1,
+    _l10n.roleCloneExample2,
+    _l10n.roleCloneExample3,
+  ];
 
-  // --- Reading Settings Sheet ---
-  String get voiceSettingsTitle => _pick(
-    en: 'Voice Settings',
-    es: 'Ajustes de voz',
-    zh: '语音设置',
-  );
-  String get settingsEngineSectionTitle => _pick(
-    en: 'Engine & Compute',
-    es: 'Motor y cómputo',
-    zh: '引擎与算力',
-  );
-  String get settingsSystemReadingSectionTitle => _pick(
-    en: 'System Reading',
-    es: 'Lectura del sistema',
-    zh: '系统朗读托管',
-  );
-  String get settingsGeneralSectionTitle => _pick(
-    en: 'General & Support',
-    es: 'General y soporte',
-    zh: '通用与支持',
-  );
-  String get openAppInfoFallbackSnack => _pick(
-    en: "Couldn't open settings. Find Bellbird in system App Info.",
-    es: 'No se pudo abrir. Busca Bellbird en Información de la app.',
-    zh: '无法打开，请在系统设置中查找 Bellbird 的应用信息',
-  );
-  String get systemTtsEngineTitle => _pick(
-    en: 'System TTS Engine',
-    es: 'Motor TTS del sistema',
-    zh: '手机朗读引擎',
-  );
-  String get systemTtsSelectAction => _pick(
-    en: 'Select',
-    es: 'Elegir',
-    zh: '选择引擎',
-  );
-  String get systemTtsRecheckAction => _pick(
-    en: 'Recheck',
-    es: 'Comprobar',
-    zh: '重新检测',
-  );
-  String get systemTtsSubtitleEnabled => _pick(
-    en: 'Currently using Bellbird',
-    es: 'Usando Bellbird actualmente',
-    zh: '当前使用 Bellbird',
-  );
-  String get systemTtsSubtitleDisabled => _pick(
-    en: 'Select Bellbird to read in reader apps',
-    es: 'Elige Bellbird para escuchar en apps de lectura',
-    zh: '选择 Bellbird，在阅读应用中听书',
-  );
-  String get systemTtsSubtitleUnknown => _pick(
-    en: 'Unable to verify the active system TTS engine',
-    es: 'No se puede verificar el motor TTS activo',
-    zh: '暂时无法确认系统使用的朗读引擎',
-  );
-  String get viewSetupSteps => _pick(
-    en: 'View setup steps',
-    es: 'Ver pasos de configuración',
-    zh: '查看设置步骤',
-  );
-  String get lockScreenSectionTitle => _pick(
-    en: 'Playback stops when screen locks?',
-    es: '¿Se detiene al bloquear la pantalla?',
-    zh: '锁屏后朗读中断？',
-  );
-  String get batterySettingsTitle => _pick(
-    en: 'Battery settings',
-    es: 'Ajustes de batería',
-    zh: '电池设置',
-  );
-  String get batterySettingsSubtitle => _pick(
-    en: 'Unrestrict background battery usage',
-    es: 'Quita restricciones de batería en segundo plano',
-    zh: '检查 Bellbird 的后台耗电限制',
-  );
-  String get autoStartTitle => _pick(
-    en: 'Background autostart',
-    es: 'Inicio en segundo plano',
-    zh: '后台自启动',
-  );
-  String get autoStartSubtitle => _pick(
-    en: 'Allow reader apps to wake Bellbird',
-    es: 'Permite que las apps de lectura activen Bellbird',
-    zh: '允许阅读应用唤醒 Bellbird',
-  );
-  String get languageSectionTitle => _pick(
-    en: 'Language',
-    es: 'Idioma',
-    zh: '界面语言',
-  );
-  String get languageSystemLabel => _pick(
-    en: 'System',
-    es: 'Sistema',
-    zh: '跟随系统',
-  );
-
-  // --- Reading Setup Guide ---
-  String get guideTitleFailed => _pick(
-    en: "Couldn't open settings",
-    es: 'No se pudieron abrir los ajustes',
-    zh: '无法打开设置',
-  );
-  String get guideTitleManual => _pick(
-    en: 'Find TTS settings manually',
-    es: 'Buscar ajustes de TTS',
-    zh: '手动查找朗读设置',
-  );
-  String get guideTitleDefault => _pick(
-    en: 'Use Bellbird for system TTS',
-    es: 'Usar Bellbird como TTS',
-    zh: '让手机用 Bellbird 朗读',
-  );
-  String get guideSubtitleFailed => _pick(
-    en: 'Follow the steps below manually, or try again.',
-    es: 'Sigue estos pasos manualmente o inténtalo de nuevo.',
-    zh: '可以按以下步骤手动设置，或重新尝试。',
-  );
-  String get guideSubtitleManual => _pick(
-    en: "Couldn't open TTS settings directly. Search in Settings.",
-    es: 'No se pudo abrir TTS directamente. Búscalo en Ajustes.',
-    zh: '未能直达朗读设置，请在系统设置中搜索。',
-  );
-  String get guideSubtitleDefault => _pick(
-    en: 'Apps using system TTS will read with the selected voice.',
-    es: 'Las apps con TTS del sistema usarán la voz seleccionada.',
-    zh: '支持系统语音的应用可使用当前音色。',
-  );
-  String get guideStepSearchTitle => _pick(
-    en: 'Search "Text-to-speech"',
-    es: 'Busca «Texto a voz»',
-    zh: '搜索「文字转语音」',
-  );
-  String get guideStepSearchDesc => _pick(
-    en: 'Open system Settings and search for it',
-    es: 'Abre los Ajustes del teléfono y búscalo',
-    zh: '打开手机设置，在搜索框输入关键词',
-  );
-  String get guideStepPreferredTitle => _pick(
-    en: 'Tap "Preferred engine"',
-    es: 'Toca «Motor preferido»',
-    zh: '找到「首选引擎」',
-  );
-  String get guideStepPreferredDesc => _pick(
-    en: "In your phone's Text-to-speech settings",
-    es: 'En los ajustes de Texto a voz del teléfono',
-    zh: '在手机的「文字转语音」设置中查找',
-  );
-  String get guideStepSelectTitle => _pick(
-    en: 'Select Bellbird',
-    es: 'Selecciona Bellbird',
-    zh: '选择 Bellbird',
-  );
-  String get guideStepSelectDesc => _pick(
-    en: 'Confirm the prompt, then return here',
-    es: 'Confirma el aviso y vuelve aquí',
-    zh: '按系统提示确认，返回这里查看结果',
-  );
-  String get guideStepReaderTitle => _pick(
-    en: 'Return to your reader app',
-    es: 'Vuelve a tu app de lectura',
-    zh: '回到阅读应用',
-  );
-  String get guideStepReaderDesc => _pick(
-    en: 'Choose system TTS in its read-aloud settings',
-    es: 'Elige el TTS del sistema en lectura en voz alta',
-    zh: '在朗读设置中选择系统语音',
-  );
-  String get guideActionManual => _pick(
-    en: 'Open System Settings',
-    es: 'Abrir ajustes del sistema',
-    zh: '打开系统设置首页',
-  );
-  String get guideActionDefault => _pick(
-    en: 'Open TTS Settings',
-    es: 'Abrir ajustes de TTS',
-    zh: '前往系统设置',
-  );
-
-  // --- Excerpt Editor Sheet ---
-  String get excerptSheetTitle => _pick(
-    en: 'Audition Text',
-    es: 'Texto de prueba',
-    zh: '试听文本',
-  );
-  String get excerptInputHint => _pick(
-    en: 'Type or paste text',
-    es: 'Escribe o pega un texto',
-    zh: '输入或粘贴文字',
-  );
-  String get excerptPreviewAction => _pick(
-    en: 'Preview',
-    es: 'Escuchar',
-    zh: '试听',
-  );
-  String get curatedPassagesTitle => _pick(
-    en: 'Curated Passages',
-    es: 'Fragmentos seleccionados',
-    zh: '精选片段',
-  );
-
-  // --- Voice List Sheet ---
-  String get selectVoiceTitle => _pick(
-    en: 'Select Voice',
-    es: 'Elegir voz',
-    zh: '选择音色',
-  );
-  String get selectRoleTitle => _pick(
-    en: 'Select Role',
-    es: 'Elegir rol',
-    zh: '选择角色',
-  );
-  String get createRoleAction => _pick(en: 'New', es: 'Nuevo', zh: '新建');
-  String get myRolesSection => _pick(
-    en: 'My Roles',
-    es: 'Mis roles',
-    zh: '我的角色',
-  );
-  String get builtinStylesSection => _pick(
-    en: 'Built-in Styles',
-    es: 'Estilos integrados',
-    zh: '内置风格',
-  );
-  String manageRoleTooltip(String title) => _pick(
-    en: 'Manage $title',
-    es: 'Gestionar $title',
-    zh: '管理$title',
-  );
-  String get voiceRowPauseHint => _pick(en: 'Pause', es: 'Pausar', zh: '暂停');
-  String get voiceRowPlayHint => _pick(
-    en: 'Play',
-    es: 'Reproducir',
-    zh: '播放',
-  );
-  String get voiceRowSwitchAndPlayHint => _pick(
-    en: 'Select and play',
-    es: 'Elegir y reproducir',
-    zh: '切换并播放',
-  );
-
-  // --- Role Menu & Confirmation ---
-  String get roleLockedTimbre => _pick(
-    en: 'Locked custom timbre',
-    es: 'Timbre personalizado fijado',
-    zh: '已锁定专属音色',
-  );
-  String get roleLinkedReference => _pick(
-    en: 'Reference voice linked',
-    es: 'Voz de referencia vinculada',
-    zh: '已绑定参考声音',
-  );
-  String get roleOriginalVoice => _pick(
-    en: 'Original voice',
-    es: 'Voz original',
-    zh: '沿用原声',
-  );
-  String get roleActionEdit => _pick(
-    en: 'Edit role',
-    es: 'Editar rol',
-    zh: '编辑角色',
-  );
-  String get roleActionDuplicate => _pick(
-    en: 'Duplicate role',
-    es: 'Duplicar rol',
-    zh: '复制为新角色',
-  );
-  String get roleActionDelete => _pick(
-    en: 'Delete role',
-    es: 'Eliminar rol',
-    zh: '删除角色',
-  );
-  String deleteRoleConfirmTitle(String title) => _pick(
-    en: 'Delete "$title"?',
-    es: '¿Eliminar «$title»?',
-    zh: '删除「$title」？',
-  );
-  String deleteRoleConfirmDetail(bool active) => _pick(
-    en: active
-        ? 'Will switch back to "Natural". This cannot be undone.'
-        : 'This cannot be undone.',
-    es: active
-        ? 'Volverá a «Natural». Esta acción no se puede deshacer.'
-        : 'Esta acción no se puede deshacer.',
-    zh: active ? '将切回「标准自然」。删除后无法恢复。' : '删除后无法恢复。',
-  );
-  String get deleteAction => _pick(en: 'Delete', es: 'Eliminar', zh: '删除');
-  String get cancelAction => _pick(en: 'Cancel', es: 'Cancelar', zh: '取消');
-
-  // --- Role Editor ---
-  String get backTooltip => _pick(en: 'Back', es: 'Atrás', zh: '返回');
-  String get editRoleTitle => _pick(
-    en: 'Edit Role',
-    es: 'Editar rol',
-    zh: '编辑角色',
-  );
-  String get newRoleTitle => _pick(
-    en: 'New Role',
-    es: 'Nuevo rol',
-    zh: '新建角色',
-  );
-  String get savingSemantics => _pick(
-    en: 'Saving',
-    es: 'Guardando',
-    zh: '保存中',
-  );
-  String get saveAction => _pick(en: 'Save', es: 'Guardar', zh: '保存');
-  String get roleNameHint => _pick(en: 'Name', es: 'Nombre', zh: '名称');
-  String get rolePromptDesignHint => _pick(
-    en: 'Describe voice, mood, or pace',
-    es: 'Describe voz, tono o ritmo',
-    zh: '描述声音、情绪或语速',
-  );
-  String get rolePromptCloneHint => _pick(
-    en: 'Add tone or pace (optional)',
-    es: 'Añade tono o ritmo (opcional)',
-    zh: '补充语气或语速（可选）',
-  );
-  String get roleGuideDesignFormula => _pick(
-    en: 'Voice · mood · pace',
-    es: 'Voz · tono · ritmo',
-    zh: '音色 · 情绪 · 语速',
-  );
-  String get roleGuideCloneFormula => _pick(
-    en: 'Voice locked · tap to adjust tone',
-    es: 'Voz fijada · toca para ajustar el tono',
-    zh: '原声已锁定 · 轻点微调腔调',
-  );
-  List<String> get roleDesignExamples => switch (languageCode) {
-    'zh' => const [
-      '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
-      '沉稳中年男声，低沉磁性，语速舒缓',
-      '青年女声，清亮自然，语速偏快利落',
-      '温润青年男声，吐字柔和，停顿自然',
-      '低沉女声，语速缓慢，带一点悬疑感',
-      '年长男声，略带沙哑，像在讲旧故事',
-      '明亮男声，节奏轻快，略带笑意',
-      '中年女声，温暖沉静，像深夜电台主持人',
-      '清冷女声，吐字干净，情绪克制',
-    ],
-    'es' => const [
-      'Mujer joven, alegre y clara',
-      'Hombre maduro, grave y sereno',
-      'Mujer nítida, ágil y clara',
-      'Hombre joven, suave y pausado',
-      'Mujer grave, lenta y misteriosa',
-      'Narrador mayor, algo ronco',
-      'Hombre alegre, tono juguetón',
-      'Locutora cálida de radio nocturna',
-      'Mujer serena, dicción precisa',
-    ],
-    _ => const [
-      'Young female, bright, playful',
-      'Mature male, deep, calm pace',
-      'Crisp female, brisk, clear',
-      'Young man, soft with gentle pauses',
-      'Deep female voice, slow and mysterious',
-      'Older storyteller, slightly raspy',
-      'Bright male voice, playful rhythm',
-      'Warm female late-night radio host',
-      'Cool female voice, measured diction',
-    ],
-  };
-  List<String> get roleCloneExamples => switch (languageCode) {
-    'zh' => const ['语速很快，紧凑利落', '语速偏快，语调轻快上扬', '温柔舒缓，娓娓道来'],
-    'es' => const [
-      'Ritmo rápido, firme y nítido',
-      'Algo ágil, tono luminoso',
-      'Cálida, suave y pausada',
-    ],
-    _ => const [
-      'Fast pace, crisp and tight',
-      'Slightly brisk, bright tone',
-      'Warm, gentle, unhurried',
-    ],
-  };
-  String get roleValidationInvalidPrompt => _pick(
-    en: 'Describe the speaking style in words',
-    es: 'Describe el estilo de habla con palabras',
-    zh: '请用文字描述说话风格',
-  );
-  String get roleValidationNameTooLong => _pick(
-    en: 'Name can be at most ${RoleLimits.maxNameChars} characters',
-    es: 'El nombre admite hasta ${RoleLimits.maxNameChars} caracteres',
-    zh: '名称最多 ${RoleLimits.maxNameChars} 个字',
-  );
-  String get roleValidationPromptTooLong => _pick(
-    en: 'Style prompt can be at most ${RoleLimits.maxPromptChars} characters',
-    es: 'El estilo admite hasta ${RoleLimits.maxPromptChars} caracteres',
-    zh: '说话风格最多 ${RoleLimits.maxPromptChars} 个字',
-  );
-  String get roleValidationDuplicateName => _pick(
-    en: 'This name is already in use',
-    es: 'Este nombre ya está en uso',
-    zh: '这个名称已被使用',
-  );
-  String get roleValidationMaxRoles => _pick(
-    en: 'Limit of ${RoleLimits.maxCustomRoles} roles reached. Delete one first.',
-    es: 'Límite de ${RoleLimits.maxCustomRoles} roles alcanzado. Elimina uno primero.',
-    zh: '已保存 ${RoleLimits.maxCustomRoles} 个角色，请先删除不再使用的角色',
-  );
-  String get discardChangesTitle => _pick(
-    en: 'Discard changes?',
-    es: '¿Descartar cambios?',
-    zh: '放弃修改？',
-  );
-  String get discardChangesDetail => _pick(
-    en: 'Unsaved changes will be lost.',
-    es: 'Se perderán los cambios sin guardar.',
-    zh: '未保存的内容会丢失。',
-  );
-  String get discardAction => _pick(en: 'Discard', es: 'Descartar', zh: '放弃');
-  String get saveRoleFailedError => _pick(
-    en: "Couldn't save. Your edits are kept — please retry.",
-    es: 'No se pudo guardar. Tus cambios siguen aquí; reintenta.',
-    zh: '没有保存成功，内容已保留，请重试',
-  );
-  String get editLineTitle => _pick(
-    en: 'Edit Line',
-    es: 'Cambiar frase',
-    zh: '换一句',
-  );
-  String get editLineHint => _pick(
-    en: 'Enter a line to preview',
-    es: 'Escribe una frase de prueba',
-    zh: '输入朗读句子',
-  );
-  String get doneAction => _pick(en: 'Done', es: 'Listo', zh: '完成');
-  String get referenceAudioTitle => _pick(
-    en: 'Reference Audio',
-    es: 'Audio de referencia',
-    zh: '参考声音',
-  );
-  String get retrimAction => _pick(
-    en: 'Trim again',
-    es: 'Recortar de nuevo',
-    zh: '重新截取',
-  );
-  String get replaceFileAction => _pick(
-    en: 'Choose another file',
-    es: 'Elegir otro archivo',
-    zh: '更换文件',
-  );
-  String get importAnchorAction => _pick(
-    en: 'Import WAV anchor',
-    es: 'Importar WAV',
-    zh: '导入标准音源',
-  );
-  String get importAnchorFailedError => _pick(
-    en: 'Invalid WAV anchor (requires mono 16-bit WAV ≤10 s).',
-    es: 'Archivo WAV no válido (WAV mono 16 bits ≤10 s).',
-    zh: '无法导入：仅支持单声道 16-bit、≤10 秒的标准 WAV 音源。',
-  );
-  String get roleActionExportAnchor => _pick(
-    en: 'Export WAV anchor',
-    es: 'Exportar WAV',
-    zh: '导出标准音源 (.wav)',
-  );
-  String get exportAnchorSuccessSnack => _pick(
-    en: 'WAV voice anchor exported.',
-    es: 'Ancla WAV exportada.',
-    zh: '标准音源 (.wav) 已导出。',
-  );
-  String get exportAnchorFailedSnack => _pick(
-    en: 'Failed to export WAV anchor.',
-    es: 'No se pudo exportar el WAV.',
-    zh: '导出标准音源失败，请稍后重试。',
-  );
-  String get recordVoiceAction => _pick(
-    en: 'Record voice',
-    es: 'Grabar voz',
-    zh: '录制声音',
-  );
-  String get rerecordVoiceAction => _pick(
-    en: 'Record again',
-    es: 'Grabar de nuevo',
-    zh: '重新录制',
-  );
-  String get recordingInProgressLabel => _pick(
-    en: 'Recording',
-    es: 'Grabando',
-    zh: '正在录音',
-  );
-  String get recordingHintLine => _pick(
-    en: 'Read for 3–10 s: “The evening breeze feels calm and clear.”',
-    es: 'Lee 3–10 s: «La brisa de la tarde es suave y serena.»',
-    zh: '自然读 3–10 秒：「今天风很轻，适合慢慢读完一本书。」',
-  );
-  String get recordingConsentNote => _pick(
-    en: 'Offline · Own or authorized voice only',
-    es: 'Sin conexión · Solo tu voz o con permiso',
-    zh: '本地离线 · 仅限本人或已授权声音',
-  );
-  String get recordingMinDurationHint => _pick(
-    en: 'Keep speaking…',
-    es: 'Sigue hablando…',
-    zh: '再说一会儿…',
-  );
-  String get recordingFinishAndCloneAction => _pick(
-    en: 'Done & clone',
-    es: 'Listo y clonar',
-    zh: '完成并克隆',
-  );
-  String get recordingCloningLabel => _pick(
-    en: 'Cloning your voice…',
-    es: 'Clonando tu voz…',
-    zh: '正在提取音色…',
-  );
-  String get recordingDefaultClipName => _pick(
-    en: 'Local recording',
-    es: 'Grabación local',
-    zh: '本地录音',
-  );
-  String get recordingPermissionDeniedError => _pick(
-    en: 'Microphone permission is required to record your voice.',
-    es: 'Se necesita permiso de micrófono para grabar tu voz.',
-    zh: '需要麦克风权限才能录制声音',
-  );
-  String get openSettingsAction => _pick(
-    en: 'Open Settings',
-    es: 'Abrir ajustes',
-    zh: '前往设置',
-  );
-  String get recordingNoSpeechError => _pick(
-    en: 'Recording is too short or quiet. Move closer and try again.',
-    es: 'La grabación es muy corta o baja. Acércate e inténtalo de nuevo.',
-    zh: '声音太短或太轻，请靠近麦克风重试',
-  );
-  String get recordingFailedError => _pick(
-    en: 'Could not record audio. Check microphone access and try again.',
-    es: 'No se pudo grabar. Comprueba el micrófono e inténtalo de nuevo.',
-    zh: '录音失败，请检查麦克风后重试',
-  );
-  String get importLoadingLabel => _pick(
-    en: 'Loading…',
-    es: 'Cargando…',
-    zh: '正在读取…',
-  );
-  String get importAudioVideoLabel => _pick(
-    en: 'Import video or audio',
-    es: 'Importar video o audio',
-    zh: '导入视频或音频',
-  );
-  String get replaceReferenceLabel => _pick(
-    en: 'Replace reference audio',
-    es: 'Cambiar audio de referencia',
-    zh: '更换参考声音',
-  );
-  String get savedVoiceLabel => _pick(
-    en: 'Saved voice',
-    es: 'Voz guardada',
-    zh: '已保存的声音',
-  );
-  String clipDurationLabel(String seconds) => _pick(
-    en: '  ${seconds}s',
-    es: '  $seconds s',
-    zh: '  $seconds 秒',
-  );
-  String get removeReferenceTooltip => _pick(
-    en: 'Remove reference audio',
-    es: 'Quitar audio de referencia',
-    zh: '移除参考声音',
-  );
-  String get removeReferenceTitle => _pick(
-    en: 'Remove reference audio?',
-    es: '¿Quitar audio de referencia?',
-    zh: '移除参考声音？',
-  );
-  String get removeReferenceDetail => _pick(
-    en: 'Keep name & style and switch to the built-in voice.',
-    es: 'Conserva el nombre y estilo con la voz integrada.',
-    zh: '保留名称和描述，改用内置音色。',
-  );
-  String get removeAction => _pick(en: 'Remove', es: 'Quitar', zh: '移除');
-  String get importNoSpeechError => _pick(
-    en: 'Choose a longer, clearer speech clip',
-    es: 'Elige un clip de voz más largo y claro',
-    zh: '请选一段更长、更清晰的人声',
-  );
-  String get importReadFailedError => _pick(
-    en: "Couldn't read audio. Pick an audio or video file with speech.",
-    es: 'No se pudo leer el audio. Elige un audio o video con voz.',
-    zh: '无法读取声音，请选择带声音的视频或音频',
-  );
-  String get rolePreviewFailedHint => _pick(
-    en: 'Playback failed — tap waveform to retry',
-    es: 'Error al reproducir: toca la onda para reintentar',
-    zh: '暂时无法播放，轻点波形重试',
-  );
-
-  // --- Voice Ribbon ---
-  String get cancelGenerationLabel => _pick(
-    en: 'Cancel generation',
-    es: 'Cancelar generación',
-    zh: '取消生成',
-  );
-  String get pausePlaybackLabel => _pick(
-    en: 'Pause playback',
-    es: 'Pausar reproducción',
-    zh: '暂停播放',
-  );
-  String get playThisLineLabel => _pick(
-    en: 'Play this line',
-    es: 'Reproducir esta frase',
-    zh: '播放这句话',
-  );
-
-  // --- Role Trim ---
-  String get cloningVoiceTitle => _pick(
-    en: 'Cloning Voice',
-    es: 'Clonando voz',
-    zh: '克隆声音',
-  );
-  String get trimVoiceTitle => _pick(
-    en: 'Trim Voice',
-    es: 'Recortar voz',
-    zh: '截取人声',
-  );
-  String get cancelProcessingAction => _pick(
-    en: 'Cancel',
-    es: 'Cancelar',
-    zh: '取消处理',
-  );
-  String get trimHeading => _pick(
-    en: 'Select a clear speech clip',
-    es: 'Elige un fragmento claro de voz',
-    zh: '选一段清晰的独白',
-  );
-  String get trimSubheading => _pick(
-    en: 'Select one clear speaker. Up to 4.8 s of the clip is used as reference.',
-    es: 'Elige una sola voz clara. Se usan hasta 4,8 s del clip como referencia.',
-    zh: '拖动两端，选取清晰的单人独白。最多取其中 4.8 秒作为参考。',
-  );
-  String get trimStartLabel => _pick(en: 'Start', es: 'Inicio', zh: '起点');
-  String get trimEndLabel => _pick(en: 'End', es: 'Fin', zh: '终点');
-  String get trimEarlierTooltip => _pick(
-    en: 'Earlier 0.1s',
-    es: '0,1 s antes',
-    zh: '提前 0.1 秒',
-  );
-  String get trimLaterTooltip => _pick(
-    en: 'Later 0.1s',
-    es: '0,1 s después',
-    zh: '延后 0.1 秒',
-  );
-  String get trimPrevSegmentTooltip => _pick(
-    en: 'Previous segment',
-    es: 'Tramo anterior',
-    zh: '上一段',
-  );
-  String get trimNextSegmentTooltip => _pick(
-    en: 'Next segment',
-    es: 'Tramo siguiente',
-    zh: '下一段',
-  );
-  String trimSelectedDuration(String seconds) => _pick(
-    en: 'Selected ${seconds}s',
-    es: 'Seleccionado: $seconds s',
-    zh: '已选 $seconds 秒',
-  );
-  String get stopOriginalTooltip => _pick(
-    en: 'Stop original',
-    es: 'Detener original',
-    zh: '停止原声',
-  );
-  String get playOriginalTooltip => _pick(
-    en: 'Play original',
-    es: 'Reproducir original',
-    zh: '播放原声',
-  );
-  String get voiceConsentLabel => _pick(
-    en: 'This is my voice, or I have permission to use it',
-    es: 'Es mi voz o tengo permiso para usarla',
-    zh: '这是我的声音，或已获本人授权',
-  );
-  String get useThisClipAction => _pick(
-    en: 'Use this clip',
-    es: 'Usar este fragmento',
-    zh: '使用这段声音',
-  );
-  String get trimPlayError => _pick(
-    en: 'Playback failed. Please select another clip.',
-    es: 'Error de reproducción. Selecciona otro fragmento.',
-    zh: '原声播放失败，请重新选择片段',
-  );
-  String get trimSeekError => _pick(
-    en: "Couldn't load this segment. Try another position.",
-    es: 'No se pudo cargar este tramo. Prueba otra posición.',
-    zh: '无法读取这一段，请换一个位置',
-  );
-  String get trimEnrollError => _pick(
-    en: "Couldn't extract voice. Try a clearer solo speech clip.",
-    es: 'No se pudo extraer la voz. Prueba un clip más claro.',
-    zh: '未能提取声音，请换一段清晰的独白',
-  );
-
-  // --- Platform Bridge Fallbacks ---
-  String engineStatusCheckFailed(Object error) => _pick(
-    en: 'Engine status check failed: $error',
-    es: 'Error al comprobar el motor: $error',
-    zh: '引擎状态检查失败：$error',
-  );
-
-  // --- Infinity FM Radio & Favorites ---
   String radioPresetName(String id) => switch (id) {
-    'lofi_piano' => _pick(
-      en: 'Late-Night Piano · Lo-Fi',
-      es: 'Piano nocturno · Lo-Fi',
-      zh: '深夜钢琴 · Lo-Fi',
-    ),
-    'rainy_jazz' => _pick(
-      en: 'Rainy Night Jazz · Jazz',
-      es: 'Jazz de lluvia · Jazz',
-      zh: '雨夜爵士 · Jazz',
-    ),
-    'morning_folk' => _pick(
-      en: 'Morning Guitar · Folk',
-      es: 'Guitarra matinal · Folk',
-      zh: '晨光木吉他 · Folk',
-    ),
-    'focus_ambient' => _pick(
-      en: 'Deep Focus · Ambient',
-      es: 'Enfoque sereno · Ambient',
-      zh: '专注白噪 · Ambient',
-    ),
-    'city_pop' => _pick(
-      en: 'Sunset Synth · City Pop',
-      es: 'Sinte al ocaso · City Pop',
-      zh: '日落合成器 · City Pop',
-    ),
-    'tea_chamber' => _pick(
-      en: 'Tea Room Strings · Chamber',
-      es: 'Cuerdas de té · Chamber',
-      zh: '茶室弦乐 · Chamber',
-    ),
-    'indie_vocal' => _pick(
-      en: 'Twilight Hum · Vocal',
-      es: 'Murmullo indie · Vocal',
-      zh: '轻吟民谣 · Vocal',
-    ),
-    _ => _pick(
-      en: 'Infinity FM',
-      es: 'Infinity FM',
-      zh: 'Infinity FM',
-    ),
+    'lofi_piano' => _l10n.radioPresetLofiPiano,
+    'rainy_jazz' => _l10n.radioPresetRainyJazz,
+    'morning_folk' => _l10n.radioPresetMorningFolk,
+    'focus_ambient' => _l10n.radioPresetFocusAmbient,
+    'city_pop' => _l10n.radioPresetCityPop,
+    'tea_chamber' => _l10n.radioPresetTeaChamber,
+    'indie_vocal' => _l10n.radioPresetIndieVocal,
+    _ => _l10n.radioPresetDefault,
   };
 
-  String get radioChooseChannelHint => _pick(
-    en: 'Choose radio channel or favorites',
-    es: 'Elegir emisora o favoritos',
-    zh: '选择电台频道或收藏',
-  );
-  String get radioStageArrange => _pick(
-    en: 'Arrange',
-    es: 'Componer',
-    zh: '编曲',
-  );
-  String get radioStageRender => _pick(
-    en: 'Render',
-    es: 'Renderizar',
-    zh: '渲染',
-  );
-  String get radioStageDecode => _pick(
-    en: 'Decode',
-    es: 'Decodificar',
-    zh: '解码',
-  );
-  String get radioStatusIdle => _pick(
-    en: 'Tap play to start endless radio',
-    es: 'Pulsa reproducir para iniciar la radio infinita',
-    zh: '轻触播放 · 开启无尽电台',
-  );
-  String get radioStatusPaused => _pick(
-    en: 'Paused · tap to resume',
-    es: 'En pausa · pulsa para continuar',
-    zh: '已暂停 · 点击继续',
-  );
-  String radioStatusPlayingBuffered(int bufferedSecs) => _pick(
-    en: '∞ Endless mode · Buffered +${bufferedSecs}s',
-    es: '∞ Modo infinito · Búfer +${bufferedSecs}s',
-    zh: '∞ 无极续写中 · 已预缓冲 +${bufferedSecs}s',
-  );
-  String get radioStatusPlayingPreparing => _pick(
-    en: '∞ Endless mode · Preparing next…',
-    es: '∞ Modo infinito · Preparando siguiente…',
-    zh: '∞ 无极续写中 · 正在准备下一段…',
-  );
-  String get radioStatusPlayingFavorite => _pick(
-    en: 'Playing saved WAV clip',
-    es: 'Reproduciendo clip WAV guardado',
-    zh: '正在播放本地收藏片段',
-  );
-  String get radioStatusSavedClip => _pick(
-    en: 'Saved latest 30s to local WAV',
-    es: 'Últimos 30 s guardados en WAV local',
-    zh: '已收藏当下 30s 至本地 WAV',
-  );
-  String get radioStatusSaveFailed => _pick(
-    en: 'No audio buffered to save yet',
-    es: 'Aún no hay audio para guardar',
-    zh: '暂无可收藏的音频缓冲',
-  );
-  String get radioStatusError => _pick(
-    en: 'Generation paused · tap play to retry',
-    es: 'Generación pausada · pulsa para reintentar',
-    zh: '生成异常 · 点击播放重试',
-  );
-  String get radioTuneTooltip => _pick(
-    en: 'Tune frequency',
-    es: 'Afinar frecuencia',
-    zh: '调频',
-  );
-  String get radioSkipTooltip => _pick(
-    en: 'Next segment',
-    es: 'Siguiente tramo',
-    zh: '换一段',
-  );
-  String get radioPlayTooltip => _pick(
-    en: 'Play radio',
-    es: 'Reproducir radio',
-    zh: '播放电台',
-  );
-  String get radioPauseTooltip => _pick(
-    en: 'Pause radio',
-    es: 'Pausar radio',
-    zh: '暂停电台',
-  );
-  String get radioStopGeneratingTooltip => _pick(
-    en: 'Cancel generation',
-    es: 'Cancelar generación',
-    zh: '取消生成',
-  );
-  String get radioFavoriteTooltip => _pick(
-    en: 'Save last 30s as WAV',
-    es: 'Guardar últimos 30 s en WAV',
-    zh: '收藏当下 30s',
-  );
-  String get radioLibraryTooltip => _pick(
-    en: 'Stations & favorites',
-    es: 'Emisoras y favoritos',
-    zh: '收藏与电台',
-  );
-  String get radioTuneSheetTitle => _pick(
-    en: 'Tune Frequency',
-    es: 'Afinar frecuencia',
-    zh: '调频设置',
-  );
-  String get radioTunePresetsLabel => _pick(
-    en: 'Quick channels',
-    es: 'Canales rápidos',
-    zh: '精选频道',
-  );
-  String get radioTunePromptLabel => _pick(
-    en: 'Style prompt (optional)',
-    es: 'Estilo (opcional)',
-    zh: '风格描述词（选填）',
-  );
-  String get radioTunePromptHint => _pick(
-    en: 'Leave blank to use channel curation',
-    es: 'Déjalo vacío para usar el estilo del canal',
-    zh: '留空沿用当前频道精选提示词',
-  );
-  String get radioTuneBpmLabel => _pick(
-    en: 'Tempo (BPM)',
-    es: 'Tempo (BPM)',
-    zh: '速度（BPM）',
-  );
-  String get radioTuneBpmAuto => _pick(
-    en: 'Auto',
-    es: 'Auto',
-    zh: '自动',
-  );
-  String get radioTuneLyricsLabel => _pick(
-    en: 'Lyrics (optional)',
-    es: 'Letra (opcional)',
-    zh: '歌词（选填，留空为纯器乐）',
-  );
-  String get radioTuneLyricsHint => _pick(
-    en: 'Leave blank for pure instrumental',
-    es: 'Déjalo vacío para música instrumental',
-    zh: '留空将自动生成纯器乐',
-  );
-  String get radioTuneApplyBtn => _pick(
-    en: 'Apply & Arrange',
-    es: 'Aplicar y componer',
-    zh: '应用并编曲',
-  );
-  String get radioTuneRollingLabel => _pick(
-    en: 'Endless single track',
-    es: 'Continuación continua',
-    zh: '无限单曲续写',
-  );
-  String get radioTuneRollingHint => _pick(
-    en: 'Carry trailing musical motif into the next segment',
-    es: 'Enlaza el motivo final al siguiente tramo',
-    zh: '衔接上一段尾音潜变量，延续同一旋律',
-  );
-  String get radioTuneRenderModeLabel => _pick(
-    en: 'Render mode',
-    es: 'Modo de render',
-    zh: '渲染模式',
-  );
-  String get radioTuneRenderExtremeLabel => _pick(
-    en: 'Max',
-    es: 'Máx',
-    zh: '极限',
-  );
-  String get radioTuneRenderTurboLabel => _pick(
-    en: 'Turbo 9-NFE',
-    es: 'Turbo 9-NFE',
-    zh: '极速 9 步',
-  );
-  String get radioTuneRenderStudioLabel => _pick(
-    en: 'Studio 16-NFE',
-    es: 'Estudio 16-NFE',
-    zh: '无损 16 步',
-  );
-  String get radioTuneRenderModeHint => _pick(
-    en: 'Max: fastest · Turbo: balanced · Studio: 16-step',
-    es: 'Máx: rápido · Turbo: equilibrio · Estudio: 16',
-    zh: '极限最快 · 极速均衡 · 无损完整 16 步 DiT',
-  );
-  String get radioTuneFastStartLabel => _pick(
-    en: 'Fast start (5s)',
-    es: 'Inicio rápido (5 s)',
-    zh: '首段快开（5s）',
-  );
-  String get radioTuneFastStartHint => _pick(
-    en: 'Play first 5s quickly, then 30s segments',
-    es: 'Inicia en 5 s y sigue con tramos de 30 s',
-    zh: '首段先播 5 秒抢先出声，后续自动接 30 秒',
-  );
-  String radioStatusRollingBuffered(int bufferedSecs) => _pick(
-    en: '∞ Rolling track · Buffered +${bufferedSecs}s',
-    es: '∞ Pista continua · Búfer +${bufferedSecs}s',
-    zh: '∞ 单曲续写中 · 已预缓冲 +${bufferedSecs}s',
-  );
-  String get radioStatusRollingPreparing => _pick(
-    en: '∞ Rolling track · Continuing motif…',
-    es: '∞ Pista continua · Continuando…',
-    zh: '∞ 单曲续写中 · 正在续写下一段…',
-  );
-  String get radioThermalSevereHint => _pick(
-    en: 'Device warm · pacing next segment gently',
-    es: 'Dispositivo tibio · preparando con calma',
-    zh: '机身偏热 · 已放缓下一段预缓冲',
-  );
-  String get radioThermalCriticalHint => _pick(
-    en: 'Device hot · prebuffer paused to cool down',
-    es: 'Dispositivo caliente · búfer pausado para enfriar',
-    zh: '机身过热 · 已暂停自动预缓冲以散热',
-  );
-  String get radioLibrarySheetTitle => _pick(
-    en: 'Stations & Favorites',
-    es: 'Emisoras y favoritos',
-    zh: '电台与收藏',
-  );
-  String get radioTabChannels => _pick(
-    en: 'Radio Channels',
-    es: 'Emisoras',
-    zh: '电台频道',
-  );
-  String get radioTabFavorites => _pick(
-    en: 'Saved WAVs',
-    es: 'WAV guardados',
-    zh: '本地收藏 WAV',
-  );
-  String get radioFavoritesEmptyTitle => _pick(
-    en: 'No saved clips yet',
-    es: 'Aún no hay clips guardados',
-    zh: '还没有收藏的片段',
-  );
-  String get radioFavoritesEmptyHint => _pick(
-    en: 'Tap the heart while listening to save the last 30s as local WAV.',
-    es: 'Pulsa el corazón al escuchar para guardar los últimos 30 s en WAV.',
-    zh: '听歌时轻触爱心按钮，即可把当下 30 秒存为本地 WAV。',
-  );
-  String get radioDeleteFavoriteTooltip => _pick(
-    en: 'Delete saved clip',
-    es: 'Eliminar clip guardado',
-    zh: '删除收藏片段',
-  );
-  String get radioFavoritePlayFailed => _pick(
-    en: 'Could not play saved clip',
-    es: 'No se pudo reproducir el clip',
-    zh: '无法播放该收藏片段',
-  );
-  String get radioActiveTag => _pick(
-    en: 'Active',
-    es: 'Activo',
-    zh: '当前',
-  );
   String radioClipMeta({required String duration, int? bpm, required int seed}) {
     final bpmPart = bpm != null ? '$bpm BPM · ' : '';
     return '$duration · ${bpmPart}Seed $seed';
   }
-  String radioTotalSegments(int count) => _pick(
-    en: 'Segment $count',
-    es: 'Tramo $count',
-    zh: '第 $count 段',
-  );
 
-  // --- Music RTF Benchmark Copy ---
-  String get benchmarkMusicIdleHeading => _pick(
-    en: 'Measure music flow on device',
-    es: 'Mide la música en tu móvil',
-    zh: '测试端侧音乐续写速度',
-  );
-  String get benchmarkMusicRtfDefinition => _pick(
-    en: 'Music RTF: seconds to generate 1 second of 48 kHz stereo audio. With 30% double-buffering, ≤ 0.70 enables seamless endless radio playback on this device.',
-    es: 'RTF musical: segundos para generar 1 s de audio estéreo a 48 kHz. Con doble búfer al 30%, ≤ 0.70 permite radio infinita sin cortes.',
-    zh: '音乐 RTF（实时率）：生成 1 秒 48 kHz 立体声音频耗时。配合 30% 双缓冲策略，≤ 0.70 即可在本机无极无缝续写。',
-  );
-  String get benchmarkMusicIdleMeta => _pick(
-    en: 'Runs a public 10s instrumental preset · Offline',
-    es: 'Usa una muestra instrumental de 10 s · Sin conexión',
-    zh: '采用公开 10 秒纯器乐测试预设 · 仅本机运行',
-  );
-  String get benchmarkMusicTierSmoothDesc => _pick(
-    en: 'Seamless endless radio',
-    es: 'Radio infinita sin cortes',
-    zh: '端侧无极无缝续写',
-  );
-  String get benchmarkMusicTierMarginalDesc => _pick(
-    en: 'Real-time capable',
-    es: 'Generación en tiempo real',
-    zh: '实时可生成',
-  );
-  String get benchmarkMusicTierSlowDesc => _pick(
-    en: 'Offline generation',
-    es: 'Generación sin conexión',
-    zh: '离线生成',
-  );
-  String benchmarkMusicResultExplain(String rtfText, double rtf) => _pick(
-    en: rtf <= 0.70
-        ? 'Generates 1 second of stereo music in $rtfText seconds. Ready for seamless endless radio with 30% prebuffering.'
-        : rtf <= 1.0
-        ? 'Generates 1 second of stereo music in $rtfText seconds. Real-time capable; brief waits may occur between segments.'
-        : 'Generates 1 second of stereo music in $rtfText seconds. Best suited for offline generation with prebuffer pauses.',
-    es: rtf <= 0.70
-        ? 'Genera 1 s de música estéreo en $rtfText s. Listo para radio infinita sin cortes con doble búfer al 30%.'
-        : rtf <= 1.0
-        ? 'Genera 1 s de música estéreo en $rtfText s. Generación en tiempo real; pueden haber breves pausas.'
-        : 'Genera 1 s de música estéreo en $rtfText s. Orientado a generación sin conexión con pausas de búfer.',
-    zh: rtf <= 0.70
-        ? '生成 1 秒立体声音乐仅需 $rtfText 秒，配合 30% 双缓冲可在本机无极无缝续写。'
-        : rtf <= 1.0
-        ? '生成 1 秒立体声音乐需 $rtfText 秒，实时可生成，段间可能出现轻微等待。'
-        : '生成 1 秒立体声音乐需 $rtfText 秒，适合离线生成（段间需等待缓冲）。',
-  );
+  String benchmarkMusicResultExplain(String rtfText, double rtf) =>
+      rtf <= 0.70
+      ? _l10n.benchmarkMusicResultExplainSmooth(rtfText)
+      : rtf <= 1.0
+      ? _l10n.benchmarkMusicResultExplainMarginal(rtfText)
+      : _l10n.benchmarkMusicResultExplainSlow(rtfText);
+
+  String newRoleName(int index) => _l10n.newRoleName(index);
+  String get customPassageTitle => _l10n.customPassageTitle;
+  String get npuActiveTooltip => _l10n.npuActiveTooltip;
+  String get cpuActiveTooltip => _l10n.cpuActiveTooltip;
+  String get systemSettingsTooltip => _l10n.systemSettingsTooltip;
+  String get modelInfoTooltip => _l10n.modelInfoTooltip;
+  String get modelInfoTitle => _l10n.modelInfoTitle;
+  String get modelInfoActiveVoiceLabel => _l10n.modelInfoActiveVoiceLabel;
+  String get modelInfoActiveModelLabel => _l10n.modelInfoActiveModelLabel;
+  String get modelInfoLocalModelFallback => _l10n.modelInfoLocalModelFallback;
+  String get modelInfoBackendLabel => _l10n.modelInfoBackendLabel;
+  String get modelInfoSingleVoiceNote => _l10n.modelInfoSingleVoiceNote;
+  String get modelInfoSingleVoiceCloningUnavailableNote => _l10n.modelInfoSingleVoiceCloningUnavailableNote;
+  String get modelInfoMusicNote => _l10n.modelInfoMusicNote;
+  String get modelInfoSwitchModelBtn => _l10n.modelInfoSwitchModelBtn;
+  String get musicCanvasTitle => _l10n.musicCanvasTitle;
+  String get musicCanvasSubtitle => _l10n.musicCanvasSubtitle;
+  String get chooseRoleHint => _l10n.chooseRoleHint;
+  String get chooseVoiceHint => _l10n.chooseVoiceHint;
+  String get missingModelDefaultError => _l10n.missingModelDefaultError;
+  String get modelSelectTitle => _l10n.modelSelectTitle;
+  String get modelSelectSubtitle => _l10n.modelSelectSubtitle;
+  String get modelManageSubtitle => _l10n.modelManageSubtitle;
+  String get modelInstalledSection => _l10n.modelInstalledSection;
+  String get modelAvailableSection => _l10n.modelAvailableSection;
+  String get modelCapTts => _l10n.modelCapTts;
+  String get modelCapVoiceClone => _l10n.modelCapVoiceClone;
+  String get modelCapMusicGen => _l10n.modelCapMusicGen;
+  String get modelComingSoon => _l10n.modelComingSoon;
+  String get modelInstalledTag => _l10n.modelInstalledTag;
+  String get modelActiveTag => _l10n.modelActiveTag;
+  String get modelPendingRestartTag => _l10n.modelPendingRestartTag;
+  String get modelGetAction => _l10n.modelGetAction;
+  String get modelSourceTitle => _l10n.modelSourceTitle;
+  String get modelSourceCn => _l10n.modelSourceCn;
+  String get modelSourceIntl => _l10n.modelSourceIntl;
+  String get modelSourceLocal => _l10n.modelSourceLocal;
+  String get modelSourceCnHint => _l10n.modelSourceCnHint;
+  String get modelSourceIntlHint => _l10n.modelSourceIntlHint;
+  String get modelSourceLocalHint => _l10n.modelSourceLocalHint;
+  String get modelCtaCn => _l10n.modelCtaCn;
+  String get modelCtaIntl => _l10n.modelCtaIntl;
+  String get modelCtaLocal => _l10n.modelCtaLocal;
+  String get modelImportFileBtn => _l10n.modelImportFileBtn;
+  String get modelImportFolderSecondaryBtn => _l10n.modelImportFolderSecondaryBtn;
+  String get modelImportFolderBtn => _l10n.modelImportFolderBtn;
+  String get modelRecheckLink => _l10n.modelRecheckLink;
+  String get modelRecheckingLabel => _l10n.modelRecheckingLabel;
+  String get modelDownloadingLabel => _l10n.modelDownloadingLabel;
+  String get modelStageDownload => _l10n.modelStageDownload;
+  String get modelStageExtractVerify => _l10n.modelStageExtractVerify;
+  String get modelStageInit => _l10n.modelStageInit;
+  String get modelStageDownloadingStatus => _l10n.modelStageDownloadingStatus;
+  String get modelStageVerifyingStatus => _l10n.modelStageVerifyingStatus;
+  String get modelStageExtractingStatus => _l10n.modelStageExtractingStatus;
+  String get modelStageInitializingStatus => _l10n.modelStageInitializingStatus;
+  String get modelStageCompletedStatus => _l10n.modelStageCompletedStatus;
+  String get modelStageInitFailedStatus => _l10n.modelStageInitFailedStatus;
+  String get modelStageFailedStatus => _l10n.modelStageFailedStatus;
+  String get modelStageCancelledStatus => _l10n.modelStageCancelledStatus;
+  String get modelCancelDownloadBtn => _l10n.modelCancelDownloadBtn;
+  String get modelImportStageRead => _l10n.modelImportStageRead;
+  String get modelImportStageVerifyExtract => _l10n.modelImportStageVerifyExtract;
+  String get modelImportFailedStatus => _l10n.modelImportFailedStatus;
+  String get modelImportCancelledStatus => _l10n.modelImportCancelledStatus;
+  String get modelCancelImportBtn => _l10n.modelCancelImportBtn;
+  String get modelImportingLabel => _l10n.modelImportingLabel;
+  String get modelImportCopyingLabel => _l10n.modelImportCopyingLabel;
+  String get modelImportVerifyingLabel => _l10n.modelImportVerifyingLabel;
+  String get modelImportInstallingLabel => _l10n.modelImportInstallingLabel;
+  String get modelImportInitializingLabel => _l10n.modelImportInitializingLabel;
+  String modelImportSuccessSnack(int count) => _l10n.modelImportSuccessSnack(count);
+  String get modelImportEmptySnack => _l10n.modelImportEmptySnack;
+  String get modelImportFailedSnack => _l10n.modelImportFailedSnack;
+  String get modelUpdateRequiredNotice => _l10n.modelUpdateRequiredNotice;
+  String get modelVersionUnknownNotice => _l10n.modelVersionUnknownNotice;
+  String get modelVersionRecheckBtn => _l10n.modelVersionRecheckBtn;
+  String get modelSourceUnpublishedNotice => _l10n.modelSourceUnpublishedNotice;
+  String get modelDeleteTooltip => _l10n.modelDeleteTooltip;
+  String get modelDeleteConfirmTitle => _l10n.modelDeleteConfirmTitle;
+  String modelDeleteConfirmBody(String name) => _l10n.modelDeleteConfirmBody(name);
+  String get modelDeleteActiveWarning => _l10n.modelDeleteActiveWarning;
+  String get modelDeleteConfirmBtn => _l10n.modelDeleteConfirmBtn;
+  String get modelDeletedSnack => _l10n.modelDeletedSnack;
+  String get modelDeleteFailedSnack => _l10n.modelDeleteFailedSnack;
+  String get modelDownloadSuccessSnack => _l10n.modelDownloadSuccessSnack;
+  String get modelDownloadFailedSnack => _l10n.modelDownloadFailedSnack;
+  String get modelSavedNeedsRestartSnack => _l10n.modelSavedNeedsRestartSnack;
+  String get modelSelectedRestartSnack => _l10n.modelSelectedRestartSnack;
+  String get modelSelectedActiveSnack => _l10n.modelSelectedActiveSnack;
+  String get modelSelectFailedSnack => _l10n.modelSelectFailedSnack;
+  String get modelGuideBrowserFallbackSnack => _l10n.modelGuideBrowserFallbackSnack;
+  String get modelGuideStillMissingSnack => _l10n.modelGuideStillMissingSnack;
+  String get chipUnknownFallbackName => _l10n.chipUnknownFallbackName;
+  String get chipUnsupportedTitle => _l10n.chipUnsupportedTitle;
+  String get chipDetectedLabel => _l10n.chipDetectedLabel;
+  String get chipSupportedRangeLabel => _l10n.chipSupportedRangeLabel;
+  String get chipSupportedRangeValue => _l10n.chipSupportedRangeValue;
+  String get chipViewSupportedDevicesBtn => _l10n.chipViewSupportedDevicesBtn;
+  String get chipRequestDeviceBtn => _l10n.chipRequestDeviceBtn;
+  String get chipDetectOnlyTitle => _l10n.chipDetectOnlyTitle;
+  String get chipUnknownTitle => _l10n.chipUnknownTitle;
+  String chipDetectOnlyBody(String chip) => _l10n.chipDetectOnlyBody(chip);
+  String get chipUnknownBody => _l10n.chipUnknownBody;
+  String get chipSanitizedInfoLabel => _l10n.chipSanitizedInfoLabel;
+  String get chipCopyHardwareBtn => _l10n.chipCopyHardwareBtn;
+  String get chipHardwareCopiedSnack => _l10n.chipHardwareCopiedSnack;
+  String get chipSubmitReportBtn => _l10n.chipSubmitReportBtn;
+  String get chipDownloadDetectBtn => _l10n.chipDownloadDetectBtn;
+  String get chipLinkCopiedSnack => _l10n.chipLinkCopiedSnack;
+  String get chipManageNeedsAdaptationNotice => _l10n.chipManageNeedsAdaptationNotice;
+  String get chipManageViewDevicesLink => _l10n.chipManageViewDevicesLink;
+  String get chipManageCopyHardwareLink => _l10n.chipManageCopyHardwareLink;
+  String get settingsModelsTitle => _l10n.settingsModelsTitle;
+  String get settingsModelsSubtitle => _l10n.settingsModelsSubtitle;
+  String get settingsBenchmarkTitle => _l10n.settingsBenchmarkTitle;
+  String get settingsBenchmarkSubtitle => _l10n.settingsBenchmarkSubtitle;
+  String get benchmarkTitle => _l10n.benchmarkTitle;
+  String get benchmarkIdleHeading => _l10n.benchmarkIdleHeading;
+  String get benchmarkRtfDefinition => _l10n.benchmarkRtfDefinition;
+  String get benchmarkIdleMeta => _l10n.benchmarkIdleMeta;
+  String get benchmarkStartBtn => _l10n.benchmarkStartBtn;
+  String get benchmarkRunning => _l10n.benchmarkRunning;
+  String get benchmarkRerunBtn => _l10n.benchmarkRerunBtn;
+  String get benchmarkCopyBtn => _l10n.benchmarkCopyBtn;
+  String get benchmarkCopiedSnack => _l10n.benchmarkCopiedSnack;
+  String get benchmarkTierSmooth => _l10n.benchmarkTierSmooth;
+  String get benchmarkTierMarginal => _l10n.benchmarkTierMarginal;
+  String get benchmarkTierSlow => _l10n.benchmarkTierSlow;
+  String get benchmarkTierSmoothDesc => _l10n.benchmarkTierSmoothDesc;
+  String get benchmarkTierMarginalDesc => _l10n.benchmarkTierMarginalDesc;
+  String get benchmarkTierSlowDesc => _l10n.benchmarkTierSlowDesc;
+  String benchmarkResultExplain(String rtfText) => _l10n.benchmarkResultExplain(rtfText);
+  String get benchmarkTtfaLabel => _l10n.benchmarkTtfaLabel;
+  String get benchmarkBackendLabel => _l10n.benchmarkBackendLabel;
+  String get benchmarkBackendNpu => _l10n.benchmarkBackendNpu;
+  String get benchmarkBackendCpu => _l10n.benchmarkBackendCpu;
+  String get benchmarkBackendUnknown => _l10n.benchmarkBackendUnknown;
+  String get benchmarkNoModelLabel => _l10n.benchmarkNoModelLabel;
+  String get benchmarkNotTested => _l10n.benchmarkNotTested;
+  String get benchmarkTriggerAction => _l10n.benchmarkTriggerAction;
+  String get benchmarkSwitchToModelBtn => _l10n.benchmarkSwitchToModelBtn;
+  String get benchmarkSwitchPickerTitle => _l10n.benchmarkSwitchPickerTitle;
+  String get benchmarkInactiveHint => _l10n.benchmarkInactiveHint;
+  String get benchmarkBusyError => _l10n.benchmarkBusyError;
+  String get benchmarkNotReadyError => _l10n.benchmarkNotReadyError;
+  String get benchmarkCancelledError => _l10n.benchmarkCancelledError;
+  String get benchmarkFailedError => _l10n.benchmarkFailedError;
+  String get preparingVoice => _l10n.preparingVoice;
+  String get engineLoadingBadge => _l10n.engineLoadingBadge;
+  String get engineStepVerify => _l10n.engineStepVerify;
+  String get engineStepLoad => _l10n.engineStepLoad;
+  String get engineStepReady => _l10n.engineStepReady;
+  String get engineStatusDiscovering => _l10n.engineStatusDiscovering;
+  String get engineStatusReady => _l10n.engineStatusReady;
+  String get queuedPlaybackHint => _l10n.queuedPlaybackHint;
+  String get playbackFailed => _l10n.playbackFailed;
+  String get diagnostics => _l10n.diagnostics;
+  String get diagnosticsHint => _l10n.diagnosticsHint;
+  String get localOnly => _l10n.localOnly;
+  String get diagnosticsPrivacy => _l10n.diagnosticsPrivacy;
+  String get diagnosticsClipboard => _l10n.diagnosticsClipboard;
+  String get runSelfCheck => _l10n.runSelfCheck;
+  String get selfCheckRunning => _l10n.selfCheckRunning;
+  String get selfCheckHint => _l10n.selfCheckHint;
+  String get selfCheckFailed => _l10n.selfCheckFailed;
+  String get exportSelfCheck => _l10n.exportSelfCheck;
+  String get selfCheckSaved => _l10n.selfCheckSaved;
+  String get selfCheckSaveFailed => _l10n.selfCheckSaveFailed;
+  String get copyReport => _l10n.copyReport;
+  String get openIssue => _l10n.openIssue;
+  String get reportCopied => _l10n.reportCopied;
+  String get reportFailed => _l10n.reportFailed;
+  String get copyFailed => _l10n.copyFailed;
+  String get issueFailed => _l10n.issueFailed;
+  String get voicesUnavailable => _l10n.voicesUnavailable;
+  String get retry => _l10n.retry;
+  String get systemTtsEnabledShort => _l10n.systemTtsEnabledShort;
+  String get systemTtsEnabledSemantics => _l10n.systemTtsEnabledSemantics;
+  String get setupPromptEnable => _l10n.setupPromptEnable;
+  String get setupPromptResume => _l10n.setupPromptResume;
+  String get setupPromptUnknown => _l10n.setupPromptUnknown;
+  String get editAuditionTextTooltip => _l10n.editAuditionTextTooltip;
+  String get cancelPreviewLabel => _l10n.cancelPreviewLabel;
+  String get pausePreviewLabel => _l10n.pausePreviewLabel;
+  String get startPreviewLabel => _l10n.startPreviewLabel;
+  String get prevRoleLabel => _l10n.prevRoleLabel;
+  String get prevVoiceLabel => _l10n.prevVoiceLabel;
+  String get nextRoleLabel => _l10n.nextRoleLabel;
+  String get nextVoiceLabel => _l10n.nextVoiceLabel;
+  String get switchRoleTooltip => _l10n.switchRoleTooltip;
+  String get switchVoiceTooltip => _l10n.switchVoiceTooltip;
+  String get switchVoiceFailedSnack => _l10n.switchVoiceFailedSnack;
+  String get updateRoleFailedSnack => _l10n.updateRoleFailedSnack;
+  String get voiceSettingsTitle => _l10n.voiceSettingsTitle;
+  String get settingsEngineSectionTitle => _l10n.settingsEngineSectionTitle;
+  String get settingsSystemReadingSectionTitle => _l10n.settingsSystemReadingSectionTitle;
+  String get settingsGeneralSectionTitle => _l10n.settingsGeneralSectionTitle;
+  String get openAppInfoFallbackSnack => _l10n.openAppInfoFallbackSnack;
+  String get systemTtsEngineTitle => _l10n.systemTtsEngineTitle;
+  String get systemTtsSelectAction => _l10n.systemTtsSelectAction;
+  String get systemTtsRecheckAction => _l10n.systemTtsRecheckAction;
+  String get systemTtsSubtitleEnabled => _l10n.systemTtsSubtitleEnabled;
+  String get systemTtsSubtitleDisabled => _l10n.systemTtsSubtitleDisabled;
+  String get systemTtsSubtitleUnknown => _l10n.systemTtsSubtitleUnknown;
+  String get viewSetupSteps => _l10n.viewSetupSteps;
+  String get lockScreenSectionTitle => _l10n.lockScreenSectionTitle;
+  String get batterySettingsTitle => _l10n.batterySettingsTitle;
+  String get batterySettingsSubtitle => _l10n.batterySettingsSubtitle;
+  String get autoStartTitle => _l10n.autoStartTitle;
+  String get autoStartSubtitle => _l10n.autoStartSubtitle;
+  String get languageSectionTitle => _l10n.languageSectionTitle;
+  String get languageSystemLabel => _l10n.languageSystemLabel;
+  String get guideTitleFailed => _l10n.guideTitleFailed;
+  String get guideTitleManual => _l10n.guideTitleManual;
+  String get guideTitleDefault => _l10n.guideTitleDefault;
+  String get guideSubtitleFailed => _l10n.guideSubtitleFailed;
+  String get guideSubtitleManual => _l10n.guideSubtitleManual;
+  String get guideSubtitleDefault => _l10n.guideSubtitleDefault;
+  String get guideStepSearchTitle => _l10n.guideStepSearchTitle;
+  String get guideStepSearchDesc => _l10n.guideStepSearchDesc;
+  String get guideStepPreferredTitle => _l10n.guideStepPreferredTitle;
+  String get guideStepPreferredDesc => _l10n.guideStepPreferredDesc;
+  String get guideStepSelectTitle => _l10n.guideStepSelectTitle;
+  String get guideStepSelectDesc => _l10n.guideStepSelectDesc;
+  String get guideStepReaderTitle => _l10n.guideStepReaderTitle;
+  String get guideStepReaderDesc => _l10n.guideStepReaderDesc;
+  String get guideActionManual => _l10n.guideActionManual;
+  String get guideActionDefault => _l10n.guideActionDefault;
+  String get excerptSheetTitle => _l10n.excerptSheetTitle;
+  String get excerptInputHint => _l10n.excerptInputHint;
+  String get excerptPreviewAction => _l10n.excerptPreviewAction;
+  String get curatedPassagesTitle => _l10n.curatedPassagesTitle;
+  String get selectVoiceTitle => _l10n.selectVoiceTitle;
+  String get selectRoleTitle => _l10n.selectRoleTitle;
+  String get createRoleAction => _l10n.createRoleAction;
+  String get myRolesSection => _l10n.myRolesSection;
+  String get builtinStylesSection => _l10n.builtinStylesSection;
+  String manageRoleTooltip(String title) => _l10n.manageRoleTooltip(title);
+  String get voiceRowPauseHint => _l10n.voiceRowPauseHint;
+  String get voiceRowPlayHint => _l10n.voiceRowPlayHint;
+  String get voiceRowSwitchAndPlayHint => _l10n.voiceRowSwitchAndPlayHint;
+  String get roleLockedTimbre => _l10n.roleLockedTimbre;
+  String get roleLinkedReference => _l10n.roleLinkedReference;
+  String get roleOriginalVoice => _l10n.roleOriginalVoice;
+  String get roleActionEdit => _l10n.roleActionEdit;
+  String get roleActionDuplicate => _l10n.roleActionDuplicate;
+  String get roleActionDelete => _l10n.roleActionDelete;
+  String deleteRoleConfirmTitle(String title) => _l10n.deleteRoleConfirmTitle(title);
+  String get deleteAction => _l10n.deleteAction;
+  String get cancelAction => _l10n.cancelAction;
+  String get backTooltip => _l10n.backTooltip;
+  String get editRoleTitle => _l10n.editRoleTitle;
+  String get newRoleTitle => _l10n.newRoleTitle;
+  String get savingSemantics => _l10n.savingSemantics;
+  String get saveAction => _l10n.saveAction;
+  String get roleNameHint => _l10n.roleNameHint;
+  String get rolePromptDesignHint => _l10n.rolePromptDesignHint;
+  String get rolePromptCloneHint => _l10n.rolePromptCloneHint;
+  String get roleGuideDesignFormula => _l10n.roleGuideDesignFormula;
+  String get roleGuideCloneFormula => _l10n.roleGuideCloneFormula;
+  String get roleValidationInvalidPrompt => _l10n.roleValidationInvalidPrompt;
+  String get roleValidationNameTooLong => _l10n.roleValidationNameTooLong(RoleLimits.maxNameChars);
+  String get roleValidationPromptTooLong => _l10n.roleValidationPromptTooLong(RoleLimits.maxPromptChars);
+  String get roleValidationDuplicateName => _l10n.roleValidationDuplicateName;
+  String get roleValidationMaxRoles => _l10n.roleValidationMaxRoles(RoleLimits.maxCustomRoles);
+  String get discardChangesTitle => _l10n.discardChangesTitle;
+  String get discardChangesDetail => _l10n.discardChangesDetail;
+  String get discardAction => _l10n.discardAction;
+  String get saveRoleFailedError => _l10n.saveRoleFailedError;
+  String get editLineTitle => _l10n.editLineTitle;
+  String get editLineHint => _l10n.editLineHint;
+  String get doneAction => _l10n.doneAction;
+  String get referenceAudioTitle => _l10n.referenceAudioTitle;
+  String get retrimAction => _l10n.retrimAction;
+  String get replaceFileAction => _l10n.replaceFileAction;
+  String get importAnchorAction => _l10n.importAnchorAction;
+  String get importAnchorFailedError => _l10n.importAnchorFailedError;
+  String get roleActionExportAnchor => _l10n.roleActionExportAnchor;
+  String get exportAnchorSuccessSnack => _l10n.exportAnchorSuccessSnack;
+  String get exportAnchorFailedSnack => _l10n.exportAnchorFailedSnack;
+  String get recordVoiceAction => _l10n.recordVoiceAction;
+  String get rerecordVoiceAction => _l10n.rerecordVoiceAction;
+  String get recordingInProgressLabel => _l10n.recordingInProgressLabel;
+  String get recordingHintLine => _l10n.recordingHintLine;
+  String get recordingConsentNote => _l10n.recordingConsentNote;
+  String get recordingMinDurationHint => _l10n.recordingMinDurationHint;
+  String get recordingFinishAndCloneAction => _l10n.recordingFinishAndCloneAction;
+  String get recordingCloningLabel => _l10n.recordingCloningLabel;
+  String get recordingDefaultClipName => _l10n.recordingDefaultClipName;
+  String get recordingPermissionDeniedError => _l10n.recordingPermissionDeniedError;
+  String get openSettingsAction => _l10n.openSettingsAction;
+  String get recordingNoSpeechError => _l10n.recordingNoSpeechError;
+  String get recordingFailedError => _l10n.recordingFailedError;
+  String get importLoadingLabel => _l10n.importLoadingLabel;
+  String get importAudioVideoLabel => _l10n.importAudioVideoLabel;
+  String get replaceReferenceLabel => _l10n.replaceReferenceLabel;
+  String get savedVoiceLabel => _l10n.savedVoiceLabel;
+  String clipDurationLabel(String seconds) => _l10n.clipDurationLabel(seconds);
+  String get removeReferenceTooltip => _l10n.removeReferenceTooltip;
+  String get removeReferenceTitle => _l10n.removeReferenceTitle;
+  String get removeReferenceDetail => _l10n.removeReferenceDetail;
+  String get removeAction => _l10n.removeAction;
+  String get importNoSpeechError => _l10n.importNoSpeechError;
+  String get importReadFailedError => _l10n.importReadFailedError;
+  String get rolePreviewFailedHint => _l10n.rolePreviewFailedHint;
+  String get cancelGenerationLabel => _l10n.cancelGenerationLabel;
+  String get pausePlaybackLabel => _l10n.pausePlaybackLabel;
+  String get playThisLineLabel => _l10n.playThisLineLabel;
+  String get cloningVoiceTitle => _l10n.cloningVoiceTitle;
+  String get trimVoiceTitle => _l10n.trimVoiceTitle;
+  String get cancelProcessingAction => _l10n.cancelProcessingAction;
+  String get trimHeading => _l10n.trimHeading;
+  String get trimSubheading => _l10n.trimSubheading;
+  String get trimStartLabel => _l10n.trimStartLabel;
+  String get trimEndLabel => _l10n.trimEndLabel;
+  String get trimEarlierTooltip => _l10n.trimEarlierTooltip;
+  String get trimLaterTooltip => _l10n.trimLaterTooltip;
+  String get trimPrevSegmentTooltip => _l10n.trimPrevSegmentTooltip;
+  String get trimNextSegmentTooltip => _l10n.trimNextSegmentTooltip;
+  String trimSelectedDuration(String seconds) => _l10n.trimSelectedDuration(seconds);
+  String get stopOriginalTooltip => _l10n.stopOriginalTooltip;
+  String get playOriginalTooltip => _l10n.playOriginalTooltip;
+  String get voiceConsentLabel => _l10n.voiceConsentLabel;
+  String get useThisClipAction => _l10n.useThisClipAction;
+  String get trimPlayError => _l10n.trimPlayError;
+  String get trimSeekError => _l10n.trimSeekError;
+  String get trimEnrollError => _l10n.trimEnrollError;
+  String engineStatusCheckFailed(Object error) => _l10n.engineStatusCheckFailed(error.toString());
+  String get radioChooseChannelHint => _l10n.radioChooseChannelHint;
+  String get radioStageArrange => _l10n.radioStageArrange;
+  String get radioStageRender => _l10n.radioStageRender;
+  String get radioStageDecode => _l10n.radioStageDecode;
+  String get radioStatusIdle => _l10n.radioStatusIdle;
+  String get radioStatusPaused => _l10n.radioStatusPaused;
+  String radioStatusPlayingBuffered(int bufferedSecs) => _l10n.radioStatusPlayingBuffered(bufferedSecs);
+  String get radioStatusPlayingPreparing => _l10n.radioStatusPlayingPreparing;
+  String get radioStatusPlayingFavorite => _l10n.radioStatusPlayingFavorite;
+  String get radioStatusSavedClip => _l10n.radioStatusSavedClip;
+  String get radioStatusSaveFailed => _l10n.radioStatusSaveFailed;
+  String get radioStatusError => _l10n.radioStatusError;
+  String get radioTuneTooltip => _l10n.radioTuneTooltip;
+  String get radioSkipTooltip => _l10n.radioSkipTooltip;
+  String get radioPlayTooltip => _l10n.radioPlayTooltip;
+  String get radioPauseTooltip => _l10n.radioPauseTooltip;
+  String get radioStopGeneratingTooltip => _l10n.radioStopGeneratingTooltip;
+  String get radioFavoriteTooltip => _l10n.radioFavoriteTooltip;
+  String get radioLibraryTooltip => _l10n.radioLibraryTooltip;
+  String get radioTuneSheetTitle => _l10n.radioTuneSheetTitle;
+  String get radioTunePresetsLabel => _l10n.radioTunePresetsLabel;
+  String get radioTunePromptLabel => _l10n.radioTunePromptLabel;
+  String get radioTunePromptHint => _l10n.radioTunePromptHint;
+  String get radioTuneBpmLabel => _l10n.radioTuneBpmLabel;
+  String get radioTuneBpmAuto => _l10n.radioTuneBpmAuto;
+  String get radioTuneLyricsLabel => _l10n.radioTuneLyricsLabel;
+  String get radioTuneLyricsHint => _l10n.radioTuneLyricsHint;
+  String get radioTuneApplyBtn => _l10n.radioTuneApplyBtn;
+  String get radioTuneRollingLabel => _l10n.radioTuneRollingLabel;
+  String get radioTuneRollingHint => _l10n.radioTuneRollingHint;
+  String get radioTuneRenderModeLabel => _l10n.radioTuneRenderModeLabel;
+  String get radioTuneRenderExtremeLabel => _l10n.radioTuneRenderExtremeLabel;
+  String get radioTuneRenderTurboLabel => _l10n.radioTuneRenderTurboLabel;
+  String get radioTuneRenderStudioLabel => _l10n.radioTuneRenderStudioLabel;
+  String get radioTuneRenderModeHint => _l10n.radioTuneRenderModeHint;
+  String get radioTuneFastStartLabel => _l10n.radioTuneFastStartLabel;
+  String get radioTuneFastStartHint => _l10n.radioTuneFastStartHint;
+  String radioStatusRollingBuffered(int bufferedSecs) => _l10n.radioStatusRollingBuffered(bufferedSecs);
+  String get radioStatusRollingPreparing => _l10n.radioStatusRollingPreparing;
+  String get radioThermalSevereHint => _l10n.radioThermalSevereHint;
+  String get radioThermalCriticalHint => _l10n.radioThermalCriticalHint;
+  String get radioLibrarySheetTitle => _l10n.radioLibrarySheetTitle;
+  String get radioTabChannels => _l10n.radioTabChannels;
+  String get radioTabFavorites => _l10n.radioTabFavorites;
+  String get radioFavoritesEmptyTitle => _l10n.radioFavoritesEmptyTitle;
+  String get radioFavoritesEmptyHint => _l10n.radioFavoritesEmptyHint;
+  String get radioDeleteFavoriteTooltip => _l10n.radioDeleteFavoriteTooltip;
+  String get radioFavoritePlayFailed => _l10n.radioFavoritePlayFailed;
+  String get radioActiveTag => _l10n.radioActiveTag;
+  String radioTotalSegments(int count) => _l10n.radioTotalSegments(count);
+  String get benchmarkMusicIdleHeading => _l10n.benchmarkMusicIdleHeading;
+  String get benchmarkMusicRtfDefinition => _l10n.benchmarkMusicRtfDefinition;
+  String get benchmarkMusicIdleMeta => _l10n.benchmarkMusicIdleMeta;
+  String get benchmarkMusicTierSmoothDesc => _l10n.benchmarkMusicTierSmoothDesc;
+  String get benchmarkMusicTierMarginalDesc => _l10n.benchmarkMusicTierMarginalDesc;
+  String get benchmarkMusicTierSlowDesc => _l10n.benchmarkMusicTierSlowDesc;
 }

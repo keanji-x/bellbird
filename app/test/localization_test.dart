@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1165,4 +1167,63 @@ void main() {
       }
     },
   );
+
+  test('ARB files maintain 100% key, placeholder, and non-empty translation parity', () {
+    Map<String, dynamic> loadArb(String path) =>
+        jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
+
+    final arbEn = loadArb('lib/core/l10n/app_en.arb');
+    final arbEs = loadArb('lib/core/l10n/app_es.arb');
+    final arbZh = loadArb('lib/core/l10n/app_zh.arb');
+
+    expect(arbEn['@@locale'], 'en');
+    expect(arbEs['@@locale'], 'es');
+    expect(arbZh['@@locale'], 'zh');
+
+    Set<String> messageKeys(Map<String, dynamic> arb) =>
+        arb.keys.where((k) => !k.startsWith('@')).toSet();
+
+    final enKeys = messageKeys(arbEn);
+    final esKeys = messageKeys(arbEs);
+    final zhKeys = messageKeys(arbZh);
+
+    expect(enKeys, isNotEmpty);
+    expect(esKeys, equals(enKeys), reason: 'app_es.arb keys drifted from app_en.arb');
+    expect(zhKeys, equals(enKeys), reason: 'app_zh.arb keys drifted from app_en.arb');
+
+    final placeholderRe = RegExp(r'\{([A-Za-z_]\w*)\}');
+    for (final key in enKeys) {
+      final enVal = arbEn[key];
+      final esVal = arbEs[key];
+      final zhVal = arbZh[key];
+
+      expect(enVal, isA<String>(), reason: '$key in app_en.arb must be String');
+      expect(esVal, isA<String>(), reason: '$key in app_es.arb must be String');
+      expect(zhVal, isA<String>(), reason: '$key in app_zh.arb must be String');
+
+      expect((enVal as String).trim(), isNotEmpty, reason: 'Empty en value for $key');
+      expect((esVal as String).trim(), isNotEmpty, reason: 'Empty es value for $key');
+      expect((zhVal as String).trim(), isNotEmpty, reason: 'Empty zh value for $key');
+
+      final enPh = placeholderRe.allMatches(enVal).map((m) => m.group(1)!).toList()
+        ..sort();
+      final esPh = placeholderRe.allMatches(esVal).map((m) => m.group(1)!).toList()
+        ..sort();
+      final zhPh = placeholderRe.allMatches(zhVal).map((m) => m.group(1)!).toList()
+        ..sort();
+
+      expect(esPh, equals(enPh), reason: 'Placeholder mismatch in es for $key');
+      expect(zhPh, equals(enPh), reason: 'Placeholder mismatch in zh for $key');
+
+      final meta = arbEn['@$key'] as Map<String, dynamic>?;
+      final metaPh = ((meta?['placeholders'] as Map<String, dynamic>?) ?? const {})
+          .keys
+          .toSet();
+      expect(
+        metaPh,
+        equals(enPh.toSet()),
+        reason: 'Metadata placeholder mismatch for $key',
+      );
+    }
+  });
 }
