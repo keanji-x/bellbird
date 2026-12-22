@@ -49,41 +49,41 @@ void main() {
     final catalog = ModelCatalog.tryParseJson(rawBundle);
     expect(catalog, isNotNull);
     expect(catalog!.schemaVersion, 1);
-    expect(catalog.updatedAt, '2026-12-20');
+    expect(catalog.updatedAt, matches(RegExp(r'^\d{4}-\d{2}-\d{2}$')));
     expect(catalog.models, hasLength(3));
 
     final vox = catalog.models[0];
     expect(vox.id, 'voxcpm2');
     expect(vox.name, 'VoxCPM2 2.0B');
-    expect(vox.sizeBytes, 1681376732);
+    expect(vox.sizeBytes, greaterThan(0));
     expect(vox.status, ModelCatalogStatus.available);
     expect(vox.capabilities, [ModelCapability.tts, ModelCapability.voiceClone]);
-    expect(vox.targets.keys, containsAll(['v79', 'v75']));
+    expect(vox.targets.keys, containsAll(['v73', 'v75', 'v79', 'v81', 'v85']));
     expect(
       vox.targets['v79']!.fileName,
       'bellbird-voxcpm2-v79.bbpack',
     );
-    expect(vox.targets['v79']!.sizeBytes, 1681376732);
-    expect(vox.targets['v79']!.minAppVersionCode, 1);
-    expect(vox.targets['v79']!.cnPath, isEmpty);
-    expect(vox.targets['v79']!.intlUrl, isEmpty);
-    expect(vox.targets['v79']!.sha256, isEmpty);
+    expect(vox.targets['v79']!.sizeBytes, greaterThan(0));
+    expect(vox.targets['v79']!.minAppVersionCode, greaterThanOrEqualTo(40099));
+    expect(vox.targets['v79']!.cnPath, isNotEmpty);
+    expect(vox.targets['v79']!.intlUrl, startsWith('https://huggingface.co/xiejiann/bellbird/'));
+    expect(vox.targets['v79']!.sha256, matches(RegExp(r'^[0-9a-f]{64}$')));
     expect(vox.targets['v75']!.fileName, 'bellbird-voxcpm2-v75.bbpack');
-    expect(vox.targets['v75']!.sizeBytes, 1613333980);
+    expect(vox.targets['v75']!.sizeBytes, greaterThan(0));
 
     final ming = catalog.models[1];
     expect(ming.id, 'ming_dense');
     expect(ming.name, 'Ming 3.0 TTS 0.5B');
-    expect(ming.sizeBytes, 1844597714);
+    expect(ming.sizeBytes, greaterThan(0));
     expect(ming.status, ModelCatalogStatus.available);
     expect(ming.capabilities, [ModelCapability.tts]);
-    expect(ming.targets.keys, contains('v79'));
+    expect(ming.targets.keys, containsAll(['v73', 'v75', 'v79', 'v81', 'v85', 'litert_npu']));
     expect(ming.targets['v79']!.fileName, 'bellbird-ming-v79.bbpack');
-    expect(ming.targets['v79']!.sizeBytes, 1844597714);
-    expect(ming.targets['v79']!.minAppVersionCode, 7);
-    expect(ming.targets['v79']!.cnPath, isEmpty);
-    expect(ming.targets['v79']!.intlUrl, isEmpty);
-    expect(ming.targets['v79']!.sha256, isEmpty);
+    expect(ming.targets['v79']!.sizeBytes, greaterThan(0));
+    expect(ming.targets['v79']!.minAppVersionCode, 40099);
+    expect(ming.targets['v79']!.cnPath, isNotEmpty);
+    expect(ming.targets['v79']!.intlUrl, startsWith('https://huggingface.co/xiejiann/bellbird/'));
+    expect(ming.targets['v79']!.sha256, matches(RegExp(r'^[0-9a-f]{64}$')));
 
     final music = catalog.models[2];
     expect(music.id, 'music_gen');

@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:bellbird/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
@@ -55,7 +54,7 @@ void main() {
       // v4 functionalist list (Plan A): leading modality glyph + zero-redundancy
       // subtitle (only incremental capabilities or coming_soon).
       expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
-      expect(find.text('1.57 GB'), findsOneWidget);
+      expect(find.text('1.51 GB'), findsOneWidget);
       expect(find.text('音色克隆'), findsOneWidget);
       expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
       expect(find.textContaining('文字转语音'), findsNothing);
@@ -107,7 +106,30 @@ void main() {
       final bridge = FakeVoicePlatformBridge(
         voices: const [],
         engineStatus: const EngineStatus(ready: false),
-      )..remoteCatalogJson = File('assets/models.json').readAsStringSync();
+      )..remoteCatalogJson = jsonEncode({
+          'schemaVersion': 1,
+          'updatedAt': '2026-12-22',
+          'models': [
+            {
+              'id': 'voxcpm2',
+              'name': 'VoxCPM2 2.0B',
+              'sizeBytes': 1620019325,
+              'capabilities': ['tts', 'voice_clone'],
+              'status': 'available',
+              'targets': {
+                'v79': {
+                  'version': 'model-v4',
+                  'fileName': 'bellbird-voxcpm2-v79.bbpack',
+                  'sizeBytes': 1620019325,
+                  'sha256': '',
+                  'minAppVersionCode': 1,
+                  'cnPath': '',
+                  'intlUrl': '',
+                },
+              },
+            },
+          ],
+        });
 
       await tester.pumpWidget(BellbirdApp(bridge: bridge));
       await tester.pumpAndSettle();
