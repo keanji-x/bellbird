@@ -585,6 +585,26 @@ internal object LocalModelImporter {
         if (importedCount != null) put("importedCount", importedCount.coerceAtLeast(0))
     }
 
+    internal fun isHiddenOrTrashedSafDocument(docId: String, displayName: String?): Boolean {
+        if (displayName != null && displayName.trimStart().startsWith('.')) {
+            return true
+        }
+        val trimmed = docId.trimEnd('/', '\\')
+        val lastSlash = maxOf(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+        val lastColon = trimmed.lastIndexOf(':')
+        val leaf = if (lastSlash >= 0 && lastSlash > lastColon) {
+            trimmed.substring(lastSlash + 1)
+        } else if (lastColon >= 0) {
+            trimmed.substring(lastColon + 1)
+        } else {
+            trimmed
+        }
+        if (leaf.startsWith('.')) return true
+        val relative = trimmed.substringAfter(':', trimmed)
+        if (relative.isEmpty()) return false
+        return relative.split('/', '\\').any { it.startsWith('.') }
+    }
+
     internal data class DocumentMeta(
         val displayName: String?,
         val sizeBytes: Long,
@@ -924,6 +944,7 @@ internal object LocalModelImporter {
                     if (!isQtts && !isBbpack) continue
                     val docId = if (idIdx >= 0) c.getString(idIdx) else null
                     if (docId.isNullOrEmpty()) continue
+                    if (isHiddenOrTrashedSafDocument(docId, displayName)) continue
                     val sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
                     entries.add(ImportEntry(docId, displayName, isBbpack, sizeBytes))
                 }

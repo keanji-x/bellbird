@@ -2271,4 +2271,114 @@ class ModelDownloadAndImportTest {
         val tracker = ActiveDownloadTracker()
         assertNull(tracker.currentSnapshot())
     }
+
+    @Test
+    fun isHiddenOrTrashedSafDocumentFiltersTrashedPendingAndHiddenEntries() {
+        // Android 11+ MediaStore-trashed file in subfolder with stripped _display_name.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/.trashed-1800496918-bellbird-ace-v79.bbpack",
+                "bellbird-ace-v79.bbpack",
+            ),
+        )
+        // Trashed file at volume root.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:.trashed-1800496918-model.qtts",
+                "model.qtts",
+            ),
+        )
+        // Multi-colon provider ID with dot-prefixed leaf after last colon.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "provider:vol:.trashed-1800496918-model.bbpack",
+                "model.bbpack",
+            ),
+        )
+        // Pending MediaStore file.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/.pending-1700000000-model.bbpack",
+                "model.bbpack",
+            ),
+        )
+        // Hidden parent folder.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/.Trash/model.bbpack",
+                "model.bbpack",
+            ),
+        )
+        // Dotfile displayName with opaque docId (raw and leading whitespace).
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("msf:42", ".hidden.bbpack"),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("msf:42", " .hidden.bbpack"),
+        )
+        // Backslash and trailing slash edge cases on trashed entries.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/.trashed-1800496918-model.bbpack/",
+                "model.bbpack",
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download\\BellbirdFM\\.trashed-1800496918-model.bbpack",
+                "model.bbpack",
+            ),
+        )
+
+        // Active normal files and opaque non-path provider IDs must NOT be rejected.
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/bellbird-ace-v79-v2.bbpack",
+                "bellbird-ace-v79-v2.bbpack",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/v0.5.0/model.qtts",
+                "model.qtts",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:v0.5.0/model.qtts",
+                "model.qtts",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("msf:12345", "model.bbpack"),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("document:987", "model.qtts"),
+        )
+        // Trailing slash and backslash edge cases on normal active files.
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/bellbird-ace-v79-v2.bbpack/",
+                "bellbird-ace-v79-v2.bbpack",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download\\BellbirdFM\\bellbird-ace-v79-v2.bbpack",
+                "bellbird-ace-v79-v2.bbpack",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/model:v2.bbpack",
+                "model.bbpack",
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/model.bbpack",
+                null,
+            ),
+        )
+    }
 }
