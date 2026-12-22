@@ -58,7 +58,7 @@ fn main() {
             eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--rate 1.0] [--timesteps 6] [--cfg 2.0] [--threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] --out <file.wav>");
             eprintln!("  {}", music::USAGE);
             eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--batch-size 1|2|4] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
-            eprintln!("  voice-cli stream-sim [--native-rate] --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
+            eprintln!("  voice-cli stream-sim [--native-rate] --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--print-obs] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
             std::process::exit(2);
         }
     }

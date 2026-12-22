@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Android 17 (API 37) NPU Manager feature declaration; required="false" keeps CPU-only devices eligible -->
+    <uses-feature android:name="android.hardware.npu" android:required="false" />
+
     <!-- Model catalog & download only; TTS inference is 100% offline with zero telemetry -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Keep large model pack downloads alive across background switches on Android 14+/HyperOS -->

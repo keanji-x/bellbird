@@ -53,7 +53,7 @@ flowchart TB
     end
 
     subgraph Plugins["可选独立插件 .so (不编进 libvoice_engine.so)"]
-        QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81 + cache_identity.h)"]
+        QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81/v85 + cache_identity.h)"]
         Future["未来可扩展: NeuroPilot / CoreML / Vulkan"]
     end
 
