@@ -6,6 +6,7 @@
 
 pub mod audio_boundary;
 pub mod factory;
+pub mod language_registry;
 pub mod mock;
 pub mod ref_audio;
 pub mod style;
@@ -41,6 +42,12 @@ pub trait VoicePipeline: Send + Sync {
     }
 
     fn list_voices(&self) -> Vec<VoiceInfo>;
+
+    /// Canonical BCP-47 primary language codes natively supported by this model
+    /// (every code MUST exist in `language_registry.toml`).
+    fn supported_languages(&self) -> &'static [&'static str] {
+        &["zh", "en"]
+    }
 
     /// Active text chunking budget for single-stream synthesis (`Standard` for `KV <= 256`,
     /// `Extended` when an active HTP LM supports `KV >= 512`).

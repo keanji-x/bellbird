@@ -292,13 +292,15 @@ fn review_regressions_p1_and_p2() {
     assert_eq!(split_sentences("Ⅲ"), ["Ⅲ"]);
     assert!(split_sentences("1️⃣ 2⃣ #️⃣ *️⃣").is_empty());
 
-    // P1-4: numeric ranges with temperature / percentage units (including standalone & spaced) keep `到`.
+    // P1-4: numeric ranges with temperature / percentage units when Chinese context is present.
+    // Pure non-Chinese standalone temperature strings remain untouched so Thai/EN/ES/JA are never
+    // rewritten into Chinese prose.
     assert_eq!(split_sentences("温度10～20℃。"), ["温度十到二十摄氏度。"]);
     assert_eq!(split_sentences("温度-5～10℃。"), ["温度零下五到十摄氏度。"]);
     assert_eq!(split_sentences("温度10℃～20℃。"), ["温度十摄氏度到二十摄氏度。"]);
-    assert_eq!(split_sentences("10～20℃"), ["十到二十摄氏度。"]);
-    assert_eq!(split_sentences("10℃～20℃"), ["十摄氏度到二十摄氏度。"]);
-    assert_eq!(split_sentences("10 ～ 20℃"), ["十到二十摄氏度。"]);
+    assert_eq!(split_sentences("10～20℃"), ["10~20℃"]);
+    assert_eq!(split_sentences("10℃～20℃"), ["10℃~20℃"]);
+    assert_eq!(split_sentences("10 ～ 20℃"), ["10~20℃"]);
     assert_eq!(split_sentences("增长10%～20%。"), ["增长百分之十到百分之二十。"]);
     assert_eq!(split_sentences("增长10～20%。"), ["增长百分之十到百分之二十。"]);
     assert_eq!(split_sentences("增长10% ～ 20%。"), ["增长百分之十到百分之二十。"]);
@@ -634,4 +636,175 @@ fn compact_window_preserves_whole_sentences_balanced_splits_and_no_synthetic_cla
         (w.first_target(), w.pack_min(), w.pack_soft_max(), w.max_units(), w.max_chars(), w.weight()),
         (14, 18, 34, 48, 72, WeightMode::Linguistic)
     );
+}
+
+#[test]
+fn multilingual_temperature_is_gated_on_chinese_context() {
+    for text in [
+        "อุณหภูมิ 36.5°C วันนี้",
+        "It is 36.5°C outside.",
+        "Hace 36.5°C en Madrid.",
+        "今日は36.5℃です。",
+        "気温は10～20℃でした。",
+        "Range 10~20℃.",
+    ] {
+        let out = split_sentences(text).join(" ");
+        assert!(
+            !out.contains("摄氏度"),
+            "non-Chinese temperature must not turn into Chinese for `{text}` -> `{out}`"
+        );
+    }
+    assert_eq!(split_sentences("气温36.5°C。"), ["气温三十六点五摄氏度。"]);
+    assert_eq!(split_sentences("气温10~20℃。"), ["气温十到二十摄氏度。"]);
+}
+
+#[test]
+fn thai_segmentation_weights_tokens_protects_marks_and_aligns_words() {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    let spaceless_thai = "สายลมยามเย็นพัดผ่านถนนสายเงียบสงบแสงอาทิตย์ลับขอบฟ้าอย่างอ่อนโยนและเงียบสงัดมาก\
+        ผู้คนต่างเดินกลับบ้านด้วยความสงบสุขและรอยยิ้มที่อบอุ่นในยามค่ำคืนอันงดงามแห่งฤดูหนาว\
+        เสียงคลื่นกระทบฝั่งเบาๆเหมือนเสียงเพลงกล่อมโลกให้หลับใหลอย่างช้าๆตลอดทั้งคืน";
+
+    let chunks = split_sentences(spaceless_thai);
+    assert!(chunks.len() >= 4, "expected long Thai text to split safely: {chunks:?}");
+    for chunk in &chunks {
+        let units: usize = chunk.chars().map(char_budget_weight).sum();
+        assert!(
+            units <= SynthesisWindow::STANDARD.max_units(),
+            "Thai chunk exceeded Standard unit budget ({units}): `{chunk}`"
+        );
+        // Never start a chunk with a combining mark or Thai repetition sign `ๆ`.
+        if let Some(first) = chunk.chars().next() {
+            assert_ne!(
+                first.general_category_group(),
+                GeneralCategoryGroup::Mark,
+                "chunk started with orphaned combining mark: `{chunk}`"
+            );
+            assert_ne!(
+                first, '\u{0E46}',
+                "chunk started with orphaned repetition sign ๆ: `{chunk}`"
+            );
+        }
+    }
+
+    // Batch B=4 segments must also stay bounded and mark-safe.
+    let batch = split_batch_segments(spaceless_thai);
+    assert!(batch.len() >= 4);
+    for seg in &batch {
+        let units: usize = seg.chars().map(char_budget_weight).sum();
+        assert!(
+            units <= MAX_BATCH_SEGMENT_CHARS,
+            "Thai batch segment exceeded unit cap ({units}): `{seg}`"
+        );
+        let first = seg.chars().next().unwrap();
+        assert_ne!(first.general_category_group(), GeneralCategoryGroup::Mark);
+        assert_ne!(first, '\u{0E46}');
+    }
+
+    // Alignment must segment spaceless Thai into multiple word-level atoms with reliable=true.
+    let short_thai = "สายลมยามเย็นพัดผ่านถนนสายเงียบสงบแสงอาทิตย์ลับขอบฟ้า";
+    let plan = plan_alignment_for_spoken(short_thai, 0, false);
+    assert!(plan.reliable, "expected reliable alignment plan for Thai");
+    assert!(
+        plan.atoms().len() >= 4,
+        "expected ICU4X word-level Thai atoms, got {} atoms",
+        plan.atoms().len()
+    );
+
+    // Explicit `ๆ` repetition safety test inside a long run that triggers splitting.
+    let rep_thai = format!(
+        "{}มากๆ{}",
+        "ดี".repeat(15),
+        "สบาย".repeat(10)
+    );
+    for chunk in split_sentences(&rep_thai) {
+        assert!(!chunk.starts_with('\u{0E46}'), "split orphaned ๆ: `{chunk}`");
+    }
+    for seg in split_batch_segments(&rep_thai) {
+        assert!(!seg.starts_with('\u{0E46}'), "batch split orphaned ๆ: `{seg}`");
+    }
+
+    // Hard-cut boundary right before `ๆ` (31 Thai chars + `ๆ`) must NOT orphan `ๆ`.
+    let exact_rep_cut = format!("{}{}", "ส".repeat(32), "\u{0E46}ดีมาก");
+    for chunk in split_sentences(&exact_rep_cut) {
+        assert!(!chunk.starts_with('\u{0E46}'), "hard cut orphaned ๆ: `{chunk}`");
+        let units: usize = chunk.chars().map(char_budget_weight).sum();
+        assert!(units <= SynthesisWindow::STANDARD.max_units(), "units={units} for `{chunk}`");
+    }
+    for seg in split_batch_segments(&exact_rep_cut) {
+        assert!(!seg.starts_with('\u{0E46}'), "batch hard cut orphaned ๆ: `{seg}`");
+        let units: usize = seg.chars().map(char_budget_weight).sum();
+        assert!(units <= 64, "SE-Asian batch seg exceeded 64 units ({units}): `{seg}`");
+    }
+
+    // Thai alignment with `ๆ` and combining marks stays reliable.
+    let thai_with_rep_and_marks = "เสียงคลื่นกระทบฝั่งเบาๆเหมือนเสียงเพลงกล่อมโลกให้หลับใหลอย่างช้าๆ";
+    let rep_plan = plan_alignment_for_spoken(thai_with_rep_and_marks, 0, false);
+    assert!(rep_plan.reliable, "expected reliable alignment for Thai with ๆ and marks");
+    assert!(rep_plan.atoms().len() >= 4);
+
+    // Pathological combining-mark run (`ก` + 100× U+0E34) must stay bounded within unit budget
+    // (capped at MAX_COMBINING_MARKS_PER_BASE per token; pure-mark overflow chunks are dropped as
+    // unspeakable noise so no chunk ever blows up HTP 256).
+    let zalgo_thai = format!("ก{}ข", "\u{0E34}".repeat(100));
+    let zalgo_chunks = split_sentences(&zalgo_thai);
+    assert!(!zalgo_chunks.is_empty(), "expected base Thai chars to survive combining-mark flood");
+    for chunk in &zalgo_chunks {
+        let units: usize = chunk.chars().map(char_budget_weight).sum();
+        assert!(
+            units <= SynthesisWindow::STANDARD.max_units(),
+            "combining-mark chunk blew up budget ({units} units)"
+        );
+    }
+    assert!(zalgo_chunks[0].starts_with('ก'));
+    assert!(zalgo_chunks.last().unwrap().ends_with('ข'));
+}
+
+#[test]
+fn local_context_chinese_temperature_gating_handles_mixed_scripts() {
+    // Mixed Chinese + Thai in the same line must NOT convert temperature to Chinese.
+    let mixed_same_line = split_sentences("测试：อุณหภูมิ 36.5°C").join(" ");
+    assert!(
+        !mixed_same_line.contains("摄氏度"),
+        "mixed Chinese+Thai line converted temp to Chinese: `{mixed_same_line}`"
+    );
+
+    // Separate sentences: pure Chinese converts, Thai sentence stays untouched.
+    let separate = split_sentences("今天36.5°C。อุณหภูมิ 38.0°C").join(" ");
+    assert!(separate.contains("三十六点五摄氏度"), "got `{separate}`");
+    assert!(separate.contains("38.0°C"), "got `{separate}`");
+    assert!(!separate.contains("三十八"), "got `{separate}`");
+
+    // Pure Chinese without trailing period still expands normally.
+    assert_eq!(split_sentences("今天36.5°C"), ["今天三十六点五摄氏度。"]);
+
+    // Independent Chinese sentence following a Japanese kana sentence still expands its temperature.
+    let jp_then_cn = split_sentences("今日は晴れ。今天36.5°C。").join(" ");
+    assert!(
+        jp_then_cn.contains("三十六点五摄氏度"),
+        "independent Chinese sentence after Japanese kana should expand temp: `{jp_then_cn}`"
+    );
+
+    // Spaced Thai repetition sign (`ก ๆ`) at exact budget boundary must never orphan `ๆ`.
+    let spaced_rep_cut = format!("{}ก ๆข", "甲".repeat(61));
+    for chunk in split_sentences(&spaced_rep_cut) {
+        assert!(!chunk.starts_with('\u{0E46}'), "spaced cut orphaned ๆ: `{chunk}`");
+    }
+    for seg in split_batch_segments(&spaced_rep_cut) {
+        assert!(!seg.starts_with('\u{0E46}'), "batch spaced cut orphaned ๆ: `{seg}`");
+    }
+
+    // 4-byte supplementary scalars (e.g. CJK Extension B `U+20000`) are weighted as 3 units so
+    // even a 62-char run stays safely split for HTP 256 (`<= 21` chars = 84 byte-fallback tokens).
+    let ext_b = format!("{}ส", "\u{20000}".repeat(62));
+    let ext_b_chunks = split_sentences(&ext_b);
+    assert!(ext_b_chunks.len() >= 3, "expected 4-byte run to split: {ext_b_chunks:?}");
+    for chunk in &ext_b_chunks {
+        let four_byte_bytes: usize = chunk.chars().map(char::len_utf8).sum();
+        assert!(
+            four_byte_bytes <= 100,
+            "4-byte chunk too heavy for HTP 256 ({four_byte_bytes} UTF-8 bytes)"
+        );
+    }
 }
