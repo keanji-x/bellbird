@@ -107,6 +107,15 @@ internal inline fun <T> withLivenessTransition(
 
 /**
  * Returns `true` when an automatic (non-user-initiated) handoff must be suppressed
+ * to respect an explicit stop without clearing stop state or touching tracks.
+ */
+internal fun isAutomaticHandoffBlockedByStop(
+    automatic: Boolean,
+    explicitlyStopped: Boolean,
+): Boolean = automatic && explicitlyStopped
+
+/**
+ * Returns `true` when an automatic (non-user-initiated) handoff must be suppressed
  * to respect pause flags without clearing pause state or discarding buffered audio.
  */
 internal fun isAutomaticHandoffBlockedByPause(
@@ -285,23 +294,33 @@ internal class StreamProducerHandle(
         return true
     }
 
-    fun retire() {
+    /** Lock-free state mark safe to invoke inside `withLivenessTransition` (acquires zero monitors). */
+    fun markRetired() {
         while (true) {
             val cur = livenessRef.get()
             if (cur.retired) break
             if (livenessRef.compareAndSet(cur, cur.copy(retired = true))) break
         }
         readyForStreamingHandoff = false
-        tokenSlot.cancel()
     }
 
-    fun cancel() {
+    /** Lock-free state mark safe to invoke inside `withLivenessTransition` (acquires zero monitors). */
+    fun markCancelled() {
         while (true) {
             val cur = livenessRef.get()
             if (cur.cancelled) break
             if (livenessRef.compareAndSet(cur, cur.copy(cancelled = true))) break
         }
         readyForStreamingHandoff = false
+    }
+
+    fun retire() {
+        markRetired()
+        tokenSlot.cancel()
+    }
+
+    fun cancel() {
+        markCancelled()
         tokenSlot.cancel()
         segment.cancel()
     }
@@ -337,11 +356,13 @@ internal fun promoteActivePrebufferAtomicLocked(
     if (prebuf.promotedToForeground || !prebuf.readyForStreamingHandoff) return null
     if (prebuf.isStaleLocked(destroyed, genGuard, producerGen.get())) return null
 
-    return withLivenessTransition(livenessTransitionSeq) {
-        if (retireOldForeground && activeForeground != null && activeForeground !== prebuf) {
-            activeForeground.retire()
-            activeForeground.segment.cancel()
-        }
+    val oldFgToRetire = if (retireOldForeground && activeForeground != null && activeForeground !== prebuf) {
+        activeForeground
+    } else {
+        null
+    }
+    val committed = withLivenessTransition(livenessTransitionSeq) {
+        oldFgToRetire?.markRetired()
         val targetPlayGen = if (advancePlaybackGen) {
             genGuard.nextPlayback()
         } else {
@@ -356,14 +377,18 @@ internal fun promoteActivePrebufferAtomicLocked(
         ) {
             return@withLivenessTransition null
         }
-        val result = PromotionCommitResult(
+        PromotionCommitResult(
             handle = prebuf,
             playGen = targetPlayGen,
             producerGen = targetProdGen,
         )
-        onCommitted(result)
-        result
-    }
+    } ?: return null
+    // Cancel native token & segment strictly AFTER exiting withLivenessTransition so the
+    // seqlock sequence is even before touching any external monitor.
+    oldFgToRetire?.retire()
+    oldFgToRetire?.segment?.cancel()
+    onCommitted(committed)
+    return committed
 }
 
 /**

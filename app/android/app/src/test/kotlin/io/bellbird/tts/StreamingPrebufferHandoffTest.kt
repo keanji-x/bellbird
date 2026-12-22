@@ -4,7 +4,9 @@ import io.bellbird.tts.engine.PlaybackAdmission
 import io.bellbird.tts.music.ActiveStreamSlot
 import io.bellbird.tts.music.BufferedMusicSegment
 import io.bellbird.tts.music.MusicGenerationGuard
+import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicResumeAction
+import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
 import io.bellbird.tts.music.PrebufferNpuHandoff
@@ -18,6 +20,7 @@ import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.cleanupMusicStreamSlots
 import io.bellbird.tts.music.detachFailedUnpromotedPrebufferLocked
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByPause
+import io.bellbird.tts.music.isAutomaticHandoffBlockedByStop
 import io.bellbird.tts.music.promoteActivePrebufferAtomicLocked
 import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
@@ -738,5 +741,179 @@ class StreamingPrebufferHandoffTest {
             enterCount.incrementAndGet()
         }
         assertEquals(1, enterCount.get())
+    }
+
+    @Test
+    fun r2_p1_1_thermalGateAwaitCooldownWithSeqlockWriterCompletesWithoutDeadlock() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen = guard.nextPlayback()
+        prodGen.incrementAndGet()
+        val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val handle = newPrebufferHandle("seg_bg", playGen, pbGen)
+        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
+
+        val writerStarted = CountDownLatch(1)
+        val transitionDone = CountDownLatch(1)
+        val writerDone = CountDownLatch(1)
+        val readerResult = AtomicBoolean(false)
+        val readerDone = CountDownLatch(1)
+        val callCount = AtomicInteger(0)
+        val interleavingFired = AtomicBoolean(false)
+
+        val writer = Thread({
+            assertTrue(writerStarted.await(2, TimeUnit.SECONDS))
+            withLivenessTransition(seq) {
+                guard.invalidateAll()
+                prodGen.incrementAndGet()
+                handle.markCancelled()
+            }
+            // Signal right after withLivenessTransition restores seq to EVEN, before acquiring monitor in wakeAll().
+            transitionDone.countDown()
+            thermalGate.wakeAll()
+            handle.cancel()
+            writerDone.countDown()
+        }, "seqlock-writer-thermal")
+
+        val reader = Thread({
+            val ok = thermalGate.awaitCooldown {
+                val n = callCount.incrementAndGet()
+                handle.isStale(
+                    destroyed = { false },
+                    genGuard = guard,
+                    currentProducerGen = prodGen::get,
+                    transitionSeq = seq,
+                    afterReadLivenessForTest = {
+                        // Trigger on call #2 so the reader is guaranteed INSIDE synchronized(thermalGate.monitor).
+                        if (n == 2 && interleavingFired.compareAndSet(false, true)) {
+                            writerStarted.countDown()
+                            assertTrue(transitionDone.await(2, TimeUnit.SECONDS))
+                        }
+                    },
+                )
+            }
+            readerResult.set(ok)
+            readerDone.countDown()
+        }, "seqlock-reader-thermal")
+
+        writer.start()
+        reader.start()
+        assertTrue("Deadlock or timeout in thermalGate awaitCooldown + seqlock writer", readerDone.await(2, TimeUnit.SECONDS))
+        assertTrue(writerDone.await(2, TimeUnit.SECONDS))
+        assertTrue(interleavingFired.get())
+        assertFalse("awaitCooldown must return false once invalidated/cancelled", readerResult.get())
+        assertTrue(handle.isStale({ false }, guard, prodGen::get, seq))
+        assertEquals(0L, seq.get() and 1L)
+    }
+
+    @Test
+    fun r2_p1_1_prebufferNpuHandoffAwaitReleaseWithSeqlockWriterCompletesWithoutDeadlock() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen = guard.nextPlayback()
+        val fgProdGen = prodGen.incrementAndGet()
+        val handle = newForegroundHandle("seg_fg", playGen, fgProdGen)
+        val handoff = PrebufferNpuHandoff(maxWaitMs = 5_000L)
+        handoff.markAcquired()
+
+        val writerStarted = CountDownLatch(1)
+        val transitionDone = CountDownLatch(1)
+        val writerDone = CountDownLatch(1)
+        val readerResult = AtomicBoolean(true)
+        val readerDone = CountDownLatch(1)
+        val interleavingFired = AtomicBoolean(false)
+
+        val writer = Thread({
+            assertTrue(writerStarted.await(2, TimeUnit.SECONDS))
+            withLivenessTransition(seq) {
+                guard.invalidateAll()
+                prodGen.incrementAndGet()
+                handle.markCancelled()
+            }
+            // Signal right after withLivenessTransition restores seq to EVEN, before acquiring handoff lock in wakeAll().
+            transitionDone.countDown()
+            handoff.wakeAll()
+            handle.cancel()
+            writerDone.countDown()
+        }, "seqlock-writer-handoff")
+
+        val reader = Thread({
+            val released = handoff.awaitRelease {
+                handle.isStale(
+                    destroyed = { false },
+                    genGuard = guard,
+                    currentProducerGen = prodGen::get,
+                    transitionSeq = seq,
+                    afterReadLivenessForTest = {
+                        if (interleavingFired.compareAndSet(false, true)) {
+                            writerStarted.countDown()
+                            assertTrue(transitionDone.await(2, TimeUnit.SECONDS))
+                        }
+                    },
+                )
+            }
+            readerResult.set(released)
+            readerDone.countDown()
+        }, "seqlock-reader-handoff")
+
+        writer.start()
+        reader.start()
+        assertTrue("Deadlock or timeout in prebufferNpuHandoff awaitRelease + seqlock writer", readerDone.await(2, TimeUnit.SECONDS))
+        assertTrue(writerDone.await(2, TimeUnit.SECONDS))
+        assertTrue(interleavingFired.get())
+        assertFalse("awaitRelease must exit as stale without waiting for release", readerResult.get())
+        assertTrue(handle.isStale({ false }, guard, prodGen::get, seq))
+        assertEquals(0L, seq.get() and 1L)
+    }
+
+    @Test
+    fun r2_p1_2_automaticHandoffBlockedByExplicitStopWhileManualSkipUnaffected() {
+        assertTrue(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = true))
+        assertFalse(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = false))
+        assertFalse(isAutomaticHandoffBlockedByStop(automatic = false, explicitlyStopped = true))
+        assertFalse(isAutomaticHandoffBlockedByStop(automatic = false, explicitlyStopped = false))
+    }
+
+    @Test
+    fun r2_p2_1_resumeCandidateCancelledAtomicallyYieldsNoPromotionOrLaunch() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen = guard.nextPlayback()
+        prodGen.incrementAndGet()
+        val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val segB = newPrebufferHandle("seg_B", playGen, pbGen)
+        segB.npuReleased = true
+        segB.startGateOpened = true
+        assertTrue(segB.tryMarkReadyForStreamingHandoffLocked(false, guard, prodGen.get(), true))
+
+        // Candidate is cancelled right before remote Play runs prepareCrossfadeOrPromotionLocked.
+        var activePrebuf: StreamProducerHandle? = segB
+        assertTrue(detachFailedUnpromotedPrebufferLocked(segB, { activePrebuf }) { activePrebuf = null })
+        assertNull(
+            promoteActivePrebufferAtomicLocked(
+                destroyed = false,
+                thermalAllowed = true,
+                prebuf = activePrebuf,
+                activeForeground = null,
+                genGuard = guard,
+                producerGen = prodGen,
+                livenessTransitionSeq = seq,
+                advancePlaybackGen = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.NONE,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = activePrebuf != null,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
     }
 }
