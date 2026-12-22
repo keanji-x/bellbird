@@ -70,8 +70,8 @@ void main() {
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
       expect(decoded['loop_depth'], 1);
-      expect(decoded['dit_steps'], 8);
-      expect(decoded['dit_cache'], 2);
+      expect(decoded['dit_steps'], 6);
+      expect(decoded['dit_cache'], 1);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
       expect(decoded['timesignature'], '4');
@@ -3086,6 +3086,65 @@ void main() {
         expect(json['duration_secs'], 42.0);
         expect(json['continue_rolling'], isTrue);
         expect(json['rolling_session_id'], 'roll_42');
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=6, dit_cache=1) when selected from studio',
+      (tester) async {
+        const initialTune = MusicTuneConfig(
+          presetId: 'lofi_piano',
+          renderMode: MusicRenderMode.studio,
+        );
+        MusicTuneConfig? appliedTune;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: AppStrings.supportedLocales,
+            localizationsDelegates: AppStrings.localizationsDelegates,
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_sheet_extreme'),
+                  onPressed: () async {
+                    appliedTune = await showRadioTuneSheet(
+                      context: context,
+                      palette: MorandiPalette.slateMist,
+                      currentTune: initialTune,
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const Key('open_tune_sheet_extreme')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_render_extreme')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_render_extreme')));
+        await tester.pump();
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_apply_btn')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+
+        expect(appliedTune, isNotNull);
+        expect(appliedTune!.renderMode, MusicRenderMode.extreme);
+        final json =
+            jsonDecode(appliedTune!.toRequestJson(seed: 99))
+                as Map<String, dynamic>;
+        expect(json['loop_depth'], 1);
+        expect(json['dit_steps'], 6);
+        expect(json['dit_cache'], 1);
         expect(tester.takeException(), isNull);
       },
     );
