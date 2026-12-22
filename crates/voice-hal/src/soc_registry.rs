@@ -744,7 +744,7 @@ mod tests {
                 assert_eq!(e.backend, "qnn");
                 assert_eq!(e.target_tag, "qnn:v75");
                 assert_eq!(e.hexagon_arch, 75);
-                assert_eq!(e.status, SocSupportStatus::Compat);
+                assert_eq!(e.status, SocSupportStatus::Verified);
             }
             other => panic!("expected Matched(sm8650), got {other:?}"),
         }
@@ -826,6 +826,130 @@ mod tests {
             AccelAuthPolicy::Denied {
                 reason: "soc_id_model_conflict"
             }
+        );
+
+        // Xiaomi 14 Pro base SM8650 (Issue #68, linux qcom,ids.h soc_id=557) also resolves as Verified.
+        let base = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("Qualcomm"),
+            soc_model: Some("SM8650"),
+            soc_id: Some("557"),
+            ..Default::default()
+        });
+        assert!(matches!(
+            base,
+            SocIdentityResolution::Matched(e)
+                if e.id == "sm8650" && e.status == SocSupportStatus::Verified && e.target_tag == "qnn:v75"
+        ));
+        assert_eq!(
+            authorize_accel(&base),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "sm8650",
+                backend_id: "qnn",
+                target_tag: "qnn:v75",
+                hexagon_arch: 75,
+                native_w4a16: true,
+            }
+        );
+    }
+
+    #[test]
+    fn sm7675_matches_soc_id_632_detect_only_and_guards_conflict() {
+        // Real-device OnePlus Ace 3V (PJF110, Issue #122): SM7675 with soc_id=632.
+        // QAIRT 2.53.0 confirms Lamma (soc_model=70, v73, VTCM=4MB) lacks native HTP FP16,
+        // so it must stay detect_only and fail-closed to CPU.
+        let full = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM7675"),
+            soc_id: Some("632"),
+            soc_family: Some("Snapdragon"),
+            hardware: Some("qcom"),
+            ..Default::default()
+        });
+        match full {
+            SocIdentityResolution::Matched(e) => {
+                assert_eq!(e.id, "sm7675");
+                assert_eq!(e.status, SocSupportStatus::DetectOnly);
+                assert_eq!(e.target_tag, "qnn:v73");
+                assert_eq!(e.qnn_soc_model, 0);
+            }
+            other => panic!("expected Matched(sm7675), got {other:?}"),
+        }
+        assert_eq!(
+            authorize_accel(&full),
+            AccelAuthPolicy::Denied {
+                reason: "soc_detect_only"
+            }
+        );
+        assert_eq!(parse_authorized_qualcomm_model("SM7675"), None);
+        assert_eq!(parse_authorized_qualcomm_soc_id("632"), None);
+
+        // Numeric soc_id 632 without vendor proof stays NumericCandidateOnly -> Denied.
+        let numeric_only = resolve_soc_identity(&SocSignals {
+            soc_id: Some("632"),
+            ..Default::default()
+        });
+        assert!(matches!(
+            numeric_only,
+            SocIdentityResolution::NumericCandidateOnly(e) if e.id == "sm7675"
+        ));
+        assert_eq!(
+            authorize_accel(&numeric_only),
+            AccelAuthPolicy::Denied {
+                reason: "missing_qualcomm_vendor_evidence"
+            }
+        );
+
+        // Numeric soc_id 632 with positive Qualcomm vendor proof still denies runtime offload.
+        let id_with_vendor = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("Qualcomm"),
+            soc_id: Some("632"),
+            ..Default::default()
+        });
+        assert!(matches!(
+            id_with_vendor,
+            SocIdentityResolution::Matched(e)
+                if e.id == "sm7675" && e.status == SocSupportStatus::DetectOnly
+        ));
+        assert_eq!(
+            authorize_accel(&id_with_vendor),
+            AccelAuthPolicy::Denied {
+                reason: "soc_detect_only"
+            }
+        );
+
+        // Cross-signal conflicts between SM7675 (detect_only, v73) and SM8550 (compat, v73, 519)
+        // must fail-closed in both directions.
+        for (model, id) in [("SM7675", "519"), ("SM8550", "632")] {
+            let conflict = resolve_soc_identity(&SocSignals {
+                soc_manufacturer: Some("Qualcomm"),
+                soc_model: Some(model),
+                soc_id: Some(id),
+                ..Default::default()
+            });
+            assert_eq!(
+                conflict,
+                SocIdentityResolution::Conflict {
+                    reason: "soc_id_model_conflict"
+                }
+            );
+            assert_eq!(
+                authorize_accel(&conflict),
+                AccelAuthPolicy::Denied {
+                    reason: "soc_id_model_conflict"
+                }
+            );
+        }
+
+        // Non-Qualcomm numeric collision with 632 never matches Qualcomm sm7675.
+        let mtk = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("MediaTek"),
+            soc_model: Some("MT6989"),
+            soc_id: Some("632"),
+            ..Default::default()
+        });
+        assert_eq!(
+            mtk,
+            SocIdentityResolution::KnownNonQualcomm { vendor: "mediatek" }
         );
     }
 

@@ -51,7 +51,7 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 
 [反馈问题](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml)　·　[提交设备记录](https://github.com/keanji-x/bellbird/blob/main/docs/AI_ONBOARDING.zh-CN.md)
 
-当前支持具备原生 `W4A16` 的高通骁龙旗舰芯片：**`v85`**（骁龙 8 Elite Gen 6）、**`v81`**（骁龙 8 Elite Gen 5）、**`v79`**（骁龙 8 至尊版）、**`v75`**（骁龙 8 Gen 3）与 **`v73`**（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 仍为 `detect_only`，待实机验证 `soc_id`）。明确不支持 **`v69`**（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。联发科天玑（如 9400+）因 NeuroPilot SDK 闭源（需 NDA）且实测设备上未向第三方应用开放 `libneuron*_adapter*.so`，规划后续独立走 Vulkan Compute GPU 路线。
+当前支持具备原生 `W4A16` 的高通骁龙旗舰芯片：**`v85`**（骁龙 8 Elite Gen 6）、**`v81`**（骁龙 8 Elite Gen 5）、**`v79`**（骁龙 8 至尊版）、**`v75`**（骁龙 8 Gen 3，已双真机验证）与 **`v73`**（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 仍保持 `detect_only`——经 QAIRT 2.53.0 实证其 `v73` HTP 缺少原生 FP16 支持，报 `3110` 错误，无法加载当前 FP16/混合精度 `v73` 模型包，需后续独立纯整数 QDQ 导出）。明确不支持 **`v69`**（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。联发科天玑（如 9400+）因 NeuroPilot SDK 闭源（需 NDA）且实测设备上未向第三方应用开放 `libneuron*_adapter*.so`，规划后续独立走 Vulkan Compute GPU 路线。
 
 ## 开发与许可
 

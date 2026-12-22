@@ -3342,6 +3342,34 @@ void main() {
         supportTier: 'detect_only',
         litertPluginBundled: true,
       );
+      const qcomSm7675DetectOnly = DeviceModelGuideInfo(
+        socModel: 'SM7675',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v73',
+        hexagonArch: 'v73',
+        supportTier: 'detect_only',
+        litertPluginBundled: true,
+      );
+      const qcomSm8650Verified = DeviceModelGuideInfo(
+        socModel: 'SM8650',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v75',
+        hexagonArch: 'v75',
+        supportTier: 'verified',
+      );
+      const qcomSm8650QVerified = DeviceModelGuideInfo(
+        socModel: 'SM8650Q',
+        hardware: 'qcom',
+        vendor: 'qualcomm',
+        targetTag: 'qnn:v75',
+        hexagonArch: 'v75',
+        supportTier: 'verified',
+      );
+      expect(qcomSm7675DetectOnly.chipSupportState, ChipSupportState.needsAdaptation);
+      expect(qcomSm8650Verified.chipSupportState, ChipSupportState.supported);
+      expect(qcomSm8650QVerified.chipSupportState, ChipSupportState.supported);
       const qcomUnknown = DeviceModelGuideInfo(
         socModel: 'SM9999',
         hardware: 'qcom',
@@ -3362,6 +3390,7 @@ void main() {
       );
       expect(resolveCatalogTargetForDevice(entryBoth, qcomV69), isNull);
       expect(resolveCatalogTargetForDevice(entryBoth, qcomDetectOnly), isNull);
+      expect(resolveCatalogTargetForDevice(entryBoth, qcomSm7675DetectOnly), isNull);
       expect(resolveCatalogTargetForDevice(entryLitertOnly, qcomUnknown), isNull);
       expect(resolveCatalogTargetForDevice(entryLitertOnly, conflict), isNull);
 

@@ -205,6 +205,25 @@ class DeviceModelGuideTest {
         )
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, qcomConflict.chipSupportState)
 
+        // SM7675 (detect_only, soc_id=632) vs SM8550 (compat, soc_id=519) MUST fail-closed both ways.
+        val sm7675Vs519 = resolveDeviceModelGuideInfo(
+            socModel = "SM7675",
+            hardware = "qcom",
+            board = "pineapple",
+            sysfsSocId = 519,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, sm7675Vs519.chipSupportState)
+        assertEquals("unknown", sm7675Vs519.targetTag)
+        val sm8550Vs632 = resolveDeviceModelGuideInfo(
+            socModel = "SM8550",
+            hardware = "qcom",
+            board = "kalama",
+            sysfsSocId = 632,
+        )
+        assertEquals("SM7675", sm8550Vs632.displaySocCode)
+        assertEquals("detect_only", sm8550Vs632.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, sm8550Vs632.chipSupportState)
+
         // Numeric soc_id alone with NO Qualcomm vendor evidence MUST NOT promote to supported.
         val numericOnly = resolveDeviceModelGuideInfo(
             socModel = "",
@@ -213,6 +232,13 @@ class DeviceModelGuideTest {
             sysfsSocId = 618,
         )
         assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, numericOnly.chipSupportState)
+        val numericOnly632 = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            sysfsSocId = 632,
+        )
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, numericOnly632.chipSupportState)
 
         // Unknown Qualcomm SM9999 on a board containing gs101_dev MUST stay Qualcomm needs_adaptation, not Google.
         val qcomBoardNotGoogle = resolveDeviceModelGuideInfo(
@@ -305,11 +331,24 @@ class DeviceModelGuideTest {
         assertEquals("SM8650Q", tablet.displaySocCode)
         assertEquals("qnn:v75", tablet.targetTag)
         assertEquals("v75", tablet.hexagonArch)
-        assertEquals("compat", tablet.supportTier)
+        assertEquals("verified", tablet.supportTier)
         assertEquals(CHIP_SUPPORT_SUPPORTED, tablet.chipSupportState)
         assertEquals("", tablet.unsupportedReason)
         assertEquals("", tablet.recommendedPackFilename)
         assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v75", tablet.downloadUrl)
+
+        val base = resolveDeviceModelGuideInfo(
+            socModel = "SM8650",
+            hardware = "qcom",
+            board = "pineapple",
+            sysfsSocId = 557,
+        )
+        assertEquals("SM8650", base.displaySocCode)
+        assertEquals("qnn:v75", base.targetTag)
+        assertEquals("v75", base.hexagonArch)
+        assertEquals("verified", base.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, base.chipSupportState)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v75", base.downloadUrl)
     }
 
     @Test
@@ -437,6 +476,19 @@ class DeviceModelGuideTest {
             assertEquals("", info.unsupportedReason)
             assertEquals(MODEL_GUIDE_OTHER_URL, info.downloadUrl)
         }
+
+        val sm7675Real = resolveDeviceModelGuideInfo(
+            socModel = "SM7675",
+            hardware = "qcom",
+            board = "pineapple",
+            sysfsSocId = 632,
+        )
+        assertEquals("SM7675", sm7675Real.displaySocCode)
+        assertEquals("qualcomm", sm7675Real.vendor)
+        assertEquals("qnn:v73", sm7675Real.targetTag)
+        assertEquals("detect_only", sm7675Real.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, sm7675Real.chipSupportState)
+        assertEquals(MODEL_GUIDE_OTHER_URL, sm7675Real.downloadUrl)
 
         val unknownSm = resolveDeviceModelGuideInfo(
             socModel = "SM9999",

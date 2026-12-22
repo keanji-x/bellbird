@@ -327,3 +327,20 @@ def test_codegen_string_literal_escaping() -> None:
     codegen = _load_codegen_module()
     assert codegen._kt_string('A"B\\C$D\n\t') == '"A\\"B\\\\C\\$D\\n\\t"'
     assert codegen._dart_string("A'B\\C$D\n\t") == "'A\\'B\\\\C\\$D\\n\\t'"
+
+
+def test_sm8650_verified_and_v73_no_fp16_detect_only_invariants() -> None:
+    registry = tomllib.loads(SOC_REGISTRY_PATH.read_text(encoding="utf-8"))
+    arches = {entry["arch"]: entry for entry in registry["hexagon_arch"]}
+    socs = {entry["id"]: entry for entry in registry["soc"]}
+
+    assert arches[73]["default_qnn_soc_model"] == 43
+    assert socs["sm8650"]["status"] == "verified"
+    assert socs["sm8650"]["soc_ids"] == [557, 696]
+    assert socs["sm7675"]["soc_ids"] == [632]
+    assert socs["sm7675"]["qnn_soc_model"] == 0
+    assert socs["sm7675"]["status"] == "detect_only"
+    for soc_id in ("sm8635", "sm8735"):
+        assert socs[soc_id]["soc_ids"] == []
+        assert socs[soc_id]["qnn_soc_model"] == 0
+        assert socs[soc_id]["status"] == "detect_only"

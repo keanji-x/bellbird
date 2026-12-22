@@ -626,7 +626,13 @@ def test_validate_models_catalog_enforces_client_parser_parity(manifest, tmp_pat
 
 @pytest.mark.parametrize("value", [True, 1, "true"])
 def test_community_report_cannot_promote_chip(manifest, value):
-    manifest["devices"][1]["device"]["verified"] = value
+    # sm8550 remains `compat` in soc_registry.toml; a community report must not promote it.
+    manifest["devices"][4]["device"] = {
+        "zh": "测试机型",
+        "en": "Test Device",
+        "issue": 99,
+        "verified": value,
+    }
     with pytest.raises(ValueError, match="verification"):
         catalog(manifest)
 

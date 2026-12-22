@@ -189,12 +189,12 @@ function showGuidance(reason, chipInfo = null) {
         ? `${en ? chipInfo.en : chipInfo.zh} · ${chipInfo.code}`
         : tr("待验证高通芯片", "Qualcomm chipset");
     titleEl.textContent = tr(
-      "芯片待实机验证（暂未开放适配）",
-      "Chipset awaiting device verification",
+      "暂不支持当前 FP16/混合精度 v73 模型包（detect_only）",
+      "Incompatible with current FP16/mixed-FP16 v73 packs (detect_only)",
     );
     bodyEl.textContent = tr(
-      `已识别到 ${label}，但尚未收集实机 soc_id 与 NPU 验收记录。请运行零权限 Bellbird-Detect.apk 提交设备报告，协助我们尽快开放适配。`,
-      `Recognized ${label}, pending real-device soc_id and NPU verification. Run zero-permission Bellbird-Detect.apk and file a device report to help enable support.`,
+      `已识别到 ${label}，但 QAIRT 2.53.0 实证其 v73 HTP 缺少原生 FP16 运算能力（报 error 3110），无法加载当前 v73 模型包。请勿下载以免白耗流量，后续如需支持需独立纯整数 QDQ 导出。`,
+      `Recognized ${label}, but QAIRT 2.53.0 confirms its v73 HTP lacks native FP16 support (error 3110) and cannot load current v73 packs. Avoid downloading for now; future support requires integer-only QDQ graphs.`,
     );
     scopeEl.textContent = supportedSummary();
     actionsEl.append(
