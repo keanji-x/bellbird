@@ -69,8 +69,9 @@ void main() {
       expect(decoded['caption'], 'soft saxophone over midnight rain');
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
+      expect(decoded['loop_depth'], 1);
       expect(decoded['dit_steps'], 8);
-      expect(decoded['dit_cache'], 1);
+      expect(decoded['dit_cache'], 2);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
       expect(decoded['timesignature'], '4');
@@ -96,6 +97,17 @@ void main() {
               as Map<String, dynamic>;
       expect(clampedHigh['duration_secs'], 120.0);
 
+      final turboJson =
+          jsonDecode(
+                tune
+                    .copyWith(renderMode: MusicRenderMode.turbo)
+                    .toRequestJson(seed: 2051),
+              )
+              as Map<String, dynamic>;
+      expect(turboJson['loop_depth'], 2);
+      expect(turboJson['dit_steps'], 8);
+      expect(turboJson['dit_cache'], 1);
+
       final studioTune = tune.copyWith(
         renderMode: MusicRenderMode.studio,
         fastStart: false,
@@ -106,11 +118,12 @@ void main() {
       final studioJson =
           jsonDecode(studioTune.toRequestJson(seed: 2052))
               as Map<String, dynamic>;
+      expect(studioJson['loop_depth'], 2);
       expect(studioJson['dit_steps'], 15);
       expect(studioJson['dit_cache'], 0);
       expect(
         studioTune.copyWith(
-          renderMode: MusicRenderMode.turbo,
+          renderMode: MusicRenderMode.extreme,
           fastStart: true,
         ),
         equals(tune),
@@ -896,6 +909,7 @@ void main() {
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
       expect(req1['duration_secs'], 5.12);
+      expect(req1['loop_depth'], 2);
       expect(req1['dit_steps'], 15);
       expect(req1['dit_cache'], 0);
 
@@ -915,6 +929,7 @@ void main() {
           jsonDecode(fake.musicPrebufferCalls.first.requestJson)
               as Map<String, dynamic>;
       expect(prebufReq['duration_secs'], 30.0);
+      expect(prebufReq['loop_depth'], 2);
       expect(prebufReq['dit_steps'], 15);
       expect(prebufReq['dit_cache'], 0);
 
@@ -939,6 +954,7 @@ void main() {
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
       expect(tuneReq['duration_secs'], 5.12);
+      expect(tuneReq['loop_depth'], 2);
       expect(tuneReq['dit_steps'], 8);
       expect(tuneReq['dit_cache'], 1);
 
@@ -2874,21 +2890,30 @@ void main() {
         // Explicitly clear indie_vocal default lyrics -> pure instrumental override.
         await tester.enterText(find.byKey(const Key('radio_tune_lyrics_field')), '');
         await tester.pump();
-        // Switch render mode to Studio 16-NFE (>= 48dp touch targets) and toggle Fast Start off.
+        // Switch render mode across all 3 chips (>= 48dp touch targets) and toggle Fast Start off.
         await tester.ensureVisible(
-          find.byKey(const Key('radio_tune_render_turbo')),
+          find.byKey(const Key('radio_tune_render_extreme')),
         );
         await tester.pump();
+        final extremeSize = tester.getSize(
+          find.byKey(const Key('radio_tune_render_extreme')),
+        );
         final turboSize = tester.getSize(
           find.byKey(const Key('radio_tune_render_turbo')),
         );
         final studioSize = tester.getSize(
           find.byKey(const Key('radio_tune_render_studio')),
         );
+        expect(extremeSize.width, greaterThanOrEqualTo(48.0));
+        expect(extremeSize.height, greaterThanOrEqualTo(48.0));
         expect(turboSize.width, greaterThanOrEqualTo(48.0));
         expect(turboSize.height, greaterThanOrEqualTo(48.0));
         expect(studioSize.width, greaterThanOrEqualTo(48.0));
         expect(studioSize.height, greaterThanOrEqualTo(48.0));
+        await tester.tap(find.byKey(const Key('radio_tune_render_turbo')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_render_extreme')));
+        await tester.pump();
         await tester.tap(find.byKey(const Key('radio_tune_render_studio')));
         await tester.pump();
         await tester.ensureVisible(
@@ -2916,6 +2941,7 @@ void main() {
             jsonDecode(fake.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;
         expect(appliedReq['lyrics'], '');
+        expect(appliedReq['loop_depth'], 2);
         expect(appliedReq['dit_steps'], 15);
         expect(appliedReq['dit_cache'], 0);
         expect(appliedReq['duration_secs'], 30.0);
@@ -3054,6 +3080,7 @@ void main() {
                   ),
                 )
                 as Map<String, dynamic>;
+        expect(json['loop_depth'], 2);
         expect(json['dit_steps'], 15);
         expect(json['dit_cache'], 0);
         expect(json['duration_secs'], 42.0);
@@ -3175,6 +3202,11 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_render_extreme')),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
           await tester.ensureVisible(
             find.byKey(const Key('radio_tune_render_turbo')),
           );

@@ -314,6 +314,17 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
                 runSpacing: 4,
                 children: [
                   _PresetChip(
+                    key: const Key('radio_tune_render_extreme'),
+                    label: s.radioTuneRenderExtremeLabel,
+                    selected: _renderMode == MusicRenderMode.extreme,
+                    accent: pal.accent,
+                    hairline: hairline,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _renderMode = MusicRenderMode.extreme);
+                    },
+                  ),
+                  _PresetChip(
                     key: const Key('radio_tune_render_turbo'),
                     label: s.radioTuneRenderTurboLabel,
                     selected: _renderMode == MusicRenderMode.turbo,

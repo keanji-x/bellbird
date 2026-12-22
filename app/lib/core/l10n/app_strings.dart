@@ -2274,6 +2274,11 @@ class AppStrings {
     es: 'Modo de render',
     zh: '渲染模式',
   );
+  String get radioTuneRenderExtremeLabel => _pick(
+    en: 'Max',
+    es: 'Máx',
+    zh: '极限',
+  );
   String get radioTuneRenderTurboLabel => _pick(
     en: 'Turbo 9-NFE',
     es: 'Turbo 9-NFE',
@@ -2285,9 +2290,9 @@ class AppStrings {
     zh: '无损 16 步',
   );
   String get radioTuneRenderModeHint => _pick(
-    en: 'Turbo is faster; Studio keeps full 16-step DiT',
-    es: 'Turbo es rápido; Estudio usa 16 pasos DiT',
-    zh: '极速档响应更快；无损档保留完整 16 步 DiT',
+    en: 'Max: fastest · Turbo: balanced · Studio: 16-step',
+    es: 'Máx: rápido · Turbo: equilibrio · Estudio: 16',
+    zh: '极限最快 · 极速均衡 · 无损完整 16 步 DiT',
   );
   String get radioTuneFastStartLabel => _pick(
     en: 'Fast start (5s)',

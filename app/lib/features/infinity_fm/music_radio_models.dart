@@ -111,13 +111,19 @@ class RadioPreset {
   }
 }
 
-/// DiT diffusion render profile mapping to `MusicRequestParams` (`dit_steps` / `dit_cache`).
+/// DiT/LM render profile mapping to `MusicRequestParams` (`loop_depth` / `dit_steps` / `dit_cache`).
 enum MusicRenderMode {
-  turbo(ditSteps: 8, ditCache: 1),
-  studio(ditSteps: 15, ditCache: 0);
+  extreme(loopDepth: 1, ditSteps: 8, ditCache: 2),
+  turbo(loopDepth: 2, ditSteps: 8, ditCache: 1),
+  studio(loopDepth: 2, ditSteps: 15, ditCache: 0);
 
-  const MusicRenderMode({required this.ditSteps, required this.ditCache});
+  const MusicRenderMode({
+    required this.loopDepth,
+    required this.ditSteps,
+    required this.ditCache,
+  });
 
+  final int loopDepth;
   final int ditSteps;
   final int ditCache;
 }
@@ -135,7 +141,7 @@ class MusicTuneConfig {
     this.durationSecs = 30.0,
     this.rollingContinuation = false,
     this.fastStart = true,
-    this.renderMode = MusicRenderMode.turbo,
+    this.renderMode = MusicRenderMode.extreme,
   });
 
   final String presetId;
@@ -156,7 +162,7 @@ class MusicTuneConfig {
   /// segment while prebuffered and subsequent segments keep full duration.
   final bool fastStart;
 
-  /// DiT diffusion steps/cache profile (`turbo` 9-NFE vs `studio` 16-NFE).
+  /// LM loop depth + DiT diffusion steps/cache profile (`extreme`/`turbo`/`studio`).
   final MusicRenderMode renderMode;
 
   RadioPreset get preset => RadioPreset.byId(presetId);
@@ -204,6 +210,7 @@ class MusicTuneConfig {
       'caption': effectiveCaption,
       'lyrics': effectiveLyrics,
       'duration_secs': reqDuration,
+      'loop_depth': renderMode.loopDepth,
       'dit_steps': renderMode.ditSteps,
       'dit_cache': renderMode.ditCache,
       'bpm': effectiveBpm,
