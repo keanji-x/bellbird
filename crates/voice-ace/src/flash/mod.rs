@@ -363,6 +363,11 @@ fn parse_perf_hint(raw: Option<&str>) -> PerfHint {
 
 type AssetBinding = ([u8; 16], (usize, usize, usize, usize, usize));
 
+struct GraphsState {
+    active: Option<Arc<BTreeMap<String, Graph>>>,
+    epoch: u64,
+}
+
 /// Model-owned handle wrapping a group of compiled ACE subgraphs on an ABI v3 plugin.
 pub struct Flash {
     backend: Arc<dyn AccelBackend>,
@@ -373,7 +378,8 @@ pub struct Flash {
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: PerfHint,
-    graphs: Mutex<Option<BTreeMap<String, Graph>>>,
+    graphs: Mutex<GraphsState>,
+    activate_lock: Mutex<()>,
 }
 
 impl Flash {
@@ -418,28 +424,33 @@ impl Flash {
             let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
             catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
         }
-        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(None) })
+        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }), activate_lock: Mutex::new(()) })
+    }
+
+    fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {
+        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+        Ok(guard.active.clone())
     }
 
     /// Verify that an active recurrent shard matches the caller's `(capacity, hidden, ctrl_w)`.
     pub fn verify_recurrent_shard(&self, id: &str, capacity: usize, hidden: usize, ctrl_w: usize) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let spec = guard.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
+        let graphs = self.active_graphs()?;
+        let spec = graphs.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
             .ok_or_else(|| invalid(format!("recurrent graph not active: {id}")))?;
         check_recurrent_match(spec, capacity, hidden, ctrl_w)
     }
 
     /// Effective prefill chunk size (`16` or `1`) actually backed by a `.pf16.ctx.onnx` sibling.
     pub fn effective_prefill_chunk(&self, id: &str) -> Result<usize, TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        guard.as_ref().and_then(|m| m.get(id)).map(|g| g.effective_prefill)
+        let graphs = self.active_graphs()?;
+        graphs.as_ref().and_then(|m| m.get(id)).map(|g| g.effective_prefill)
             .ok_or_else(|| invalid(format!("graph not active: {id}")))
     }
 
     /// Whether an active stateless graph accepts an input of `elems` floats (primary or sibling).
     pub fn supports_input_len(&self, id: &str, elems: usize) -> bool {
-        self.graphs.lock().ok().and_then(|g| {
-            let gr = g.as_ref()?.get(id)?;
+        self.active_graphs().ok().flatten().and_then(|g| {
+            let gr = g.get(id)?;
             let gi = gr.inputs.first()?;
             Some(gr.inputs.len() == 1 && (gi.len == elems || gr.pfs.iter().any(|(pi, _)| pi.len == elems)))
         }).unwrap_or(false)
@@ -447,8 +458,8 @@ impl Flash {
 
     /// Return reflected `.v8` verify-sibling metadata for an active recurrent shard, if loaded.
     pub fn recurrent_verify_info(&self, id: &str) -> Result<Option<RecurrentVerifyInfo>, TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let spec = guard.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
+        let graphs = self.active_graphs()?;
+        let spec = graphs.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
             .ok_or_else(|| invalid(format!("recurrent graph not active: {id}")))?;
         Ok(spec.verify_n.map(|verify_n| RecurrentVerifyInfo {
             verify_n,
@@ -465,8 +476,8 @@ impl Flash {
     }
 
     pub fn run_into(&self, id: &str, x: &[f32], y: &mut Vec<f32>, offset: usize, cancel: &CancelToken) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         if g.inputs.len() != 1 {
             return Err(invalid(if g.inputs.is_empty() { "graph requires run_recurrent_slot" } else { "graph requires run_multi" }));
         }
@@ -488,8 +499,8 @@ impl Flash {
 
     /// Execute a multi-input stateless graph (e.g. masked varlen `dit0/1/2` and `tail`).
     pub fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         if g.recurrent.is_some() {
             return Err(invalid("recurrent graph requires run_recurrent_slot"));
         }
@@ -519,8 +530,8 @@ impl Flash {
         &self, id: &str, hidden_in: &[f32], ctrl_in: &[f32], n: usize,
         slot: u8, pos: usize, hidden_out: &mut [f32], ext: RecurrentExtArgs<'_>, cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.recurrent.as_ref().ok_or_else(|| invalid("graph is not recurrent stateful"))?;
         let (n_u, h_u, c_u) = validate_recurrent_call(spec, hidden_in.len(), ctrl_in.len(), hidden_out.len(), n, pos)?;
         let (gr, gc) = spec.gdn_shape;
@@ -567,8 +578,8 @@ impl Flash {
         &self, id: &str, hidden_in: &[f32], ctrl_in: &[f32],
         slot: u8, pos: usize, hidden_out: &mut [f32], cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
         if pos > spec.max_seq {
             return Err(invalid(format!("kv_pair draft pos={pos} > max_seq={}", spec.max_seq)));
@@ -596,8 +607,8 @@ impl Flash {
         &self, id: &str, taps_in: &[f32], rope_in: &[f32], n: usize,
         slot: u8, pos: usize, cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
         let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
         if n == 0 || n != a.seq_len || pos.checked_add(n).is_none_or(|e| e > spec.max_seq)
@@ -620,8 +631,8 @@ impl Flash {
     pub fn append_kv_pair_rows(
         &self, id: &str, slot: u8, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        let g = guard.as_ref().and_then(|m| m.get(id)).ok_or_else(|| invalid("graph not active"))?;
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
         let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
         if m == 0 || !m.is_multiple_of(a.seq_len) || pos.checked_add(m).is_none_or(|e| e > spec.max_seq)
@@ -662,16 +673,25 @@ impl LoadedModel for Flash {
     fn arch(&self) -> &str { "ace_music" }
     fn npu_policy(&self) -> NpuPolicy { NpuPolicy::ExclusiveNpu }
     fn residency(&self) -> ResidencyState {
-        if self.graphs.lock().is_ok_and(|m| m.is_some()) { ResidencyState::Active } else { ResidencyState::Parked }
+        if self.graphs.lock().is_ok_and(|g| g.active.is_some()) { ResidencyState::Active } else { ResidencyState::Parked }
     }
     fn memory_footprint(&self) -> MemoryFootprint { MemoryFootprint::default() }
     fn park_npu(&self) -> Result<(), TtsError> {
-        self.graphs.lock().map_err(|_| invalid("lock poisoned"))?.take();
+        let old = {
+            let mut guard = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.active.take()
+        };
+        drop(old);
         Ok(())
     }
     fn activate_npu(&self) -> Result<(), TtsError> {
-        let mut guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
-        if guard.is_some() { return Ok(()); }
+        let _activate_guard = self.activate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let start_epoch = {
+            let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+            if guard.active.is_some() { return Ok(()); }
+            guard.epoch
+        };
         let mut graphs = BTreeMap::new();
         for (name, s) in &self.catalog {
             let fp = if self.flat_layout {
@@ -707,7 +727,19 @@ impl LoadedModel for Flash {
             let handle = self.backend.open_subgraph(name, &dir, fp, self.perf)?;
             graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, kv_pair, effective_prefill, handle });
         }
-        *guard = Some(graphs);
+        let built = Arc::new(graphs);
+        let (discarded, superseded) = {
+            let mut guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
+            if guard.epoch != start_epoch {
+                (Some(built), true)
+            } else {
+                (guard.active.replace(built), false)
+            }
+        };
+        drop(discarded);
+        if superseded {
+            return Err(TtsError::Cancelled);
+        }
         Ok(())
     }
     fn is_healthy(&self) -> bool { !self.backend.health().is_poisoned() }
@@ -972,5 +1004,124 @@ mod tests {
         if std::env::var_os("ACE_PERF_HINT").is_none() {
             assert_eq!(perf_hint_from_env(), PerfHint::Burst);
         }
+    }
+
+    #[test]
+    fn flash_short_locks_allow_park_during_run_and_activate() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Condvar};
+
+        struct BlockingSg {
+            h: Arc<AccelBackendHealth>,
+            info: voice_hal::plugin_abi::AccelInfo,
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for BlockingSg {
+            fn drop(&mut self) { self.dropped.store(true, Ordering::SeqCst); }
+        }
+        impl CompiledSubgraph for BlockingSg {
+            fn subgraph_id(&self) -> &str { "blk" }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                {
+                    let (mu, cv) = &*self.entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (mu, cv) = &*self.release;
+                let mut g = mu.lock().unwrap();
+                while !*g { g = cv.wait(g).unwrap(); }
+                for o in outs { o.data.fill(1.0); }
+                Ok(())
+            }
+        }
+        struct BlockingBe {
+            h: Arc<AccelBackendHealth>,
+            open_entered: Arc<(Mutex<bool>, Condvar)>,
+            open_release: Arc<(Mutex<bool>, Condvar)>,
+            run_entered: Arc<(Mutex<bool>, Condvar)>,
+            run_release: Arc<(Mutex<bool>, Condvar)>,
+            sg_dropped: Arc<AtomicBool>,
+            block_open: AtomicBool,
+        }
+        impl AccelBackend for BlockingBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if self.block_open.load(Ordering::SeqCst) {
+                    {
+                        let (mu, cv) = &*self.open_entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (mu, cv) = &*self.open_release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g { g = cv.wait(g).unwrap(); }
+                }
+                let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(BlockingSg { h: self.h.clone(), info, entered: self.run_entered.clone(), release: self.run_release.clone(), dropped: self.sg_dropped.clone() }))
+            }
+        }
+
+        let tmp = TempTestDir::new("flash_short_lock");
+        std::fs::write(tmp.0.join("front.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#)).unwrap();
+        let open_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let open_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let run_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let run_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let sg_dropped = Arc::new(AtomicBool::new(false));
+        let be = Arc::new(BlockingBe {
+            h: Arc::new(AccelBackendHealth::new()),
+            open_entered: open_entered.clone(), open_release: open_release.clone(),
+            run_entered: run_entered.clone(), run_release: run_release.clone(),
+            sg_dropped: sg_dropped.clone(), block_open: AtomicBool::new(true),
+        });
+        let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x11; 16]), None).unwrap());
+
+        // 1. park_npu completes immediately while activate_npu is blocked in open_subgraph;
+        //    the superseded activation returns Err(Cancelled) and drops the built subgraph.
+        let f_act = flash.clone();
+        let act_th = std::thread::spawn(move || f_act.activate_npu());
+        {
+            let (mu, cv) = &*open_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        flash.park_npu().unwrap();
+        {
+            let (mu, cv) = &*open_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(matches!(act_th.join().unwrap(), Err(TtsError::Cancelled)));
+        assert_eq!(flash.residency(), ResidencyState::Parked);
+        assert!(sg_dropped.load(Ordering::SeqCst));
+
+        // 2. park_npu completes immediately while run_into is blocked inside run_guarded;
+        //    run_into still finishes cleanly via its cloned Arc, then drops the subgraph.
+        sg_dropped.store(false, Ordering::SeqCst);
+        be.block_open.store(false, Ordering::SeqCst);
+        flash.activate_npu().unwrap();
+        let f_run = flash.clone();
+        let run_th = std::thread::spawn(move || f_run.run("front", &[0.0; 4], &CancelToken::new()));
+        {
+            let (mu, cv) = &*run_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        flash.park_npu().unwrap();
+        assert_eq!(flash.residency(), ResidencyState::Parked);
+        assert!(!sg_dropped.load(Ordering::SeqCst), "in-flight run holds Arc until completion");
+        {
+            let (mu, cv) = &*run_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(run_th.join().unwrap().unwrap(), vec![1.0; 4]);
+        assert!(sg_dropped.load(Ordering::SeqCst));
     }
 }
