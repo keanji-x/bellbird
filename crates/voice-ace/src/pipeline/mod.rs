@@ -242,6 +242,17 @@ impl NpuStageGate {
         }
     }
 
+    fn try_acquire_for_park(&self) -> Result<NpuStageGuard<'_>, TtsError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.holder.is_some() {
+            return Err(TtsError::Internal(
+                "AceMusicPipeline NPU stage busy".into(),
+            ));
+        }
+        st.holder = Some(std::thread::current().id());
+        Ok(NpuStageGuard { gate: self })
+    }
+
     #[cfg(test)]
     fn is_held(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).holder.is_some()
@@ -406,7 +417,11 @@ impl LatentDecoder for PrioritizedDecoder {
         let _guard = self
             .gate
             .acquire(self.ticket, &self.cancel, &self.local_cancel)?;
-        self.inner.decode_128(latents_128x128, spectrum_out)
+        self.inner.decode_128(latents_128x128, spectrum_out)?;
+        if self.cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        Ok(())
     }
 }
 
@@ -552,7 +567,32 @@ enum NpuGroupSlot {
     Flow,
 }
 
-type ResidentSlot = Option<(Vec<String>, Flash)>;
+impl NpuGroupSlot {
+    fn other(self) -> Self {
+        match self {
+            Self::Lm => Self::Flow,
+            Self::Flow => Self::Lm,
+        }
+    }
+}
+
+enum OpenGroupError {
+    Cancelled,
+    Unhealthy(TtsError),
+    Failed(TtsError),
+}
+
+impl OpenGroupError {
+    fn into_tts_error(self) -> TtsError {
+        match self {
+            Self::Cancelled => TtsError::Cancelled,
+            Self::Unhealthy(err) | Self::Failed(err) => err,
+        }
+    }
+}
+
+type ResidentSlot = Option<(Vec<String>, Arc<Flash>)>;
+type DualFlashPair = (Arc<Flash>, Arc<Flash>);
 
 struct ResidentNpuGroups {
     lm: ResidentSlot,
@@ -569,23 +609,27 @@ impl ResidentNpuGroups {
         }
     }
 
-    fn park_and_drop(slot: &mut ResidentSlot) {
-        if let Some((_, flash)) = slot.take() {
+    fn park_and_drop_detached(flash: Option<Arc<Flash>>) {
+        if let Some(flash) = flash {
             let _ = flash.park_npu();
         }
     }
 
     fn park_all(&mut self) {
-        Self::park_and_drop(&mut self.lm);
-        Self::park_and_drop(&mut self.flow);
+        Self::park_and_drop_detached(self.lm.take().map(|(_, f)| f));
+        Self::park_and_drop_detached(self.flow.take().map(|(_, f)| f));
     }
 
+    fn ids_match(cur: &[String], ids: &[&str]) -> bool {
+        cur.len() == ids.len() && cur.iter().zip(ids).all(|(a, &b)| a == b)
+    }
+
+    #[cfg(test)]
     fn matches(slot: &ResidentSlot, ids: &[&str]) -> bool {
         slot.as_ref().is_some_and(|(cur, f)| {
             f.residency() == ResidencyState::Active
                 && f.is_healthy()
-                && cur.len() == ids.len()
-                && cur.iter().zip(ids).all(|(a, &b)| a == b)
+                && Self::ids_match(cur, ids)
         })
     }
 
@@ -596,82 +640,11 @@ impl ResidentNpuGroups {
         }
     }
 
-    fn ensure_slot(
-        &mut self,
-        pipe: &AceMusicPipeline,
-        cfg: &AceConfig,
-        slot: NpuGroupSlot,
-        ids: &[&str],
-        cancel: &CancelToken,
-    ) -> Result<(), TtsError> {
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        let dual_enabled = self.dual_residency_enabled;
-        let (target, other) = self.slot_pair(slot);
-        if Self::matches(target, ids) {
-            return Ok(());
-        }
-        Self::park_and_drop(target);
-        if !dual_enabled {
-            Self::park_and_drop(other);
-        }
-        let open_and_activate = || -> Result<Flash, TtsError> {
-            let flash = pipe.open_group(cfg, ids, cancel)?;
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            flash.activate_npu()?;
-            Ok(flash)
-        };
-        let flash = match open_and_activate() {
-            Ok(f) => f,
-            Err(err) if !matches!(err, TtsError::Cancelled) && dual_enabled && other.is_some() => {
-                Self::park_and_drop(other);
-                self.dual_residency_enabled = false;
-                if cancel.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
-                open_and_activate()?
-            }
-            Err(err) => return Err(err),
-        };
-        let owned_ids: Vec<String> = ids.iter().map(|&s| s.to_string()).collect();
+    fn slot_pair_ref(&self, slot: NpuGroupSlot) -> (&ResidentSlot, &ResidentSlot) {
         match slot {
-            NpuGroupSlot::Lm => self.lm = Some((owned_ids, flash)),
-            NpuGroupSlot::Flow => self.flow = Some((owned_ids, flash)),
+            NpuGroupSlot::Lm => (&self.lm, &self.flow),
+            NpuGroupSlot::Flow => (&self.flow, &self.lm),
         }
-        Ok(())
-    }
-
-    fn ensure_dual_resident(
-        &mut self,
-        pipe: &AceMusicPipeline,
-        cfg: &AceConfig,
-        lm_ids: &[&str],
-        flow_ids: &[&str],
-        cancel: &CancelToken,
-    ) -> Result<bool, TtsError> {
-        if !self.dual_residency_enabled {
-            return Ok(false);
-        }
-        self.ensure_slot(pipe, cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
-        self.ensure_slot(pipe, cfg, NpuGroupSlot::Flow, flow_ids, cancel)?;
-        Ok(self.dual_residency_enabled && self.lm.is_some() && self.flow.is_some())
-    }
-
-    fn get(&self, slot: NpuGroupSlot) -> Result<&Flash, TtsError> {
-        let entry = match slot {
-            NpuGroupSlot::Lm => self.lm.as_ref(),
-            NpuGroupSlot::Flow => self.flow.as_ref(),
-        };
-        entry
-            .map(|(_, f)| f)
-            .ok_or_else(|| TtsError::Internal("resident NPU slot unexpectedly empty".into()))
-    }
-
-    fn get_both(&self) -> Result<(&Flash, &Flash), TtsError> {
-        Ok((self.get(NpuGroupSlot::Lm)?, self.get(NpuGroupSlot::Flow)?))
     }
 }
 
@@ -776,20 +749,33 @@ impl AceMusicPipeline {
         if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {
             return false;
         }
-        if let Ok(guard) = self.resident.try_lock() {
-            if guard.lm.as_ref().is_some_and(|(_, f)| !f.is_healthy())
-                || guard.flow.as_ref().is_some_and(|(_, f)| !f.is_healthy())
-            {
-                return false;
-            }
-        }
-        true
+        let (lm, flow) = {
+            let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.lm.as_ref().map(|(_, f)| f.clone()),
+                guard.flow.as_ref().map(|(_, f)| f.clone()),
+            )
+        };
+        lm.is_none_or(|f| f.is_healthy()) && flow.is_none_or(|f| f.is_healthy())
     }
 
     /// Park and drop both LM and Flow resident `Flash` handles so CDSP VA is freed immediately.
+    ///
+    /// Atomically try-acquires `npu_gate` so direct calls during `warmup()`, `generate_*()`,
+    /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until both
+    /// detached slots finish `park_npu()`/`Drop`, while keeping `resident` and `npu_gate.state`
+    /// mutexes strictly unlocked during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
-        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-        guard.park_all();
+        let _gate = self.npu_gate.try_acquire_for_park()?;
+        let (lm, flow) = {
+            let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.lm.take().map(|(_, f)| f),
+                guard.flow.take().map(|(_, f)| f),
+            )
+        };
+        ResidentNpuGroups::park_and_drop_detached(lm);
+        ResidentNpuGroups::park_and_drop_detached(flow);
         Ok(())
     }
 
@@ -818,11 +804,201 @@ impl AceMusicPipeline {
         }
     }
 
-    fn open_and_activate_group(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, TtsError> {
-        let flash = self.open_group(cfg, ids, cancel)?;
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        flash.activate_npu()?;
+    fn open_and_activate_checked(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, OpenGroupError> {
+        if cancel.is_cancelled() { return Err(OpenGroupError::Cancelled); }
+        if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {
+            return Err(OpenGroupError::Unhealthy(TtsError::Internal(
+                "NPU backend health is poisoned".into(),
+            )));
+        }
+        let flash = self.open_group(cfg, ids, cancel).map_err(|err| match err {
+            TtsError::Cancelled => OpenGroupError::Cancelled,
+            other => OpenGroupError::Failed(other),
+        })?;
+        if cancel.is_cancelled() { return Err(OpenGroupError::Cancelled); }
+        flash.activate_npu().map_err(|err| match err {
+            TtsError::Cancelled => OpenGroupError::Cancelled,
+            other => OpenGroupError::Failed(other),
+        })?;
+        if !flash.is_healthy() {
+            let _ = flash.park_npu();
+            return Err(OpenGroupError::Unhealthy(TtsError::Internal(
+                "opened NPU backend is unhealthy".into(),
+            )));
+        }
         Ok(flash)
+    }
+
+    fn evict_slot_if_same(&self, slot: NpuGroupSlot, expected: &Arc<Flash>) {
+        let detached = {
+            let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            let (target, _) = guard.slot_pair(slot);
+            if target.as_ref().is_some_and(|(_, f)| Arc::ptr_eq(f, expected)) {
+                target.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        };
+        ResidentNpuGroups::park_and_drop_detached(detached);
+    }
+
+    fn evict_unhealthy_slots(&self) {
+        let (lm, flow) = {
+            let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.lm.as_ref().map(|(_, f)| f.clone()),
+                guard.flow.as_ref().map(|(_, f)| f.clone()),
+            )
+        };
+        if let Some(f) = lm {
+            if !f.is_healthy() {
+                self.evict_slot_if_same(NpuGroupSlot::Lm, &f);
+            }
+        }
+        if let Some(f) = flow {
+            if !f.is_healthy() {
+                self.evict_slot_if_same(NpuGroupSlot::Flow, &f);
+            }
+        }
+    }
+
+    fn evict_slot_and_unhealthy_other(&self, slot: NpuGroupSlot, expected: &Arc<Flash>) {
+        let (detached_target, maybe_other) = {
+            let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            let (target, other) = guard.slot_pair(slot);
+            let dt = if target.as_ref().is_some_and(|(_, f)| Arc::ptr_eq(f, expected)) {
+                target.take().map(|(_, f)| f)
+            } else {
+                None
+            };
+            let other_clone = other.as_ref().map(|(_, f)| f.clone());
+            (dt, other_clone)
+        };
+        ResidentNpuGroups::park_and_drop_detached(detached_target);
+        if let Some(other_flash) = maybe_other {
+            if !other_flash.is_healthy() {
+                self.evict_slot_if_same(slot.other(), &other_flash);
+            }
+        }
+    }
+
+    /// Ensure `slot` holds an active, healthy `Flash` matching `ids` without holding
+    /// `self.resident.lock()` across disk I/O, `open_subgraph`, or QNN `Drop`.
+    /// Rejects unhealthy/poisoned backends before publication and evicts unhealthy siblings.
+    /// When `allow_evict_other` is `false` (used by speculative `warmup()`), a non-cancelled,
+    /// healthy-backend open/activate failure leaves the other resident slot intact and preserves
+    /// `dual_residency_enabled`.
+    fn ensure_resident_slot(
+        &self,
+        cfg: &AceConfig,
+        slot: NpuGroupSlot,
+        ids: &[&str],
+        allow_evict_other: bool,
+        cancel: &CancelToken,
+    ) -> Result<Arc<Flash>, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let existing = {
+            let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            let (target, _) = guard.slot_pair_ref(slot);
+            target
+                .as_ref()
+                .filter(|(cur, _)| ResidentNpuGroups::ids_match(cur, ids))
+                .map(|(_, f)| f.clone())
+        };
+        if let Some(flash) = existing {
+            if flash.residency() == ResidencyState::Active && flash.is_healthy() {
+                return Ok(flash);
+            }
+        }
+        let (detached_target, detached_other, dual_enabled, other_present) = {
+            let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            let dual_enabled = guard.dual_residency_enabled;
+            let (target, other) = guard.slot_pair(slot);
+            let dt = target.take().map(|(_, f)| f);
+            let d_other = if !dual_enabled {
+                other.take().map(|(_, f)| f)
+            } else {
+                None
+            };
+            let other_present = other.is_some();
+            (dt, d_other, dual_enabled, other_present)
+        };
+        ResidentNpuGroups::park_and_drop_detached(detached_target);
+        ResidentNpuGroups::park_and_drop_detached(detached_other);
+
+        let flash = match self.open_and_activate_checked(cfg, ids, cancel) {
+            Ok(f) => Arc::new(f),
+            Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
+            Err(OpenGroupError::Unhealthy(err)) => {
+                self.evict_unhealthy_slots();
+                return Err(err);
+            }
+            Err(OpenGroupError::Failed(_))
+                if allow_evict_other && dual_enabled && other_present =>
+            {
+                let evicted_other = {
+                    let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                    guard.dual_residency_enabled = false;
+                    let (_, other) = guard.slot_pair(slot);
+                    other.take().map(|(_, f)| f)
+                };
+                ResidentNpuGroups::park_and_drop_detached(evicted_other);
+                match self.open_and_activate_checked(cfg, ids, cancel) {
+                    Ok(f) => Arc::new(f),
+                    Err(OpenGroupError::Unhealthy(u_err)) => {
+                        self.evict_unhealthy_slots();
+                        return Err(u_err);
+                    }
+                    Err(other_err) => return Err(other_err.into_tts_error()),
+                }
+            }
+            Err(OpenGroupError::Failed(err)) => return Err(err),
+        };
+        if !flash.is_healthy() {
+            ResidentNpuGroups::park_and_drop_detached(Some(flash));
+            self.evict_unhealthy_slots();
+            return Err(TtsError::Internal("opened NPU backend is unhealthy".into()));
+        }
+        if cancel.is_cancelled() {
+            ResidentNpuGroups::park_and_drop_detached(Some(flash));
+            return Err(TtsError::Cancelled);
+        }
+        let owned_ids: Vec<String> = ids.iter().map(|&s| s.to_string()).collect();
+        let superseded = {
+            let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            let (target, _) = guard.slot_pair(slot);
+            target.replace((owned_ids, flash.clone())).map(|(_, f)| f)
+        };
+        ResidentNpuGroups::park_and_drop_detached(superseded);
+        Ok(flash)
+    }
+
+    fn ensure_dual_resident_unlocked(
+        &self,
+        cfg: &AceConfig,
+        lm_ids: &[&str],
+        flow_ids: &[&str],
+        cancel: &CancelToken,
+    ) -> Result<Option<DualFlashPair>, TtsError> {
+        let dual_enabled = self
+            .resident
+            .lock()
+            .map_err(|_| invalid("resident NPU lock poisoned"))?
+            .dual_residency_enabled;
+        if !dual_enabled {
+            return Ok(None);
+        }
+        let _lm = self.ensure_resident_slot(cfg, NpuGroupSlot::Lm, lm_ids, true, cancel)?;
+        let _flow = self.ensure_resident_slot(cfg, NpuGroupSlot::Flow, flow_ids, true, cancel)?;
+        let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+        if guard.dual_residency_enabled {
+            if let (Some((_, lm)), Some((_, flow))) = (guard.lm.as_ref(), guard.flow.as_ref()) {
+                return Ok(Some((lm.clone(), flow.clone())));
+            }
+        }
+        Ok(None)
     }
 
     /// Open a transient Stage 1 text-encoder group. On single-group devices, proactively parks
@@ -830,33 +1006,49 @@ impl AceMusicPipeline {
     /// slots on non-cancelled open/activate failure WITHOUT disabling `dual_residency_enabled`.
     fn with_ephemeral_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        {
+        let (pre_lm, pre_flow) = {
             let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
             if !guard.dual_residency_enabled {
-                guard.park_all();
+                (guard.lm.take().map(|(_, f)| f), guard.flow.take().map(|(_, f)| f))
+            } else {
+                (None, None)
             }
-        }
-        let flash = match self.open_and_activate_group(cfg, ids, cancel) {
+        };
+        ResidentNpuGroups::park_and_drop_detached(pre_lm);
+        ResidentNpuGroups::park_and_drop_detached(pre_flow);
+        let flash = match self.open_and_activate_checked(cfg, ids, cancel) {
             Ok(f) => f,
-            Err(err) if !matches!(err, TtsError::Cancelled) => {
-                let parked_any = {
+            Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
+            Err(OpenGroupError::Unhealthy(err)) => {
+                self.evict_unhealthy_slots();
+                return Err(err);
+            }
+            Err(OpenGroupError::Failed(err)) => {
+                let (park_lm, park_flow) = {
                     let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-                    let had_any = guard.lm.is_some() || guard.flow.is_some();
-                    if had_any {
-                        guard.park_all();
-                    }
-                    had_any
+                    (guard.lm.take().map(|(_, f)| f), guard.flow.take().map(|(_, f)| f))
                 };
+                let parked_any = park_lm.is_some() || park_flow.is_some();
+                ResidentNpuGroups::park_and_drop_detached(park_lm);
+                ResidentNpuGroups::park_and_drop_detached(park_flow);
                 if !parked_any {
                     return Err(err);
                 }
-                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                self.open_and_activate_group(cfg, ids, cancel)?
+                self.open_and_activate_checked(cfg, ids, cancel).map_err(|e| match e {
+                    OpenGroupError::Unhealthy(u_err) => {
+                        self.evict_unhealthy_slots();
+                        u_err
+                    }
+                    other => other.into_tts_error(),
+                })?
             }
-            Err(err) => return Err(err),
         };
         let res = f(&flash);
+        let unhealthy = !flash.is_healthy();
         let _ = flash.park_npu();
+        if res.is_err() || unhealthy {
+            self.evict_unhealthy_slots();
+        }
         res
     }
 
@@ -868,14 +1060,12 @@ impl AceMusicPipeline {
         cancel: &CancelToken,
         f: impl FnOnce(&Flash) -> Result<T, TtsError>,
     ) -> Result<T, TtsError> {
-        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-        guard.ensure_slot(self, cfg, slot, ids, cancel)?;
-        let flash = guard.get(slot)?;
-        let res = f(flash);
+        let flash = self.ensure_resident_slot(cfg, slot, ids, true, cancel)?;
+        let res = f(&flash);
         let unhealthy = !flash.is_healthy();
-        if res.is_err() || unhealthy {
-            let (target, _) = guard.slot_pair(slot);
-            ResidentNpuGroups::park_and_drop(target);
+        let non_cancel_err = res.as_ref().is_err_and(|e| !matches!(e, TtsError::Cancelled));
+        if non_cancel_err || unhealthy {
+            self.evict_slot_and_unhealthy_other(slot, &flash);
         }
         res
     }
@@ -946,26 +1136,31 @@ impl AceMusicPipeline {
             choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None, None);
         let flow_shard_refs = flow_shards.as_refs();
 
-        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-        if guard.dual_residency_enabled {
-            guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
-            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            match guard.ensure_dual_resident(self, &cfg, lm_ids, &flow_shard_refs, cancel) {
-                Ok(true) => {}
-                Ok(false) => {
-                    // Simultaneous open fell back to single-group; re-warm LM for Stage 2.
-                    if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-                    guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
-                }
+        self.ensure_resident_slot(&cfg, NpuGroupSlot::Lm, lm_ids, true, cancel)?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let dual_enabled = self
+            .resident
+            .lock()
+            .map_err(|_| invalid("resident NPU lock poisoned"))?
+            .dual_residency_enabled;
+        if dual_enabled {
+            match self.ensure_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, false, cancel) {
+                Ok(_) => {}
                 Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
-                Err(_) => {
-                    // LM opened successfully earlier; keep warmup non-fatal if Flow failed.
+                Err(err) => {
+                    // Speculative Flow preload failed alongside resident LM.
+                    // If the backend became unhealthy (e.g. shared AccelBackendHealth poisoned),
+                    // evict unhealthy slots and surface the error instead of returning Ok(()).
+                    if !self.is_healthy() {
+                        self.evict_unhealthy_slots();
+                        return Err(err);
+                    }
+                    if self.resident.lock().unwrap_or_else(|e| e.into_inner()).lm.is_none() {
+                        return Err(err);
+                    }
                 }
             }
-        } else {
-            guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
         }
-        drop(guard);
         drop(npu_guard);
         Ok(())
     }
@@ -1157,16 +1352,13 @@ impl AceMusicPipeline {
             let (_use_short_dit, flow_shards, flow_frames, dit_seq, eff_text_budget) =
                 choose_flow_group(&cfg, p_len, l_len, None, resolved_reference.as_deref());
             let flow_shard_refs = flow_shards.as_refs();
-            let mut res_guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-            let dual_ok = res_guard.ensure_dual_resident(
-                self, &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, cancel,
-            )?;
-            if dual_ok {
+            if let Some((lm_flash, flow_flash)) = self.ensure_dual_resident_unlocked(
+                &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, cancel,
+            )? {
                 let pad_left = eff_text_budget - (p_len + l_len);
                 let max_overlap = flow::window_overlap(flow_frames);
                 let redo_cap = max_overlap.min(ROLLING_REDO_FRAMES);
                 let t_lm_start = wall_ms();
-                let mut res_guard_opt = Some(res_guard);
                 struct IntraStreamOut {
                     music_tokens: Vec<usize>,
                     latents: Vec<f32>,
@@ -1186,24 +1378,10 @@ impl AceMusicPipeline {
                     let emitted_cell = Cell::new(0usize);
                     let target_samples_cell = Cell::new(prepared.target_frames.saturating_mul(samples_per_latent_f32));
 
-                    let res_guard_ref = res_guard_opt.as_ref().expect("resident guard held");
-                    let (lm_flash, flow_flash) = match res_guard_ref.get_both() {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            let _ = res_guard_ref;
-                            drop(res_guard_opt.take());
-                            drop(lat_tx_opt.take());
-                            drop(npu_guard.take());
-                            drop(pcm_rx_opt.take());
-                            let _ = gpu_handle.join();
-                            return Err(err);
-                        }
-                    };
                     if let Err(err) = flow_flash.verify_bound_assets(&cfg, &self.assets) {
-                        if let Some(g) = res_guard_opt.as_mut() {
-                            ResidentNpuGroups::park_and_drop(&mut g.flow);
+                        if !matches!(err, TtsError::Cancelled) || !flow_flash.is_healthy() {
+                            self.evict_slot_and_unhealthy_other(NpuGroupSlot::Flow, &flow_flash);
                         }
-                        drop(res_guard_opt.take());
                         drop(lat_tx_opt.take());
                         drop(npu_guard.take());
                         drop(pcm_rx_opt.take());
@@ -1212,16 +1390,15 @@ impl AceMusicPipeline {
                     }
 
                     let start_res = dspark_flash::start_dspark_flash_session(
-                        lm_flash, &self.assets, &cfg, markov, &prepared.lm_prefix_ids,
+                        &lm_flash, &self.assets, &cfg, markov, &prepared.lm_prefix_ids,
                         prepared.target_frames, req.seed, req.sample_params, cancel,
                     );
                     let (mut lm_backend, mut lm_session) = match start_res {
                         Ok(pair) => pair,
                         Err(err) => {
-                            if let Some(g) = res_guard_opt.as_mut() {
-                                ResidentNpuGroups::park_and_drop(&mut g.lm);
+                            if !matches!(err, TtsError::Cancelled) || !lm_flash.is_healthy() {
+                                self.evict_slot_and_unhealthy_other(NpuGroupSlot::Lm, &lm_flash);
                             }
-                            drop(res_guard_opt.take());
                             drop(lat_tx_opt.take());
                             drop(npu_guard.take());
                             drop(pcm_rx_opt.take());
@@ -1262,7 +1439,6 @@ impl AceMusicPipeline {
                         Some(v) => v,
                         None => {
                             drop(lm_backend);
-                            drop(res_guard_opt.take());
                             drop(lat_tx_opt.take());
                             drop(npu_guard.take());
                             drop(pcm_rx_opt.take());
@@ -1274,7 +1450,6 @@ impl AceMusicPipeline {
                         Some(v) => v,
                         None => {
                             drop(lm_backend);
-                            drop(res_guard_opt.take());
                             drop(lat_tx_opt.take());
                             drop(npu_guard.take());
                             drop(pcm_rx_opt.take());
@@ -1284,7 +1459,7 @@ impl AceMusicPipeline {
                     };
                     let mut done_nfe_steps = 0usize;
                     let mut ctx = flow::FlowWindowCtx {
-                        model: flow_flash,
+                        model: &flow_flash,
                         assets: &self.assets,
                         cfg: &cfg,
                         shards: &flow_shards,
@@ -1470,19 +1645,16 @@ impl AceMusicPipeline {
                     }
 
                     drop(lm_backend);
-                    // Evict any slot that errored or became unhealthy before releasing the resident lock.
-                    if let Some(g) = res_guard_opt.as_mut() {
-                        let lm_bad = loop_err.is_some() || g.lm.as_ref().is_some_and(|(_, f)| !f.is_healthy());
-                        let flow_bad = loop_err.is_some() || g.flow.as_ref().is_some_and(|(_, f)| !f.is_healthy());
-                        if lm_bad {
-                            ResidentNpuGroups::park_and_drop(&mut g.lm);
-                        }
-                        if flow_bad {
-                            ResidentNpuGroups::park_and_drop(&mut g.flow);
-                        }
+                    // Evict any slot that hit a non-Cancelled error or became unhealthy.
+                    // Clean cancellation preserves healthy resident LM/Flow sessions for reuse.
+                    let non_cancel_err = loop_err.as_ref().is_some_and(|e| !matches!(e, TtsError::Cancelled));
+                    if non_cancel_err || !lm_flash.is_healthy() {
+                        self.evict_slot_if_same(NpuGroupSlot::Lm, &lm_flash);
+                    }
+                    if non_cancel_err || !flow_flash.is_healthy() {
+                        self.evict_slot_if_same(NpuGroupSlot::Flow, &flow_flash);
                     }
                     if let Some(err) = loop_err {
-                        drop(res_guard_opt.take());
                         drop(lat_tx_opt.take());
                         drop(npu_guard.take());
                         drop(pcm_rx_opt.take());
@@ -1497,9 +1669,8 @@ impl AceMusicPipeline {
                         .and_then(|n| n.checked_mul(samples_per_latent_f32))
                         .ok_or_else(|| invalid("target_samples overflow"))?;
 
-                    // Drop resident mutex BEFORE on_npu_released and drop(npu_guard) so the next
-                    // segment can immediately acquire npu_guard and reuse resident sessions in 0 ms.
-                    drop(res_guard_opt.take());
+                    // `self.resident` is already unlocked; notify listener before releasing `npu_guard`
+                    // so the next segment immediately reuses resident sessions in 0 ms.
                     drop(lat_tx_opt.take());
                     if !cancel.is_cancelled() {
                         on_npu_released(&retained);
@@ -1554,8 +1725,7 @@ impl AceMusicPipeline {
                     latents: stream_res.latents, timings, resolved_language: prepared.resolved_language,
                 });
             }
-            // Dual residency fell back to single-group: drop lock and run monolithic LM-then-DiT.
-            drop(res_guard);
+            // Dual residency fell back to single-group: run monolithic LM-then-DiT.
         }
 
         // Monolithic path: Stage 2 (ComposingLm) then Stage 3 (RenderingFlow || DecodingAudio).
@@ -3192,7 +3362,7 @@ mod tests {
         ).unwrap();
         poisoned_flash.activate_npu().unwrap();
         assert!(!poisoned_flash.is_healthy());
-        pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), poisoned_flash));
+        pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), Arc::new(poisoned_flash)));
         assert!(!pipe.is_healthy());
         assert!(!ResidentNpuGroups::matches(&pipe.resident.lock().unwrap().lm, music::shard_ids()));
         pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -3680,7 +3850,8 @@ mod tests {
         assert!(matches!(c_pipe.warmup(&req, &tok), Err(TtsError::Cancelled)));
         assert!(c_counts.lock().unwrap().is_empty());
 
-        // 3. Flow failure during warmup after LM opened stays non-fatal.
+        // 3. Flow failure during warmup after LM opened stays non-fatal, keeps LM resident,
+        //    and preserves `dual_residency_enabled` so transient failures never cripple dual residency.
         let f_counts = Arc::new(Mutex::new(HashMap::new()));
         let f_pipe = AceMusicPipeline::with_backend_and_decoder(
             assets, tmp.0.clone(), cfg,
@@ -3689,6 +3860,466 @@ mod tests {
         );
         assert!(f_pipe.warmup(&req, &CancelToken::new()).is_ok());
         assert_eq!(f_counts.lock().unwrap().get("music0").copied(), Some(1));
+        {
+            let g = f_pipe.resident.lock().unwrap();
+            assert!(g.lm.is_some(), "LM must remain resident when speculative Flow warmup fails");
+            assert!(g.flow.is_none(), "Flow must remain empty after open failure");
+            assert!(g.dual_residency_enabled, "speculative Flow warmup failure must NOT disable dual_residency_enabled");
+        }
+    }
+
+    #[test]
+    fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_and_poison_park() {
+        use std::collections::{HashMap, HashSet};
+
+        struct HealthTrackSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, active: Arc<Mutex<HashSet<String>>> }
+        impl Drop for HealthTrackSg { fn drop(&mut self) { self.active.lock().unwrap().remove(&self.id); } }
+        impl CompiledSubgraph for HealthTrackSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct HealthTrackBe {
+            health: Arc<AccelBackendHealth>,
+            open_counts: Arc<Mutex<HashMap<String, usize>>>,
+            active: Arc<Mutex<HashSet<String>>>,
+        }
+        impl AccelBackend for HealthTrackBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                *self.open_counts.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+                self.active.lock().unwrap().insert(id.to_string());
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(HealthTrackSg { id: id.to_string(), health: self.health.clone(), info, active: self.active.clone() }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_cancel_reuse_health");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x45; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "cancel reuse".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. Cancelled song keeps healthy resident LM & Flow; next song opens 0 extra subgraphs.
+        let (counts, active, health) = (
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(AccelBackendHealth::new()),
+        );
+        let pipe = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(HealthTrackBe { health: health.clone(), open_counts: counts.clone(), active: active.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        ));
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        let after_first = counts.lock().unwrap().clone();
+        assert_eq!(after_first.get("music0").copied(), Some(1));
+        assert_eq!(after_first.get("dit0").copied(), Some(1));
+
+        let c_tok = CancelToken::new();
+        let err = pipe.generate_song(&req, &c_tok, &mut |p| {
+            if p.stage == MusicStage::RenderingFlow && p.current >= 1 {
+                c_tok.cancel();
+            }
+        });
+        assert!(matches!(err, Err(TtsError::Cancelled)));
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(*counts.lock().unwrap(), after_first, "cancelled song must not evict healthy resident LM/Flow");
+
+        // 1b. Cancellation mid-stateful-step (ComposingLm) also retains healthy resident LM & Flow,
+        //     and direct park_resident_npu() from callback returns busy Err without deadlocking.
+        let lm_cancel = CancelToken::new();
+        let mut saw_park_busy_in_cb = false;
+        let lm_err = pipe.generate_song(&req, &lm_cancel, &mut |p| {
+            if p.stage == MusicStage::ComposingLm && !saw_park_busy_in_cb {
+                saw_park_busy_in_cb = pipe.park_resident_npu().is_err();
+                lm_cancel.cancel();
+            }
+        });
+        assert!(saw_park_busy_in_cb, "park_resident_npu must fail fast as busy inside active callback");
+        assert!(matches!(lm_err, Err(TtsError::Cancelled)));
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+        pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(*counts.lock().unwrap(), after_first, "mid-LM cancel must not evict healthy resident LM/Flow");
+
+        // 2. is_healthy() observes a poisoned resident Flash *during active inference* (no lock held).
+        //    Poison only the slot's Flash health (not backend_override) to prove resident inspection works.
+        let slot_health = Arc::new(AccelBackendHealth::new());
+        let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+        let separate_flash = Arc::new(Flash::from_backend(
+            Arc::new(HealthTrackBe { health: slot_health.clone(), open_counts: Arc::new(Mutex::new(HashMap::new())), active: active.clone() }),
+            &tmp.0, music::shard_ids(), perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
+        ).unwrap());
+        separate_flash.activate_npu().unwrap();
+        pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), separate_flash));
+        let mut saw_unhealthy = false;
+        let _ = pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::ComposingLm && !saw_unhealthy {
+                slot_health.poison();
+                saw_unhealthy = !pipe.is_healthy();
+            }
+        });
+        assert!(saw_unhealthy, "is_healthy() must observe poisoned resident Flash during active inference");
+
+        // 3. park_resident_npu() recovers a poisoned resident mutex and frees all active subgraphs.
+        let p_poison = pipe.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = p_poison.resident.lock().unwrap();
+            panic!("simulated poison");
+        }));
+        assert!(pipe.resident.is_poisoned());
+        pipe.park_resident_npu().unwrap();
+        assert!(pipe.resident.lock().unwrap_or_else(|e| e.into_inner()).lm.is_none());
+        assert!(pipe.resident.lock().unwrap_or_else(|e| e.into_inner()).flow.is_none());
+        assert!(active.lock().unwrap().is_empty(), "park_resident_npu must release CDSP subgraphs even when mutex is poisoned");
+        let _ = health;
+
+        // 4. PrioritizedDecoder checks cancel right after inner.decode_128 returns Ok.
+        struct CancellingDec(CancelToken);
+        impl LatentDecoder for CancellingDec {
+            fn decode_128(&self, _lat: &[f32], _out: &mut [f32]) -> Result<(), TtsError> {
+                self.0.cancel();
+                Ok(())
+            }
+        }
+        let dec_cancel = CancelToken::new();
+        let gate = Arc::new(GpuDecodeGate::new());
+        let pri = PrioritizedDecoder {
+            inner: Arc::new(CancellingDec(dec_cancel.clone())),
+            ticket: gate.allocate_ticket(),
+            gate,
+            cancel: dec_cancel,
+            local_cancel: CancelToken::new(),
+        };
+        let mut spec_out = vec![0.0f32; 8];
+        assert!(matches!(
+            pri.decode_128(&vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM], &mut spec_out),
+            Err(TtsError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_warmup() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SharedSg {
+            id: String,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            poison_on_music0_run: Arc<AtomicBool>,
+        }
+        impl CompiledSubgraph for SharedSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.id == "music0" && self.poison_on_music0_run.swap(false, Ordering::SeqCst) {
+                    self.health.poison();
+                    return Err("simulated fatal shared HTP fault".into());
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct SharedBe {
+            health: Arc<AccelBackendHealth>,
+            poison_on_music0_run: Arc<AtomicBool>,
+            block_dit0_open: Arc<AtomicBool>,
+            dit0_entered: Arc<(Mutex<bool>, Condvar)>,
+            dit0_release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl AccelBackend for SharedBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if id == "dit0" && self.block_dit0_open.swap(false, Ordering::SeqCst) {
+                    {
+                        let (mu, cv) = &*self.dit0_entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (mu, cv) = &*self.dit0_release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g { g = cv.wait(g).unwrap(); }
+                }
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(SharedSg { id: id.to_string(), health: self.health.clone(), info, poison_on_music0_run: self.poison_on_music0_run.clone() }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_park_busy_shared_poison");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x46; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "shared health test".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        let shared_health = Arc::new(AccelBackendHealth::new());
+        let poison_flag = Arc::new(AtomicBool::new(false));
+        let block_dit = Arc::new(AtomicBool::new(true));
+        let dit_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let dit_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let pipe = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(SharedBe {
+                health: shared_health.clone(),
+                poison_on_music0_run: poison_flag.clone(),
+                block_dit0_open: block_dit,
+                dit0_entered: dit_entered.clone(),
+                dit0_release: dit_release.clone(),
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        ));
+
+        // 1. Direct park_resident_npu() during blocked Flow open inside warmup() fails as busy
+        //    without racing or detaching LM; warmup() completes with both LM & Flow resident.
+        let p_warm = pipe.clone();
+        let r_warm = req.clone();
+        let warm_th = std::thread::spawn(move || p_warm.warmup(&r_warm, &CancelToken::new()));
+        {
+            let (mu, cv) = &*dit_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        assert!(pipe.park_resident_npu().is_err(), "park_resident_npu must fail while warmup holds npu_gate");
+        {
+            let (mu, cv) = &*dit_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        warm_th.join().unwrap().unwrap();
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        // 2. Single-slot failure poisoning shared AccelBackendHealth evicts BOTH LM and sibling Flow,
+        //    and subsequent same-request warmup() (text-cache hit) returns Err without republishing.
+        poison_flag.store(true, Ordering::SeqCst);
+        assert!(pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).is_err());
+        assert!(shared_health.is_poisoned());
+        {
+            let g = pipe.resident.lock().unwrap();
+            assert!(g.lm.is_none(), "poisoned LM must be evicted");
+            assert!(g.flow.is_none(), "unhealthy sibling Flow sharing poisoned health must also be evicted");
+        }
+        assert!(pipe.warmup(&req, &CancelToken::new()).is_err(), "warmup with text-cache hit must reject poisoned backend");
+        {
+            let g = pipe.resident.lock().unwrap();
+            assert!(g.lm.is_none());
+            assert!(g.flow.is_none());
+        }
+    }
+
+    #[test]
+    fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TeardownSg {
+            id: String,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            block_drop: Arc<AtomicBool>,
+            drop_entered: Arc<(Mutex<bool>, Condvar)>,
+            drop_release: Arc<(Mutex<bool>, Condvar)>,
+            poison_lyrics0_run: Arc<AtomicBool>,
+        }
+        impl Drop for TeardownSg {
+            fn drop(&mut self) {
+                if self.id == "music0" && self.block_drop.swap(false, Ordering::SeqCst) {
+                    {
+                        let (mu, cv) = &*self.drop_entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (mu, cv) = &*self.drop_release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g { g = cv.wait(g).unwrap(); }
+                }
+            }
+        }
+        impl CompiledSubgraph for TeardownSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.id == "lyrics0" && self.poison_lyrics0_run.swap(false, Ordering::SeqCst) {
+                    self.health.poison();
+                    return Err("simulated ephemeral lyrics0 shared fault".into());
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct TeardownBe {
+            health: Arc<AccelBackendHealth>,
+            block_drop: Arc<AtomicBool>,
+            drop_entered: Arc<(Mutex<bool>, Condvar)>,
+            drop_release: Arc<(Mutex<bool>, Condvar)>,
+            poison_lyrics0_run: Arc<AtomicBool>,
+            reopen_after_park: Arc<AtomicBool>,
+            track_reopen: Arc<AtomicBool>,
+        }
+        impl AccelBackend for TeardownBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if self.track_reopen.load(Ordering::SeqCst) {
+                    self.reopen_after_park.store(true, Ordering::SeqCst);
+                }
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(TeardownSg {
+                    id: id.to_string(),
+                    health: self.health.clone(),
+                    info,
+                    block_drop: self.block_drop.clone(),
+                    drop_entered: self.drop_entered.clone(),
+                    drop_release: self.drop_release.clone(),
+                    poison_lyrics0_run: self.poison_lyrics0_run.clone(),
+                }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_park_drop_ephemeral_poison");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x47; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let mk_req = |caption: &str| MusicRequest {
+            prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. park_resident_npu() holds npu_gate (with resident & gate.state unlocked) until Drop completes,
+        //    blocking concurrent warmup() and rejecting a second park_resident_npu().
+        let block_drop = Arc::new(AtomicBool::new(false));
+        let drop_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let drop_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reopen_after_park = Arc::new(AtomicBool::new(false));
+        let track_reopen = Arc::new(AtomicBool::new(false));
+        let pipe = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(TeardownBe {
+                health: Arc::new(AccelBackendHealth::new()),
+                block_drop: block_drop.clone(),
+                drop_entered: drop_entered.clone(),
+                drop_release: drop_release.clone(),
+                poison_lyrics0_run: Arc::new(AtomicBool::new(false)),
+                reopen_after_park: reopen_after_park.clone(),
+                track_reopen: track_reopen.clone(),
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        ));
+        pipe.warmup(&mk_req("first prompt"), &CancelToken::new()).unwrap();
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        block_drop.store(true, Ordering::SeqCst);
+        track_reopen.store(true, Ordering::SeqCst);
+        let p_park = pipe.clone();
+        let park_th = std::thread::spawn(move || p_park.park_resident_npu());
+        {
+            let (mu, cv) = &*drop_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        // Mutexes are unlocked during Drop while npu_gate stays held.
+        assert!(pipe.resident.try_lock().is_ok_and(|g| g.lm.is_none() && g.flow.is_none()));
+        assert!(pipe.npu_gate.is_held());
+        assert!(pipe.park_resident_npu().is_err(), "second park_resident_npu must fail while teardown holds npu_gate");
+
+        let p_warm = pipe.clone();
+        let warm_th = std::thread::spawn(move || p_warm.warmup(&mk_req("first prompt"), &CancelToken::new()));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!reopen_after_park.load(Ordering::SeqCst), "warmup must wait until park teardown drops npu_gate");
+
+        {
+            let (mu, cv) = &*drop_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        park_th.join().unwrap().unwrap();
+        warm_th.join().unwrap().unwrap();
+        assert!(reopen_after_park.load(Ordering::SeqCst));
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        // 2. Dual warmup -> text-cache miss -> lyrics0 run fails and poisons shared health ->
+        //    BOTH resident LM and Flow slots are immediately evicted.
+        let shared_health2 = Arc::new(AccelBackendHealth::new());
+        let poison_lyrics0 = Arc::new(AtomicBool::new(false));
+        let pipe2 = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(TeardownBe {
+                health: shared_health2.clone(),
+                block_drop: Arc::new(AtomicBool::new(false)),
+                drop_entered: Arc::new((Mutex::new(false), Condvar::new())),
+                drop_release: Arc::new((Mutex::new(false), Condvar::new())),
+                poison_lyrics0_run: poison_lyrics0.clone(),
+                reopen_after_park: Arc::new(AtomicBool::new(false)),
+                track_reopen: Arc::new(AtomicBool::new(false)),
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        pipe2.warmup(&mk_req("cached station"), &CancelToken::new()).unwrap();
+        assert!(pipe2.resident.lock().unwrap().lm.is_some());
+        assert!(pipe2.resident.lock().unwrap().flow.is_some());
+
+        poison_lyrics0.store(true, Ordering::SeqCst);
+        assert!(pipe2.warmup(&mk_req("new uncached station"), &CancelToken::new()).is_err());
+        assert!(shared_health2.is_poisoned());
+        {
+            let g = pipe2.resident.lock().unwrap();
+            assert!(g.lm.is_none(), "resident LM must be evicted when ephemeral lyrics0 poisons shared health");
+            assert!(g.flow.is_none(), "resident Flow must be evicted when ephemeral lyrics0 poisons shared health");
+        }
     }
 
     #[test]
