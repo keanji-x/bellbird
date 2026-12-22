@@ -225,4 +225,103 @@ class PlaybackAdmissionTest {
             gate.leave()
         }
     }
+
+    @Test fun withReleasablePermitUnblocksWaiterImmediatelyOnEarlyRelease() {
+        val gate = PlaybackAdmission(2_000)
+        val firstAcquired = CountDownLatch(1)
+        val allowEarlyRelease = CountDownLatch(1)
+        val waiterEntered = CountDownLatch(1)
+        val firstFinished = CountDownLatch(1)
+        val waiterFinishedWhileFirstStillRunning = AtomicBoolean(false)
+
+        val first = Thread({
+            val res = gate.withReleasablePermit(enabled = true, cancelled = { false }) { releaseEarly ->
+                firstAcquired.countDown()
+                assertTrue(allowEarlyRelease.await(2, TimeUnit.SECONDS))
+                releaseEarly()
+                // Wait for second worker to finish its NPU phase while first is still draining GPU.
+                assertTrue(waiterEntered.await(2, TimeUnit.SECONDS))
+                firstFinished.countDown()
+                "fg-done"
+            }
+            assertEquals("fg-done", res)
+        }, "fg")
+
+        val waiter = Thread({
+            val res = gate.withReleasablePermit(enabled = true, cancelled = { false }) {
+                waiterFinishedWhileFirstStillRunning.set(firstFinished.count > 0)
+                waiterEntered.countDown()
+                "prebuf-done"
+            }
+            assertEquals("prebuf-done", res)
+        }, "prebuf")
+
+        first.start()
+        assertTrue(firstAcquired.await(2, TimeUnit.SECONDS))
+        waiter.start()
+        allowEarlyRelease.countDown()
+        first.join(2_000)
+        waiter.join(2_000)
+
+        assertFalse(first.isAlive)
+        assertFalse(waiter.isAlive)
+        assertTrue("waiter must enter concurrently after early release", waiterFinishedWhileFirstStillRunning.get())
+    }
+
+    @Test fun withReleasablePermitNeverOverReleasesAcrossRepeatedCallsAndFinally() {
+        val gate = PlaybackAdmission(50)
+        val res = gate.withReleasablePermit(enabled = true, cancelled = { false }) { releaseEarly ->
+            releaseEarly()
+            releaseEarly()
+            releaseEarly()
+            "ok"
+        }
+        assertEquals("ok", res)
+
+        // Semaphore permit count must remain strictly 1 (never inflated by repeated releases).
+        assertTrue(gate.enter { false })
+        assertFalse("permit count must stay <= 1 after repeated releaseEarly + finally", gate.enter { false })
+        gate.leave()
+
+        // Exception after early release also releases at most once.
+        var threw = false
+        try {
+            gate.withReleasablePermit(enabled = true, cancelled = { false }) { releaseEarly ->
+                releaseEarly()
+                releaseEarly()
+                throw IllegalStateException("gpu-boom")
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertTrue(gate.enter { false })
+        assertFalse("permit count must stay <= 1 after early release + exception", gate.enter { false })
+        gate.leave()
+    }
+
+    @Test fun withReleasablePermitHandlesCancelAfterAcquireAndDisabledMode() {
+        val gate = PlaybackAdmission(50)
+        var calls = 0
+        val cancelledAfterAcquire = gate.withReleasablePermit(
+            enabled = true,
+            cancelled = { ++calls >= 2 },
+        ) {
+            "never"
+        }
+        assertNull(cancelledAfterAcquire)
+        // Must have released the acquired permit exactly once.
+        assertTrue(gate.enter { false })
+        assertFalse(gate.enter { false })
+
+        // While held, disabled mode still runs with a no-op releaseEarly without releasing the permit.
+        val bypassed = gate.withReleasablePermit(enabled = false, cancelled = { false }) { releaseEarly ->
+            releaseEarly()
+            releaseEarly()
+            "bypass"
+        }
+        assertEquals("bypass", bypassed)
+        assertFalse("disabled mode must never release held semaphore permit", gate.enter { false })
+        gate.leave()
+    }
 }

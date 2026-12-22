@@ -311,6 +311,7 @@ class MusicPlaybackEvent {
     this.prebufferCancelled = false,
     this.prebufferSegmentId = '',
     this.bufferingPaused = false,
+    this.npuReleased = false,
     this.reason,
     this.error,
   });
@@ -338,6 +339,7 @@ class MusicPlaybackEvent {
   final bool prebufferCancelled;
   final String prebufferSegmentId;
   final bool bufferingPaused;
+  final bool npuReleased;
   final String? reason;
   final String? error;
 
@@ -401,6 +403,7 @@ class MusicPlaybackEvent {
       prebufferCancelled: map['prebufferCancelled'] == true,
       prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
       bufferingPaused: map['bufferingPaused'] == true,
+      npuReleased: map['npuReleased'] == true,
       reason: (map['reason'] as String?)?.trim(),
       error: error,
     );

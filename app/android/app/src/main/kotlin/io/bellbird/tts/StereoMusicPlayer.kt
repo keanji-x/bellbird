@@ -29,6 +29,7 @@ internal class StereoMusicPlayer(
     private val favorites = MusicFavoritesStore(File(appContext.filesDir, "music_favorites"))
     private val rolling = RollingStereoPcmBuffer()
     private val genExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicGen").apply { isDaemon = true } }
+    private val prebufferExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicPrebuf").apply { isDaemon = true } }
     private val playExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicPlay").apply { isDaemon = true } }
     private val pollExecutor = Executors.newSingleThreadScheduledExecutor { Thread(it, "BellbirdMusicPoll").apply { isDaemon = true } }
 
@@ -38,6 +39,7 @@ internal class StereoMusicPlayer(
     private val activeToken = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
     private val prebufferToken = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
     private val activeStream = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree)
+    private val prebufferStreamSlot = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree)
     private val activePlayLoop = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
     private val remoteActionSeq = AtomicLong(0L)
@@ -110,6 +112,7 @@ internal class StereoMusicPlayer(
     }
     @Volatile private var bufferingPaused: Boolean = false
     @Volatile private var launchingBufferedNext: Boolean = false
+    @Volatile private var npuReleased: Boolean = false
     @Volatile private var lastError: String? = null
     @Volatile private var currentTrack: AudioTrack? = null
     @Volatile private var activeStreamingSeg: StreamingMusicSegment? = null
@@ -127,6 +130,7 @@ internal class StereoMusicPlayer(
                 return@synchronized (null to null)
             }
             launchingBufferedNext = false
+            npuReleased = false
             lastError = errorCode
             state = "error"
             amplitude = 0.0
@@ -435,6 +439,7 @@ internal class StereoMusicPlayer(
             "presetId" to activePresetId,
             "seed" to activeSeed,
             "thermalLevel" to thermalGate.currentAdvice().levelName,
+            "npuReleased" to npuReleased,
             "error" to lastError,
         )
     }
@@ -453,6 +458,7 @@ internal class StereoMusicPlayer(
             activeStreamingSeg = null
             clearPrebufferLocked()
             launchingBufferedNext = false
+            npuReleased = false
             rolling.clear()
             runCatching { currentTrack?.pause() }
             activeSegmentId = segmentId
@@ -595,7 +601,7 @@ internal class StereoMusicPlayer(
             return
         }
         val (myPlayGen, myPrebufGen, task) = triple ?: return
-        val submitted = submitSafe(genExecutor) {
+        val submitted = submitSafe(prebufferExecutor) {
             val proceedCooldown = thermalGate.awaitCooldown {
                 destroyed.get() || task.notified.get() || !genGuard.isPrebufferCurrent(myPlayGen, myPrebufGen)
             }
@@ -639,7 +645,7 @@ internal class StereoMusicPlayer(
                     presetId = presetId,
                     seed = seed,
                     tokenSlot = prebufferToken,
-                    streamSlot = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree),
+                    streamSlot = prebufferStreamSlot,
                     emitProgress = false,
                     prebufferHeartbeat = { hbStage, hbCur, hbTot ->
                         val shouldPush = synchronized(stateLock) {
@@ -744,7 +750,7 @@ internal class StereoMusicPlayer(
         }
         val seg = launchSeg
         if (seg != null) {
-            if (!submitSafe(playExecutor) { playLoop(seg, launchGen) }) {
+            if (!submitSafe(playExecutor) { playLoop(seg, launchGen, isPrebufferedRadio = true) }) {
                 synchronized(stateLock) { launchingBufferedNext = false }
                 return false to "DESTROYED"
             }
@@ -780,6 +786,7 @@ internal class StereoMusicPlayer(
             activeStreamingSeg = null
             clearPrebufferLocked()
             launchingBufferedNext = false
+            npuReleased = false
             rolling.clear()
             // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
@@ -822,6 +829,7 @@ internal class StereoMusicPlayer(
         activeStreamingSeg?.cancel()
         activeStreamingSeg = null
         clearPrebufferLocked()
+        npuReleased = false
         rolling.clear()
         runCatching { currentTrack?.pause() }
         lastError = null
@@ -859,7 +867,7 @@ internal class StereoMusicPlayer(
                 false
             } else {
                 explicitlyStopped = false
-                submitIfNotDestroyed(destroyed, playExecutor) { playLoop(seg, reservedGen) }
+                submitIfNotDestroyed(destroyed, playExecutor) { playLoop(seg, reservedGen, isPrebufferedRadio = false) }
             }
         }
     }
@@ -886,13 +894,20 @@ internal class StereoMusicPlayer(
             rolling.clear()
             // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
+            npuReleased = false
             state = "idle"
             amplitude = 0.0
             positionMs = 0L
             durationMs = 0L
             pollExecutor.shutdownNow()
             genExecutor.shutdownNow()
+            prebufferExecutor.shutdownNow()
             playExecutor.shutdownNow()
+        }
+        // Only detach here if prebufferExecutor has already exited; otherwise its finally owns
+        // freeing the native handle after prebufferToken.cancel() unwinds read_pcm_into (no UAF).
+        if (prebufferExecutor.isTerminated) {
+            prebufferStreamSlot.detachAndFree()
         }
         MusicMediaHost.unregister(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -927,6 +942,7 @@ internal class StereoMusicPlayer(
         requireGeneratingForProgress: Boolean,
         prebufferHeartbeat: ((stage: String, cur: Long, tot: Long) -> Unit)? = null,
         isStale: () -> Boolean,
+        onNpuReleased: (() -> Unit)? = null,
         onChunk: (tmp: ByteArray, length: Int, readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) -> Unit,
         onEof: (readStartMs: Long, readEndMs: Long, stopPoller: () -> Unit) -> Unit = { _, _, _ -> },
         onError: (errorCode: String) -> Unit = {},
@@ -941,19 +957,25 @@ internal class StereoMusicPlayer(
             return NativeStreamOutcome.Failed("MUSIC_ENGINE_NOT_READY")
         }
         var timedOut = false
-        val result = PlaybackAdmission.npu.withPermit(
+        val npuReleaseSignal = NpuReleaseSignal(EngineBridge.MUSIC_FLAG_NPU_RELEASED)
+        val result = PlaybackAdmission.npu.withReleasablePermit(
             enabled = EngineBridge.isHtpActiveIfInitialized(),
             cancelled = isStale,
             onTimeout = {
                 timedOut = true
                 onError("NPU_BUSY")
             },
-        ) {
+        ) { releaseEarly ->
+            val handleNpuReleased: () -> Unit = {
+                releaseEarly()
+                onNpuReleased?.invoke()
+            }
             val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
             val directBuf = ByteBuffer.allocateDirect(chunkBytes)
             val tmp = ByteArray(chunkBytes)
             val meta = IntArray(2)
             val statusOut = IntArray(1)
+            val readProg = LongArray(5)
             var poller: ScheduledFuture<*>? = null
             val progressStopped = AtomicBoolean(false)
             fun stopPoller() {
@@ -966,11 +988,11 @@ internal class StereoMusicPlayer(
             val cancelPtr = EngineBridge.nativeCancelTokenNew()
             if (cancelPtr == 0L) {
                 onError("CANCEL_TOKEN_FAILED")
-                return@withPermit NativeStreamOutcome.Failed("CANCEL_TOKEN_FAILED")
+                return@withReleasablePermit NativeStreamOutcome.Failed("CANCEL_TOKEN_FAILED")
             }
             try {
                 tokenSlot.publish(cancelPtr)
-                if (isStale()) return@withPermit NativeStreamOutcome.Aborted
+                if (isStale()) return@withReleasablePermit NativeStreamOutcome.Aborted
                 val streamPtr = EngineBridge.openMusicStream(
                     requestJson = requestJson,
                     cancelTokenPtr = cancelPtr,
@@ -980,11 +1002,11 @@ internal class StereoMusicPlayer(
                 if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) {
                     val err = "MUSIC_OPEN_FAILED:${statusOut[0]}"
                     onError(err)
-                    return@withPermit NativeStreamOutcome.Failed(err)
+                    return@withReleasablePermit NativeStreamOutcome.Failed(err)
                 }
                 streamSlot.publish(streamPtr)
                 if (emitProgress || prebufferHeartbeat != null) {
-                    val prog = LongArray(4)
+                    val pollProg = LongArray(5)
                     val intervalMs = if (emitProgress) 200L else 500L
                     poller = synchronized(stateLock) {
                         if (destroyed.get() || pollExecutor.isShutdown) {
@@ -993,31 +1015,46 @@ internal class StereoMusicPlayer(
                             try {
                                 pollExecutor.scheduleAtFixedRate({
                                     if (!destroyed.get() && !progressStopped.get() && !isStale()) {
+                                        var pollOk = false
+                                        var pollStage = ""
+                                        var pollCur = 0L
+                                        var pollTot = 0L
+                                        var pollFlags = 0L
                                         streamSlot.poll { ptr ->
-                                            if (EngineBridge.nativeMusicGetProgress(ptr, prog) == EngineBridge.STATUS_OK) {
-                                                if (emitProgress) {
-                                                    // R2 P2-2: Never overwrite stage/state once playback starts.
-                                                    // R3 P1-1: Re-verify playbackGen under stateLock before mutating progress or pushing.
-                                                    val stillCurrent = synchronized(stateLock) {
-                                                        if (destroyed.get() ||
-                                                            progressStopped.get() ||
-                                                            (requireGeneratingForProgress && state != "generating") ||
-                                                            (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen))
-                                                        ) {
-                                                            false
-                                                        } else {
-                                                            stage = stageName(prog[0])
-                                                            stageCurrent = prog[1]
-                                                            stageTotal = prog[2]
-                                                            true
-                                                        }
+                                            if (EngineBridge.nativeMusicGetProgress(ptr, pollProg) == EngineBridge.STATUS_OK) {
+                                                pollOk = true
+                                                pollStage = stageName(pollProg[0])
+                                                pollCur = pollProg[1]
+                                                pollTot = pollProg[2]
+                                                pollFlags = pollProg[4]
+                                            }
+                                        }
+                                        if (pollOk) {
+                                            if (!npuReleaseSignal.isSignaled) {
+                                                npuReleaseSignal.checkFlags(pollFlags, handleNpuReleased)
+                                            }
+                                            if (emitProgress) {
+                                                // R2 P2-2: Never overwrite stage/state once playback starts.
+                                                // R3 P1-1: Re-verify playbackGen under stateLock before mutating progress or pushing.
+                                                val stillCurrent = synchronized(stateLock) {
+                                                    if (destroyed.get() ||
+                                                        progressStopped.get() ||
+                                                        (requireGeneratingForProgress && state != "generating") ||
+                                                        (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen))
+                                                    ) {
+                                                        false
+                                                    } else {
+                                                        stage = pollStage
+                                                        stageCurrent = pollCur
+                                                        stageTotal = pollTot
+                                                        true
                                                     }
-                                                    if (stillCurrent) {
-                                                        pushState(expectedPlaybackGen = expectedPlaybackGen, onlyIfGenerating = true)
-                                                    }
-                                                } else {
-                                                    prebufferHeartbeat?.invoke(stageName(prog[0]), prog[1], prog[2])
                                                 }
+                                                if (stillCurrent) {
+                                                    pushState(expectedPlaybackGen = expectedPlaybackGen, onlyIfGenerating = true)
+                                                }
+                                            } else {
+                                                prebufferHeartbeat?.invoke(pollStage, pollCur, pollTot)
                                             }
                                         }
                                     }
@@ -1028,45 +1065,42 @@ internal class StereoMusicPlayer(
                         }
                     }
                 }
-                var reachedEof = false
-                while (!isStale()) {
-                    val readStartMs = SystemClock.elapsedRealtime()
-                    val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, directBuf, meta)
-                    val readEndMs = SystemClock.elapsedRealtime()
-                    if (isStale()) {
-                        return@withPermit NativeStreamOutcome.Aborted
-                    }
-                    if (st != EngineBridge.STATUS_OK) {
-                        if (st == EngineBridge.STATUS_ERR_CANCELLED) {
-                            val err = "MUSIC_CANCELLED"
-                            onError(err)
-                            return@withPermit NativeStreamOutcome.Failed(err)
-                        }
-                        val err = "MUSIC_READ_FAILED:$st"
-                        onError(err)
-                        return@withPermit NativeStreamOutcome.Failed(err)
-                    }
-                    val n = meta[0]
-                    val eof = meta[1] != 0
-                    if (n > 0) {
+                val loopOutcome = runMusicStreamLoop(
+                    npuReleaseSignal = npuReleaseSignal,
+                    readProgress = readProg,
+                    statusOk = EngineBridge.STATUS_OK,
+                    statusCancelled = EngineBridge.STATUS_ERR_CANCELLED,
+                    isStale = isStale,
+                    readOnce = {
+                        val readStartMs = SystemClock.elapsedRealtime()
+                        val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, directBuf, meta)
+                        val readEndMs = SystemClock.elapsedRealtime()
+                        MusicReadResult(
+                            status = st,
+                            bytesRead = meta[0],
+                            eof = meta[1] != 0,
+                            readStartMs = readStartMs,
+                            readEndMs = readEndMs,
+                        )
+                    },
+                    pollProgress = { prog -> EngineBridge.nativeMusicGetProgress(streamPtr, prog) },
+                    onNpuReleased = handleNpuReleased,
+                    onChunk = { n, readStartMs, readEndMs, eof ->
                         directBuf.position(0)
                         directBuf.get(tmp, 0, n)
                         onChunk(tmp, n, readStartMs, readEndMs, eof, ::stopPoller)
-                    } else if (eof) {
-                        onEof(readStartMs, readEndMs, ::stopPoller)
-                    }
-                    if (isStale()) {
-                        return@withPermit NativeStreamOutcome.Aborted
-                    }
-                    if (eof) {
-                        reachedEof = true
-                        break
-                    }
+                    },
+                    onEof = { readStartMs, readEndMs -> onEof(readStartMs, readEndMs, ::stopPoller) },
+                    onError = onError,
+                )
+                when (loopOutcome) {
+                    MusicStreamLoopResult.Completed -> NativeStreamOutcome.Completed
+                    MusicStreamLoopResult.Aborted -> NativeStreamOutcome.Aborted
+                    is MusicStreamLoopResult.Failed -> NativeStreamOutcome.Failed(loopOutcome.errorCode)
                 }
-                if (reachedEof && !isStale()) NativeStreamOutcome.Completed else NativeStreamOutcome.Aborted
             } finally {
                 // Stop periodic poller and detach/free stream BEFORE freeing cancel token,
-                // and complete all native cleanup BEFORE withPermit releases the NPU permit.
+                // and complete all native cleanup before withReleasablePermit's finally fallback.
                 poller?.cancel(false)
                 streamSlot.detachAndFree()
                 synchronized(stateLock) {
@@ -1114,6 +1148,21 @@ internal class StereoMusicPlayer(
             expectedPlaybackGen = expectedPlaybackGen,
             requireGeneratingForProgress = true,
             isStale = isStale,
+            onNpuReleased = {
+                val shouldPush = synchronized(stateLock) {
+                    if (destroyed.get() || !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
+                        false
+                    } else if (!npuReleased) {
+                        npuReleased = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldPush) {
+                    pushState(expectedPlaybackGen = expectedPlaybackGen)
+                }
+            },
             onChunk = { tmp, n, readStartMs, readEndMs, eof, stopPoller ->
                 seg.append(tmp, 0, n)
                 maybeTriggerStart(readStartMs, readEndMs, eof, stopPoller)
@@ -1313,7 +1362,7 @@ internal class StereoMusicPlayer(
                 nextOffset = outcome.nextOffset
             }
             if (nextSeg != null && !writeFailed && genGuard.isPlaybackCurrent(myPlayGen)) {
-                playLoopBody(track, nextSeg, nextOffset, myPlayGen)
+                playLoopBody(track, nextSeg, nextOffset, myPlayGen, isPrebufferedRadio = true)
                 return
             }
             if (writeFailed) {
@@ -1335,6 +1384,7 @@ internal class StereoMusicPlayer(
                         bufferedNext = null
                     } else {
                         playLoopExiting = true
+                        npuReleased = false
                         state = "idle"
                         amplitude = 0.0
                         shouldEmitIdle = true
@@ -1343,7 +1393,7 @@ internal class StereoMusicPlayer(
             }
             val late = lateNext
             if (late != null && genGuard.isPlaybackCurrent(myPlayGen)) {
-                playLoopBody(track, late, 0, myPlayGen)
+                playLoopBody(track, late, 0, myPlayGen, isPrebufferedRadio = true)
                 return
             }
             if (shouldEmitIdle) {
@@ -1366,7 +1416,11 @@ internal class StereoMusicPlayer(
         }
     }
 
-    private fun playLoop(initial: BufferedMusicSegment, myPlayGen: Long) {
+    private fun playLoop(
+        initial: BufferedMusicSegment,
+        myPlayGen: Long,
+        isPrebufferedRadio: Boolean = true,
+    ) {
         if (!genGuard.isPlaybackCurrent(myPlayGen)) return
         val track = runCatching { openTrack() }.getOrElse {
             abortPlaybackFailure(myPlayGen, "AUDIO_TRACK_FAILED", null)
@@ -1388,7 +1442,7 @@ internal class StereoMusicPlayer(
         }
         try {
             runCatching { track.play() }
-            playLoopBody(track, initial, 0, myPlayGen)
+            playLoopBody(track, initial, 0, myPlayGen, isPrebufferedRadio = isPrebufferedRadio)
         } finally {
             synchronized(stateLock) {
                 if (currentTrack === track) {
@@ -1403,17 +1457,25 @@ internal class StereoMusicPlayer(
         }
     }
 
-    private fun playLoopBody(track: AudioTrack, initial: BufferedMusicSegment, initialOffset: Int, myPlayGen: Long) {
+    private fun playLoopBody(
+        track: AudioTrack,
+        initial: BufferedMusicSegment,
+        initialOffset: Int,
+        myPlayGen: Long,
+        isPrebufferedRadio: Boolean = true,
+    ) {
         val stepBytes = StereoCrossfadeMixer.SAMPLE_RATE / 50 * StereoCrossfadeMixer.FRAME_BYTES
         var writeFailed = false
         var current: BufferedMusicSegment? = initial
         var offset = initialOffset
+        var currentIsPrebuffered = isPrebufferedRadio
         while (current != null && genGuard.isPlaybackCurrent(myPlayGen) && !writeFailed) {
             val stillCurrent = synchronized(stateLock) {
                 if (!genGuard.isPlaybackCurrent(myPlayGen)) {
                     false
                 } else {
                     launchingBufferedNext = false
+                    npuReleased = currentIsPrebuffered
                     activeSegmentId = current.segmentId
                     activePresetId = current.presetId
                     activeSeed = current.seed
@@ -1519,6 +1581,7 @@ internal class StereoMusicPlayer(
             }
             current = nextSeg
             offset = nextOffset
+            currentIsPrebuffered = true
         }
         if (writeFailed) {
             val err = synchronized(stateLock) { lastError ?: "AUDIO_WRITE_FAILED" }
@@ -1530,6 +1593,7 @@ internal class StereoMusicPlayer(
             var shouldEmit = false
             synchronized(stateLock) {
                 if (genGuard.isPlaybackCurrent(myPlayGen)) {
+                    npuReleased = false
                     state = "idle"
                     amplitude = 0.0
                     shouldEmit = true

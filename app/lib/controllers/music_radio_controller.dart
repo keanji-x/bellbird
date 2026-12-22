@@ -64,6 +64,7 @@ class MusicRadioController extends ChangeNotifier {
   /// True when paused specifically while waiting for a late prebuffer (R2 P1-2):
   /// prebuffer may complete and store `bufferedNext`, but MUST stay paused until resumed.
   bool _bufferingPaused = false;
+  bool _npuReleased = false;
 
   /// True only after the active favorite clip has emitted a matching `playing`
   /// event; prevents loading-time/paused `idle` snapshots from clearing it.
@@ -98,6 +99,7 @@ class MusicRadioController extends ChangeNotifier {
   bool get continuousRadioActive => _continuousRadioActive;
   bool get waitingForLatePrebuffer => _prebuffer.waitingForLatePrebuffer;
   bool get bufferingPaused => _bufferingPaused;
+  bool get npuReleased => _npuReleased;
   bool get waitingThermalRecovery => _prebuffer.waitingThermalRecovery;
   RadioPreset get preset => _tune.preset;
   MusicTuneConfig get tune => _tune;
@@ -455,6 +457,7 @@ class MusicRadioController extends ChangeNotifier {
     _clearBufferState();
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
+    _npuReleased = false;
     _state = MusicPlaybackState.idle;
     _stage = MusicGenStage.none;
     _stageCurrent = 0;
@@ -482,6 +485,7 @@ class MusicRadioController extends ChangeNotifier {
     _hasInteractedWithNative = true;
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
+    _npuReleased = false;
     _errorMessage = null;
     _segmentId = segId;
     _prebuffer.setAwaitingStartSegmentId(segId);
@@ -763,20 +767,33 @@ class MusicRadioController extends ChangeNotifier {
       _notify();
       return;
     }
-    // Trigger thermal-adaptive auto-prebuffer ONLY on an in-segment progress update.
+    // Trigger early NPU->GPU overlap prebuffer (normal thermal only) or fall
+    // back to thermal-adaptive progress-ratio prebuffer on in-segment updates.
     if (!segmentChanged &&
         allowAutoPrebuffer &&
         _playingFavoriteId == null &&
         _continuousRadioActive &&
-        _state == MusicPlaybackState.playing &&
-        event.segmentId == _segmentId &&
-        _prebuffer.shouldAutoPrebuffer(
-          segmentId: event.segmentId,
-          positionMs: _positionMs,
-          durationMs: _durationMs,
-          triggerRatio: prebufferTriggerRatio,
-        )) {
-      _triggerPrebuffer(event.segmentId);
+        !_bufferingPaused &&
+        event.segmentId.isNotEmpty &&
+        event.segmentId == _segmentId) {
+      if (shouldTriggerEarlyPrebuffer(
+            npuReleased: event.npuReleased,
+            thermalLevel: _thermalLevel,
+            state: _state,
+          ) &&
+          !_prebuffer.bufferedNext &&
+          !_prebuffer.prebuffering &&
+          !_prebuffer.hasPrebufferedFor(event.segmentId)) {
+        _triggerPrebuffer(event.segmentId);
+      } else if (_state == MusicPlaybackState.playing &&
+          _prebuffer.shouldAutoPrebuffer(
+            segmentId: event.segmentId,
+            positionMs: _positionMs,
+            durationMs: _durationMs,
+            triggerRatio: prebufferTriggerRatio,
+          )) {
+        _triggerPrebuffer(event.segmentId);
+      }
     }
     _notify();
   }
@@ -804,6 +821,7 @@ class MusicRadioController extends ChangeNotifier {
     if (confirmedStart) _prebuffer.cancelWait();
 
     _bufferingPaused = event.bufferingPaused;
+    _npuReleased = event.npuReleased;
     if (event.segmentId.isNotEmpty) _segmentId = event.segmentId;
     if (event.seed > 0) _currentSeed = event.seed;
 

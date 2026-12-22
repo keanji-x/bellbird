@@ -2,6 +2,7 @@ package io.bellbird.tts
 
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.ceil
@@ -633,6 +634,103 @@ internal fun abortPlaybackFailureState(
     streamingSeg?.cancel()
     prebufferToken.cancel()
     return errorGen
+}
+
+/**
+ * One-shot detector for `BELLBIRD_MUSIC_FLAG_NPU_RELEASED` (`1L`) shared across
+ * concurrent poller and read-loop observers so early NPU permit release and
+ * `npuReleased` snapshot notifications fire strictly once per stream.
+ */
+internal class NpuReleaseSignal(
+    private val flagMask: Long = 1L,
+) {
+    private val signaled = AtomicBoolean(false)
+
+    val isSignaled: Boolean
+        get() = signaled.get()
+
+    fun checkFlags(flags: Long, onReleased: () -> Unit): Boolean {
+        if ((flags and flagMask) == 0L) return false
+        if (!signaled.compareAndSet(false, true)) return false
+        onReleased()
+        return true
+    }
+
+    fun checkProgress(prog: LongArray, onReleased: () -> Unit): Boolean {
+        if (prog.size < 5) return false
+        return checkFlags(prog[4], onReleased)
+    }
+}
+
+internal data class MusicReadResult(
+    val status: Int,
+    val bytesRead: Int,
+    val eof: Boolean,
+    val readStartMs: Long,
+    val readEndMs: Long,
+)
+
+internal sealed class MusicStreamLoopResult {
+    object Completed : MusicStreamLoopResult()
+    object Aborted : MusicStreamLoopResult()
+    data class Failed(val errorCode: String) : MusicStreamLoopResult()
+}
+
+/**
+ * Pure-JVM pull loop driving a native music stream.
+ * Checks [npuReleaseSignal] after every successful read while not yet signaled so
+ * `NPU_RELEASED` is observed immediately even if the periodic poller stopped on
+ * first chunk or missed the transition on a fast / multi-window stream.
+ */
+internal fun runMusicStreamLoop(
+    npuReleaseSignal: NpuReleaseSignal,
+    readProgress: LongArray,
+    statusOk: Int,
+    statusCancelled: Int,
+    isStale: () -> Boolean,
+    readOnce: () -> MusicReadResult,
+    pollProgress: (LongArray) -> Int,
+    onNpuReleased: () -> Unit,
+    onChunk: (bytesRead: Int, readStartMs: Long, readEndMs: Long, eof: Boolean) -> Unit,
+    onEof: (readStartMs: Long, readEndMs: Long) -> Unit,
+    onError: (errorCode: String) -> Unit,
+): MusicStreamLoopResult {
+    var reachedEof = false
+    while (!isStale()) {
+        val r = readOnce()
+        if (isStale()) {
+            return MusicStreamLoopResult.Aborted
+        }
+        if (r.status != statusOk) {
+            val err = if (r.status == statusCancelled) {
+                "MUSIC_CANCELLED"
+            } else {
+                "MUSIC_READ_FAILED:${r.status}"
+            }
+            onError(err)
+            return MusicStreamLoopResult.Failed(err)
+        }
+        if (!npuReleaseSignal.isSignaled && pollProgress(readProgress) == statusOk) {
+            npuReleaseSignal.checkProgress(readProgress, onNpuReleased)
+        }
+        if (r.bytesRead > 0) {
+            onChunk(r.bytesRead, r.readStartMs, r.readEndMs, r.eof)
+        } else if (r.eof) {
+            onEof(r.readStartMs, r.readEndMs)
+        }
+        if (isStale()) {
+            return MusicStreamLoopResult.Aborted
+        }
+        if (r.eof) {
+            reachedEof = true
+            break
+        }
+    }
+    return if (reachedEof && !isStale()) {
+        MusicStreamLoopResult.Completed
+    } else {
+        MusicStreamLoopResult.Aborted
+    }
 }
 
 /** R2 P1-4: Wrap write invocation converting thrown exceptions into fatal error code `-1`. */

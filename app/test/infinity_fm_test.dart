@@ -312,6 +312,204 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 1);
     });
 
+    test('npuReleased triggers early prebuffer once under normal thermal without duplicating at 30%', () async {
+      await ctrl.togglePlayPause();
+      final segId = fake.musicStartCalls.first.segmentId;
+
+      // Before NPU release while generating -> must NOT prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 8,
+          stageTotal: 16,
+          segmentId: segId,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: false,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(ctrl.npuReleased, isFalse);
+
+      // NPU released while still generating (normal thermal) -> triggers prebuffer immediately!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 8,
+          segmentId: segId,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.npuReleased, isTrue);
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Repeated generating event and playing past 30% MUST NOT trigger a second prebuffer.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 2,
+          stageTotal: 8,
+          segmentId: segId,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: segId,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+    });
+
+    test('npuReleased suppresses early trigger under moderate, severe, and critical thermal levels', () async {
+      // Moderate: no early trigger during generating or at 30%; triggers at 50%.
+      await ctrl.togglePlayPause();
+      final modSeg = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: modSeg,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 9000,
+          durationMs: 30000,
+          segmentId: modSeg,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls, isEmpty);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: modSeg,
+          thermalLevel: 'moderate',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Severe: no early trigger during generating or at 50%; triggers at 70%.
+      await ctrl.skipNext();
+      final sevSeg = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: sevSeg,
+          thermalLevel: 'severe',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: sevSeg,
+          thermalLevel: 'severe',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 21000,
+          durationMs: 30000,
+          segmentId: sevSeg,
+          thermalLevel: 'severe',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      // Critical: never triggers even with npuReleased=true at 95%.
+      await ctrl.skipNext();
+      final critSeg = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: critSeg,
+          thermalLevel: 'critical',
+          npuReleased: true,
+        ),
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 28500,
+          durationMs: 30000,
+          segmentId: critSeg,
+          thermalLevel: 'critical',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+    });
+
+    test('npuReleased does not trigger prebuffer when paused, stopped, or playing favorite', () async {
+      await ctrl.togglePlayPause();
+      final segId = fake.musicStartCalls.first.segmentId;
+
+      // Favorite playback ignores npuReleased.
+      await ctrl.playFavorite('fav_clip');
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 15000,
+          durationMs: 30000,
+          segmentId: 'fav_clip',
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls, isEmpty);
+
+      // Stopped session ignores npuReleased.
+      await ctrl.stop();
+      expect(ctrl.npuReleased, isFalse);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: segId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls, isEmpty);
+    });
+
     test('skipNext prefers crossfade when buffered, falls back on NO_BUFFERED_SEGMENT', () async {
       await ctrl.togglePlayPause();
       final segId = fake.musicStartCalls.first.segmentId;

@@ -189,6 +189,43 @@ void main() {
       expect(allowsAutoPrebufferForThermal('severe'), isTrue);
       expect(allowsAutoPrebufferForThermal('critical'), isFalse);
     });
+
+    test('shouldTriggerEarlyPrebuffer permits only normal thermal in generating or playing', () {
+      for (final state in MusicPlaybackState.values) {
+        final expectedNormal =
+            state == MusicPlaybackState.generating ||
+            state == MusicPlaybackState.playing;
+        expect(
+          shouldTriggerEarlyPrebuffer(
+            npuReleased: true,
+            thermalLevel: 'normal',
+            state: state,
+          ),
+          expectedNormal,
+          reason: 'npuReleased=true normal state=$state',
+        );
+        expect(
+          shouldTriggerEarlyPrebuffer(
+            npuReleased: false,
+            thermalLevel: 'normal',
+            state: state,
+          ),
+          isFalse,
+          reason: 'npuReleased=false normal state=$state',
+        );
+        for (final level in ['moderate', 'severe', 'critical', 'unknown']) {
+          expect(
+            shouldTriggerEarlyPrebuffer(
+              npuReleased: true,
+              thermalLevel: level,
+              state: state,
+            ),
+            isFalse,
+            reason: 'npuReleased=true level=$level state=$state',
+          );
+        }
+      }
+    });
   });
 
   group('MusicPrebufferState', () {
@@ -496,6 +533,7 @@ void main() {
       expect(legacy.prebufferStageCurrent, 0);
       expect(legacy.prebufferStageTotal, 0);
       expect(legacy.eventSeq, 0);
+      expect(legacy.npuReleased, isFalse);
 
       final withHeartbeat = MusicPlaybackEvent.fromMap({
         'state': 'idle',
@@ -504,11 +542,13 @@ void main() {
         'prebufferStageCurrent': 360,
         'prebufferStageTotal': 750,
         'eventSeq': 42,
+        'npuReleased': true,
       });
       expect(withHeartbeat.prebufferStage, MusicGenStage.composingLm);
       expect(withHeartbeat.prebufferStageCurrent, 360);
       expect(withHeartbeat.prebufferStageTotal, 750);
       expect(withHeartbeat.eventSeq, 42);
+      expect(withHeartbeat.npuReleased, isTrue);
     });
   });
 }
