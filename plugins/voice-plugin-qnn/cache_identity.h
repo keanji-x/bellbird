@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
 #include <arm_neon.h>
@@ -26,14 +27,17 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace voice_qnn {
@@ -135,23 +139,27 @@ public:
         }
     }
 
-    bool update_file(const std::string& path) {
-        struct stat st {};
-        int fd = open_regular_nofollow(path, &st);
+    bool update_fd(int fd) {
         if (fd < 0) return false;
         std::vector<uint8_t> chunk(1u << 20);  // 1 MiB streaming buffer
-        bool ok = true;
         while (true) {
             const ssize_t got = ::read(fd, chunk.data(), chunk.size());
             if (got > 0) {
                 update(chunk.data(), static_cast<size_t>(got));
             } else if (got == 0) {
-                break;
+                return true;
+            } else if (errno == EINTR) {
+                continue;
             } else {
-                ok = false;
-                break;
+                return false;
             }
         }
+    }
+
+    bool update_file(const std::string& path) {
+        int fd = open_regular_nofollow(path, nullptr);
+        if (fd < 0) return false;
+        const bool ok = update_fd(fd);
         ::close(fd);
         return ok;
     }
@@ -392,6 +400,170 @@ inline std::string sha256_file_hex(const std::string& path) {
     Sha256 h;
     if (!h.update_file(path)) return std::string();
     return h.final_hex(64);
+}
+
+struct FileStatKey {
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    int64_t  size = 0;
+    int64_t  mtim_sec = 0;
+    int64_t  mtim_nsec = 0;
+    int64_t  ctim_sec = 0;
+    int64_t  ctim_nsec = 0;
+
+    bool operator==(const FileStatKey& o) const noexcept {
+        return dev == o.dev && ino == o.ino && size == o.size &&
+               mtim_sec == o.mtim_sec && mtim_nsec == o.mtim_nsec &&
+               ctim_sec == o.ctim_sec && ctim_nsec == o.ctim_nsec;
+    }
+};
+
+inline FileStatKey make_file_stat_key(const struct stat& st) noexcept {
+    FileStatKey k;
+    k.dev = static_cast<uint64_t>(st.st_dev);
+    k.ino = static_cast<uint64_t>(st.st_ino);
+    k.size = static_cast<int64_t>(st.st_size);
+#if defined(__APPLE__)
+    k.mtim_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    k.mtim_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+    k.ctim_sec = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+    k.ctim_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    k.mtim_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    k.mtim_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    k.ctim_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+    k.ctim_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
+    return k;
+}
+
+inline int64_t current_realtime_ns() noexcept {
+    constexpr int64_t kNsPerSec = 1000000000LL;
+    struct timespec ts {};
+    if (::clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0 ||
+        ts.tv_nsec < 0 || ts.tv_nsec >= kNsPerSec) {
+        return -1;
+    }
+    const int64_t sec = static_cast<int64_t>(ts.tv_sec);
+    const int64_t nsec = static_cast<int64_t>(ts.tv_nsec);
+    if (sec > (std::numeric_limits<int64_t>::max() - nsec) / kNsPerSec) {
+        return -1;
+    }
+    return sec * kNsPerSec + nsec;
+}
+
+inline bool is_timestamp_stable_ns(
+    int64_t sec,
+    int64_t nsec,
+    int64_t now_ns,
+    int64_t racy_guard_ns
+) noexcept {
+    constexpr int64_t kNsPerSec = 1000000000LL;
+    if (sec < 0 || nsec < 0 || nsec >= kNsPerSec || now_ns < 0 || racy_guard_ns < 0) {
+        return false;
+    }
+    if (sec > (std::numeric_limits<int64_t>::max() - nsec) / kNsPerSec) {
+        return false;
+    }
+    const int64_t ts_ns = sec * kNsPerSec + nsec;
+    return now_ns >= ts_ns && (now_ns - ts_ns) >= racy_guard_ns;
+}
+
+struct VerifiedSha256CacheEntry {
+    FileStatKey key;
+    std::string sha256_hex;
+};
+
+struct VerifiedSha256Cache {
+    static constexpr size_t kMaxEntries = 512u;
+    std::mutex mu;
+    std::unordered_map<std::string, VerifiedSha256CacheEntry> entries;
+};
+
+inline VerifiedSha256Cache& verified_sha256_cache() {
+    static VerifiedSha256Cache cache;
+    return cache;
+}
+
+inline void clear_verified_sha256_cache() {
+    VerifiedSha256Cache& cache = verified_sha256_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.entries.clear();
+}
+
+// Compute SHA-256 of a regular non-symlink file with process-local stat-keyed caching
+// and racy-stat protection. Every call still enforces `open_regular_nofollow` + `fstat`;
+// files modified or metadata-changed within `racy_guard_ns` (or under clock rollback)
+// always bypass the cache and are never inserted.
+inline std::string sha256_file_hex_cached(
+    const std::string& path,
+    bool* out_cache_hit = nullptr,
+    int64_t racy_guard_ns = 2000000000LL,
+    int64_t now_realtime_ns = -1
+) {
+    if (out_cache_hit != nullptr) {
+        *out_cache_hit = false;
+    }
+    struct stat st {};
+    const int fd = open_regular_nofollow(path, &st);
+    if (fd < 0) {
+        VerifiedSha256Cache& cache = verified_sha256_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        cache.entries.erase(path);
+        return std::string();
+    }
+
+    const FileStatKey key = make_file_stat_key(st);
+    const int64_t now_ns = (now_realtime_ns >= 0) ? now_realtime_ns : current_realtime_ns();
+    const bool cacheable =
+        (now_ns >= 0) && (racy_guard_ns >= 0) && (key.size >= 0) &&
+        is_timestamp_stable_ns(key.mtim_sec, key.mtim_nsec, now_ns, racy_guard_ns) &&
+        is_timestamp_stable_ns(key.ctim_sec, key.ctim_nsec, now_ns, racy_guard_ns);
+
+    VerifiedSha256Cache& cache = verified_sha256_cache();
+    if (cacheable) {
+        std::string cached_hex;
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            const auto it = cache.entries.find(path);
+            if (it != cache.entries.end() && it->second.key == key) {
+                cached_hex = it->second.sha256_hex;
+                hit = true;
+            }
+        }
+        if (hit) {
+            ::close(fd);
+            if (out_cache_hit != nullptr) {
+                *out_cache_hit = true;
+            }
+            return cached_hex;
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        cache.entries.erase(path);
+    }
+
+    // Never hold the cache mutex while performing disk I/O / SHA-256 hashing.
+    Sha256 h;
+    const bool read_ok = h.update_fd(fd);
+    struct stat post_st {};
+    const bool post_stat_ok = read_ok && (::fstat(fd, &post_st) == 0) &&
+                              (make_file_stat_key(post_st) == key);
+    ::close(fd);
+    if (!read_ok) {
+        return std::string();
+    }
+    const std::string hex = h.final_hex(64);
+    if (cacheable && post_stat_ok && hex.size() == 64u) {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (cache.entries.size() >= VerifiedSha256Cache::kMaxEntries &&
+            cache.entries.find(path) == cache.entries.end()) {
+            cache.entries.clear();
+        }
+        cache.entries[path] = VerifiedSha256CacheEntry{key, hex};
+    }
+    return hex;
 }
 
 // Minimal strict JSON DOM + parser for `accel_bundle_manifest.json` (zero external deps).
@@ -1270,7 +1442,7 @@ inline bool verify_precompiled_bundle_manifest(
             if (err_out) *err_out = "accel_bundle_manifest.json: invalid file/sha256 entry for '" + fname + "'";
             return false;
         }
-        const std::string actual = sha256_file_hex(join_path_simple(bundle_dir, fname));
+        const std::string actual = sha256_file_hex_cached(join_path_simple(bundle_dir, fname));
         if (actual.empty() || actual != digest.str_val) {
             if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch or symlink for '" + fname + "'";
             return false;
