@@ -4538,5 +4538,94 @@ void main() {
 
       ctrl.dispose();
     });
+
+    test('MF-5: remote play racing with automatic _crossfadeOrRestart NO_BUFFERED_SEGMENT never kills segment B', () async {
+      final crossfadeGate = Completer<({bool ok, String code})>();
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+        ..musicCrossfadeGate = crossfadeGate;
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      expect(fake.musicStartCalls.length, 1);
+      final segA = fake.musicStartCalls.first.segmentId;
+
+      // Segment A plays and crosses prebuffer threshold -> triggers prebuffer B.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: segA,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final segB = fake.musicPrebufferCalls.first.segmentId;
+
+      // Prebuffer B finishes ready before A ends.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 20000,
+          durationMs: 30000,
+          segmentId: segA,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          prebufferSegmentId: segB,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Segment A hits idle while B is buffered -> automatic _crossfadeOrRestart starts
+      // and waits on crossfadeGate.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          positionMs: 30000,
+          durationMs: 30000,
+          segmentId: segA,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          prebufferSegmentId: segB,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicCrossfadeAutomaticCalls, [true]);
+
+      // Lockscreen/BT remote Play promotes segment B natively while automatic
+      // musicCrossfadeToNext is still in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 30000,
+          segmentId: segB,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.segmentId, segB);
+
+      // In-flight automatic crossfade returns NO_BUFFERED_SEGMENT -> MUST NOT call
+      // _startNewSegment or interrupt segment B!
+      crossfadeGate.complete((ok: false, code: 'NO_BUFFERED_SEGMENT'));
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.segmentId, segB);
+
+      ctrl.dispose();
+    });
   });
 }

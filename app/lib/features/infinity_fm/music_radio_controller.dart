@@ -841,6 +841,7 @@ class MusicRadioController extends ChangeNotifier {
           event.state != MusicPlaybackState.playing;
       if (event.state == MusicPlaybackState.playing ||
           event.state == MusicPlaybackState.generating) {
+        _opGen++;
         _prebuffer.cancelWait();
       } else if (resumingIntoWait) {
         _prebuffer.setAwaitingStartSegmentId(null);
@@ -1123,6 +1124,17 @@ class MusicRadioController extends ChangeNotifier {
         _bufferingPaused ||
         _state == MusicPlaybackState.paused) {
       // Pause raced ahead of automatic handoff: stay paused and preserve buffered candidate.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.setContinuingForSegmentId(null);
+      _prebuffer.cancelTimer();
+      _notify();
+      return;
+    }
+    if (_state == MusicPlaybackState.playing ||
+        _state == MusicPlaybackState.generating ||
+        !_prebuffer.waitingForLatePrebuffer) {
+      // Playback already started/resumed (e.g. remote Play promoted B) or wait was cancelled:
+      // never tear down an active segment with _startNewSegment.
       _prebuffer.setAwaitingStartSegmentId(null);
       _prebuffer.setContinuingForSegmentId(null);
       _prebuffer.cancelTimer();

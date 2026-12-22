@@ -138,7 +138,7 @@ class MainActivity : FlutterActivity() {
             stopPreview = {
                 if (!activityDestroyed.get()) {
                     previewPlayer.stop(emitIdle = true)
-                    musicPlayer.stop(emitIdle = true)
+                    musicPlayer.stopAndAwaitStreamsIdle(emitIdle = true)
                 }
             },
         )

@@ -1,6 +1,7 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.engine.PlaybackAdmission
+import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicWarmupCoordinator
 import io.bellbird.tts.music.WarmupRunnable
 import java.util.concurrent.CountDownLatch
@@ -119,6 +120,7 @@ class MusicWarmupCoordinatorTest {
         val pool = Executors.newFixedThreadPool(2)
         try {
             pool.submit {
+                assertTrue(ticket.markStartedIfNotCancelled())
                 gate.withTryPermit(enabled = true, cancelled = { ticket.cancelled.get() }) {
                     warmupEntered.countDown()
                     assertTrue(allowWarmupFinish.await(2, TimeUnit.SECONDS))
@@ -176,6 +178,7 @@ class MusicWarmupCoordinatorTest {
         val pool = Executors.newFixedThreadPool(2)
         try {
             pool.submit {
+                assertTrue(ticket.markStartedIfNotCancelled())
                 assertTrue(warmupCancelled.await(2, TimeUnit.SECONDS))
                 coord.finish(ticket, succeeded = false)
             }
@@ -221,6 +224,7 @@ class MusicWarmupCoordinatorTest {
         val pool = Executors.newFixedThreadPool(1)
         try {
             pool.submit {
+                assertTrue(ticket.markStartedIfNotCancelled())
                 gate.withTryPermit(enabled = true, cancelled = { false }) {
                     warmupHeld.countDown()
                     assertTrue(warmupCancelled.await(2, TimeUnit.SECONDS))
@@ -405,5 +409,236 @@ class MusicWarmupCoordinatorTest {
                 cancelFn = {},
             ),
         )
+    }
+
+    @Test
+    fun rapidPreset1ToPreset2SwitchWhilePreset1HoldsNpuWaitsForPreset1WithoutNpuBusy() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val gate = PlaybackAdmission(100)
+        val warmupExecutor = Executors.newSingleThreadExecutor()
+        val t1HoldingNpu = CountDownLatch(1)
+        val t1Cancelled = CountDownLatch(1)
+        val allowT1Release = CountDownLatch(1)
+        val t2Ran = AtomicBoolean(false)
+
+        try {
+            val t1 = coord.tryBegin(
+                requestJson = """{"caption":"p1","warmup_only":true}""",
+                presetId = "preset_1",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = { t1Cancelled.countDown() },
+            )!!
+            warmupExecutor.execute(
+                WarmupRunnable(
+                    ticket = t1,
+                    onSkipped = { coord.finish(t1, succeeded = false) },
+                ) {
+                    try {
+                        gate.withTryPermit(enabled = true, cancelled = { false }) {
+                            t1HoldingNpu.countDown()
+                            assertTrue(t1Cancelled.await(2, TimeUnit.SECONDS))
+                            assertTrue(allowT1Release.await(2, TimeUnit.SECONDS))
+                        }
+                    } finally {
+                        coord.finish(t1, succeeded = false)
+                    }
+                },
+            )
+            assertTrue(t1HoldingNpu.await(2, TimeUnit.SECONDS))
+
+            // Rapid preset switch while preset_1 still holds NPU: t1 is superseded & cancelled,
+            // t2 is queued behind t1 on the dedicated single-thread warmupExecutor.
+            val t2 = coord.tryBegin(
+                requestJson = """{"caption":"p2","warmup_only":true}""",
+                presetId = "preset_2",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = {},
+            )!!
+            warmupExecutor.execute(
+                WarmupRunnable(
+                    ticket = t2,
+                    onSkipped = { coord.finish(t2, succeeded = false) },
+                ) {
+                    t2Ran.set(true)
+                    coord.finish(t2, succeeded = false)
+                },
+            )
+            assertTrue(t1.cancelled.get())
+            assertFalse(t2.cancelled.get())
+
+            val startEnteredNpu = AtomicBoolean(false)
+            val startReturned = CountDownLatch(1)
+            val startThread = Thread {
+                val ok = coord.awaitOrCancelForStart(
+                    presetId = "preset_3",
+                    shouldAbort = { false },
+                    pollMs = 5L,
+                )
+                assertTrue(ok)
+                val res = gate.withPermit(enabled = true, cancelled = { false }) {
+                    startEnteredNpu.set(true)
+                    "ok"
+                }
+                assertEquals("ok", res)
+                startReturned.countDown()
+            }
+            startThread.start()
+
+            // Even though t2 was cancelled immediately while unstarted, startSegment MUST still
+            // wait for superseded t1 to release the NPU permit!
+            Thread.sleep(40L)
+            assertTrue("active t2 should be cancelled immediately", t2.cancelled.get())
+            assertEquals("unstarted cancelled t2 latch must reach 0", 0L, t2.done.count)
+            assertFalse("startSegment must wait for superseded t1 holding NPU", startEnteredNpu.get())
+
+            allowT1Release.countDown()
+            assertTrue(startReturned.await(2, TimeUnit.SECONDS))
+            assertTrue("startSegment must acquire NPU without spurious NPU_BUSY", startEnteredNpu.get())
+            assertFalse("superseded/cancelled t2 must never run", t2Ran.get())
+        } finally {
+            allowT1Release.countDown()
+            warmupExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun cancellingQueuedUnstartedWarmupReturnsImmediatelyWithoutBlocking() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val executor = Executors.newSingleThreadExecutor()
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val warmupBodyRan = AtomicBoolean(false)
+        val warmupSkipped = CountDownLatch(1)
+
+        try {
+            executor.execute {
+                blockerEntered.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            val t1 = coord.tryBegin(
+                requestJson = """{"caption":"p1","warmup_only":true}""",
+                presetId = "lofi_piano",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = {},
+            )!!
+            executor.execute(
+                WarmupRunnable(
+                    ticket = t1,
+                    onSkipped = {
+                        coord.finish(t1, succeeded = false)
+                        warmupSkipped.countDown()
+                    },
+                ) {
+                    warmupBodyRan.set(true)
+                    coord.finish(t1, succeeded = true)
+                },
+            )
+
+            val startNs = System.nanoTime()
+            val ok = coord.awaitOrCancelForStart(
+                presetId = "rainy_jazz",
+                shouldAbort = { false },
+                pollMs = 5L,
+            )
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+            assertTrue(ok)
+            assertTrue("unstarted queued warmup cancel must not block: took ${elapsedMs}ms", elapsedMs < 200L)
+            assertTrue(t1.cancelled.get())
+            assertEquals(0L, t1.done.count)
+
+            releaseBlocker.countDown()
+            assertTrue(warmupSkipped.await(2, TimeUnit.SECONDS))
+            assertFalse(warmupBodyRan.get())
+            assertFalse(coord.hasActiveWarmup())
+        } finally {
+            releaseBlocker.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun awaitAllIdleWaitsForActiveWarmupStreamAndInFlightStreamTracker() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val tracker = InFlightStreamTracker()
+        val releaseWarmup = CountDownLatch(1)
+        val warmupExited = AtomicBoolean(false)
+
+        val t1 = coord.tryBegin(
+            requestJson = """{"caption":"lofi","warmup_only":true}""",
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = {},
+        )!!
+        assertTrue(t1.markStartedIfNotCancelled())
+        val worker = Thread {
+            try {
+                releaseWarmup.await(2, TimeUnit.SECONDS)
+                warmupExited.set(true)
+            } finally {
+                coord.finish(t1, succeeded = false)
+            }
+        }
+        worker.start()
+
+        // Bounded timeout returns false while warmup is still unwinding.
+        assertFalse(coord.awaitAllIdle(timeoutMs = 30L))
+        assertFalse(warmupExited.get())
+
+        val waiterDone = CountDownLatch(1)
+        val waiterOk = AtomicBoolean(false)
+        Thread {
+            coord.cancelActive()
+            waiterOk.set(coord.awaitAllIdle(timeoutMs = 2_000L))
+            waiterDone.countDown()
+        }.start()
+
+        Thread.sleep(30L)
+        assertEquals(1L, waiterDone.count)
+        releaseWarmup.countDown()
+        assertTrue(waiterDone.await(2, TimeUnit.SECONDS))
+        assertTrue(waiterOk.get())
+        assertTrue(warmupExited.get())
+
+        // InFlightStreamTracker awaits foreground/prebuffer handle teardown with bounded timeout.
+        tracker.enter()
+        assertFalse(tracker.awaitIdle(timeoutMs = 25L))
+        val streamDone = CountDownLatch(1)
+        val streamIdle = AtomicBoolean(false)
+        Thread {
+            streamIdle.set(tracker.awaitIdle(timeoutMs = 2_000L))
+            streamDone.countDown()
+        }.start()
+        Thread.sleep(25L)
+        assertEquals(1L, streamDone.count)
+        tracker.leave()
+        assertTrue(streamDone.await(2, TimeUnit.SECONDS))
+        assertTrue(streamIdle.get())
+
+        // Preserves interrupt flag when interrupted during await.
+        tracker.enter()
+        val interruptedFlag = AtomicBoolean(false)
+        val intThread = Thread {
+            assertFalse(tracker.awaitIdle(timeoutMs = 2_000L))
+            interruptedFlag.set(Thread.currentThread().isInterrupted)
+        }
+        intThread.start()
+        Thread.sleep(20L)
+        intThread.interrupt()
+        intThread.join(1_000L)
+        assertTrue(interruptedFlag.get())
+        tracker.leave()
     }
 }

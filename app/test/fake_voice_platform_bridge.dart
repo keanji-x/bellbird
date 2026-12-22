@@ -504,6 +504,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   bool musicStartResult = true;
   bool musicPrebufferResult = true;
   ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
+  Completer<({bool ok, String code})>? musicCrossfadeGate;
   ({bool ok, String code}) musicPlayFavoriteResult = (ok: true, code: 'OK');
   bool musicSaveFavoriteOk = true;
   String musicSaveFavoriteCode = 'OK';
@@ -578,6 +579,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }) async {
     musicCrossfadeCount++;
     musicCrossfadeAutomaticCalls.add(automatic);
+    final gate = musicCrossfadeGate;
+    if (gate != null) return gate.future;
     return musicCrossfadeResult;
   }
 

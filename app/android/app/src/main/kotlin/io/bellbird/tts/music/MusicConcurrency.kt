@@ -2,6 +2,7 @@ package io.bellbird.tts.music
 
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -585,6 +586,70 @@ internal fun resolveMusicResumeAction(
     else -> MusicResumeAction.NONE
 }
 
+/**
+ * Updates [pauseSignal] for a crossfade/promotion handoff:
+ * - When [loopAbsent] is true (launching a fresh `playLoop`), resets both `paused` and
+ *   `crossfadeRequested` so the new loop neither starts paused nor consumes a stale
+ *   crossfade flag on frame 0.
+ * - When [loopAbsent] is false (signaling an active loop), requests crossfade, clears
+ *   `paused`, wakes waiters, and resumes the active track.
+ */
+internal fun applyCrossfadePauseSignal(
+    pauseSignal: PauseCrossfadeSignal,
+    loopAbsent: Boolean,
+    onPlayExistingTrack: () -> Unit = {},
+) {
+    if (loopAbsent) {
+        pauseSignal.reset()
+    } else {
+        pauseSignal.requestCrossfadeAndWake()
+        onPlayExistingTrack()
+    }
+}
+
+/**
+ * Pure JVM leaf-lock tracker allowing `stopAndAwaitStreamsIdle()` to wait for all
+ * active foreground/prebuffer native streams to finish freeing native handles without
+ * holding `stateLock` across waits.
+ */
+internal class InFlightStreamTracker {
+    private val monitor = Object()
+    private var count = 0
+
+    fun enter() = synchronized(monitor) {
+        count++
+    }
+
+    fun leave() = synchronized(monitor) {
+        if (count > 0) {
+            count--
+            if (count == 0) {
+                monitor.notifyAll()
+            }
+        }
+    }
+
+    fun activeCount(): Int = synchronized(monitor) { count }
+
+    fun awaitIdle(timeoutMs: Long): Boolean {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        synchronized(monitor) {
+            while (count > 0) {
+                val leftNs = deadlineNs - System.nanoTime()
+                if (leftNs <= 0L) return false
+                val waitMs = TimeUnit.NANOSECONDS.toMillis(leftNs).coerceAtLeast(1L)
+                try {
+                    monitor.wait(waitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return count == 0
+                }
+            }
+            return true
+        }
+    }
+}
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,
@@ -598,27 +663,4 @@ internal fun submitIfNotDestroyed(
     } catch (_: RejectedExecutionException) {
         false
     }
-}
-
-/**
- * Atomically verifies that a music generation request is still foreground, undestroyed,
- * generation-current, and non-stale under [lock] before updating `lastError`.
- */
-internal fun commitMusicErrorIfCurrent(
-    lock: Any,
-    destroyed: () -> Boolean,
-    genGuard: MusicGenerationGuard,
-    expectedPlaybackGen: Long?,
-    emitProgress: Boolean,
-    isStale: () -> Boolean,
-    setError: (String) -> Unit,
-    error: String,
-): Boolean = synchronized(lock) {
-    if (!emitProgress || destroyed()) return@synchronized false
-    if (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
-        return@synchronized false
-    }
-    if (isStale()) return@synchronized false
-    setError(error)
-    true
 }

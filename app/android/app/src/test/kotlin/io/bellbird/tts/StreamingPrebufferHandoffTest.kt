@@ -16,6 +16,7 @@ import io.bellbird.tts.music.StreamProducerHandle
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.StreamingStartGate
+import io.bellbird.tts.music.applyCrossfadePauseSignal
 import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.cleanupMusicStreamSlots
 import io.bellbird.tts.music.detachFailedUnpromotedPrebufferLocked
@@ -990,5 +991,60 @@ class StreamingPrebufferHandoffTest {
         assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen))
         assertFalse(guard.isPlaybackCurrent(p1))
         assertTrue(guard.isPlaybackCurrent(inv))
+    }
+
+    @Test
+    fun loopAbsentCrossfadeResetsPausedAndCrossfadeFlagsForBothBufferedAndStreaming() {
+        // Bug 1 (streaming ready + paused + loopAbsent): Skip/Resume into ready streaming
+        // prebuffer must clear paused so beginInitialTrackLocked starts PLAYING, not paused.
+        val pauseSignalStreaming = PauseCrossfadeSignal()
+        pauseSignalStreaming.pause()
+        var existingTrackPlayed = false
+        applyCrossfadePauseSignal(pauseSignalStreaming, loopAbsent = true) {
+            existingTrackPlayed = true
+        }
+        assertFalse(pauseSignalStreaming.paused)
+        assertFalse(pauseSignalStreaming.isCrossfadeRequested)
+        assertFalse(existingTrackPlayed)
+
+        // prepareCrossfadeOrPromotionLocked clears state=="paused" -> "idle" on loopAbsent launch
+        // while still honoring any fresh pause that races in before beginInitialTrackLocked runs.
+        val launchState = "idle"
+        var startedTrack = false
+        var publishedState = ""
+        val decision = beginInitialTrackLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = true,
+            isDestroyed = false,
+            isPaused = pauseSignalStreaming.paused,
+            currentState = launchState,
+            onPublish = { publishedState = it },
+            onPlay = { startedTrack = true },
+        )
+        assertTrue(decision.shouldPlay)
+        assertTrue(startedTrack)
+        assertEquals("playing", publishedState)
+
+        // Bug 2 (buffered segment + paused + loopAbsent + dirty crossfadeRequested):
+        // new playLoop must start with both paused=false and crossfadeRequested=false.
+        val pauseSignalBuffered = PauseCrossfadeSignal()
+        pauseSignalBuffered.requestCrossfadeAndWake()
+        pauseSignalBuffered.pause()
+        applyCrossfadePauseSignal(pauseSignalBuffered, loopAbsent = true) {
+            existingTrackPlayed = true
+        }
+        assertFalse(pauseSignalBuffered.paused)
+        assertFalse(pauseSignalBuffered.isCrossfadeRequested)
+        assertFalse(pauseSignalBuffered.consumeCrossfade())
+        assertFalse(existingTrackPlayed)
+
+        // Active loop (loopAbsent == false) still requests crossfade, clears paused, and plays track.
+        pauseSignalBuffered.pause()
+        applyCrossfadePauseSignal(pauseSignalBuffered, loopAbsent = false) {
+            existingTrackPlayed = true
+        }
+        assertFalse(pauseSignalBuffered.paused)
+        assertTrue(pauseSignalBuffered.isCrossfadeRequested)
+        assertTrue(existingTrackPlayed)
     }
 }
