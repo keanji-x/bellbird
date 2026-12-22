@@ -504,6 +504,25 @@ inline void clear_verified_sha256_cache() {
     ++cache.clock_epoch;
 }
 
+inline void erase_verified_sha256_if_matching(
+    const std::string& path,
+    const FileStatKey& expected_key
+) {
+    VerifiedSha256Cache& cache = verified_sha256_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const auto it = cache.entries.find(path);
+    if (it != cache.entries.end() && it->second.key == expected_key) {
+        cache.entries.erase(it);
+    }
+}
+
+inline bool post_hash_fstat_matches(int fd, const FileStatKey& pre_key) noexcept {
+    if (fd < 0) return false;
+    struct stat post_st {};
+    return (::fstat(fd, &post_st) == 0) && S_ISREG(post_st.st_mode) &&
+           (make_file_stat_key(post_st) == pre_key);
+}
+
 // Compute SHA-256 of a regular non-symlink file with process-local stat-keyed caching
 // and racy-stat protection. Every call still enforces `open_regular_nofollow` + `fstat`;
 // files modified or metadata-changed within `racy_guard_ns` always bypass the cache,
@@ -527,19 +546,22 @@ inline std::string sha256_file_hex_cached(
     }
 
     const FileStatKey pre_key = make_file_stat_key(st);
-    const int64_t now_ns = (now_realtime_ns >= 0) ? now_realtime_ns : current_realtime_ns();
-    const bool cacheable =
-        (now_ns >= 0) && (racy_guard_ns >= 0) && (pre_key.size >= 0) &&
-        is_timestamp_stable_ns(pre_key.mtim_sec, pre_key.mtim_nsec, now_ns, racy_guard_ns) &&
-        is_timestamp_stable_ns(pre_key.ctim_sec, pre_key.ctim_nsec, now_ns, racy_guard_ns);
-
     VerifiedSha256Cache& cache = verified_sha256_cache();
+    int64_t now_ns = -1;
+    bool cacheable = false;
     uint64_t observed_epoch = 0;
     {
         std::string cached_hex;
         bool hit = false;
         {
             std::lock_guard<std::mutex> lock(cache.mu);
+            // Sample CLOCK_REALTIME inside the cache mutex so concurrent callers cannot
+            // reorder sampling vs. lock acquisition and trigger false rollback clears.
+            now_ns = (now_realtime_ns >= 0) ? now_realtime_ns : current_realtime_ns();
+            cacheable =
+                (now_ns >= 0) && (racy_guard_ns >= 0) && (pre_key.size >= 0) &&
+                is_timestamp_stable_ns(pre_key.mtim_sec, pre_key.mtim_nsec, now_ns, racy_guard_ns) &&
+                is_timestamp_stable_ns(pre_key.ctim_sec, pre_key.ctim_nsec, now_ns, racy_guard_ns);
             bool rolled_back = false;
             if (now_ns >= 0) {
                 if (cache.last_observed_realtime_ns >= 0 &&
@@ -577,16 +599,8 @@ inline std::string sha256_file_hex_cached(
     // Never hold the cache mutex while performing disk I/O / SHA-256 hashing.
     Sha256 h;
     const bool read_ok = h.update_fd(fd.fd);
-    struct stat post_st {};
-    const bool post_stat_ok =
-        read_ok && (::fstat(fd.fd, &post_st) == 0) && S_ISREG(post_st.st_mode) &&
-        (make_file_stat_key(post_st) == pre_key);
-    if (!read_ok || !post_stat_ok) {
-        std::lock_guard<std::mutex> lock(cache.mu);
-        const auto it = cache.entries.find(path);
-        if (it != cache.entries.end() && it->second.key == pre_key) {
-            cache.entries.erase(it);
-        }
+    if (!read_ok || !post_hash_fstat_matches(fd.fd, pre_key)) {
+        erase_verified_sha256_if_matching(path, pre_key);
         return std::string();
     }
     const std::string hex = h.final_hex(64);

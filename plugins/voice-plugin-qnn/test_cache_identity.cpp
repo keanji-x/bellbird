@@ -1548,7 +1548,7 @@ int main() {
         assert(voice_qnn::sha256_file_hex_cached(first_cap_p, &hit, kGuardNs, cap_now) == first_cap_sha);
         assert(!hit);
 
-        // 9e. Clock rollback invalidates the ENTIRE cache (not just the queried path).
+        // 9e. Clock rollback invalidates the ENTIRE cache (even entries cached at t1 < t_mid < t2).
         voice_qnn::clear_verified_sha256_cache();
         const std::string rb_a = sc_dir + "/rollback_a.bin";
         const std::string rb_b = sc_dir + "/rollback_b.bin";
@@ -1556,23 +1556,60 @@ int main() {
         write_file(rb_b, "ROLLBACK_B_DATA");
         const std::string rb_a_sha = voice_qnn::sha256_file_hex(rb_a);
         const std::string rb_b_sha = voice_qnn::sha256_file_hex(rb_b);
-        const int64_t rb_base = std::max(stat_max_ns(rb_a), stat_max_ns(rb_b)) + int64_t{10} * kNsPerSec;
-        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_base) == rb_a_sha && !hit);
-        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_base) == rb_b_sha && !hit);
-        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_base) == rb_a_sha && hit);
-        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_base) == rb_b_sha && hit);
-        // Inject a 1s clock rollback on rb_a -> MUST clear BOTH rb_a and rb_b!
-        const int64_t rb_back = rb_base - kNsPerSec;
-        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_back) == rb_a_sha && !hit);
-        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_back) == rb_b_sha && !hit);
-        // Next stable calls at rb_back hit again.
-        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_back) == rb_a_sha && hit);
-        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_back) == rb_b_sha && hit);
+        const int64_t rb_t1 = std::max(stat_max_ns(rb_a), stat_max_ns(rb_b)) + int64_t{10} * kNsPerSec;
+        const int64_t rb_mid = rb_t1 + kNsPerSec;
+        const int64_t rb_t2 = rb_t1 + int64_t{2} * kNsPerSec;
+        // Cache rb_a at t1 and rb_b at t2 (> t1), confirm both hit at t2.
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_t1) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_t2) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && hit);
+        // Roll back to rb_mid (t1 < rb_mid < t2): BOTH rb_a (even though t1 < rb_mid!) and rb_b MUST miss!
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && !hit);
+        // Next stable calls at rb_mid hit again.
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && hit);
         // clear_verified_sha256_cache() resets last_observed_realtime_ns so a lower timestamp can cache cleanly.
         voice_qnn::clear_verified_sha256_cache();
-        const int64_t rb_reset_t = rb_base - int64_t{5} * kNsPerSec;
+        const int64_t rb_reset_t = rb_t1 - int64_t{5} * kNsPerSec;
         assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && !hit);
         assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && hit);
+
+        // 9e2. Keyed erase (`erase_verified_sha256_if_matching`) & update_fd/post-fstat fail-closed assertions.
+        {
+            struct stat st_a {};
+            voice_qnn::ScopedFd fd_a(voice_qnn::open_regular_nofollow(rb_a, &st_a));
+            assert(fd_a.fd >= 0);
+            const voice_qnn::FileStatKey real_key = voice_qnn::make_file_stat_key(st_a);
+            voice_qnn::FileStatKey stale_key = real_key;
+            stale_key.ino ^= 0x1u;
+
+            // Mismatched key MUST NOT evict the live valid entry.
+            voice_qnn::erase_verified_sha256_if_matching(rb_a, stale_key);
+            assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && hit);
+            // Matching key MUST evict the entry.
+            voice_qnn::erase_verified_sha256_if_matching(rb_a, real_key);
+            assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && !hit);
+
+            // post_hash_fstat_matches: matches valid regular fd+key; rejects invalid fd, dir fd, and mismatched key.
+            assert(voice_qnn::post_hash_fstat_matches(fd_a.fd, real_key));
+            assert(!voice_qnn::post_hash_fstat_matches(-1, real_key));
+            assert(!voice_qnn::post_hash_fstat_matches(fd_a.fd, stale_key));
+            voice_qnn::ScopedFd dir_fd(::open(sc_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            assert(dir_fd.fd >= 0);
+            assert(!voice_qnn::post_hash_fstat_matches(dir_fd.fd, real_key));
+
+            // Sha256::update_fd: rejects invalid fd and write-only fd (EBADF).
+            voice_qnn::Sha256 bad_h;
+            assert(!bad_h.update_fd(-1));
+            voice_qnn::ScopedFd wo_fd(::open(rb_a.c_str(), O_WRONLY | O_CLOEXEC));
+            assert(wo_fd.fd >= 0);
+            assert(!bad_h.update_fd(wo_fd.fd));
+            // Directory path fails closed returning empty string.
+            assert(voice_qnn::sha256_file_hex_cached(sc_dir, &hit, kGuardNs, rb_reset_t).empty());
+            assert(!hit);
+        }
 
         // 9f. Timestamp nanosecond conversion extreme overflow & invalid-input bounds.
         {
