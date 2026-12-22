@@ -632,7 +632,12 @@ fn sampling_probs_threshold_prefilter_is_bit_exact_vs_full_sort() {
     assert_bit_eq(vec![1.0, f32::NAN, 0.0], &[], base_p, "nan_err");
     assert_bit_eq(vec![1.0, f32::INFINITY, 0.0], &[], base_p, "pos_inf_err");
     assert_bit_eq(vec![1e35, 1.0, 2.0], &[0], SampleParams { rep_penalty: 1e-6, ..base_p }, "rep_pen_overflow");
-    assert_bit_eq(vec![-3.4e38, -3.4e38 + 1e31, -3.4e38, f32::NEG_INFINITY], &[], SampleParams { top_k: 2, ..base_p }, "thr_underflow");
+    assert_bit_eq(
+        vec![-3.4e38, -3.4e38 + 1e31, -3.4e38, f32::NEG_INFINITY],
+        &[],
+        SampleParams { temperature: 1e37, top_k: 2, ..base_p },
+        "thr_underflow",
+    );
     assert_bit_eq(vec![1e20, 1e20, 1e20 - 1e12, 0.0], &[], SampleParams { top_k: 2, ..base_p }, "thr_equals_max");
     assert_bit_eq(vec![10.0, 0.0, 0.0, 0.0, 0.0], &[], SampleParams { temperature: 0.5, top_k: 3, ..base_p }, "fallback_lt_k");
 

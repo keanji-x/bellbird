@@ -251,17 +251,35 @@ impl NpuStageGate {
 struct GpuDecodeState {
     in_use: bool,
     waiters: Vec<u64>,
+    reserved: Vec<(u64, CancelToken)>,
 }
 
-/// Lowest-ticket-first (foreground-priority) GPU decode gate.
+/// Lowest-ticket-first (foreground-priority) GPU decode gate with ready-work reservation.
 ///
 /// Each `generate_streaming_*` call allocates a monotonically increasing ticket; earlier
 /// (foreground playing) segments always acquire the next `decode_128` call ahead of newer
-/// (background prebuffer) segments, while cancelled waiters vacate promptly without leaking.
+/// (background prebuffer) segments, including across consecutive ready chunks during inter-chunk
+/// iSTFT/overlap-add via `GpuReadyReservation`. Cancelled waiters and cancelled reservations
+/// vacate promptly without leaking, and blocking PCM backpressure yields the reservation.
 struct GpuDecodeGate {
     next_ticket: AtomicU64,
     state: Mutex<GpuDecodeState>,
     cv: Condvar,
+}
+
+struct GpuReadyReservation<'a> {
+    gate: &'a GpuDecodeGate,
+    ticket: u64,
+}
+
+impl Drop for GpuReadyReservation<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.reserved.iter().position(|(t, _)| *t == self.ticket) {
+            st.reserved.swap_remove(pos);
+        }
+        self.gate.cv.notify_all();
+    }
 }
 
 struct GpuDecodeGuard<'a> {
@@ -283,6 +301,7 @@ impl GpuDecodeGate {
             state: Mutex::new(GpuDecodeState {
                 in_use: false,
                 waiters: Vec::new(),
+                reserved: Vec::new(),
             }),
             cv: Condvar::new(),
         }
@@ -290,6 +309,17 @@ impl GpuDecodeGate {
 
     fn allocate_ticket(&self) -> u64 {
         self.next_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn reserve_ready(&self, ticket: u64, cancel: &CancelToken) -> GpuReadyReservation<'_> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tok)) = st.reserved.iter_mut().find(|(t, _)| *t == ticket) {
+            *tok = cancel.clone();
+        } else {
+            st.reserved.push((ticket, cancel.clone()));
+        }
+        self.cv.notify_all();
+        GpuReadyReservation { gate: self, ticket }
     }
 
     fn acquire(&self, ticket: u64, cancel: &CancelToken) -> Result<GpuDecodeGuard<'_>, TtsError> {
@@ -328,7 +358,12 @@ impl GpuDecodeGate {
                 self.cv.notify_all();
                 return Err(TtsError::Cancelled);
             }
-            if !st.in_use && st.waiters.iter().min().copied() == Some(ticket) {
+            let has_lower_reserved = st
+                .reserved
+                .iter()
+                .any(|(t, c)| *t < ticket && !c.is_cancelled());
+            if !st.in_use && !has_lower_reserved && st.waiters.iter().min().copied() == Some(ticket)
+            {
                 if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
                     st.waiters.swap_remove(pos);
                 }
@@ -877,6 +912,8 @@ impl AceMusicPipeline {
         let spawn_gpu_worker = |scope_lat_rx: mpsc::Receiver<LatentStreamMsg>,
                                 pcm_tx: mpsc::SyncSender<Result<Vec<f32>, TtsError>>,
                                 worker_dec: Arc<dyn LatentDecoder>,
+                                worker_gate: Arc<GpuDecodeGate>,
+                                worker_ticket: u64,
                                 worker_assets: Arc<AceAssets>,
                                 worker_cancel: CancelToken| {
             move || -> f64 {
@@ -891,6 +928,8 @@ impl AceMusicPipeline {
                         let _ = pcm_tx.send(Err(TtsError::Cancelled));
                         break;
                     }
+                    let mut ready_res =
+                        Some(worker_gate.reserve_ready(worker_ticket, &worker_cancel));
                     let mut send_aborted = false;
                     let mut send_wait_ms = 0.0f64;
                     let mut on_chunk = |chunk: &[f32]| {
@@ -906,11 +945,28 @@ impl AceMusicPipeline {
                             chunk
                         };
                         if !slice.is_empty() {
-                            let ts = wall_ms();
-                            if pcm_tx.send(Ok(slice.to_vec())).is_err() {
-                                send_aborted = true;
+                            match pcm_tx.try_send(Ok(slice.to_vec())) {
+                                Ok(()) => {}
+                                Err(mpsc::TrySendError::Disconnected(_)) => {
+                                    send_aborted = true;
+                                }
+                                Err(mpsc::TrySendError::Full(returned)) => {
+                                    // Yield ready reservation while backpressured on blocking PCM send
+                                    // so background decoding is not starved.
+                                    drop(ready_res.take());
+                                    let ts = wall_ms();
+                                    if pcm_tx.send(returned).is_err() {
+                                        send_aborted = true;
+                                    }
+                                    send_wait_ms += wall_ms() - ts;
+                                    if !send_aborted && !worker_cancel.is_cancelled() {
+                                        ready_res = Some(
+                                            worker_gate
+                                                .reserve_ready(worker_ticket, &worker_cancel),
+                                        );
+                                    }
+                                }
                             }
-                            send_wait_ms += wall_ms() - ts;
                         }
                     };
                     let td = wall_ms();
@@ -921,6 +977,8 @@ impl AceMusicPipeline {
                         &worker_cancel,
                         &mut on_chunk,
                     );
+                    drop(on_chunk);
+                    drop(ready_res);
                     // Exclude channel backpressure wait from GPU compute decode_ms.
                     worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
                     if let Err(err) = res {
@@ -1037,7 +1095,7 @@ impl AceMusicPipeline {
                     let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
                     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
                     let gpu_handle = scope.spawn(spawn_gpu_worker(
-                        lat_rx, pcm_tx, prioritized_decoder.clone(), self.assets.clone(), cancel.clone(),
+                        lat_rx, pcm_tx, prioritized_decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel.clone(),
                     ));
                     let mut lat_tx_opt = Some(lat_tx);
                     let mut pcm_rx_opt = Some(pcm_rx);
@@ -1460,7 +1518,7 @@ impl AceMusicPipeline {
             let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
             let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
             let gpu_handle = scope.spawn(spawn_gpu_worker(
-                lat_rx, pcm_tx, prioritized_decoder.clone(), self.assets.clone(), cancel.clone(),
+                lat_rx, pcm_tx, prioritized_decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel.clone(),
             ));
 
             let mut lat_tx_opt = Some(lat_tx);
@@ -3669,15 +3727,29 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec!["holder", "fg", "bg"]);
         assert!(gate.state.lock().unwrap().waiters.is_empty());
 
-        // 2. Cancelling a waiting lower ticket wakes promptly and unblocks the higher ticket.
+        // 2. Cancelling a waiting lower ticket wakes promptly (bounded latency) before holder releases.
         let t_holder2 = gate.allocate_ticket();
         let t_low = gate.allocate_ticket();
         let t_high = gate.allocate_ticket();
         let low_cancel = CancelToken::new();
         let holder_guard = gate.acquire(t_holder2, &CancelToken::new()).unwrap();
-        let (gate_l, cancel_l) = (gate.clone(), low_cancel.clone());
+        let (low_tx, low_rx) = mpsc::channel();
+        let low_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "low_cancelled",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_low,
+            cancel: low_cancel.clone(),
+        };
+        let lat_l = dummy_lat.clone();
         let low_handle = std::thread::spawn(move || {
-            matches!(gate_l.acquire(t_low, &cancel_l), Err(TtsError::Cancelled))
+            let mut out = vec![0.0f32; 8];
+            let _ = low_tx.send(low_dec.decode_128(&lat_l, &mut out));
         });
         let gate_h = gate.clone();
         let high_handle = std::thread::spawn(move || {
@@ -3687,7 +3759,11 @@ mod tests {
         // Cancel the waiting lower ticket while holder is still active; it must exit promptly
         // and vacate `waiters` so `t_high` can proceed as soon as holder drops.
         low_cancel.cancel();
-        assert!(low_handle.join().unwrap());
+        assert!(matches!(
+            low_rx.recv_timeout(Duration::from_millis(500)),
+            Ok(Err(TtsError::Cancelled))
+        ));
+        low_handle.join().unwrap();
         assert_eq!(gate.state.lock().unwrap().waiters, vec![t_high]);
         drop(holder_guard);
         high_handle.join().unwrap();
@@ -3727,6 +3803,166 @@ mod tests {
         let mut out_ok = dummy_spec;
         ok_dec.decode_128(&dummy_lat, &mut out_ok).unwrap();
         assert_eq!(order.lock().unwrap().last().copied(), Some("after_panic"));
+    }
+
+    #[test]
+    fn gpu_decode_gate_two_stream_ready_reservation_cancel_and_backpressure_yield() {
+        let gate = Arc::new(GpuDecodeGate::new());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        struct TwoStreamDec {
+            label: &'static str,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+            release: Option<Arc<(Mutex<bool>, Condvar)>>,
+        }
+        impl LatentDecoder for TwoStreamDec {
+            fn decode_128(&self, _lat: &[f32], _out: &mut [f32]) -> Result<(), TtsError> {
+                if let Some(entered) = &self.entered {
+                    let (mu, cv) = &**entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                self.order.lock().unwrap().push(self.label);
+                if let Some(release) = &self.release {
+                    let (mu, cv) = &**release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dummy_lat = vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM];
+
+        // (1) Pure 2-stream FG1 -> FG2 -> BG1 ordering across simulated 25 ms inter-chunk iSTFT gap.
+        let t_fg = gate.allocate_ticket();
+        let t_bg = gate.allocate_ticket();
+        let fg_cancel = CancelToken::new();
+        let fg1_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg1_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let fg1_dec = PrioritizedDecoder {
+            inner: Arc::new(TwoStreamDec {
+                label: "FG1",
+                order: order.clone(),
+                entered: Some(fg1_entered.clone()),
+                release: Some(fg1_release.clone()),
+            }),
+            gate: gate.clone(),
+            ticket: t_fg,
+            cancel: fg_cancel.clone(),
+        };
+        let fg2_dec = PrioritizedDecoder {
+            inner: Arc::new(TwoStreamDec {
+                label: "FG2",
+                order: order.clone(),
+                entered: None,
+                release: None,
+            }),
+            gate: gate.clone(),
+            ticket: t_fg,
+            cancel: fg_cancel.clone(),
+        };
+        let bg1_dec = PrioritizedDecoder {
+            inner: Arc::new(TwoStreamDec {
+                label: "BG1",
+                order: order.clone(),
+                entered: None,
+                release: None,
+            }),
+            gate: gate.clone(),
+            ticket: t_bg,
+            cancel: CancelToken::new(),
+        };
+
+        let (gate_f, lat_f) = (gate.clone(), dummy_lat.clone());
+        let fg_handle = std::thread::spawn(move || {
+            let _ready = gate_f.reserve_ready(t_fg, &fg_cancel);
+            let mut out = vec![0.0f32; 8];
+            fg1_dec.decode_128(&lat_f, &mut out).unwrap();
+            // Simulate iSTFT / overlap-add / non-blocking PCM try_send while holding ready reservation.
+            std::thread::sleep(Duration::from_millis(25));
+            fg2_dec.decode_128(&lat_f, &mut out).unwrap();
+        });
+        {
+            let (mu, cv) = &*fg1_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        let lat_b = dummy_lat.clone();
+        let bg_handle = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            bg1_dec.decode_128(&lat_b, &mut out).unwrap();
+        });
+        wait_for_waiters(&gate, 1);
+
+        {
+            let (mu, cv) = &*fg1_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        fg_handle.join().unwrap();
+        bg_handle.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["FG1", "FG2", "BG1"]);
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+
+        // (2a) Cancelling FG while holding ready reservation unblocks BG promptly.
+        let t_fg2 = gate.allocate_ticket();
+        let t_bg2 = gate.allocate_ticket();
+        let fg2_cancel = CancelToken::new();
+        let fg2_res = gate.reserve_ready(t_fg2, &fg2_cancel);
+        let (bg2_tx, bg2_rx) = mpsc::channel();
+        let gate_b2 = gate.clone();
+        let bg2_handle = std::thread::spawn(move || {
+            let _g = gate_b2.acquire(t_bg2, &CancelToken::new()).unwrap();
+            let _ = bg2_tx.send(());
+        });
+        wait_for_waiters(&gate, 1);
+        assert!(
+            bg2_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "BG must stay blocked while lower-ticket FG holds uncancelled ready reservation"
+        );
+        fg2_cancel.cancel();
+        assert!(
+            bg2_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "BG must unblock promptly once FG reservation is cancelled"
+        );
+        bg2_handle.join().unwrap();
+        drop(fg2_res);
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
+
+        // (2b) Yielding ready reservation (backpressure / no ready chunks) lets BG proceed immediately.
+        let t_fg3 = gate.allocate_ticket();
+        let t_bg3 = gate.allocate_ticket();
+        let mut fg3_res = Some(gate.reserve_ready(t_fg3, &CancelToken::new()));
+        let (bg3_tx, bg3_rx) = mpsc::channel();
+        let gate_b3 = gate.clone();
+        let bg3_handle = std::thread::spawn(move || {
+            let _g = gate_b3.acquire(t_bg3, &CancelToken::new()).unwrap();
+            let _ = bg3_tx.send(());
+        });
+        wait_for_waiters(&gate, 1);
+        drop(fg3_res.take());
+        assert!(
+            bg3_rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "BG must proceed immediately once FG yields its ready reservation"
+        );
+        bg3_handle.join().unwrap();
+        {
+            let st = gate.state.lock().unwrap();
+            assert!(st.waiters.is_empty() && st.reserved.is_empty() && !st.in_use);
+        }
     }
 
     fn wait_for_waiters(gate: &GpuDecodeGate, expected: usize) {
