@@ -3,6 +3,7 @@ package io.bellbird.tts.music
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class BufferedMusicSegment(
     val segmentId: String,
@@ -83,6 +84,161 @@ internal class ActiveStreamSlot(
         if (toFree != 0L) {
             freeFn(toFree)
         }
+    }
+}
+
+/** Immutable liveness tuple enabling lock-free staleness checks across promotion transitions. */
+internal data class HandleLiveness(
+    val isForeground: Boolean,
+    val playGen: Long,
+    val producerGen: Long,
+    val prebufferGen: Long?,
+    val retired: Boolean = false,
+    val cancelled: Boolean = false,
+)
+
+/**
+ * Per-stream ownership handle encapsulating a native stream's cancel token,
+ * progress polling slot, streaming PCM buffer, and background->foreground
+ * promotion state. Moving a promoted prebuffer handle from `activePrebufferHandle`
+ * to `activeForegroundHandle` transfers its liveness check from `prebufferGen`
+ * to `(promotedPlayGen, promotedProducerGen)` so launching the next prebuffer
+ * never cancels or stales out the promoted segment.
+ */
+internal class StreamProducerHandle(
+    val segment: StreamingMusicSegment,
+    val tokenSlot: NativeCancelTokenSlot,
+    val streamSlot: ActiveStreamSlot,
+    val initialPlayGen: Long,
+    initialProducerGen: Long = 0L,
+    val initialPrebufferGen: Long? = null,
+    val prebufferTask: PrebufferTaskState? = null,
+    val isBackgroundInitial: Boolean = false,
+) {
+    private val livenessRef = AtomicReference(
+        HandleLiveness(
+            isForeground = !isBackgroundInitial,
+            playGen = initialPlayGen,
+            producerGen = initialProducerGen,
+            prebufferGen = if (isBackgroundInitial) initialPrebufferGen else null,
+        ),
+    )
+
+    @Volatile var npuReleased: Boolean = false
+    @Volatile var startGateOpened: Boolean = false
+    @Volatile var readyForStreamingHandoff: Boolean = false
+        private set
+    @Volatile var promotedToForeground: Boolean = false
+        private set
+
+    val isForeground: Boolean
+        get() = livenessRef.get().isForeground
+
+    val activePlayGen: Long
+        get() = livenessRef.get().playGen
+
+    val activeProducerGen: Long
+        get() = livenessRef.get().producerGen
+
+    val isCancelled: Boolean
+        get() = livenessRef.get().cancelled
+
+    val isRetired: Boolean
+        get() = livenessRef.get().retired
+
+    /** Lock-free staleness check safe to invoke from `StreamingMusicSegment.readFrame` and pollers. */
+    fun isStale(
+        destroyed: Boolean,
+        genGuard: MusicGenerationGuard,
+        currentProducerGen: Long,
+    ): Boolean {
+        if (destroyed) return true
+        val l = livenessRef.get()
+        if (l.retired || l.cancelled) return true
+        if (l.isForeground) {
+            return !genGuard.isPlaybackCurrent(l.playGen) || currentProducerGen != l.producerGen
+        }
+        val pbGen = l.prebufferGen ?: return true
+        val prebufValid = (prebufferTask?.notified?.get() != true) &&
+            genGuard.isPrebufferCurrent(l.playGen, pbGen)
+        if (prebufValid) return false
+        // Re-read once in case promotion switched this handle to foreground between
+        // reading livenessRef and checking genGuard (e.g. Seg 3 incremented prebufferGen).
+        val after = livenessRef.get()
+        if (after.retired || after.cancelled) return true
+        if (after.isForeground) {
+            return !genGuard.isPlaybackCurrent(after.playGen) || currentProducerGen != after.producerGen
+        }
+        return true
+    }
+
+    /** Caller must hold `stateLock`. Marks this unpromoted prebuffer ready for streaming handoff iff `(npuReleased && startGateOpened)` and live. */
+    fun tryMarkReadyForStreamingHandoffLocked(
+        destroyed: Boolean,
+        genGuard: MusicGenerationGuard,
+        currentProducerGen: Long,
+        thermalAllowed: Boolean,
+    ): Boolean {
+        if (destroyed || !thermalAllowed || promotedToForeground || readyForStreamingHandoff) {
+            return false
+        }
+        if (!npuReleased || !startGateOpened) {
+            return false
+        }
+        if (isStale(destroyed, genGuard, currentProducerGen)) {
+            return false
+        }
+        readyForStreamingHandoff = true
+        return true
+    }
+
+    /**
+     * Caller must hold `stateLock` and MUST already have advanced `genGuard` and
+     * `producerGen` to `(newPlayGen, newProducerGen)` before calling this method.
+     */
+    fun promoteToForegroundLocked(
+        newPlayGen: Long,
+        newProducerGen: Long,
+        thermalAllowed: Boolean = true,
+    ): Boolean {
+        val cur = livenessRef.get()
+        if (!thermalAllowed || promotedToForeground || !readyForStreamingHandoff || cur.retired || cur.cancelled) {
+            return false
+        }
+        promotedToForeground = true
+        readyForStreamingHandoff = false
+        livenessRef.set(
+            HandleLiveness(
+                isForeground = true,
+                playGen = newPlayGen,
+                producerGen = newProducerGen,
+                prebufferGen = null,
+                retired = false,
+                cancelled = false,
+            ),
+        )
+        return true
+    }
+
+    fun retire() {
+        while (true) {
+            val cur = livenessRef.get()
+            if (cur.retired) break
+            if (livenessRef.compareAndSet(cur, cur.copy(retired = true))) break
+        }
+        readyForStreamingHandoff = false
+        tokenSlot.cancel()
+    }
+
+    fun cancel() {
+        while (true) {
+            val cur = livenessRef.get()
+            if (cur.cancelled) break
+            if (livenessRef.compareAndSet(cur, cur.copy(cancelled = true))) break
+        }
+        readyForStreamingHandoff = false
+        tokenSlot.cancel()
+        segment.cancel()
     }
 }
 

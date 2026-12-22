@@ -359,6 +359,22 @@ internal class StreamingMusicSegment(
             if (eof) appendedMs else maxOf(estimatedDurationMs, appendedMs)
         }
 
+    val appendedDurationMs: Long
+        get() = lock.withLock { bytesToDurationMs(totalAppended) }
+
+    /**
+     * Drains all accumulated frame-aligned PCM bytes into a single contiguous array.
+     * Used solely on the unpromoted prebuffer EOF fast-path under `stateLock` before
+     * committing a `BufferedMusicSegment` for 2 s equal-power crossfade.
+     */
+    fun drainAllBytes(): ByteArray = lock.withLock {
+        if (available < StereoCrossfadeMixer.FRAME_BYTES) return@withLock ByteArray(0)
+        val aligned = (available / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+        val out = ByteArray(aligned)
+        drainLocked(out, 0, aligned)
+        out
+    }
+
     /** Append frame-aligned PCM bytes. Returns `true` if this was the very first non-empty chunk. */
     fun append(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Boolean {
         val safeOff = offset.coerceIn(0, data.size)
@@ -489,6 +505,7 @@ internal data class StreamingLoopOutcome(
     val nextOffset: Int,
     val writeFailed: Boolean,
     val streamErrorCode: String?,
+    val handoffStreaming: StreamProducerHandle? = null,
 )
 
 private fun writeAllStreaming(
@@ -524,6 +541,7 @@ internal fun runStreamingSegmentLoop(
     awaitIfPaused: () -> Unit,
     consumeCrossfade: () -> Boolean,
     takeBufferedNext: () -> BufferedMusicSegment?,
+    takeStreamingHandoff: () -> StreamProducerHandle? = { null },
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
     onProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onStartCrossfade: () -> Unit = {},
@@ -608,6 +626,10 @@ internal fun runStreamingSegmentLoop(
         if (consumeCrossfade()) {
             val candidate = takeBufferedNext()
             if (candidate != null) return performCrossfade(candidate)
+            val promoted = takeStreamingHandoff()
+            if (promoted != null) {
+                return StreamingLoopOutcome(null, 0, false, null, handoffStreaming = promoted)
+            }
         }
 
         if (!eofReached && alignedFade > 0 && tailLen < alignedFade) {
@@ -667,6 +689,10 @@ internal fun runStreamingSegmentLoop(
                     return StreamingLoopOutcome(null, 0, true, null)
                 }
             } else {
+                val promoted = takeStreamingHandoff()
+                if (promoted != null) {
+                    return StreamingLoopOutcome(null, 0, false, null, handoffStreaming = promoted)
+                }
                 break
             }
         }
@@ -741,18 +767,22 @@ internal class PrebufferNpuHandoff(
     private val maxWaitMs: Long = DEFAULT_MAX_WAIT_MS,
 ) {
     private val lock = Object()
-    @Volatile private var holding = false
+    @Volatile private var holdingCount = 0
 
     val isHolding: Boolean
-        get() = holding
+        get() = holdingCount > 0
 
     fun markAcquired() = synchronized(lock) {
-        holding = true
+        holdingCount++
     }
 
     fun markReleased() = synchronized(lock) {
-        holding = false
-        lock.notifyAll()
+        if (holdingCount > 0) {
+            holdingCount--
+        }
+        if (holdingCount == 0) {
+            lock.notifyAll()
+        }
     }
 
     fun wakeAll() = synchronized(lock) {
@@ -765,10 +795,10 @@ internal class PrebufferNpuHandoff(
      * permit was released before timeout/stale.
      */
     fun awaitRelease(isStale: () -> Boolean): Boolean {
-        if (!holding) return true
+        if (holdingCount == 0) return true
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
         synchronized(lock) {
-            while (holding && !isStale()) {
+            while (holdingCount > 0 && !isStale()) {
                 val leftNs = deadline - System.nanoTime()
                 if (leftNs <= 0L) return false
                 val waitMs = minOf(TimeUnit.NANOSECONDS.toMillis(leftNs).coerceAtLeast(1L), 25L)
@@ -776,10 +806,10 @@ internal class PrebufferNpuHandoff(
                     lock.wait(waitMs)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
-                    return !holding
+                    return holdingCount == 0
                 }
             }
-            return !holding
+            return holdingCount == 0
         }
     }
 
@@ -844,6 +874,7 @@ internal fun prebufferThermalRejectionReason(
 
 internal sealed class StreamingExitAction {
     data class HandOffToBuffered(val segment: BufferedMusicSegment) : StreamingExitAction()
+    data class HandOffToStreaming(val handle: StreamProducerHandle) : StreamingExitAction()
     data class AbortError(val errorCode: String) : StreamingExitAction()
     object EmitIdle : StreamingExitAction()
     object ExitSilent : StreamingExitAction()
@@ -852,8 +883,8 @@ internal sealed class StreamingExitAction {
 /**
  * Atomically resolves `playStreamingLoop` exit under [lock].
  * A confirmed manual `crossfadeToNext()` handoff (`isCrossfadeRequested && bufferedNext != null`)
- * always takes precedence over a racing error/cancellation from the retiring streaming segment A
- * so segment B is never dropped.
+ * or promoted streaming prebuffer handoff always takes precedence over a racing error/cancellation
+ * from the retiring streaming segment A so segment B is never dropped.
  */
 internal fun resolveStreamingLoopExit(
     lock: Any,
@@ -865,16 +896,31 @@ internal fun resolveStreamingLoopExit(
     streamErrorCode: String?,
     pauseSignal: PauseCrossfadeSignal,
     takeBufferedNext: () -> BufferedMusicSegment?,
+    takeStreamingHandoff: () -> StreamProducerHandle? = { null },
     onMarkExiting: () -> Unit = {},
     onEmitIdle: () -> Unit,
 ): StreamingExitAction = synchronized(lock) {
     if (destroyed() || !genGuard.isPlaybackCurrent(expectedPlayGen)) {
         return@synchronized StreamingExitAction.ExitSilent
     }
-    val candidate = if (pauseSignal.isCrossfadeRequested) takeBufferedNext() else null
+    val allowNaturalHandoff = streamErrorCode == null && !pauseSignal.paused
+    val candidate = if (pauseSignal.isCrossfadeRequested || allowNaturalHandoff) {
+        takeBufferedNext()
+    } else {
+        null
+    }
     if (candidate != null) {
         pauseSignal.consumeCrossfade()
         return@synchronized StreamingExitAction.HandOffToBuffered(candidate)
+    }
+    val promoted = if (pauseSignal.isCrossfadeRequested || allowNaturalHandoff) {
+        takeStreamingHandoff()
+    } else {
+        null
+    }
+    if (promoted != null) {
+        pauseSignal.consumeCrossfade()
+        return@synchronized StreamingExitAction.HandOffToStreaming(promoted)
     }
     // R5 P1: Mark playLoopExiting atomically while still holding stateLock and after
     // confirming expectedPlayGen is current so any subsequent crossfadeToNext()

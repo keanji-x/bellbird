@@ -948,10 +948,11 @@ class MusicRadioController extends ChangeNotifier {
       _notify();
       return;
     }
-    // Trigger early NPU->GPU overlap prebuffer (normal thermal only) or fall
-    // back to thermal-adaptive progress-ratio prebuffer on in-segment updates.
-    if (!segmentChanged &&
-        allowAutoPrebuffer &&
+    // Trigger early NPU->GPU overlap prebuffer (normal thermal only) — including
+    // immediately on the first `playing` event of a promoted streaming segment
+    // that already inherited `npuReleased == true` — or fall back to the
+    // thermal-adaptive progress-ratio prebuffer on in-segment updates.
+    if (allowAutoPrebuffer &&
         _playingFavoriteId == null &&
         _continuousRadioActive &&
         !_bufferingPaused &&
@@ -966,7 +967,8 @@ class MusicRadioController extends ChangeNotifier {
           !_prebuffer.prebuffering &&
           !_prebuffer.hasPrebufferedFor(event.segmentId)) {
         _triggerPrebuffer(event.segmentId);
-      } else if (_state == MusicPlaybackState.playing &&
+      } else if (!segmentChanged &&
+          _state == MusicPlaybackState.playing &&
           _prebuffer.shouldAutoPrebuffer(
             segmentId: event.segmentId,
             positionMs: _positionMs,
