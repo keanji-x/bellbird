@@ -2269,6 +2269,41 @@ class AppStrings {
     es: 'Enlaza el motivo final al siguiente tramo',
     zh: '衔接上一段尾音潜变量，延续同一旋律',
   );
+  String get radioTuneRenderModeLabel => _pick(
+    en: 'Render mode',
+    es: 'Modo de render',
+    zh: '渲染模式',
+  );
+  String get radioTuneRenderExtremeLabel => _pick(
+    en: 'Max',
+    es: 'Máx',
+    zh: '极限',
+  );
+  String get radioTuneRenderTurboLabel => _pick(
+    en: 'Turbo 9-NFE',
+    es: 'Turbo 9-NFE',
+    zh: '极速 9 步',
+  );
+  String get radioTuneRenderStudioLabel => _pick(
+    en: 'Studio 16-NFE',
+    es: 'Estudio 16-NFE',
+    zh: '无损 16 步',
+  );
+  String get radioTuneRenderModeHint => _pick(
+    en: 'Max: fastest · Turbo: balanced · Studio: 16-step',
+    es: 'Máx: rápido · Turbo: equilibrio · Estudio: 16',
+    zh: '极限最快 · 极速均衡 · 无损完整 16 步 DiT',
+  );
+  String get radioTuneFastStartLabel => _pick(
+    en: 'Fast start (5s)',
+    es: 'Inicio rápido (5 s)',
+    zh: '首段快开（5s）',
+  );
+  String get radioTuneFastStartHint => _pick(
+    en: 'Play first 5s quickly, then 30s segments',
+    es: 'Inicia en 5 s y sigue con tramos de 30 s',
+    zh: '首段先播 5 秒抢先出声，后续自动接 30 秒',
+  );
   String radioStatusRollingBuffered(int bufferedSecs) => _pick(
     en: '∞ Rolling track · Buffered +${bufferedSecs}s',
     es: '∞ Pista continua · Búfer +${bufferedSecs}s',

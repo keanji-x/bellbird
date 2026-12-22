@@ -53,8 +53,12 @@ int32_t init_kv_pair_executor(
     try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
                         &bank->shared_mem_info, &bank->shared_alloc);
     if (bank->has_append) {
-        try_init_htp_shared(*h->aux_session, append_htp_shared_enabled, sg.c_str(), "append",
-                            &bank->append_shared_mem_info, &bank->append_shared_alloc);
+        const bool use_append_shared =
+            voice_qnn::kv_pair_append_uses_htp_shared() && append_htp_shared_enabled;
+        if (use_append_shared) {
+            try_init_htp_shared(*h->aux_session, true, sg.c_str(), "append",
+                                &bank->append_shared_mem_info, &bank->append_shared_alloc);
+        }
         const auto& a = bank->append_spec;
         size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u;
         if (!checked_mul_size(a.layers, a.kv_heads, &t1) ||
@@ -64,9 +68,10 @@ int32_t init_kv_pair_executor(
             if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): kv_pair append buffer overflow";
             return VOICE_ACCEL_ERR_INVALID;
         }
-        bank->k_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
-        bank->v_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
-        bank->taps_f16_buf.assign_zero(bank->append_shared_alloc, taps_cap);
+        OrtAllocator* append_buf_alloc = use_append_shared ? bank->append_shared_alloc : nullptr;
+        bank->k_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
+        bank->v_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
+        bank->taps_f16_buf.assign_zero(append_buf_alloc, taps_cap);
     }
 
     h->state = std::move(bank);
@@ -134,8 +139,10 @@ int32_t run_kv_pair_stateful(
         return Ort::Value::CreateTensor(buf.mem_info(bank.shared_mem_info, cpu_mi), buf.data(),
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
+    const OrtMemoryInfo* append_mi =
+        voice_qnn::kv_pair_append_uses_htp_shared() ? bank.append_shared_mem_info : nullptr;
     auto append_f16_tensor = [&](RecurrentBuf& buf, size_t elems, const int64_t* sh, size_t rank) {
-        return Ort::Value::CreateTensor(buf.mem_info(bank.append_shared_mem_info, cpu_mi), buf.data(),
+        return Ort::Value::CreateTensor(buf.mem_info(append_mi, cpu_mi), buf.data(),
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
 

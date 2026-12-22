@@ -648,7 +648,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                         &append_htp_shared_enabled,
                         [&](const char* msg) {
                             VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
-                        });
+                        },
+                        voice_qnn::kv_pair_append_uses_htp_shared());
                 } catch (...) {
                     VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
                     set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
@@ -723,7 +724,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         } else if (auto* kp = std::get_if<std::unique_ptr<KvPairState>>(&h->state); kp && *kp) {
             const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : "fallback";
             if ((*kp)->has_append) {
-                const char* a_tag = ((*kp)->append_shared_alloc != nullptr) ? "ok" : "fallback";
+                const char* a_tag = !voice_qnn::kv_pair_append_uses_htp_shared()
+                                        ? "off"
+                                        : (((*kp)->append_shared_alloc != nullptr) ? "ok" : "fallback");
                 htp_shared_tag = std::string(p_tag) + "/" + a_tag;
             } else {
                 htp_shared_tag = p_tag;

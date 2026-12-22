@@ -8,6 +8,7 @@ import 'package:bellbird/features/diagnostics/model_benchmark.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
 import 'package:bellbird/features/models/model_guide_info.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/radio_tune_sheet.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/diagnostics/benchmark_page.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
@@ -68,10 +69,65 @@ void main() {
       expect(decoded['caption'], 'soft saxophone over midnight rain');
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
+      expect(decoded['loop_depth'], 1);
+      expect(decoded['dit_steps'], 6);
+      expect(decoded['dit_cache'], 1);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
       expect(decoded['timesignature'], '4');
       expect(decoded['seed'], 2048);
+
+      final overrideJson =
+          jsonDecode(
+                tune.toRequestJson(
+                  seed: 2049,
+                  durationSecsOverride: MusicTuneConfig.fastStartDurationSecs,
+                ),
+              )
+              as Map<String, dynamic>;
+      expect(overrideJson['duration_secs'], 5.12);
+      final clampedLow =
+          jsonDecode(tune.toRequestJson(seed: 2050, durationSecsOverride: 0.5))
+              as Map<String, dynamic>;
+      expect(clampedLow['duration_secs'], 2.0);
+      final clampedHigh =
+          jsonDecode(
+                tune.toRequestJson(seed: 2051, durationSecsOverride: 200.0),
+              )
+              as Map<String, dynamic>;
+      expect(clampedHigh['duration_secs'], 120.0);
+
+      final turboJson =
+          jsonDecode(
+                tune
+                    .copyWith(renderMode: MusicRenderMode.turbo)
+                    .toRequestJson(seed: 2051),
+              )
+              as Map<String, dynamic>;
+      expect(turboJson['loop_depth'], 2);
+      expect(turboJson['dit_steps'], 8);
+      expect(turboJson['dit_cache'], 1);
+
+      final studioTune = tune.copyWith(
+        renderMode: MusicRenderMode.studio,
+        fastStart: false,
+      );
+      expect(studioTune, isNot(equals(tune)));
+      expect(studioTune.hashCode, isNot(equals(tune.hashCode)));
+      expect(studioTune.fastStart, isFalse);
+      final studioJson =
+          jsonDecode(studioTune.toRequestJson(seed: 2052))
+              as Map<String, dynamic>;
+      expect(studioJson['loop_depth'], 2);
+      expect(studioJson['dit_steps'], 15);
+      expect(studioJson['dit_cache'], 0);
+      expect(
+        studioTune.copyWith(
+          renderMode: MusicRenderMode.extreme,
+          fastStart: true,
+        ),
+        equals(tune),
+      );
 
       const fallbackTune = MusicTuneConfig(presetId: 'lofi_piano');
       final fallbackJson =
@@ -830,6 +886,221 @@ void main() {
       expect(ctrl.active, isFalse);
     });
 
+    test('fastStart sends 5.12s only on fresh interactive starts and preserves renderMode across presets', () async {
+      // Configure Studio + Fast Start ON.
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'lofi_piano',
+          fastStart: true,
+          renderMode: MusicRenderMode.studio,
+        ),
+      );
+      expect(fake.musicStartCalls, isEmpty);
+
+      // selectPreset preserves fastStart and renderMode.
+      await ctrl.selectPreset('rainy_jazz');
+      expect(ctrl.tune.fastStart, isTrue);
+      expect(ctrl.tune.renderMode, MusicRenderMode.studio);
+
+      // Cold play from idle -> 5.12s short_dit fast start with Studio 16-NFE.
+      await ctrl.togglePlayPause();
+      expect(ctrl.durationMs, 5120);
+      final req1 =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(req1['duration_secs'], 5.12);
+      expect(req1['loop_depth'], 2);
+      expect(req1['dit_steps'], 15);
+      expect(req1['dit_cache'], 0);
+
+      // Auto-prebuffer always uses full 30.0s.
+      final seg1 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 2000,
+          durationMs: 5120,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final prebufReq =
+          jsonDecode(fake.musicPrebufferCalls.first.requestJson)
+              as Map<String, dynamic>;
+      expect(prebufReq['duration_secs'], 30.0);
+      expect(prebufReq['loop_depth'], 2);
+      expect(prebufReq['dit_steps'], 15);
+      expect(prebufReq['dit_cache'], 0);
+
+      // Unbuffered skipNext -> 5.12s fast start.
+      await ctrl.skipNext();
+      expect(ctrl.durationMs, 5120);
+      final skipReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(skipReq['duration_secs'], 5.12);
+
+      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo 9-NFE.
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'city_pop',
+          fastStart: true,
+          renderMode: MusicRenderMode.turbo,
+        ),
+      );
+      expect(ctrl.durationMs, 5120);
+      final tuneReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(tuneReq['duration_secs'], 5.12);
+      expect(tuneReq['loop_depth'], 2);
+      expect(tuneReq['dit_steps'], 8);
+      expect(tuneReq['dit_cache'], 1);
+
+      // Post-EOF idle continuation -> full 30.0s (never fast-start).
+      final segTune = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segTune,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.durationMs, 30000);
+      final contReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(contReq['duration_secs'], 30.0);
+
+      // Restart from error -> 5.12s fast start.
+      final segCont = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.error,
+          segmentId: segCont,
+          error: 'DECODE_FAILED',
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.togglePlayPause();
+      expect(ctrl.durationMs, 5120);
+      final errRetryReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(errRetryReq['duration_secs'], 5.12);
+
+      // Turning fastStart OFF sends full 30.0s even on active tune switch.
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'morning_folk',
+          fastStart: false,
+          renderMode: MusicRenderMode.turbo,
+        ),
+      );
+      expect(ctrl.durationMs, 30000);
+      final fullReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(fullReq['duration_secs'], 30.0);
+
+      // Preserves fastStart=false across selectPreset as well.
+      await ctrl.selectPreset('tea_chamber');
+      expect(ctrl.tune.fastStart, isFalse);
+      expect(ctrl.tune.renderMode, MusicRenderMode.turbo);
+
+      // Shorter durationSecs (<= 5.12s) is never inflated by fastStart.
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'morning_folk',
+          durationSecs: 4.0,
+          fastStart: true,
+        ),
+      );
+      expect(ctrl.durationMs, 4000);
+      final shortReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(shortReq['duration_secs'], 4.0);
+    });
+
+    test('non-default durationSecs (42.0s) is used across rolling prebuffer, EOF continuation, and late-prebuffer failure fallback with fastStart enabled', () async {
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'lofi_piano',
+          durationSecs: 42.0,
+          fastStart: true,
+          rollingContinuation: true,
+        ),
+      );
+      await ctrl.togglePlayPause();
+      final req1 =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(req1['duration_secs'], 5.12);
+      expect(req1['continue_rolling'], isFalse);
+      final sid1 = req1['rolling_session_id'] as String?;
+      expect(sid1, isNotNull);
+      expect(sid1, isNotEmpty);
+
+      // Direct rolling EOF continuation (no prebuffer) uses effectiveDurationSecs (42.0).
+      final seg1 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          bufferedNext: false,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.durationMs, 42000);
+      final eofReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(eofReq['duration_secs'], 42.0);
+      expect(eofReq['continue_rolling'], isTrue);
+      expect(eofReq['rolling_session_id'], sid1);
+
+      // Rolling prebuffer uses effectiveDurationSecs (42.0), and late failure fallback does too.
+      final failGate = Completer<bool>();
+      fake.musicPrebufferGate = failGate;
+      final seg2 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 20000,
+          durationMs: 42000,
+          segmentId: seg2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final prebufReq =
+          jsonDecode(fake.musicPrebufferCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(prebufReq['duration_secs'], 42.0);
+      expect(prebufReq['continue_rolling'], isTrue);
+      expect(prebufReq['rolling_session_id'], sid1);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg2,
+        ),
+      );
+      await pumpEventQueue();
+      final startsBeforeFail = fake.musicStartCalls.length;
+      failGate.complete(false);
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, startsBeforeFail + 1);
+      expect(ctrl.durationMs, 42000);
+      final failFallbackReq =
+          jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(failFallbackReq['duration_secs'], 42.0);
+      fake.musicPrebufferGate = null;
+    });
+
     test('never subscribes before activate, unsubscribes and stops on deactivate/dispose', () async {
       final lazyFake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
       final lazyCtrl = MusicRadioController(bridge: lazyFake);
@@ -954,6 +1225,11 @@ void main() {
       );
       await pumpEventQueue();
       expect(fake.musicStartCalls.length, 2);
+      expect(
+        (jsonDecode(fake.musicStartCalls.last.requestJson)
+            as Map<String, dynamic>)['duration_secs'],
+        30.0,
+      );
 
       // Prebuffer failure during late wait auto restarts instead of hanging idle.
       final prebufFailCtrl = MusicRadioController(
@@ -965,6 +1241,11 @@ void main() {
       fake.musicPrebufferGate = failGate;
       await prebufFailCtrl.togglePlayPause();
       final sId = fake.musicStartCalls.last.segmentId;
+      expect(
+        (jsonDecode(fake.musicStartCalls.last.requestJson)
+            as Map<String, dynamic>)['duration_secs'],
+        5.12,
+      );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -985,6 +1266,11 @@ void main() {
       failGate.complete(false);
       await pumpEventQueue();
       expect(fake.musicStartCalls.length, startsBeforeFail + 1);
+      expect(
+        (jsonDecode(fake.musicStartCalls.last.requestJson)
+            as Map<String, dynamic>)['duration_secs'],
+        30.0,
+      );
       fake.musicPrebufferGate = null;
       prebufFailCtrl.dispose();
     });
@@ -1035,6 +1321,16 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
       await tester.pump();
       expect(localFake.musicStartCalls.length, 2);
+      expect(
+        (jsonDecode(localFake.musicStartCalls.first.requestJson)
+            as Map<String, dynamic>)['duration_secs'],
+        5.12,
+      );
+      expect(
+        (jsonDecode(localFake.musicStartCalls.last.requestJson)
+            as Map<String, dynamic>)['duration_secs'],
+        30.0,
+      );
       expect(localCtrl.waitingForLatePrebuffer, isFalse);
 
       localCtrl.dispose();
@@ -1295,6 +1591,7 @@ void main() {
       expect(sid1, isNotNull);
       expect(sid1, isNotEmpty);
       expect(req1['continue_rolling'], isFalse);
+      expect(req1['duration_secs'], 5.12);
 
       // Crossing 30% auto-prebuffers with continue_rolling=true and SAME session ID.
       final seg1 = fake.musicStartCalls.first.segmentId;
@@ -1311,6 +1608,7 @@ void main() {
       final prebufReq = jsonDecode(fake.musicPrebufferCalls.first.requestJson) as Map<String, dynamic>;
       expect(prebufReq['continue_rolling'], isTrue);
       expect(prebufReq['rolling_session_id'], sid1);
+      expect(prebufReq['duration_secs'], 30.0);
 
       // Manual skipNext resets session ID and starts a fresh non-continuing motif.
       await ctrl.skipNext();
@@ -1318,6 +1616,7 @@ void main() {
       final sid2 = reqSkip['rolling_session_id'] as String?;
       expect(sid2, isNot(sid1));
       expect(reqSkip['continue_rolling'], isFalse);
+      expect(reqSkip['duration_secs'], 5.12);
 
       // Switching channel resets session ID and keeps rollingContinuation enabled.
       await ctrl.selectPreset('rainy_jazz');
@@ -1325,6 +1624,7 @@ void main() {
       final sid3 = reqPreset['rolling_session_id'] as String?;
       expect(sid3, isNot(sid2));
       expect(reqPreset['continue_rolling'], isFalse);
+      expect(reqPreset['duration_secs'], 5.12);
 
       // Disabling rollingContinuation clears rolling_session_id.
       await ctrl.applyTune(
@@ -1333,6 +1633,7 @@ void main() {
       final reqOff = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
       expect(reqOff['continue_rolling'], isFalse);
       expect(reqOff.containsKey('rolling_session_id'), isFalse);
+      expect(reqOff['duration_secs'], 5.12);
     });
 
     test('M4: thermalLevel adapts prebuffer ratios (30%/50%/70%/paused) and critical blocks prebuffer', () async {
@@ -2589,6 +2890,38 @@ void main() {
         // Explicitly clear indie_vocal default lyrics -> pure instrumental override.
         await tester.enterText(find.byKey(const Key('radio_tune_lyrics_field')), '');
         await tester.pump();
+        // Switch render mode across all 3 chips (>= 48dp touch targets) and toggle Fast Start off.
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_render_extreme')),
+        );
+        await tester.pump();
+        final extremeSize = tester.getSize(
+          find.byKey(const Key('radio_tune_render_extreme')),
+        );
+        final turboSize = tester.getSize(
+          find.byKey(const Key('radio_tune_render_turbo')),
+        );
+        final studioSize = tester.getSize(
+          find.byKey(const Key('radio_tune_render_studio')),
+        );
+        expect(extremeSize.width, greaterThanOrEqualTo(48.0));
+        expect(extremeSize.height, greaterThanOrEqualTo(48.0));
+        expect(turboSize.width, greaterThanOrEqualTo(48.0));
+        expect(turboSize.height, greaterThanOrEqualTo(48.0));
+        expect(studioSize.width, greaterThanOrEqualTo(48.0));
+        expect(studioSize.height, greaterThanOrEqualTo(48.0));
+        await tester.tap(find.byKey(const Key('radio_tune_render_turbo')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_render_extreme')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_render_studio')));
+        await tester.pump();
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_fast_start_switch')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_fast_start_switch')));
+        await tester.pump();
         // Enable Rolling Latent continuation switch inside tune drawer (never on main screen).
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_rolling_switch')),
@@ -2608,6 +2941,10 @@ void main() {
             jsonDecode(fake.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;
         expect(appliedReq['lyrics'], '');
+        expect(appliedReq['loop_depth'], 2);
+        expect(appliedReq['dit_steps'], 15);
+        expect(appliedReq['dit_cache'], 0);
+        expect(appliedReq['duration_secs'], 30.0);
         expect(appliedReq['rolling_session_id'], isNotEmpty);
 
         // Rolling continuation status & thermal backoff hint render gently in existing status band.
@@ -2677,6 +3014,137 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'RadioTuneSheet round-trip preserves studio mode, fastStart=false, rollingContinuation=true, and durationSecs=42.0 when switching preset',
+      (tester) async {
+        const initialTune = MusicTuneConfig(
+          presetId: 'lofi_piano',
+          renderMode: MusicRenderMode.studio,
+          fastStart: false,
+          rollingContinuation: true,
+          durationSecs: 42.0,
+        );
+        MusicTuneConfig? appliedTune;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: AppStrings.supportedLocales,
+            localizationsDelegates: AppStrings.localizationsDelegates,
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_sheet'),
+                  onPressed: () async {
+                    appliedTune = await showRadioTuneSheet(
+                      context: context,
+                      palette: MorandiPalette.slateMist,
+                      currentTune: initialTune,
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const Key('open_tune_sheet')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+
+        // Select a different preset without touching renderMode/fastStart/rolling controls.
+        await tester.tap(find.byKey(const Key('radio_tune_preset_rainy_jazz')));
+        await tester.pump();
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_apply_btn')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+
+        expect(appliedTune, isNotNull);
+        expect(appliedTune!.presetId, 'rainy_jazz');
+        expect(appliedTune!.renderMode, MusicRenderMode.studio);
+        expect(appliedTune!.fastStart, isFalse);
+        expect(appliedTune!.rollingContinuation, isTrue);
+        expect(appliedTune!.durationSecs, 42.0);
+        final json =
+            jsonDecode(
+                  appliedTune!.toRequestJson(
+                    seed: 77,
+                    rollingSessionId: 'roll_42',
+                    continueRolling: true,
+                  ),
+                )
+                as Map<String, dynamic>;
+        expect(json['loop_depth'], 2);
+        expect(json['dit_steps'], 15);
+        expect(json['dit_cache'], 0);
+        expect(json['duration_secs'], 42.0);
+        expect(json['continue_rolling'], isTrue);
+        expect(json['rolling_session_id'], 'roll_42');
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=6, dit_cache=1) when selected from studio',
+      (tester) async {
+        const initialTune = MusicTuneConfig(
+          presetId: 'lofi_piano',
+          renderMode: MusicRenderMode.studio,
+        );
+        MusicTuneConfig? appliedTune;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: AppStrings.supportedLocales,
+            localizationsDelegates: AppStrings.localizationsDelegates,
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_sheet_extreme'),
+                  onPressed: () async {
+                    appliedTune = await showRadioTuneSheet(
+                      context: context,
+                      palette: MorandiPalette.slateMist,
+                      currentTune: initialTune,
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const Key('open_tune_sheet_extreme')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_render_extreme')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_render_extreme')));
+        await tester.pump();
+        await tester.ensureVisible(
+          find.byKey(const Key('radio_tune_apply_btn')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+
+        expect(appliedTune, isNotNull);
+        expect(appliedTune!.renderMode, MusicRenderMode.extreme);
+        final json =
+            jsonDecode(appliedTune!.toRequestJson(seed: 99))
+                as Map<String, dynamic>;
+        expect(json['loop_depth'], 1);
+        expect(json['dit_steps'], 6);
+        expect(json['dit_cache'], 1);
         expect(tester.takeException(), isNull);
       },
     );
@@ -2788,11 +3256,31 @@ void main() {
           expect(find.textContaining('87%'), findsOneWidget);
           expect(tester.takeException(), isNull);
 
-          // Tune sheet (scroll down to verify Rolling Latent switch too)
+          // Tune sheet (scroll down to verify Render Mode, Fast Start, and Rolling Latent)
           await tester.tap(find.byKey(const Key('music_tune_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_render_extreme')),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_render_turbo')),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_render_studio')),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          await tester.ensureVisible(
+            find.byKey(const Key('radio_tune_fast_start_switch')),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
           await tester.ensureVisible(
             find.byKey(const Key('radio_tune_rolling_switch')),
           );
@@ -3022,6 +3510,16 @@ void main() {
         await tester.pump(const Duration(seconds: 4));
         await tester.pump();
         expect(localFake.musicStartCalls.length, 2);
+        expect(
+          (jsonDecode(localFake.musicStartCalls.first.requestJson)
+              as Map<String, dynamic>)['duration_secs'],
+          5.12,
+        );
+        expect(
+          (jsonDecode(localFake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>)['duration_secs'],
+          30.0,
+        );
         expect(localCtrl.waitingForLatePrebuffer, isFalse);
 
         localCtrl.dispose();
@@ -3083,6 +3581,16 @@ void main() {
         await tester.pump(const Duration(seconds: 1));
         await tester.pump();
         expect(fake.musicStartCalls.length, 2);
+        expect(
+          (jsonDecode(fake.musicStartCalls.first.requestJson)
+              as Map<String, dynamic>)['duration_secs'],
+          5.12,
+        );
+        expect(
+          (jsonDecode(fake.musicStartCalls.last.requestJson)
+              as Map<String, dynamic>)['duration_secs'],
+          30.0,
+        );
       },
     );
 

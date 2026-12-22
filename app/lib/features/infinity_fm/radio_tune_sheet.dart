@@ -48,6 +48,8 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
   late int? _bpm;
   late bool _lyricsEdited;
   late bool _rollingContinuation;
+  late bool _fastStart;
+  late MusicRenderMode _renderMode;
   late final TextEditingController _captionCtrl;
   late final TextEditingController _lyricsCtrl;
 
@@ -58,6 +60,8 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
     _bpm = widget.initialTune.bpm;
     _lyricsEdited = widget.initialTune.customLyrics != null;
     _rollingContinuation = widget.initialTune.rollingContinuation;
+    _fastStart = widget.initialTune.fastStart;
+    _renderMode = widget.initialTune.renderMode;
     _captionCtrl = TextEditingController(text: widget.initialTune.customCaption);
     _lyricsCtrl = TextEditingController(
       text:
@@ -83,6 +87,8 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
         bpm: _bpm,
         durationSecs: widget.initialTune.durationSecs,
         rollingContinuation: _rollingContinuation,
+        fastStart: _fastStart,
+        renderMode: _renderMode,
       ),
     );
   }
@@ -291,70 +297,94 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
               ),
               const SizedBox(height: 16),
               Divider(height: 1, thickness: 0.8, color: hairline),
-              const SizedBox(height: 4),
-              InkWell(
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  setState(() => _rollingContinuation = !_rollingContinuation);
-                },
-                borderRadius: BorderRadius.circular(10),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 56),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                s.radioTuneRollingLabel,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: sheetInk,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                s.radioTuneRollingHint,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: sheetMuted,
-                                  fontSize: 11.5,
-                                  height: 1.3,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Switch(
-                          key: const Key('radio_tune_rolling_switch'),
-                          value: _rollingContinuation,
-                          activeThumbColor: pal.accent,
-                          activeTrackColor: pal.accent.withValues(alpha: 0.35),
-                          inactiveThumbColor: sheetMuted,
-                          inactiveTrackColor: Colors.transparent,
-                          trackOutlineColor: WidgetStateProperty.resolveWith(
-                            (states) => states.contains(WidgetState.selected)
-                                ? pal.accent
-                                : hairline,
-                          ),
-                          onChanged: (v) {
-                            HapticFeedback.selectionClick();
-                            setState(() => _rollingContinuation = v);
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
+              const SizedBox(height: 12),
+              Text(
+                s.radioTuneRenderModeLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: sheetMuted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
                 ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  _PresetChip(
+                    key: const Key('radio_tune_render_extreme'),
+                    label: s.radioTuneRenderExtremeLabel,
+                    selected: _renderMode == MusicRenderMode.extreme,
+                    accent: pal.accent,
+                    hairline: hairline,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _renderMode = MusicRenderMode.extreme);
+                    },
+                  ),
+                  _PresetChip(
+                    key: const Key('radio_tune_render_turbo'),
+                    label: s.radioTuneRenderTurboLabel,
+                    selected: _renderMode == MusicRenderMode.turbo,
+                    accent: pal.accent,
+                    hairline: hairline,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _renderMode = MusicRenderMode.turbo);
+                    },
+                  ),
+                  _PresetChip(
+                    key: const Key('radio_tune_render_studio'),
+                    label: s.radioTuneRenderStudioLabel,
+                    selected: _renderMode == MusicRenderMode.studio,
+                    accent: pal.accent,
+                    hairline: hairline,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _renderMode = MusicRenderMode.studio);
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                s.radioTuneRenderModeHint,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: sheetMuted,
+                  fontSize: 11.5,
+                  height: 1.3,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Divider(height: 1, thickness: 0.8, color: hairline),
+              const SizedBox(height: 4),
+              _HairlineSwitchRow(
+                switchKey: const Key('radio_tune_fast_start_switch'),
+                label: s.radioTuneFastStartLabel,
+                hint: s.radioTuneFastStartHint,
+                value: _fastStart,
+                accent: pal.accent,
+                hairline: hairline,
+                onChanged: (v) {
+                  HapticFeedback.selectionClick();
+                  setState(() => _fastStart = v);
+                },
+              ),
+              _HairlineSwitchRow(
+                switchKey: const Key('radio_tune_rolling_switch'),
+                label: s.radioTuneRollingLabel,
+                hint: s.radioTuneRollingHint,
+                value: _rollingContinuation,
+                accent: pal.accent,
+                hairline: hairline,
+                onChanged: (v) {
+                  HapticFeedback.selectionClick();
+                  setState(() => _rollingContinuation = v);
+                },
               ),
               const SizedBox(height: 16),
               FilledButton(
@@ -377,6 +407,87 @@ class _RadioTuneSheetContentState extends State<_RadioTuneSheetContent> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HairlineSwitchRow extends StatelessWidget {
+  const _HairlineSwitchRow({
+    required this.switchKey,
+    required this.label,
+    required this.hint,
+    required this.value,
+    required this.accent,
+    required this.hairline,
+    required this.onChanged,
+  });
+
+  final Key switchKey;
+  final String label;
+  final String hint;
+  final bool value;
+  final Color accent;
+  final Color hairline;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: () => onChanged(!value),
+      borderRadius: BorderRadius.circular(10),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: sheetInk,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      hint,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: sheetMuted,
+                        fontSize: 11.5,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Switch(
+                key: switchKey,
+                value: value,
+                activeThumbColor: accent,
+                activeTrackColor: accent.withValues(alpha: 0.35),
+                inactiveThumbColor: sheetMuted,
+                inactiveTrackColor: Colors.transparent,
+                trackOutlineColor: WidgetStateProperty.resolveWith(
+                  (states) =>
+                      states.contains(WidgetState.selected) ? accent : hairline,
+                ),
+                onChanged: onChanged,
               ),
             ],
           ),

@@ -1778,8 +1778,12 @@ int main() {
         assert(merr.find("SHA-256 mismatch") != std::string::npos);
     }
 
-    // 10. Standalone append session policy (`aux_shares_ep_context` & `open_standalone_session`).
+    // 10. Standalone append session policy (`aux_shares_ep_context`, `kv_pair_append_uses_htp_shared`,
+    //     & `open_standalone_session`).
     {
+        static_assert(!voice_qnn::kv_pair_append_uses_htp_shared(),
+                      "kv_pair append must use uniform CPU I/O to avoid ORT 1.29 mixed-buffer corruption");
+        assert(!voice_qnn::kv_pair_append_uses_htp_shared());
         assert(!voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/false, /*aux_is_append=*/true));
         assert(!voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/true, /*aux_is_append=*/true));
         assert(voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/true, /*aux_is_append=*/false));
@@ -1828,6 +1832,41 @@ int main() {
                 threw = true;
             }
             assert(threw && !append_htp && calls == 2 && warns == 1);
+        }
+        // 10d. allow_htp_shared=false skips the shared attempt and opens straight with CPU I/O.
+        {
+            bool append_htp = true; int warns = 0; int calls = 0;
+            bool seen_use_htp = true;
+            auto s = voice_qnn::open_standalone_session(
+                [&](bool use_htp) -> std::unique_ptr<DummySess> {
+                    ++calls;
+                    seen_use_htp = use_htp;
+                    return std::make_unique<DummySess>(DummySess{use_htp});
+                },
+                &append_htp,
+                [&](const char*) { ++warns; },
+                /*allow_htp_shared=*/false);
+            assert(s != nullptr && !s->htp_shared && !seen_use_htp && !append_htp && calls == 1 && warns == 0);
+        }
+        // 10e. allow_htp_shared=false propagates open failure after a single CPU-only attempt.
+        {
+            bool append_htp = true; int warns = 0; int calls = 0; bool threw = false;
+            bool seen_use_htp = true;
+            try {
+                auto s = voice_qnn::open_standalone_session(
+                    [&](bool use_htp) -> std::unique_ptr<DummySess> {
+                        ++calls;
+                        seen_use_htp = use_htp;
+                        throw std::runtime_error("cpu context open failed");
+                    },
+                    &append_htp,
+                    [&](const char*) { ++warns; },
+                    /*allow_htp_shared=*/false);
+                (void)s;
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && !seen_use_htp && !append_htp && calls == 1 && warns == 1);
         }
     }
 
