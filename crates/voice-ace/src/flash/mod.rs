@@ -379,7 +379,6 @@ pub struct Flash {
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: PerfHint,
     graphs: Mutex<GraphsState>,
-    activate_lock: Mutex<()>,
 }
 
 impl Flash {
@@ -424,7 +423,7 @@ impl Flash {
             let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
             catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
         }
-        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }), activate_lock: Mutex::new(()) })
+        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
 
     fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {
@@ -686,7 +685,6 @@ impl LoadedModel for Flash {
         Ok(())
     }
     fn activate_npu(&self) -> Result<(), TtsError> {
-        let _activate_guard = self.activate_lock.lock().unwrap_or_else(|e| e.into_inner());
         let start_epoch = {
             let guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
             if guard.active.is_some() { return Ok(()); }
@@ -732,8 +730,11 @@ impl LoadedModel for Flash {
             let mut guard = self.graphs.lock().map_err(|_| invalid("lock poisoned"))?;
             if guard.epoch != start_epoch {
                 (Some(built), true)
+            } else if guard.active.is_some() {
+                (Some(built), false)
             } else {
-                (guard.active.replace(built), false)
+                guard.active = Some(built);
+                (None, false)
             }
         };
         drop(discarded);
@@ -1123,5 +1124,102 @@ mod tests {
         }
         assert_eq!(run_th.join().unwrap().unwrap(), vec![1.0; 4]);
         assert!(sg_dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn flash_concurrent_activate_no_lock_and_partial_failure_drops_outside_lock() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Condvar};
+
+        struct CountSg { id: String, h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo, drops: Arc<AtomicUsize> }
+        impl Drop for CountSg { fn drop(&mut self) { self.drops.fetch_add(1, Ordering::SeqCst); } }
+        impl CompiledSubgraph for CountSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs { o.data.fill(1.0); }
+                Ok(())
+            }
+        }
+        struct RaceBe {
+            h: Arc<AccelBackendHealth>,
+            calls: AtomicUsize,
+            drops: Arc<AtomicUsize>,
+            first_entered: Arc<(Mutex<bool>, Condvar)>,
+            first_release: Arc<(Mutex<bool>, Condvar)>,
+            fail_second: std::sync::atomic::AtomicBool,
+        }
+        impl AccelBackend for RaceBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_second.load(Ordering::SeqCst) {
+                    if id == "b" {
+                        return Err(TtsError::Internal("partial open failure".into()));
+                    }
+                } else if n == 0 {
+                    {
+                        let (mu, cv) = &*self.first_entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (mu, cv) = &*self.first_release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g { g = cv.wait(g).unwrap(); }
+                }
+                let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(CountSg { id: id.to_string(), h: self.h.clone(), info, drops: self.drops.clone() }))
+            }
+        }
+
+        let tmp = TempTestDir::new("flash_concurrent_act");
+        let audit = format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#);
+        std::fs::write(tmp.0.join("a.audit.json"), &audit).unwrap();
+        std::fs::write(tmp.0.join("b.audit.json"), &audit).unwrap();
+
+        let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let be = Arc::new(RaceBe {
+            h: Arc::new(AccelBackendHealth::new()),
+            calls: AtomicUsize::new(0),
+            drops: drops.clone(),
+            first_entered: first_entered.clone(),
+            first_release: first_release.clone(),
+            fail_second: std::sync::atomic::AtomicBool::new(true),
+        });
+        let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["a", "b"], PerfHint::Burst, None, true, Some([0x22; 16]), None).unwrap());
+
+        // 1. Failed partial activation drops partial subgraph outside lock and stays Parked.
+        assert!(flash.activate_npu().is_err());
+        assert_eq!(flash.residency(), ResidencyState::Parked);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // 2. Concurrent activate_npu calls do not block each other; winner stays Active,
+        //    duplicate build is discarded outside the lock.
+        be.fail_second.store(false, Ordering::SeqCst);
+        be.calls.store(0, Ordering::SeqCst);
+        drops.store(0, Ordering::SeqCst);
+        let f1 = flash.clone();
+        let t1 = std::thread::spawn(move || f1.activate_npu());
+        {
+            let (mu, cv) = &*first_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        // Second caller must finish immediately without waiting on t1.
+        flash.activate_npu().unwrap();
+        assert_eq!(flash.residency(), ResidencyState::Active);
+        {
+            let (mu, cv) = &*first_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap().unwrap();
+        assert_eq!(flash.residency(), ResidencyState::Active);
+        assert_eq!(drops.load(Ordering::SeqCst), 2, "duplicate activation's 2 subgraphs must be dropped");
     }
 }
