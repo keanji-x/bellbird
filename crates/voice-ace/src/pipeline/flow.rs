@@ -283,27 +283,44 @@ pub fn render_multi_window_latents_streaming(
     on_window_finalized: WindowFinalizedCallback<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
-    render_multi_window_latents_streaming_with_step(
-        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
-        initial_reference, on_progress, None, on_window_finalized, cancel,
+    let shards = FlowShards::long();
+    let target = FlowRenderTarget {
+        model,
+        assets,
+        cfg,
+        prompt_proj,
+        lyrics_proj,
+        use_short_dit: false,
+        shards: &shards,
+    };
+    let mut callbacks = FlowCallbacks { on_progress, on_step: None };
+    render_multi_window_latents_streaming_with_shards(
+        &target, music_tokens, seed, initial_reference, &mut callbacks, on_window_finalized, cancel,
     )
 }
 
-/// Internal streaming variant adding a per-DiT-step callback so concurrent GPU PCM chunks
-/// are drained responsively during subsequent window steps (R2 P2-3).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_multi_window_latents_streaming_with_step(
-    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
-    on_progress: Option<&mut dyn FnMut(usize, usize)>,
-    on_step: Option<&mut dyn FnMut() -> Result<(), TtsError>>,
-    on_window_finalized: WindowFinalizedCallback<'_>,
-    cancel: &CancelToken,
-) -> Result<Vec<f32>, TtsError> {
-    render_multi_window_latents_streaming_with_shards(
-        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
-        initial_reference, on_progress, on_step, on_window_finalized, false, &FlowShards::long(), cancel,
-    )
+/// Reusable per-window input buffers and NFE step counter for [`render_flow_window`].
+pub(crate) struct FlowScratch<'a> {
+    pub(crate) step_in: &'a mut [f32],
+    pub(crate) dit_in: &'a mut [f32],
+    pub(crate) done_nfe_steps: &'a mut usize,
+}
+
+/// Optional progress and per-step callbacks invoked during flow rendering.
+pub(crate) struct FlowCallbacks<'p, 's> {
+    pub(crate) on_progress: Option<&'p mut dyn FnMut(usize, usize)>,
+    pub(crate) on_step: Option<&'s mut dyn FnMut() -> Result<(), TtsError>>,
+}
+
+/// Model, assets, config, and projected conditioning shared across all DiT flow windows.
+pub(crate) struct FlowRenderTarget<'a> {
+    pub(crate) model: &'a Flash,
+    pub(crate) assets: &'a AceAssets,
+    pub(crate) cfg: &'a AceConfig,
+    pub(crate) prompt_proj: &'a [f32],
+    pub(crate) lyrics_proj: &'a [f32],
+    pub(crate) use_short_dit: bool,
+    pub(crate) shards: &'a FlowShards,
 }
 
 /// Shared immutable context for rendering one DiT flow window via [`render_flow_window`].
@@ -322,17 +339,13 @@ pub(crate) struct FlowWindowCtx<'a> {
 }
 
 /// Render a single varlen masked DiT flow window using AB3 + RK2 midpoint.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_flow_window<'p, 's>(
+pub(crate) fn render_flow_window(
     ctx: &FlowWindowCtx<'_>,
     window_tokens: &[usize],
     reference: &[f32],
     redo: usize,
-    step_in: &mut [f32],
-    dit_in: &mut [f32],
-    done_nfe_steps: &mut usize,
-    mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
-    mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+    scratch: &mut FlowScratch<'_>,
+    callbacks: &mut FlowCallbacks<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
     if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -369,15 +382,15 @@ pub(crate) fn render_flow_window<'p, 's>(
         ctx.cfg.dit_cache,
         |x_cur, t, allow_cache| {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
-            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t)?;
-            let delta = ctx.model.run(ctx.shards.front_step(), step_in, cancel)?;
+            scratch.step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
+            fill_time_embed(&mut scratch.step_in[frames * LATENT_DIM..], t)?;
+            let delta = ctx.model.run(ctx.shards.front_step(), scratch.step_in, cancel)?;
             if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
             pack_varlen_dit_in(
-                dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
+                scratch.dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
-            let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", dit_in), ("valid_mask", &valid_mask)], cancel)?;
+            let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", scratch.dit_in), ("valid_mask", &valid_mask)], cancel)?;
             let h1 = if ctx.cfg.dit_cache > 0 && allow_cache {
                 match &cached_mid {
                     Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
@@ -395,29 +408,29 @@ pub(crate) fn render_flow_window<'p, 's>(
             let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
-            *done_nfe_steps += 1;
-            if let Some(cb) = on_progress.as_deref_mut() { cb(*done_nfe_steps, ctx.total_nfe_steps); }
-            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+            *scratch.done_nfe_steps += 1;
+            if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(*scratch.done_nfe_steps, ctx.total_nfe_steps); }
+            if let Some(cb) = callbacks.on_step.as_deref_mut() { cb()?; }
             Ok(v)
         },
     )
 }
 
 /// Internal streaming variant allowing an explicit `short_dit` shard group without weakening `verify_bound_assets`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_multi_window_latents_streaming_with_shards(
-    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
-    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
-    mut on_step: Option<&mut dyn FnMut() -> Result<(), TtsError>>,
+    target: &FlowRenderTarget<'_>,
+    music_tokens: &[usize],
+    seed: u64,
+    initial_reference: Option<&[f32]>,
+    callbacks: &mut FlowCallbacks<'_, '_>,
     on_window_finalized: WindowFinalizedCallback<'_>,
-    use_short_dit: bool,
-    shards: &FlowShards,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
+    let (model, assets, cfg) = (target.model, target.assets, target.cfg);
+    let (prompt_proj, lyrics_proj) = (target.prompt_proj, target.lyrics_proj);
     model.verify_bound_assets(cfg, assets)?;
     if !cfg.varlen { return Err(invalid("render_multi_window_latents requires varlen AceConfig")); }
-    let (frames, dit_seq, eff_text_budget) = if use_short_dit {
+    let (frames, dit_seq, eff_text_budget) = if target.use_short_dit {
         let sd = cfg.short_dit.as_ref().ok_or_else(|| invalid("short_dit requested but missing in AceConfig"))?;
         sd.validate(cfg)?;
         (sd.frames, sd.dit_seq, sd.effective_text_budget(cfg))
@@ -451,9 +464,9 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     let nfe_per_window = cfg.dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))?;
     let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
     let mut done_nfe_steps = 0usize;
-    if let Some(cb) = on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
+    if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
     let ctx = FlowWindowCtx {
-        model, assets, cfg, shards, prompt_proj, lyrics_proj,
+        model, assets, cfg, shards: target.shards, prompt_proj, lyrics_proj,
         frames, dit_seq, pad_left, seed, total_nfe_steps,
     };
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
@@ -462,16 +475,18 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
         let redo = overlap.min(16);
+        let mut scratch = FlowScratch {
+            step_in: &mut step_in,
+            dit_in: &mut dit_in,
+            done_nfe_steps: &mut done_nfe_steps,
+        };
         let win_latents = render_flow_window(
             &ctx,
             &music_tokens[start..end],
             &retained[start * LATENT_DIM..],
             redo,
-            &mut step_in,
-            &mut dit_in,
-            &mut done_nfe_steps,
-            on_progress.as_deref_mut(),
-            on_step.as_deref_mut(),
+            &mut scratch,
+            callbacks,
             cancel,
         )?;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
