@@ -342,6 +342,7 @@ int32_t resolve_bundle_paths(
 
     // Online source-`.onnx` compilation is strictly opt-in for explicit non-Android CLI workflows.
 #ifdef __ANDROID__
+    (void)probed_arch;
     if (err_out) {
         *err_out = "voice_accel_open_v3(" + sg +
                    "): missing manifest-verified precompiled context (online .onnx shadowing disabled on Android)";
