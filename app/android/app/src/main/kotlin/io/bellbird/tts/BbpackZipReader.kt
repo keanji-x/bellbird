@@ -510,8 +510,11 @@ internal class BbpackZipReader private constructor(
         }
 
         /**
-         * Parses an LFH `0x0001` ZIP64 Extended Information Extra Field (APPNOTE §4.5.3:
-         * `uncompressedSize` then `compressedSize` when the corresponding 32-bit field is `0xFFFFFFFF`).
+         * Parses an LFH `0x0001` ZIP64 Extended Information Extra Field per PKWARE APPNOTE §4.5.3:
+         * an LFH `0x0001` block MUST either contain both 8-byte fields (`uncompressedSize`,
+         * `compressedSize`, total 16 bytes) or be empty (0 bytes when neither 32-bit field is
+         * `0xFFFFFFFF`). Non-sentinel 32-bit values must match the corresponding 64-bit values
+         * (supporting Python `zipfile`'s unconditional 16-byte LFH ZIP64 block).
          */
         private fun resolveZip64LfhSizes(
             extraBytes: ByteArray,
@@ -537,27 +540,25 @@ internal class BbpackZipReader private constructor(
                 off += dataSize
             }
 
-            val needUncomp = uncompressedSize32 == UINT32_MAX
-            val needComp = compressedSize32 == UINT32_MAX
-            val expectedBytes = (if (needUncomp) 8 else 0) + (if (needComp) 8 else 0)
-            if (expectedBytes == 0) {
-                if (z64Found && z64DataSize != 0) return null
+            if (!z64Found) {
+                if (uncompressedSize32 == UINT32_MAX || compressedSize32 == UINT32_MAX) return null
                 return uncompressedSize32 to compressedSize32
             }
-            if (!z64Found || z64DataSize != expectedBytes) return null
-            var p = z64DataOff
-            val uncompressedSize = if (needUncomp) {
-                readUInt64LE(extraBytes, p).also { p += 8 }
-            } else {
-                uncompressedSize32
+            return when (z64DataSize) {
+                0 -> {
+                    if (uncompressedSize32 == UINT32_MAX || compressedSize32 == UINT32_MAX) return null
+                    uncompressedSize32 to compressedSize32
+                }
+                16 -> {
+                    val uncompressedSize = readUInt64LE(extraBytes, z64DataOff)
+                    val compressedSize = readUInt64LE(extraBytes, z64DataOff + 8)
+                    if (uncompressedSize < 0L || compressedSize < 0L) return null
+                    if (uncompressedSize32 != UINT32_MAX && uncompressedSize != uncompressedSize32) return null
+                    if (compressedSize32 != UINT32_MAX && compressedSize != compressedSize32) return null
+                    uncompressedSize to compressedSize
+                }
+                else -> null
             }
-            val compressedSize = if (needComp) {
-                readUInt64LE(extraBytes, p)
-            } else {
-                compressedSize32
-            }
-            if (uncompressedSize < 0L || compressedSize < 0L) return null
-            return uncompressedSize to compressedSize
         }
 
         private fun readUInt16LE(buf: ByteArray, offset: Int): Int =
@@ -645,7 +646,7 @@ internal class BbpackZipReader private constructor(
                 raf.seek(headerEnd)
                 raf.readFully(lfhNameBytes)
             }
-            lfhExtraBytes = if (!entry.hasDataDescriptor && lfhExtraLen > 0) {
+            lfhExtraBytes = if (lfhExtraLen > 0) {
                 ByteArray(lfhExtraLen).also {
                     raf.seek(afterName)
                     raf.readFully(it)
@@ -676,6 +677,8 @@ internal class BbpackZipReader private constructor(
             if (lfhCrc32 != 0L || lfhComp32 != 0L || lfhUncomp32 != 0L) {
                 throw BbpackZipException("INVALID_ARCHIVE", "Non-zero LFH CRC/size fields with bit 3 data descriptor")
             }
+            resolveZip64LfhSizes(lfhExtraBytes, lfhUncomp32, lfhComp32)
+                ?: throw BbpackZipException("INVALID_ARCHIVE", "Invalid LFH ZIP64 extra field")
             if (!matchesDataDescriptor(ddBuf!!, ddGap, entry)) {
                 throw BbpackZipException("INVALID_ARCHIVE", "Data descriptor mismatch")
             }

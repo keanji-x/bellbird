@@ -1088,4 +1088,161 @@ class BbpackZipReaderTest {
         assertEquals("SYMLINK_REJECTED", BbpackZipReader.validateCentralDirectory(methodThenSym))
         assertZipCode("SYMLINK_REJECTED") { BbpackZipReader.open(methodThenSym) }
     }
+
+    @Test
+    fun supportsPythonStyleUnconditional16ByteLfhZip64ExtraFieldPerAppnote453() {
+        val data = "python-zipfile-force-zip64-lfh-compat-test".toByteArray(StandardCharsets.UTF_8)
+        val compressed = deflateRaw(data)
+        val crc = crc32Of(data)
+
+        // 1. Non-sentinel 32-bit sizes + matching 16-byte 0x0001 (usz_u64, csz_u64) -> ACCEPTED.
+        val matching16 = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(16)
+            .putLong(data.size.toLong())
+            .putLong(compressed.size.toLong())
+            .array()
+        val pythonLikeZip = buildSparseArchive(
+            tempFolder.newFile("py_lfh_z64_ok.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    lfhExtraBytes = matching16,
+                ),
+            ),
+        )
+        BbpackZipReader.open(pythonLikeZip).use { reader ->
+            assertArrayEquals(data, readAllBytes(reader, "py.bin"))
+        }
+
+        // 2. Non-sentinel 32-bit sizes + mismatching 16-byte 0x0001 -> REJECTED.
+        val mismatching16 = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(16)
+            .putLong(data.size.toLong())
+            .putLong(compressed.size.toLong() + 1L)
+            .array()
+        val mismatchZip = buildSparseArchive(
+            tempFolder.newFile("py_lfh_z64_mismatch.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    lfhExtraBytes = mismatching16,
+                ),
+            ),
+        )
+        BbpackZipReader.open(mismatchZip).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "py.bin") }
+        }
+
+        // 3. Non-sentinel 32-bit sizes + invalid-length 0x0001 (8B or 24B) -> REJECTED.
+        for (badLen in listOf(8, 24)) {
+            val badExtra = ByteBuffer.allocate(4 + badLen).order(ByteOrder.LITTLE_ENDIAN)
+                .putShort(0x0001)
+                .putShort(badLen.toShort())
+                .array()
+            val badLenZip = buildSparseArchive(
+                tempFolder.newFile("py_lfh_z64_len_$badLen.zip"),
+                listOf(
+                    RawEntrySpec(
+                        "py.bin",
+                        uncompressed = data,
+                        method = BbpackZipReader.METHOD_DEFLATED,
+                        offset = 0L,
+                        lfhExtraBytes = badExtra,
+                    ),
+                ),
+            )
+            BbpackZipReader.open(badLenZip).use { reader ->
+                assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "py.bin") }
+            }
+        }
+
+        // 4. usz32 == 0xFFFFFFFF + 16-byte 0x0001 -> ACCEPTED; 8-byte 0x0001 -> REJECTED.
+        val uszSentinel16 = buildSparseArchive(
+            tempFolder.newFile("lfh_usz_sentinel_16.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    lfhUncompSizeOverride = UINT32_MAX,
+                    lfhExtraBytes = matching16,
+                ),
+            ),
+        )
+        BbpackZipReader.open(uszSentinel16).use { reader ->
+            assertArrayEquals(data, readAllBytes(reader, "py.bin"))
+        }
+
+        val only8 = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001)
+            .putShort(8)
+            .putLong(data.size.toLong())
+            .array()
+        val uszSentinel8 = buildSparseArchive(
+            tempFolder.newFile("lfh_usz_sentinel_8.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    lfhUncompSizeOverride = UINT32_MAX,
+                    lfhExtraBytes = only8,
+                ),
+            ),
+        )
+        BbpackZipReader.open(uszSentinel8).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "py.bin") }
+        }
+
+        // 5. Bit 3 with zeroed 16-byte (0, 0) LFH 0x0001 -> ACCEPTED; non-zero -> REJECTED.
+        val dd16 = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(0x08074b50).putInt(crc.toInt()).putInt(compressed.size).putInt(data.size).array()
+        val zeroed16 = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(0x0001).putShort(16).putLong(0L).putLong(0L).array()
+        val bit3ZeroedZip = buildSparseArchive(
+            tempFolder.newFile("bit3_lfh_z64_zeroed.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    flags = 0x0008,
+                    lfhExtraBytes = zeroed16,
+                    dataDescriptorBytes = dd16,
+                ),
+            ),
+        )
+        BbpackZipReader.open(bit3ZeroedZip).use { reader ->
+            assertArrayEquals(data, readAllBytes(reader, "py.bin"))
+        }
+
+        val bit3NonZeroExtra = buildSparseArchive(
+            tempFolder.newFile("bit3_lfh_z64_nonzero.zip"),
+            listOf(
+                RawEntrySpec(
+                    "py.bin",
+                    uncompressed = data,
+                    method = BbpackZipReader.METHOD_DEFLATED,
+                    offset = 0L,
+                    flags = 0x0008,
+                    lfhExtraBytes = matching16,
+                    dataDescriptorBytes = dd16,
+                ),
+            ),
+        )
+        BbpackZipReader.open(bit3NonZeroExtra).use { reader ->
+            assertZipCode("INVALID_ARCHIVE") { readAllBytes(reader, "py.bin") }
+        }
+    }
 }
