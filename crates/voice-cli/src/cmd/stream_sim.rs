@@ -41,6 +41,7 @@ pub(crate) fn run_stream_sim(args: &[String]) {
     let rounds = parse_usize_flag(args, "--rounds", 1).max(1);
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
     let pcm_budget_secs = parse_optional_usize_flag(args, "--pcm-budget-secs");
+    let print_obs = has_flag(args, "--print-obs");
     let load_cfg = ModelLoadConfig {
         vocoder_precision: parse_vocoder_precision_flag(args),
         accel: parse_accel_offload_config(args, AccelPolicy::Auto, PerfHint::Balanced, None)
@@ -201,6 +202,48 @@ pub(crate) fn run_stream_sim(args: &[String]) {
             max_stall_ms,
             read_vm_rss_mb(),
         );
+        if print_obs {
+            if let Some(obs) = stream.observation() {
+                obs.update(|f| {
+                    let p = f.patches.max(1) as f64;
+                    println!(
+                        "    [obs] anchor_ms={:.1} prefill_ms={:.1} lm_ms={:.1} ({:.2}/p) dit_ms={:.1} ({:.2}/p) vae_ms={:.1} ({:.2}/p) total_ms={:.1} audit_ms={:.1} patches={} first_patch_ms={:.1} first_emit_ms={:.1} setup_ms={:.1}",
+                        f.anchor_ms,
+                        f.prefill,
+                        f.lm,
+                        f.lm / p,
+                        f.dit,
+                        f.dit / p,
+                        f.vae,
+                        f.vae / p,
+                        f.total.unwrap_or(-1.0),
+                        f.audit_ms,
+                        f.patches,
+                        f.first_patch_ms.unwrap_or(-1.0),
+                        f.first_emit_ms.unwrap_or(-1.0),
+                        f.setup_ms.unwrap_or(-1.0),
+                    );
+                    for &op in voice_runtime::observation::Op::ALL {
+                        let m = f.metrics[op as usize];
+                        let avg = if m.calls > 0 {
+                            (m.ns as f64 / 1_000_000.0) / m.calls as f64
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "    [op] {:?} (id={}) calls={} total_ms={:.1} avg_ms={:.2} bad={} failed={}",
+                            op,
+                            op.id(),
+                            m.calls,
+                            m.ns as f64 / 1_000_000.0,
+                            avg,
+                            m.bad,
+                            m.failed,
+                        );
+                    }
+                });
+            }
+        }
         if out_wav.is_some() && r + 1 < rounds {
             all_pcm_f32.resize(all_pcm_f32.len() + (output_hz as usize * 350) / 1000, 0.0);
         }
