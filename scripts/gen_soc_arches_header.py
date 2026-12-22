@@ -3,7 +3,7 @@
 
 Outputs:
     - `crates/voice-hal/include/voice_soc_arches.h`
-    - `app/android/app/src/main/kotlin/io/bellbird/tts/SocGuideSpecsGen.kt`
+    - `app/android/app/src/main/kotlin/io/bellbird/tts/packaging/SocGuideSpecsGen.kt`
     - `app/lib/models/soc_arches_gen.dart`
 
 Usage:
@@ -36,6 +36,7 @@ KOTLIN_GEN_PATH = (
     / "io"
     / "bellbird"
     / "tts"
+    / "packaging"
     / "SocGuideSpecsGen.kt"
 )
 DART_GEN_PATH = REPO_ROOT / "app" / "lib" / "models" / "soc_arches_gen.dart"
@@ -244,7 +245,7 @@ def _render_kotlin_from_data(data: dict[str, Any]) -> str:
             "// AUTO-GENERATED from crates/voice-hal/soc_registry.toml. DO NOT EDIT BY HAND.",
             "// Regenerate with: python3 scripts/gen_soc_arches_header.py --write",
             "// Verify sync with: python3 scripts/gen_soc_arches_header.py --check",
-            "package io.bellbird.tts",
+            "package io.bellbird.tts.packaging",
             "",
             f"internal val W4A16_HEXAGON_ARCHES: Set<String> = setOf({w4_set_items})",
             "",

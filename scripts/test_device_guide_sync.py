@@ -21,6 +21,7 @@ DEVICE_GUIDE_KT_PATH = (
     / "io"
     / "bellbird"
     / "tts"
+    / "packaging"
     / "DeviceModelGuide.kt"
 )
 MODEL_GUIDE_DART_PATH = REPO_ROOT / "app" / "lib" / "models" / "model_guide_info.dart"

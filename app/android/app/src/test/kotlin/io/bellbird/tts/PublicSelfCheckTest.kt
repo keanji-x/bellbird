@@ -1,5 +1,7 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.diagnostics.PublicSelfCheck
+import io.bellbird.tts.diagnostics.SelfCheckGate
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.ByteOrder

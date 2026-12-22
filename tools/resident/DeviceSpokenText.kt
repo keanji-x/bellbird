@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
+import io.bellbird.tts.speech.spokenText
 import java.lang.reflect.Proxy
 
 // Run with app_process and the mock voice engine. No audio playback or model required.

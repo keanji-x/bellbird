@@ -16,6 +16,9 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
+import io.bellbird.tts.music.MusicMediaHost
+import io.bellbird.tts.music.MusicNowPlayingSnapshot
+import io.bellbird.tts.music.MusicServiceSnapshotPolicy
 
 /**
  * Offline Android Framework `MediaSession` foreground service for Infinity FM Walkman playback.

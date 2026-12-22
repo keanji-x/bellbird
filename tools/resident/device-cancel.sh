@@ -11,7 +11,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 src=app/android/app/src/main
 java -cp "$KOTLIN_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
-  -cp "$lib:$sdk" "$src"/kotlin/io/bellbird/tts/{BellbirdTtsService,PreviewPlayer,SpokenText,EngineBridge,VoicePreferences}.kt \
+  -cp "$lib:$sdk" \
+  "$src"/kotlin/io/bellbird/tts/{BellbirdTtsService,EngineBridge}.kt \
+  "$src"/kotlin/io/bellbird/tts/speech/{PreviewPlayer,SpokenText,VoicePreferences}.kt \
   tools/resident/DeviceCancel.kt -d "$tmp/test.jar"
 "$ANDROID_HOME/build-tools/${BUILD_TOOLS:-36.0.0}/d8" --min-api 31 --lib "$sdk" --output "$tmp/run.jar" "$tmp/test.jar" "$lib"
 remote=$("$adb" shell mktemp -d /data/local/tmp/bellbird-cancel.XXXXXXXX | tr -d '\r')

@@ -1,9 +1,9 @@
 package io.bellbird.tts
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import io.bellbird.tts.roles.VoiceEntry
+import io.bellbird.tts.speech.EngineInitGate
+import io.bellbird.tts.speech.VoiceCatalog
+import io.bellbird.tts.speech.VoicePreferences
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -11,6 +11,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 class BellbirdTtsMetadataTest {
     private val zhStory = VoiceEntry("zh_story_warm", "温润说书", "zh-CN", "")

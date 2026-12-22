@@ -1,5 +1,8 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.roles.RoleBacking
+import io.bellbird.tts.roles.StylePresetEntry
+import io.bellbird.tts.speech.VoicePreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

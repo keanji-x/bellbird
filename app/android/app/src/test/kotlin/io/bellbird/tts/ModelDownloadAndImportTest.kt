@@ -1,14 +1,16 @@
 package io.bellbird.tts
 
-import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Rule
-import org.junit.Test
-import org.junit.rules.TemporaryFolder
+import io.bellbird.tts.channels.pickLocalImportActivationTarget
+import io.bellbird.tts.engine.ModelSourceBundle
+import io.bellbird.tts.engine.ModelSourceTier
+import io.bellbird.tts.engine.prioritizeExplicitLocalModel
+import io.bellbird.tts.packaging.ActiveDownloadTracker
+import io.bellbird.tts.packaging.BbpackInstaller
+import io.bellbird.tts.packaging.GITHUB_PAGES_MANIFEST_URL
+import io.bellbird.tts.packaging.HUGGINGFACE_MANIFEST_URL
+import io.bellbird.tts.packaging.LocalModelImporter
+import io.bellbird.tts.packaging.ModelDownloadManager
+import io.bellbird.tts.packaging.isAllowedDownloadRedirectUrl
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
@@ -19,6 +21,15 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class ModelDownloadAndImportTest {
 

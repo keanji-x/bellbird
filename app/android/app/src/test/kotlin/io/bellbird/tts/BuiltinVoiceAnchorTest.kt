@@ -1,16 +1,20 @@
 package io.bellbird.tts
 
-import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import io.bellbird.tts.roles.hasPersistedVoiceAnchor
+import io.bellbird.tts.roles.isSafeBuiltinAnchorId
+import io.bellbird.tts.roles.isSafeBundledAnchorAssetName
+import io.bellbird.tts.roles.seedBundledBuiltinAnchors
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.zip.CRC32
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 class BuiltinVoiceAnchorTest {
 
