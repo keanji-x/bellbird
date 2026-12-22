@@ -8,6 +8,10 @@ import 'bellbird_channels.dart';
 /// Infinity FM music playback, prebuffering, crossfade, and favorites bridge.
 abstract class MusicBridgeApi {
   Stream<MusicPlaybackEvent> musicEvents();
+  Future<void> musicWarmup({
+    required String requestJson,
+    required String presetId,
+  });
   Future<bool> musicStartSegment({
     required String requestJson,
     required String segmentId,
@@ -59,6 +63,26 @@ class AndroidMusicBridge implements MusicBridgeApi {
         .where((event) => event is Map)
         .map((event) => MusicPlaybackEvent.fromMap(event as Map));
     return _cachedMusicStream!;
+  }
+
+  @override
+  Future<void> musicWarmup({
+    required String requestJson,
+    required String presetId,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>(
+        'musicWarmup',
+        {
+          'requestJson': requestJson,
+          'presetId': presetId,
+        },
+      );
+    } on PlatformException {
+      // Best-effort opportunistic warmup.
+    } on MissingPluginException {
+      // Host build does not expose musicWarmup.
+    }
   }
 
   @override

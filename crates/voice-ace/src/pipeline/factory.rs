@@ -68,6 +68,13 @@ pub trait AceMusicRunner: Send + Sync {
         true
     }
 
+    fn warmup(&self, _req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        Ok(())
+    }
+
     fn model_id(&self) -> &str {
         "ace-flash"
     }
@@ -117,6 +124,10 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn is_healthy(&self) -> bool {
         AceMusicPipeline::is_healthy(self)
+    }
+
+    fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
+        AceMusicPipeline::warmup(self, req, cancel)
     }
 
     fn window_frames(&self) -> Option<usize> {

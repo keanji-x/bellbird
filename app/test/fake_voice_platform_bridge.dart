@@ -486,6 +486,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   // --- Controllable Infinity FM music radio fakes ---
   final StreamController<MusicPlaybackEvent> musicEventsController =
       StreamController<MusicPlaybackEvent>.broadcast();
+  final List<({String requestJson, String presetId})> musicWarmupCalls = [];
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicStartCalls = [];
   final List<({String requestJson, String segmentId, String presetId, int seed})>
@@ -519,6 +520,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Stream<MusicPlaybackEvent> musicEvents() => musicEventsController.stream;
+
+  @override
+  Future<void> musicWarmup({
+    required String requestJson,
+    required String presetId,
+  }) async {
+    musicWarmupCalls.add((requestJson: requestJson, presetId: presetId));
+  }
 
   @override
   Future<bool> musicStartSegment({

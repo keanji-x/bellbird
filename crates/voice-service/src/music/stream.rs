@@ -173,18 +173,29 @@ impl MusicStreamHandle {
         let worker_queue = Arc::clone(&queue);
         let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
         let worker_progress = Arc::clone(&progress);
-        let worker_anchor_arc = rolling_anchor.as_ref().map(Arc::clone);
+        let is_warmup = params.warmup_only;
+        let worker_anchor_arc = if is_warmup {
+            None
+        } else {
+            rolling_anchor.as_ref().map(Arc::clone)
+        };
         let worker_cancel = cancel.clone();
-        let active_sid = normalized_rolling_session_id(params.rolling_session_id.as_deref())
-            .map(str::to_owned);
-        let node_kind = if active_sid.is_some() {
+        let active_sid = if is_warmup {
+            None
+        } else {
+            normalized_rolling_session_id(params.rolling_session_id.as_deref())
+                .map(str::to_owned)
+        };
+        let node_kind = if is_warmup {
+            AnchorNodeKind::Neutral
+        } else if active_sid.is_some() {
             AnchorNodeKind::RollingSet
         } else if !params.continue_rolling {
             AnchorNodeKind::ClearOnEof
         } else {
             AnchorNodeKind::Neutral
         };
-        let my_seq = rolling_anchor.as_ref().and_then(|store| {
+        let my_seq = worker_anchor_arc.as_ref().and_then(|store| {
             store
                 .lock()
                 .ok()
@@ -202,6 +213,33 @@ impl MusicStreamHandle {
                     queue: &worker_queue,
                     armed: true,
                 };
+                if is_warmup {
+                    match runner.warmup(&params, &worker_cancel) {
+                        Ok(()) if !worker_cancel.is_cancelled() => {
+                            if let Ok(mut guard) = worker_progress.lock() {
+                                guard.stage = MUSIC_STAGE_DONE;
+                                guard.flags |= MUSIC_FLAG_NPU_RELEASED;
+                                if guard.total > 0 {
+                                    guard.current = guard.total;
+                                }
+                            }
+                            worker_queue.mark_npu_released();
+                            worker_queue.push_terminal(MusicStreamMsg::Eof(None));
+                            rollback_guard.armed = false;
+                        }
+                        Ok(_) => {
+                            worker_queue.mark_npu_released();
+                            worker_queue.push_terminal(MusicStreamMsg::Err(TtsError::Cancelled));
+                            rollback_guard.armed = false;
+                        }
+                        Err(err) => {
+                            worker_queue.mark_npu_released();
+                            worker_queue.push_terminal(MusicStreamMsg::Err(err));
+                            rollback_guard.armed = false;
+                        }
+                    }
+                    return;
+                }
                 let mut resolve_reference = || -> Option<Vec<f32>> {
                     if !params.continue_rolling {
                         return None;
@@ -335,7 +373,7 @@ impl MusicStreamHandle {
         Ok(Self {
             queue,
             reader: Mutex::new(MusicReaderState {
-                rolling_anchor,
+                rolling_anchor: if is_warmup { None } else { rolling_anchor },
                 my_seq,
                 pending: Vec::new(),
                 pending_off: 0,

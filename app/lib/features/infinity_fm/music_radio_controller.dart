@@ -100,6 +100,7 @@ class MusicRadioController extends ChangeNotifier {
   String? _rollingSessionId;
   int _rollingSeq = 0;
   String _thermalLevel = 'normal';
+  String? _lastWarmupKey;
 
   MorandiPalette _fromPalette = RadioPreset.defaultPresets.first.palette;
   int _paletteEpoch = 0;
@@ -167,6 +168,7 @@ class MusicRadioController extends ChangeNotifier {
     _eventSub ??= bridge.musicEvents().listen(_onMusicEvent, onError: (_) {});
     await Future.wait([loadFavorites(expectedGen: gen), _syncStateFromNative(gen)]);
     if (_disposed || gen != _opGen) return;
+    _triggerWarmup();
     _notify();
   }
 
@@ -174,6 +176,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> deactivate() async {
     if (_disposed || !_active) return;
     _active = false;
+    _lastWarmupKey = null;
     ++_opGen;
     _explicitlyStopped = true;
     _continuousRadioActive = false;
@@ -421,8 +424,22 @@ class MusicRadioController extends ChangeNotifier {
       _continuousRadioActive = true;
       await _startNewSegment(gen, continueRolling: false, fastStart: true);
     } else {
+      _triggerWarmup();
       _notify();
     }
+  }
+
+  void _triggerWarmup() {
+    if (_disposed || !_active || _state != MusicPlaybackState.idle) return;
+    final requestJson = _tune.toRequestJson(seed: 0, warmupOnly: true);
+    if (requestJson == _lastWarmupKey) return;
+    _lastWarmupKey = requestJson;
+    unawaited(
+      bridge.musicWarmup(
+        requestJson: requestJson,
+        presetId: _tune.presetId,
+      ),
+    );
   }
 
   /// Saves the latest 30 seconds from the native rolling stereo buffer as a WAV clip.

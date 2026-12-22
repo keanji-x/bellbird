@@ -38,7 +38,30 @@ internal class PlaybackAdmission(private val waitMs: Long = 1500) {
         return false
     }
 
+    fun tryEnter(): Boolean = slot.tryAcquire()
+
     fun leave() = slot.release()
+
+    /**
+     * Non-blocking variant of [withPermit] for opportunistic background warmup.
+     * Immediately returns `null` without waiting if the slot is currently busy.
+     */
+    inline fun <T> withTryPermit(
+        enabled: Boolean,
+        noinline cancelled: () -> Boolean,
+        block: () -> T,
+    ): T? {
+        if (!enabled) {
+            return if (cancelled()) null else block()
+        }
+        if (cancelled() || !tryEnter()) return null
+        try {
+            if (cancelled()) return null
+            return block()
+        } finally {
+            leave()
+        }
+    }
 
     /**
      * Runs [block] while holding this admission permit if [enabled] is `true`, passing an

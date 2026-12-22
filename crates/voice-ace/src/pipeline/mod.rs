@@ -24,7 +24,7 @@ use crate::{
     config::{AceConfig, DIT_HIDDEN_DIM, LATENT_DIM, LM_WIDTH, TIME_ROWS},
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
-    flow::FlowShards, frontend::{prepare_song, SongPrompt}, invalid,
+    flow::FlowShards, frontend::{prepare_song, PreparedSong, SongPrompt}, invalid,
     music::SampleParams, perf_hint_from_env, vk_decoder::VkAceDecoder, wall_ms, ExpectedRecurrent, Flash,
 };
 use voice_runtime::ResidencyState;
@@ -578,6 +578,96 @@ impl AceMusicPipeline {
         res
     }
 
+    fn ensure_text_cond(
+        &self,
+        cfg: &AceConfig,
+        prepared: &PreparedSong,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(MusicProgress),
+    ) -> Result<(TextCondVal, f64), TtsError> {
+        let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
+        let exp_l = cfg.lyrics_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("lyrics_max * DIT_HIDDEN_DIM overflow"))?;
+        let keep_l = l_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("l_len * DIT_HIDDEN_DIM overflow"))?;
+        let exp_p = cfg.prompt_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("prompt_max * DIT_HIDDEN_DIM overflow"))?;
+        let keep_p = p_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("p_len * DIT_HIDDEN_DIM overflow"))?;
+
+        let t_text = wall_ms();
+        let cached = self.text_cache.lock().ok().and_then(|mut c| c.get(&prepared.prompt_ids, &prepared.lyrics_ids));
+        if let Some(pair) = cached {
+            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
+            return Ok((pair, 0.0));
+        }
+        let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
+        let mut lyrics_vec = self.with_ephemeral_group(cfg, &["lyrics0", "lyrics1"], cancel, |m| {
+            let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
+        })?;
+        if lyrics_vec.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
+        lyrics_vec.truncate(keep_l);
+        on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 1, total: 2 });
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+
+        let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
+        let mut prompt_vec = self.with_ephemeral_group(cfg, &["prompt0", "prompt1"], cancel, |m| {
+            let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
+        })?;
+        if prompt_vec.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
+        prompt_vec.truncate(keep_p);
+        on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
+        let pp = Arc::new(prompt_vec);
+        let lp = Arc::new(lyrics_vec);
+        if let Ok(mut c) = self.text_cache.lock() {
+            c.insert(prepared.prompt_ids.clone(), prepared.lyrics_ids.clone(), pp.clone(), lp.clone());
+        }
+        Ok(((pp, lp), wall_ms() - t_text))
+    }
+
+    /// Pre-warm Stage 1 text conditioning cache and resident LM/Flow NPU subgraph groups
+    /// without executing LM, DiT, or Vulkan audio decoding. Emits 0 PCM.
+    pub fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
+        let _reentrant = PipelineReentrantGuard::enter(self)?;
+        let npu_guard = self.npu_gate.acquire(cancel)?;
+        let cfg = self.effective_config(req)?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
+        let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
+        self.ensure_text_cond(&cfg, &prepared, cancel, &mut |_| {})?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+
+        let use_dspark = cfg.dspark.is_some()
+            && prepared.lm_prefix_ids.len().checked_add(DSPARK_BLOCK_SIZE).is_some_and(|n| n <= cfg.capacity);
+        let lm_ids: &[&str] = if use_dspark {
+            &dspark_flash::DSPARK_SHARD_IDS
+        } else {
+            music::shard_ids()
+        };
+        let (_use_short_dit, flow_shards, _flow_frames, _dit_seq, _eff_text_budget) =
+            choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None, None);
+        let flow_shard_refs = flow_shards.as_refs();
+
+        let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+        if guard.dual_residency_enabled {
+            guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
+            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            match guard.ensure_dual_resident(self, &cfg, lm_ids, &flow_shard_refs, cancel) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Simultaneous open fell back to single-group; re-warm LM for Stage 2.
+                    if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                    guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
+                }
+                Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+                Err(_) => {
+                    // LM opened successfully earlier; keep warmup non-fatal if Flow failed.
+                }
+            }
+        } else {
+            guard.ensure_slot(self, &cfg, NpuGroupSlot::Lm, lm_ids, cancel)?;
+        }
+        drop(guard);
+        drop(npu_guard);
+        Ok(())
+    }
+
     /// Run all stages end-to-end, streaming interleaved 48 kHz stereo PCM chunks as windows finalize.
     pub fn generate_streaming(
         &self, req: &MusicRequest, cancel: &CancelToken,
@@ -641,41 +731,9 @@ impl AceMusicPipeline {
         let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
-        let exp_l = cfg.lyrics_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("lyrics_max * DIT_HIDDEN_DIM overflow"))?;
-        let keep_l = l_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("l_len * DIT_HIDDEN_DIM overflow"))?;
-        let exp_p = cfg.prompt_max.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("prompt_max * DIT_HIDDEN_DIM overflow"))?;
-        let keep_p = p_len.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("p_len * DIT_HIDDEN_DIM overflow"))?;
-
         // Stage 1: EncodingText with 4-entry LRU cache (lyrics0/1 then prompt0/1 on miss).
-        let t_text = wall_ms();
-        let cached = self.text_cache.lock().ok().and_then(|mut c| c.get(&prepared.prompt_ids, &prepared.lyrics_ids));
-        let (prompt_proj, lyrics_proj, text_ms) = if let Some((pp, lp)) = cached {
-            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
-            (pp, lp, 0.0)
-        } else {
-            let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
-            let mut lyrics_vec = self.with_ephemeral_group(&cfg, &["lyrics0", "lyrics1"], cancel, |m| {
-                let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
-            })?;
-            if lyrics_vec.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
-            lyrics_vec.truncate(keep_l);
-            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 1, total: 2 });
-            if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-
-            let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
-            let mut prompt_vec = self.with_ephemeral_group(&cfg, &["prompt0", "prompt1"], cancel, |m| {
-                let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
-            })?;
-            if prompt_vec.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }
-            prompt_vec.truncate(keep_p);
-            on_progress(MusicProgress { stage: MusicStage::EncodingText, current: 2, total: 2 });
-            let pp = Arc::new(prompt_vec);
-            let lp = Arc::new(lyrics_vec);
-            if let Ok(mut c) = self.text_cache.lock() {
-                c.insert(prepared.prompt_ids.clone(), prepared.lyrics_ids.clone(), pp.clone(), lp.clone());
-            }
-            (pp, lp, wall_ms() - t_text)
-        };
+        let ((prompt_proj, lyrics_proj), text_ms) =
+            self.ensure_text_cond(&cfg, &prepared, cancel, on_progress)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         // Stage 2 + 3: Fail fast if dspark is declared without Markov blob.
@@ -3267,5 +3325,105 @@ mod tests {
         assert_eq!(tails_m.load(Ordering::SeqCst), 4);
         let last_m = flow_m.last().copied().unwrap();
         assert_eq!(last_m, (4, 4));
+    }
+
+    #[test]
+    fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_cancel() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::Ordering;
+
+        let tmp = crate::TempTestDir::new("pipe_warmup");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x44; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+
+        struct TrackSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, active: Arc<Mutex<HashSet<String>>> }
+        impl Drop for TrackSg { fn drop(&mut self) { self.active.lock().unwrap().remove(&self.id); } }
+        impl CompiledSubgraph for TrackSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct TrackBe {
+            health: Arc<AccelBackendHealth>,
+            open_counts: Arc<Mutex<HashMap<String, usize>>>,
+            active: Arc<Mutex<HashSet<String>>>,
+            fail_dit: bool,
+        }
+        impl AccelBackend for TrackBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if self.fail_dit && id == "dit0" {
+                    return Err(TtsError::Internal("simulated flow open failure".into()));
+                }
+                *self.open_counts.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+                self.active.lock().unwrap().insert(id.to_string());
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(TrackSg { id: id.to_string(), health: self.health.clone(), info, active: self.active.clone() }))
+            }
+        }
+
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "warm study piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(84), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. Warmup populates text_cache + dual-resident LM/Flow; subsequent generate_song opens 0 subgraphs & skips text encode.
+        let (counts, active, dec_calls) = (Arc::new(Mutex::new(HashMap::new())), Arc::new(Mutex::new(HashSet::new())), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: counts.clone(), active, fail_dit: false }),
+            Arc::new(MockDec(dec_calls.clone())),
+        );
+        pipe.warmup(&req, &CancelToken::new()).unwrap();
+        assert_eq!(dec_calls.load(Ordering::SeqCst), 0);
+        let after_warmup = counts.lock().unwrap().clone();
+        assert_eq!(after_warmup.get("lyrics0").copied(), Some(1));
+        assert_eq!(after_warmup.get("prompt0").copied(), Some(1));
+        assert_eq!(after_warmup.get("music0").copied(), Some(1));
+        assert_eq!(after_warmup.get("dit0").copied(), Some(1));
+
+        let song = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(song.timings.text_ms, 0.0);
+        assert_eq!(*counts.lock().unwrap(), after_warmup, "subsequent generate_song must open 0 subgraphs");
+
+        // 2. Cancelled warmup returns Err(Cancelled) and opens nothing.
+        let c_counts = Arc::new(Mutex::new(HashMap::new()));
+        let c_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: c_counts.clone(), active: Arc::new(Mutex::new(HashSet::new())), fail_dit: false }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let tok = CancelToken::new();
+        tok.cancel();
+        assert!(matches!(c_pipe.warmup(&req, &tok), Err(TtsError::Cancelled)));
+        assert!(c_counts.lock().unwrap().is_empty());
+
+        // 3. Flow failure during warmup after LM opened stays non-fatal.
+        let f_counts = Arc::new(Mutex::new(HashMap::new()));
+        let f_pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: f_counts.clone(), active: Arc::new(Mutex::new(HashSet::new())), fail_dit: true }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        assert!(f_pipe.warmup(&req, &CancelToken::new()).is_ok());
+        assert_eq!(f_counts.lock().unwrap().get("music0").copied(), Some(1));
     }
 }

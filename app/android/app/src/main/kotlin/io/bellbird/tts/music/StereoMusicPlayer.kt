@@ -53,6 +53,7 @@ internal class StereoMusicPlayer(
     @Volatile private var lastDispatchedStateSeq: Long = 0L
     @Volatile private var lastServiceDispatchedStateSeq: Long = 0L
     private val stateLock = Any()
+    private val warmupCoord = MusicWarmupCoordinator(stateLock)
     private var powerManager: PowerManager? = null
     private var thermalListener: Any? = null
     private var lastServiceSyncMs: Long = 0L
@@ -177,6 +178,9 @@ internal class StereoMusicPlayer(
         val (cancelledTask, isCritical, syncIdle) = synchronized(stateLock) {
             if (destroyed.get()) return
             val advice = thermalGate.updateStatus(status)
+            if (advice.perfDegraded) {
+                warmupCoord.cancelActive()
+            }
             if (!advice.allowPrebuffer) {
                 val task = activePrebufferTask
                 if (task != null) {
@@ -499,6 +503,119 @@ internal class StereoMusicPlayer(
         )
     }
 
+    fun warmup(requestJson: String, presetId: String) {
+        if (requestJson.isBlank()) return
+        val tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
+        val ticket = warmupCoord.tryBegin(
+            requestJson = requestJson,
+            presetId = presetId,
+            canStart = {
+                !destroyed.get() &&
+                    state == "idle" &&
+                    !thermalGate.currentAdvice().perfDegraded
+            },
+            cancelFn = { tokenSlot.cancel() },
+        ) ?: return
+        val submitted = submitSafe(prebufferExecutor) {
+            val startMs = SystemClock.elapsedRealtime()
+            var outcome = "skipped"
+            var succeeded = false
+            try {
+                val stillIdle = synchronized(stateLock) {
+                    !destroyed.get() &&
+                        state == "idle" &&
+                        !thermalGate.currentAdvice().perfDegraded &&
+                        warmupCoord.isCurrent(ticket)
+                }
+                if (!stillIdle) {
+                    outcome = "superseded"
+                    return@submitSafe
+                }
+                if (!EngineBridge.ensureInitialized(appContext)) {
+                    outcome = "not_ready"
+                    return@submitSafe
+                }
+                val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
+                if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) {
+                    outcome = "not_music"
+                    return@submitSafe
+                }
+                val cancelledCheck = {
+                    destroyed.get() ||
+                        ticket.cancelled.get() ||
+                        thermalGate.currentAdvice().perfDegraded ||
+                        !warmupCoord.isCurrent(ticket)
+                }
+                val tryResult = PlaybackAdmission.npu.withTryPermit(
+                    enabled = EngineBridge.isHtpActiveIfInitialized(),
+                    cancelled = cancelledCheck,
+                ) {
+                    val cancelPtr = EngineBridge.nativeCancelTokenNew()
+                    if (cancelPtr == 0L) {
+                        outcome = "token_failed"
+                        return@withTryPermit
+                    }
+                    var streamPtr = 0L
+                    try {
+                        tokenSlot.publish(cancelPtr)
+                        if (cancelledCheck()) {
+                            outcome = "cancelled"
+                            return@withTryPermit
+                        }
+                        val statusOut = IntArray(1)
+                        streamPtr = EngineBridge.openMusicStream(
+                            requestJson = requestJson,
+                            cancelTokenPtr = cancelPtr,
+                            outStatus = statusOut,
+                            expectedGeneration = snapshotGen,
+                        )
+                        if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) {
+                            outcome = "open_failed_${statusOut[0]}"
+                            return@withTryPermit
+                        }
+                        val drainBuf = ByteBuffer.allocateDirect(4096)
+                        val meta = IntArray(2)
+                        while (!cancelledCheck()) {
+                            val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, drainBuf, meta)
+                            if (st == EngineBridge.STATUS_ERR_CANCELLED) {
+                                outcome = "cancelled"
+                                return@withTryPermit
+                            }
+                            if (st != EngineBridge.STATUS_OK) {
+                                outcome = "read_failed_$st"
+                                return@withTryPermit
+                            }
+                            if (meta[1] != 0) {
+                                succeeded = !cancelledCheck()
+                                outcome = if (succeeded) "ok" else "cancelled"
+                                return@withTryPermit
+                            }
+                        }
+                        outcome = "cancelled"
+                    } finally {
+                        if (streamPtr != 0L) {
+                            EngineBridge.nativeMusicStreamFree(streamPtr)
+                        }
+                        tokenSlot.detachAndFree()
+                    }
+                }
+                if (tryResult == null && outcome == "skipped") {
+                    outcome = if (cancelledCheck()) "cancelled" else "busy"
+                }
+            } catch (_: Throwable) {
+                outcome = "error"
+            } finally {
+                // Count down strictly AFTER withTryPermit has released the NPU permit.
+                warmupCoord.finish(ticket, succeeded = succeeded)
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                Log.i("BellbirdMusic", "warmup_done elapsed_ms=$elapsedMs outcome=$outcome")
+            }
+        }
+        if (!submitted) {
+            warmupCoord.finish(ticket, succeeded = false)
+        }
+    }
+
     fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long) {
         val myPlayGen: Long
         val myProducerGen: Long
@@ -560,6 +677,14 @@ internal class StereoMusicPlayer(
                 true
             }
             if (!proceed) {
+                streamingSeg.cancel()
+                return@submitSafe
+            }
+            if (!warmupCoord.awaitOrCancelForStart(
+                    presetId = presetId,
+                    shouldAbort = { !isProducerCurrent() },
+                )
+            ) {
                 streamingSeg.cancel()
                 return@submitSafe
             }
@@ -888,6 +1013,7 @@ internal class StereoMusicPlayer(
             pauseSignal.reset()
             thermalGate.wakeAll()
             prebufferNpuHandoff.wakeAll()
+            warmupCoord.cancelActive()
             activeToken.cancel()
             prebufferToken.cancel()
             activeStreamingSeg?.cancel()
@@ -934,6 +1060,7 @@ internal class StereoMusicPlayer(
         producerGen.incrementAndGet()
         pauseSignal.reset()
         prebufferNpuHandoff.wakeAll()
+        warmupCoord.cancelActive()
         activeToken.cancel()
         prebufferToken.cancel()
         activeStreamingSeg?.cancel()
@@ -998,6 +1125,8 @@ internal class StereoMusicPlayer(
             pauseSignal.reset()
             thermalGate.wakeAll()
             prebufferNpuHandoff.wakeAll()
+            warmupCoord.cancelActive()
+            warmupCoord.clearWarmed()
             activeToken.cancel()
             prebufferToken.cancel()
             activeStreamingSeg?.cancel()

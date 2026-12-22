@@ -1438,3 +1438,107 @@ fn dropped_completed_nodes_preserve_boundaries_and_gc_stays_bounded() {
         assert_eq!(store.committed_ref().unwrap().latents, mk_lat(1.0));
     }
 }
+
+#[test]
+fn warmup_only_returns_zero_pcm_sets_npu_released_preserves_anchor_and_honors_cancel() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct WarmupTestRunner {
+        run_calls: AtomicUsize,
+        warmup_calls: AtomicUsize,
+        wait_cancel: bool,
+    }
+    impl MusicRunner for WarmupTestRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _initial_reference: Option<&[f32]>,
+            _cancel: &CancelToken,
+            _on_progress: &mut dyn FnMut(u8, u32, u32),
+            _on_pcm_f32: &mut dyn FnMut(&[f32]),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            self.run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+        fn warmup(
+            &self,
+            _params: &MusicRequestParams,
+            cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            self.warmup_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.wait_cancel {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(TtsError::Cancelled);
+            }
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            Ok(())
+        }
+    }
+
+    let parsed = parse_music_request_json(r#"{"caption":"lofi","duration_secs":28.16,"warmup_only":true}"#).unwrap();
+    assert!(parsed.warmup_only);
+    let parsed_default = parse_music_request_json(r#"{"caption":"lofi","duration_secs":28.16}"#).unwrap();
+    assert!(!parsed_default.warmup_only);
+
+    // Seed an existing committed rolling anchor; warmup_only must preserve it untouched.
+    let store = Arc::new(Mutex::new(RollingAnchorStore::default()));
+    let seed_lat = vec![0.25f32; 4 * ROLLING_LATENT_DIM];
+    {
+        let mut st = store.lock().unwrap();
+        let c = CancelToken::new();
+        let seq = st.register_stream(Some("roll_1".into()), c.clone(), AnchorNodeKind::RollingSet);
+        let anchor = RollingLatentAnchor { session_id: "roll_1".into(), latents: seed_lat.clone(), frames: 4 };
+        st.publish_pending(seq, anchor.clone());
+        st.commit_eof(seq, Some(anchor), &c).unwrap();
+    }
+
+    let runner = Arc::new(WarmupTestRunner {
+        run_calls: AtomicUsize::new(0),
+        warmup_calls: AtomicUsize::new(0),
+        wait_cancel: false,
+    });
+    let h = MusicStreamHandle::spawn(
+        Arc::clone(&runner) as Arc<dyn MusicRunner>,
+        parsed.clone(),
+        CancelToken::new(),
+        Some(Arc::clone(&store)),
+        None,
+    )
+    .unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(h.read_pcm_into(&mut buf).unwrap(), None);
+    let prog = h.progress();
+    assert_eq!(prog.stage, MUSIC_STAGE_DONE);
+    assert_ne!(prog.flags & MUSIC_FLAG_NPU_RELEASED, 0);
+    assert_eq!(prog.emitted_samples, 0);
+    drop(h);
+
+    assert_eq!(runner.warmup_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(runner.run_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.lock().unwrap().committed_ref().unwrap().latents, seed_lat);
+    assert_eq!(store.lock().unwrap().committed_ref().unwrap().session_id, "roll_1");
+
+    // Cancelled warmup_only returns Cancelled and still preserves the rolling anchor.
+    let cancel_runner = Arc::new(WarmupTestRunner {
+        run_calls: AtomicUsize::new(0),
+        warmup_calls: AtomicUsize::new(0),
+        wait_cancel: true,
+    });
+    let tok = CancelToken::new();
+    let h_cancel = MusicStreamHandle::spawn(
+        Arc::clone(&cancel_runner) as Arc<dyn MusicRunner>,
+        parsed,
+        tok.clone(),
+        Some(Arc::clone(&store)),
+        None,
+    )
+    .unwrap();
+    tok.cancel();
+    assert_eq!(h_cancel.read_pcm_into(&mut buf).unwrap_err(), TtsError::Cancelled);
+    drop(h_cancel);
+    assert_eq!(store.lock().unwrap().committed_ref().unwrap().latents, seed_lat);
+}
