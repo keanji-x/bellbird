@@ -2,6 +2,7 @@ package io.bellbird.tts.music
 
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -124,6 +125,19 @@ internal fun isAutomaticHandoffBlockedByPause(
     pauseSignalPaused: Boolean,
     state: String,
 ): Boolean = automatic && (bufferingPaused || pauseSignalPaused || state == "paused")
+
+/**
+ * Returns `true` when an automatic handoff finds no queued candidate because playback
+ * is already active or launching (e.g., remote Play already promoted segment B before
+ * its `playing` snapshot reached Flutter).
+ */
+internal fun isAutomaticHandoffAlreadyActive(
+    automatic: Boolean,
+    launchingBufferedNext: Boolean,
+    state: String,
+    activePlayLoop: Boolean,
+    playLoopExiting: Boolean = false,
+): Boolean = automatic && (launchingBufferedNext || state == "playing" || (activePlayLoop && !playLoopExiting))
 
 /** Immutable liveness tuple enabling lock-free staleness checks across promotion transitions. */
 internal data class HandleLiveness(
@@ -585,6 +599,126 @@ internal fun resolveMusicResumeAction(
     else -> MusicResumeAction.NONE
 }
 
+/**
+ * Updates [pauseSignal] for a crossfade/promotion handoff:
+ * - When [loopAbsent] is true (launching a fresh `playLoop`), resets both `paused` and
+ *   `crossfadeRequested` so the new loop neither starts paused nor consumes a stale
+ *   crossfade flag on frame 0.
+ * - When [loopAbsent] is false (signaling an active loop), requests crossfade, clears
+ *   `paused`, wakes waiters, and resumes the active track.
+ */
+internal fun applyCrossfadePauseSignal(
+    pauseSignal: PauseCrossfadeSignal,
+    loopAbsent: Boolean,
+    onPlayExistingTrack: () -> Unit = {},
+) {
+    if (loopAbsent) {
+        pauseSignal.reset()
+    } else {
+        pauseSignal.requestCrossfadeAndWake()
+        onPlayExistingTrack()
+    }
+}
+
+/**
+ * Pure JVM leaf-lock tracker allowing `stopAndAwaitStreamsIdle()` to wait for all
+ * active foreground/prebuffer native streams to finish freeing native handles without
+ * holding `stateLock` across waits.
+ */
+internal class InFlightStreamTracker {
+    private val monitor = Object()
+    private var count = 0
+
+    fun enter() = synchronized(monitor) {
+        count++
+    }
+
+    fun leave() = synchronized(monitor) {
+        if (count > 0) {
+            count--
+            if (count == 0) {
+                monitor.notifyAll()
+            }
+        }
+    }
+
+    fun activeCount(): Int = synchronized(monitor) { count }
+
+    fun awaitIdle(timeoutMs: Long): Boolean {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        synchronized(monitor) {
+            while (count > 0) {
+                val leftNs = deadlineNs - System.nanoTime()
+                if (leftNs <= 0L) return false
+                val waitMs = TimeUnit.NANOSECONDS.toMillis(leftNs).coerceAtLeast(1L)
+                try {
+                    monitor.wait(waitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return count == 0
+                }
+            }
+            return true
+        }
+    }
+}
+
+/**
+ * Guard tracking active hot-reload stream-drain windows (caller holds `stateLock`) so
+ * `startSegment`, `prebufferNext`, `warmup`, and `reservePlaybackGeneration` cannot open
+ * new streams on the old model while `stopAndAwaitStreamsIdle()` is waiting for teardown.
+ */
+internal class ReloadDrainGate {
+    private var depth: Int = 0
+
+    fun isDraining(): Boolean = depth > 0
+
+    fun begin() {
+        depth++
+    }
+
+    fun end() {
+        if (depth > 0) depth--
+    }
+}
+
+/**
+ * Named Runnable wrapping foreground/prebuffer stream tasks so `shutdownNow()` can
+ * invoke [cancelBeforeStart] on queued unstarted tasks and release their in-flight
+ * handle/tracker slot strictly once (zero counter leak).
+ */
+internal class TrackedStreamRunnable(
+    private val onCleanup: () -> Unit,
+    private val body: () -> Unit,
+) : Runnable {
+    private val cleaned = AtomicBoolean(false)
+
+    fun cancelBeforeStart() {
+        if (cleaned.compareAndSet(false, true)) {
+            onCleanup()
+        }
+    }
+
+    override fun run() {
+        if (cleaned.get()) return
+        try {
+            body()
+        } finally {
+            if (cleaned.compareAndSet(false, true)) {
+                onCleanup()
+            }
+        }
+    }
+}
+
+internal fun cleanupDrainedStreamRunnables(drained: List<Runnable>) {
+    for (task in drained) {
+        if (task is TrackedStreamRunnable) {
+            task.cancelBeforeStart()
+        }
+    }
+}
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,
@@ -600,25 +734,17 @@ internal fun submitIfNotDestroyed(
     }
 }
 
-/**
- * Atomically verifies that a music generation request is still foreground, undestroyed,
- * generation-current, and non-stale under [lock] before updating `lastError`.
- */
-internal fun commitMusicErrorIfCurrent(
-    lock: Any,
-    destroyed: () -> Boolean,
-    genGuard: MusicGenerationGuard,
-    expectedPlaybackGen: Long?,
-    emitProgress: Boolean,
-    isStale: () -> Boolean,
-    setError: (String) -> Unit,
-    error: String,
-): Boolean = synchronized(lock) {
-    if (!emitProgress || destroyed()) return@synchronized false
-    if (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
-        return@synchronized false
+/** Safely submit a [Runnable] (e.g. [TrackedStreamRunnable]) to an executor that may shut down. */
+internal fun submitRunnableIfNotDestroyed(
+    destroyed: AtomicBoolean,
+    executor: ExecutorService,
+    task: Runnable,
+): Boolean {
+    if (destroyed.get() || executor.isShutdown) return false
+    return try {
+        executor.execute(task)
+        true
+    } catch (_: RejectedExecutionException) {
+        false
     }
-    if (isStale()) return@synchronized false
-    setError(error)
-    true
 }

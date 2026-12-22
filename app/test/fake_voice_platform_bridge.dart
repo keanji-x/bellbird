@@ -501,14 +501,15 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int? musicResumeEventSeq;
   int musicStopCount = 0;
   int musicSaveFavoriteCount = 0;
-  bool musicStartResult = true;
+  ({bool ok, bool reloading}) musicStartResult = (ok: true, reloading: false);
   bool musicPrebufferResult = true;
   ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
+  Completer<({bool ok, String code})>? musicCrossfadeGate;
   ({bool ok, String code}) musicPlayFavoriteResult = (ok: true, code: 'OK');
   bool musicSaveFavoriteOk = true;
   String musicSaveFavoriteCode = 'OK';
   Completer<void>? musicSaveFavoriteGate;
-  Completer<bool>? musicStartGate;
+  Completer<({bool ok, bool reloading})>? musicStartGate;
   Completer<bool>? musicPrebufferGate;
   Completer<({bool ok, String code})>? musicPlayFavoriteGate;
   Completer<int?>? musicResumeGate;
@@ -537,7 +538,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<bool> musicStartSegment({
+  Future<({bool ok, bool reloading})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
@@ -578,6 +579,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }) async {
     musicCrossfadeCount++;
     musicCrossfadeAutomaticCalls.add(automatic);
+    final gate = musicCrossfadeGate;
+    if (gate != null) return gate.future;
     return musicCrossfadeResult;
   }
 

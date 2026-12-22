@@ -646,10 +646,9 @@ class MusicRadioController extends ChangeNotifier {
     _lastObservedPosMs = 0;
     _durationMs = (reqDuration * 1000).round();
     _amplitude = 0.0;
-    _segmentsPlayed++;
     _notify();
 
-    final ok = await bridge.musicStartSegment(
+    final res = await bridge.musicStartSegment(
       requestJson: _tune.toRequestJson(
         seed: seed,
         rollingSessionId: activeSid,
@@ -661,7 +660,19 @@ class MusicRadioController extends ChangeNotifier {
       seed: seed,
     );
     if (_disposed || gen != _opGen) return;
-    if (!ok && _segmentId == segId) {
+    if (res.ok) {
+      _segmentsPlayed++;
+      _notify();
+      return;
+    }
+    if (res.reloading && _segmentId == segId) {
+      _explicitlyStopped = true;
+      _continuousRadioActive = false;
+      _resetToIdleSnapshot(clearError: true);
+      _notify();
+      return;
+    }
+    if (_segmentId == segId) {
       _prebuffer.setAwaitingStartSegmentId(null);
       _continuousRadioActive = false;
       _state = MusicPlaybackState.error;
@@ -841,6 +852,7 @@ class MusicRadioController extends ChangeNotifier {
           event.state != MusicPlaybackState.playing;
       if (event.state == MusicPlaybackState.playing ||
           event.state == MusicPlaybackState.generating) {
+        _opGen++;
         _prebuffer.cancelWait();
       } else if (resumingIntoWait) {
         _prebuffer.setAwaitingStartSegmentId(null);
@@ -1123,6 +1135,18 @@ class MusicRadioController extends ChangeNotifier {
         _bufferingPaused ||
         _state == MusicPlaybackState.paused) {
       // Pause raced ahead of automatic handoff: stay paused and preserve buffered candidate.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.setContinuingForSegmentId(null);
+      _prebuffer.cancelTimer();
+      _notify();
+      return;
+    }
+    if (res.code == 'ALREADY_PLAYING' ||
+        _state == MusicPlaybackState.playing ||
+        _state == MusicPlaybackState.generating ||
+        !_prebuffer.waitingForLatePrebuffer) {
+      // Playback already started/resumed (e.g. remote Play promoted B before its event
+      // arrived) or wait was cancelled: never tear down an active segment with _startNewSegment.
       _prebuffer.setAwaitingStartSegmentId(null);
       _prebuffer.setContinuingForSegmentId(null);
       _prebuffer.cancelTimer();

@@ -11,29 +11,64 @@ internal class WarmupTicket(
     private val cancelFn: () -> Unit,
     val done: CountDownLatch = CountDownLatch(1),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
+    val started: AtomicBoolean = AtomicBoolean(false),
 ) {
-    fun cancel() {
-        if (cancelled.compareAndSet(false, true)) {
+    /** Atomically transitions queued -> started. Returns false if already cancelled or started. */
+    fun markStartedIfNotCancelled(): Boolean = synchronized(this) {
+        if (cancelled.get() || started.get()) {
+            false
+        } else {
+            started.set(true)
+            true
+        }
+    }
+
+    /**
+     * Cancels this ticket once. If cancelled before it ever started running on an executor
+     * thread, counts down [done] immediately so callers never block behind a busy queue.
+     */
+    fun cancel(): Boolean {
+        val wasFirst: Boolean
+        val cancelledBeforeStart: Boolean
+        synchronized(this) {
+            wasFirst = cancelled.compareAndSet(false, true)
+            cancelledBeforeStart = wasFirst && !started.get()
+        }
+        if (wasFirst) {
             cancelFn()
         }
+        if (cancelledBeforeStart) {
+            done.countDown()
+        }
+        return cancelledBeforeStart
     }
 }
 
 /** Named Runnable so `shutdownNow()` can reliably finish unstarted queued warmup tickets. */
 internal class WarmupRunnable(
     val ticket: WarmupTicket,
+    private val onSkipped: () -> Unit = { ticket.done.countDown() },
     private val body: () -> Unit,
 ) : Runnable {
-    override fun run() = body()
+    override fun run() {
+        if (!ticket.markStartedIfNotCancelled()) {
+            onSkipped()
+            return
+        }
+        body()
+    }
 }
 
 /**
  * Pure JVM coordinator for opportunistic background music warmup.
  * Serialized on the caller's lock so warmup, `startSegment`, `stop`, thermal
  * escalation, model hot-reload, and `destroy` never race or strand latches.
+ * Tracks every in-flight (including superseded/unwinding) ticket until its
+ * `done` latch completes strictly after releasing any held NPU permit.
  */
 internal class MusicWarmupCoordinator(private val lock: Any) {
     private var active: WarmupTicket? = null
+    private val inFlight = LinkedHashSet<WarmupTicket>()
     private var warmedKey: String? = null
     private var warmedPresetId: String? = null
     private var warmedModelGen: Long = 0L
@@ -44,36 +79,40 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         modelGeneration: Long = 1L,
         canStart: () -> Boolean,
         cancelFn: () -> Unit,
-    ): WarmupTicket? = synchronized(lock) {
-        if (!canStart()) return@synchronized null
-        if (warmedKey != null && warmedModelGen != modelGeneration) {
-            warmedKey = null
-            warmedPresetId = null
-            warmedModelGen = 0L
+    ): WarmupTicket? {
+        val (ticket, toCancel) = synchronized(lock) {
+            if (!canStart()) return null
+            if (warmedKey != null && warmedModelGen != modelGeneration) {
+                warmedKey = null
+                warmedPresetId = null
+                warmedModelGen = 0L
+            }
+            val cur = active
+            if (cur != null &&
+                cur.key == requestJson &&
+                cur.modelGeneration == modelGeneration &&
+                !cur.cancelled.get()
+            ) {
+                return null
+            }
+            if (modelGeneration > 0L &&
+                warmedKey == requestJson &&
+                warmedModelGen == modelGeneration
+            ) {
+                return null
+            }
+            val newTicket = WarmupTicket(
+                key = requestJson,
+                presetId = presetId,
+                modelGeneration = modelGeneration,
+                cancelFn = cancelFn,
+            )
+            active = newTicket
+            inFlight.add(newTicket)
+            newTicket to cur
         }
-        val cur = active
-        if (cur != null &&
-            cur.key == requestJson &&
-            cur.modelGeneration == modelGeneration &&
-            !cur.cancelled.get()
-        ) {
-            return@synchronized null
-        }
-        if (modelGeneration > 0L &&
-            warmedKey == requestJson &&
-            warmedModelGen == modelGeneration
-        ) {
-            return@synchronized null
-        }
-        cur?.cancel()
-        val ticket = WarmupTicket(
-            key = requestJson,
-            presetId = presetId,
-            modelGeneration = modelGeneration,
-            cancelFn = cancelFn,
-        )
-        active = ticket
-        ticket
+        toCancel?.cancel()
+        return ticket
     }
 
     fun isCurrent(ticket: WarmupTicket): Boolean = synchronized(lock) {
@@ -99,6 +138,7 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
             if (active === ticket) {
                 active = null
             }
+            inFlight.remove(ticket)
         }
         ticket.done.countDown()
     }
@@ -118,8 +158,10 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
     }
 
     fun cancelActive() {
-        val toCancel = synchronized(lock) { active }
-        toCancel?.cancel()
+        val toCancel = synchronized(lock) { inFlight.toList() }
+        for (ticket in toCancel) {
+            ticket.cancel()
+        }
     }
 
     fun clearWarmed() = synchronized(lock) {
@@ -137,40 +179,71 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
     fun hasActiveWarmup(): Boolean = synchronized(lock) { active != null }
 
     /**
-     * Coordinates `startSegment` with an in-flight warmup before acquiring `PlaybackAdmission`:
-     * - Same `presetId`: awaits completion WITHOUT cancelling (preserving completed Text/LM opens),
-     *   cancelling immediately if [shouldAbort] becomes true mid-wait.
-     * - Different `presetId`: cancels warmup immediately and waits for exit so its NPU permit is
-     *   released before `startSegment` proceeds.
+     * Waits up to [timeoutMs] for every in-flight (active or superseded/unwinding) warmup ticket
+     * to reach `done == 0`. Never holds [lock] while waiting and preserves the thread interrupt
+     * flag if interrupted.
+     */
+    fun awaitAllIdle(timeoutMs: Long): Boolean {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        val pending = synchronized(lock) { inFlight.toList() }
+        for (ticket in pending) {
+            if (ticket.done.count == 0L) continue
+            val leftNs = deadlineNs - System.nanoTime()
+            if (leftNs <= 0L) return false
+            val finished = try {
+                ticket.done.await(leftNs, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            if (!finished) return false
+        }
+        return true
+    }
+
+    /**
+     * Coordinates `startSegment` with all in-flight warmups before acquiring `PlaybackAdmission`:
+     * - Same `presetId` active warmup: awaits completion WITHOUT cancelling (preserving completed
+     *   Text/LM opens), cancelling immediately if [shouldAbort] becomes true mid-wait.
+     * - Different `presetId` active warmup: cancels it immediately.
+     * - Superseded/unwinding warmups: always awaited until their `done` latch completes so any
+     *   NPU permit is released before `startSegment` proceeds. Unstarted cancelled tickets already
+     *   counted down `done` immediately in [WarmupTicket.cancel].
      */
     fun awaitOrCancelForStart(
         presetId: String,
         shouldAbort: () -> Boolean,
         pollMs: Long = 10L,
     ): Boolean {
-        val ticket = synchronized(lock) {
-            val cur = active ?: return@synchronized null
-            if (cur.presetId != presetId) {
-                cur.cancel()
-            }
-            cur
-        } ?: return !shouldAbort()
+        val (ticketsToAwait, activeToCancel) = synchronized(lock) {
+            if (inFlight.isEmpty()) return@synchronized emptyList<WarmupTicket>() to null
+            val curActive = active
+            val toCancel = if (curActive != null && curActive.presetId != presetId) curActive else null
+            inFlight.toList() to toCancel
+        }
+        if (ticketsToAwait.isEmpty()) return !shouldAbort()
+        activeToCancel?.cancel()
 
-        while (true) {
-            if (shouldAbort()) {
-                ticket.cancel()
-                return false
-            }
-            val finished = try {
-                ticket.done.await(pollMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                ticket.cancel()
-                Thread.currentThread().interrupt()
-                return false
-            }
-            if (finished) {
-                return !shouldAbort()
+        for (ticket in ticketsToAwait) {
+            while (ticket.done.count > 0L) {
+                if (shouldAbort()) {
+                    for (t in ticketsToAwait) {
+                        t.cancel()
+                    }
+                    return false
+                }
+                val finished = try {
+                    ticket.done.await(pollMs, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    for (t in ticketsToAwait) {
+                        t.cancel()
+                    }
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+                if (finished) break
             }
         }
+        return !shouldAbort()
     }
 }

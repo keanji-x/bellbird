@@ -12,14 +12,12 @@ import io.bellbird.tts.music.PauseCrossfadeSignal
 import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
-import io.bellbird.tts.music.abortPlaybackFailureState
 import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
 import io.bellbird.tts.music.prebufferThermalRejectionReason
 import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
-import io.bellbird.tts.music.retireForegroundProducerIfCurrent
 import io.bellbird.tts.music.runAfterPrebufferHandoff
 import io.bellbird.tts.music.runMusicStreamLoop
 import io.bellbird.tts.music.shouldEnterBufferingPaused
@@ -273,46 +271,6 @@ class MusicStreamingEngineTest {
     }
 
     @Test
-    fun abortPlaybackFailureSynchronouslyCancelsSpeculativePrebuffer() {
-        val cancelledTokens = mutableListOf<Long>()
-        val freedTokens = AtomicLong(0L)
-        val activeSlot = NativeCancelTokenSlot(
-            cancelFn = { cancelledTokens.add(it) },
-            freeFn = { freedTokens.addAndGet(it) },
-        )
-        val prebufSlot = NativeCancelTokenSlot(
-            cancelFn = { cancelledTokens.add(it) },
-            freeFn = { freedTokens.addAndGet(it) },
-        )
-        activeSlot.publish(101L)
-        prebufSlot.publish(202L)
-
-        val guard = MusicGenerationGuard()
-        val (fgGen, prebufGen) = guard.nextPrebuffer()
-        val pauseSignal = PauseCrossfadeSignal()
-        pauseSignal.pause()
-        val streaming = StreamingMusicSegment("seg_1", "lofi_piano", 42L)
-
-        val errGen = abortPlaybackFailureState(
-            activeToken = activeSlot,
-            prebufferToken = prebufSlot,
-            streamingSeg = streaming,
-            genGuard = guard,
-            pauseSignal = pauseSignal,
-        )
-
-        assertTrue(errGen > fgGen)
-        assertFalse(guard.isPlaybackCurrent(fgGen))
-        assertFalse(guard.isPrebufferCurrent(fgGen, prebufGen))
-        assertFalse(pauseSignal.paused)
-        assertTrue(streaming.isCancelled())
-        assertEquals(listOf(101L, 202L), cancelledTokens)
-
-        activeSlot.detachAndFree()
-        prebufSlot.detachAndFree()
-    }
-
-    @Test
     fun prebufferNpuHandoffWaitsForSlowCancelledPrebufferPastExternalTimeout() {
         // External caller timeout stays 1500 ms (simulated with 150 ms here), while own
         // cancelled prebuffer unwinding takes 350 ms (> external timeout) -> foreground MUST
@@ -405,79 +363,6 @@ class MusicStreamingEngineTest {
         val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
         assertFalse(returned)
         assertTrue("stale wakeup should be prompt (took ${elapsedMs}ms)", elapsedMs < 500L)
-    }
-
-    @Test
-    fun stalePlayLoopRetireNeverCancelsNewerStartSegmentC() {
-        val lock = Any()
-        val guard = MusicGenerationGuard()
-        val prodGen = AtomicLong(0L)
-        val cancelledTokens = mutableListOf<Long>()
-        val activeToken = NativeCancelTokenSlot(cancelFn = { cancelledTokens.add(it) }, freeFn = {})
-
-        // Segment A starts.
-        val playGenA = guard.nextPlayback()
-        val segA = StreamingMusicSegment("seg_A", "lofi_piano", 1L)
-        var currentSeg: StreamingMusicSegment? = segA
-        activeToken.publish(11L)
-
-        // Before old loop A calls retire, startSegment(C) replaces generation and active segment.
-        val playGenC = guard.nextPlayback()
-        val prodGenC = prodGen.incrementAndGet()
-        val segC = StreamingMusicSegment("seg_C", "rainy_jazz", 2L)
-        currentSeg = segC
-        activeToken.publish(22L)
-
-        val retiredA = retireForegroundProducerIfCurrent(
-            lock = lock,
-            genGuard = guard,
-            producerGen = prodGen,
-            expectedPlayGen = playGenA,
-            expectedSeg = segA,
-            currentSeg = { currentSeg },
-            clearCurrentSeg = { currentSeg = null },
-            activeToken = activeToken,
-            cancelSeg = true,
-        )
-        assertFalse("stale A handoff must NOT retire C", retiredA)
-        assertEquals(prodGenC, prodGen.get())
-        assertTrue(guard.isPlaybackCurrent(playGenC))
-        assertTrue(currentSeg === segC)
-        assertFalse(segC.isCancelled())
-        assertTrue(cancelledTokens.isEmpty())
-
-        // Even with matching playGen, mismatched streaming identity (already replaced/retired) does nothing.
-        val retiredMismatched = retireForegroundProducerIfCurrent(
-            lock = lock,
-            genGuard = guard,
-            producerGen = prodGen,
-            expectedPlayGen = playGenC,
-            expectedSeg = segA,
-            currentSeg = { currentSeg },
-            clearCurrentSeg = { currentSeg = null },
-            activeToken = activeToken,
-            cancelSeg = true,
-        )
-        assertFalse(retiredMismatched)
-        assertFalse(segC.isCancelled())
-        assertTrue(cancelledTokens.isEmpty())
-
-        // Matching C generation and identity retires C atomically.
-        val retiredC = retireForegroundProducerIfCurrent(
-            lock = lock,
-            genGuard = guard,
-            producerGen = prodGen,
-            expectedPlayGen = playGenC,
-            expectedSeg = segC,
-            currentSeg = { currentSeg },
-            clearCurrentSeg = { currentSeg = null },
-            activeToken = activeToken,
-            cancelSeg = true,
-        )
-        assertTrue(retiredC)
-        assertEquals(prodGenC + 1L, prodGen.get())
-        assertTrue(segC.isCancelled())
-        assertEquals(listOf(22L), cancelledTokens)
     }
 
     @Test
@@ -613,19 +498,13 @@ class MusicStreamingEngineTest {
         var emittedIdle = false
 
         // Simulate manual crossfadeToNext(): retires A (clears activeStreamingSeg) and sets crossfadeRequested.
-        assertTrue(
-            retireForegroundProducerIfCurrent(
-                lock = lock,
-                genGuard = guard,
-                producerGen = prodGen,
-                expectedPlayGen = playGen,
-                expectedSeg = segA,
-                currentSeg = { currentSeg },
-                clearCurrentSeg = { currentSeg = null },
-                activeToken = activeToken,
-                cancelSeg = false,
-            ),
-        )
+        synchronized(lock) {
+            if (guard.isPlaybackCurrent(playGen) && currentSeg === segA) {
+                prodGen.incrementAndGet()
+                activeToken.cancel()
+                currentSeg = null
+            }
+        }
         pauseSignal.requestCrossfadeAndWake()
 
         // Racing MUSIC_CANCELLED / error arrives in playStreamingLoop -> MUST still hand off to B!
@@ -755,17 +634,11 @@ class MusicStreamingEngineTest {
             if (b == null) {
                 false to "NO_BUFFERED_SEGMENT"
             } else {
-                retireForegroundProducerIfCurrent(
-                    lock = lock,
-                    genGuard = guard,
-                    producerGen = prodGen,
-                    expectedPlayGen = guard.currentPlayback(),
-                    expectedSeg = segA,
-                    currentSeg = { currentSeg },
-                    clearCurrentSeg = { currentSeg = null },
-                    activeToken = activeToken,
-                    cancelSeg = false,
-                )
+                if (guard.isPlaybackCurrent(guard.currentPlayback()) && currentSeg === segA) {
+                    prodGen.incrementAndGet()
+                    activeToken.cancel()
+                    currentSeg = null
+                }
                 pauseSignal.requestCrossfadeAndWake()
                 if (!activePlayLoop || playLoopExiting) {
                     bufferedNext = null

@@ -54,14 +54,6 @@ internal fun canTransitionCrossfadeToPlaying(
     currentState: String,
 ): Boolean = isPlaybackCurrent && isSameTrack && !isDestroyed && !isPaused && currentState != "paused"
 
-/** R4 P1: Reject prebuffers when destroyed, explicitly stopped, or in terminal error state;
- *  allow playing, paused, and natural-EOF/thermal-recovery idle. */
-internal fun canAcceptPrebuffer(
-    destroyed: Boolean,
-    state: String,
-    explicitlyStopped: Boolean = false,
-): Boolean = !destroyed && !explicitlyStopped && state != "error"
-
 /** R3 P1 / R4 P1: Prebuffer admission decision separating destroyed, stopped, error, thermal-critical, and accept cases. */
 internal enum class PrebufferAdmissionResult {
     ACCEPT,
@@ -116,10 +108,6 @@ internal inline fun startCrossfadeTrackIfAllowed(
         false
     }
 }
-
-/** P1-5: Preserve paused state if pause was requested before or during crossfade handoff. */
-internal fun shouldResumeOnCrossfade(pauseSignal: PauseCrossfadeSignal, currentState: String): Boolean =
-    !pauseSignal.paused && currentState != "paused"
 
 /**
  * Adaptive start-of-playback buffer watermark gate for streaming stereo music.
@@ -738,26 +726,6 @@ internal fun runForegroundProducer(
 }
 
 /**
- * P1-6 / R2 P1-4: Pure helper ensuring fatal playback failure invalidates playback
- * generation (so stale workers/pollers die immediately), wakes paused playLoop,
- * cancels foreground producer, and cancels/invalidates any active or queued prebuffer.
- */
-internal fun abortPlaybackFailureState(
-    activeToken: NativeCancelTokenSlot,
-    prebufferToken: NativeCancelTokenSlot,
-    streamingSeg: StreamingMusicSegment?,
-    genGuard: MusicGenerationGuard,
-    pauseSignal: PauseCrossfadeSignal,
-): Long {
-    val errorGen = genGuard.invalidateAll()
-    pauseSignal.reset()
-    activeToken.cancel()
-    streamingSeg?.cancel()
-    prebufferToken.cancel()
-    return errorGen
-}
-
-/**
  * Tracks whether this player's background prebuffer currently holds the NPU
  * permit so a foreground `startSegment()` can wait for its own cancelled
  * prebuffer to finish unwinding native open/init without tripping the
@@ -816,34 +784,6 @@ internal class PrebufferNpuHandoff(
     companion object {
         const val DEFAULT_MAX_WAIT_MS = 20_000L
     }
-}
-
-/**
- * Atomically verifies playback generation and streaming segment identity under [lock]
- * before retiring the foreground producer, preventing a stale playLoop handoff from
- * cancelling a newer `startSegment(C)`.
- */
-internal fun retireForegroundProducerIfCurrent(
-    lock: Any,
-    genGuard: MusicGenerationGuard,
-    producerGen: java.util.concurrent.atomic.AtomicLong,
-    expectedPlayGen: Long,
-    expectedSeg: StreamingMusicSegment,
-    currentSeg: () -> StreamingMusicSegment?,
-    clearCurrentSeg: () -> Unit,
-    activeToken: NativeCancelTokenSlot,
-    cancelSeg: Boolean = true,
-): Boolean = synchronized(lock) {
-    if (!genGuard.isPlaybackCurrent(expectedPlayGen) || currentSeg() !== expectedSeg) {
-        return@synchronized false
-    }
-    producerGen.incrementAndGet()
-    activeToken.cancel()
-    clearCurrentSeg()
-    if (cancelSeg) {
-        expectedSeg.cancel()
-    }
-    true
 }
 
 /**

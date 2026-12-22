@@ -138,9 +138,11 @@ class MainActivity : FlutterActivity() {
             stopPreview = {
                 if (!activityDestroyed.get()) {
                     previewPlayer.stop(emitIdle = true)
-                    musicPlayer.stop(emitIdle = true)
+                    musicPlayer.stopAndAwaitStreamsIdle(emitIdle = true)
                 }
             },
+            beginReloadDrain = { musicPlayer.beginReloadDrain() },
+            endReloadDrain = { musicPlayer.endReloadDrain() },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, modelsHandler, musicHandler)
 

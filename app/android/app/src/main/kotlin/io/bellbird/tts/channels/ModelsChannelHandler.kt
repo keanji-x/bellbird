@@ -353,6 +353,8 @@ internal class ModelsChannelHandler(
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
     private val stopPreview: () -> Unit = {},
+    private val beginReloadDrain: () -> Unit = {},
+    private val endReloadDrain: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
     private val activeDownloadTracker: ActiveDownloadTracker = ActiveDownloadTracker.shared,
 ) : TtsMethodHandler {
@@ -361,6 +363,16 @@ internal class ModelsChannelHandler(
         internal const val REQ_IMPORT_MODEL_FILE = 4106
         private val modelSwitchCoordinator = ModelSwitchCoordinator()
         private val importSessionSeq = AtomicLong(0L)
+    }
+
+    private fun stopAudioAndReloadModel(): Boolean {
+        beginReloadDrain()
+        return try {
+            runCatching { stopPreview() }
+            runCatching { EngineBridge.reloadModel(appContext) }.getOrDefault(false)
+        } finally {
+            endReloadDrain()
+        }
     }
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
@@ -430,10 +442,7 @@ internal class ModelsChannelHandler(
                     EngineBridge.ensureInitialized(appContext)
                 }.getOrDefault(false)
             } else {
-                runCatching { stopPreview() }
-                runCatching {
-                    EngineBridge.reloadModel(appContext)
-                }.getOrDefault(false)
+                stopAudioAndReloadModel()
             }
             val status = EngineBridge.getCachedEngineStatus()
             val engineReady = status["ready"] == true
@@ -618,8 +627,7 @@ internal class ModelsChannelHandler(
                                     val alreadyActive = cur["modelSourceKey"] == verified.sourceKey &&
                                         cur["modelName"] == verified.manifest.modelFile
                                     if (!alreadyActive) {
-                                        runCatching { stopPreview() }
-                                        runCatching { EngineBridge.reloadModel(appContext) }
+                                        stopAudioAndReloadModel()
                                     }
                                 }
                                 val status = EngineBridge.getEngineStatus(appContext)
@@ -683,8 +691,7 @@ internal class ModelsChannelHandler(
                                     expectedStamp = expectedStamp,
                                 )
                                 if (!alreadyActive) {
-                                    runCatching { stopPreview() }
-                                    runCatching { EngineBridge.reloadModel(appContext) }
+                                    stopAudioAndReloadModel()
                                 }
                             }
                             val status = EngineBridge.getEngineStatus(appContext)

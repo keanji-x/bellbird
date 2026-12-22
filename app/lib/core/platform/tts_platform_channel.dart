@@ -196,7 +196,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     presetId: presetId,
   );
   @override
-  Future<bool> musicStartSegment({
+  Future<({bool ok, bool reloading})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
