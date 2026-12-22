@@ -302,15 +302,35 @@ impl RollingAnchorStore {
         }
     }
 
-    fn commit_eof(&mut self, my_seq: u64, tail_candidate: Option<RollingLatentAnchor>) {
-        let Some(kind) = self.nodes.get(&my_seq).map(|n| n.kind) else {
-            return;
+    /// Commit EOF atomically while holding the store lock, re-checking cancellation so a
+    /// concurrent cancel racing between `read_pcm_into` and lock acquisition rolls back cleanly
+    /// instead of publishing `Cleared` / `ReadyToCommit`.
+    fn commit_eof(
+        &mut self,
+        my_seq: u64,
+        tail_candidate: Option<RollingLatentAnchor>,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let Some((kind, node_cancelled)) = self
+            .nodes
+            .get(&my_seq)
+            .map(|n| (n.kind, n.cancel.is_cancelled()))
+        else {
+            return if cancel.is_cancelled() {
+                Err(TtsError::Cancelled)
+            } else {
+                Ok(())
+            };
         };
+        if cancel.is_cancelled() || node_cancelled {
+            self.rollback(my_seq);
+            return Err(TtsError::Cancelled);
+        }
         match kind {
             AnchorNodeKind::ClearOnEof => {
                 if let Some(node) = self.nodes.get_mut(&my_seq) {
                     if matches!(node.state, AnchorNodeState::RolledBack) {
-                        return;
+                        return Ok(());
                     }
                     node.state = AnchorNodeState::Cleared;
                     node.dep_seq = None;
@@ -338,7 +358,7 @@ impl RollingAnchorStore {
             AnchorNodeKind::RollingSet => {
                 if !self.ancestors_healthy(my_seq) {
                     self.rollback(my_seq);
-                    return;
+                    return Ok(());
                 }
                 let candidate = tail_candidate
                     .filter(RollingLatentAnchor::is_valid)
@@ -355,7 +375,7 @@ impl RollingAnchorStore {
                     .get(&my_seq)
                     .is_none_or(|n| matches!(n.state, AnchorNodeState::RolledBack));
                 if is_rolled_back {
-                    return;
+                    return Ok(());
                 }
                 match candidate {
                     Some(anchor) => {
@@ -369,6 +389,7 @@ impl RollingAnchorStore {
                 self.gc_nodes();
             }
         }
+        Ok(())
     }
 
     fn drain_promotable(&mut self) {
@@ -1270,12 +1291,13 @@ impl MusicStreamHandle {
                         self.rollback_if_uncommitted(&reader);
                         return Err(TtsError::Cancelled);
                     }
-                    // Commit rolling anchor mutation strictly upon clean EOF consumption.
+                    // Commit rolling anchor mutation strictly upon clean EOF consumption,
+                    // re-checking cancellation atomically under the store lock.
                     if let (Some(store), Some(seq)) =
                         (reader.rolling_anchor.as_ref(), reader.my_seq)
                     {
                         if let Ok(mut guard) = store.lock() {
-                            guard.commit_eof(seq, tail_candidate);
+                            guard.commit_eof(seq, tail_candidate, &self.cancel)?;
                         }
                     }
                     reader.eof_committed = true;
@@ -2652,13 +2674,13 @@ mod tests {
                 let anchor = RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(i as f32), frames: 4 };
                 store.publish_pending(seq, anchor.clone());
                 if let Some((pseq, _)) = prev {
-                    store.commit_eof(pseq, None);
+                    store.commit_eof(pseq, None, &CancelToken::new()).unwrap();
                 }
                 prev = Some((seq, i as f32));
                 assert!(store.node_count() <= 4, "step {i}: node_count={} exceeded 4", store.node_count());
             }
             if let Some((last_seq, last_tag)) = prev {
-                store.commit_eof(last_seq, None);
+                store.commit_eof(last_seq, None, &CancelToken::new()).unwrap();
                 assert_eq!(store.committed_ref().unwrap().latents, mk_lat(last_tag));
                 assert!(store.node_count() <= 4);
             }
@@ -2726,6 +2748,37 @@ mod tests {
             drop(hb);
             ga.open();
             drain_and_drop(ha);
+        }
+
+        // 7. TOCTOU race guard: commit_eof re-checks cancel while holding the store lock,
+        //    rolling back PendingClear and Pending instead of committing Cleared / Committed.
+        {
+            let mut store = RollingAnchorStore::default();
+            let c_seed = CancelToken::new();
+            let s_seed = store.register_stream(Some("s1".into()), c_seed.clone(), AnchorNodeKind::RollingSet);
+            let a_seed = RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(1.0), frames: 4 };
+            store.publish_pending(s_seed, a_seed.clone());
+            store.commit_eof(s_seed, Some(a_seed), &c_seed).unwrap();
+            assert_eq!(store.committed_ref().unwrap().latents, mk_lat(1.0));
+
+            // Cancelled PendingClear must rollback, return Cancelled, and preserve committed + last_cleared_seq.
+            let c_clr = CancelToken::new();
+            let s_clr = store.register_stream(None, c_clr.clone(), AnchorNodeKind::ClearOnEof);
+            store.publish_pending_clear(s_clr);
+            c_clr.cancel();
+            assert_eq!(store.commit_eof(s_clr, None, &c_clr), Err(TtsError::Cancelled));
+            assert_eq!(store.last_cleared_seq, 0);
+            assert_eq!(store.committed_ref().unwrap().latents, mk_lat(1.0));
+
+            // Cancelled Pending rolling node must rollback, return Cancelled, and preserve committed.
+            let c_roll = CancelToken::new();
+            let s_roll = store.register_stream(Some("s1".into()), c_roll.clone(), AnchorNodeKind::RollingSet);
+            let a_roll = RollingLatentAnchor { session_id: "s1".into(), latents: mk_lat(9.0), frames: 4 };
+            store.publish_pending(s_roll, a_roll.clone());
+            c_roll.cancel();
+            assert_eq!(store.commit_eof(s_roll, Some(a_roll), &c_roll), Err(TtsError::Cancelled));
+            assert!(!store.has_any_pending());
+            assert_eq!(store.committed_ref().unwrap().latents, mk_lat(1.0));
         }
     }
 }
