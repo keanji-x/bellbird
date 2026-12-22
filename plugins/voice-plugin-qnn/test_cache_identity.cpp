@@ -1776,6 +1776,59 @@ int main() {
         assert(merr.find("SHA-256 mismatch") != std::string::npos);
     }
 
+    // 10. Standalone append session policy (`aux_shares_ep_context` & `open_standalone_session`).
+    {
+        assert(!voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/false, /*aux_is_append=*/true));
+        assert(!voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/true, /*aux_is_append=*/true));
+        assert(voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/true, /*aux_is_append=*/false));
+        assert(!voice_qnn::aux_shares_ep_context(/*aux_is_v8=*/false, /*aux_is_append=*/false));
+
+        struct DummySess { bool htp_shared; };
+        // 10a. Normal standalone open keeps htp_shared=true and emits no warnings.
+        {
+            bool htp = false; int warns = 0; int calls = 0;
+            auto s = voice_qnn::open_standalone_session(
+                [&](bool use_htp) -> std::unique_ptr<DummySess> {
+                    ++calls;
+                    return std::make_unique<DummySess>(DummySess{use_htp});
+                },
+                &htp,
+                [&](const char*) { ++warns; });
+            assert(s != nullptr && s->htp_shared && htp && calls == 1 && warns == 0);
+        }
+        // 10b. Fallback from htp_shared=true -> false succeeds without touching primary state.
+        {
+            bool primary_htp_untouched = true;
+            bool append_htp = true; int warns = 0; int calls = 0;
+            auto s = voice_qnn::open_standalone_session(
+                [&](bool use_htp) -> std::unique_ptr<DummySess> {
+                    ++calls;
+                    if (use_htp) throw std::runtime_error("rpcmem unsupported");
+                    return std::make_unique<DummySess>(DummySess{use_htp});
+                },
+                &append_htp,
+                [&](const char*) { ++warns; });
+            assert(s != nullptr && !s->htp_shared && !append_htp && primary_htp_untouched && calls == 2 && warns == 1);
+        }
+        // 10c. Both attempts failing MUST propagate exception (never swallow mandatory append failure).
+        {
+            bool append_htp = true; int warns = 0; int calls = 0; bool threw = false;
+            try {
+                auto s = voice_qnn::open_standalone_session(
+                    [&](bool) -> std::unique_ptr<DummySess> {
+                        ++calls;
+                        throw std::runtime_error("context open failed");
+                    },
+                    &append_htp,
+                    [&](const char*) { ++warns; });
+                (void)s;
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && !append_htp && calls == 2 && warns == 1);
+        }
+    }
+
     // Cleanup temp files
     std::error_code rm_ec;
     std::filesystem::remove_all(tmp, rm_ec);

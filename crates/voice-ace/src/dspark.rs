@@ -61,38 +61,199 @@ unsafe fn f16x8_to_f32x4_pair(
     (lo, hi)
 }
 
-/// Run work items across up to `max_threads` scoped threads without panicking if OS thread
-/// creation fails; the calling thread and any spawned workers drain the shared queue completely.
-fn run_scoped_chunks<T: Send>(
-    items: impl ExactSizeIterator<Item = T>,
-    max_threads: usize,
-    f: impl Fn(T) + Sync,
-) {
-    let count = items.len();
-    if count == 0 {
-        return;
-    }
-    let queue = std::sync::Mutex::new(items.collect::<Vec<_>>());
-    let queue_ref = &queue;
-    let f_ref = &f;
-    let drain = || loop {
-        let next = queue_ref.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        let Some(item) = next else { break; };
-        f_ref(item);
-    };
-    let extra = count.min(max_threads).saturating_sub(1);
-    if extra == 0 {
-        drain();
-        return;
-    }
-    std::thread::scope(|sc| {
-        for _ in 0..extra {
-            // If thread creation fails (e.g. RLIMIT_NPROC/OOM), the calling thread and
-            // any spawned peers still drain the remaining items inline without panicking.
-            let _ = std::thread::Builder::new().spawn_scoped(sc, drain);
+struct DispatchState {
+    /// Non-null only during an active `dispatch()` call; cleared under lock before returning.
+    job: Option<(*const (dyn Fn(usize) + Sync + 'static), usize)>,
+    generation: u64,
+    shutdown: bool,
+    active_workers: usize,
+}
+
+// Safety: `job` is only dereferenced by workers that observed it under `PoolInner::state`
+// and incremented `active_workers`. `dispatch()` clears `job` and waits until
+// `active_workers == 0` under the same mutex before returning, so the pointed-to closure
+// (and every reference it captures) always outlives worker execution.
+unsafe impl Send for DispatchState {}
+
+struct PoolInner {
+    state: std::sync::Mutex<DispatchState>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    next_idx: std::sync::atomic::AtomicUsize,
+    aborted: std::sync::atomic::AtomicBool,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+/// Generation-scoped persistent CPU worker pool avoiding per-round `pthread_create` overhead.
+pub(crate) struct DsparkWorkerPool {
+    dispatch_mu: std::sync::Mutex<()>,
+    inner: std::sync::Arc<PoolInner>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl DsparkWorkerPool {
+    /// Spawn up to `extra_workers` persistent threads named `"dspark-cpu"`.
+    /// Thread creation failures (e.g. `RLIMIT_NPROC`/OOM) degrade gracefully to fewer/0 workers.
+    pub(crate) fn new(extra_workers: usize) -> Self {
+        let inner = std::sync::Arc::new(PoolInner {
+            state: std::sync::Mutex::new(DispatchState {
+                job: None,
+                generation: 0,
+                shutdown: false,
+                active_workers: 0,
+            }),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            next_idx: std::sync::atomic::AtomicUsize::new(0),
+            aborted: std::sync::atomic::AtomicBool::new(false),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut workers = Vec::with_capacity(extra_workers);
+        for _ in 0..extra_workers {
+            let shared = std::sync::Arc::clone(&inner);
+            match std::thread::Builder::new()
+                .name("dspark-cpu".to_string())
+                .spawn(move || Self::worker_loop(shared))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
         }
-        drain();
-    });
+        Self {
+            dispatch_mu: std::sync::Mutex::new(()),
+            inner,
+            workers,
+        }
+    }
+
+    fn worker_loop(inner: std::sync::Arc<PoolInner>) {
+        struct ActiveGuard<'a>(&'a PoolInner);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_workers -= 1;
+                if st.active_workers == 0 {
+                    self.0.done_cv.notify_all();
+                }
+            }
+        }
+        let mut seen_gen = 0u64;
+        loop {
+            let (job_ptr, total) = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.shutdown {
+                        return;
+                    }
+                    if st.generation != seen_gen {
+                        if let Some((ptr, total)) = st.job {
+                            seen_gen = st.generation;
+                            st.active_workers += 1;
+                            break (ptr, total);
+                        }
+                    }
+                    st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let _active_guard = ActiveGuard(&inner);
+            let f_ref: &(dyn Fn(usize) + Sync) = unsafe { &*job_ptr };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                if inner.aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let idx = inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                f_ref(idx);
+            }));
+            if res.is_err() {
+                inner.aborted.store(true, std::sync::atomic::Ordering::Release);
+                inner.panicked.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// Execute `f(0..total_items)` across the calling thread and persistent workers.
+    /// Blocks until every participating worker exits `f` before returning (including on panic).
+    pub(crate) fn dispatch(&self, total_items: usize, f: &(dyn Fn(usize) + Sync)) {
+        if total_items == 0 {
+            return;
+        }
+        if self.workers.is_empty() || total_items == 1 {
+            for idx in 0..total_items {
+                f(idx);
+            }
+            return;
+        }
+        let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let f_raw: *const (dyn Fn(usize) + Sync) = f;
+        // Safety: `_join_guard` clears `st.job` and waits for `active_workers == 0`
+        // before `dispatch()` returns (normal or unwinding).
+        let f_static: *const (dyn Fn(usize) + Sync + 'static) =
+            unsafe { std::mem::transmute(f_raw) };
+
+        self.inner.next_idx.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.inner.aborted.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.inner.panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job = Some((f_static, total_items));
+            st.generation = st.generation.wrapping_add(1);
+            self.inner.work_cv.notify_all();
+        }
+
+        struct JoinGuard<'a>(&'a PoolInner);
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.job = None;
+                while st.active_workers > 0 {
+                    st = self.0.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let _join_guard = JoinGuard(&self.inner);
+
+        let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+            if self.inner.aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let idx = self.inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= total_items {
+                break;
+            }
+            f(idx);
+        }));
+        if caller_res.is_err() {
+            self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
+            self.inner.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        drop(_join_guard);
+
+        if let Err(payload) = caller_res {
+            std::panic::resume_unwind(payload);
+        }
+        if self.inner.panicked.load(std::sync::atomic::Ordering::Acquire) {
+            panic!("DsparkWorkerPool worker panicked during dispatch");
+        }
+    }
+}
+
+impl Drop for DsparkWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job = None;
+            st.shutdown = true;
+            self.inner.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -287,21 +448,28 @@ pub(crate) fn roundtrip_f16_vec(vals: &mut [f32]) -> Result<(), TtsError> {
     roundtrip_f16_slice(vals)
 }
 
-pub(crate) fn copy_roundtrip_f16_parallel(src: &[Vec<f32>], dst: &mut [Vec<f32>]) -> Result<(), TtsError> {
+pub(crate) fn copy_roundtrip_f16_parallel(
+    src: &[Vec<f32>],
+    dst: &mut [Vec<f32>],
+    pool: Option<&DsparkWorkerPool>,
+) -> Result<(), TtsError> {
     if src.len() != dst.len() {
         return Err(invalid("copy_roundtrip_f16_parallel count mismatch"));
     }
     let n = src.len();
-    if n <= 1 || src.first().is_none_or(|v| v.len() < 65_536) {
+    let Some(pool) = pool.filter(|_| n > 1 && src.first().is_some_and(|v| v.len() >= 65_536)) else {
         for (d, s) in dst.iter_mut().zip(src) {
             copy_roundtrip_f16_slice(s, d)?;
         }
         return Ok(());
-    }
+    };
     let chunk = n.div_ceil(4);
     let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
-    let work = dst.chunks_mut(chunk).zip(src.chunks(chunk)).collect::<Vec<_>>();
-    run_scoped_chunks(work.into_iter(), 4, |(dc, sc_s)| {
+    let work: Vec<_> = dst.chunks_mut(chunk).zip(src.chunks(chunk)).collect();
+    let count = work.len();
+    let queue = std::sync::Mutex::new(work);
+    pool.dispatch(count, &|_| {
+        let Some((dc, sc_s)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
         for (d, s) in dc.iter_mut().zip(sc_s) {
             if let Err(e) = copy_roundtrip_f16_slice(s, d) {
                 let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,15 +489,20 @@ fn ensure_finite(label: &str, vals: &[f32]) -> Result<(), TtsError> {
     if ok { Ok(()) } else { Err(invalid(format!("non-finite {label}"))) }
 }
 
-fn ensure_all_finite_parallel(label: &str, slices: &[Vec<f32>]) -> Result<(), TtsError> {
-    if slices.len() <= 1 || slices.first().is_none_or(|v| v.len() < 65_536) {
+fn ensure_all_finite_parallel(
+    label: &str,
+    slices: &[Vec<f32>],
+    pool: Option<&DsparkWorkerPool>,
+) -> Result<(), TtsError> {
+    let Some(pool) = pool.filter(|_| slices.len() > 1 && slices.first().is_some_and(|v| v.len() >= 65_536)) else {
         for s in slices { ensure_finite(label, s)?; }
         return Ok(());
-    }
+    };
     let chunk = slices.len().div_ceil(4);
+    let groups: Vec<&[Vec<f32>]> = slices.chunks(chunk).collect();
     let bad = std::sync::atomic::AtomicBool::new(false);
-    run_scoped_chunks(slices.chunks(chunk), 4, |grp| {
-        for s in grp {
+    pool.dispatch(groups.len(), &|idx| {
+        for s in groups[idx] {
             if bad.load(std::sync::atomic::Ordering::Relaxed) { return; }
             #[cfg(target_arch = "aarch64")]
             let ok = all_f32_finite_neon(s);
@@ -431,6 +604,15 @@ impl MarkovHead {
     /// contiguous NEON lane accumulation (`vfmaq_f32` + pairwise horizontal reduction) may
     /// differ in low-order FP32 ULPs from left-to-right scalar summation.
     pub fn add_bias(&self, prev_token: usize, out: &mut [f32]) -> Result<(), TtsError> {
+        self.add_bias_with_pool(prev_token, out, None)
+    }
+
+    pub(crate) fn add_bias_with_pool(
+        &self,
+        prev_token: usize,
+        out: &mut [f32],
+        pool: Option<&DsparkWorkerPool>,
+    ) -> Result<(), TtsError> {
         if prev_token >= self.vocab || out.len() != self.vocab {
             return Err(invalid(format!("Markov add_bias mismatch: prev_token={prev_token}, out_len={}, vocab={}", out.len(), self.vocab)));
         }
@@ -445,11 +627,14 @@ impl MarkovHead {
             heap_w1 = w1_src.iter().map(|&h| f16_to_f32(h)).collect();
             &heap_w1
         };
-        if self.vocab >= 2048 {
+        if let Some(pool) = pool.filter(|_| self.vocab >= 2048) {
             let rows_per_chunk = self.vocab.div_ceil(4);
             let w2_chunk_elems = rows_per_chunk * dim;
-            let work = out.chunks_mut(rows_per_chunk).zip(self.w2_f16.chunks(w2_chunk_elems)).collect::<Vec<_>>();
-            run_scoped_chunks(work.into_iter(), 4, |(oc, wc)| {
+            let work: Vec<_> = out.chunks_mut(rows_per_chunk).zip(self.w2_f16.chunks(w2_chunk_elems)).collect();
+            let count = work.len();
+            let queue = std::sync::Mutex::new(work);
+            pool.dispatch(count, &|_| {
+                let Some((oc, wc)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
                 Self::add_bias_chunk(w1, wc, oc, dim);
             });
         } else {
@@ -657,26 +842,30 @@ pub(crate) fn rollback_gdn_states_parallel(
     gdn_layers: usize,
     gdn_scratch: &mut [Vec<f32>],
     validate_inputs: bool,
+    pool: Option<&DsparkWorkerPool>,
 ) -> Result<(), TtsError> {
     let n = prev_gdn.len();
     if n != gdn_traces.len() || n != gdn_scratch.len() {
         return Err(invalid("rollback_gdn_states_parallel slice count mismatch"));
     }
-    if n <= 1 {
+    let Some(pool) = pool.filter(|_| n > 1) else {
         for vi in 0..n {
             rollback_gdn_state_inner(&prev_gdn[vi], &gdn_traces[vi], accepted_m, gdn_layers, &mut gdn_scratch[vi], true, validate_inputs)?;
             std::mem::swap(&mut prev_gdn[vi], &mut gdn_scratch[vi]);
         }
         return Ok(());
-    }
+    };
     let chunk = n.div_ceil(4);
     let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
-    let work = prev_gdn
+    let work: Vec<_> = prev_gdn
         .chunks_mut(chunk)
         .zip(gdn_traces.chunks(chunk))
         .zip(gdn_scratch.chunks_mut(chunk))
-        .collect::<Vec<_>>();
-    run_scoped_chunks(work.into_iter(), 4, |((pc, tc), dc)| {
+        .collect();
+    let count = work.len();
+    let queue = std::sync::Mutex::new(work);
+    pool.dispatch(count, &|_| {
+        let Some(((pc, tc), dc)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
         for ((p, t), d) in pc.iter_mut().zip(tc).zip(dc.iter_mut()) {
             if let Err(e) = rollback_gdn_state_inner(p, t, accepted_m, gdn_layers, d, true, validate_inputs) {
                 let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
@@ -864,6 +1053,7 @@ pub fn generate_dspark_in_memory_with_override(
     let mut order_scratch = Vec::with_capacity(v + 2);
     let mut block_toks = Vec::with_capacity(b);
     let mut draft_hist = Vec::with_capacity(max_tokens + b);
+    let pool = DsparkWorkerPool::new(3);
 
     while history.len() < max_tokens {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -878,7 +1068,7 @@ pub fn generate_dspark_in_memory_with_override(
             }
             ensure_finite("single logits", &single.logits)?;
             if !single.eos_logit.0.is_finite() || !single.eos_logit.1.is_finite() { return Err(invalid("non-finite single eos_logit")); }
-            copy_roundtrip_f16_parallel(&single.gdn_outs, &mut gdn_scratch)?;
+            copy_roundtrip_f16_parallel(&single.gdn_outs, &mut gdn_scratch, Some(&pool))?;
             fill_target_row_with_eos(&single.logits, history.len(), single.eos_logit, &mut target_row)?;
             sampling_probs_into(&mut target_row, &history, &params, &mut target_probs, &mut order_scratch)?;
             let next = sample_weights(&target_probs, 1.0, &mut rng);
@@ -898,9 +1088,8 @@ pub fn generate_dspark_in_memory_with_override(
         draft_hist.clear();
         draft_hist.extend_from_slice(&history);
         for (idx, q_buf) in draft_probs.iter_mut().enumerate() {
-            let j = idx + 1;
-            draft_row.copy_from_slice(&draft_base[j * v..(j + 1) * v]);
-            markov.add_bias(block_toks[j - 1], &mut draft_row)?;
+            draft_row.copy_from_slice(&draft_base[idx * v..(idx + 1) * v]);
+            markov.add_bias_with_pool(block_toks[idx], &mut draft_row, Some(&pool))?;
             sampling_probs_into(&mut draft_row, &draft_hist, &params, q_buf, &mut order_scratch)?;
             let tok = sample_weights(q_buf, 1.0, &mut rng);
             block_toks.push(tok);
@@ -917,8 +1106,8 @@ pub fn generate_dspark_in_memory_with_override(
         ensure_finite("verify logits", &verify.logits)?;
         if verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
         ensure_finite("verify taps", &verify.taps)?;
-        ensure_all_finite_parallel("verify gdn_out", &verify.gdn_outs)?;
-        ensure_all_finite_parallel("verify gdn_trace", &verify.gdn_traces)?;
+        ensure_all_finite_parallel("verify gdn_out", &verify.gdn_outs, Some(&pool))?;
+        ensure_all_finite_parallel("verify gdn_trace", &verify.gdn_traces, Some(&pool))?;
         let taps_dim = verify.taps.len() / b;
         stats.rounds += 1;
         stats.drafted += b - 1;
@@ -950,10 +1139,10 @@ pub fn generate_dspark_in_memory_with_override(
             if bonus >= v { stopped = true; } else { history.push(bonus); if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); } }
         }
         if m == b {
-            copy_roundtrip_f16_parallel(&verify.gdn_outs, &mut prev_gdn)?;
+            copy_roundtrip_f16_parallel(&verify.gdn_outs, &mut prev_gdn, Some(&pool))?;
             has_override = false;
         } else {
-            rollback_gdn_states_parallel(&mut prev_gdn, &verify.gdn_traces, m, gdn_layers, &mut gdn_scratch, false)?;
+            rollback_gdn_states_parallel(&mut prev_gdn, &verify.gdn_traces, m, gdn_layers, &mut gdn_scratch, false, Some(&pool))?;
             has_override = true;
             stats.rollbacks += 1;
         }
@@ -1089,10 +1278,16 @@ mod tests {
         fn draft_logits(&mut self, pos: usize, _a: usize, _c: &CancelToken) -> Result<Vec<f32>, TtsError> {
             let mut logits = vec![-10.0f32; self.b * self.v];
             let base = pos - self.prefix_len;
-            for j in 1..self.b {
-                if let Some(ref ov) = self.draft_ov { logits[j * self.v..(j + 1) * self.v].copy_from_slice(&ov[j - 1]); }
-                else { logits[j * self.v + self.draft_seq.get(base + j).copied().unwrap_or(0) % self.v] = 10.0; }
+            for j in 0..(self.b - 1) {
+                if let Some(ref ov) = self.draft_ov {
+                    logits[j * self.v..(j + 1) * self.v].copy_from_slice(&ov[j]);
+                } else {
+                    logits[j * self.v + self.draft_seq.get(base + j + 1).copied().unwrap_or(0) % self.v] = 10.0;
+                }
             }
+            // Row b - 1 is unused in causal next-token prediction; poison it to catch off-by-one regressions.
+            let poison_tok = (self.draft_seq.get(base + self.b).copied().unwrap_or(0) + 3) % self.v;
+            logits[(self.b - 1) * self.v + poison_tok] = 10.0;
             Ok(logits)
         }
         fn verify_block(&mut self, pos: usize, _toks: &[usize], ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifyOutput, TtsError> {
@@ -1323,7 +1518,8 @@ mod tests {
         let w2: Vec<f32> = (0..vocab * dim).map(|_| rnd()).collect();
         let mh = MarkovHead::from_bytes(&mk_markov(&w1, &w2, vocab, dim)).unwrap();
         let mut out = vec![0.25f32; vocab];
-        mh.add_bias(17, &mut out).unwrap();
+        let pool = DsparkWorkerPool::new(3);
+        mh.add_bias_with_pool(17, &mut out, Some(&pool)).unwrap();
         let w1_ref: Vec<f32> = mh.w1_f16[17 * dim..18 * dim].iter().map(|&h| f16_to_f32(h)).collect();
         for (v, (&got, w2r)) in out.iter().zip(mh.w2_f16.chunks_exact(dim)).enumerate() {
             let mut acc = 0.0f32;
@@ -1332,6 +1528,10 @@ mod tests {
             let tol = 1e-5 + 1e-5 * exp.abs();
             assert!((got - exp).abs() <= tol, "markov v={v} got={got} exp={exp} tol={tol}");
         }
+        // Verify inline pool=None matches pool=Some bit-for-bit.
+        let mut out_inline = vec![0.25f32; vocab];
+        mh.add_bias(17, &mut out_inline).unwrap();
+        assert_eq!(out, out_inline);
 
         // 3. Bit-exact GDN rollback vs independent scalar oracle on randomized inputs (m=1..=8)
         //    and multi-visit parallel fused FP16 rollback.
@@ -1353,7 +1553,7 @@ mod tests {
         let oracle_fused: Vec<Vec<f32>> = (0..4)
             .map(|vi| rollback_gdn_scalar_oracle(&prev_a[vi], &traces[vi], 3, 1, true))
             .collect();
-        rollback_gdn_states_parallel(&mut prev_a, &traces, 3, 1, &mut scratch, true).unwrap();
+        rollback_gdn_states_parallel(&mut prev_a, &traces, 3, 1, &mut scratch, true, Some(&pool)).unwrap();
         for vi in 0..4 {
             for (idx, (&g, &e)) in prev_a[vi].iter().zip(&oracle_fused[vi]).enumerate() {
                 assert_eq!(g.to_bits(), e.to_bits(), "fused rollback bit mismatch vi={vi} idx={idx} g={g} e={e}");
@@ -1376,7 +1576,81 @@ mod tests {
         assert_eq!(single_out[CONV_ELEMS].to_bits(), ce_oracle_raw[CONV_ELEMS].to_bits());
         let mut ce_prev_v = vec![ce_prev];
         let mut ce_scratch_v = vec![vec![0.0f32; GDN_LAYER_ELEMS]];
-        rollback_gdn_states_parallel(&mut ce_prev_v, &[ce_tr], 1, 1, &mut ce_scratch_v, true).unwrap();
+        rollback_gdn_states_parallel(&mut ce_prev_v, &[ce_tr], 1, 1, &mut ce_scratch_v, true, None).unwrap();
         assert_eq!(ce_prev_v[0][CONV_ELEMS].to_bits(), ce_oracle_f16[CONV_ELEMS].to_bits());
+    }
+
+    #[test]
+    fn causal_row0_alignment_uses_row0_and_ignores_last_row() {
+        struct RecordingDraftBackend {
+            seen_verify_tokens: Vec<Vec<usize>>,
+        }
+        impl DsparkBackend for RecordingDraftBackend {
+            fn block_size(&self) -> usize { 8 }
+            fn vocab_size(&self) -> usize { 8 }
+            fn capacity(&self) -> usize { 32 }
+            fn gdn_layers_per_shard(&self) -> usize { 1 }
+            fn num_visits(&self) -> usize { 1 }
+            fn draft_logits(&mut self, _pos: usize, _anchor: usize, _c: &CancelToken) -> Result<Vec<f32>, TtsError> {
+                let mut logits = vec![-10.0f32; 8 * 8];
+                // Row 0 predicts block_toks[1] = 5; rows 1..6 predict 2; row 7 is poisoned to 7 and MUST be ignored.
+                logits[5] = 10.0;
+                for r in 1..7 {
+                    logits[r * 8 + 2] = 10.0;
+                }
+                logits[7 * 8 + 7] = 10.0;
+                Ok(logits)
+            }
+            fn verify_block(&mut self, _pos: usize, toks: &[usize], _ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifyOutput, TtsError> {
+                self.seen_verify_tokens.push(toks.to_vec());
+                let mut logits = vec![-10.0f32; 8 * 8];
+                let expected = [5usize, 2, 2, 2, 2, 2, 2, 3];
+                for (slot, &tok) in expected.iter().enumerate() {
+                    logits[slot * 8 + tok] = 10.0;
+                }
+                Ok(VerifyOutput {
+                    logits,
+                    eos_logits: vec![(-10.0, -10.0); 8],
+                    taps: vec![1.0; 8 * 4],
+                    gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]],
+                    gdn_traces: vec![vec![0.0; TRACE_LAYER_ELEMS]],
+                })
+            }
+            fn verify_single(&mut self, _pos: usize, _tok: usize, _ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+                unreachable!("unexpected tail step")
+            }
+            fn append_kv(&mut self, _pos: usize, _taps: &[f32], m: usize, _c: &CancelToken) -> Result<(), TtsError> {
+                assert_eq!(m, 8);
+                Ok(())
+            }
+        }
+        let mh = MarkovHead::from_bytes(&mk_markov(&[0.0; 16], &[0.0; 16], 8, 2)).unwrap();
+        let mut be = RecordingDraftBackend { seen_verify_tokens: Vec::new() };
+        let greedy = SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() };
+        let res = generate_dspark_in_memory(
+            &mut be, &mh, 4, 1, vec![vec![0.0; GDN_LAYER_ELEMS]], 9, 42, greedy, None, &CancelToken::new(),
+        ).unwrap();
+        assert_eq!(be.seen_verify_tokens, vec![vec![1, 5, 2, 2, 2, 2, 2, 2]]);
+        assert_eq!(res.tokens, vec![1, 5, 2, 2, 2, 2, 2, 2, 3]);
+        assert_eq!((res.stats.rounds, res.stats.accepted, res.stats.rollbacks), (1, 7, 0));
+    }
+
+    #[test]
+    fn worker_pool_repeated_dispatch_and_zero_worker_fallback() {
+        for extra in [0usize, 3usize] {
+            let pool = DsparkWorkerPool::new(extra);
+            for iter in 0..200usize {
+                let n = (iter % 17) + 1;
+                let sums: Vec<std::sync::atomic::AtomicUsize> =
+                    (0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+                pool.dispatch(n, &|idx| {
+                    sums[idx].fetch_add(idx + iter + 1, std::sync::atomic::Ordering::Relaxed);
+                });
+                for (i, s) in sums.iter().enumerate() {
+                    assert_eq!(s.load(std::sync::atomic::Ordering::Relaxed), i + iter + 1);
+                }
+            }
+            pool.dispatch(0, &|_| panic!("must not run on empty dispatch"));
+        }
     }
 }

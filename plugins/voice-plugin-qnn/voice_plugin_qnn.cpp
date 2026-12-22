@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -278,16 +279,33 @@ void release_htp_shared(OrtMemoryInfo*& mi, OrtAllocator*& alloc) noexcept {
     if (alloc) { api.ReleaseAllocator(alloc); alloc = nullptr; }
     if (mi) { api.ReleaseMemoryInfo(mi); mi = nullptr; }
 }
-void try_init_htp_shared(Ort::Session& session, bool enabled, OrtMemoryInfo** out_mi, OrtAllocator** out_alloc) {
+void try_init_htp_shared(
+    Ort::Session&   session,
+    bool            enabled,
+    const char*     sg,
+    const char*     role,
+    OrtMemoryInfo** out_mi,
+    OrtAllocator**  out_alloc
+) {
     if (!enabled || !out_mi || !out_alloc) return;
     const OrtApi& api = Ort::GetApi();
     OrtMemoryInfo* smi = nullptr;
     OrtStatus* st = api.CreateMemoryInfo("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &smi);
-    if (st != nullptr || smi == nullptr) { if (st) api.ReleaseStatus(st); return; }
+    if (st != nullptr || smi == nullptr) {
+        if (st) api.ReleaseStatus(st);
+        VOICE_QNN_LOGW("%s: QnnHtpShared MemoryInfo unavailable (%s); using CPU allocator", sg, role);
+        return;
+    }
     OrtAllocator* salloc = nullptr;
     st = api.CreateAllocator(session, smi, &salloc);
-    if (st == nullptr && salloc != nullptr) { *out_mi = smi; *out_alloc = salloc; }
-    else { if (st) api.ReleaseStatus(st); api.ReleaseMemoryInfo(smi); }
+    if (st == nullptr && salloc != nullptr) {
+        *out_mi = smi;
+        *out_alloc = salloc;
+    } else {
+        if (st) api.ReleaseStatus(st);
+        api.ReleaseMemoryInfo(smi);
+        VOICE_QNN_LOGW("%s: QnnHtpShared CreateAllocator failed (%s); using CPU allocator", sg, role);
+    }
 }
 bool checked_mul_size(size_t a, size_t b, size_t* out) {
     if (!out || (a != 0u && b > std::numeric_limits<size_t>::max() / a)) return false;
@@ -543,6 +561,12 @@ struct QnnPluginHandle {
     char last_error[kLastErrorCap] = "";
     uint16_t hexagon_arch = 0;
     std::mutex run_mu;
+    // Per-handle non-PII telemetry (protected by `run_mu`).
+    uint64_t primary_calls = 0u;
+    uint64_t pf_calls = 0u;
+    uint64_t aux_calls = 0u;
+    uint64_t run_us = 0u;
+    uint64_t boundary_us = 0u;
 
     std::unique_ptr<Ort::Session> session;
     Ort::MemoryInfo mem_info{nullptr};
@@ -734,11 +758,14 @@ struct QnnPluginHandle {
         voice_qnn::KvPairAppendSpec append_spec;
         OrtMemoryInfo* shared_mem_info = nullptr;
         OrtAllocator* shared_alloc = nullptr;
+        OrtMemoryInfo* append_shared_mem_info = nullptr;
+        OrtAllocator* append_shared_alloc = nullptr;
         std::array<KvPairSlot, kMaxSlots> slots;
         RecurrentBuf k_new_buf, v_new_buf, taps_f16_buf;
         ~KvPairBank() {
             for (auto& s : slots) s.release();
             k_new_buf.release(); v_new_buf.release(); taps_f16_buf.release();
+            release_htp_shared(append_shared_mem_info, append_shared_alloc);
             release_htp_shared(shared_mem_info, shared_alloc);
         }
     };
@@ -844,6 +871,34 @@ bool ensure_parent_dir(const std::string& file_path) {
     if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
     return ::mkdir(dir.c_str(), 0755) == 0;
 }
+
+using SteadyClock = std::chrono::steady_clock;
+
+inline uint64_t elapsed_us(SteadyClock::time_point start, SteadyClock::time_point end) noexcept {
+    if (end <= start) return 0u;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+}
+
+// Accumulates `Session::Run` duration and host boundary overhead under `h->run_mu`.
+struct CallTimerGuard {
+    QnnPluginHandle* h = nullptr;
+    SteadyClock::time_point t0;
+    uint64_t run_us = 0u;
+    bool active = false;
+
+    explicit CallTimerGuard(QnnPluginHandle* handle) noexcept : h(handle), t0(SteadyClock::now()) {}
+    void record_run(SteadyClock::time_point rs, SteadyClock::time_point re) noexcept {
+        run_us += elapsed_us(rs, re);
+        active = true;
+    }
+    ~CallTimerGuard() noexcept {
+        if (!active || h == nullptr) return;
+        const uint64_t total_us = elapsed_us(t0, SteadyClock::now());
+        h->run_us += run_us;
+        h->boundary_us += (total_us > run_us) ? (total_us - run_us) : 0u;
+    }
+};
 
 // Must be called while holding `h->run_mu`.
 // Avoids attaching `qnn.htp_performance_mode` on every Run() when the requested hint matches
@@ -997,6 +1052,7 @@ int32_t run_recurrent_stateful(
     }
 
     std::lock_guard<std::mutex> lock(h->run_mu);
+    CallTimerGuard timer(h);
     auto& slot = bank.slots[slot_id];
     if (!voice_qnn::recurrent_pos_valid_with_override(pos, slot.valid_len, g_in != nullptr)) {
         return set_handle_error(
@@ -1107,10 +1163,15 @@ int32_t run_recurrent_stateful(
         }
 
         const Ort::RunOptions& run_opts = select_run_opts(h, *active_last_perf, params->perf_hint);
+        if (active_session == h->session.get()) ++h->primary_calls;
+        else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+        else ++h->aux_calls;
+        const auto run_t0 = SteadyClock::now();
         active_session->Run(
             run_opts,
             kInNames, in_vals.data(), in_vals.size(),
             out_names.data(), out_vals.data(), no_graph);
+        timer.record_run(run_t0, SteadyClock::now());
         *active_last_perf = params->perf_hint;
 
         if (!all_finite(h_out->data, h_elems)) {
@@ -1201,6 +1262,10 @@ int32_t run_kv_pair_stateful(
         return Ort::Value::CreateTensor(buf.mem_info(bank.shared_mem_info, cpu_mi), buf.data(),
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
+    auto append_f16_tensor = [&](QnnPluginHandle::RecurrentBuf& buf, size_t elems, const int64_t* sh, size_t rank) {
+        return Ort::Value::CreateTensor(buf.mem_info(bank.append_shared_mem_info, cpu_mi), buf.data(),
+                                        elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+    };
     if (h_in && c_in) {
         if (!voice_qnn::kv_pair_outputs_valid(false, outputs, n_out) ||
             !outputs[0].name || !outputs[0].data || std::strcmp(outputs[0].name, "hidden_out") != 0)
@@ -1215,6 +1280,7 @@ int32_t run_kv_pair_stateful(
         if (!all_finite(h_in->data, h_elems) || !all_finite(c_in->data, c_elems))
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "non-finite kv_pair draft input");
         std::lock_guard<std::mutex> lock(h->run_mu);
+        CallTimerGuard timer(h);
         auto& slot = bank.slots[slot_id];
         if (pos != slot.valid_len)
             return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "kv_pair draft pos mismatch: got " + std::to_string(pos));
@@ -1233,8 +1299,11 @@ int32_t run_kv_pair_stateful(
                 f16_tensor(slot.v_buf, kv_elems, sh_kv.data(), 4),
             };
             std::array<Ort::Value, 1> out_vals{Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), 2)};
+            ++h->primary_calls;
+            const auto run_t0 = SteadyClock::now();
             h->session->Run(select_run_opts(h, h->session_last_perf_hint, params->perf_hint),
                             kInNames, in_vals.data(), 4, kOutNames, out_vals.data(), 1);
+            timer.record_run(run_t0, SteadyClock::now());
             h->session_last_perf_hint = params->perf_hint;
             if (!all_finite(h_out->data, h_elems))
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair hidden_out");
@@ -1259,6 +1328,7 @@ int32_t run_kv_pair_stateful(
         if (!all_finite(taps_in->data, taps_elems) || !all_finite(rope_in->data, rope_elems))
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "non-finite kv_pair append input");
         std::lock_guard<std::mutex> lock(h->run_mu);
+        CallTimerGuard timer(h);
         auto& slot = bank.slots[slot_id];
         if (!voice_qnn::recurrent_pos_contiguous(pos, slot.valid_len))
             return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "non-contiguous kv_pair append pos=" + std::to_string(pos));
@@ -1274,15 +1344,18 @@ int32_t run_kv_pair_stateful(
             static constexpr const char* kInNames[2] = {"taps_in", "rope_in"};
             static constexpr const char* kOutNames[2] = {"k_new", "v_new"};
             std::array<Ort::Value, 2> in_vals{
-                f16_tensor(bank.taps_f16_buf, taps_elems, sh_t.data(), 2),
+                append_f16_tensor(bank.taps_f16_buf, taps_elems, sh_t.data(), 2),
                 Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(rope_in->data), rope_elems, sh_r.data(), 2),
             };
             std::array<Ort::Value, 2> out_vals{
-                f16_tensor(bank.k_new_buf, kv_new_elems, sh_kn.data(), 4),
-                f16_tensor(bank.v_new_buf, kv_new_elems, sh_kn.data(), 4),
+                append_f16_tensor(bank.k_new_buf, kv_new_elems, sh_kn.data(), 4),
+                append_f16_tensor(bank.v_new_buf, kv_new_elems, sh_kn.data(), 4),
             };
+            ++h->aux_calls;
+            const auto run_t0 = SteadyClock::now();
             h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint),
                                 kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
+            timer.record_run(run_t0, SteadyClock::now());
             h->aux_last_perf_hint = params->perf_hint;
             if (!voice_qnn::try_commit_kv_pair_append_step(
                     &slot.valid_len, pos, static_cast<uint32_t>(a.seq_len),
@@ -1335,6 +1408,7 @@ int32_t run_stateless(
     }
 
     std::lock_guard<std::mutex> lock(h->run_mu);
+    CallTimerGuard timer(h);
 
     std::string match_err;
     const size_t plan_idx = voice_qnn::select_stateless_plan_index(
@@ -1443,6 +1517,10 @@ int32_t run_stateless(
                     slot.shape.data(),
                     slot.shape.size()));
             }
+            if (active_session == h->session.get()) ++h->primary_calls;
+            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+            else ++h->aux_calls;
+            const auto run_t0 = SteadyClock::now();
             active_session->Run(
                 run_opts,
                 active_in_names->data(),
@@ -1451,6 +1529,7 @@ int32_t run_stateless(
                 active_out_names->data(),
                 h->scratch_zc_out.data(),
                 h->scratch_zc_out.size());
+            timer.record_run(run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
         } else {
             for (size_t s = 0; s < n_slots_in; ++s) {
@@ -1462,6 +1541,10 @@ int32_t run_stateless(
                     std::fill(dst.begin() + static_cast<std::ptrdiff_t>(copy_n), dst.end(), 0.0f);
                 }
             }
+            if (active_session == h->session.get()) ++h->primary_calls;
+            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+            else ++h->aux_calls;
+            const auto run_t0 = SteadyClock::now();
             active_session->Run(
                 run_opts,
                 active_in_names->data(),
@@ -1470,6 +1553,7 @@ int32_t run_stateless(
                 active_out_names->data(),
                 active_out_tensors->data(),
                 active_out_tensors->size());
+            timer.record_run(run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
 
             for (size_t s = 0; s < n_slots_out; ++s) {
@@ -1503,6 +1587,7 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
     if (!h->b4 || no != 1 || !out->data || !out->name || ni == 0)
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "LM B4 unavailable or invalid descriptors");
     std::lock_guard<std::mutex> lock(h->run_mu);
+    CallTimerGuard timer(h);
     auto& b = *h->b4;
     const size_t S = h->kv.max_seq;
     const size_t D = h->kv.head_dim;
@@ -1551,9 +1636,12 @@ int32_t run_lm_batch(QnnPluginHandle* h, const VoiceAccelRunParams* params,
     try {
         const Ort::RunOptions& run_opts =
             select_run_opts(h, b.last_perf_hint, params->perf_hint);
+        ++h->aux_calls;
+        const auto run_t0 = SteadyClock::now();
         b.session->Run(run_opts, b.lm_in_names.data(),
                        b.lm_in_tensors.data(), b.lm_in_names.size(), b.lm_out_names.data(),
                        b.lm_out_tensors.data(), b.lm_out_names.size());
+        timer.record_run(run_t0, SteadyClock::now());
         b.last_perf_hint = params->perf_hint;
     } catch (const std::exception& e) {
         b.positions.fill(0);
@@ -1681,6 +1769,7 @@ int32_t run_lm_shard(
     }
 
     std::lock_guard<std::mutex> lock(h->run_mu);
+    CallTimerGuard timer(h);
 
     // Clear ONLY dirty stale KV positions at or after `pos`.
     // - `pos == 0`: clear `[0..dirty)` (guarantees zero cross-utterance leakage).
@@ -1753,6 +1842,8 @@ int32_t run_lm_shard(
                 }
             }
 
+            ++h->pf_calls;
+            const auto run_t0 = SteadyClock::now();
             h->lm_pf16_session->Run(
                 run_opts,
                 h->lm_pf16_in_names.data(),
@@ -1761,6 +1852,7 @@ int32_t run_lm_shard(
                 h->lm_pf16_out_names.data(),
                 h->lm_pf16_out_tensors.data(),
                 h->lm_pf16_out_names.size());
+            timer.record_run(run_t0, SteadyClock::now());
             h->pf16_last_perf_hint = params->perf_hint;
 
             // Scatter ONLY valid [0..seq_len) tokens per head from [1, KV, S, HD] into [1, KV, max_seq, HD].
@@ -1809,6 +1901,8 @@ int32_t run_lm_shard(
 
                 const Ort::RunOptions& run_opts =
                     select_run_opts(h, h->session_last_perf_hint, params->perf_hint);
+                ++h->primary_calls;
+                const auto run_t0 = SteadyClock::now();
                 h->session->Run(
                     run_opts,
                     h->lm_in_names.data(),
@@ -1817,6 +1911,7 @@ int32_t run_lm_shard(
                     h->lm_out_names.data(),
                     h->lm_out_tensors.data(),
                     h->lm_out_names.size());
+                timer.record_run(run_t0, SteadyClock::now());
                 h->session_last_perf_hint = params->perf_hint;
 
                 // Scatter [1, KV, 1, HD] outputs into persistent [1, KV, max_seq, HD] KV buffers.
@@ -2209,20 +2304,22 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         // Hold g_ort_share_mu across the entire shared-context open sequence and
         // never destroy/reopen an already-opened Primary session (ORT 1.29 graph map).
         bool htp_shared_enabled = false;
+        bool append_htp_shared_enabled = false;
         {
             static std::mutex g_ort_share_mu;
             const bool has_pf16 = !pf16_path.empty();
             const bool has_b4 = !b4_path.empty();
             const bool has_aux = !aux_path.empty();
-            const bool has_third = has_b4 || has_aux;
+            const bool aux_shared = voice_qnn::aux_shares_ep_context(aux_is_v8, aux_is_append);
+            const bool has_shared_third = has_b4 || (has_aux && aux_shared);
             const std::string& third_path = has_b4 ? b4_path : aux_path;
             std::unique_lock<std::mutex> share_lock(g_ort_share_mu, std::defer_lock);
-            if (has_pf16 || has_third) {
+            if (has_pf16 || has_shared_third || (has_aux && aux_is_append)) {
                 share_lock.lock();
             }
             auto group = voice_qnn::open_shared_session_group(
                 has_pf16,
-                has_third,
+                has_shared_third,
                 [&](voice_qnn::SharedSessionRole role,
                     bool share_ctx,
                     bool stop_share,
@@ -2250,6 +2347,29 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 }
             }
             htp_shared_enabled = group.htp_shared_enabled;
+
+            if (has_aux && aux_is_append) {
+                try {
+                    h->aux_session = voice_qnn::open_standalone_session(
+                        [&](bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
+                            auto opts = make_qnn_opts(/*share_ctx=*/false, /*stop_share=*/false, use_htp_shared);
+                            return std::make_unique<Ort::Session>(get_ort_env(), aux_path.c_str(), opts);
+                        },
+                        &append_htp_shared_enabled,
+                        [&](const char* msg) {
+                            VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
+                        });
+                } catch (...) {
+                    VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
+                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
+                    return VOICE_ACCEL_ERR_RUNTIME;
+                }
+                if (h->aux_session == nullptr) {
+                    VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
+                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
+                    return VOICE_ACCEL_ERR_RUNTIME;
+                }
+            }
         }
         h->mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
         h->initial_perf_hint = config->initial_perf_hint;
@@ -2561,7 +2681,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     }
                 }
             }
-            try_init_htp_shared(*h->session, htp_shared_enabled, &bank->shared_mem_info, &bank->shared_alloc);
+            try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
+                                &bank->shared_mem_info, &bank->shared_alloc);
             size_t kv_new_tmp = 0u, kv_new_cap = 0u, gdn_cap = 0u;
             if (!checked_mul_size(bank->spec.kv_heads, max_n, &kv_new_tmp) ||
                 !checked_mul_size(kv_new_tmp, bank->spec.head_dim, &kv_new_cap) ||
@@ -2589,30 +2710,37 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 set_global_error("voice_accel_open_v3(" + sg + "): " + kp_err);
                 return VOICE_ACCEL_ERR_INVALID;
             }
-            if (h->aux_session != nullptr) {
-                if (!aux_is_append) {
-                    h->aux_session.reset();
-                } else {
-                    try {
-                        std::vector<voice_qnn::TensorDesc> a_in_descs;
-                        std::vector<voice_qnn::TensorDesc> a_out_descs;
-                        reflect_session_io(*h->aux_session, &a_in_descs, &a_out_descs);
-                        voice_qnn::KvPairAppendSpec a_spec;
-                        std::string a_err;
-                        if (voice_qnn::infer_kv_pair_append_spec(bank->spec, a_in_descs, a_out_descs, &a_spec, &a_err)) {
-                            bank->append_spec = a_spec;
-                            bank->has_append = true;
-                        } else {
-                            VOICE_QNN_LOGW("%s: ignoring incompatible kv_pair append sibling (%s)", sg.c_str(), a_err.c_str());
-                            h->aux_session.reset();
-                        }
-                    } catch (...) {
-                        h->aux_session.reset();
-                    }
+            if (aux_is_append) {
+                if (h->aux_session == nullptr) {
+                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session missing");
+                    return VOICE_ACCEL_ERR_RUNTIME;
                 }
+                std::string a_err;
+                try {
+                    std::vector<voice_qnn::TensorDesc> a_in_descs;
+                    std::vector<voice_qnn::TensorDesc> a_out_descs;
+                    reflect_session_io(*h->aux_session, &a_in_descs, &a_out_descs);
+                    voice_qnn::KvPairAppendSpec a_spec;
+                    if (!voice_qnn::infer_kv_pair_append_spec(bank->spec, a_in_descs, a_out_descs, &a_spec, &a_err)) {
+                        VOICE_QNN_LOGW("%s: invalid kv_pair append session (%s)", sg.c_str(), a_err.c_str());
+                        set_global_error("voice_accel_open_v3(" + sg + "): " + a_err);
+                        return VOICE_ACCEL_ERR_INVALID;
+                    }
+                    bank->append_spec = a_spec;
+                    bank->has_append = true;
+                } catch (...) {
+                    VOICE_QNN_LOGW("%s: failed reflecting kv_pair append session", sg.c_str());
+                    set_global_error("voice_accel_open_v3(" + sg + "): failed reflecting kv_pair append session");
+                    return VOICE_ACCEL_ERR_RUNTIME;
+                }
+            } else {
+                h->aux_session.reset();
             }
-            try_init_htp_shared(*h->session, htp_shared_enabled, &bank->shared_mem_info, &bank->shared_alloc);
+            try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
+                                &bank->shared_mem_info, &bank->shared_alloc);
             if (bank->has_append) {
+                try_init_htp_shared(*h->aux_session, append_htp_shared_enabled, sg.c_str(), "append",
+                                    &bank->append_shared_mem_info, &bank->append_shared_alloc);
                 const auto& a = bank->append_spec;
                 size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u;
                 if (!checked_mul_size(a.layers, a.kv_heads, &t1) ||
@@ -2622,9 +2750,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     set_global_error("voice_accel_open_v3(" + sg + "): kv_pair append buffer overflow");
                     return VOICE_ACCEL_ERR_INVALID;
                 }
-                bank->k_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
-                bank->v_new_buf.assign_zero(bank->shared_alloc, kv_new_cap);
-                bank->taps_f16_buf.assign_zero(bank->shared_alloc, taps_cap);
+                bank->k_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
+                bank->v_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
+                bank->taps_f16_buf.assign_zero(bank->append_shared_alloc, taps_cap);
             }
             h->kv_pair = std::move(bank);
             h->static_batch = 1u;
@@ -2733,12 +2861,31 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             h->scratch_zc_out.reserve(max_out_slots);
         }
 
-        VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf=%s, graph=%s)",
+        const char* aux_tag = "off";
+        if (h->aux_session != nullptr) {
+            aux_tag = aux_is_v8 ? "v8" : (aux_is_append ? "append" : "off");
+        } else if (h->b4 != nullptr) {
+            aux_tag = "b4";
+        }
+        std::string htp_shared_tag = "na";
+        if (h->recurrent != nullptr) {
+            htp_shared_tag = (h->recurrent->shared_alloc != nullptr) ? "ok" : "fallback";
+        } else if (h->kv_pair != nullptr) {
+            const char* p_tag = (h->kv_pair->shared_alloc != nullptr) ? "ok" : "fallback";
+            if (h->kv_pair->has_append) {
+                const char* a_tag = (h->kv_pair->append_shared_alloc != nullptr) ? "ok" : "fallback";
+                htp_shared_tag = std::string(p_tag) + "/" + a_tag;
+            } else {
+                htp_shared_tag = p_tag;
+            }
+        }
+        VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf=%s, aux=%s, htp_shared=%s)",
                        sg.c_str(),
                        static_cast<unsigned>(probed_arch),
                        static_cast<unsigned>(h->static_batch),
                        (h->lm_pf16_session != nullptr) ? "on" : "off",
-                       load_path.c_str());
+                       aux_tag,
+                       htp_shared_tag.c_str());
         *out_handle = h.release();
         set_global_error_cstr("");
         return VOICE_ACCEL_OK;
@@ -2798,6 +2945,17 @@ VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
     try {
         if (handle == nullptr) return;
         auto* h = static_cast<QnnPluginHandle*>(handle);
+        const uint64_t total_calls = h->primary_calls + h->pf_calls + h->aux_calls;
+        if (total_calls > 0u) {
+            VOICE_QNN_LOGI(
+                "closed %s (primary=%llu, pf=%llu, aux=%llu, run_ms=%.1f, boundary_ms=%.1f)",
+                h->subgraph_id.c_str(),
+                static_cast<unsigned long long>(h->primary_calls),
+                static_cast<unsigned long long>(h->pf_calls),
+                static_cast<unsigned long long>(h->aux_calls),
+                static_cast<double>(h->run_us) / 1000.0,
+                static_cast<double>(h->boundary_us) / 1000.0);
+        }
         delete h;
     } catch (...) {
     }
