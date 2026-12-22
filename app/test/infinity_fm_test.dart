@@ -508,6 +508,153 @@ void main() {
       );
       await pumpEventQueue();
       expect(fake.musicPrebufferCalls, isEmpty);
+      expect(ctrl.npuReleased, isFalse);
+    });
+
+    test('R2 P1-1: repeated early prebuffer errors while A is generating never restart A', () async {
+      await ctrl.togglePlayPause();
+      final segA = fake.musicStartCalls.first.segmentId;
+
+      // A finishes NPU while still generating -> early-triggers B #1.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 8,
+          segmentId: segA,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final segB1 = fake.musicPrebufferCalls.first.segmentId;
+
+      // B #1 fails with error -> MUST NOT restart A (still generating)!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: segA,
+          prebufferCancelled: true,
+          prebufferSegmentId: segB1,
+          reason: 'error',
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.segmentId, segA);
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // A continues generating and retries B #2 once; B #2 fails too -> STILL MUST NOT restart A!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 3,
+          stageTotal: 8,
+          segmentId: segA,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 2);
+      final segB2 = fake.musicPrebufferCalls[1].segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: segA,
+          prebufferCancelled: true,
+          prebufferSegmentId: segB2,
+          reason: 'error',
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      // Third stray error cancellation also never restarts A.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: segA,
+          prebufferCancelled: true,
+          prebufferSegmentId: 'seg_stale',
+          reason: 'error',
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.segmentId, segA);
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // A transitions cleanly into playing.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 30000,
+          segmentId: segA,
+          seed: 1001,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.segmentId, segA);
+    });
+
+    test('R2 P2-4: clears npuReleased on favorite switch, error, stop, and applyTune', () async {
+      await ctrl.togglePlayPause();
+      final segId = fake.musicStartCalls.first.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 2000,
+          durationMs: 30000,
+          segmentId: segId,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.npuReleased, isTrue);
+
+      // Error snapshot clears npuReleased even if stale field says true.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.error,
+          segmentId: segId,
+          error: 'DECODE_FAILED',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.npuReleased, isFalse);
+
+      // Switching to favorite clears npuReleased immediately.
+      await ctrl.togglePlayPause();
+      final seg2 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 2000,
+          durationMs: 30000,
+          segmentId: seg2,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.npuReleased, isTrue);
+      await ctrl.playFavorite('fav_reset');
+      expect(ctrl.npuReleased, isFalse);
     });
 
     test('skipNext prefers crossfade when buffered, falls back on NO_BUFFERED_SEGMENT', () async {

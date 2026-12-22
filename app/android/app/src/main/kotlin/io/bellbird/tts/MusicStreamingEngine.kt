@@ -637,6 +637,63 @@ internal fun abortPlaybackFailureState(
 }
 
 /**
+ * Tracks whether this player's background prebuffer currently holds the NPU
+ * permit so a foreground `startSegment()` can wait for its own cancelled
+ * prebuffer to finish unwinding native open/init without tripping the
+ * external-caller 1,500 ms `NPU_BUSY` timeout.
+ */
+internal class PrebufferNpuHandoff(
+    private val maxWaitMs: Long = DEFAULT_MAX_WAIT_MS,
+) {
+    private val lock = Object()
+    @Volatile private var holding = false
+
+    val isHolding: Boolean
+        get() = holding
+
+    fun markAcquired() = synchronized(lock) {
+        holding = true
+    }
+
+    fun markReleased() = synchronized(lock) {
+        holding = false
+        lock.notifyAll()
+    }
+
+    fun wakeAll() = synchronized(lock) {
+        lock.notifyAll()
+    }
+
+    /**
+     * Waits until the cancelled background prebuffer releases the NPU permit,
+     * [isStale] becomes `true`, or [maxWaitMs] elapses. Returns `true` if the
+     * permit was released before timeout/stale.
+     */
+    fun awaitRelease(isStale: () -> Boolean): Boolean {
+        if (!holding) return true
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
+        synchronized(lock) {
+            while (holding && !isStale()) {
+                val leftNs = deadline - System.nanoTime()
+                if (leftNs <= 0L) return false
+                val waitMs = minOf(TimeUnit.NANOSECONDS.toMillis(leftNs).coerceAtLeast(1L), 25L)
+                try {
+                    lock.wait(waitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return !holding
+                }
+            }
+            return !holding
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_WAIT_MS = 12_000L
+    }
+}
+
+/**
  * One-shot detector for `BELLBIRD_MUSIC_FLAG_NPU_RELEASED` (`1L`) shared across
  * concurrent poller and read-loop observers so early NPU permit release and
  * `npuReleased` snapshot notifications fire strictly once per stream.

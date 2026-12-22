@@ -58,15 +58,16 @@ internal class PlaybackAdmission(private val waitMs: Long = 1500) {
         if (!enabled) {
             return if (cancelled()) null else block {}
         }
-        if (!enter(cancelled)) {
-            if (!cancelled()) onTimeout()
-            return null
-        }
+        // Pre-allocate before acquiring the permit so an OOM can never strand a held slot.
         val released = AtomicBoolean(false)
         val releaseOnce: () -> Unit = {
             if (released.compareAndSet(false, true)) {
                 leave()
             }
+        }
+        if (!enter(cancelled)) {
+            if (!cancelled()) onTimeout()
+            return null
         }
         try {
             if (cancelled()) return null

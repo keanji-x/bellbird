@@ -323,6 +323,7 @@ class MusicRadioController extends ChangeNotifier {
     final wasActive = _isSessionActive || _continuousRadioActive;
     final gen = ++_opGen;
     _clearBufferState();
+    _npuReleased = false;
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     if (wasActive) {
@@ -403,6 +404,7 @@ class MusicRadioController extends ChangeNotifier {
     _continuousRadioActive = false;
     _clearBufferState();
     _hasInteractedWithNative = true;
+    _npuReleased = false;
     _playingFavoriteId = id;
     _favoriteHasStartedPlaying = false;
     _errorMessage = null;
@@ -414,6 +416,7 @@ class MusicRadioController extends ChangeNotifier {
     final res = await bridge.musicPlayFavorite(id);
     if (_disposed || gen != _opGen) return false;
     if (!res.ok) {
+      _npuReleased = false;
       _playingFavoriteId = null;
       _favoriteHasStartedPlaying = false;
       _state = res.code == 'SUPERSEDED'
@@ -686,8 +689,8 @@ class MusicRadioController extends ChangeNotifier {
         _continuousRadioActive &&
         !_bufferingPaused &&
         _playingFavoriteId == null &&
-        _state != MusicPlaybackState.playing &&
-        _state != MusicPlaybackState.paused) {
+        (_state == MusicPlaybackState.idle ||
+            _prebuffer.waitingForLatePrebuffer)) {
       // R4 P1-2: Recover cleanly when late prebuffer errors while playback is idle/waiting.
       if (!allowAutoPrebuffer) {
         _prebuffer.setAwaitingStartSegmentId(null);
@@ -848,6 +851,7 @@ class MusicRadioController extends ChangeNotifier {
     _errorMessage = event.error;
 
     if (event.state == MusicPlaybackState.error) {
+      _npuReleased = false;
       _continuousRadioActive = false;
       _prebuffer.cancelWait();
     }

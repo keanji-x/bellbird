@@ -287,4 +287,99 @@ class MusicStreamingEngineTest {
         activeSlot.detachAndFree()
         prebufSlot.detachAndFree()
     }
+
+    @Test
+    fun prebufferNpuHandoffWaitsForSlowCancelledPrebufferPastExternalTimeout() {
+        // External caller timeout stays 1500 ms (simulated with 150 ms here), while own
+        // cancelled prebuffer unwinding takes 350 ms (> external timeout) -> foreground MUST
+        // wait via PrebufferNpuHandoff and succeed without NPU_BUSY!
+        val gate = PlaybackAdmission(waitMs = 150)
+        val handoff = PrebufferNpuHandoff(maxWaitMs = 2_000)
+        val prebufAcquired = CountDownLatch(1)
+        val fgWaiting = CountDownLatch(1)
+        val fgSucceeded = AtomicBoolean(false)
+        val fgTimedOut = AtomicBoolean(false)
+        val prebufUnwound = AtomicBoolean(false)
+
+        val prebufThread = Thread({
+            gate.withReleasablePermit(enabled = true, cancelled = { false }) {
+                handoff.markAcquired()
+                try {
+                    prebufAcquired.countDown()
+                    assertTrue(fgWaiting.await(1, TimeUnit.SECONDS))
+                    // Simulate uninterruptible native open/init unwind longer than external timeout.
+                    Thread.sleep(350L)
+                    prebufUnwound.set(true)
+                } finally {
+                    // Release semaphore permit BEFORE marking handoff released.
+                }
+            }
+            handoff.markReleased()
+        }, "BellbirdMusicPrebuf")
+
+        val fgThread = Thread({
+            fgWaiting.countDown()
+            assertTrue("handoff must wait until prebuffer releases", handoff.awaitRelease { false })
+            val res = gate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { fgTimedOut.set(true) },
+            ) {
+                assertTrue(prebufUnwound.get())
+                "fg-started"
+            }
+            fgSucceeded.set(res == "fg-started")
+        }, "BellbirdMusicGen")
+
+        prebufThread.start()
+        assertTrue(prebufAcquired.await(1, TimeUnit.SECONDS))
+        fgThread.start()
+        prebufThread.join(2_000)
+        fgThread.join(2_000)
+
+        assertFalse(prebufThread.isAlive)
+        assertFalse(fgThread.isAlive)
+        assertFalse("must NOT trip NPU_BUSY when waiting for own cancelled prebuffer", fgTimedOut.get())
+        assertTrue(fgSucceeded.get())
+        assertFalse(handoff.isHolding)
+
+        // When no prebuffer holds the NPU, external caller timeout stays intact (fail-fast).
+        assertTrue(gate.enter { false })
+        try {
+            assertTrue(handoff.awaitRelease { false })
+            var externalTimedOut = false
+            gate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { externalTimedOut = true },
+            ) { "never" }
+            assertTrue(externalTimedOut)
+        } finally {
+            gate.leave()
+        }
+    }
+
+    @Test
+    fun prebufferNpuHandoffWakesImmediatelyOnReleaseAndRespectsStale() {
+        val handoff = PrebufferNpuHandoff(maxWaitMs = 5_000)
+        handoff.markAcquired()
+        val stale = AtomicBoolean(false)
+        val started = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        var returned = true
+        val t0 = System.nanoTime()
+        Thread {
+            started.countDown()
+            returned = handoff.awaitRelease { stale.get() }
+            done.countDown()
+        }.start()
+        assertTrue(started.await(1, TimeUnit.SECONDS))
+        Thread.sleep(30L)
+        stale.set(true)
+        handoff.wakeAll()
+        assertTrue(done.await(1, TimeUnit.SECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        assertFalse(returned)
+        assertTrue("stale wakeup should be prompt (took ${elapsedMs}ms)", elapsedMs < 500L)
+    }
 }
