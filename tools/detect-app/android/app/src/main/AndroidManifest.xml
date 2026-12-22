@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- ZERO permissions: no INTERNET, no storage, no location, no phone-state/IMEI. -->
+    <!-- Align 1:1 with Bellbird main app so Android 17 (API 37+) NPU Manager probing matches
+         real `untrusted_app` capabilities; required="false" keeps all devices installable. -->
+    <uses-feature android:name="android.hardware.npu" android:required="false" />
 
     <application
         android:allowBackup="false"
