@@ -6,6 +6,7 @@ import '../platform/voice_models.dart';
 import 'app_localizations.dart';
 import 'app_localizations_en.dart';
 import 'app_localizations_es.dart';
+import 'app_localizations_th.dart';
 import 'app_localizations_zh.dart';
 
 /// User-selectable UI language preference persisted in platform preferences.
@@ -13,7 +14,8 @@ enum AppLanguage {
   system('system'),
   en('en'),
   es('es'),
-  zh('zh');
+  zh('zh'),
+  th('th');
 
   const AppLanguage(this.storageKey);
 
@@ -24,6 +26,7 @@ enum AppLanguage {
         'en' => AppLanguage.en,
         'es' => AppLanguage.es,
         'zh' => AppLanguage.zh,
+        'th' => AppLanguage.th,
         _ => AppLanguage.system,
       };
 }
@@ -41,6 +44,7 @@ class AppLanguageController extends ChangeNotifier {
     AppLanguage.en => const Locale('en'),
     AppLanguage.es => const Locale('es'),
     AppLanguage.zh => const Locale('zh'),
+    AppLanguage.th => const Locale('th'),
     AppLanguage.system => null,
   };
 
@@ -76,7 +80,7 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
   @override
   bool isSupported(Locale locale) {
     final code = locale.languageCode.toLowerCase();
-    return code == 'en' || code == 'es' || code == 'zh';
+    return code == 'en' || code == 'es' || code == 'zh' || code == 'th';
   }
 
   @override
@@ -90,23 +94,26 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
 /// Thin facade over official Flutter `gen-l10n` [AppLocalizations].
 ///
 /// Primary `zh*` system locales resolve to Simplified Chinese, primary `es*`
-/// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, and all other
-/// locales resolve to English by default.
+/// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, primary `th*`
+/// locales resolve to Thai, and all other locales resolve to English by default.
 class AppStrings {
   const AppStrings._({required this.languageCode});
 
   static const AppStrings en = AppStrings._(languageCode: 'en');
   static const AppStrings es = AppStrings._(languageCode: 'es');
   static const AppStrings zh = AppStrings._(languageCode: 'zh');
+  static const AppStrings th = AppStrings._(languageCode: 'th');
 
   static final AppLocalizations _l10nEn = AppLocalizationsEn();
   static final AppLocalizations _l10nEs = AppLocalizationsEs();
   static final AppLocalizations _l10nZh = AppLocalizationsZh();
+  static final AppLocalizations _l10nTh = AppLocalizationsTh();
 
   static const List<Locale> supportedLocales = [
     Locale('en'),
     Locale('es'),
     Locale('zh'),
+    Locale('th'),
   ];
 
   static const LocalizationsDelegate<AppStrings> delegate =
@@ -123,11 +130,13 @@ class AppStrings {
   AppLocalizations get _l10n => switch (languageCode) {
     'zh' => _l10nZh,
     'es' => _l10nEs,
+    'th' => _l10nTh,
     _ => _l10nEn,
   };
 
   bool get isZh => languageCode == 'zh';
   bool get isEs => languageCode == 'es';
+  bool get isTh => languageCode == 'th';
 
   static bool isChineseLocale(Locale? locale) =>
       locale != null && locale.languageCode.toLowerCase() == 'zh';
@@ -135,14 +144,18 @@ class AppStrings {
   static bool isSpanishLocale(Locale? locale) =>
       locale != null && locale.languageCode.toLowerCase() == 'es';
 
+  static bool isThaiLocale(Locale? locale) =>
+      locale != null && locale.languageCode.toLowerCase() == 'th';
+
   static AppStrings forLocale(Locale? locale) {
     if (isChineseLocale(locale)) return zh;
     if (isSpanishLocale(locale)) return es;
+    if (isThaiLocale(locale)) return th;
     return en;
   }
 
   /// Resolve system locale list: primary `zh*` -> Simplified Chinese;
-  /// primary `es*` -> Spanish; everything else -> English.
+  /// primary `es*` -> Spanish; primary `th*` -> Thai; everything else -> English.
   static Locale resolveLocale(
     List<Locale>? locales,
     Iterable<Locale> supported,
@@ -152,6 +165,7 @@ class AppStrings {
         : null;
     if (isChineseLocale(primary)) return const Locale('zh');
     if (isSpanishLocale(primary)) return const Locale('es');
+    if (isThaiLocale(primary)) return const Locale('th');
     return const Locale('en');
   }
 
@@ -161,6 +175,7 @@ class AppStrings {
   }) => switch (preference) {
     AppLanguage.zh => zh,
     AppLanguage.es => es,
+    AppLanguage.th => th,
     AppLanguage.en => en,
     AppLanguage.system => forLocale(systemLocale),
   };
@@ -170,6 +185,7 @@ class AppStrings {
     final pref = controller?.preference ?? AppLanguage.system;
     if (pref == AppLanguage.zh) return zh;
     if (pref == AppLanguage.es) return es;
+    if (pref == AppLanguage.th) return th;
     if (pref == AppLanguage.en) return en;
 
     final localized = Localizations.of<AppStrings>(context, AppStrings);
@@ -178,6 +194,7 @@ class AppStrings {
     final locale = Localizations.maybeLocaleOf(context);
     if (isChineseLocale(locale)) return zh;
     if (isSpanishLocale(locale)) return es;
+    if (isThaiLocale(locale)) return th;
 
     final platformLocale = View.maybeOf(context)?.platformDispatcher.locale;
     return forLocale(platformLocale);
@@ -199,12 +216,20 @@ class AppStrings {
   }
 
   String copyRoleName(String original) {
-    final limit = switch (languageCode) {
-      'zh' => 20,
-      'es' => 18,
-      _ => 19,
-    };
-    return _l10n.copyRoleName(String.fromCharCodes(original.runes.take(limit)));
+    final suffixRunes = _l10n.copyRoleName('').runes.length;
+    final maxOriginalRunes = (RoleLimits.maxNameChars - suffixRunes).clamp(
+      1,
+      RoleLimits.maxNameChars,
+    );
+    final buf = StringBuffer();
+    var usedRunes = 0;
+    for (final grapheme in original.characters) {
+      final graphemeRunes = grapheme.runes.length;
+      if (usedRunes + graphemeRunes > maxOriginalRunes) break;
+      buf.write(grapheme);
+      usedRunes += graphemeRunes;
+    }
+    return _l10n.copyRoleName(buf.toString());
   }
 
   String localizeEngineError(String? raw) {

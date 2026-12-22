@@ -224,10 +224,19 @@ class _PassageRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final preview = passage.lines.length >= 2
-        ? (RegExp(r'[，。！？,.!?]$').hasMatch(passage.lines[0])
+        ? (RegExp(r'[，。！？,.!?]$').hasMatch(passage.lines[0]) ||
+                  passage.isThai ||
+                  passage.isEnglish ||
+                  passage.isSpanish
               ? '${passage.lines[0]} ${passage.lines[1]}'
               : '${passage.lines[0]}，${passage.lines[1]}')
         : passage.lines.first;
+    final langTag = switch (passage.languageCode) {
+      'en' => 'EN',
+      'es' => 'ES',
+      'th' => 'ไทย',
+      _ => '中文',
+    };
     return Semantics(
       selected: isSelected,
       button: true,
@@ -267,17 +276,49 @@ class _PassageRow extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(
-                              passage.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: isSelected ? accent : sheetInk,
-                                fontSize: 14.5,
-                                fontWeight: isSelected
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                              ),
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    passage.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: isSelected ? accent : sheetInk,
+                                      fontSize: 14.5,
+                                      fontWeight: isSelected
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  key: ValueKey('passage_lang_${passage.id}'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: (isSelected ? accent : sheetMuted)
+                                          .withValues(alpha: 0.35),
+                                      width: 0.8,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    langTag,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      color: isSelected ? accent : sheetMuted,
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w500,
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                             const SizedBox(height: 2),
                             Text(

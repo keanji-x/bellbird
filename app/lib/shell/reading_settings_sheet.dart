@@ -129,12 +129,20 @@ Future<ReadingSettingsAction?> showReadingSettings({
               ),
               hairlineDivider(),
               if (onSelectLanguage != null) ...[
-                const SizedBox(height: 14),
-                _LanguageSwitcherBar(
-                  selected: activeLang,
-                  accent: accent,
-                  onSelect: onSelectLanguage,
+                _SettingsRow(
+                  key: const Key('language_switcher'),
+                  symbol: PlayerSymbol.globe,
+                  title: s.languageSectionTitle,
+                  subtitle: _languageDisplayLabel(activeLang, s),
+                  onTap: () => _showLanguagePickerSheet(
+                    context: sheetCtx,
+                    palette: palette,
+                    selected: activeLang,
+                    languageController: languageController,
+                    onSelect: onSelectLanguage,
+                  ),
                 ),
+                hairlineDivider(),
               ],
               const SizedBox(height: 18),
               Center(
@@ -288,180 +296,134 @@ Future<bool?> showReadingGuide({
   );
 }
 
-class _LanguageSwitcherBar extends StatelessWidget {
-  const _LanguageSwitcherBar({
-    required this.selected,
+String _languageDisplayLabel(AppLanguage lang, AppStrings s) =>
+    switch (lang) {
+      AppLanguage.system => s.languageSystemLabel,
+      AppLanguage.en => 'English',
+      AppLanguage.es => 'Español',
+      AppLanguage.zh => '简体中文',
+      AppLanguage.th => 'ไทย',
+    };
+
+Future<void> _showLanguagePickerSheet({
+  required BuildContext context,
+  required MorandiPalette palette,
+  required AppLanguage selected,
+  required ValueChanged<AppLanguage> onSelect,
+  AppLanguageController? languageController,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (ctx) {
+      Widget buildPicker(BuildContext pickerCtx) {
+        final s = AppStrings.of(pickerCtx);
+        final active =
+            AppLanguageScope.maybeOf(pickerCtx)?.preference ??
+            languageController?.preference ??
+            selected;
+        final accent = palette.accent;
+        final hairline = sheetInk.withValues(alpha: 0.09);
+        final options = [
+          (AppLanguage.system, s.languageSystemLabel, 'language_option_system'),
+          (AppLanguage.en, 'English', 'language_option_en'),
+          (AppLanguage.es, 'Español', 'language_option_es'),
+          (AppLanguage.zh, '简体中文', 'language_option_zh'),
+          (AppLanguage.th, 'ไทย', 'language_option_th'),
+        ];
+
+        return SheetContainer(
+          tint: palette.surfaceFlat,
+          title: s.languageSectionTitle,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Divider(height: 1, thickness: 0.8, color: hairline),
+              for (final (lang, label, keyName) in options) ...[
+                _LanguageOptionRow(
+                  key: Key(keyName),
+                  label: label,
+                  isSelected: active == lang,
+                  accent: accent,
+                  onTap: () {
+                    if (active != lang) {
+                      HapticFeedback.selectionClick();
+                    }
+                    onSelect(lang);
+                    Navigator.pop(pickerCtx);
+                  },
+                ),
+                Divider(height: 1, thickness: 0.8, color: hairline),
+              ],
+            ],
+          ),
+        );
+      }
+
+      if (languageController == null) return buildPicker(ctx);
+      return AppLanguageScope(
+        controller: languageController,
+        child: Builder(builder: buildPicker),
+      );
+    },
+  );
+}
+
+class _LanguageOptionRow extends StatelessWidget {
+  const _LanguageOptionRow({
+    super.key,
+    required this.label,
+    required this.isSelected,
     required this.accent,
-    required this.onSelect,
+    required this.onTap,
   });
 
-  final AppLanguage selected;
+  final String label;
+  final bool isSelected;
   final Color accent;
-  final ValueChanged<AppLanguage> onSelect;
+  final VoidCallback onTap;
 
-  Widget _buildOption(
-    AppLanguage lang,
-    String label,
-    String keyName, {
-    required bool compact,
-  }) {
-    final isSelected = selected == lang;
-    return Expanded(
-      child: Semantics(
-        selected: isSelected,
-        button: true,
-        child: Material(
-          color: isSelected
-              ? accent.withValues(alpha: 0.18)
-              : Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: isSelected
-                ? BorderSide(
-                    color: accent.withValues(alpha: 0.30),
-                    width: 0.8,
-                  )
-                : BorderSide.none,
-          ),
-          child: InkWell(
-            key: Key(keyName),
-            borderRadius: BorderRadius.circular(10),
-            onTap: () {
-              if (!isSelected) {
-                HapticFeedback.selectionClick();
-              }
-              onSelect(lang);
-            },
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: compact ? 4 : 6,
-                  vertical: 6,
-                ),
-                child: Center(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      selected: isSelected,
+      button: true,
+      child: Material(
+        color: isSelected ? accent.withValues(alpha: 0.06) : Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
+              child: Row(
+                children: [
+                  Expanded(
                     child: Text(
                       label,
                       maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: isSelected ? accent : sheetMuted,
-                        fontSize: compact ? 12.5 : 13,
+                        color: isSelected ? accent : sheetInk,
+                        fontSize: 15,
                         fontWeight: isSelected
                             ? FontWeight.w600
                             : FontWeight.w400,
                       ),
                     ),
                   ),
-                ),
+                  if (isSelected) ...[
+                    const SizedBox(width: 8),
+                    Icon(Icons.check_rounded, size: 18, color: accent),
+                  ],
+                ],
               ),
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final options = [
-      (AppLanguage.system, s.languageSystemLabel, 'language_option_system'),
-      (AppLanguage.en, 'English', 'language_option_en'),
-      (AppLanguage.es, 'Español', 'language_option_es'),
-      (AppLanguage.zh, '简体中文', 'language_option_zh'),
-    ];
-    final scaledFont = MediaQuery.textScalerOf(context).scale(12.5);
-    return Semantics(
-      label: s.languageSectionTitle,
-      container: true,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          // Use a crisp 1x4 bar when all four native labels fit comfortably,
-          // and switch to a balanced 2x2 tactile grid on narrow/large-text viewports.
-          final minSingleRowWidth = 44.0 + 4 * (scaledFont * 4.4 + 10.0);
-          final useTwoRows = constraints.maxWidth < minSingleRowWidth;
-          return Container(
-            key: const Key('language_switcher'),
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: Colors.transparent,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: sheetInk.withValues(alpha: 0.11),
-                width: 0.8,
-              ),
-            ),
-            child: Row(
-              children: [
-                Tooltip(
-                  message: s.languageSectionTitle,
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 8, right: 7),
-                    child: PlayerIcon(
-                      PlayerSymbol.globe,
-                      size: 16,
-                      color: sheetMuted.withValues(alpha: 0.88),
-                    ),
-                  ),
-                ),
-                Container(
-                  width: 0.8,
-                  height: useTwoRows ? 64 : 20,
-                  margin: const EdgeInsets.only(right: 4),
-                  color: sheetInk.withValues(alpha: 0.11),
-                ),
-                if (!useTwoRows)
-                  for (final (lang, label, keyName) in options)
-                    _buildOption(lang, label, keyName, compact: true)
-                else
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            _buildOption(
-                              options[0].$1,
-                              options[0].$2,
-                              options[0].$3,
-                              compact: false,
-                            ),
-                            const SizedBox(width: 4),
-                            _buildOption(
-                              options[1].$1,
-                              options[1].$2,
-                              options[1].$3,
-                              compact: false,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Row(
-                          children: [
-                            _buildOption(
-                              options[2].$1,
-                              options[2].$2,
-                              options[2].$3,
-                              compact: false,
-                            ),
-                            const SizedBox(width: 4),
-                            _buildOption(
-                              options[3].$1,
-                              options[3].$2,
-                              options[3].$3,
-                              compact: false,
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          );
-        },
       ),
     );
   }

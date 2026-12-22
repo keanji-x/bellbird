@@ -1,3 +1,5 @@
+import 'package:flutter/widgets.dart' show StringCharacters;
+
 import '../design/morandi_palettes.dart';
 
 /// Shared role-editor input and storage bounds mirrored in `VoicePreferences` and Rust `style.rs`.
@@ -323,6 +325,34 @@ class VoiceItem {
   }
 }
 
+/// Approximate display width of a single grapheme cluster for balanced lyric
+/// line wrapping: CJK/fullwidth characters count as 2, others (including Thai
+/// consonants with stacked combining vowels/tone marks) count as 1.
+int _graphemeVisualWidth(String cluster) {
+  if (cluster.isEmpty) return 0;
+  final cp = cluster.runes.first;
+  if ((cp >= 0x1100 && cp <= 0x115F) ||
+      (cp >= 0x2E80 && cp <= 0xA4CF) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFE10 && cp <= 0xFE6F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) ||
+      (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+      (cp >= 0x20000 && cp <= 0x2FFFD) ||
+      (cp >= 0x30000 && cp <= 0x3FFFD)) {
+    return 2;
+  }
+  return 1;
+}
+
+int _visualWidth(String text) {
+  var width = 0;
+  for (final cluster in text.characters) {
+    width += _graphemeVisualWidth(cluster);
+  }
+  return width;
+}
+
 /// Curated literary sample passage (or user-authored custom audition text).
 class SamplePassage {
   const SamplePassage({
@@ -347,6 +377,7 @@ class SamplePassage {
 
   bool get isEnglish => languageCode == 'en';
   bool get isSpanish => languageCode == 'es';
+  bool get isThai => languageCode == 'th';
 
   String separatorAfter(int index) {
     final seps = lineSeparators;
@@ -403,47 +434,152 @@ class SamplePassage {
       expanded.add(text);
     }
 
+    const maxVisualWidth = 20;
     final clausePattern = RegExp(r'[^，。！？；,.!?;]+[，。！？；,.!?;]*|[，。！？；,.!?;]+');
+    final wordPattern = RegExp(r'\S+');
+
+    void wrapUnspacedRun(
+      String run, {
+      required String initialSep,
+      required bool isFirstInRawLine,
+      required void Function(String sep) onFirstLineEmitted,
+    }) {
+      var buf = StringBuffer();
+      var bufWidth = 0;
+      var firstPiece = true;
+      final clusters = run.characters.toList();
+      for (var i = 0; i < clusters.length; i++) {
+        final cluster = clusters[i];
+        final w = _graphemeVisualWidth(cluster);
+        final isThaiRepeat = cluster == 'ๆ';
+        if (buf.isNotEmpty && !isThaiRepeat && bufWidth + w > maxVisualWidth) {
+          appendLine(buf.toString(), sepBefore: firstPiece ? initialSep : '');
+          if (firstPiece && isFirstInRawLine) onFirstLineEmitted(initialSep);
+          firstPiece = false;
+          buf = StringBuffer(cluster);
+          bufWidth = w;
+        } else {
+          buf.write(cluster);
+          bufWidth += w;
+        }
+      }
+      if (buf.isNotEmpty) {
+        appendLine(buf.toString(), sepBefore: firstPiece ? initialSep : '');
+        if (firstPiece && isFirstInRawLine) onFirstLineEmitted(initialSep);
+      }
+    }
+
     for (var lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
       final line = rawLines[lineIdx];
       final lineSep = lineIdx == 0 ? '\n' : rawLineSeps[lineIdx - 1];
-      if (line.length <= 18) {
+      if (_visualWidth(line) <= maxVisualWidth) {
         appendLine(line, sepBefore: lineSep);
         continue;
       }
 
-      // Wrap gently at Chinese/English punctuation for clean vertical reading cadence
-      // while preserving the original gap ('' or ' ') between wrapped display lines.
+      // Wrap gently at Chinese/English punctuation first, then whitespace
+      // boundaries (for Thai/Latin clauses without commas), and finally
+      // grapheme clusters so stacked combining marks are never split.
       final matches = clausePattern.allMatches(line).toList();
       var buf = StringBuffer();
+      var bufWidth = 0;
       var pendingWrapSep = '';
       var firstInRawLine = true;
+
+      void flushBuffer() {
+        final text = buf.toString();
+        if (text.isEmpty) return;
+        appendLine(text, sepBefore: firstInRawLine ? lineSep : pendingWrapSep);
+        firstInRawLine = false;
+        buf = StringBuffer();
+        bufWidth = 0;
+      }
+
+      void packClause(String clause, String gapBeforeClause) {
+        final clauseWidth = _visualWidth(clause);
+        final gapWidth = _visualWidth(gapBeforeClause);
+        if (buf.isEmpty && clauseWidth <= maxVisualWidth) {
+          pendingWrapSep = gapBeforeClause;
+          buf.write(clause);
+          bufWidth = clauseWidth;
+          return;
+        }
+        if (buf.isNotEmpty && bufWidth + gapWidth + clauseWidth <= maxVisualWidth) {
+          buf.write(gapBeforeClause);
+          buf.write(clause);
+          bufWidth += gapWidth + clauseWidth;
+          return;
+        }
+
+        // Flush existing buffer if this clause starts a new wrapped segment.
+        if (buf.isNotEmpty && clauseWidth <= maxVisualWidth) {
+          flushBuffer();
+          pendingWrapSep = gapBeforeClause;
+          buf.write(clause);
+          bufWidth = clauseWidth;
+          return;
+        }
+
+        // Clause itself exceeds maxVisualWidth: wrap on whitespace boundaries,
+        // falling back to grapheme-safe breaks for long unspaced runs (e.g. Thai).
+        var cursor = 0;
+        var nextSep = gapBeforeClause;
+        for (final wm in wordPattern.allMatches(clause)) {
+          final rawGap = wm.start > cursor
+              ? clause.substring(cursor, wm.start)
+              : (cursor == 0 ? nextSep : '');
+          final word = wm.group(0)!;
+          final wGap = _visualWidth(rawGap);
+          final wWord = _visualWidth(word);
+          cursor = wm.end;
+
+          if (wWord > maxVisualWidth) {
+            flushBuffer();
+            wrapUnspacedRun(
+              word,
+              initialSep: firstInRawLine ? lineSep : rawGap,
+              isFirstInRawLine: firstInRawLine,
+              onFirstLineEmitted: (_) => firstInRawLine = false,
+            );
+            firstInRawLine = false;
+            pendingWrapSep = '';
+            nextSep = '';
+            continue;
+          }
+
+          if (buf.isNotEmpty && bufWidth + wGap + wWord > maxVisualWidth) {
+            flushBuffer();
+            pendingWrapSep = rawGap;
+            buf.write(word);
+            bufWidth = wWord;
+          } else {
+            if (buf.isNotEmpty) {
+              buf.write(rawGap);
+              bufWidth += wGap;
+            } else {
+              pendingWrapSep = rawGap;
+            }
+            buf.write(word);
+            bufWidth += wWord;
+          }
+          nextSep = '';
+        }
+      }
+
+      var prevEnd = 0;
       for (final m in matches) {
         final rawSlice = m.group(0)!;
         final leadWsLen = rawSlice.length - rawSlice.trimLeft().length;
+        final trimmedRightLen = rawSlice.trimRight().length;
+        final exactGap = prevEnd == 0
+            ? ''
+            : line.substring(prevEnd, m.start + leadWsLen);
         final p = rawSlice.trim();
+        prevEnd = m.start + trimmedRightLen;
         if (p.isEmpty) continue;
-        final gapBefore = leadWsLen > 0 ? ' ' : '';
-
-        if (buf.isNotEmpty && buf.length + gapBefore.length + p.length > 18) {
-          appendLine(
-            buf.toString(),
-            sepBefore: firstInRawLine ? lineSep : pendingWrapSep,
-          );
-          firstInRawLine = false;
-          pendingWrapSep = gapBefore;
-          buf = StringBuffer(p);
-        } else {
-          if (buf.isNotEmpty && gapBefore.isNotEmpty) {
-            buf.write(gapBefore);
-          }
-          buf.write(p);
-        }
+        packClause(p, exactGap);
       }
-      final tail = buf.toString();
-      if (tail.isNotEmpty) {
-        appendLine(tail, sepBefore: firstInRawLine ? lineSep : pendingWrapSep);
-      }
+      flushBuffer();
     }
 
     if (expanded.isEmpty) {
@@ -562,6 +698,34 @@ class SamplePassage {
         'con la tetera ya cantando al fuego.',
       ],
     ),
+    SamplePassage(
+      id: 'harbor_dawn_th',
+      title: 'รุ่งอรุณที่ท่าเรือ',
+      languageCode: 'th',
+      lines: [
+        'เหนือท่าเรืออันเงียบสงบยามรุ่งอรุณ',
+        'แสงแรกของวันแตะต้องใบเรือสีขาว',
+        'สายลมเค็มเย็นพัดโชยมาจากสะพานปลา',
+        'พัดพาเสียงระฆังแว่วมาแต่ไกล',
+        'บนดาดฟ้าไม้ แผนที่เก่ากางรออยู่',
+        'เฝ้ารอให้น้ำทะเลเปลี่ยนทิศอย่างสงบ',
+        'และเริ่มต้นบทใหม่กลางผืนน้ำกว้าง',
+      ],
+    ),
+    SamplePassage(
+      id: 'autumn_express_th',
+      title: 'ขบวนรถไฟสายหมอก',
+      languageCode: 'th',
+      lines: [
+        'นอกหน้าต่าง ใบไม้สีทองปลิวผ่านช้า ๆ',
+        'เมื่อรถไฟยามเย็นโค้งเลียบสันเขา',
+        'หยดฝนขีดเส้นสีเงินบางเบาบนกระจก',
+        'แสงโคมอุ่น ๆ ส่องทั่วทางเดินในตู้รถ',
+        'ไกลออกไปเหนือขุนเขาที่มืดครึ้ม',
+        'สถานีเล็ก ๆ แห่งหนึ่งรออยู่กลางสายหมอก',
+        'พร้อมกาน้ำร้อนที่กำลังส่งเสียงเบา ๆ',
+      ],
+    ),
   ];
 
   static SamplePassage get englishDefault =>
@@ -570,6 +734,9 @@ class SamplePassage {
   static SamplePassage get spanishDefault =>
       curatedPassages.firstWhere((p) => p.isSpanish);
 
+  static SamplePassage get thaiDefault =>
+      curatedPassages.firstWhere((p) => p.isThai);
+
   static SamplePassage defaultForLanguage({
     String? languageCode,
     String? voiceLanguageTag,
@@ -577,9 +744,11 @@ class SamplePassage {
     final tag = voiceLanguageTag?.toLowerCase();
     if (tag != null && tag.startsWith('en')) return englishDefault;
     if (tag != null && tag.startsWith('es')) return spanishDefault;
+    if (tag != null && tag.startsWith('th')) return thaiDefault;
     return switch (languageCode) {
       'es' => spanishDefault,
       'en' => englishDefault,
+      'th' => thaiDefault,
       _ => curatedPassages.first,
     };
   }
