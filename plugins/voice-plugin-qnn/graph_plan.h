@@ -162,6 +162,35 @@ inline bool subgraph_uses_htp_shared(
     return true;
 }
 
+// Parse optional `VOICE_QNN_RPC_LATENCY` (microseconds) for FastRPC control latency tuning.
+// - Unset or empty -> `default_us` (100 us).
+// - Falsy boolean ("0", "off", "false", "no") -> 0 (disabled).
+// - Strict unsigned decimal in [0..10000] -> parsed value.
+// - Invalid / negative / overflow / > 10000 -> `default_us` (fail-safe).
+inline uint32_t parse_rpc_control_latency_us(
+    const char* raw,
+    uint32_t    default_us = 100u
+) noexcept {
+    if (raw == nullptr || raw[0] == '\0') {
+        return default_us;
+    }
+    bool parsed_bool = false;
+    if (parse_env_bool_flag(raw, &parsed_bool) && !parsed_bool) {
+        return 0u;
+    }
+    uint64_t val = 0u;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return default_us;
+        }
+        val = val * 10u + static_cast<uint64_t>(*p - '0');
+        if (val > 10000u) {
+            return default_us;
+        }
+    }
+    return static_cast<uint32_t>(val);
+}
+
 // Open an independent non-weight-shared session (e.g. `dspark_draft.append.ctx.onnx`).
 // When `allow_htp_shared` is true, tries `use_htp_shared=true`, then falls back to `false`
 // without touching any other session. When false, skips the shared attempt and opens straight

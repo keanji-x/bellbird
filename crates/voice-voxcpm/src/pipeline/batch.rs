@@ -12,6 +12,9 @@ use voice_hal::{ClusterRole, ClusterThreadPool};
 use super::anchor::VoiceAnchorMode;
 use super::custom_voices::{resolve_custom_voice_prompt, CustomVoiceResolveCtx};
 use super::resident::{ensure_prompt_embeds_cached, EmbedCacheCtx};
+use super::stream_driver::{
+    htp_vocoder_threads_override, parse_bool_env, select_htp_vocoder_cores, select_stream_perf_hint,
+};
 use super::super::{
     scheduler, BatchGenRequest, BatchPatchEvent, BatchThermalOpts, VoxCpmGenerateConfig,
     VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
@@ -19,7 +22,6 @@ use super::super::{
 use super::super::audio_vae::AudioVaeStage;
 use crate::profile::Stage;
 use super::{snapshot_voice_prompt, BuiltinAnchorCtx, VoxCpm15Pipeline};
-use voice_runtime::accel::PerfHint;
 use voice_runtime::decoder::DecoderSession;
 use voice_runtime::diagnostics;
 use voice_runtime::stream::WorkerPermit;
@@ -174,18 +176,25 @@ impl VoxCpm15Pipeline {
                 let _ = ar_pool.pin_caller_slot();
 
                 let perf_mask = profile.cooperative_mask(true);
-                let voc_cores = if perf_mask.len() > ar_pool.core_ids().len() {
-                    vec![perf_mask[ar_pool.core_ids().len()]]
-                } else {
-                    perf_mask.into_iter().take(1).collect()
-                };
+                let voc_cores = select_htp_vocoder_cores(
+                    &perf_mask,
+                    ar_pool.core_ids(),
+                    level(),
+                    htp_vocoder_threads_override(),
+                );
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
-                let lock_perf_hint = if level() < ThermalLevel::Moderate {
-                    htp_perf_hint
-                } else {
-                    PerfHint::from_thermal(level())
-                };
+                let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
+                let headroom_hot =
+                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+                let lock_perf_hint = select_stream_perf_hint(
+                    true,
+                    htp_perf_hint,
+                    speech_rate,
+                    level(),
+                    headroom_hot,
+                    rate_adapt,
+                );
                 let mut active_prompt_snap = initial_prompt;
                 if active_prompt_snap.is_none() && !is_custom_voice {
                     active_prompt_snap = shared.get_prompt_snapshot(&prompt_key);
@@ -281,11 +290,16 @@ impl VoxCpm15Pipeline {
                     None => None,
                 };
 
-                let perf_hint = if level() < ThermalLevel::Moderate {
-                    htp_perf_hint
-                } else {
-                    PerfHint::from_thermal(level())
-                };
+                let cur_hot =
+                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+                let perf_hint = select_stream_perf_hint(
+                    true,
+                    htp_perf_hint,
+                    speech_rate,
+                    level(),
+                    cur_hot,
+                    rate_adapt,
+                );
                 let cfg = VoxCpmGenerateConfig {
                     retry_badcase: false,
                     seed: 42,

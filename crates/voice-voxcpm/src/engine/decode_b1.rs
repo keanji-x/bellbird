@@ -94,8 +94,19 @@ impl<'a> VoxCpm15Engine<'a> {
 
         let active_prompt = self.resolve_active_prompt(cfg);
 
-        // Arena sized for up to PREFILL_CHUNK=32 (H=2048) or LocDiT m=22 KleidiAI LHS packing
-        let arena = StaticArena::new(8 * 1024 * 1024);
+        // Arena sized for up to PREFILL_CHUNK=32 (H=2048) or LocDiT m=22 KleidiAI LHS packing.
+        // In Full-NPU mode only lightweight CPU projections (`fusion_concat_proj`, `stop_head`)
+        // run on CPU, so 4 MiB cuts per-sentence page-fault overhead in half with ample headroom.
+        let full_npu = self.base_lm.is_none()
+            && self.residual_lm.is_none()
+            && self.feat_decoder.is_none()
+            && self.feat_encoder.is_none();
+        let arena_bytes = if full_npu {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let arena = StaticArena::new(arena_bytes);
         let mut scratch = crate::backbone::MiniCpmScratch::default();
         let mut dit_bufs = if self.feat_decoder.is_some() {
             Some(LocDiTBuffers::new(dit_h, p, d, self.dims.is_v2))

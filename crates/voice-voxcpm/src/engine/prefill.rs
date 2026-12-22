@@ -107,6 +107,7 @@ impl<'a> VoxCpm15Engine<'a> {
         };
         let prefix_cond = vec![0.0f32; pd];
         let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
+        let prefill_hint = cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint);
         let prefix_hit = !observation::checking() && ext_lm
             .as_deref()
             .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
@@ -142,7 +143,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 seq_len,
                 &rope_cos_buf,
                 &rope_sin_buf,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut prefill_out,
                 cancel,
             )?;
@@ -164,7 +165,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 &res_in,
                 prefix_len,
                 seq_len,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut res_out,
                 cancel,
             )?;
@@ -211,7 +212,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 let mut enc_ctx = EncodePatchesCtx {
                     pool,
                     arena,
-                    perf_hint: cfg.perf_hint,
+                    perf_hint: prefill_hint,
                     enc_seq: &mut *ctx.enc_seq,
                     enc_cls: &mut [],
                     scratch: &mut *ctx.scratch,
@@ -261,7 +262,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 prefill_len,
                 &rope_cos_buf,
                 &rope_sin_buf,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut prefill_out,
                 cancel,
             )?;
@@ -320,7 +321,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 &hidden,
                 0,
                 prefill_len,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut prefill_out,
                 cancel,
             )?;
@@ -386,6 +387,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
+        let prefill_hint = cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint);
 
         let (prompt_tokens, target_text_len) = if let Some(pr) = active_prompt {
             let mut combined = String::with_capacity(pr.prompt_text.len() + sentence.len());
@@ -464,7 +466,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     let mut enc_ctx = EncodePatchesCtx {
                         pool,
                         arena,
-                        perf_hint: cfg.perf_hint,
+                        perf_hint: prefill_hint,
                         enc_seq: &mut *ctx.enc_seq,
                         enc_cls: &mut [],
                         scratch: &mut *ctx.scratch,
@@ -497,7 +499,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 prefill_len,
                 &rope_cos_buf,
                 &rope_sin_buf,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut prefill_out,
                 cancel,
             )?;
@@ -562,7 +564,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 &hidden,
                 0,
                 prefill_len,
-                cfg.perf_hint,
+                prefill_hint,
                 &mut prefill_out,
                 cancel,
             )?;

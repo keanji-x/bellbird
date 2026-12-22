@@ -56,6 +56,9 @@ pub struct VoxCpmGenerateConfig {
     pub seed: u64,
     /// Performance hint forwarded to heterogeneous LocDiT accelerators (e.g. QNN HTP).
     pub perf_hint: PerfHint,
+    /// Optional one-shot performance hint override used strictly during prefill (e.g. cold
+    /// `Sustained` pulse to cut TTFA while decode stays at `perf_hint`).
+    pub prefill_perf_hint: Option<PerfHint>,
     /// Optional acoustic prompt for zero-shot voice locking across sentences/utterances.
     pub prompt: Option<VoxCpmVoicePrompt>,
     /// On VoxCPM2, use native reference-only isolation `[103, ref_audio, 104, target_text, 101]`
@@ -87,6 +90,7 @@ impl Default for VoxCpmGenerateConfig {
             retry_badcase_ratio_threshold: 8.5,
             seed: 42,
             perf_hint: PerfHint::Sustained,
+            prefill_perf_hint: None,
             prompt: None,
             use_ref_audio_prefix_cache: true,
             style_control: None,

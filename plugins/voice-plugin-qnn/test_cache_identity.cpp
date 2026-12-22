@@ -2306,6 +2306,18 @@ int main() {
                 /*allow_htp_shared=*/false);
             assert(ok && !dangling && !grp.htp_shared_enabled && grp.m1 != nullptr);
             assert(seen_shared.size() == 1u && !seen_shared[0]);
+
+            // `parse_rpc_control_latency_us` parsing & fail-safe bounds.
+            assert(voice_qnn::parse_rpc_control_latency_us(nullptr) == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("0") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("off") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("FALSE") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("50") == 50u);
+            assert(voice_qnn::parse_rpc_control_latency_us("10000") == 10000u);
+            assert(voice_qnn::parse_rpc_control_latency_us("10001") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("-1") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("abc") == 100u);
         }
     }
 

@@ -1409,3 +1409,141 @@ fn park_guard_fails_fast_when_extra_worker_arc_clone_is_live() {
     assert!(slot.read().unwrap().is_none());
     assert_eq!(residency.load(Ordering::Acquire), ResidencyState::Parked as u8);
 }
+
+#[test]
+fn select_htp_vocoder_cores_adapts_across_soc_topologies_and_thermal() {
+    use super::stream_driver::select_htp_vocoder_cores;
+    use voice_contract::ThermalLevel;
+
+    // Xiaomi 18 (SM8950): 6 Perf cores [0..6], Full-NPU AR uses [0] -> 2 idle Perf cores.
+    assert_eq!(
+        select_htp_vocoder_cores(&[0, 1, 2, 3, 4, 5], &[0], ThermalLevel::None, None),
+        vec![1, 2]
+    );
+    // Thermal Severe/Critical caps HTP AudioVAE to 1 Perf core.
+    assert_eq!(
+        select_htp_vocoder_cores(&[0, 1, 2, 3, 4, 5], &[0], ThermalLevel::Severe, None),
+        vec![1]
+    );
+    // Explicit override caps to 1 core even while cool.
+    assert_eq!(
+        select_htp_vocoder_cores(&[0, 1, 2, 3, 4, 5], &[0], ThermalLevel::None, Some(1)),
+        vec![1]
+    );
+    // SM8650 Hybrid: 5 Perf cores [0..5], AR uses [0..4] -> 1 idle Perf core [4].
+    assert_eq!(
+        select_htp_vocoder_cores(&[0, 1, 2, 3, 4], &[0, 1, 2, 3], ThermalLevel::None, None),
+        vec![4]
+    );
+    // Mid-range / MediaTek / Kirin small cluster: 2 Perf cores, AR uses [2] -> [3].
+    assert_eq!(
+        select_htp_vocoder_cores(&[2, 3], &[2], ThermalLevel::None, None),
+        vec![3]
+    );
+    // All Perf cores occupied -> falls back cleanly to 1 Perf core (never steals Prime).
+    assert_eq!(
+        select_htp_vocoder_cores(&[2, 3], &[2, 3], ThermalLevel::None, None),
+        vec![2]
+    );
+    // Empty mask stays empty cleanly.
+    assert!(select_htp_vocoder_cores(&[], &[], ThermalLevel::None, None).is_empty());
+}
+
+#[test]
+fn select_stream_and_prefill_perf_hints_honor_rate_thermal_and_toggles() {
+    use super::stream_driver::{select_prefill_perf_hint, select_stream_perf_hint};
+    use voice_contract::ThermalLevel;
+    use voice_runtime::accel::PerfHint;
+
+    // 1.0x / 1.15x stay Balanced when cool; 1.5x elevates to Sustained when cool & enabled.
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.0, ThermalLevel::None, false, true),
+        PerfHint::Balanced
+    );
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.15, ThermalLevel::None, false, true),
+        PerfHint::Balanced
+    );
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::Light, false, true),
+        PerfHint::Sustained
+    );
+    // Kill-switch disables rate adaptation.
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::None, false, false),
+        PerfHint::Balanced
+    );
+    // Warm thermal or hot ADPF headroom always drops to PerfHint::from_thermal.
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::Moderate, false, true),
+        PerfHint::from_thermal(ThermalLevel::Moderate)
+    );
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Sustained, 1.5, ThermalLevel::Light, true, true),
+        PerfHint::from_thermal(ThermalLevel::Light)
+    );
+    assert_eq!(
+        select_stream_perf_hint(false, PerfHint::Sustained, 1.5, ThermalLevel::None, false, true),
+        PerfHint::from_thermal(ThermalLevel::None)
+    );
+
+    // Prefill pulse activates strictly for cool, HTP-offloaded, Balanced decode when enabled.
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, ThermalLevel::None, false, true),
+        Some(PerfHint::Sustained)
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, ThermalLevel::Light, false, true),
+        None
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, ThermalLevel::None, true, true),
+        None
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Sustained, ThermalLevel::None, false, true),
+        None
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Eco, ThermalLevel::None, false, true),
+        None
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, ThermalLevel::None, false, false),
+        None
+    );
+    assert_eq!(
+        select_prefill_perf_hint(false, PerfHint::Balanced, ThermalLevel::None, false, true),
+        None
+    );
+}
+
+#[test]
+fn pcm_health_and_silence_watchdog_catch_nan_and_dead_htp_silence() {
+    use super::vocoder_worker::{check_pcm_chunk_health, SilenceWatchdog};
+
+    assert!(check_pcm_chunk_health(&[0.0, 0.25, -0.5]).is_ok());
+    assert_eq!(check_pcm_chunk_health(&[0.0, f32::NAN]).unwrap_err(), "AudioVAE produced non-finite PCM");
+    assert_eq!(check_pcm_chunk_health(&[f32::INFINITY]).unwrap_err(), "AudioVAE produced non-finite PCM");
+
+    // 12 consecutive digital-zero patches from start triggers silent-audio fallback.
+    let mut wd = SilenceWatchdog::default();
+    assert!(wd.observe(4, 0.0).is_ok());
+    assert!(wd.observe(4, 0.0).is_ok());
+    assert_eq!(wd.observe(4, 0.0).unwrap_err(), "HTP produced sustained silent audio");
+
+    // Short EOF all-zero (>= 4 patches) also triggers fallback.
+    let mut short_wd = SilenceWatchdog::default();
+    assert!(short_wd.observe(4, 0.0).is_ok());
+    assert_eq!(short_wd.finish().unwrap_err(), "HTP produced sustained silent audio");
+
+    // Very short (< 4 patches) or normal quiet speech followed by long pause passes cleanly.
+    let mut tiny_wd = SilenceWatchdog::default();
+    assert!(tiny_wd.observe(2, 0.0).is_ok());
+    assert!(tiny_wd.finish().is_ok());
+
+    let mut voiced_wd = SilenceWatchdog::default();
+    assert!(voiced_wd.observe(1, 1e-5).is_ok());
+    assert!(voiced_wd.observe(16, 0.0).is_ok());
+    assert!(voiced_wd.finish().is_ok());
+}
