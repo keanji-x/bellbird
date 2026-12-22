@@ -1456,13 +1456,15 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicGetProgress(
         &prog
     );
     if (status == VOICE_OK && !(*env)->ExceptionCheck(env)) {
-        jlong vals[4] = {
+        jlong vals[5] = {
             (jlong)prog.stage,
             (jlong)prog.current,
             (jlong)prog.total,
             (jlong)prog.emitted_samples,
+            (jlong)prog.flags,
         };
-        (*env)->SetLongArrayRegion(env, j_out_progress, 0, 4, vals);
+        jsize copy_len = (out_len >= 5) ? 5 : 4;
+        (*env)->SetLongArrayRegion(env, j_out_progress, 0, copy_len, vals);
     }
     return (jint)status;
 }

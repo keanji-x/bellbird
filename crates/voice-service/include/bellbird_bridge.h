@@ -178,11 +178,14 @@ char* bellbird_prosody_validate_file_json(const char* model_path);
 #define BELLBIRD_MUSIC_STAGE_DECODING_AUDIO 3u
 #define BELLBIRD_MUSIC_STAGE_DONE           4u
 
+#define BELLBIRD_MUSIC_FLAG_NPU_RELEASED    1u
+
 typedef struct BellbirdMusicStreamHandle BellbirdMusicStreamHandle;
 
 typedef struct BellbirdMusicProgress {
     uint8_t  stage;
-    uint8_t  _pad[3];
+    uint8_t  flags;
+    uint8_t  _pad[2];
     uint32_t current;
     uint32_t total;
     uint32_t _pad2;
