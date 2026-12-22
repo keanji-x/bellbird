@@ -41,20 +41,308 @@ pub struct MarkovHead { vocab: usize, dim: usize, w1_f16: Vec<u16>, w2_f16: Vec<
 #[inline]
 fn is_f16_finite(bits: u16) -> bool { (bits & 0x7C00) != 0x7C00 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn f16x8_to_f32x4_pair(
+    hw: core::arch::aarch64::uint16x8_t,
+) -> (core::arch::aarch64::float32x4_t, core::arch::aarch64::float32x4_t) {
+    let lo: core::arch::aarch64::float32x4_t;
+    let hi: core::arch::aarch64::float32x4_t;
+    unsafe {
+        core::arch::asm!(
+            "fcvtl {lo:v}.4s, {hw:v}.4h",
+            "fcvtl2 {hi:v}.4s, {hw:v}.8h",
+            hw = in(vreg) hw,
+            lo = out(vreg) lo,
+            hi = out(vreg) hi,
+            options(pure, nomem, nostack),
+        );
+    }
+    (lo, hi)
+}
+
+/// Run work items across up to `max_threads` scoped threads without panicking if OS thread
+/// creation fails; the calling thread and any spawned workers drain the shared queue completely.
+fn run_scoped_chunks<T: Send>(
+    items: impl ExactSizeIterator<Item = T>,
+    max_threads: usize,
+    f: impl Fn(T) + Sync,
+) {
+    let count = items.len();
+    if count == 0 {
+        return;
+    }
+    let queue = std::sync::Mutex::new(items.collect::<Vec<_>>());
+    let queue_ref = &queue;
+    let f_ref = &f;
+    let drain = || loop {
+        let next = queue_ref.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let Some(item) = next else { break; };
+        f_ref(item);
+    };
+    let extra = count.min(max_threads).saturating_sub(1);
+    if extra == 0 {
+        drain();
+        return;
+    }
+    std::thread::scope(|sc| {
+        for _ in 0..extra {
+            // If thread creation fails (e.g. RLIMIT_NPROC/OOM), the calling thread and
+            // any spawned peers still drain the remaining items inline without panicking.
+            let _ = std::thread::Builder::new().spawn_scoped(sc, drain);
+        }
+        drain();
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn f16_roundtrip_4_checked(
+    v: core::arch::aarch64::float32x4_t,
+) -> (core::arch::aarch64::float32x4_t, core::arch::aarch64::uint16x4_t) {
+    let h: core::arch::aarch64::uint16x4_t;
+    let out: core::arch::aarch64::float32x4_t;
+    unsafe {
+        core::arch::asm!(
+            "fcvtn {h:v}.4h, {v:v}.4s",
+            "fcvtl {o:v}.4s, {h:v}.4h",
+            v = in(vreg) v,
+            h = out(vreg) h,
+            o = out(vreg) out,
+            options(pure, nomem, nostack),
+        );
+    }
+    (out, h)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn all_f32_finite_neon(vals: &[f32]) -> bool {
+    use core::arch::aarch64::*;
+    let n = vals.len();
+    let ptr = vals.as_ptr();
+    let mut i = 0usize;
+    unsafe {
+        let exp_mask = vdupq_n_u32(0x7F80_0000u32);
+        let mut bad = vdupq_n_u32(0u32);
+        while i + 16 <= n {
+            let v0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i))), exp_mask), exp_mask);
+            let v1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 4))), exp_mask), exp_mask);
+            let v2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 8))), exp_mask), exp_mask);
+            let v3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i + 12))), exp_mask), exp_mask);
+            bad = vorrq_u32(bad, vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3)));
+            i += 16;
+        }
+        while i + 4 <= n {
+            let v0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vld1q_f32(ptr.add(i))), exp_mask), exp_mask);
+            bad = vorrq_u32(bad, v0);
+            i += 4;
+        }
+        if vmaxvq_u32(bad) != 0 {
+            return false;
+        }
+    }
+    vals[i..].iter().all(|v| v.is_finite())
+}
+
+#[inline]
+fn roundtrip_f16_slice(vals: &mut [f32]) -> Result<(), TtsError> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = vals.len();
+        let ptr = vals.as_mut_ptr();
+        let mut i = 0usize;
+        unsafe {
+            let limit = vdupq_n_f32(65_520.0);
+            let exp_mask = vdup_n_u16(0x7C00u16);
+            let mut ok = vdupq_n_u32(u32::MAX);
+            let mut bad_h = vdup_n_u16(0u16);
+            while i + 8 <= n {
+                let v0 = vld1q_f32(ptr.add(i));
+                let v1 = vld1q_f32(ptr.add(i + 4));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v0), limit));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v1), limit));
+                let (r0, h0) = f16_roundtrip_4_checked(v0);
+                let (r1, h1) = f16_roundtrip_4_checked(v1);
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h0, exp_mask), exp_mask));
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h1, exp_mask), exp_mask));
+                vst1q_f32(ptr.add(i), r0);
+                vst1q_f32(ptr.add(i + 4), r1);
+                i += 8;
+            }
+            while i + 4 <= n {
+                let v0 = vld1q_f32(ptr.add(i));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v0), limit));
+                let (r0, h0) = f16_roundtrip_4_checked(v0);
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h0, exp_mask), exp_mask));
+                vst1q_f32(ptr.add(i), r0);
+                i += 4;
+            }
+            if vminvq_u32(ok) != u32::MAX || vmaxv_u16(bad_h) != 0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+        }
+        for v in vals[i..].iter_mut() {
+            if !v.is_finite() || v.abs() >= 65_520.0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            let h = f16_from_f32_finite(*v);
+            if !is_f16_finite(h) {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            *v = f16_to_f32(h);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for v in vals.iter_mut() {
+            if !v.is_finite() || v.abs() >= 65_520.0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            let h = f16_from_f32_finite(*v);
+            if !is_f16_finite(h) {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            *v = f16_to_f32(h);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn copy_roundtrip_f16_slice(src: &[f32], dst: &mut [f32]) -> Result<(), TtsError> {
+    if src.len() != dst.len() {
+        return Err(invalid("copy_roundtrip_f16_slice length mismatch"));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        unsafe {
+            let limit = vdupq_n_f32(65_520.0);
+            let exp_mask = vdup_n_u16(0x7C00u16);
+            let mut ok = vdupq_n_u32(u32::MAX);
+            let mut bad_h = vdup_n_u16(0u16);
+            while i + 8 <= n {
+                let v0 = vld1q_f32(sp.add(i));
+                let v1 = vld1q_f32(sp.add(i + 4));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v0), limit));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v1), limit));
+                let (r0, h0) = f16_roundtrip_4_checked(v0);
+                let (r1, h1) = f16_roundtrip_4_checked(v1);
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h0, exp_mask), exp_mask));
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h1, exp_mask), exp_mask));
+                vst1q_f32(dp.add(i), r0);
+                vst1q_f32(dp.add(i + 4), r1);
+                i += 8;
+            }
+            while i + 4 <= n {
+                let v0 = vld1q_f32(sp.add(i));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v0), limit));
+                let (r0, h0) = f16_roundtrip_4_checked(v0);
+                bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(h0, exp_mask), exp_mask));
+                vst1q_f32(dp.add(i), r0);
+                i += 4;
+            }
+            if vminvq_u32(ok) != u32::MAX || vmaxv_u16(bad_h) != 0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+        }
+        for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+            if !s.is_finite() || s.abs() >= 65_520.0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            let h = f16_from_f32_finite(s);
+            if !is_f16_finite(h) {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            *d = f16_to_f32(h);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (d, &s) in dst.iter_mut().zip(src) {
+            if !s.is_finite() || s.abs() >= 65_520.0 {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            let h = f16_from_f32_finite(s);
+            if !is_f16_finite(h) {
+                return Err(invalid("GDN state non-finite or overflows FP16"));
+            }
+            *d = f16_to_f32(h);
+        }
+        Ok(())
+    }
+}
+
 /// Round-trip every element through binary16, rejecting non-finite values and FP16 overflow
 /// (`|v| >= 65520.0`, matching `voice_plugin_qnn.cpp::convert_f32_to_f16_checked`).
 pub(crate) fn roundtrip_f16_vec(vals: &mut [f32]) -> Result<(), TtsError> {
-    for v in vals.iter_mut() {
-        if !v.is_finite() || v.abs() >= 65_520.0 {
-            return Err(invalid("GDN state non-finite or overflows FP16"));
-        }
-        *v = f16_to_f32(f16_from_f32_finite(*v));
+    roundtrip_f16_slice(vals)
+}
+
+pub(crate) fn copy_roundtrip_f16_parallel(src: &[Vec<f32>], dst: &mut [Vec<f32>]) -> Result<(), TtsError> {
+    if src.len() != dst.len() {
+        return Err(invalid("copy_roundtrip_f16_parallel count mismatch"));
     }
-    Ok(())
+    let n = src.len();
+    if n <= 1 || src.first().is_none_or(|v| v.len() < 65_536) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            copy_roundtrip_f16_slice(s, d)?;
+        }
+        return Ok(());
+    }
+    let chunk = n.div_ceil(4);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
+    let work = dst.chunks_mut(chunk).zip(src.chunks(chunk)).collect::<Vec<_>>();
+    run_scoped_chunks(work.into_iter(), 4, |(dc, sc_s)| {
+        for (d, s) in dc.iter_mut().zip(sc_s) {
+            if let Err(e) = copy_roundtrip_f16_slice(s, d) {
+                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() { *g = Some(e); }
+                return;
+            }
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) { Err(e) } else { Ok(()) }
 }
 
 fn ensure_finite(label: &str, vals: &[f32]) -> Result<(), TtsError> {
-    if vals.iter().all(|v| v.is_finite()) { Ok(()) } else { Err(invalid(format!("non-finite {label}"))) }
+    #[cfg(target_arch = "aarch64")]
+    let ok = all_f32_finite_neon(vals);
+    #[cfg(not(target_arch = "aarch64"))]
+    let ok = vals.iter().all(|v| v.is_finite());
+    if ok { Ok(()) } else { Err(invalid(format!("non-finite {label}"))) }
+}
+
+fn ensure_all_finite_parallel(label: &str, slices: &[Vec<f32>]) -> Result<(), TtsError> {
+    if slices.len() <= 1 || slices.first().is_none_or(|v| v.len() < 65_536) {
+        for s in slices { ensure_finite(label, s)?; }
+        return Ok(());
+    }
+    let chunk = slices.len().div_ceil(4);
+    let bad = std::sync::atomic::AtomicBool::new(false);
+    run_scoped_chunks(slices.chunks(chunk), 4, |grp| {
+        for s in grp {
+            if bad.load(std::sync::atomic::Ordering::Relaxed) { return; }
+            #[cfg(target_arch = "aarch64")]
+            let ok = all_f32_finite_neon(s);
+            #[cfg(not(target_arch = "aarch64"))]
+            let ok = s.iter().all(|v| v.is_finite());
+            if !ok { bad.store(true, std::sync::atomic::Ordering::Relaxed); return; }
+        }
+    });
+    if bad.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(invalid(format!("non-finite {label}")))
+    } else {
+        Ok(())
+    }
 }
 
 impl MarkovHead {
@@ -86,15 +374,86 @@ impl MarkovHead {
     pub fn vocab(&self) -> usize { self.vocab }
     pub fn dim(&self) -> usize { self.dim }
 
+    #[inline]
+    fn add_bias_chunk(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], dim: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let w1_ptr = w1.as_ptr();
+            for (dst, w2) in out_chunk.iter_mut().zip(w2_chunk.chunks_exact(dim)) {
+                let w2_ptr = w2.as_ptr();
+                let mut j = 0usize;
+                let mut acc = unsafe {
+                    let mut a0 = vdupq_n_f32(0.0);
+                    let mut a1 = vdupq_n_f32(0.0);
+                    let mut a2 = vdupq_n_f32(0.0);
+                    let mut a3 = vdupq_n_f32(0.0);
+                    while j + 16 <= dim {
+                        let hw0 = vld1q_u16(w2_ptr.add(j));
+                        let (lo0, hi0) = f16x8_to_f32x4_pair(hw0);
+                        a0 = vfmaq_f32(a0, vld1q_f32(w1_ptr.add(j)), lo0);
+                        a1 = vfmaq_f32(a1, vld1q_f32(w1_ptr.add(j + 4)), hi0);
+                        let hw1 = vld1q_u16(w2_ptr.add(j + 8));
+                        let (lo1, hi1) = f16x8_to_f32x4_pair(hw1);
+                        a2 = vfmaq_f32(a2, vld1q_f32(w1_ptr.add(j + 8)), lo1);
+                        a3 = vfmaq_f32(a3, vld1q_f32(w1_ptr.add(j + 12)), hi1);
+                        j += 16;
+                    }
+                    while j + 8 <= dim {
+                        let hw0 = vld1q_u16(w2_ptr.add(j));
+                        let (lo0, hi0) = f16x8_to_f32x4_pair(hw0);
+                        a0 = vfmaq_f32(a0, vld1q_f32(w1_ptr.add(j)), lo0);
+                        a1 = vfmaq_f32(a1, vld1q_f32(w1_ptr.add(j + 4)), hi0);
+                        j += 8;
+                    }
+                    vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)))
+                };
+                while j < dim {
+                    acc += w1[j] * f16_to_f32(w2[j]);
+                    j += 1;
+                }
+                *dst += acc;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for (dst, w2) in out_chunk.iter_mut().zip(w2_chunk.chunks_exact(dim)) {
+                let acc: f32 = w1.iter().zip(w2).map(|(&a, &b)| a * f16_to_f32(b)).sum();
+                *dst += acc;
+            }
+        }
+    }
+
     /// Add `dot(w1[prev_token], w2[v])` into `out[v]` for all `v in 0..vocab`.
+    ///
+    /// Note: `MarkovHead` biases **only** the speculative draft distribution `q` (which
+    /// rejection sampling corrects to the exact target distribution `p`). On `aarch64`,
+    /// contiguous NEON lane accumulation (`vfmaq_f32` + pairwise horizontal reduction) may
+    /// differ in low-order FP32 ULPs from left-to-right scalar summation.
     pub fn add_bias(&self, prev_token: usize, out: &mut [f32]) -> Result<(), TtsError> {
         if prev_token >= self.vocab || out.len() != self.vocab {
             return Err(invalid(format!("Markov add_bias mismatch: prev_token={prev_token}, out_len={}, vocab={}", out.len(), self.vocab)));
         }
-        let w1: Vec<f32> = self.w1_f16[prev_token * self.dim..(prev_token + 1) * self.dim].iter().map(|&h| f16_to_f32(h)).collect();
-        for (dst, w2) in out.iter_mut().zip(self.w2_f16.chunks_exact(self.dim)) {
-            let acc: f32 = w1.iter().zip(w2).map(|(&a, &b)| a * f16_to_f32(b)).sum();
-            *dst += acc;
+        let dim = self.dim;
+        let w1_src = &self.w1_f16[prev_token * dim..(prev_token + 1) * dim];
+        let mut stack_w1 = [0.0f32; 512];
+        let heap_w1: Vec<f32>;
+        let w1: &[f32] = if dim <= stack_w1.len() {
+            for (d, &h) in stack_w1[..dim].iter_mut().zip(w1_src) { *d = f16_to_f32(h); }
+            &stack_w1[..dim]
+        } else {
+            heap_w1 = w1_src.iter().map(|&h| f16_to_f32(h)).collect();
+            &heap_w1
+        };
+        if self.vocab >= 2048 {
+            let rows_per_chunk = self.vocab.div_ceil(4);
+            let w2_chunk_elems = rows_per_chunk * dim;
+            let work = out.chunks_mut(rows_per_chunk).zip(self.w2_f16.chunks(w2_chunk_elems)).collect::<Vec<_>>();
+            run_scoped_chunks(work.into_iter(), 4, |(oc, wc)| {
+                Self::add_bias_chunk(w1, wc, oc, dim);
+            });
+        } else {
+            Self::add_bias_chunk(w1, &self.w2_f16, out, dim);
         }
         Ok(())
     }
@@ -140,8 +499,16 @@ pub fn dspark_append_rope(start: usize, n: usize) -> Result<Vec<f32>, TtsError> 
     Ok(out)
 }
 
-/// Exact CPU WY Gated DeltaNet + causal conv1d rollback from a `.v8` `gdn_trace`.
-pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize, gdn_layers: usize, out_gdn: &mut [f32]) -> Result<(), TtsError> {
+#[allow(clippy::too_many_arguments)]
+fn rollback_gdn_state_inner(
+    prev_gdn: &[f32],
+    gdn_trace: &[f32],
+    accepted_m: usize,
+    gdn_layers: usize,
+    out_gdn: &mut [f32],
+    fuse_roundtrip_f16: bool,
+    validate_inputs: bool,
+) -> Result<(), TtsError> {
     if !(1..=DSPARK_BLOCK_SIZE).contains(&accepted_m) || gdn_layers == 0 {
         return Err(invalid(format!("invalid rollback args: m={accepted_m}, layers={gdn_layers}")));
     }
@@ -150,14 +517,25 @@ pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize
     if prev_gdn.len() != exp_gdn || out_gdn.len() != exp_gdn || gdn_trace.len() != exp_tr {
         return Err(invalid(format!("rollback buffer mismatch: gdn={}/{} (exp {exp_gdn}), trace={} (exp {exp_tr})", prev_gdn.len(), out_gdn.len(), gdn_trace.len())));
     }
-    ensure_finite("prev_gdn", prev_gdn)?;
-    ensure_finite("gdn_trace", gdn_trace)?;
+    if validate_inputs {
+        ensure_finite("prev_gdn", prev_gdn)?;
+        ensure_finite("gdn_trace", gdn_trace)?;
+    }
     const H: usize = DSPARK_GDN_HEADS;
     const D: usize = DSPARK_GDN_HEAD_DIM;
     const B: usize = DSPARK_BLOCK_SIZE;
     const C: usize = DSPARK_CONV_WIDTH;
     let p_idx = accepted_m - 1;
-    let mut kw = vec![0.0f32; B * D];
+    let mut kw = [0.0f32; B * D];
+    #[cfg(target_arch = "aarch64")]
+    let mut neon_ok = unsafe { core::arch::aarch64::vdupq_n_u32(u32::MAX) };
+    #[cfg(target_arch = "aarch64")]
+    let mut neon_bad_h = unsafe { core::arch::aarch64::vdup_n_u16(0u16) };
+    #[cfg(target_arch = "aarch64")]
+    let f16_exp_mask = unsafe { core::arch::aarch64::vdup_n_u16(0x7C00u16) };
+    #[cfg(target_arch = "aarch64")]
+    let limit = unsafe { core::arch::aarch64::vdupq_n_f32(65_520.0) };
+
     for layer in 0..gdn_layers {
         let (gb, tb) = (layer * GDN_LAYER_ELEMS, layer * TRACE_LAYER_ELEMS);
         let (prev_conv, prev_state) = prev_gdn[gb..gb + GDN_LAYER_ELEMS].split_at(CONV_ELEMS);
@@ -170,7 +548,12 @@ pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize
         for r in 0..DSPARK_CONV_KERN_TAPS {
             let si = accepted_m + r;
             let src = if si < DSPARK_CONV_KERN_TAPS { &prev_conv[si * C..(si + 1) * C] } else { &p8[(si - DSPARK_CONV_KERN_TAPS) * C..(si - DSPARK_CONV_KERN_TAPS + 1) * C] };
-            out_conv[r * C..(r + 1) * C].copy_from_slice(src);
+            let dst = &mut out_conv[r * C..(r + 1) * C];
+            if fuse_roundtrip_f16 {
+                copy_roundtrip_f16_slice(src, dst)?;
+            } else {
+                dst.copy_from_slice(src);
+            }
         }
         for h in 0..H {
             let (damp, kh) = (d_t[h * B + p_idx], h * B * D);
@@ -179,17 +562,131 @@ pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize
                 for i in 0..D { kw[t * D + i] = k_t[kh + t * D + i] * wt; }
             }
             let s_off = h * D * D;
-            for i in 0..D {
-                let (sr, dr) = (&prev_state[s_off + i * D..s_off + (i + 1) * D], &mut out_state[s_off + i * D..s_off + (i + 1) * D]);
-                for j in 0..D { dr[j] = sr[j] * damp; }
-                for t in 0..accepted_m {
-                    let (kw_ti, ur) = (kw[t * D + i], &u_t[kh + t * D..kh + (t + 1) * D]);
-                    for j in 0..D { dr[j] += kw_ti * ur[j]; }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use core::arch::aarch64::*;
+                const { assert!(D.is_multiple_of(16)); }
+                for i in 0..D {
+                    let sr_ptr = prev_state[s_off + i * D..].as_ptr();
+                    let dr_ptr = out_state[s_off + i * D..].as_mut_ptr();
+                    let mut j = 0usize;
+                    unsafe {
+                        while j < D {
+                            let mut d0 = vmulq_n_f32(vld1q_f32(sr_ptr.add(j)), damp);
+                            let mut d1 = vmulq_n_f32(vld1q_f32(sr_ptr.add(j + 4)), damp);
+                            let mut d2 = vmulq_n_f32(vld1q_f32(sr_ptr.add(j + 8)), damp);
+                            let mut d3 = vmulq_n_f32(vld1q_f32(sr_ptr.add(j + 12)), damp);
+                            for t in 0..accepted_m {
+                                let kw_ti = *kw.get_unchecked(t * D + i);
+                                let ur_ptr = u_t.as_ptr().add(kh + t * D + j);
+                                // Keep separate IEEE-754 mul + add (no FMA) to match scalar rollback bit-for-bit.
+                                d0 = vaddq_f32(d0, vmulq_n_f32(vld1q_f32(ur_ptr), kw_ti));
+                                d1 = vaddq_f32(d1, vmulq_n_f32(vld1q_f32(ur_ptr.add(4)), kw_ti));
+                                d2 = vaddq_f32(d2, vmulq_n_f32(vld1q_f32(ur_ptr.add(8)), kw_ti));
+                                d3 = vaddq_f32(d3, vmulq_n_f32(vld1q_f32(ur_ptr.add(12)), kw_ti));
+                            }
+                            if fuse_roundtrip_f16 {
+                                neon_ok = vandq_u32(neon_ok, vcltq_f32(vabsq_f32(d0), limit));
+                                neon_ok = vandq_u32(neon_ok, vcltq_f32(vabsq_f32(d1), limit));
+                                neon_ok = vandq_u32(neon_ok, vcltq_f32(vabsq_f32(d2), limit));
+                                neon_ok = vandq_u32(neon_ok, vcltq_f32(vabsq_f32(d3), limit));
+                                let (r0, h0) = f16_roundtrip_4_checked(d0);
+                                let (r1, h1) = f16_roundtrip_4_checked(d1);
+                                let (r2, h2) = f16_roundtrip_4_checked(d2);
+                                let (r3, h3) = f16_roundtrip_4_checked(d3);
+                                neon_bad_h = vorr_u16(neon_bad_h, vceq_u16(vand_u16(h0, f16_exp_mask), f16_exp_mask));
+                                neon_bad_h = vorr_u16(neon_bad_h, vceq_u16(vand_u16(h1, f16_exp_mask), f16_exp_mask));
+                                neon_bad_h = vorr_u16(neon_bad_h, vceq_u16(vand_u16(h2, f16_exp_mask), f16_exp_mask));
+                                neon_bad_h = vorr_u16(neon_bad_h, vceq_u16(vand_u16(h3, f16_exp_mask), f16_exp_mask));
+                                d0 = r0;
+                                d1 = r1;
+                                d2 = r2;
+                                d3 = r3;
+                            }
+                            vst1q_f32(dr_ptr.add(j), d0);
+                            vst1q_f32(dr_ptr.add(j + 4), d1);
+                            vst1q_f32(dr_ptr.add(j + 8), d2);
+                            vst1q_f32(dr_ptr.add(j + 12), d3);
+                            j += 16;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for i in 0..D {
+                    let (sr, dr) = (&prev_state[s_off + i * D..s_off + (i + 1) * D], &mut out_state[s_off + i * D..s_off + (i + 1) * D]);
+                    for j in 0..D { dr[j] = sr[j] * damp; }
+                    for t in 0..accepted_m {
+                        let (kw_ti, ur) = (kw[t * D + i], &u_t[kh + t * D..kh + (t + 1) * D]);
+                        for j in 0..D { dr[j] += kw_ti * ur[j]; }
+                    }
+                    if fuse_roundtrip_f16 {
+                        roundtrip_f16_slice(dr)?;
+                    }
                 }
             }
         }
     }
-    ensure_finite("out_gdn", out_gdn)
+    #[cfg(target_arch = "aarch64")]
+    if fuse_roundtrip_f16
+        && unsafe {
+            core::arch::aarch64::vminvq_u32(neon_ok) != u32::MAX
+                || core::arch::aarch64::vmaxv_u16(neon_bad_h) != 0
+        }
+    {
+        return Err(invalid("GDN state non-finite or overflows FP16"));
+    }
+    if !fuse_roundtrip_f16 {
+        ensure_finite("out_gdn", out_gdn)?;
+    }
+    Ok(())
+}
+
+/// Exact CPU WY Gated DeltaNet + causal conv1d rollback from a `.v8` `gdn_trace`.
+pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize, gdn_layers: usize, out_gdn: &mut [f32]) -> Result<(), TtsError> {
+    rollback_gdn_state_inner(prev_gdn, gdn_trace, accepted_m, gdn_layers, out_gdn, false, true)
+}
+
+/// Roll back all visits in parallel (up to 4 threads) with fused in-register FP16 round-trip,
+/// swapping each rolled-back state into `prev_gdn`.
+pub(crate) fn rollback_gdn_states_parallel(
+    prev_gdn: &mut [Vec<f32>],
+    gdn_traces: &[Vec<f32>],
+    accepted_m: usize,
+    gdn_layers: usize,
+    gdn_scratch: &mut [Vec<f32>],
+    validate_inputs: bool,
+) -> Result<(), TtsError> {
+    let n = prev_gdn.len();
+    if n != gdn_traces.len() || n != gdn_scratch.len() {
+        return Err(invalid("rollback_gdn_states_parallel slice count mismatch"));
+    }
+    if n <= 1 {
+        for vi in 0..n {
+            rollback_gdn_state_inner(&prev_gdn[vi], &gdn_traces[vi], accepted_m, gdn_layers, &mut gdn_scratch[vi], true, validate_inputs)?;
+            std::mem::swap(&mut prev_gdn[vi], &mut gdn_scratch[vi]);
+        }
+        return Ok(());
+    }
+    let chunk = n.div_ceil(4);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
+    let work = prev_gdn
+        .chunks_mut(chunk)
+        .zip(gdn_traces.chunks(chunk))
+        .zip(gdn_scratch.chunks_mut(chunk))
+        .collect::<Vec<_>>();
+    run_scoped_chunks(work.into_iter(), 4, |((pc, tc), dc)| {
+        for ((p, t), d) in pc.iter_mut().zip(tc).zip(dc.iter_mut()) {
+            if let Err(e) = rollback_gdn_state_inner(p, t, accepted_m, gdn_layers, d, true, validate_inputs) {
+                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() { *g = Some(e); }
+                return;
+            }
+            std::mem::swap(p, d);
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) { Err(e) } else { Ok(()) }
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +707,17 @@ pub trait DsparkBackend {
     fn num_visits(&self) -> usize;
     fn draft_logits(&mut self, pos: usize, anchor_tok: usize, cancel: &CancelToken) -> Result<Vec<f32>, TtsError>;
     fn verify_block(&mut self, pos: usize, tokens: &[usize], gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifyOutput, TtsError>;
+    fn verify_block_into(
+        &mut self,
+        pos: usize,
+        tokens: &[usize],
+        gdn_overrides: &[Option<&[f32]>],
+        out: &mut VerifyOutput,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        *out = self.verify_block(pos, tokens, gdn_overrides, cancel)?;
+        Ok(())
+    }
     fn verify_single(&mut self, pos: usize, token: usize, gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifySingleOutput, TtsError>;
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError>;
 }
@@ -220,11 +728,17 @@ fn next_uniform(seed: &mut u64) -> f32 {
     (*seed >> 40) as f32 / 16_777_216.0
 }
 
-/// Compute normalized sampling probabilities matching `music::choose` exactly.
-/// Rejects `NaN`, `+Inf`, and all-`-Inf` inputs while allowing intentional `-Inf` EOS masking.
-pub fn sampling_probs(mut scores: Vec<f32>, history: &[usize], params: &SampleParams) -> Result<Vec<f32>, TtsError> {
+fn sampling_probs_into(
+    scores: &mut [f32],
+    history: &[usize],
+    params: &SampleParams,
+    probs: &mut [f32],
+    order: &mut Vec<usize>,
+) -> Result<(), TtsError> {
     params.validate()?;
-    if scores.is_empty() { return Ok(Vec::new()); }
+    debug_assert_eq!(scores.len(), probs.len());
+    probs.fill(0.0);
+    if scores.is_empty() { return Ok(()); }
     if scores.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
         return Err(invalid("non-finite logit in sampling_probs"));
     }
@@ -232,25 +746,34 @@ pub fn sampling_probs(mut scores: Vec<f32>, history: &[usize], params: &SamplePa
     for &i in history.iter().rev().take(params.rep_window) {
         if let Some(v) = scores.get_mut(i) { if v.is_finite() { *v = if *v < 0.0 { *v * pen } else { *v / pen }; } }
     }
-    let mut probs = vec![0.0f32; scores.len()];
     if params.temperature <= 0.0 {
         let (best, val) = scores.iter().enumerate().max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i))).unwrap();
         if !val.is_finite() { return Err(invalid("no finite logits to sample")); }
         probs[best] = 1.0;
-        return Ok(probs);
+        return Ok(());
     }
     let k = params.top_k.clamp(1, scores.len());
-    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.clear();
+    order.extend(0..scores.len());
     if k < order.len() { order.select_nth_unstable_by(k, |&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j))); order.truncate(k); }
     order.sort_unstable_by(|&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
     let max = scores[order[0]];
     if !max.is_finite() { return Err(invalid("no finite logits to sample")); }
     let (mut total, mut sum, mut cutoff) = (0.0f32, 0.0f32, 0usize);
-    for &i in &order { scores[i] = ((scores[i] - max) / params.temperature).exp(); total += scores[i]; }
+    for &i in order.iter() { scores[i] = ((scores[i] - max) / params.temperature).exp(); total += scores[i]; }
     if !total.is_finite() || total <= 0.0 { return Err(invalid("invalid softmax normalizer")); }
     for (idx, &i) in order.iter().enumerate() { sum += scores[i]; cutoff = idx + 1; if sum >= total * params.top_p { break; } }
     let inv = 1.0 / sum;
     for &i in &order[..cutoff] { probs[i] = scores[i] * inv; }
+    Ok(())
+}
+
+/// Compute normalized sampling probabilities matching `music::choose` exactly.
+/// Rejects `NaN`, `+Inf`, and all-`-Inf` inputs while allowing intentional `-Inf` EOS masking.
+pub fn sampling_probs(mut scores: Vec<f32>, history: &[usize], params: &SampleParams) -> Result<Vec<f32>, TtsError> {
+    let mut probs = vec![0.0f32; scores.len()];
+    let mut order = Vec::with_capacity(scores.len());
+    sampling_probs_into(&mut scores, history, params, &mut probs, &mut order)?;
     Ok(probs)
 }
 
@@ -264,23 +787,33 @@ fn sample_weights(weights: &[f32], sum: f32, seed: &mut u64) -> usize {
 }
 
 fn sample_residual(p: &[f32], q: &[f32], seed: &mut u64) -> usize {
-    let mut res = Vec::with_capacity(p.len());
     let mut sum = 0.0f32;
     for (i, &pv) in p.iter().enumerate() {
-        let d = (pv - q.get(i).copied().unwrap_or(0.0)).max(0.0);
-        res.push(d);
-        sum += d;
+        sum += (pv - q.get(i).copied().unwrap_or(0.0)).max(0.0);
     }
-    if sum <= 0.0 { sample_weights(p, 1.0, seed) } else { sample_weights(&res, sum, seed) }
+    if sum <= 0.0 { return sample_weights(p, 1.0, seed); }
+    let mut draw = next_uniform(seed) * sum;
+    let mut fallback = 0usize;
+    for (i, &pv) in p.iter().enumerate() {
+        let d = (pv - q.get(i).copied().unwrap_or(0.0)).max(0.0);
+        if d > 0.0 { fallback = i; draw -= d; if draw < 0.0 { return i; } }
+    }
+    fallback
 }
 
-fn target_row_with_eos(base: &[f32], step: usize, eos: (f32, f32)) -> Result<Vec<f32>, TtsError> {
+fn fill_target_row_with_eos(base: &[f32], step: usize, eos: (f32, f32), row: &mut [f32]) -> Result<(), TtsError> {
     ensure_finite("target logits", base)?;
     if !eos.0.is_finite() || !eos.1.is_finite() { return Err(invalid("non-finite CPU EOS/im_end logit")); }
-    let mut row = Vec::with_capacity(base.len() + 2);
-    row.extend_from_slice(base);
-    if step < 2 { row.extend_from_slice(&[f32::NEG_INFINITY, f32::NEG_INFINITY]); } else { row.extend_from_slice(&[eos.0, eos.1]); }
-    Ok(row)
+    let v = base.len();
+    row[..v].copy_from_slice(base);
+    if step < 2 {
+        row[v] = f32::NEG_INFINITY;
+        row[v + 1] = f32::NEG_INFINITY;
+    } else {
+        row[v] = eos.0;
+        row[v + 1] = eos.1;
+    }
+    Ok(())
 }
 
 /// Run lossless DSpark speculative decoding for `depth=1` or `depth=2` targets.
@@ -323,6 +856,14 @@ pub fn generate_dspark_in_memory_with_override(
     if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
     let (mut stats, mut rng, mut has_override) = (DsparkStats::default(), seed, initial_has_override);
     let mut gdn_scratch: Vec<Vec<f32>> = vec![vec![0.0f32; exp_gdn]; n_visits];
+    let mut verify = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+    let mut draft_row = vec![0.0f32; v];
+    let mut draft_probs = vec![vec![0.0f32; v]; b - 1];
+    let mut target_row = vec![0.0f32; v + 2];
+    let mut target_probs = vec![0.0f32; v + 2];
+    let mut order_scratch = Vec::with_capacity(v + 2);
+    let mut block_toks = Vec::with_capacity(b);
+    let mut draft_hist = Vec::with_capacity(max_tokens + b);
 
     while history.len() < max_tokens {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -337,9 +878,10 @@ pub fn generate_dspark_in_memory_with_override(
             }
             ensure_finite("single logits", &single.logits)?;
             if !single.eos_logit.0.is_finite() || !single.eos_logit.1.is_finite() { return Err(invalid("non-finite single eos_logit")); }
-            for (dst, src) in gdn_scratch.iter_mut().zip(single.gdn_outs.iter()) { dst.copy_from_slice(src); roundtrip_f16_vec(dst)?; }
-            let p = sampling_probs(target_row_with_eos(&single.logits, history.len(), single.eos_logit)?, &history, &params)?;
-            let next = sample_weights(&p, 1.0, &mut rng);
+            copy_roundtrip_f16_parallel(&single.gdn_outs, &mut gdn_scratch)?;
+            fill_target_row_with_eos(&single.logits, history.len(), single.eos_logit, &mut target_row)?;
+            sampling_probs_into(&mut target_row, &history, &params, &mut target_probs, &mut order_scratch)?;
+            let next = sample_weights(&target_probs, 1.0, &mut rng);
             stats.tail_steps += 1;
             std::mem::swap(&mut prev_gdn, &mut gdn_scratch);
             has_override = false;
@@ -351,18 +893,20 @@ pub fn generate_dspark_in_memory_with_override(
         let draft_base = backend.draft_logits(pos, anchor, cancel)?;
         if draft_base.len() != b * v { return Err(invalid(format!("draft_logits len {} != {}", draft_base.len(), b * v))); }
         ensure_finite("draft logits", &draft_base)?;
-        let (mut block_toks, mut draft_hist, mut draft_probs) = (Vec::with_capacity(b), history.clone(), Vec::with_capacity(b - 1));
+        block_toks.clear();
         block_toks.push(anchor);
-        for j in 1..b {
-            let mut row = draft_base[j * v..(j + 1) * v].to_vec();
-            markov.add_bias(block_toks[j - 1], &mut row)?;
-            let q = sampling_probs(row, &draft_hist, &params)?;
-            let tok = sample_weights(&q, 1.0, &mut rng);
+        draft_hist.clear();
+        draft_hist.extend_from_slice(&history);
+        for (idx, q_buf) in draft_probs.iter_mut().enumerate() {
+            let j = idx + 1;
+            draft_row.copy_from_slice(&draft_base[j * v..(j + 1) * v]);
+            markov.add_bias(block_toks[j - 1], &mut draft_row)?;
+            sampling_probs_into(&mut draft_row, &draft_hist, &params, q_buf, &mut order_scratch)?;
+            let tok = sample_weights(q_buf, 1.0, &mut rng);
             block_toks.push(tok);
             draft_hist.push(tok);
-            draft_probs.push(q);
         }
-        let verify = backend.verify_block(pos, &block_toks, &ov, cancel)?;
+        backend.verify_block_into(pos, &block_toks, &ov, &mut verify, cancel)?;
         if verify.logits.len() != b * v || verify.eos_logits.len() != b || verify.gdn_outs.len() != n_visits
             || verify.gdn_outs.iter().any(|o| o.len() != exp_gdn) || verify.gdn_traces.len() != n_visits
             || verify.gdn_traces.iter().any(|t| t.len() != exp_tr) || verify.taps.is_empty() || !verify.taps.len().is_multiple_of(b)
@@ -373,21 +917,22 @@ pub fn generate_dspark_in_memory_with_override(
         ensure_finite("verify logits", &verify.logits)?;
         if verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
         ensure_finite("verify taps", &verify.taps)?;
-        for o in &verify.gdn_outs { ensure_finite("verify gdn_out", o)?; }
-        for t in &verify.gdn_traces { ensure_finite("verify gdn_trace", t)?; }
+        ensure_all_finite_parallel("verify gdn_out", &verify.gdn_outs)?;
+        ensure_all_finite_parallel("verify gdn_trace", &verify.gdn_traces)?;
         let taps_dim = verify.taps.len() / b;
         stats.rounds += 1;
         stats.drafted += b - 1;
         let (mut m, mut stopped) = (0usize, false);
         for slot in 0..b {
             if history.len() >= max_tokens { break; }
-            let p = sampling_probs(target_row_with_eos(&verify.logits[slot * v..(slot + 1) * v], history.len(), verify.eos_logits[slot])?, &history, &params)?;
+            fill_target_row_with_eos(&verify.logits[slot * v..(slot + 1) * v], history.len(), verify.eos_logits[slot], &mut target_row)?;
+            sampling_probs_into(&mut target_row, &history, &params, &mut target_probs, &mut order_scratch)?;
             if slot + 1 < b {
                 let (d_tok, q) = (block_toks[slot + 1], &draft_probs[slot]);
                 let accept = if params.temperature <= 0.0 {
-                    p[d_tok] >= 1.0 && p[v] == 0.0 && p[v + 1] == 0.0
+                    target_probs[d_tok] >= 1.0 && target_probs[v] == 0.0 && target_probs[v + 1] == 0.0
                 } else {
-                    q[d_tok] > 0.0 && next_uniform(&mut rng) < (p[d_tok] / q[d_tok]).min(1.0)
+                    q[d_tok] > 0.0 && next_uniform(&mut rng) < (target_probs[d_tok] / q[d_tok]).min(1.0)
                 };
                 m = slot + 1;
                 if accept {
@@ -396,23 +941,19 @@ pub fn generate_dspark_in_memory_with_override(
                     if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); }
                     continue;
                 }
-                let repl = if params.temperature <= 0.0 { sample_weights(&p, 1.0, &mut rng) } else { sample_residual(&p, q, &mut rng) };
+                let repl = if params.temperature <= 0.0 { sample_weights(&target_probs, 1.0, &mut rng) } else { sample_residual(&target_probs, q, &mut rng) };
                 if repl >= v { stopped = true; } else { history.push(repl); if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); } }
                 break;
             }
             m = b;
-            let bonus = sample_weights(&p, 1.0, &mut rng);
+            let bonus = sample_weights(&target_probs, 1.0, &mut rng);
             if bonus >= v { stopped = true; } else { history.push(bonus); if let Some(cb) = on_progress.as_deref_mut() { cb(history.len(), max_tokens); } }
         }
         if m == b {
-            for (dst, src) in prev_gdn.iter_mut().zip(verify.gdn_outs.iter()) { dst.copy_from_slice(src); roundtrip_f16_vec(dst)?; }
+            copy_roundtrip_f16_parallel(&verify.gdn_outs, &mut prev_gdn)?;
             has_override = false;
         } else {
-            for vi in 0..n_visits {
-                rollback_gdn_state(&prev_gdn[vi], &verify.gdn_traces[vi], m, gdn_layers, &mut gdn_scratch[vi])?;
-                roundtrip_f16_vec(&mut gdn_scratch[vi])?;
-                std::mem::swap(&mut prev_gdn[vi], &mut gdn_scratch[vi]);
-            }
+            rollback_gdn_states_parallel(&mut prev_gdn, &verify.gdn_traces, m, gdn_layers, &mut gdn_scratch, false)?;
             has_override = true;
             stats.rollbacks += 1;
         }
@@ -686,5 +1227,156 @@ mod tests {
         let rs = generate_dspark_in_memory(&mut fs, &mh2, 4, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 6, 3, stoch, None, &cs).unwrap();
         assert!(rs.tokens.len() == 2 && rs.tokens[0] == 0);
         assert_eq!(fs.appended, vec![(4, 1), (5, 1)]);
+    }
+
+    // Independent scalar IEEE-754 oracle for rollback_gdn_state (never calls optimized kernel).
+    fn rollback_gdn_scalar_oracle(
+        prev_gdn: &[f32],
+        gdn_trace: &[f32],
+        accepted_m: usize,
+        gdn_layers: usize,
+        roundtrip_f16: bool,
+    ) -> Vec<f32> {
+        const H: usize = DSPARK_GDN_HEADS;
+        const D: usize = DSPARK_GDN_HEAD_DIM;
+        const B: usize = DSPARK_BLOCK_SIZE;
+        const C: usize = DSPARK_CONV_WIDTH;
+        let p_idx = accepted_m - 1;
+        let mut out = vec![0.0f32; prev_gdn.len()];
+        for layer in 0..gdn_layers {
+            let (gb, tb) = (layer * GDN_LAYER_ELEMS, layer * TRACE_LAYER_ELEMS);
+            let (prev_conv, prev_state) = prev_gdn[gb..gb + GDN_LAYER_ELEMS].split_at(CONV_ELEMS);
+            let (out_conv, out_state) = out[gb..gb + GDN_LAYER_ELEMS].split_at_mut(CONV_ELEMS);
+            let p8 = &gdn_trace[tb..tb + P8_ELEMS];
+            let k_t = &gdn_trace[tb + P8_ELEMS..tb + P8_ELEMS + KU_ELEMS];
+            let u_t = &gdn_trace[tb + P8_ELEMS + KU_ELEMS..tb + P8_ELEMS + 2 * KU_ELEMS];
+            let d_t = &gdn_trace[tb + P8_ELEMS + 2 * KU_ELEMS..tb + P8_ELEMS + 2 * KU_ELEMS + D_ELEMS];
+            let w_t = &gdn_trace[tb + P8_ELEMS + 2 * KU_ELEMS + D_ELEMS..tb + TRACE_LAYER_ELEMS];
+            for r in 0..DSPARK_CONV_KERN_TAPS {
+                let si = accepted_m + r;
+                let src = if si < DSPARK_CONV_KERN_TAPS {
+                    &prev_conv[si * C..(si + 1) * C]
+                } else {
+                    &p8[(si - DSPARK_CONV_KERN_TAPS) * C..(si - DSPARK_CONV_KERN_TAPS + 1) * C]
+                };
+                out_conv[r * C..(r + 1) * C].copy_from_slice(src);
+            }
+            for h in 0..H {
+                let (damp, kh, s_off) = (d_t[h * B + p_idx], h * B * D, h * D * D);
+                let w_row = &w_t[h * B * B + p_idx * B..h * B * B + p_idx * B + accepted_m];
+                for i in 0..D {
+                    for j in 0..D {
+                        let mut acc = prev_state[s_off + i * D + j] * damp;
+                        for (t, &wt) in w_row.iter().enumerate() {
+                            let kw_ti = k_t[kh + t * D + i] * wt;
+                            acc += kw_ti * u_t[kh + t * D + j];
+                        }
+                        out_state[s_off + i * D + j] = acc;
+                    }
+                }
+            }
+        }
+        if roundtrip_f16 {
+            for v in &mut out {
+                *v = f16_to_f32(f16_from_f32_finite(*v));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn neon_and_parallel_helpers_edge_cases_and_exactness() {
+        // 1. roundtrip_f16_vec edge cases + tail lengths (0..19)
+        let edge_ok: Vec<f32> = vec![
+            0.0, -0.0, 65_504.0, -65_504.0, 65_519.996, -65_519.996,
+            1.0 + 2.0f32.powi(-12), 1.0 + 3.0 * 2.0f32.powi(-12),
+            0.5 * 2.0f32.powi(-24), -0.5 * 2.0f32.powi(-24),
+            2.0f32.powi(-24), 1.5 * 2.0f32.powi(-24),
+            2.5 * 2.0f32.powi(-24), 3.5 * 2.0f32.powi(-24),
+            1023.5 * 2.0f32.powi(-24), f32::MIN_POSITIVE, -f32::MIN_POSITIVE,
+            -1.5e-5, std::f32::consts::PI,
+        ];
+        for len in 0..=edge_ok.len() {
+            let mut got = edge_ok[..len].to_vec();
+            roundtrip_f16_vec(&mut got).unwrap();
+            let mut copied = vec![0.0f32; len];
+            copy_roundtrip_f16_slice(&edge_ok[..len], &mut copied).unwrap();
+            for (i, &src) in edge_ok[..len].iter().enumerate() {
+                let exp = f16_to_f32(f16_from_f32_finite(src));
+                assert_eq!(got[i].to_bits(), exp.to_bits(), "len={len} i={i} src={src}");
+                assert_eq!(copied[i].to_bits(), exp.to_bits(), "copy len={len} i={i} src={src}");
+            }
+        }
+        for bad in [65_520.0f32, -65_520.0, 70_000.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for idx in [0usize, 3, 4, 7, 8, 9] {
+                let mut v = vec![1.0f32; 11];
+                v[idx] = bad;
+                assert!(roundtrip_f16_vec(&mut v).is_err(), "bad={bad} idx={idx}");
+            }
+        }
+        // 2. Large multi-threaded MarkovHead::add_bias (vocab=2048 triggers run_scoped_chunks)
+        //    vs independent scalar reference oracle (draft bias only; SIMD reduction allows tiny ULP drift).
+        let (vocab, dim) = (2048usize, 256usize);
+        let mut seed = 0xCAFE_BABEu64;
+        let mut rnd = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 0.5 };
+        let w1: Vec<f32> = (0..vocab * dim).map(|_| rnd()).collect();
+        let w2: Vec<f32> = (0..vocab * dim).map(|_| rnd()).collect();
+        let mh = MarkovHead::from_bytes(&mk_markov(&w1, &w2, vocab, dim)).unwrap();
+        let mut out = vec![0.25f32; vocab];
+        mh.add_bias(17, &mut out).unwrap();
+        let w1_ref: Vec<f32> = mh.w1_f16[17 * dim..18 * dim].iter().map(|&h| f16_to_f32(h)).collect();
+        for (v, (&got, w2r)) in out.iter().zip(mh.w2_f16.chunks_exact(dim)).enumerate() {
+            let mut acc = 0.0f32;
+            for j in 0..dim { acc += w1_ref[j] * f16_to_f32(w2r[j]); }
+            let exp = 0.25f32 + acc;
+            let tol = 1e-5 + 1e-5 * exp.abs();
+            assert!((got - exp).abs() <= tol, "markov v={v} got={got} exp={exp} tol={tol}");
+        }
+
+        // 3. Bit-exact GDN rollback vs independent scalar oracle on randomized inputs (m=1..=8)
+        //    and multi-visit parallel fused FP16 rollback.
+        let mut prev_a = vec![vec![0.0f32; GDN_LAYER_ELEMS]; 4];
+        let mut traces = vec![vec![0.0f32; TRACE_LAYER_ELEMS]; 4];
+        for vi in 0..4 {
+            for x in &mut prev_a[vi] { *x = f16_to_f32(f16_from_f32_finite(rnd())); }
+            for x in &mut traces[vi] { *x = rnd() * 0.25; }
+        }
+        let mut scratch = vec![vec![0.0f32; GDN_LAYER_ELEMS]; 4];
+        let mut single_out = vec![0.0f32; GDN_LAYER_ELEMS];
+        for m in [1usize, 3, 8] {
+            rollback_gdn_state(&prev_a[0], &traces[0], m, 1, &mut single_out).unwrap();
+            let oracle = rollback_gdn_scalar_oracle(&prev_a[0], &traces[0], m, 1, false);
+            for (idx, (&g, &e)) in single_out.iter().zip(&oracle).enumerate() {
+                assert_eq!(g.to_bits(), e.to_bits(), "raw rollback bit mismatch m={m} idx={idx} g={g} e={e}");
+            }
+        }
+        let oracle_fused: Vec<Vec<f32>> = (0..4)
+            .map(|vi| rollback_gdn_scalar_oracle(&prev_a[vi], &traces[vi], 3, 1, true))
+            .collect();
+        rollback_gdn_states_parallel(&mut prev_a, &traces, 3, 1, &mut scratch, true).unwrap();
+        for vi in 0..4 {
+            for (idx, (&g, &e)) in prev_a[vi].iter().zip(&oracle_fused[vi]).enumerate() {
+                assert_eq!(g.to_bits(), e.to_bits(), "fused rollback bit mismatch vi={vi} idx={idx} g={g} e={e}");
+            }
+        }
+
+        // 4. Astra's FMA-vs-separate-mul-add counterexample:
+        //    m=1, prev=-0.5, damp=1.0, k=800/1024, w=819/1024, u=821/1024.
+        let mut ce_prev = vec![0.0f32; GDN_LAYER_ELEMS];
+        let mut ce_tr = vec![0.0f32; TRACE_LAYER_ELEMS];
+        ce_prev[CONV_ELEMS] = -0.5;
+        let (ko, uo, doff, wo) = (P8_ELEMS, P8_ELEMS + KU_ELEMS, P8_ELEMS + 2 * KU_ELEMS, P8_ELEMS + 2 * KU_ELEMS + D_ELEMS);
+        ce_tr[ko] = 800.0 / 1024.0;
+        ce_tr[wo] = 819.0 / 1024.0;
+        ce_tr[uo] = 821.0 / 1024.0;
+        ce_tr[doff] = 1.0;
+        let ce_oracle_raw = rollback_gdn_scalar_oracle(&ce_prev, &ce_tr, 1, 1, false);
+        let ce_oracle_f16 = rollback_gdn_scalar_oracle(&ce_prev, &ce_tr, 1, 1, true);
+        rollback_gdn_state(&ce_prev, &ce_tr, 1, 1, &mut single_out).unwrap();
+        assert_eq!(single_out[CONV_ELEMS].to_bits(), ce_oracle_raw[CONV_ELEMS].to_bits());
+        let mut ce_prev_v = vec![ce_prev];
+        let mut ce_scratch_v = vec![vec![0.0f32; GDN_LAYER_ELEMS]];
+        rollback_gdn_states_parallel(&mut ce_prev_v, &[ce_tr], 1, 1, &mut ce_scratch_v, true).unwrap();
+        assert_eq!(ce_prev_v[0][CONV_ELEMS].to_bits(), ce_oracle_f16[CONV_ELEMS].to_bits());
     }
 }

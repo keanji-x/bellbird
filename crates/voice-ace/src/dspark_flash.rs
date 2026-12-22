@@ -6,8 +6,8 @@ use crate::{
     assets::AceAssets,
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
     dspark::{
-        dspark_draft_ctrl, generate_dspark_in_memory_with_override, rollback_gdn_state,
-        roundtrip_f16_vec, DsparkBackend, DsparkResult, MarkovHead, VerifyOutput,
+        copy_roundtrip_f16_parallel, dspark_draft_ctrl, generate_dspark_in_memory_with_override,
+        rollback_gdn_states_parallel, DsparkBackend, DsparkResult, MarkovHead, VerifyOutput,
         VerifySingleOutput, DSPARK_BLOCK_SIZE, DSPARK_GDN_HEAD_DIM, DSPARK_GDN_LAYERS_PER_SHARD,
         DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD,
     },
@@ -271,18 +271,13 @@ impl<'a> FlashDsparkBackend<'a> {
             last_hidden.copy_from_slice(&self.hidden_buf[(keep - 1) * LM_WIDTH..keep * LM_WIDTH]);
             self.model.append_kv_pair_rows("dspark_draft", 0, pos, &taps[..keep * DSPARK_TAP_TOTAL_DIM], keep, cancel)?;
             if is_partial {
-                let mut scratch = vec![0.0f32; GDN_SHARD_ELEMS];
-                for vi in 0..n_visits {
-                    rollback_gdn_state(&prev_gdn[vi], &gdn_traces[vi], keep, DSPARK_GDN_LAYERS_PER_SHARD, &mut scratch)?;
-                    roundtrip_f16_vec(&mut scratch)?;
-                    std::mem::swap(&mut prev_gdn[vi], &mut scratch);
-                }
+                let mut scratch = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
+                rollback_gdn_states_parallel(
+                    &mut prev_gdn, &gdn_traces, keep, DSPARK_GDN_LAYERS_PER_SHARD, &mut scratch, true,
+                )?;
                 initial_has_override = true;
             } else {
-                for vi in 0..n_visits {
-                    prev_gdn[vi].copy_from_slice(&gdn_outs[vi]);
-                    roundtrip_f16_vec(&mut prev_gdn[vi])?;
-                }
+                copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn)?;
             }
         }
         Ok((last_hidden, prev_gdn, initial_has_override))
@@ -312,6 +307,19 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     }
 
     fn verify_block(&mut self, pos: usize, tokens: &[usize], gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifyOutput, TtsError> {
+        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+        self.verify_block_into(pos, tokens, gdn_overrides, &mut out, cancel)?;
+        Ok(out)
+    }
+
+    fn verify_block_into(
+        &mut self,
+        pos: usize,
+        tokens: &[usize],
+        gdn_overrides: &[Option<&[f32]>],
+        out: &mut VerifyOutput,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
         let b = DSPARK_BLOCK_SIZE;
         if tokens.len() != b {
             return Err(invalid(format!("verify_block expected {b} tokens, got {}", tokens.len())));
@@ -320,20 +328,30 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
             self.assets.lm_music_embed_row(tok, &mut self.hidden_buf[r * LM_WIDTH..(r + 1) * LM_WIDTH])?;
         }
         let n_visits = self.visits.len();
-        let mut taps = vec![0.0f32; b * DSPARK_TAP_TOTAL_DIM];
-        let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
-        let mut gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
-        self.run_visits(pos, b, gdn_overrides, Some(&mut taps), Some(&mut gdn_outs), Some(&mut gdn_traces), cancel)?;
+        let taps_len = b * DSPARK_TAP_TOTAL_DIM;
+        if out.taps.len() != taps_len {
+            out.taps.resize(taps_len, 0.0);
+        }
+        if out.gdn_outs.len() != n_visits || out.gdn_outs.iter().any(|v| v.len() != GDN_SHARD_ELEMS) {
+            out.gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
+        }
+        if out.gdn_traces.len() != n_visits || out.gdn_traces.iter().any(|v| v.len() != TRACE_SHARD_ELEMS) {
+            out.gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
+        }
+        self.run_visits(pos, b, gdn_overrides, Some(&mut out.taps), Some(&mut out.gdn_outs), Some(&mut out.gdn_traces), cancel)?;
         let norm_w = self.assets.lm_norm_weight();
         rms_norm_rows(&self.hidden_buf, norm_w, &mut self.norm_buf)?;
         let logits = self.model.run("head_raw", &self.norm_buf, cancel)?;
         if logits.len() != b * LM_VOCAB {
             return Err(invalid(format!("verify_block head_raw len {} != {}", logits.len(), b * LM_VOCAB)));
         }
-        let eos_logits = self.hidden_buf.as_chunks::<LM_WIDTH>().0.iter()
-            .map(|row| rms_norm_dot_pair(row, norm_w, &self.emb_eos, &self.emb_im_end))
-            .collect();
-        Ok(VerifyOutput { logits, eos_logits, taps, gdn_outs, gdn_traces })
+        out.logits = logits;
+        out.eos_logits.clear();
+        out.eos_logits.reserve(b);
+        for row in self.hidden_buf.as_chunks::<LM_WIDTH>().0 {
+            out.eos_logits.push(rms_norm_dot_pair(row, norm_w, &self.emb_eos, &self.emb_im_end));
+        }
+        Ok(())
     }
 
     fn verify_single(&mut self, pos: usize, token: usize, gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
@@ -589,5 +607,39 @@ mod tests {
             assert!((st.head_first_vals[1].1 - 7.0).abs() < 1e-5);
             assert!((st.head_first_vals[2].1 - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn verify_block_into_reuses_buffers_across_rounds() {
+        let tmp = crate::TempTestDir::new("dsf_reuse");
+        let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x44; 16]);
+        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+        };
+        write_dspark_audits(&tmp.0, &cfg, true);
+        let state = Arc::new(Mutex::new(TraceState::default()));
+        let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+        let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+        flash.activate_npu().unwrap();
+        let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
+        let ov = vec![None; backend.num_visits()];
+        let toks = [0usize; DSPARK_BLOCK_SIZE];
+        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+        backend.verify_block_into(0, &toks, &ov, &mut out, &CancelToken::new()).unwrap();
+        let taps_ptr = out.taps.as_ptr();
+        let gdn_ptr = out.gdn_outs[0].as_ptr();
+        let trace_ptr = out.gdn_traces[0].as_ptr();
+        let eos_ptr = out.eos_logits.as_ptr();
+        backend.verify_block_into(8, &toks, &ov, &mut out, &CancelToken::new()).unwrap();
+        assert_eq!(out.taps.as_ptr(), taps_ptr);
+        assert_eq!(out.gdn_outs[0].as_ptr(), gdn_ptr);
+        assert_eq!(out.gdn_traces[0].as_ptr(), trace_ptr);
+        assert_eq!(out.eos_logits.as_ptr(), eos_ptr);
     }
 }

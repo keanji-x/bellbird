@@ -20,6 +20,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #ifdef __ANDROID__
 #include <android/log.h>
 #define VOICE_QNN_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "BellbirdQnn", __VA_ARGS__)
@@ -247,7 +251,27 @@ float f16_bits_to_f32(uint16_t h) noexcept {
 }
 
 void convert_f16_to_f32(const uint16_t* src, float* dst, size_t n) noexcept {
-    for (size_t i = 0; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
+    size_t i = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 8u <= n; i += 8u) {
+        const uint16x8_t hw = vld1q_u16(src + i);
+        float32x4_t lo, hi;
+        __asm__(
+            "fcvtl %0.4s, %2.4h\n\t"
+            "fcvtl2 %1.4s, %2.8h"
+            : "=&w"(lo), "=w"(hi)
+            : "w"(hw));
+        vst1q_f32(dst + i, lo);
+        vst1q_f32(dst + i + 4u, hi);
+    }
+    for (; i + 4u <= n; i += 4u) {
+        const uint16x4_t hw = vld1_u16(src + i);
+        float32x4_t lo;
+        __asm__("fcvtl %0.4s, %1.4h" : "=w"(lo) : "w"(hw));
+        vst1q_f32(dst + i, lo);
+    }
+#endif
+    for (; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
 }
 void release_htp_shared(OrtMemoryInfo*& mi, OrtAllocator*& alloc) noexcept {
     const OrtApi& api = Ort::GetApi();

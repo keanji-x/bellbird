@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -1118,6 +1119,10 @@ internal class StereoMusicPlayer(
                     onError(err)
                     return@withReleasablePermit NativeStreamOutcome.Failed(err)
                 }
+                val streamOpenMs = SystemClock.elapsedRealtime()
+                val lastLoggedStage = java.util.concurrent.atomic.AtomicReference("")
+                val streamRole = if (isBackgroundPrebuffer) "bg" else "fg"
+                Log.i("BellbirdMusic", "stream_open role=$streamRole")
                 streamSlot.publish(streamPtr)
                 if (emitProgress || prebufferHeartbeat != null) {
                     val pollProg = LongArray(5)
@@ -1144,6 +1149,14 @@ internal class StereoMusicPlayer(
                                             }
                                         }
                                         if (pollOk) {
+                                            val prevStage = lastLoggedStage.getAndSet(pollStage)
+                                            if (prevStage != pollStage) {
+                                                val elapsed = SystemClock.elapsedRealtime() - streamOpenMs
+                                                Log.i(
+                                                    "BellbirdMusic",
+                                                    "stage=$pollStage role=$streamRole elapsed_ms=$elapsed cur=$pollCur tot=$pollTot",
+                                                )
+                                            }
                                             if (!npuReleaseSignal.isSignaled) {
                                                 npuReleaseSignal.checkFlags(pollFlags, handleNpuReleased)
                                             }
@@ -1208,6 +1221,8 @@ internal class StereoMusicPlayer(
                     onEof = { readStartMs, readEndMs -> onEof(readStartMs, readEndMs, ::stopPoller) },
                     onError = onError,
                 )
+                val totalElapsedMs = SystemClock.elapsedRealtime() - streamOpenMs
+                Log.i("BellbirdMusic", "stream_end role=$streamRole elapsed_ms=$totalElapsedMs outcome=${loopOutcome.javaClass.simpleName}")
                 when (loopOutcome) {
                     MusicStreamLoopResult.Completed -> NativeStreamOutcome.Completed
                     MusicStreamLoopResult.Aborted -> NativeStreamOutcome.Aborted
