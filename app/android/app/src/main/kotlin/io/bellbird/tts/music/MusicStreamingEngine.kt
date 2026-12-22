@@ -138,6 +138,8 @@ internal class StreamingStartGate(
     private var firstBlockLatched = false
     private var firstBlockEndMs = 0L
     private var firstBlockAudioMs = 0L
+    private var initialRawBlockMsLatched = false
+    private var initialRawBlockMs = 0.0
     @Volatile private var npuActiveStartMs: Long = 0L
 
     val isOpened: Boolean
@@ -186,6 +188,10 @@ internal class StreamingStartGate(
         val elapsedMs = (readEndMs - firstBlockEndMs).coerceAtLeast(0L)
         val decodeRtf = elapsedMs.toDouble() / postFirstAudioMs.toDouble()
         val rawMeasuredBlockMs = decodeRtf * STRIDE_AUDIO_MS
+        if (!initialRawBlockMsLatched) {
+            initialRawBlockMs = rawMeasuredBlockMs
+            initialRawBlockMsLatched = true
+        }
         val blockTimeMs = rawMeasuredBlockMs * DECODE_RTF_HEADROOM
         val requiredGpuBufferMs = if (estimatedDurationMs > 0L) {
             val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
@@ -213,8 +219,9 @@ internal class StreamingStartGate(
             if (estimatedDurationMs <= 0L || effectiveWindowStartMs <= 0L || firstBlockEndMs <= effectiveWindowStartMs) {
                 return false
             }
-            // Subtract UN-inflated rawMeasuredBlockMs once (never double-subtract inflated blockTimeMs).
-            val window1ReadyMs = firstBlockEndMs.toDouble() - rawMeasuredBlockMs
+            // Subtract latched same-window initialRawBlockMs once so later cross-window
+            // NPU stalls never shrink estWindowNpuMs.
+            val window1ReadyMs = firstBlockEndMs.toDouble() - initialRawBlockMs
             val estWindowNpuMs = (window1ReadyMs - effectiveWindowStartMs.toDouble()).coerceAtLeast(0.0)
             val totalFrames = ceil(estimatedDurationMs.toDouble() / FRAME_MS).toInt()
             if (totalFrames <= 0) {
@@ -256,7 +263,8 @@ internal class StreamingStartGate(
                 )
                 val needFrames = DECODER_CHUNK_FRAMES + (blockIdx - 1) * DECODER_STRIDE_FRAMES
                 val unlockWinIdx = windowFinalized.indexOfFirst { it >= needFrames }
-                val blockAudioAfterMs = if (unlockWinIdx >= 0) nonFinalAudioMs else targetDurationMs
+                val isFinalBlock = unlockWinIdx < 0 || needFrames >= totalFrames
+                val blockAudioAfterMs = if (isFinalBlock) targetDurationMs else nonFinalAudioMs
                 if (blockAudioAfterMs <= deliveredAudioMs) {
                     blockIdx++
                     continue
