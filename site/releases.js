@@ -5,14 +5,14 @@ const RELEASES = {
       "id": "core_qcom",
       "kind": "core",
       "status": "available",
-      "version": "v0.3.0-rc.2",
-      "fileName": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
-      "bytes": 44535660,
-      "size": "44.5 MB",
-      "sha256": "78dac5f1fe02748ca7d829392e9dcf198f660cf8db6f6ebb663b3f74b5d4e9a1",
-      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/bellbird-v0.3.0-rc.2-qcom-arm64.apk",
-      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.3.0-rc.2/SHA256SUMS.txt",
-      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.3.0-rc.2"
+      "version": "v0.4.0",
+      "fileName": "bellbird-v0.4.0-qcom-arm64.apk",
+      "bytes": 61424681,
+      "size": "61.4 MB",
+      "sha256": "9e9da0244b4724ff6400086992da38b484376bc7f9689ffaa4fa9e68e58a34f0",
+      "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.4.0/bellbird-v0.4.0-qcom-arm64.apk",
+      "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.4.0/SHA256SUMS.txt",
+      "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.4.0"
     },
     "detect": {
       "id": "detect",
@@ -168,7 +168,7 @@ const RELEASES = {
     "zh": "支持具备原生 W4A16 的高通骁龙旗舰芯片（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。",
     "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
   },
-  "coreReady": false,
+  "coreReady": true,
   "minCoreVersion": "v0.4.0",
-  "unverified": true
+  "unverified": false
 };

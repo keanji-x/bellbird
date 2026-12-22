@@ -21,7 +21,7 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 <!-- support:start -->
 支持具备原生 W4A16 的高通骁龙旗舰芯片（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
-1. **安装 1 个高通多架构主程序 APK（`v0.4.0` 即将发布）。** [查看 GitHub Releases ↗](https://github.com/keanji-x/bellbird/releases)
+1. **安装 1 个高通多架构主程序 APK。** [下载 61.4 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.4.0/bellbird-v0.4.0-qcom-arm64.apk)
 2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** 支持 [国内站 ModelScope](https://modelscope.cn/models/KeanjiX/bellbird)、[国际站 Hugging Face](https://huggingface.co/xiejiann/bellbird) 或本地文件夹导入。
 
 | 芯片 | 架构 | 机型记录 | 模型状态 |
@@ -32,7 +32,7 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 | 骁龙 8 Gen 3 | `v75` | 🟡 联想 TB710FU | 即将发布 .bbpack |
 | 骁龙 8 Gen 2 | `v73` |  | 即将发布 .bbpack |
 
-🟢 项目实测　🟡 社区反馈　·　当前版本待验证
+🟢 项目实测　🟡 社区反馈
 <!-- support:end -->
 
 **开始听书**　安装高通多架构主程序 APK，打开 Bellbird 在应用内选源下载 `.bbpack` 模型（国内站 ModelScope / 国际站 Hugging Face / 本地文件夹导入），将 Bellbird 设为系统首选朗读引擎，再到阅读器里选择「系统朗读」。
