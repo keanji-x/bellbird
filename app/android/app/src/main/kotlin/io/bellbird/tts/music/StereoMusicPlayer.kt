@@ -882,7 +882,7 @@ internal class StereoMusicPlayer(
         }
     }
 
-    fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long) {
+    fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long): Boolean {
         val myPlayGen: Long
         val myProducerGen: Long
         val estimatedMs = parseEstimatedDurationMs(requestJson)
@@ -896,7 +896,7 @@ internal class StereoMusicPlayer(
         )
         val fgHandle: StreamProducerHandle
         synchronized(stateLock) {
-            if (destroyed.get() || reloadDrainGate.isDraining()) return
+            if (destroyed.get() || reloadDrainGate.isDraining()) return false
             val (pg, prg) = withLivenessTransition(livenessTransitionSeq) {
                 val nextPlayGen = genGuard.nextPlayback()
                 val nextProdGen = producerGen.incrementAndGet()
@@ -1031,7 +1031,9 @@ internal class StereoMusicPlayer(
                 }
             }
             fgHandle.cancel()
+            return false
         }
+        return true
     }
 
     fun prebufferNext(requestJson: String, segmentId: String, presetId: String, seed: Long) {
@@ -1502,6 +1504,16 @@ internal class StereoMusicPlayer(
         if (emitIdle) pushState(forceServiceSync = true)
     }
 
+    /** Acquires a ref-counted hot-reload drain/reload barrier (pair with [endReloadDrain] in `finally`). */
+    fun beginReloadDrain() {
+        synchronized(stateLock) { reloadDrainGate.begin() }
+    }
+
+    /** Releases a hot-reload drain/reload barrier acquired via [beginReloadDrain]. */
+    fun endReloadDrain() {
+        synchronized(stateLock) { reloadDrainGate.end() }
+    }
+
     /**
      * Stops playback and waits up to [timeoutMs] for all in-flight warmup tickets and
      * foreground/prebuffer native streams to finish tearing down native handles before
@@ -1509,7 +1521,7 @@ internal class StereoMusicPlayer(
      */
     fun stopAndAwaitStreamsIdle(emitIdle: Boolean = true, timeoutMs: Long = 2_000L): Boolean {
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
-        synchronized(stateLock) { reloadDrainGate.begin() }
+        beginReloadDrain()
         try {
             stop(emitIdle = false)
             if (emitIdle) {
@@ -1523,7 +1535,7 @@ internal class StereoMusicPlayer(
             val streamsIdle = streamDrainTracker.awaitIdle(streamsWaitMs)
             return warmupIdle && streamsIdle
         } finally {
-            synchronized(stateLock) { reloadDrainGate.end() }
+            endReloadDrain()
         }
     }
 

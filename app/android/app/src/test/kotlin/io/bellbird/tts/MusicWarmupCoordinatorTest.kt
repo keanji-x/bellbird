@@ -470,12 +470,16 @@ class MusicWarmupCoordinatorTest {
             assertTrue(t1.cancelled.get())
             assertFalse(t2.cancelled.get())
 
+            val waitLoopEntered = CountDownLatch(1)
             val awaitReturned = CountDownLatch(1)
             val permitFreeImmediately = AtomicBoolean(false)
             val startThread = Thread {
                 val ok = coord.awaitOrCancelForStart(
                     presetId = "preset_3",
-                    shouldAbort = { false },
+                    shouldAbort = {
+                        waitLoopEntered.countDown()
+                        false
+                    },
                     pollMs = 5L,
                 )
                 assertTrue(ok)
@@ -487,8 +491,10 @@ class MusicWarmupCoordinatorTest {
             }
             startThread.start()
 
-            // Deterministically wait for t2 cancellation instead of sleeping.
-            assertTrue(t2Cancelled.await(2, TimeUnit.SECONDS))
+            // Deterministically wait for the coordinator to enter its wait loop AND for t2's done latch.
+            assertTrue(waitLoopEntered.await(2, TimeUnit.SECONDS))
+            assertTrue(t2.done.await(2, TimeUnit.SECONDS))
+            assertTrue(t2.cancelled.get())
             assertEquals("unstarted cancelled t2 latch must reach 0", 0L, t2.done.count)
             assertEquals("t1 must still hold NPU", 1L, t1.done.count)
             assertEquals("startSegment must still wait for superseded t1", 1L, awaitReturned.count)
@@ -563,12 +569,16 @@ class MusicWarmupCoordinatorTest {
                 },
             )
 
+            val waitLoopEntered = CountDownLatch(1)
             val awaitReturned = CountDownLatch(1)
             val permitFreeImmediately = AtomicBoolean(false)
             val startThread = Thread {
                 val ok = coord.awaitOrCancelForStart(
                     presetId = "preset_2",
-                    shouldAbort = { false },
+                    shouldAbort = {
+                        waitLoopEntered.countDown()
+                        false
+                    },
                     pollMs = 5L,
                 )
                 assertTrue(ok)
@@ -579,7 +589,8 @@ class MusicWarmupCoordinatorTest {
             }
             startThread.start()
 
-            // Verify t1 is still unwinding and awaitOrCancelForStart("preset_2") did NOT cancel t2.
+            // Deterministically wait for the coordinator to enter its wait loop before releasing t1.
+            assertTrue(waitLoopEntered.await(2, TimeUnit.SECONDS))
             assertEquals(1L, t1.done.count)
             assertFalse("same-preset start must NOT cancel active queued t2", t2Cancelled.get())
             assertEquals(1L, awaitReturned.count)

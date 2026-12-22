@@ -36,8 +36,12 @@ internal class MusicChannelHandler(
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    musicPlayer.startSegment(requestJson, segmentId, presetId, seed)
-                    result.success(mapOf("ok" to true, "code" to "OK"))
+                    val accepted = musicPlayer.startSegment(requestJson, segmentId, presetId, seed)
+                    if (accepted) {
+                        result.success(mapOf("ok" to true, "code" to "OK"))
+                    } else {
+                        result.success(mapOf("ok" to false, "code" to "ENGINE_RELOADING"))
+                    }
                 }
             }
             "musicPrebufferNext" -> {

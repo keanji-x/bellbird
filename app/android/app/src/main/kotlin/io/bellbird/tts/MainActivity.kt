@@ -141,6 +141,8 @@ class MainActivity : FlutterActivity() {
                     musicPlayer.stopAndAwaitStreamsIdle(emitIdle = true)
                 }
             },
+            beginReloadDrain = { musicPlayer.beginReloadDrain() },
+            endReloadDrain = { musicPlayer.endReloadDrain() },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, modelsHandler, musicHandler)
 

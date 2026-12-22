@@ -1119,11 +1119,18 @@ class StreamingPrebufferHandoffTest {
     fun reloadDrainGateAndTrackedStreamRunnableDrainQueuedTasksToZero() {
         val gate = ReloadDrainGate()
         assertFalse(gate.isDraining())
+        // Simulate ModelsChannelHandler holding outer beginReloadDrain() across BOTH
+        // stopAndAwaitStreamsIdle() (inner begin/end) AND EngineBridge.reloadModel().
         gate.begin()
         gate.begin()
         assertTrue(gate.isDraining())
+        // stopAndAwaitStreamsIdle() returns -> inner end() runs, but reloadModel() has not finished yet!
         gate.end()
-        assertTrue(gate.isDraining())
+        assertTrue(
+            "drain gate must remain closed between stopAndAwaitStreamsIdle return and reloadModel completion",
+            gate.isDraining(),
+        )
+        // Only once endReloadDrain() runs in finally does the gate reopen.
         gate.end()
         assertFalse(gate.isDraining())
         gate.end()

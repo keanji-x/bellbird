@@ -4733,5 +4733,58 @@ void main() {
 
       ctrl.dispose();
     });
+
+    test('MF-2 P1: start(B) rejected during reload after stop(A) settles cleanly to idle (not stuck generating)', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final segA = fake.musicStartCalls.first.segmentId;
+
+      // Segment A plays, then ends naturally (idle with no prebuffer) -> controller
+      // optimistically calls startSegment(B) while reload drain begins.
+      final startBGate = Completer<bool>();
+      fake.musicStartGate = startBGate;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 2);
+      final segB = fake.musicStartCalls.last.segmentId;
+      expect(segB, isNot(segA));
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // remoteAction='stop' carries old non-empty segmentId A -> session filter drops it
+      // because current _segmentId is already optimistic B!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          remoteAction: 'stop',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // Native musicStartSegment(B) returns rejected (false / ENGINE_RELOADING) ->
+      // controller MUST exit optimistic generating and settle cleanly to idle!
+      startBGate.complete(false);
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.continuousRadioActive, isFalse);
+      expect(fake.musicStartCalls.length, 2);
+
+      ctrl.dispose();
+    });
   });
 }

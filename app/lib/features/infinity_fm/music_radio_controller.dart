@@ -664,8 +664,11 @@ class MusicRadioController extends ChangeNotifier {
     if (!ok && _segmentId == segId) {
       _prebuffer.setAwaitingStartSegmentId(null);
       _continuousRadioActive = false;
-      _state = MusicPlaybackState.error;
-      _errorMessage = 'START_FAILED';
+      _state = MusicPlaybackState.idle;
+      _stage = MusicGenStage.none;
+      _stageCurrent = 0;
+      _stageTotal = 0;
+      _errorMessage = null;
       _notify();
     }
   }
