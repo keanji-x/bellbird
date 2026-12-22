@@ -2271,4 +2271,165 @@ class ModelDownloadAndImportTest {
         val tracker = ActiveDownloadTracker()
         assertNull(tracker.currentSnapshot())
     }
+
+    @Test
+    fun isHiddenOrTrashedSafDocumentFiltersTrashedPendingAndHiddenEntries() {
+        val extStorage = "com.android.externalstorage.documents"
+        val downloads = "com.android.providers.downloads.documents"
+        val cloud = "com.example.cloud.documents"
+
+        // ExternalStorageProvider: Android 11+ MediaStore-trashed file with stripped _display_name.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/.trashed-1800496918-bellbird-ace-v79.bbpack",
+                "bellbird-ace-v79.bbpack",
+                extStorage,
+            ),
+        )
+        // ExternalStorageProvider: trashed file at volume root.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:.trashed-1800496918-model.qtts",
+                "model.qtts",
+                extStorage,
+            ),
+        )
+        // ExternalStorageProvider: pending MediaStore file and hidden parent folder.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/.pending-1700000000-model.bbpack",
+                "model.bbpack",
+                extStorage,
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/.Trash/model.bbpack",
+                "model.bbpack",
+                extStorage,
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/.trashed-1800496918-model.bbpack/",
+                "model.bbpack",
+                extStorage,
+            ),
+        )
+        // Second colon regression: only the first volume prefix colon is stripped.
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/name:.v2.bbpack",
+                "name:.v2.bbpack",
+                extStorage,
+            ),
+        )
+        // ExternalStorageProvider: normal active files and mid-name dots.
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/bellbird-ace-v79-v2.bbpack",
+                "bellbird-ace-v79-v2.bbpack",
+                extStorage,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/v0.5.0/model.qtts",
+                "model.qtts",
+                extStorage,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/bellbird-ace-v79-v2.bbpack/",
+                "bellbird-ace-v79-v2.bbpack",
+                extStorage,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "primary:Download/BellbirdFM/model.bbpack",
+                null,
+                extStorage,
+            ),
+        )
+
+        // DownloadsProvider: raw: paths are path-based; non-raw IDs stay opaque.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "raw:/storage/emulated/0/Download/.trashed-1800496918-model.bbpack",
+                "model.bbpack",
+                downloads,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "raw:/storage/emulated/0/Download/model.bbpack",
+                "model.bbpack",
+                downloads,
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "raw:/storage/emulated/0/Download/.hidden/model.bbpack",
+                "model.bbpack",
+                downloads,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "msf:12345",
+                "model.bbpack",
+                downloads,
+            ),
+        )
+
+        // Opaque / unknown providers: arbitrary dot-segments in docId must NOT be rejected.
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "cloud:.token42",
+                "model.bbpack",
+                cloud,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "cloud:objects/.index/42",
+                "model.bbpack",
+                cloud,
+            ),
+        )
+        assertFalse(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("document:987", "model.qtts"),
+        )
+        // Opaque provider with hidden displayName (raw and leading whitespace).
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("msf:42", ".hidden.bbpack", cloud),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument("msf:42", " .hidden.bbpack", null),
+        )
+        // Opaque / unknown provider with explicit MediaStore trashed/pending marker on leaf.
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "cloud:.trashed-1800496918-model.bbpack",
+                "model.bbpack",
+                cloud,
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "cloud:objects/.pending-1700000000-model.qtts",
+                "model.qtts",
+                null,
+            ),
+        )
+        assertTrue(
+            LocalModelImporter.isHiddenOrTrashedSafDocument(
+                "unknown:folder/.trashed-1800496918-model.bbpack/",
+                "model.bbpack",
+                null,
+            ),
+        )
+    }
 }
