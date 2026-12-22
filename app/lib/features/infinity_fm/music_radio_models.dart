@@ -111,8 +111,21 @@ class RadioPreset {
   }
 }
 
+/// DiT diffusion render profile mapping to `MusicRequestParams` (`dit_steps` / `dit_cache`).
+enum MusicRenderMode {
+  turbo(ditSteps: 8, ditCache: 1),
+  studio(ditSteps: 15, ditCache: 0);
+
+  const MusicRenderMode({required this.ditSteps, required this.ditCache});
+
+  final int ditSteps;
+  final int ditCache;
+}
+
 /// Active radio tuning parameters serialized to `MusicRequestParams` JSON.
 class MusicTuneConfig {
+  static const double fastStartDurationSecs = 5.12;
+
   const MusicTuneConfig({
     this.presetId = 'lofi_piano',
     this.customCaption = '',
@@ -121,6 +134,8 @@ class MusicTuneConfig {
     this.keyscale,
     this.durationSecs = 30.0,
     this.rollingContinuation = false,
+    this.fastStart = true,
+    this.renderMode = MusicRenderMode.turbo,
   });
 
   final String presetId;
@@ -136,6 +151,13 @@ class MusicTuneConfig {
   /// When enabled, carries trailing latent motifs across segments in the same
   /// channel session (`continue_rolling` + `rolling_session_id`).
   final bool rollingContinuation;
+
+  /// When enabled, interactive fresh starts request a short 5.12s (128f) opening
+  /// segment while prebuffered and subsequent segments keep full duration.
+  final bool fastStart;
+
+  /// DiT diffusion steps/cache profile (`turbo` 9-NFE vs `studio` 16-NFE).
+  final MusicRenderMode renderMode;
 
   RadioPreset get preset => RadioPreset.byId(presetId);
 
@@ -169,14 +191,21 @@ class MusicTuneConfig {
     required int seed,
     String? rollingSessionId,
     bool? continueRolling,
+    double? durationSecsOverride,
   }) {
     final sid = rollingSessionId?.trim() ?? '';
     final shouldContinue =
         (continueRolling ?? rollingContinuation) && sid.isNotEmpty;
+    final reqDuration = (durationSecsOverride ?? effectiveDurationSecs).clamp(
+      2.0,
+      120.0,
+    );
     final payload = <String, Object?>{
       'caption': effectiveCaption,
       'lyrics': effectiveLyrics,
-      'duration_secs': effectiveDurationSecs,
+      'duration_secs': reqDuration,
+      'dit_steps': renderMode.ditSteps,
+      'dit_cache': renderMode.ditCache,
       'bpm': effectiveBpm,
       'keyscale': effectiveKeyscale,
       'timesignature': preset.timesignature,
@@ -199,6 +228,8 @@ class MusicTuneConfig {
     bool clearKeyscale = false,
     double? durationSecs,
     bool? rollingContinuation,
+    bool? fastStart,
+    MusicRenderMode? renderMode,
   }) {
     return MusicTuneConfig(
       presetId: presetId ?? this.presetId,
@@ -210,6 +241,8 @@ class MusicTuneConfig {
       keyscale: clearKeyscale ? null : (keyscale ?? this.keyscale),
       durationSecs: durationSecs ?? this.durationSecs,
       rollingContinuation: rollingContinuation ?? this.rollingContinuation,
+      fastStart: fastStart ?? this.fastStart,
+      renderMode: renderMode ?? this.renderMode,
     );
   }
 
@@ -223,7 +256,9 @@ class MusicTuneConfig {
           other.bpm == bpm &&
           other.keyscale == keyscale &&
           other.durationSecs == durationSecs &&
-          other.rollingContinuation == rollingContinuation;
+          other.rollingContinuation == rollingContinuation &&
+          other.fastStart == fastStart &&
+          other.renderMode == renderMode;
 
   @override
   int get hashCode => Object.hash(
@@ -234,6 +269,8 @@ class MusicTuneConfig {
     keyscale,
     durationSecs,
     rollingContinuation,
+    fastStart,
+    renderMode,
   );
 }
 
