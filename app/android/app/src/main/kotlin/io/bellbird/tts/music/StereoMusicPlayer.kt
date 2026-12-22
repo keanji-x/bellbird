@@ -23,6 +23,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+internal enum class StartSegmentOutcome {
+    STARTED,
+    RELOADING,
+    FAILED,
+}
+
 /** 48 kHz Stereo `AudioTrack` player with serialized generation, prebuffering, 2 s equal-power crossfade, and 30 s ring buffer. */
 internal class StereoMusicPlayer(
     private val appContext: Context,
@@ -882,7 +888,7 @@ internal class StereoMusicPlayer(
         }
     }
 
-    fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long): Boolean {
+    fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long): StartSegmentOutcome {
         val myPlayGen: Long
         val myProducerGen: Long
         val estimatedMs = parseEstimatedDurationMs(requestJson)
@@ -896,7 +902,8 @@ internal class StereoMusicPlayer(
         )
         val fgHandle: StreamProducerHandle
         synchronized(stateLock) {
-            if (destroyed.get() || reloadDrainGate.isDraining()) return false
+            if (destroyed.get()) return StartSegmentOutcome.FAILED
+            if (reloadDrainGate.isDraining()) return StartSegmentOutcome.RELOADING
             val (pg, prg) = withLivenessTransition(livenessTransitionSeq) {
                 val nextPlayGen = genGuard.nextPlayback()
                 val nextProdGen = producerGen.incrementAndGet()
@@ -1031,9 +1038,9 @@ internal class StereoMusicPlayer(
                 }
             }
             fgHandle.cancel()
-            return false
+            return StartSegmentOutcome.FAILED
         }
-        return true
+        return StartSegmentOutcome.STARTED
     }
 
     fun prebufferNext(requestJson: String, segmentId: String, presetId: String, seed: Long) {

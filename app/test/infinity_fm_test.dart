@@ -1975,7 +1975,7 @@ void main() {
     });
 
     test('opGen guard blocks stale SUPERSEDED favorite and stale startSegment responses', () async {
-      final startGate = Completer<bool>();
+      final startGate = Completer<({bool ok, bool reloading})>();
       fake.musicStartGate = startGate;
       final startFuture = ctrl.togglePlayPause();
 
@@ -1990,7 +1990,7 @@ void main() {
       expect(ctrl.playingFavoriteId, 'fav_new');
 
       // Stale startSegment fails and stale fav_old returns SUPERSEDED -> must not clobber fav_new.
-      startGate.complete(false);
+      startGate.complete((ok: false, reloading: false));
       favGate.complete((ok: false, code: 'SUPERSEDED'));
       await Future.wait([startFuture, fav1Future]);
       expect(ctrl.playingFavoriteId, 'fav_new');
@@ -4743,10 +4743,11 @@ void main() {
       await ctrl.activate();
       await ctrl.togglePlayPause();
       final segA = fake.musicStartCalls.first.segmentId;
+      expect(ctrl.segmentsPlayed, 1);
 
       // Segment A plays, then ends naturally (idle with no prebuffer) -> controller
       // optimistically calls startSegment(B) while reload drain begins.
-      final startBGate = Completer<bool>();
+      final startBGate = Completer<({bool ok, bool reloading})>();
       fake.musicStartGate = startBGate;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -4760,6 +4761,7 @@ void main() {
       final segB = fake.musicStartCalls.last.segmentId;
       expect(segB, isNot(segA));
       expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.segmentsPlayed, 1);
 
       // remoteAction='stop' carries old non-empty segmentId A -> session filter drops it
       // because current _segmentId is already optimistic B!
@@ -4776,13 +4778,49 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.generating);
 
-      // Native musicStartSegment(B) returns rejected (false / ENGINE_RELOADING) ->
-      // controller MUST exit optimistic generating and settle cleanly to idle!
-      startBGate.complete(false);
+      // Native musicStartSegment(B) returns ENGINE_RELOADING ->
+      // controller performs full explicit-stop cleanup: idle, empty segmentId,
+      // segmentsPlayed unchanged, error null.
+      startBGate.complete((ok: false, reloading: true));
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.segmentId, isEmpty);
+      expect(ctrl.segmentsPlayed, 1);
+      expect(ctrl.errorMessage, isNull);
       expect(ctrl.continuousRadioActive, isFalse);
       expect(fake.musicStartCalls.length, 2);
+
+      // Subsequent fresh user play works cleanly after reload completes.
+      fake.musicStartGate = null;
+      await ctrl.togglePlayPause();
+      expect(fake.musicStartCalls.length, 3);
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.segmentsPlayed, 2);
+
+      ctrl.dispose();
+    });
+
+    test('MF-2 P2: real startSegment failure preserves error state and START_FAILED', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+        ..musicStartResult = (ok: false, reloading: false);
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+
+      expect(ctrl.state, MusicPlaybackState.error);
+      expect(ctrl.errorMessage, 'START_FAILED');
+      expect(ctrl.segmentsPlayed, 0);
+      expect(ctrl.continuousRadioActive, isFalse);
+
+      // Retry succeeds cleanly.
+      fake.musicStartResult = (ok: true, reloading: false);
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.errorMessage, isNull);
+      expect(ctrl.segmentsPlayed, 1);
 
       ctrl.dispose();
     });

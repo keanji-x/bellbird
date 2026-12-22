@@ -646,10 +646,9 @@ class MusicRadioController extends ChangeNotifier {
     _lastObservedPosMs = 0;
     _durationMs = (reqDuration * 1000).round();
     _amplitude = 0.0;
-    _segmentsPlayed++;
     _notify();
 
-    final ok = await bridge.musicStartSegment(
+    final res = await bridge.musicStartSegment(
       requestJson: _tune.toRequestJson(
         seed: seed,
         rollingSessionId: activeSid,
@@ -661,14 +660,23 @@ class MusicRadioController extends ChangeNotifier {
       seed: seed,
     );
     if (_disposed || gen != _opGen) return;
-    if (!ok && _segmentId == segId) {
+    if (res.ok) {
+      _segmentsPlayed++;
+      _notify();
+      return;
+    }
+    if (res.reloading && _segmentId == segId) {
+      _explicitlyStopped = true;
+      _continuousRadioActive = false;
+      _resetToIdleSnapshot(clearError: true);
+      _notify();
+      return;
+    }
+    if (_segmentId == segId) {
       _prebuffer.setAwaitingStartSegmentId(null);
       _continuousRadioActive = false;
-      _state = MusicPlaybackState.idle;
-      _stage = MusicGenStage.none;
-      _stageCurrent = 0;
-      _stageTotal = 0;
-      _errorMessage = null;
+      _state = MusicPlaybackState.error;
+      _errorMessage = 'START_FAILED';
       _notify();
     }
   }

@@ -12,7 +12,7 @@ abstract class MusicBridgeApi {
     required String requestJson,
     required String presetId,
   });
-  Future<bool> musicStartSegment({
+  Future<({bool ok, bool reloading})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
@@ -88,7 +88,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
-  Future<bool> musicStartSegment({
+  Future<({bool ok, bool reloading})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
@@ -104,9 +104,11 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seed': seed,
         },
       );
-      return raw?['ok'] == true;
+      final ok = raw?['ok'] == true;
+      final code = raw?['code']?.toString();
+      return (ok: ok, reloading: !ok && code == 'ENGINE_RELOADING');
     } on Exception {
-      return false;
+      return (ok: false, reloading: false);
     }
   }
 

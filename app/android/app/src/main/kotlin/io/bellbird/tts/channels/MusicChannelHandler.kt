@@ -3,6 +3,7 @@ package io.bellbird.tts.channels
 import android.app.Activity
 import android.content.Context
 import io.bellbird.tts.TtsMethodHandler
+import io.bellbird.tts.music.StartSegmentOutcome
 import io.bellbird.tts.music.StereoMusicPlayer
 import io.bellbird.tts.submitOrCancel
 import io.flutter.plugin.common.MethodCall
@@ -36,11 +37,10 @@ internal class MusicChannelHandler(
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    val accepted = musicPlayer.startSegment(requestJson, segmentId, presetId, seed)
-                    if (accepted) {
-                        result.success(mapOf("ok" to true, "code" to "OK"))
-                    } else {
-                        result.success(mapOf("ok" to false, "code" to "ENGINE_RELOADING"))
+                    when (musicPlayer.startSegment(requestJson, segmentId, presetId, seed)) {
+                        StartSegmentOutcome.STARTED -> result.success(mapOf("ok" to true, "code" to "OK"))
+                        StartSegmentOutcome.RELOADING -> result.success(mapOf("ok" to false, "code" to "ENGINE_RELOADING"))
+                        StartSegmentOutcome.FAILED -> result.success(mapOf("ok" to false, "code" to "START_FAILED"))
                     }
                 }
             }
