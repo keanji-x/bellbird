@@ -15,6 +15,7 @@ import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.Outcome
 import io.bellbird.tts.diagnostics.PublicSelfCheck
 import io.bellbird.tts.diagnostics.SelfCheckGate
+import io.bellbird.tts.diagnostics.benchmarkDurationMs
 import io.bellbird.tts.diagnostics.buildDiagnosticSnapshot
 import io.bellbird.tts.diagnostics.computeRealTimeFactor
 import io.bellbird.tts.packaging.BbpackInstaller
@@ -337,7 +338,7 @@ internal class DiagnosticsChannelHandler(
                 val check = if (!isMusic) Diagnostics.selfCheck else null
                 val snap = clip?.snapshot ?: EngineBridge.currentSnapshot()
                 val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()
-                val rtf = if (isMusic) musicResult?.rtf else computeRealTimeFactor(check?.elapsedMs, check?.audioMs ?: 0.0)
+                val rtf = if (isMusic) musicResult?.rtf else computeRealTimeFactor(benchmarkDurationMs(check), check?.audioMs ?: 0.0)
                 val firstPcmMs = if (isMusic) musicResult?.firstPcmMs else check?.firstPcmMs
                 val modelName = snap?.modelName.orEmpty().trim()
                 val modelSourceKey = snap?.modelSourceKey.orEmpty().trim()

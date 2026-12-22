@@ -11,6 +11,7 @@
 #include "cache_identity.h"
 #include "voice_accel_plugin.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -411,12 +412,13 @@ inline bool all_f32_finite(const float* data, size_t n) noexcept {
 
 // Validate finiteness of ALL KvStateful outputs (x_out + every layer's k_out/v_out)
 // before committing any slice into the persistent KV cache.
+template <typename FloatContainer>
 inline bool validate_kv_outputs_finite(
-    const float*                           x_out,
-    size_t                                 x_elems,
-    const std::vector<std::vector<float>>& k_outs,
-    const std::vector<std::vector<float>>& v_outs,
-    size_t                                 kv_elems_per_layer
+    const float*                       x_out,
+    size_t                             x_elems,
+    const std::vector<FloatContainer>& k_outs,
+    const std::vector<FloatContainer>& v_outs,
+    size_t                             kv_elems_per_layer
 ) noexcept {
     if (!all_f32_finite(x_out, x_elems)) return false;
     if (k_outs.size() != v_outs.size()) return false;
@@ -434,15 +436,16 @@ inline bool validate_kv_outputs_finite(
 
 // Strided variant for chunked prefill outputs shaped [1, kv_heads, chunk_seq, head_dim],
 // validating only the active [0..valid_seq) prefix per head that will be scattered into KV.
+template <typename FloatContainer>
 inline bool validate_kv_chunk_outputs_finite(
-    const float*                           x_out,
-    size_t                                 x_valid_elems,
-    const std::vector<std::vector<float>>& k_outs,
-    const std::vector<std::vector<float>>& v_outs,
-    size_t                                 kv_heads,
-    size_t                                 chunk_seq,
-    size_t                                 valid_seq,
-    size_t                                 head_dim
+    const float*                       x_out,
+    size_t                             x_valid_elems,
+    const std::vector<FloatContainer>& k_outs,
+    const std::vector<FloatContainer>& v_outs,
+    size_t                             kv_heads,
+    size_t                             chunk_seq,
+    size_t                             valid_seq,
+    size_t                             head_dim
 ) noexcept {
     if (valid_seq > chunk_seq) return false;
     if (valid_seq == chunk_seq) {
@@ -471,6 +474,130 @@ inline bool validate_kv_chunk_outputs_finite(
         }
     }
     return true;
+}
+
+// Type-erased allocator hook for `FloatBuf` (keeps `graph_plan.h` ORT-free and host-testable).
+struct FloatAllocOps {
+    void* ctx = nullptr;
+    void* (*alloc)(void* ctx, size_t bytes) noexcept = nullptr;
+    void  (*free)(void* ctx, void* ptr) noexcept = nullptr;
+
+    bool valid() const noexcept {
+        return ctx != nullptr && alloc != nullptr && free != nullptr;
+    }
+};
+
+// Move-only RAII float32 buffer backed by either an external shared-memory allocator
+// (e.g. QnnHtpShared FastRPC memory) or a standard CPU `std::vector<float>` fallback.
+// When backed by shared memory, the allocator behind `alloc_ops_.ctx` MUST outlive `FloatBuf`.
+class FloatBuf {
+public:
+    FloatBuf() noexcept = default;
+    ~FloatBuf() noexcept { reset(); }
+
+    FloatBuf(const FloatBuf&) = delete;
+    FloatBuf& operator=(const FloatBuf&) = delete;
+
+    FloatBuf(FloatBuf&& other) noexcept
+        : fallback_(std::move(other.fallback_)),
+          alloc_ops_(other.alloc_ops_),
+          shared_ptr_(other.shared_ptr_),
+          len_(other.len_) {
+        other.alloc_ops_ = FloatAllocOps{};
+        other.shared_ptr_ = nullptr;
+        other.len_ = 0u;
+    }
+
+    FloatBuf& operator=(FloatBuf&& other) noexcept {
+        if (this != &other) {
+            reset();
+            fallback_ = std::move(other.fallback_);
+            alloc_ops_ = other.alloc_ops_;
+            shared_ptr_ = other.shared_ptr_;
+            len_ = other.len_;
+            other.alloc_ops_ = FloatAllocOps{};
+            other.shared_ptr_ = nullptr;
+            other.len_ = 0u;
+        }
+        return *this;
+    }
+
+    bool try_assign_shared(FloatAllocOps ops, size_t count, float fill_value) noexcept {
+        reset();
+        if (!ops.valid()) return false;
+        if (count == 0u) return true;
+        if (count > std::numeric_limits<size_t>::max() / sizeof(float)) return false;
+        void* raw = ops.alloc(ops.ctx, count * sizeof(float));
+        if (raw == nullptr) return false;
+        alloc_ops_ = ops;
+        shared_ptr_ = static_cast<float*>(raw);
+        len_ = count;
+        if (fill_value == 0.0f) {
+            std::memset(shared_ptr_, 0, count * sizeof(float));
+        } else {
+            std::fill_n(shared_ptr_, count, fill_value);
+        }
+        return true;
+    }
+
+    void assign_cpu(size_t count, float fill_value) {
+        reset();
+        fallback_.assign(count, fill_value);
+        len_ = count;
+    }
+
+    void clear() noexcept { reset(); }
+
+    void reset() noexcept {
+        if (shared_ptr_ != nullptr) {
+            if (alloc_ops_.free != nullptr) {
+                alloc_ops_.free(alloc_ops_.ctx, shared_ptr_);
+            }
+            shared_ptr_ = nullptr;
+        }
+        alloc_ops_ = FloatAllocOps{};
+        std::vector<float>().swap(fallback_);
+        len_ = 0u;
+    }
+
+    float* data() noexcept { return shared_ptr_ != nullptr ? shared_ptr_ : fallback_.data(); }
+    const float* data() const noexcept { return shared_ptr_ != nullptr ? shared_ptr_ : fallback_.data(); }
+    size_t size() const noexcept { return shared_ptr_ != nullptr ? len_ : fallback_.size(); }
+    bool empty() const noexcept { return size() == 0u; }
+    bool is_shared() const noexcept { return shared_ptr_ != nullptr; }
+
+    float& operator[](size_t i) noexcept { return data()[i]; }
+    const float& operator[](size_t i) const noexcept { return data()[i]; }
+
+    float* begin() noexcept { return data(); }
+    float* end() noexcept { return data() + size(); }
+    const float* begin() const noexcept { return data(); }
+    const float* end() const noexcept { return data() + size(); }
+
+private:
+    std::vector<float> fallback_;
+    FloatAllocOps      alloc_ops_{};
+    float*             shared_ptr_ = nullptr;
+    size_t             len_ = 0u;
+};
+
+// Two-stage `QnnHtpShared` allocator lookup policy:
+//   1. Try direct `(OrtDeviceAllocator, 0, OrtMemTypeDefault)` lookup (`try_direct()`).
+//   2. Only when `allow_input_probe` is true (uniform-domain executors: KvStateful / Stateless),
+//      fall back to probing session input MemoryInfo descriptors via `try_probe()`.
+// Existing executors (`RecurrentStateful`, `KvPairStateful`) keep `allow_input_probe=false`
+// so their pre-existing allocator discovery behavior is unchanged.
+template <typename DirectFn, typename ProbeFn>
+inline bool resolve_htp_shared_allocator(
+    bool       enabled,
+    bool       allow_input_probe,
+    DirectFn&& try_direct,
+    ProbeFn&&  try_probe
+) {
+    if (!enabled) return false;
+    if (try_direct()) return true;
+    if (!allow_input_probe) return false;
+    return try_probe();
 }
 
 inline constexpr bool is_f16_finite_bits(uint16_t h) noexcept {

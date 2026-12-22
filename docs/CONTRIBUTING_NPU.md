@@ -117,6 +117,10 @@ cargo test -p voice-hal --features device-probe
    cargo test -p voice-hal --features device-probe
    ```
 
+> **Troubleshooting (Android 17 & HyperOS):**
+> - **Android 17 (API 37) NPU scheduling:** On Android 17 devices, invoking QNN NPU directly from `adb shell` (`voice-cli`) can be rejected by the OS NPU scheduler (e.g., `QNN_DEVICE_ERROR_INVALID_CONFIG`), which does not by itself imply incompatible graphs or plugins. Compare against a foreground Activity context (an installed APK or foreground test harness) to separate scheduler rejection from graph/plugin faults; adding a foreground verification mode to `scripts/contrib-npu-verify.sh` is planned as follow-up work.
+> - **HyperOS background freezing (`PowerKeeper`):** If system TTS stalls a few seconds after switching to a reader app and `logcat` shows `freezeUid SUCCESS ... reason=tobg` for the `io.bellbird.tts` UID, the process was likely frozen by HyperOS rather than crashing in the engine or NPU. Enable **Autostart** and set **Battery saver → No restrictions** under **App Info → Bellbird**, then retest.
+
 ---
 
 ## Level 2 · Standalone Accelerator Backend Plugin PR (ABI v3)

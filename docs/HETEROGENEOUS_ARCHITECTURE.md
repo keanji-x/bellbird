@@ -53,7 +53,7 @@ flowchart TB
     end
 
     subgraph Plugins["可选独立插件 .so (不编进 libvoice_engine.so)"]
-        QNN["libvoice_plugin_qnn.so (src/ 4 模式执行器: Stateless/KvStateful/RecurrentStateful/KvPairStateful + cache_identity.h)"]
+        QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81/v85 · src/ 4 模式执行器 + cache_identity.h)"]
         Future["LiteRT (voice-plugin-litert) / 未来可扩展: CoreML / Vulkan"]
     end
 

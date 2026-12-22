@@ -7,7 +7,7 @@ Layer 1: Hardware Truth          Layer 2: Build & Staging            Layer 3: Ru
 ─────────────────────────        ────────────────────────────        ───────────────────────────────
 crates/voice-hal/                build/profiles/*.toml               crates/voice-runtime/src/
   soc_registry.toml                (_base -> _voxcpm2_qnn_full       ModelLoadConfig {
-  - [[hexagon_arch]]                 -> voxcpm2-npu-v{69,75,79,81})    vocoder_precision,
+  - [[hexagon_arch]]                 -> voxcpm2-npu-v{69,75,79,81,85}) vocoder_precision,
   - [[soc]]                        scripts/build-apk.py                accel: AccelOffloadConfig {
                                    -> accel_bundle_manifest.json         policy: AccelPolicy,
                                    -> Android .accel_staged_manifest     plugin_dir, graph_dir,

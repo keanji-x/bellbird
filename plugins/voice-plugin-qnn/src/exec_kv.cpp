@@ -7,21 +7,21 @@ namespace voice_qnn_plugin {
 namespace {
 
 struct LmIoBindingTarget {
-    std::vector<float>*              x_in_buf = nullptr;
-    std::vector<float>*              x_out_buf = nullptr;
-    std::vector<float>*              mask_buf = nullptr;
-    std::vector<float>*              cos_buf = nullptr;
-    std::vector<float>*              sin_buf = nullptr;
-    std::vector<std::vector<float>>* k_in_bufs = nullptr;
-    std::vector<std::vector<float>>* v_in_bufs = nullptr;
-    std::vector<std::vector<float>>* k_out_bufs = nullptr;
-    std::vector<std::vector<float>>* v_out_bufs = nullptr;
-    std::vector<std::string>*        in_name_strs = nullptr;
-    std::vector<const char*>*        in_names = nullptr;
-    std::vector<Ort::Value>*         in_tensors = nullptr;
-    std::vector<std::string>*        out_name_strs = nullptr;
-    std::vector<const char*>*        out_names = nullptr;
-    std::vector<Ort::Value>*         out_tensors = nullptr;
+    voice_qnn::FloatBuf*              x_in_buf = nullptr;
+    voice_qnn::FloatBuf*              x_out_buf = nullptr;
+    voice_qnn::FloatBuf*              mask_buf = nullptr;
+    voice_qnn::FloatBuf*              cos_buf = nullptr;
+    voice_qnn::FloatBuf*              sin_buf = nullptr;
+    std::vector<voice_qnn::FloatBuf>* k_in_bufs = nullptr;
+    std::vector<voice_qnn::FloatBuf>* v_in_bufs = nullptr;
+    std::vector<voice_qnn::FloatBuf>* k_out_bufs = nullptr;
+    std::vector<voice_qnn::FloatBuf>* v_out_bufs = nullptr;
+    std::vector<std::string>*         in_name_strs = nullptr;
+    std::vector<const char*>*         in_names = nullptr;
+    std::vector<Ort::Value>*          in_tensors = nullptr;
+    std::vector<std::string>*         out_name_strs = nullptr;
+    std::vector<const char*>*         out_names = nullptr;
+    std::vector<Ort::Value>*          out_tensors = nullptr;
 };
 
 // Bind pre-allocated buffers to Ort::Value tensors using I/O descriptors
@@ -29,7 +29,7 @@ struct LmIoBindingTarget {
 bool bind_kv_session_io(
     const std::vector<voice_qnn::TensorDesc>& in_descs,
     const std::vector<voice_qnn::TensorDesc>& out_descs,
-    const Ort::MemoryInfo&                    mem_info,
+    const OrtMemoryInfo*                      mem_info,
     const std::string&                        sg,
     const char*                               label,
     const voice_qnn::KvSpec&                  spec,
@@ -188,6 +188,7 @@ int32_t init_kv_executor(
     std::unique_ptr<Ort::Session>             pending_b4_session,
     bool                                      is_precompiled,
     size_t                                    manifest_lm_max_seq,
+    bool                                      htp_shared_enabled,
     std::string*                              err_out
 ) {
     h->aux_session.reset();
@@ -232,27 +233,72 @@ int32_t init_kv_executor(
     const size_t KV = kv->spec.kv_heads;
     const size_t HD = kv->spec.head_dim;
     const size_t detected_max_seq = kv->spec.max_seq;
-
-    kv->x_in_buf.assign(H, 0.0f);
-    kv->x_out_buf.assign(H, 0.0f);
-    kv->mask_buf.assign(detected_max_seq + 1u, kLmMaskNeg);
-    kv->mask_buf[detected_max_seq] = 0.0f;
-    if (has_rope) {
-        kv->cos_buf.assign(HD, 0.0f);
-        kv->sin_buf.assign(HD, 0.0f);
-    }
     const size_t kv_in_elems = KV * detected_max_seq * HD;
     const size_t kv_out_elems = KV * 1u * HD;
-    kv->k_in_bufs.resize(L);
-    kv->v_in_bufs.resize(L);
-    kv->k_out_bufs.resize(L);
-    kv->v_out_bufs.resize(L);
-    for (uint32_t li = 0; li < L; ++li) {
-        kv->k_in_bufs[li].assign(kv_in_elems, 0.0f);
-        kv->v_in_bufs[li].assign(kv_in_elems, 0.0f);
-        kv->k_out_bufs[li].assign(kv_out_elems, 0.0f);
-        kv->v_out_bufs[li].assign(kv_out_elems, 0.0f);
+
+    try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
+                        &kv->shared_mem_info, &kv->shared_alloc, /*allow_input_probe=*/true);
+
+    auto clear_m1_bufs = [&]() {
+        kv->k_in_bufs.clear();
+        kv->v_in_bufs.clear();
+        kv->k_out_bufs.clear();
+        kv->v_out_bufs.clear();
+        kv->x_in_buf.clear();
+        kv->x_out_buf.clear();
+        kv->mask_buf.clear();
+        kv->cos_buf.clear();
+        kv->sin_buf.clear();
+    };
+    auto alloc_m1_bufs = [&](OrtAllocator* alloc_ptr) -> bool {
+        const auto ops = make_ort_float_alloc_ops(alloc_ptr);
+        const bool use_shared = ops.valid();
+        auto alloc_one = [&](voice_qnn::FloatBuf& buf, size_t count, float fill) -> bool {
+            if (use_shared) return buf.try_assign_shared(ops, count, fill);
+            buf.assign_cpu(count, fill);
+            return true;
+        };
+        clear_m1_bufs();
+        if (!alloc_one(kv->x_in_buf, H, 0.0f) ||
+            !alloc_one(kv->x_out_buf, H, 0.0f) ||
+            !alloc_one(kv->mask_buf, detected_max_seq + 1u, kLmMaskNeg)) {
+            return false;
+        }
+        kv->mask_buf[detected_max_seq] = 0.0f;
+        if (has_rope) {
+            if (!alloc_one(kv->cos_buf, HD, 0.0f) ||
+                !alloc_one(kv->sin_buf, HD, 0.0f)) {
+                return false;
+            }
+        }
+        kv->k_in_bufs.resize(L);
+        kv->v_in_bufs.resize(L);
+        kv->k_out_bufs.resize(L);
+        kv->v_out_bufs.resize(L);
+        for (uint32_t li = 0; li < L; ++li) {
+            if (!alloc_one(kv->k_in_bufs[li], kv_in_elems, 0.0f) ||
+                !alloc_one(kv->v_in_bufs[li], kv_in_elems, 0.0f) ||
+                !alloc_one(kv->k_out_bufs[li], kv_out_elems, 0.0f) ||
+                !alloc_one(kv->v_out_bufs[li], kv_out_elems, 0.0f)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (kv->shared_alloc != nullptr && kv->shared_mem_info != nullptr) {
+        if (alloc_m1_bufs(kv->shared_alloc)) {
+            kv->uses_shared = true;
+        } else {
+            VOICE_QNN_LOGW("%s: QnnHtpShared LM buffer allocation failed; falling back to CPU buffers",
+                           sg.c_str());
+            alloc_m1_bufs(nullptr);
+        }
+    } else {
+        alloc_m1_bufs(nullptr);
     }
+    const OrtMemoryInfo* lm_mem_info =
+        kv->uses_shared ? kv->shared_mem_info : static_cast<const OrtMemoryInfo*>(h->mem_info);
 
     LmIoBindingTarget m1_target{};
     m1_target.x_in_buf = &kv->x_in_buf;
@@ -272,7 +318,7 @@ int32_t init_kv_executor(
     m1_target.out_tensors = &kv->out_tensors;
 
     std::string bind_err;
-    if (!bind_kv_session_io(in_descs, out_descs, h->mem_info, sg, "LM", kv->spec, m1_target, &bind_err)) {
+    if (!bind_kv_session_io(in_descs, out_descs, lm_mem_info, sg, "LM", kv->spec, m1_target, &bind_err)) {
         if (err_out) *err_out = std::move(bind_err);
         return VOICE_ACCEL_ERR_INVALID;
     }
@@ -295,17 +341,68 @@ int32_t init_kv_executor(
                 auto b = std::make_unique<BatchDecode>();
                 b->session = std::move(pending_b4_session);
                 b->last_perf_hint = h->initial_perf_hint;
-                b->lm_x_in_buf.resize(4u * H);
-                b->lm_x_out_buf.resize(4u * H);
-                b->lm_mask_buf.resize(4u * (detected_max_seq + 1u));
-                if (has_rope) {
-                    b->lm_cos_buf.resize(4u * HD);
-                    b->lm_sin_buf.resize(4u * HD);
+                try_init_htp_shared(*b->session, htp_shared_enabled, sg.c_str(), "b4",
+                                    &b->shared_mem_info, &b->shared_alloc, /*allow_input_probe=*/true);
+
+                auto clear_b4_bufs = [&]() {
+                    b->lm_k_in_bufs.clear();
+                    b->lm_v_in_bufs.clear();
+                    b->lm_k_out_bufs.clear();
+                    b->lm_v_out_bufs.clear();
+                    b->lm_x_in_buf.clear();
+                    b->lm_x_out_buf.clear();
+                    b->lm_mask_buf.clear();
+                    b->lm_cos_buf.clear();
+                    b->lm_sin_buf.clear();
+                };
+                auto alloc_b4_bufs = [&](OrtAllocator* alloc_ptr) -> bool {
+                    const auto ops = make_ort_float_alloc_ops(alloc_ptr);
+                    const bool use_shared = ops.valid();
+                    auto alloc_one = [&](voice_qnn::FloatBuf& buf, size_t count) -> bool {
+                        if (use_shared) return buf.try_assign_shared(ops, count, 0.0f);
+                        buf.assign_cpu(count, 0.0f);
+                        return true;
+                    };
+                    clear_b4_bufs();
+                    if (!alloc_one(b->lm_x_in_buf, 4u * H) ||
+                        !alloc_one(b->lm_x_out_buf, 4u * H) ||
+                        !alloc_one(b->lm_mask_buf, 4u * (detected_max_seq + 1u))) {
+                        return false;
+                    }
+                    if (has_rope) {
+                        if (!alloc_one(b->lm_cos_buf, 4u * HD) ||
+                            !alloc_one(b->lm_sin_buf, 4u * HD)) {
+                            return false;
+                        }
+                    }
+                    b->lm_k_in_bufs.resize(L);
+                    b->lm_v_in_bufs.resize(L);
+                    b->lm_k_out_bufs.resize(L);
+                    b->lm_v_out_bufs.resize(L);
+                    for (uint32_t li = 0; li < L; ++li) {
+                        if (!alloc_one(b->lm_k_in_bufs[li], 4u * kv_in_elems) ||
+                            !alloc_one(b->lm_v_in_bufs[li], 4u * kv_in_elems) ||
+                            !alloc_one(b->lm_k_out_bufs[li], 4u * kv_out_elems) ||
+                            !alloc_one(b->lm_v_out_bufs[li], 4u * kv_out_elems)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                if (b->shared_alloc != nullptr && b->shared_mem_info != nullptr) {
+                    if (alloc_b4_bufs(b->shared_alloc)) {
+                        b->uses_shared = true;
+                    } else {
+                        VOICE_QNN_LOGW("%s: QnnHtpShared B4 buffer allocation failed; falling back to CPU buffers for B4",
+                                       sg.c_str());
+                        alloc_b4_bufs(nullptr);
+                    }
+                } else {
+                    alloc_b4_bufs(nullptr);
                 }
-                b->lm_k_in_bufs.resize(L, std::vector<float>(4u * kv_in_elems));
-                b->lm_v_in_bufs.resize(L, std::vector<float>(4u * kv_in_elems));
-                b->lm_k_out_bufs.resize(L, std::vector<float>(4u * kv_out_elems));
-                b->lm_v_out_bufs.resize(L, std::vector<float>(4u * kv_out_elems));
+                const OrtMemoryInfo* b4_mem_info =
+                    b->uses_shared ? b->shared_mem_info : static_cast<const OrtMemoryInfo*>(h->mem_info);
+
                 LmIoBindingTarget target{};
                 target.x_in_buf = &b->lm_x_in_buf;
                 target.x_out_buf = &b->lm_x_out_buf;
@@ -324,7 +421,7 @@ int32_t init_kv_executor(
                 target.out_tensors = &b->lm_out_tensors;
 
                 if (!bind_kv_session_io(
-                        b4_in_descs, b4_out_descs, h->mem_info, sg, "B4", b4_spec,
+                        b4_in_descs, b4_out_descs, b4_mem_info, sg, "B4", b4_spec,
                         target, &b4_err)) {
                     VOICE_QNN_LOGW("%s: disabling B4 (%s)", sg.c_str(), b4_err.c_str());
                 } else {
@@ -341,6 +438,7 @@ int32_t init_kv_executor(
     auto& kv_ref = *std::get<std::unique_ptr<KvState>>(h->state);
 
     // Bind optional weight-shared chunked prefill session directly to the SAME KV buffers.
+    // Because pf16 shares `kv_ref.{k,v}_in_bufs` with M1, it MUST use the exact same memory domain.
     if (h->lm_pf16_session != nullptr) {
         try {
             std::vector<voice_qnn::TensorDesc> pf_in_descs;
@@ -359,46 +457,68 @@ int32_t init_kv_executor(
                 clear_lm_pf16_state(h);
             } else {
                 const size_t S = pf_spec.seq_len;
-                kv_ref.prefill_chunk = S;
-                kv_ref.pf16_x_in_buf.assign(S * H, 0.0f);
-                kv_ref.pf16_x_out_buf.assign(S * H, 0.0f);
-                kv_ref.pf16_mask_buf.assign(S * (detected_max_seq + S), kLmMaskNeg);
-                if (has_rope) {
-                    kv_ref.pf16_cos_buf.assign(S * HD, 1.0f);
-                    kv_ref.pf16_sin_buf.assign(S * HD, 0.0f);
-                }
                 const size_t pf_kv_out_elems = KV * S * HD;
-                kv_ref.pf16_k_out_bufs.resize(L);
-                kv_ref.pf16_v_out_bufs.resize(L);
-                for (uint32_t li = 0; li < L; ++li) {
-                    kv_ref.pf16_k_out_bufs[li].assign(pf_kv_out_elems, 0.0f);
-                    kv_ref.pf16_v_out_bufs[li].assign(pf_kv_out_elems, 0.0f);
+                const auto pf_ops = kv_ref.uses_shared
+                                        ? make_ort_float_alloc_ops(kv_ref.shared_alloc)
+                                        : voice_qnn::FloatAllocOps{};
+                auto alloc_pf_one = [&](voice_qnn::FloatBuf& buf, size_t count, float fill) -> bool {
+                    if (kv_ref.uses_shared) return buf.try_assign_shared(pf_ops, count, fill);
+                    buf.assign_cpu(count, fill);
+                    return true;
+                };
+
+                kv_ref.prefill_chunk = S;
+                bool pf_alloc_ok =
+                    alloc_pf_one(kv_ref.pf16_x_in_buf, S * H, 0.0f) &&
+                    alloc_pf_one(kv_ref.pf16_x_out_buf, S * H, 0.0f) &&
+                    alloc_pf_one(kv_ref.pf16_mask_buf, S * (detected_max_seq + S), kLmMaskNeg);
+                if (pf_alloc_ok && has_rope) {
+                    pf_alloc_ok =
+                        alloc_pf_one(kv_ref.pf16_cos_buf, S * HD, 1.0f) &&
+                        alloc_pf_one(kv_ref.pf16_sin_buf, S * HD, 0.0f);
                 }
-
-                LmIoBindingTarget pf_target{};
-                pf_target.x_in_buf = &kv_ref.pf16_x_in_buf;
-                pf_target.x_out_buf = &kv_ref.pf16_x_out_buf;
-                pf_target.mask_buf = &kv_ref.pf16_mask_buf;
-                pf_target.cos_buf = &kv_ref.pf16_cos_buf;
-                pf_target.sin_buf = &kv_ref.pf16_sin_buf;
-                pf_target.k_in_bufs = &kv_ref.k_in_bufs;
-                pf_target.v_in_bufs = &kv_ref.v_in_bufs;
-                pf_target.k_out_bufs = &kv_ref.pf16_k_out_bufs;
-                pf_target.v_out_bufs = &kv_ref.pf16_v_out_bufs;
-                pf_target.in_name_strs = &kv_ref.pf16_in_name_strs;
-                pf_target.in_names = &kv_ref.pf16_in_names;
-                pf_target.in_tensors = &kv_ref.pf16_in_tensors;
-                pf_target.out_name_strs = &kv_ref.pf16_out_name_strs;
-                pf_target.out_names = &kv_ref.pf16_out_names;
-                pf_target.out_tensors = &kv_ref.pf16_out_tensors;
-
-                if (!bind_kv_session_io(
-                        pf_in_descs, pf_out_descs, h->mem_info, sg, "pf LM", pf_spec,
-                        pf_target, &pf_err)) {
+                if (pf_alloc_ok) {
+                    kv_ref.pf16_k_out_bufs.resize(L);
+                    kv_ref.pf16_v_out_bufs.resize(L);
+                    for (uint32_t li = 0; li < L; ++li) {
+                        if (!alloc_pf_one(kv_ref.pf16_k_out_bufs[li], pf_kv_out_elems, 0.0f) ||
+                            !alloc_pf_one(kv_ref.pf16_v_out_bufs[li], pf_kv_out_elems, 0.0f)) {
+                            pf_alloc_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!pf_alloc_ok) {
                     VOICE_QNN_LOGW(
-                        "voice_accel_open_v3(%s): prefill I/O binding failed (%s); continuing with m=1-only",
-                        sg.c_str(), pf_err.c_str());
+                        "voice_accel_open_v3(%s): QnnHtpShared prefill buffer allocation failed; continuing with m=1-only",
+                        sg.c_str());
                     clear_lm_pf16_state(h);
+                } else {
+                    LmIoBindingTarget pf_target{};
+                    pf_target.x_in_buf = &kv_ref.pf16_x_in_buf;
+                    pf_target.x_out_buf = &kv_ref.pf16_x_out_buf;
+                    pf_target.mask_buf = &kv_ref.pf16_mask_buf;
+                    pf_target.cos_buf = &kv_ref.pf16_cos_buf;
+                    pf_target.sin_buf = &kv_ref.pf16_sin_buf;
+                    pf_target.k_in_bufs = &kv_ref.k_in_bufs;
+                    pf_target.v_in_bufs = &kv_ref.v_in_bufs;
+                    pf_target.k_out_bufs = &kv_ref.pf16_k_out_bufs;
+                    pf_target.v_out_bufs = &kv_ref.pf16_v_out_bufs;
+                    pf_target.in_name_strs = &kv_ref.pf16_in_name_strs;
+                    pf_target.in_names = &kv_ref.pf16_in_names;
+                    pf_target.in_tensors = &kv_ref.pf16_in_tensors;
+                    pf_target.out_name_strs = &kv_ref.pf16_out_name_strs;
+                    pf_target.out_names = &kv_ref.pf16_out_names;
+                    pf_target.out_tensors = &kv_ref.pf16_out_tensors;
+
+                    if (!bind_kv_session_io(
+                            pf_in_descs, pf_out_descs, lm_mem_info, sg, "pf LM", pf_spec,
+                            pf_target, &pf_err)) {
+                        VOICE_QNN_LOGW(
+                            "voice_accel_open_v3(%s): prefill I/O binding failed (%s); continuing with m=1-only",
+                            sg.c_str(), pf_err.c_str());
+                        clear_lm_pf16_state(h);
+                    }
                 }
             }
         } catch (const std::exception& e) {

@@ -117,6 +117,32 @@ inline void convert_f16_to_f32(const uint16_t* src, float* dst, size_t n) noexce
     for (; i < n; ++i) dst[i] = f16_bits_to_f32(src[i]);
 }
 
+inline void* ort_float_alloc(void* ctx, size_t bytes) noexcept {
+    auto* alloc = static_cast<OrtAllocator*>(ctx);
+    if (alloc == nullptr) return nullptr;
+    void* raw = nullptr;
+    OrtStatus* st = Ort::GetApi().AllocatorAlloc(alloc, bytes, &raw);
+    if (st != nullptr) {
+        Ort::GetApi().ReleaseStatus(st);
+        return nullptr;
+    }
+    return raw;
+}
+
+inline void ort_float_free(void* ctx, void* ptr) noexcept {
+    auto* alloc = static_cast<OrtAllocator*>(ctx);
+    if (alloc == nullptr || ptr == nullptr) return;
+    OrtStatus* st = Ort::GetApi().AllocatorFree(alloc, ptr);
+    if (st != nullptr) {
+        Ort::GetApi().ReleaseStatus(st);
+    }
+}
+
+inline voice_qnn::FloatAllocOps make_ort_float_alloc_ops(OrtAllocator* alloc) noexcept {
+    if (alloc == nullptr) return voice_qnn::FloatAllocOps{};
+    return voice_qnn::FloatAllocOps{alloc, &ort_float_alloc, &ort_float_free};
+}
+
 inline void release_htp_shared(OrtMemoryInfo*& mi, OrtAllocator*& alloc) noexcept {
     const OrtApi& api = Ort::GetApi();
     if (alloc) { api.ReleaseAllocator(alloc); alloc = nullptr; }
@@ -129,26 +155,54 @@ inline void try_init_htp_shared(
     const char*     sg,
     const char*     role,
     OrtMemoryInfo** out_mi,
-    OrtAllocator**  out_alloc
+    OrtAllocator**  out_alloc,
+    bool            allow_input_probe = false
 ) {
     if (!enabled || !out_mi || !out_alloc) return;
     const OrtApi& api = Ort::GetApi();
-    OrtMemoryInfo* smi = nullptr;
-    OrtStatus* st = api.CreateMemoryInfo("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeDefault, &smi);
-    if (st != nullptr || smi == nullptr) {
-        if (st) api.ReleaseStatus(st);
-        VOICE_QNN_LOGW("%s: QnnHtpShared MemoryInfo unavailable (%s); using CPU allocator", sg, role);
-        return;
-    }
-    OrtAllocator* salloc = nullptr;
-    st = api.CreateAllocator(session, smi, &salloc);
-    if (st == nullptr && salloc != nullptr) {
-        *out_mi = smi;
-        *out_alloc = salloc;
-    } else {
+    auto try_create_with = [&](OrtAllocatorType alloc_type, int device_id, OrtMemType mem_type) -> bool {
+        OrtMemoryInfo* smi = nullptr;
+        OrtStatus* st = api.CreateMemoryInfo("QnnHtpShared", alloc_type, device_id, mem_type, &smi);
+        if (st != nullptr || smi == nullptr) {
+            if (st) api.ReleaseStatus(st);
+            return false;
+        }
+        OrtAllocator* salloc = nullptr;
+        st = api.CreateAllocator(session, smi, &salloc);
+        if (st == nullptr && salloc != nullptr) {
+            *out_mi = smi;
+            *out_alloc = salloc;
+            return true;
+        }
         if (st) api.ReleaseStatus(st);
         api.ReleaseMemoryInfo(smi);
-        VOICE_QNN_LOGW("%s: QnnHtpShared CreateAllocator failed (%s); using CPU allocator", sg, role);
+        return false;
+    };
+
+    const bool ok = voice_qnn::resolve_htp_shared_allocator(
+        enabled,
+        allow_input_probe,
+        [&]() -> bool {
+            return try_create_with(OrtDeviceAllocator, 0, OrtMemTypeDefault);
+        },
+        [&]() -> bool {
+            // Probe session input MemoryInfo descriptors for a matching `QnnHtpShared` entry
+            // (enabled only for uniform-domain executors: KvStateful / Stateless).
+            try {
+                const auto in_mem_infos = session.GetMemoryInfoForInputs();
+                for (const auto& info : in_mem_infos) {
+                    if (info == nullptr) continue;
+                    if (info.GetAllocatorName() == "QnnHtpShared") {
+                        return try_create_with(
+                            info.GetAllocatorType(), info.GetDeviceId(), info.GetMemoryType());
+                    }
+                }
+            } catch (...) {
+            }
+            return false;
+        });
+    if (!ok) {
+        VOICE_QNN_LOGW("%s: QnnHtpShared allocator unavailable (%s); using CPU allocator", sg, role);
     }
 }
 
@@ -205,18 +259,34 @@ struct StatelessAlt {
     Ort::Session* session = nullptr;
     uint32_t* last_perf_hint = nullptr;
     voice_qnn::StatelessPlan plan;
-    std::vector<std::vector<float>> in_bufs;
-    std::vector<std::vector<float>> out_bufs;
+    OrtMemoryInfo* shared_mem_info = nullptr;
+    OrtAllocator* shared_alloc = nullptr;
+    bool uses_shared = false;
+    std::vector<voice_qnn::FloatBuf> in_bufs;
+    std::vector<voice_qnn::FloatBuf> out_bufs;
     std::vector<const char*> in_names;
     std::vector<const char*> out_names;
     std::vector<Ort::Value> in_tensors;
     std::vector<Ort::Value> out_tensors;
+
+    ~StatelessAlt() noexcept {
+        // Strict teardown: Ort::Value -> FloatBuf -> shared_alloc/shared_mem_info
+        // (sibling Ort::Session lives on QnnPluginHandle and outlives `state`).
+        in_tensors.clear();
+        out_tensors.clear();
+        in_bufs.clear();
+        out_bufs.clear();
+        release_htp_shared(shared_mem_info, shared_alloc);
+    }
 };
 
 struct StatelessState {
     voice_qnn::StatelessPlan plan;
-    std::vector<std::vector<float>> in_bufs;
-    std::vector<std::vector<float>> out_bufs;
+    OrtMemoryInfo* shared_mem_info = nullptr;
+    OrtAllocator* shared_alloc = nullptr;
+    bool uses_shared = false;
+    std::vector<voice_qnn::FloatBuf> in_bufs;
+    std::vector<voice_qnn::FloatBuf> out_bufs;
     std::vector<const char*> in_names;
     std::vector<const char*> out_names;
     std::vector<Ort::Value> in_tensors;
@@ -230,43 +300,77 @@ struct StatelessState {
     std::vector<size_t> scratch_out_copy;
     std::vector<Ort::Value> scratch_zc_in;
     std::vector<Ort::Value> scratch_zc_out;
+
+    ~StatelessState() noexcept {
+        alts.clear();
+        scratch_zc_in.clear();
+        scratch_zc_out.clear();
+        in_tensors.clear();
+        out_tensors.clear();
+        in_bufs.clear();
+        out_bufs.clear();
+        release_htp_shared(shared_mem_info, shared_alloc);
+    }
 };
 
 struct BatchDecode {
     std::unique_ptr<Ort::Session> session;
+    OrtMemoryInfo* shared_mem_info = nullptr;
+    OrtAllocator* shared_alloc = nullptr;
+    bool uses_shared = false;
     uint32_t last_perf_hint = 0u;
     std::array<size_t, 4> positions{};
-    std::vector<float> lm_x_in_buf;
-    std::vector<float> lm_x_out_buf;
-    std::vector<float> lm_mask_buf;
-    std::vector<float> lm_cos_buf;
-    std::vector<float> lm_sin_buf;
-    std::vector<std::vector<float>> lm_k_in_bufs;
-    std::vector<std::vector<float>> lm_v_in_bufs;
-    std::vector<std::vector<float>> lm_k_out_bufs;
-    std::vector<std::vector<float>> lm_v_out_bufs;
+    voice_qnn::FloatBuf lm_x_in_buf;
+    voice_qnn::FloatBuf lm_x_out_buf;
+    voice_qnn::FloatBuf lm_mask_buf;
+    voice_qnn::FloatBuf lm_cos_buf;
+    voice_qnn::FloatBuf lm_sin_buf;
+    std::vector<voice_qnn::FloatBuf> lm_k_in_bufs;
+    std::vector<voice_qnn::FloatBuf> lm_v_in_bufs;
+    std::vector<voice_qnn::FloatBuf> lm_k_out_bufs;
+    std::vector<voice_qnn::FloatBuf> lm_v_out_bufs;
     std::vector<std::string> lm_in_name_strs;
     std::vector<std::string> lm_out_name_strs;
     std::vector<const char*> lm_in_names;
     std::vector<const char*> lm_out_names;
     std::vector<Ort::Value> lm_in_tensors;
     std::vector<Ort::Value> lm_out_tensors;
+
+    ~BatchDecode() noexcept {
+        // Strict teardown: Ort::Value -> FloatBuf -> shared_alloc/shared_mem_info -> Ort::Session.
+        lm_in_tensors.clear();
+        lm_out_tensors.clear();
+        lm_k_in_bufs.clear();
+        lm_v_in_bufs.clear();
+        lm_k_out_bufs.clear();
+        lm_v_out_bufs.clear();
+        lm_x_in_buf.clear();
+        lm_x_out_buf.clear();
+        lm_mask_buf.clear();
+        lm_cos_buf.clear();
+        lm_sin_buf.clear();
+        release_htp_shared(shared_mem_info, shared_alloc);
+        session.reset();
+    }
 };
 
 struct KvState {
     voice_qnn::KvSpec spec;
+    OrtMemoryInfo* shared_mem_info = nullptr;
+    OrtAllocator* shared_alloc = nullptr;
+    bool uses_shared = false;
     size_t prefill_chunk = 0u;
     uint32_t valid_len = 0u;
     uint32_t dirty_len = 0u;
-    std::vector<float> x_in_buf;
-    std::vector<float> x_out_buf;
-    std::vector<float> mask_buf;
-    std::vector<float> cos_buf;
-    std::vector<float> sin_buf;
-    std::vector<std::vector<float>> k_in_bufs;
-    std::vector<std::vector<float>> v_in_bufs;
-    std::vector<std::vector<float>> k_out_bufs;
-    std::vector<std::vector<float>> v_out_bufs;
+    voice_qnn::FloatBuf x_in_buf;
+    voice_qnn::FloatBuf x_out_buf;
+    voice_qnn::FloatBuf mask_buf;
+    voice_qnn::FloatBuf cos_buf;
+    voice_qnn::FloatBuf sin_buf;
+    std::vector<voice_qnn::FloatBuf> k_in_bufs;
+    std::vector<voice_qnn::FloatBuf> v_in_bufs;
+    std::vector<voice_qnn::FloatBuf> k_out_bufs;
+    std::vector<voice_qnn::FloatBuf> v_out_bufs;
     std::vector<std::string> in_name_strs;
     std::vector<std::string> out_name_strs;
     std::vector<const char*> in_names;
@@ -274,14 +378,14 @@ struct KvState {
     std::vector<Ort::Value> in_tensors;
     std::vector<Ort::Value> out_tensors;
 
-    // Optional weight-shared chunked prefill buffers (share KV buffers with M1).
-    std::vector<float> pf16_x_in_buf;
-    std::vector<float> pf16_x_out_buf;
-    std::vector<float> pf16_mask_buf;
-    std::vector<float> pf16_cos_buf;
-    std::vector<float> pf16_sin_buf;
-    std::vector<std::vector<float>> pf16_k_out_bufs;
-    std::vector<std::vector<float>> pf16_v_out_bufs;
+    // Optional weight-shared chunked prefill buffers (share KV buffers & memory domain with M1).
+    voice_qnn::FloatBuf pf16_x_in_buf;
+    voice_qnn::FloatBuf pf16_x_out_buf;
+    voice_qnn::FloatBuf pf16_mask_buf;
+    voice_qnn::FloatBuf pf16_cos_buf;
+    voice_qnn::FloatBuf pf16_sin_buf;
+    std::vector<voice_qnn::FloatBuf> pf16_k_out_bufs;
+    std::vector<voice_qnn::FloatBuf> pf16_v_out_bufs;
     std::vector<std::string> pf16_in_name_strs;
     std::vector<std::string> pf16_out_name_strs;
     std::vector<const char*> pf16_in_names;
@@ -292,7 +396,7 @@ struct KvState {
     // Optional weight-shared batch-4 decode session.
     std::unique_ptr<BatchDecode> b4;
 
-    void clear_pf16_buffers() {
+    void clear_pf16_buffers() noexcept {
         prefill_chunk = 0u;
         pf16_in_tensors.clear();
         pf16_out_tensors.clear();
@@ -309,12 +413,23 @@ struct KvState {
         pf16_sin_buf.clear();
     }
 
-    ~KvState() {
-        // Drop Ort::Value tensors referencing buffers before vectors are destroyed.
+    ~KvState() noexcept {
+        // Strict teardown: Ort::Value -> FloatBuf -> shared_alloc/shared_mem_info
+        // (primary/pf16 Ort::Session live on QnnPluginHandle and outlive `state`).
         clear_pf16_buffers();
+        b4.reset();
         in_tensors.clear();
         out_tensors.clear();
-        b4.reset();
+        k_in_bufs.clear();
+        v_in_bufs.clear();
+        k_out_bufs.clear();
+        v_out_bufs.clear();
+        x_in_buf.clear();
+        x_out_buf.clear();
+        mask_buf.clear();
+        cos_buf.clear();
+        sin_buf.clear();
+        release_htp_shared(shared_mem_info, shared_alloc);
     }
 };
 
@@ -570,6 +685,7 @@ int32_t init_stateless_executor(
     const std::vector<voice_qnn::TensorDesc>& in_descs,
     const std::vector<voice_qnn::TensorDesc>& out_descs,
     bool                                      aux_is_v8,
+    bool                                      htp_shared_enabled,
     std::string*                              err_out
 );
 int32_t run_stateless(
@@ -588,6 +704,7 @@ int32_t init_kv_executor(
     std::unique_ptr<Ort::Session>             pending_b4_session,
     bool                                      is_precompiled,
     size_t                                    manifest_lm_max_seq,
+    bool                                      htp_shared_enabled,
     std::string*                              err_out
 );
 int32_t run_kv_batch(

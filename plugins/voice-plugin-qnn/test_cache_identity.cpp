@@ -2119,6 +2119,145 @@ int main() {
         assert(got_h.final_hex(64) == exp_sha);
     }
 
+    // 14. `FloatBuf` shared-memory RAII, move semantics, overflow guard, and atomic CPU fallback.
+    {
+        struct MockAllocState {
+            size_t alloc_calls = 0u;
+            size_t free_calls = 0u;
+            size_t live_blocks = 0u;
+            size_t fail_on_call = 0u;  // 1-indexed failure trigger (0 = never fail)
+        };
+        auto mock_alloc = [](void* ctx, size_t bytes) noexcept -> void* {
+            auto* s = static_cast<MockAllocState*>(ctx);
+            ++s->alloc_calls;
+            if (s->fail_on_call != 0u && s->alloc_calls >= s->fail_on_call) {
+                return nullptr;
+            }
+            void* p = std::malloc(bytes);
+            if (p != nullptr) ++s->live_blocks;
+            return p;
+        };
+        auto mock_free = [](void* ctx, void* ptr) noexcept {
+            auto* s = static_cast<MockAllocState*>(ctx);
+            if (ptr == nullptr) return;
+            ++s->free_calls;
+            assert(s->live_blocks > 0u);
+            --s->live_blocks;
+            std::free(ptr);
+        };
+
+        MockAllocState st{};
+        const voice_qnn::FloatAllocOps ops{&st, mock_alloc, mock_free};
+
+        // 14a. Basic shared alloc, fill values, move ctor/assign, zero-leak teardown.
+        {
+            voice_qnn::FloatBuf a;
+            assert(a.try_assign_shared(ops, 8u, -100.0f));
+            assert(a.is_shared() && a.size() == 8u && st.live_blocks == 1u);
+            for (size_t i = 0; i < 8u; ++i) assert(a[i] == -100.0f);
+
+            voice_qnn::FloatBuf b(std::move(a));
+            assert(!a.is_shared() && a.empty());
+            assert(b.is_shared() && b.size() == 8u && b[7] == -100.0f && st.live_blocks == 1u);
+
+            voice_qnn::FloatBuf c;
+            assert(c.try_assign_shared(ops, 4u, 0.0f));
+            assert(st.live_blocks == 2u && c[0] == 0.0f && c[3] == 0.0f);
+            c = std::move(b);
+            assert(st.live_blocks == 1u && c.is_shared() && c.size() == 8u);
+            assert(!b.is_shared() && b.empty());
+        }
+        assert(st.live_blocks == 0u && st.alloc_calls == st.free_calls);
+
+        // 14b. Overflow & invalid-ops & count==0 edge cases.
+        {
+            voice_qnn::FloatBuf buf;
+            assert(!buf.try_assign_shared(voice_qnn::FloatAllocOps{}, 4u, 0.0f));
+            const size_t before_calls = st.alloc_calls;
+            assert(!buf.try_assign_shared(ops, std::numeric_limits<size_t>::max(), 0.0f));
+            assert(st.alloc_calls == before_calls);
+            assert(buf.try_assign_shared(ops, 0u, 1.0f));
+            assert(buf.empty() && !buf.is_shared());
+            assert(st.alloc_calls == before_calls);
+        }
+
+        // 14c. Mid-group allocation failure rolls back all prior shared buffers and falls back uniformly to CPU.
+        {
+            MockAllocState fail_st{};
+            fail_st.fail_on_call = 3u;
+            const voice_qnn::FloatAllocOps fail_ops{&fail_st, mock_alloc, mock_free};
+
+            std::vector<voice_qnn::FloatBuf> group(4u);
+            bool all_ok = true;
+            for (auto& b : group) {
+                if (!b.try_assign_shared(fail_ops, 16u, 0.5f)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            assert(!all_ok);
+            assert(fail_st.live_blocks == 2u);
+            // Rollback + uniform CPU fallback frees every prior shared allocation.
+            group.clear();
+            assert(fail_st.live_blocks == 0u && fail_st.free_calls == 2u);
+            group.resize(4u);
+            for (auto& b : group) {
+                b.assign_cpu(16u, 0.5f);
+                assert(!b.is_shared() && b.size() == 16u && b[0] == 0.5f);
+            }
+
+            // `validate_kv_outputs_finite` & `validate_kv_chunk_outputs_finite` work directly on `FloatBuf`.
+            std::vector<float> x_ok(8u, 0.25f);
+            std::vector<voice_qnn::FloatBuf> fk(2u), fv(2u);
+            for (size_t l = 0; l < 2u; ++l) {
+                assert(fk[l].try_assign_shared(ops, 16u, 0.5f));
+                assert(fv[l].try_assign_shared(ops, 16u, -0.5f));
+            }
+            assert(voice_qnn::validate_kv_outputs_finite(x_ok.data(), 8u, fk, fv, 16u));
+            assert(voice_qnn::validate_kv_chunk_outputs_finite(x_ok.data(), 8u, fk, fv, 2u, 4u, 2u, 2u));
+            fk[1][9] = std::numeric_limits<float>::quiet_NaN();
+            assert(!voice_qnn::validate_kv_chunk_outputs_finite(x_ok.data(), 8u, fk, fv, 2u, 4u, 2u, 2u));
+        }
+        assert(st.live_blocks == 0u && st.alloc_calls == st.free_calls);
+
+        // 14d. `resolve_htp_shared_allocator` scopes input-descriptor probing to opted-in executors.
+        {
+            int direct_calls = 0;
+            int probe_calls = 0;
+            // Disabled skips both direct and probe.
+            assert(!voice_qnn::resolve_htp_shared_allocator(
+                /*enabled=*/false, /*allow_input_probe=*/true,
+                [&]() { ++direct_calls; return true; },
+                [&]() { ++probe_calls; return true; }));
+            assert(direct_calls == 0 && probe_calls == 0);
+
+            // Direct success short-circuits before probe.
+            assert(voice_qnn::resolve_htp_shared_allocator(
+                /*enabled=*/true, /*allow_input_probe=*/true,
+                [&]() { ++direct_calls; return true; },
+                [&]() { ++probe_calls; return true; }));
+            assert(direct_calls == 1 && probe_calls == 0);
+
+            // Direct failure with allow_input_probe=false MUST NOT call probe (preserves existing executors).
+            direct_calls = 0;
+            probe_calls = 0;
+            assert(!voice_qnn::resolve_htp_shared_allocator(
+                /*enabled=*/true, /*allow_input_probe=*/false,
+                [&]() { ++direct_calls; return false; },
+                [&]() { ++probe_calls; return true; }));
+            assert(direct_calls == 1 && probe_calls == 0);
+
+            // Direct failure with allow_input_probe=true falls back to descriptor probe and succeeds.
+            direct_calls = 0;
+            probe_calls = 0;
+            assert(voice_qnn::resolve_htp_shared_allocator(
+                /*enabled=*/true, /*allow_input_probe=*/true,
+                [&]() { ++direct_calls; return false; },
+                [&]() { ++probe_calls; return true; }));
+            assert(direct_calls == 1 && probe_calls == 1);
+        }
+    }
+
     // Cleanup temp files
     std::error_code rm_ec;
     std::filesystem::remove_all(tmp, rm_ec);

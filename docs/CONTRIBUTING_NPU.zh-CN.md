@@ -108,6 +108,10 @@ cargo test -p voice-hal --features device-probe
    - `./npu-verify-out/verify-summary.md` 与 `device-report-shell.json`（含 `TTFA / RTF / Peak RSS / SNR vs CPU / SenseVoice CER`）
 3. 将 `crates/voice-hal/soc_registry.toml` 对应条目的 `status` 升格为 `"verified"`（并补录真机核实的 `soc_ids`），跑完本地校验即可提交 PR。
 
+> **排障提示（Android 17 与 HyperOS）：**
+> - **Android 17（API 37）NPU 调度限制**：在 Android 17 设备上，直接通过 `adb shell` 运行 `voice-cli` 调用 QNN NPU 可能被系统 NPU 调度器拒绝（如报 `QNN_DEVICE_ERROR_INVALID_CONFIG`），不一定意味着图或插件不兼容。建议在前台 Activity 语境（正式安装的 App 或带前台 Activity 的测试探针）下交叉验证以区分调度限制与图/插件问题；后续 `scripts/contrib-npu-verify.sh` 计划补充前台验证模式。
+> - **HyperOS 后台冻结（`PowerKeeper`）**：若切到阅读器后台朗读数秒后停止推进，且 `logcat` 中对应 `io.bellbird.tts` 进程出现 `freezeUid SUCCESS ... reason=tobg`，通常属于 HyperOS 后台冻结而非模型或 NPU 崩溃。请在系统「应用信息 → Bellbird」中开启 **自启动**，并将 **省电策略 / 后台运行** 设为 **无限制** 后复测。
+
 ---
 
 ## Level 2 · 独立 NPU 后端插件 PR（ABI v3）
