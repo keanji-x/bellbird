@@ -1,8 +1,9 @@
 # Bellbird 产品架构与功能主导 UI/UX 设计文档
 
 > **视角**：用户（User）+ 导演（Director）
+> **基线版本**：`v0.5.0` 架构演进期（对应 `origin/main` `290d61c`）
 > **核心准则**：功能主导 UI/UX（Function-Driven UI/UX）——先定义用户目标、完整功能树与运行时能力契约，再决定每一幕画面的主注意力分配与组件形态；绝不为旧界面硬塞按钮，也绝不在前端写死模型 ID 分支。
-> **适用范围**：Bellbird Android App（Flutter 表现层 + Kotlin 桥接层 + Rust 端侧推理引擎），覆盖当前 TTS 家族（VoxCPM2、Ming 3.0）及未来端侧音乐模型（ACE Flash）。
+> **适用范围**：Bellbird Android App（Flutter 表现层 + Kotlin 7 子包桥接层 + Rust 端侧推理引擎），覆盖 TTS 家族（VoxCPM2、Ming 3.0）与端侧无尽音乐电台（ACE Flash / Infinity FM）。
 
 ---
 
@@ -13,16 +14,16 @@ Bellbird 不是一个“参数面板堆砌的 AI Demo”，而是一台**装在�
 用**导演思维**设计每一幕界面，必须回答三个问题：
 1. **入场动机（Why is the user here?）**：用户点开图标这一秒，心里最想做成哪一件事？
 2. **主注意力预算（What is the ONLY lead actor on screen?）**：同一帧画面只允许一个绝对主角（占 60–70% 视觉权重），其余元素要么服务主角，要么收进二级抽屉。
-3. **能力诚实性（What can the active model ACTUALLY do?）**：界面上出现的每一个控件都必须绑定到当前活跃模型的真实能力；不能做的事不放假按钮，正在干重活（下载、解压、验签、唤醒 NPU）必须坦诚播报进度。
+3. **能力诚实性（What can the active model ACTUALLY do?）**：界面上出现的每一个控件都必须绑定到当前活跃模型的真实能力；不能做的事不放假按钮，正在干重活（下载、导入、解压、验签、唤醒 NPU）必须坦诚播报进度。
 
 ### 1.1 四类典型用户入场意图
 
 | 剧本角色 | 触发场景 | 核心心理诉求 | 10 秒内最怕遇到什么 |
 | :--- | :--- | :--- | :--- |
-| **首次体验者** | 刚装好 Core APK，机内无模型 | 迅速知道自己手机支不支持；一键装好模型听到第一句真人朗读 | 白耗 1.7 GB 流量；下载 100% 卡死以为崩了 |
+| **首次体验者** | 刚装好 Core APK，机内无模型 | 迅速知道自己手机支不支持；一键装好模型听到第一句真人朗读或第一段音乐 | 白耗 1.7–4+ GB 流量；下载/导入 100% 卡死以为崩了 |
 | **日常听书用户** | 准备用微信读书/阅读 App 听书 | 听两句确认音色顺耳、系统 TTS 已挂好，立刻切后台闭眼听书 | 打开 App 只见转圈不知道在干嘛；设置入口换了模型就找不到位置 |
-| **声音/音乐创作者** | 想克隆新角色或离线生成配乐 | 低阻力进入创作流（录 10 秒声音 / 写几句风格词），快速听到结果并导出 | 功能入口藏太深，或 TTS/音乐两套不相关控件互相打架 |
-| **极客/尝鲜用户** | 切换新模型（如 Ming 3.0）或新芯片 | 跑个分看真实 RTF / TTFA，确认确实跑在 NPU 上而非回退 CPU | 跑分直接报错失败；明跑在 NPU 却误显 CPU |
+| **声音/音乐创作者与听众** | 克隆新角色，或打开 Infinity FM 离线听歌/收藏神仙片段 | 低阻力进入（零 Prompt 一键开播 / 10 秒录音克隆），快速听到结果并保存 WAV | 必须先写复杂 Prompt；TTS 与音乐控件互相打架 |
+| **极客/尝鲜用户** | 切换新模型（Ming 3.0 / ACE Flash）或新芯片 | 跑个分看真实 RTF / TTFA，确认确实跑在 NPU 上而非回退 CPU | 跑分报错失败；明跑在 NPU 却误显 CPU；长模型名溢出 |
 
 ---
 
@@ -34,21 +35,21 @@ Bellbird 不是一个“参数面板堆砌的 AI Demo”，而是一台**装在�
 flowchart LR
     Root["Bellbird 端侧音频终端"]
 
-    Root --> F1["F1. 启动与就绪链路"]
+    Root --> F1["F1. 启动、准入与安装"]
     Root --> F2["F2. 语音朗读与试听<br/>(modality: tts)"]
     Root --> F3["F3. 声音工坊<br/>(voiceCloning / styleControl)"]
     Root --> F4["F4. 系统朗读托管<br/>(systemTtsEligible)"]
-    Root --> F5["F5. 音乐创作<br/>(modality: music · 规划)"]
+    Root --> F5["F5. 无尽端侧音乐 · Infinity FM<br/>(modality: music)"]
     Root --> F6["F6. 模型、算力与自证<br/>(全模态通用)"]
 
     F1 --> F1a["F1.1 芯片探测与准入分流<br/>(支持 / 不支持防白下 / 待适配上报)"]
-    F1 --> F1b["F1.2 首次模型获取<br/>(国内站 / 国际站 / 本地文件夹)"]
-    F1 --> F1c["F1.3 三段式安装透明反馈<br/>(下载 → 解压校验 → 装载 NPU)"]
-    F1 --> F1d["F1.4 冷启动分阶段唤醒<br/>(扫包 → 验签缓存 → 唤醒 NPU)"]
+    F1 --> F1b["F1.2 模型获取与本地导入<br/>(在线源 / 单文件 SAF / ZIP64 >4 GiB)"]
+    F1 --> F1c["F1.3 三段式安装透明反馈<br/>(下载/导入 → 解压校验 → 装载 NPU)"]
+    F1 --> F1d["F1.4 冷启动分阶段唤醒<br/>(300ms 防闪烁 · 扫包 → 验签缓存 → 唤醒 NPU)"]
 
-    F2 --> F2a["F2.1 流式试听与跟读<br/>(播放/暂停/跳行/玻璃游标)"]
-    F2 --> F2b["F2.2 试听文本管理<br/>(多语精选范文 / 自定义文本)"]
-    F2 --> F2c["F2.3 音色/角色切换<br/>(多音色切换 / 单音色透明说明)"]
+    F2 --> F2a["F2.1 流式试听与跟读<br/>(无外圈裸 48px 主键 / 跳行 / 玻璃游标)"]
+    F2 --> F2b["F2.2 试听文本管理<br/>(v4 细线抽屉 · 多语范文 / 自定义文本)"]
+    F2 --> F2c["F2.3 音色/角色切换与热切<br/>(进程内跨采样率热切 / 单音色透明说明)"]
 
     F3 --> F3a["F3.1 文字捏音色<br/>(Voice Design 试听与固化)"]
     F3 --> F3b["F3.2 零样本音色克隆<br/>(10s 内联录音 / 音频导入剪辑)"]
@@ -58,90 +59,94 @@ flowchart LR
     F4 --> F4b["F4.2 息屏与后台保活引导<br/>(电池无限制 / HyperOS 自启)"]
     F4 --> F4c["F4.3 零 Flutter 纯原生后台合成"]
 
-    F5 --> F5a["F5.1 风格与词曲编排<br/>(Prompt / 预设 / 纯音乐or人声 / 歌词 / 时长)"]
-    F5 --> F5b["F5.2 分阶段生成反馈<br/>(LM 编曲 → DiT 去噪 → 音频解码)"]
-    F5 --> F5c["F5.3 波形回放、变体与导出<br/>(Seed 重抽 / 游标定位 / WAV 导出 / 作品库)"]
+    F5 --> F5a["F5.1 零 Prompt 频率预设与调频<br/>(隐藏英文 caption + BPM/调性 / 可选歌词)"]
+    F5 --> F5b["F5.2 NPU‖GPU 并发与双缓冲续写<br/>(流式起播 / 预生成下一段 / Rolling Latent)"]
+    F5 --> F5c["F5.3 收藏库与锁屏随身听<br/>(30s 立体声 WAV 收藏 / MediaSession / 温控退让)"]
 
-    F6 --> F6a["F6.1 本地模型仓库<br/>(切换 / 新增下载 / 本地导入 / 删除)"]
-    F6 --> F6b["F6.2 算力真相徽标<br/>(NPU / GPU / CPU · 未知不伪装)"]
-    F6 --> F6c["F6.3 单模型性能跑分<br/>(不服跑个分 · RTF/TTFA/分享)"]
+    F6 --> F6a["F6.1 本地模型仓库与 1C 眉标<br/>(已安装/可获取互斥 / 双层防溢出 / 一键热切)"]
+    F6 --> F6b["F6.2 算力真相徽标<br/>(单闪电 NPU / 芯片 CPU · 未知不伪装)"]
+    F6 --> F6c["F6.3 双模态性能跑分<br/>(TTS RTF & Music RTF · 分享)"]
     F6 --> F6d["F6.4 本地自检与隐私诊断<br/>(WAV 自检导出 / 脱敏报告)"]
-    F6 --> F6e["F6.5 应用语言与无障碍<br/>(系统/中/英/西 · 触觉与读屏)"]
+    F6 --> F6e["F6.5 应用语言与无障碍<br/>(系统/中/英/西 · 统一 1.5px 图标 · 触觉)"]
 ```
 
-### 2.1 功能节点到交互落点详表
+### 2.1 功能节点到交互落点详表（对齐 `origin/main` `290d61c`）
 
-| 编号 | 功能模块 | 能力前置条件 | 落点层级 | 主注意力定位 | 当前状态与缺口 |
+| 编号 | 功能模块 | 能力前置条件 | 落点层级 | 主注意力定位 | 当前落地状态 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| **F1.1** | 芯片准入分流 | 无（启动即探测） | L1 全屏引导 | 阻止不支持芯片白耗流量 | 已实现（v4 无卡片芯片指引） |
-| **F1.3** | 下载/安装进度 | 在线获取 `.bbpack` | L1/L3 页脚 | **消除 100% 假卡死焦虑** | **缺口**：解压/校验/初始化未上报进度 |
-| **F1.4** | 冷启动加载反馈 | 机内已有模型 | L1 主舞台 | **取代沉默转圈，建立预期** | **缺口**：`PreviewPhase.loading` 无文案与阶段 |
-| **F2.1** | 朗读窗与游标 | `modality == tts` | L1 主舞台中心 | 绝对主角（60%+ 视觉权重） | 已实现 |
-| **F2.3** | 音色/角色切换 | `modality == tts` | L1 顶栏 + 底栏 | 高频次焦点 | **缺口**：单音色时右下角变设置齿轮，造成入口漂移与困惑 |
-| **F3.\*** | 声音工坊 | `voiceCloning \|\| styleControl` | L1 顶栏 `+` → 二级页 | 仅支持模型显露，零噪音 | 已实现（VoxCPM2 启用，Ming 自动隐藏） |
-| **F4.1** | 系统 TTS 引导 | `systemTtsEligible` | L1 操控台上方 | 未开启时轻胶囊，开启后自动隐退 | 需绑定 `systemTtsEligible`，未来音乐模型自动隐藏 |
-| **F5.\*** | 音乐创作画布 | `modality == music` | L1 主舞台中心 | 波形 + 元数据条 + 词曲预览 | 规划态（随 ACE Flash 落地，先建插槽架构） |
-| **F6.1** | 模型管理 | 全模态 | L2 设置 → L3 页面 | 一键切换与获取模型 | 已实现（可从单音色底栏增加快捷直达） |
-| **F6.2** | NPU/CPU 徽标 | 全模态 | L1 顶栏右侧 | 常驻可信度背书 | 已修复（PR 1 已落地 `MingPipeline::diagnostics()`） |
-| **F6.3** | 不服跑个分 | `supportsBenchmark` | L2 设置 / L3 模型行 | 实测 RTF 大字结论 | 已修复（PR 1 已落地 `public_self_check`） |
+| **F1.1** | 芯片准入分流 | 启动即探测（`soc_registry.toml` 单一真源生成 Kotlin/Dart 表） | L1 全屏引导 | 阻止不支持芯片白耗流量 | **已落地** |
+| **F1.2** | 模型获取与导入 | 在线镜像 / 本地单文件 SAF / ZIP64（支持 >4 GiB `.bbpack`，跳过回收站/隐藏 SAF 文档） | L1 / L3 页面 | 一条龙单飞安装管线（`ModelStoreController`） | **已落地** |
+| **F1.3** | 三段式安装进度 | 在线下载或本地 SAF 导入 | L1 / L3 页脚 | 消除 100% 假卡死焦虑（下载/导入 → 解压校验 → 装载） | **已落地**（#108 / #165 / #168） |
+| **F1.4** | 冷启动分阶段唤醒 | 机内已有模型 | L1 主舞台 | 300ms 防闪烁三步微指示器 + 眉标「装载中」 | **已落地**（#109） |
+| **F2.1** | 朗读窗与游标 | `modality == tts` | L1 主舞台中心 | 绝对主角（60%+ 视觉权重） | **已落地** |
+| **F2.2** | 试听文本抽屉 | `modality == tts` | L2 抽屉 | v4 无卡片 0.8px 细线输入区与范文列表 + 1.5px 几何对勾 | **已落地**（Wave A） |
+| **F2.3** | 音色切换与进程内热切 | `modality == tts` | L1 顶栏 + 底栏 + L2 抽屉 | 支持跨采样率进程内热重载切换（保留必要时的重启兜底路径）；单只读音色（`!hasVoiceListAction`）右下角改「模型/音色信息」抽屉；v4 细线音色行 + 左侧激活条 | **已落地**（#110 / Wave A） |
+| **F3.\*** | 声音工坊 | `canCreateRole`（`roleCatalogAvailable && (voiceCloning \|\| styleControl)`） | L1 顶栏 `+` → 二级页 | 仅支持模型显露，零噪音 | **已落地**（VoxCPM2 启用，Ming 自动隐藏） |
+| **F4.\*** | 系统 TTS 与保活 | `systemTtsEligible` | L1 胶囊 + L2 设置分组 | 音乐模型下自动彻底隐藏；v4 无卡片细线设置页 | **已落地**（#110 / #121） |
+| **F5.\*** | Infinity FM 无尽电台 | `modality == music`（需通过远端目录或本地导入安装兼容音乐包，如 ACE Flash `.bbpack`；APK 内置默认 `app/assets/models.json` 仍标 `music_gen` 为 `coming_soon`） | L1 主舞台 + L2 调频/电台库 | 零 Prompt 一键开播；NPU‖GPU 并发与双缓冲；Rolling Latent 续写；30s 立体声 WAV 收藏；`MediaSession` 锁屏随身听与高热温控退让 | **已落地**（#145–#177） |
+| **F6.1** | 模型仓库与 1C 眉标 | 全模态 | L1 顶栏眉标 + L3 页面 | 方案 1C 一步切模型；已安装/可获取严格互斥；双层防溢出；轻量化底部导入链 | **已落地**（#114 / #115 / #121 / #161） |
+| **F6.2** | NPU/CPU 徽标 | 全模态 | L1 模型眉标尾缀 | 单闪电 `⚡`（NPU）/ 芯片图标（CPU）；`null` 时不伪装 | **已落地**（#106 / #115） |
+| **F6.3** | 双模态性能跑分 | 由 `ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）描述当前活跃模型跑分能力与模态（设置页/模型管理页入口本身不以该字段做显隐门控） | L2 设置 / L3 模型行 → `BenchmarkPage` | 实测 RTF / TTFA 大字结论（已跑分直接作行尾 `RTF x.xxx ›`），支持 TTS RTF 与 Music RTF | **已落地**（#106 / #146 / #161） |
+| **F6.4–6.5** | 本地自检诊断 / 多语 / 图标 | 全模态（其中自检 WAV 导出面向 TTS `PublicSelfCheck.run` 链路） | L2 设置 → `DiagnosticsPage` | 100% 本地零隐私泄露；统一 24u / 1.5px 几何图标家族 | **已落地**（#121 / Wave A） |
+
+> [!NOTE]
+> **关于 `Prosody` 能力的架构边界**：`Prosody`（韵律/情感增强）目前仅作为**引擎与 AIDL 侧可选能力**保留（面向有声书与外部 AIDL 调用场景）；**Bellbird App 交互层暂不暴露任何 Prosody 入口或开关**，遵循“零幽灵接口、零无表现控件”原则。后续 Flutter/Android 通道层清理工作由总架构师在结构波次统一收口。
 
 ---
 
 ## 3. 导演分幕剧本：用户进入软件的注意力调度
 
 ### 第一幕：首次进入（机内无模型）
-- **镜头目标**：3 秒内看懂“本机芯片能不能跑 → 选哪个模型 → 从哪下”。
+- **镜头目标**：3 秒内看懂“本机芯片能不能跑 → 选哪个模型 → 从哪下/导入”。
 - **注意力规则**：
-  - 屏上**零空壳播放控件**、**零无效顶栏**，整屏只给 `ModelSelectionPage`（已做到）。
-  - 模型行用最小信息密度呈现：`模型名 + 体积 + 能力标签`（例如 `VoxCPM2 2.0B · 1.57 GB · 文字转语音 · 音色克隆`；`Ming 3.0 TTS 0.5B · 1.72 GB · 文字转语音`）。
-  - 芯片不支持或待适配时，禁用在线下载 CTA，改为说明原因 + 脱敏硬件简报复制。
+  - 屏上**零空壳播放控件**、**零无效顶栏**，整屏只给 `ModelSelectionPage`。
+  - 双层稳定防溢出布局：第 1 行模型名独享全宽（最多 2 行折行）+ 右侧轻操作；第 2 行下沉体积与去冗余副标（模态已由左侧播音/音符图标表达，不再重复写“文字转语音”）。
+  - 支持在线获取及本地单文件 SAF / ZIP64（>4 GiB `.bbpack`）导入；芯片不支持或待适配时禁用在线下载 CTA，改为说明原因 + 脱敏硬件简报复制。
 
-### 第二幕：下载与安装（最容易引发烦躁的 15–60 秒）
+### 第二幕：下载与安装（在线获取 & 本地导入单飞管线）
 - **心理洞察**：用户能忍受慢，但不能忍受**停在 100% 不动**——那在大脑里等于“程序卡死了”。
 - **注意力规则（三段式透明化）**：
-  - 页脚进度区改为显式的三阶段状态条：`① 下载模型包` → `② 解压与校验` → `③ 装载引擎`。
-  - **阶段 1（`downloading`）**：显示实时百分比 + 已下/总大小 + 速度（如 `正在下载模型包 (1/3) · 68% · 1.17 / 1.72 GB · 18.4 MB/s`），支持随时「取消」。
-  - **阶段 2（`verifying` / `extracting`）**：下载到达最后字节后**立即切换文案**为 `正在校验并解压模型包 (2/3)`，进度条归零后按真实解压字节从 0% 走到 100%（带 `1.10 / 1.72 GB`），依然支持「取消」。
-  - **阶段 3（`initializing`）**：原子落盘后切换为 `正在装载并唤醒 NPU 引擎 (3/3)` + 流动细进度条，完成后无缝进入主舞台。
+  - 在线下载与本地 SAF 导入统一收敛为三阶段状态条：`① 下载/读取模型包` → `② 解压与校验` → `③ 装载引擎`。
+  - **阶段 1**：在线下载显示实时百分比 + 已传/总大小 + 传输速率（`MB/s` / `KB/s` / `B/s`）；本地 SAF 导入显示阶段与已读取字节进度（不展示网络速率，`bytesPerSecond = 0`），二者均支持随时「取消」。
+  - **阶段 2**：在线整包验签（`verifying`）为不定长细进度条（本地导入验签在有进度上报时显示百分比），进入解压（`extracting`）阶段后切换为真实解压字节百分比，依然支持「取消」。
+  - **阶段 3（`initializing`）**：原子落盘后切换为不定长装载 NPU 进度条并禁用取消，避免半初始化状态。
+  - 后台切回前台后自动重附着活跃下载/导入进度，保留 `ModelSelectionPage` 不丢失上下文。
 
-### 第三幕：日常冷启动（已有模型，等待 3–10 秒唤醒 NPU）
-- **心理洞察**：老用户一进来看到熟悉的莫兰迪背景和朗读文本，会下意识去点播放；如果只看到一个无说明的圆圈在转，用户无法判断是在“生成语音”还是“模型坏了”。
+### 第三幕：日常冷启动与热切换（等待 3–10 秒唤醒 NPU）
 - **注意力规则（柔和过渡、真实播报）**：
-  - 0–300ms（热启动/极快设备）：不弹额外提示，保持无闪烁极简体验。
-  - >300ms（真实冷加载）：
-    - 顶栏模型眉标右侧呈现柔和胶囊 `装载中`（就绪后原地平滑切换为单闪电 `⚡` 或 CPU 芯片图标，不再占用右上角独立徽标位）。
-    - 中心朗读窗口降低至 ~45% 不透明度，视觉上明确“舞台正在点亮、尚未就绪”。
-    - 底部操控台上方浮现轻盈的三步微指示器：`校验模型 → 装载 NPU → 就绪` + 单行说明（如 `正在唤醒 Hexagon NPU 引擎…`）。
-    - 若用户在加载期提前点了播放键（`PreviewPhase.queued`），文案即时切为 `引擎就绪后将自动开始朗读…`，把焦虑转化为“已帮你排队”的安心感。
+  - 0–300ms（热启动或极快返回）：受 300ms 防闪烁门控抑制，不弹额外提示，保持无闪烁极简体验。
+  - >300ms（冷启动加载，或热切换返回首页后首页状态刷新本身耗时 >300ms 的场景；原生热重载发生在返回首页前，并不保证每次热切都会展示冷启动三步动画，且不具备热切条件时仍走重启兜底）：
+    - 顶栏模型眉标右侧呈现柔和胶囊 `装载中`（就绪后原地平滑切换为单闪电 `⚡` 或 CPU 芯片图标）。
+    - 中心舞台降低不透明度，明确“舞台正在点亮、尚未就绪”。
+    - 底部操控台上方浮现轻盈的三步微指示器：`校验模型 → 装载 NPU → 就绪` + 单行说明。
+    - 加载期提前点击播放键（`PreviewPhase.queued`）时提示「引擎就绪后将自动开始朗读…」。
 
-### 第四幕：语音主舞台（TTS 就绪态 — VoxCPM2 vs Ming 3.0）
-- **主焦点**：居中朗读窗口（`ReadingWindow`）+ 底部居中的播放键（`TransportKey`）。
+### 第四幕：语音主舞台（TTS 就绪态 — VoxCPM2 / Ming 3.0）
 - **顶栏方案 1C 精修（安静底座眉标 + 主角体验标题）**：
-  - 模型是安静的底层底座，音色/曲风才是主角。
-  - **左上双层层级**：上行眉标（点击直达 `ModelSelectionPage` 切换模型）展示 `[播音/🎵 模态图标] + 隐私安全模型名 + 加速极简图标（NPU 仅闪电 ⚡ / CPU 仅芯片图标，零冗余文字）+ ›`；下行大字保留当前音色/角色主角标题（多音色/可建角色带 `▾`）。
-  - **右上动作区极致纯粹**：移除独立的 `NPU/CPU` 徽标，仅保留 `+`（`canCreateRole`）与**常驻 `⚙` 设置按钮**，为长模型名与多语标题释放最大横向空间。
-- **导航稳定性铁律（解决“右下角按钮消失/漂移”）**：
-  - **顶栏右上角永远保留 `⚙` 设置按钮**，不随单音色/多音色切换而搬家。
-  - **顶栏 `+` 按钮**：仅由 `capabilities.canCreateRole`（`voiceCloning || styleControl`）控制显隐。
-  - **底部五键槽位保持语义清晰**：
-    - 当 `voices.length > 1` 或 `canCreateRole == true`：`[编辑文本]` `[上一音色]` `[▶ 播放]` `[下一音色]` `[音色/角色列表]`。
-    - 当模型仅含 1 个只读内置音色且不支持克隆（如当前单音色 Ming 包）：隐藏左右切音色键保持对称，**右下角不再伪装成设置齿轮**，改为「模型/音色信息」入口（点开轻量 Sheet 明确告知：“当前模型内置 1 个音色（灵小柔），不支持克隆”，并提供一键跳转「切换模型」）。
-- **关于 Ming 3.0 官方内置音色的核实结论**：
-  - 上游 InclusionAI Ming 3.0 TTS 官方存在多个预设 IP 音色（旗舰包括中文女声「灵小柔」、中文男声「灵楷」，以及英文 `US_Emma`、`UK_George`、`UK_Charlotte` 等），且本仓库 `tools/ming-export/pack.py` 已支持多 `--voice` 打包。
-  - 但重打并重签发布 1.72 GB `.bbpack` 属于模型发布工程，**本阶段按决策暂不做重打包**，先通过上述 UI 一致性规则让单音色模式体验清晰无困惑；未来重打多 IP 包时，UI 将自动点亮多音色切换。
+  - **左上双层层级**：上行眉标（点击直达 `ModelSelectionPage` 切换模型，支持进程内热重载并保留重启兜底）展示 `[播音/🎵 模态图标] + 隐私安全短名 + 单闪电 ⚡ / 芯片图标 + ›`；下行大字保留当前音色/角色主角标题（`hasVoiceListAction` 时带 `▾`）。
+  - **右上动作区极致纯粹**：仅保留 `+`（`canCreateRole`）与**常驻 `⚙` 设置按钮**，为长模型名与多语标题释放最大横向空间。
+- **底部操控台**：
+  - 中央严格保持**无外圈裸 48px 主播放键**（绝不套多余边框或圆环），配合 `HapticFeedback.mediumImpact()` 触感反馈。
+  - 左右切换音色键严格受 `supportsVoiceSwitching`（`!isMusic && voices.length > 1`）门控：多音色时完整呈现 `[编辑文本]` `[上一音色]` `[▶ 播放]` `[下一音色]` `[音色/角色列表]`；单音色时隐藏左右切换键以保持对称。
+  - 右下角槽位受 `hasVoiceListAction`（`supportsVoiceSwitching || canCreateRole`）门控：即使当前仅 1 个音色但 `canCreateRole == true`，右下角仍展示角色列表入口以便新建角色；仅当单只读音色且不支持克隆/建角色（`!hasVoiceListAction`）时，才切换为「模型/音色信息」抽屉（一键跳转「切换模型」），不再伪装成设置齿轮。
+- **全套二级抽屉视觉统一（v4 无卡片细线 + 1.5px 统一图标）**：
+  - `ReadingSettingsSheet`、`ExcerptEditorSheet`、`VoiceListSheet` 统一采用 `0.8px` 细线分割行、无厚重圆角卡片、`>= 44dp` 热区（行 `>= 48dp` / `56dp`）与 24u / 1.5px Braun 几何细线图标。
+  - 音色列表选中行使用左侧 `2.5px × 20px` 圆头激活条 + 极淡 `accent` 底色 + `accent` 标题色；试听范文选中行保持同一视觉语法并配 1.5px 几何对勾，清晰区分「当前激活项」与「点击切换/试听」。
 
-### 第五幕：音乐主舞台（面向未来 ACE Flash 的能力自适应）
-- **核心原则**：用户切换到音乐模型时，**不是换一个 App**，而是同一台 Braun 音频终端从「朗读机」自然变形为「离线音乐创作台」。
-- **四段式外壳保持不变，插槽按 `ModelCapabilities` 切换**：
-  1. **Header Slot**：左标题显示当前曲风预设/模型名（带 `▾`），右区显示 `[NPU]`（或 `[NPU · GPU]`）+ 常驻 `⚙` 设置，自动隐藏 `+` 角色创建。
-  2. **Canvas Slot**：`ReadingWindow` 替换为 `MusicCanvas`——上部 Braun 极简几何频谱波形 + 等宽时间码；中部无卡片细线参数条（风格标签 · BPM · 时长 · `[纯音乐 | 人声]`）；下部紧凑词曲/提示词预览；右侧复用 `VerticalGlassVernier` 做时间轴拖拽。
-  3. **Status Slot**：彻底隐藏「设为系统默认朗读引擎」胶囊（因为音乐模型 `systemTtsEligible == false`）；生成时复用该槽位播报 `LM 编曲 → DiT 渲染 → 音频解码` 阶段进度。
-  4. **Bottom Control Deck**：五键语义映射为 `[编辑提示词/歌词]` `[重抽变体]` `[▶ 生成 / 播放]` `[导出 WAV]` `[曲风/作品库]`。
-  5. **Settings Sheet**：`systemTtsEligible == false` 时自动折叠或灰显系统 TTS 与息屏朗读保活项，保留模型管理、跑分、诊断、语言。
+### 第五幕：Infinity FM 音乐主舞台（ACE Flash · 已落地）
+- **核心隐喻**：同一台 Braun 离线终端从「朗读机」变形为**「口袋里的无限电台 + 本地随身听」**——零 Prompt 打开即听，绝不让用户对着空白输入框发呆。
+- **四段式插槽与用户锁定审美铁律**：
+  1. **Header Slot**：上行 `🎵 ACE Flash ⚡ ›`（一步切回朗读模型）；下行大字当前频率名（如 `深夜微醺 · Lo-Fi ▾`，点击直达电台频道列表）。自动隐藏 `+` 角色创建。
+  2. **Canvas Slot（`InfinityFmCanvas`）**：极简几何声场/频谱与等宽时间码 + 轻量双缓冲状态行（例如预缓冲秒数或 `LM 编曲 → DiT 渲染 → Vulkan 解码` 阶段反馈）。**严格遵守已锁定红线：主屏不放冗余 `[纯器乐 | 人声]` 二选一开关，也不放无语义小圆点。**
+  3. **Bottom Control Deck（`InfinityFmControls`）**：
+     - 中央严守**无外圈裸 48px `▶ / ⏸` 主播放键**。
+     - 五键语义：`[调频（风格描述/BPM/可选歌词/Rolling 续写）]` `[换一段 / 重抽]` `[▶ / ⏸ 无尽流]` `[收藏当前 30s WAV]` `[电台与收藏库]`。
+  4. **Settings & System Integration**：`systemTtsEligible == false` 时自动彻底隐藏「设为系统默认 TTS」与息屏朗读保活组；后台播放由 Android `MediaSession` 前台服务（`MusicPlaybackService`）承接锁屏/蓝牙线控切歌，并在高热时执行温控退让。
+  5. **双缓冲与 Rolling Latent 引擎策略**：通过 NPU‖GPU 并发管线（`npuReleased` 提前释放 NPU 许可触发下一段预生成），段间执行等功率交叉淡化；开启 Rolling Continuation 时复用尾部 Latent 锚点连绵续写同一段旋律。
 
 ### 第六幕：跑分与排障（信任闭环）
-- **不服跑个分（Benchmark）**：任何声称支持自检的模型（包括 Ming 3.0）必须实现 `PipelineDiagnostics`，产出真实 RTF、TTFA 与真实后端（`NPU`/`CPU`）。若某模型确未实现自检，必须返回显式 `UNSUPPORTED_MODEL` 提示，而非笼统报错 `FAILED`。
-- **本地诊断**：保持 100% 本地运行、零隐私字段、用户主动复制或导出。
+- **不服跑个分（`BenchmarkPage`）**：`ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）用于描述当前活跃模型的跑分能力与模态（设置页/模型管理页的跑分入口本身不以 `benchmarkKind` 做显隐门控）；TTS（`BenchmarkKind.ttsRtf`，`PublicSelfCheck.run`）与 Music（`BenchmarkKind.musicRtf`，`PublicSelfCheck.runMusic`）均已实现真实自检、RTF / TTFA 汇报及真实后端（`NPU`/`CPU`）标识；当前通道层（`DiagnosticsChannelHandler.runModelBenchmark`）统一返回状态码 `OK`、`BUSY`、`CANCELLED`、`ENGINE_NOT_READY` 或 `FAILED`。
+- **本地诊断自检（`DiagnosticsPage`）**：面向 TTS 自检链路（`PublicSelfCheck.run`）提供自检 WAV 导出与脱敏报告，100% 本地运行、零隐私字段、绝不暴露私有 `.qtts` 或 WAV 绝对路径。
 
 ---
 
@@ -161,18 +166,21 @@ class ModelCapabilities {
     this.supportsVoiceSwitching = false,
     this.supportsVoiceCloning = false,
     this.supportsStyleControl = false,
+    this.roleCatalogAvailable = false,
     this.systemTtsEligible = true,
     this.benchmarkKind = BenchmarkKind.ttsRtf,
   });
 
   final ModelModality modality;
-  final bool supportsVoiceSwitching; // voices.length > 1
-  final bool supportsVoiceCloning;   // VoiceAnchorStore::supports_voice_cloning
-  final bool supportsStyleControl;   // StyleControlPipeline present
+  final bool supportsVoiceSwitching; // !isMusic && voiceCount > 1
+  final bool supportsVoiceCloning;   // !isMusic && status.supportsVoiceCloning
+  final bool supportsStyleControl;   // !isMusic && status.supportsStyleControl
+  final bool roleCatalogAvailable;   // !isMusic && role catalog available
   final bool systemTtsEligible;      // modality == tts
-  final BenchmarkKind benchmarkKind;
+  final BenchmarkKind benchmarkKind; // !ready ? none : (isMusic ? musicRtf : ttsRtf)
 
-  bool get canCreateRole => supportsVoiceCloning || supportsStyleControl;
+  bool get canCreateRole =>
+      roleCatalogAvailable && (supportsVoiceCloning || supportsStyleControl);
   bool get hasVoiceListAction => supportsVoiceSwitching || canCreateRole;
 }
 ```
@@ -184,37 +192,65 @@ class ModelCapabilities {
 | 顶栏 `⚙` 设置按钮 | **永远显示**（固定右上角） | 禁止在单音色时移到右下角 |
 | 顶栏 `+` 新建角色 | `canCreateRole` | 禁止用 `modelName.contains('voxcpm')` |
 | 顶栏标题下拉 `▾` | `hasVoiceListAction \|\| modality == music` | 禁止无交互却显示箭头 |
-| 顶栏 `NPU / CPU` 徽标 | 模型眉标尾缀按 `htpActive` 显示单闪电 / 芯片图标（`null` 时不显示，绝不伪装 CPU） | 禁止把未知 `null` 强转 `CPU`，禁止占右上角重复写文字 |
-| 模型列表行布局（防溢出） | 第 1 行独占模型名（最多 2 行折行）+ 右侧轻操作；第 2 行下沉体积与去冗余副标，已跑分直接显示可点击 `RTF x.xxx ›` | 禁止把长模型名、体积与多段跑分文案挤在同一行 |
-| 中心主画布 | `modality`（`tts -> ReadingWindow`, `music -> MusicCanvas`） | 禁止在同一页面堆叠两套画布 |
-| 系统朗读引导胶囊 | `systemTtsEligible && ready` | 禁止在音乐模型下提示挂载系统 TTS |
+| 模型眉标加速图标 | 按 `htpActive` 显示单闪电 `⚡` / 芯片图标（`null` 时不显示） | 禁止把未知 `null` 强转 `CPU`，禁止占右上角重复写文字 |
+| 模型列表行布局 | 第 1 行独占模型名（最多 2 行）+ 右侧轻操作；第 2 行体积与去冗余副标，已跑分直接显示可点击 `RTF x.xxx ›` | 禁止把长模型名、体积与多段跑分文案挤在同一行 |
+| 中心主画布 | `modality`（`tts -> ReadingWindow`, `music -> InfinityFmCanvas`） | 禁止在同一页面堆叠两套画布；禁止音乐主屏堆 `[纯器乐\|人声]` 或无语义小圆点 |
+| 中央主播放键 | **无外圈裸 48px** 图标按钮（全模态统一） | 禁止给播放键套多余圆圈边框 |
+| 系统朗读引导与保活组 | `systemTtsEligible` | 禁止在音乐模型下提示挂载系统 TTS |
 | 底栏左右切音色键 | `modality == tts && supportsVoiceSwitching` | 禁止单音色显示无效灰按钮 |
-| 底栏右下角槽位 | TTS 多音色/可建角色 → 角色列表；TTS 单只读音色 → 模型/音色信息；Music → 曲风/作品库 | 禁止按钮无解释消失或变成设置 |
+| 底栏右下角槽位 | TTS 多音色/可建角色 → 角色列表；TTS 单只读音色 → 模型/音色信息；Music → 电台与收藏库 | 禁止按钮无解释消失或变成设置 |
 
 ---
 
 ## 5. Bellbird UI/UX 六条铁律（Design Doctrine）
 
-1. **状态可见性铁律**：任何耗时可能超过 300ms 的本地 I/O、校验、解压、NPU 装载或推理准备，必须有明确阶段名称与进度反馈，严禁静默转圈或卡在 100%。
-2. **一屏一主角铁律**：遵循 Braun 减法美学与 v4 无卡片细线语言，每屏只保留一个视觉焦点，不为低频选项增加重卡片或额外弹窗。
-3. **能力驱动铁律**：所有控件的显隐、文案与底部操控台语义必须由 `ModelCapabilities` 驱动，禁止模型名硬编码。
+1. **状态可见性铁律**：任何耗时超过 300ms 的本地 I/O、校验、解压、NPU 装载或推理准备，必须有明确阶段名称与进度反馈，严禁静默转圈或卡在 100%。
+2. **一屏一主角铁律**：遵循 Braun 减法美学与 v4 无卡片细线语言，每屏只保留一个视觉焦点，不为低频选项增加重卡片或额外弹窗；全模态统一无外圈裸 48px 主播放键。
+3. **能力驱动铁律**：所有控件的显隐、文案与底部操控台语义必须由 `ModelCapabilities` 驱动，禁止模型名硬编码，禁止保留无 UI 表现的幽灵开关。
 4. **导航锚点稳定铁律**：全局高频入口（如顶栏 `⚙` 设置）空间位置恒定，不因模型能力差异而瞬移。
 5. **硬件真值铁律**：NPU/CPU 徽标、RTF、解压字节数必须来自底层真实回调；拿不到真值就留空或标注“未知”，绝不伪造。
 6. **去冗余信息铁律（Zero Information Redundancy）**：同一模型或功能实体在同一视图中只出现一次——「已安装」与「可获取」严格互斥，不重复堆砌已拥有的选项与次级技术标识；删除本地模型后自动回流至「可获取」列表。
 
 ---
 
-## 6. 分阶段工程落地计划（单 PR 单主题）
+## 6. 已落地里程碑与「架构即功能」演进蓝图
 
-结合仓库协作交付规范（`acp:antigravity@b` 实现 + `astra` 正确性审查 + Lead 品味把关），按优先级拆分为 4 个独立、可验证的小 PR：
+### 6.1 已落地里程碑（`origin/main` `290d61c`）
 
-1. **✅ PR 1（P0 · Rust Bug 修复，已合入）**：`fix(ming): implement PipelineDiagnostics for MingPipeline`
-   - 已补齐 `MingPipeline::diagnostics()`（`is_htp_active` + `public_self_check`），修复 Ming 模型下 Benchmark / 自检失败与 NPU 徽标误报 CPU 问题，并补足 Rust 单测（见 `crates/voice-ming/src/pipeline.rs`）。
-2. **PR 2（P1 · 下载三段式进度）**：`feat(models): emit staged download/verify/extract/init progress`
-   - 打通 `BbpackInstaller` 解压字节回调、`ModelDownloadManager` 阶段事件（`downloading` / `verifying` / `extracting` / `initializing`）与 `ModelSelectionPage` 三段式进度页脚（含下载速率与真实字节进度）。
-3. **PR 3（P1 · 冷启动分阶段反馈）**：`feat(startup): show staged engine loading feedback on home screen`
-   - 打通 `EngineBridge` 初始化阶段事件流（`discovering` / `verifying` / `loading_npu` / `ready`），在 `BraunVoiceHome` / `PlayerControls` / `VoiceHeader` 实现 300ms 延迟淡入的三步微进度与顶栏装载状态胶囊。
-4. **PR 4（P2 · 能力驱动插槽与导航稳定化）**：`refactor(app): introduce ModelCapabilities and stable slot-based home shell`
-   - 落地 `ModelCapabilities` 契约，固定顶栏 `⚙` 设置位置，优化单只读音色右下角「音色/模型信息」Sheet，解耦 `BraunVoiceHome` 为四段式插槽结构，为后续 ACE Flash 音乐模型接入零返工铺平道路。
+| 里程碑 | 代表 PR / 提交 | 核心交付 |
+| :--- | :--- | :--- |
+| **UX 基础与能力契约** | `#106` / `#108` / `#109` / `#110` | Ming `PipelineDiagnostics` 修复、三段式下载进度、300ms 防闪烁冷启动反馈、`ModelCapabilities` 四段式插槽与单音色信息抽屉 |
+| **去冗余与 1C 顶栏精修** | `#114` / `#115` / `#121` | 模型互斥列表 + 播音/音乐双模态图标、方案 1C 眉标直切 + 双层防溢出、v4 无卡片细线设置页 + 1.5px 统一图标家族 + 无外圈裸 48px 触感 |
+| **Infinity FM 端侧无尽音乐全栈** | `#145`–`#148` / `#152`–`#155` / `#164` / `#170` / `#172` / `#177` | 16 KB 对齐进程内 Vulkan 解码、`bellbird_music_*` C-ABI/JNI（零改动冻结 ABI）、48 kHz 立体声 Crossfade、NPU‖GPU 并发流、DSpark v8 投机加速、Rolling Latent 续写、锁屏 `MediaSession` 与温控退让 |
+| **单飞安装管线与工程分层** | `#150` / `#156` / `#161` / `#165` / `#168` / `#176` / `#178` / `#179` | `soc_registry.toml` 生成 Kotlin/Dart 表、单文件 SAF 与 ZIP64（>4 GiB `.bbpack`）、`ModelStoreController` 上提、Android `io.bellbird.tts` 拆分为 7 个领域子包（`channels`/`diagnostics`/`engine`/`music`/`packaging`/`roles`/`speech`） |
+| **Wave A 表现层收口（本分支）** | `feat/ux-wave-a-sheets-v4-and-spec` | `ExcerptEditorSheet` 与 `VoiceListSheet` 全面收口至 v4 无卡片 `0.8px` 细线 + 1.5px 统一几何图标 + 左侧激活指示条，并同步本文档至 `290d61c` |
+
+### 6.2 面向「架构即功能」的目标 Flutter 目录蓝图（Wave B / C，由总架构师统一收口）
+
+在 Android 侧完成 7 子包治理（`#179`）后，Flutter 侧将由总架构师按以下蓝图推进解耦与分包，使目录树 1:1 映射产品功能树 `F1–F6`（**零功能回归，且本 Wave A 不触碰目录搬迁与控制器/服务层**）：
+
+```text
+app/lib/
+├── core/                         # 跨模态中性底座（零 TTS/Music 假设）
+│   ├── engine/                   # 中性 EngineSessionController（冷启动/热切/能力契约/语言）
+│   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
+│   ├── platform/                 # 按域拆分 Bridge（Engine / ModelStore / Tts / Music / Diagnostics）
+│   ├── design/                   # MorandiPalette / SheetContainer / PlayerSymbol(1.5px) / BraunPlayButton / SpeakerGrille
+│   └── l10n/
+├── shell/                        # Braun 四段式中性外壳（仅消费 TerminalWorkspace，零 modality 分支）
+│   ├── terminal_shell.dart       # 原 BraunVoiceHome 瘦身壳
+│   ├── terminal_header.dart      # 原 VoiceHeader 中性化
+│   └── app_settings_sheet.dart   # 原 ReadingSettingsSheet 中性化（保留 systemTtsEligible 门控）
+└── features/                     # 1:1 镜像功能树 F1–F6
+    ├── models/                   # F1 + F6.1 模型探测、三段式下载/导入与本地仓库
+    ├── tts_reading/              # F2 朗读窗、游标、试听文本抽屉、音色列表、TtsPlaybackController
+    ├── voice_studio/             # F3 声音工坊（RoleEditor / Trim / InlineRecorder / RoleApi）
+    ├── system_tts/               # F4 系统默认 TTS 与息屏保活引导
+    ├── infinity_fm/              # F5 无尽电台（Controller / Canvas / Deck / TuneSheet / LibrarySheet / ViewState）
+    └── diagnostics/              # F6.3–6.4 双模态跑分与隐私自检
+```
+
+- **Wave B（状态与协议解耦）**：抽出中性 `EngineSessionController`，按域拆分 `tts_platform_channel.dart`，收敛 `InfinityFmViewState` 并拆分 `InfinityFmControls`，清理 Flutter/Android UI 通道层无表现的 `Prosody` 幽灵链路（底层引擎与 AIDL 完整保留）。
+- **Wave C（目录即功能树）**：落地上述 `core/` + `shell/` + `features/` 分包结构，使新增第 3 模态无需修改外壳。
 
 > 注：设计评审阶段的 Morandi 视觉示意图保存在本地评审工作区（不入库二进制大图），所有正式视觉规范以上述文字与能力契约为单一真源。

@@ -28,6 +28,17 @@ Future<void> showVoiceListSheet({
         valueListenable: playback,
         builder: (context, state, _) {
           final s = AppStrings.of(context);
+          final dividerColor = sheetInk.withValues(alpha: 0.09);
+          final customVoices = voices
+              .where((v) => v.style?.custom ?? false)
+              .toList(growable: false);
+          final builtinVoices = voices
+              .where((v) => !(v.style?.custom ?? false))
+              .toList(growable: false);
+          final sections = <(bool, List<VoiceItem>)>[
+            if (customVoices.isNotEmpty) (true, customVoices),
+            if (builtinVoices.isNotEmpty) (false, builtinVoices),
+          ];
           return SheetContainer(
             tint: state.voice.palette.surfaceFlat,
             title: onCreate == null ? s.selectVoiceTitle : s.selectRoleTitle,
@@ -36,48 +47,71 @@ Future<void> showVoiceListSheet({
                 : TextButton.icon(
                     key: const Key('create_role'),
                     onPressed: onCreate,
-                    icon: const Icon(Icons.add_rounded, size: 19),
-                    label: Text(s.createRoleAction),
+                    icon: PlayerIcon(
+                      PlayerSymbol.add,
+                      color: state.voice.palette.accent,
+                      size: 17,
+                    ),
+                    label: Text(
+                      s.createRoleAction,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     style: TextButton.styleFrom(
                       foregroundColor: state.voice.palette.accent,
+                      minimumSize: const Size(48, 44),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
                     ),
                   ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final custom in [true, false])
-                  if (voices.any((v) => (v.style?.custom ?? false) == custom)) ...[
+            child: Material(
+              type: MaterialType.transparency,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var sIdx = 0; sIdx < sections.length; sIdx++) ...[
+                    if (sIdx > 0) const SizedBox(height: 16),
                     if (onCreate != null)
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
+                        padding: const EdgeInsets.fromLTRB(2, 4, 0, 8),
                         child: Text(
-                          custom ? s.myRolesSection : s.builtinStylesSection,
-                          style: const TextStyle(fontSize: 13, color: sheetMuted),
+                          sections[sIdx].$1
+                              ? s.myRolesSection
+                              : s.builtinStylesSection,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                            color: sheetMuted,
+                          ),
                         ),
                       ),
-                    for (final voice in voices.where(
-                      (v) => (v.style?.custom ?? false) == custom,
-                    ))
+                    Divider(height: 1, thickness: 0.8, color: dividerColor),
+                    for (var i = 0; i < sections[sIdx].$2.length; i++) ...[
                       _VoiceSheetRow(
-                        voice: voice,
-                        selected: voice.voiceId == state.voice.voiceId,
-                        phase: voice.voiceId == state.voice.voiceId
+                        voice: sections[sIdx].$2[i],
+                        selected:
+                            sections[sIdx].$2[i].voiceId == state.voice.voiceId,
+                        phase:
+                            sections[sIdx].$2[i].voiceId == state.voice.voiceId
                             ? state.phase
                             : PreviewPhase.ready,
                         amplitude: state.amplitude,
-                        onTap: () => onTap(voice),
-                        onManage: custom && onManage != null
-                            ? () => onManage(voice)
+                        onTap: () => onTap(sections[sIdx].$2[i]),
+                        onManage: sections[sIdx].$1 && onManage != null
+                            ? () => onManage(sections[sIdx].$2[i])
                             : null,
                       ),
-                    if (custom)
-                      Divider(
-                        height: 16,
-                        color: sheetInk.withValues(alpha: 0.1),
-                      ),
+                      Divider(height: 1, thickness: 0.8, color: dividerColor),
+                    ],
                   ],
-              ],
+                ],
+              ),
             ),
           );
         },
@@ -126,114 +160,135 @@ class _VoiceSheetRow extends StatelessWidget {
         ),
         const SizedBox(width: 13),
         Expanded(
-          child: Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: selected ? accent : sheetInk,
-              fontSize: 15.5,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-            ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: selected ? accent : sheetInk,
+                  fontSize: 15.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+              if (phase == PreviewPhase.failed)
+                Text(
+                  s.retry,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: accent, fontSize: 12.5),
+                ),
+            ],
           ),
         ),
-        if (phase == PreviewPhase.failed) ...[
-          const SizedBox(width: 6),
-          Flexible(
-            flex: 0,
-            child: Text(
-              s.retry,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: accent, fontSize: 13),
-            ),
-          ),
-        ],
       ],
     );
 
     return Material(
       key: ValueKey('voice_row_${voice.voiceId}'),
-      color: selected ? accent.withValues(alpha: 0.10) : Colors.transparent,
-      borderRadius: BorderRadius.circular(18),
-      clipBehavior: Clip.antiAlias,
+      color: selected ? accent.withValues(alpha: 0.05) : Colors.transparent,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 56),
-        child: onManage == null
-            ? Semantics(
-                selected: selected,
-                button: true,
-                hint: hint,
-                child: InkWell(
-                  onTap: onTap,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 56),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
-                      child: Row(
-                        children: [
-                          Expanded(child: leadingAndTitle()),
-                          const SizedBox(width: 4),
-                          SizedBox(
-                            height: 34,
-                            width: 30,
-                            child: Center(child: _symbol(accent)),
-                          ),
-                        ],
+        child: Stack(
+          children: [
+            if (selected)
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                child: ExcludeSemantics(
+                  child: Center(
+                    child: Container(
+                      key: ValueKey('voice_active_bar_${voice.voiceId}'),
+                      width: 2.5,
+                      height: 20,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
                 ),
-              )
-            : Row(
-                children: [
-                  Expanded(
-                    child: Semantics(
-                      selected: selected,
-                      button: true,
-                      hint: hint,
-                      child: InkWell(
-                        onTap: onTap,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 56),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(10, 10, 4, 10),
-                            child: leadingAndTitle(),
+              ),
+            onManage == null
+                ? Semantics(
+                    selected: selected,
+                    button: true,
+                    hint: hint,
+                    child: InkWell(
+                      onTap: onTap,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 56),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                          child: Row(
+                            children: [
+                              Expanded(child: leadingAndTitle()),
+                              const SizedBox(width: 4),
+                              SizedBox(
+                                height: 34,
+                                width: 30,
+                                child: Center(child: _symbol(accent)),
+                              ),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  IconButton(
-                    key: ValueKey('manage_${voice.voiceId}'),
-                    tooltip: s.manageRoleTooltip(title),
-                    onPressed: onManage,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(
-                      width: 48,
-                      height: 56,
-                    ),
-                    icon: Icon(
-                      Icons.more_horiz_rounded,
-                      size: 20,
-                      color: sheetMuted.withValues(alpha: 0.78),
-                    ),
-                  ),
-                  ExcludeSemantics(
-                    child: InkWell(
-                      onTap: onTap,
-                      child: SizedBox(
-                        width: 44,
-                        height: 56,
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(4, 0, 10, 0),
-                          child: Center(child: _symbol(accent)),
+                  )
+                : Row(
+                    children: [
+                      Expanded(
+                        child: Semantics(
+                          selected: selected,
+                          button: true,
+                          hint: hint,
+                          child: InkWell(
+                            onTap: onTap,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 56),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+                                child: leadingAndTitle(),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                      IconButton(
+                        key: ValueKey('manage_${voice.voiceId}'),
+                        tooltip: s.manageRoleTooltip(title),
+                        onPressed: onManage,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 48,
+                          height: 56,
+                        ),
+                        icon: _MoreDotsIcon(
+                          color: sheetMuted.withValues(alpha: 0.78),
+                          size: 20,
+                        ),
+                      ),
+                      ExcludeSemantics(
+                        child: InkWell(
+                          onTap: onTap,
+                          child: SizedBox(
+                            width: 44,
+                            height: 56,
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(4, 0, 10, 0),
+                              child: Center(child: _symbol(accent)),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+          ],
+        ),
       ),
     );
   }
@@ -243,14 +298,15 @@ class _VoiceSheetRow extends StatelessWidget {
         ? accent
         : sheetMuted.withValues(alpha: 0.62);
     if (!playing) {
-      final icon = switch (phase) {
-        PreviewPhase.queued || PreviewPhase.generating => Icons.stop_rounded,
-        PreviewPhase.failed => Icons.refresh_rounded,
-        _ => Icons.play_arrow_rounded,
-      };
-      return Icon(icon, color: color, size: 22);
+      return _VoiceRowStateGlyph(
+        key: ValueKey('voice_row_symbol_${voice.voiceId}'),
+        phase: phase,
+        color: color,
+        size: 19,
+      );
     }
     return RepaintBoundary(
+      key: ValueKey('voice_row_symbol_${voice.voiceId}'),
       child: TweenAnimationBuilder<double>(
         tween: Tween(end: 0.75 + amplitude.clamp(0.0, 1.0) * 0.55),
         duration: const Duration(milliseconds: 90),
@@ -260,6 +316,125 @@ class _VoiceSheetRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Restrained 3-dot geometric manage glyph aligned to the shared 24-unit grid.
+class _MoreDotsIcon extends StatelessWidget {
+  const _MoreDotsIcon({required this.color, this.size = 20});
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.square(size),
+    painter: _MoreDotsPainter(color),
+  );
+}
+
+class _MoreDotsPainter extends CustomPainter {
+  const _MoreDotsPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.fill;
+    for (final x in const [6.2, 12.0, 17.8]) {
+      canvas.drawCircle(Offset(x, 12.0), 1.4, paint);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_MoreDotsPainter oldDelegate) =>
+      oldDelegate.color != color;
+}
+
+/// 1.5px Braun geometric play / stop / retry glyph on the shared 24-unit grid.
+class _VoiceRowStateGlyph extends StatelessWidget {
+  const _VoiceRowStateGlyph({
+    super.key,
+    required this.phase,
+    required this.color,
+    this.size = 19,
+  });
+
+  final PreviewPhase phase;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.square(size),
+    painter: _VoiceRowStateGlyphPainter(phase, color),
+  );
+}
+
+class _VoiceRowStateGlyphPainter extends CustomPainter {
+  const _VoiceRowStateGlyphPainter(this.phase, this.color);
+
+  final PreviewPhase phase;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24);
+    final stroke = Paint()
+      ..color = color
+      ..strokeWidth = 1.5
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    switch (phase) {
+      case PreviewPhase.queued || PreviewPhase.generating:
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(6.8, 6.8, 10.4, 10.4),
+            const Radius.circular(2.2),
+          ),
+          stroke,
+        );
+      case PreviewPhase.failed:
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(12.0, 12.0), radius: 6.8),
+          -math.pi * 0.15,
+          math.pi * 1.55,
+          false,
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(15.2, 5.2)
+            ..lineTo(18.1, 8.1)
+            ..lineTo(14.0, 8.8),
+          stroke,
+        );
+      default:
+        canvas.drawPath(
+          Path()
+            ..moveTo(8.0, 6.1)
+            ..quadraticBezierTo(8.0, 4.9, 9.1, 5.6)
+            ..lineTo(17.8, 11.1)
+            ..quadraticBezierTo(18.7, 12.0, 17.8, 12.9)
+            ..lineTo(9.1, 18.4)
+            ..quadraticBezierTo(8.0, 19.1, 8.0, 17.9)
+            ..close(),
+          stroke,
+        );
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_VoiceRowStateGlyphPainter oldDelegate) =>
+      oldDelegate.phase != phase || oldDelegate.color != color;
 }
 
 /// Flat, matte Swiss/Bauhaus geometric medallion avatar unique to each voice.

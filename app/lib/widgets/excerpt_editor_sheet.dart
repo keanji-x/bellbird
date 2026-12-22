@@ -86,106 +86,122 @@ class _ExcerptEditorSheetContentState
     final curated = SamplePassage.curatedForLanguage(
       languageCode: s.languageCode,
     );
+    final dividerColor = sheetInk.withValues(alpha: 0.09);
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SheetContainer(
         tint: widget.palette.surfaceFlat,
         title: s.excerptSheetTitle,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Custom editable text input card
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: sheetCardBg,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: sheetInk.withValues(alpha: 0.10)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    key: const Key('custom_audition_text_field'),
-                    controller: _controller,
-                    maxLines: 3,
-                    minLines: 2,
-                    style: const TextStyle(
-                      color: sheetInk,
-                      fontSize: 14.5,
-                      height: 1.5,
-                    ),
-                    decoration: InputDecoration(
-                      hintText: s.excerptInputHint,
-                      hintStyle: TextStyle(
-                        color: sheetMuted.withValues(alpha: 0.72),
-                        fontSize: 14,
-                      ),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                    ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // v4 cardless hairline custom text input area
+              Container(
+                padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
+                decoration: BoxDecoration(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: sheetInk.withValues(alpha: 0.14),
+                    width: 0.8,
                   ),
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      FilledButton(
-                        key: const Key('audition_custom_text_btn'),
-                        onPressed: _submitCustom,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: widget.palette.accent,
-                          foregroundColor: const Color(0xFF282127),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 9,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          textStyle: TextStyle(
-                            fontFamily: DefaultTextStyle.of(context)
-                                .style
-                                .fontFamily,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      key: const Key('custom_audition_text_field'),
+                      controller: _controller,
+                      maxLines: 3,
+                      minLines: 2,
+                      style: const TextStyle(
+                        color: sheetInk,
+                        fontSize: 14.5,
+                        height: 1.5,
+                      ),
+                      decoration: InputDecoration(
+                        hintText: s.excerptInputHint,
+                        hintStyle: TextStyle(
+                          color: sheetMuted.withValues(alpha: 0.72),
+                          fontSize: 14,
+                        ),
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        Flexible(
+                          child: FilledButton(
+                            key: const Key('audition_custom_text_btn'),
+                            onPressed: _submitCustom,
+                            style: FilledButton.styleFrom(
+                              backgroundColor: widget.palette.accent,
+                              foregroundColor: const Color(0xFF282127),
+                              minimumSize: const Size(64, 44),
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              textStyle: TextStyle(
+                                fontFamily: DefaultTextStyle.of(context)
+                                    .style
+                                    .fontFamily,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            child: Text(
+                              s.excerptPreviewAction,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ),
-                        child: Text(s.excerptPreviewAction),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 16),
-            Padding(
-              padding: const EdgeInsets.only(left: 2, bottom: 8),
-              child: Text(
-                s.curatedPassagesTitle,
-                style: const TextStyle(
-                  color: sheetMuted,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
+                      ],
+                    ),
+                  ],
                 ),
               ),
-            ),
-            for (final passage in curated) ...[
-              _PassageRow(
-                passage: passage,
-                isSelected:
-                    !widget.currentPassage.isCustom &&
-                    widget.currentPassage.id == passage.id,
-                accent: widget.palette.accent,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  widget.onSelectPassage(passage);
-                },
+              const SizedBox(height: 20),
+              Padding(
+                padding: const EdgeInsets.only(left: 2, bottom: 8),
+                child: Text(
+                  s.curatedPassagesTitle,
+                  style: const TextStyle(
+                    color: sheetMuted,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
-              const SizedBox(height: 8),
+              Divider(height: 1, thickness: 0.8, color: dividerColor),
+              for (final passage in curated) ...[
+                _PassageRow(
+                  passage: passage,
+                  isSelected:
+                      !widget.currentPassage.isCustom &&
+                      widget.currentPassage.id == passage.id,
+                  accent: widget.palette.accent,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    widget.onSelectPassage(passage);
+                  },
+                ),
+                Divider(height: 1, thickness: 0.8, color: dividerColor),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
@@ -207,58 +223,139 @@ class _PassageRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: isSelected ? accent.withValues(alpha: 0.11) : Colors.transparent,
-      borderRadius: BorderRadius.circular(14),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: isSelected
-                  ? accent.withValues(alpha: 0.45)
-                  : Colors.transparent,
-            ),
-          ),
-          child: Row(
+    final preview = passage.lines.length >= 2
+        ? (RegExp(r'[，。！？,.!?]$').hasMatch(passage.lines[0])
+              ? '${passage.lines[0]} ${passage.lines[1]}'
+              : '${passage.lines[0]}，${passage.lines[1]}')
+        : passage.lines.first;
+    return Semantics(
+      selected: isSelected,
+      button: true,
+      child: Material(
+        color: isSelected ? accent.withValues(alpha: 0.06) : Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          child: Stack(
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      passage.title,
-                      style: const TextStyle(
-                        color: sheetInk,
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
+              if (isSelected)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: ExcludeSemantics(
+                    child: Center(
+                      child: Container(
+                        key: ValueKey('passage_active_bar_${passage.id}'),
+                        width: 2.5,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      passage.lines.length >= 2
-                          ? (RegExp(r'[，。！？,.!?]$').hasMatch(passage.lines[0])
-                                ? '${passage.lines[0]} ${passage.lines[1]}'
-                                : '${passage.lines[0]}，${passage.lines[1]}')
-                          : passage.lines.first,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: sheetMuted, fontSize: 12.5),
-                    ),
-                  ],
+                  ),
+                ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 11, 10, 11),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              passage.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: isSelected ? accent : sheetInk,
+                                fontSize: 14.5,
+                                fontWeight: isSelected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              preview,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: sheetMuted,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (isSelected) ...[
+                        const SizedBox(width: 10),
+                        _HairlineCheckIcon(
+                          key: ValueKey('passage_check_${passage.id}'),
+                          color: accent,
+                          size: 18,
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               ),
-              if (isSelected) ...[
-                const SizedBox(width: 8),
-                Icon(Icons.check_rounded, size: 18, color: accent),
-              ],
             ],
           ),
         ),
       ),
     );
   }
+}
+
+/// 1.5px Braun geometric checkmark aligned to the shared 24-unit grid.
+class _HairlineCheckIcon extends StatelessWidget {
+  const _HairlineCheckIcon({
+    super.key,
+    required this.color,
+    this.size = 18,
+  });
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.square(size),
+    painter: _HairlineCheckPainter(color),
+  );
+}
+
+class _HairlineCheckPainter extends CustomPainter {
+  const _HairlineCheckPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24);
+    final stroke = Paint()
+      ..color = color
+      ..strokeWidth = 1.5
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    canvas.drawPath(
+      Path()
+        ..moveTo(5.2, 12.6)
+        ..lineTo(10.0, 17.4)
+        ..lineTo(18.8, 7.2),
+      stroke,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_HairlineCheckPainter oldDelegate) =>
+      oldDelegate.color != color;
 }
