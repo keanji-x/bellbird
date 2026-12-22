@@ -741,6 +741,45 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 3);
     });
 
+    test('P1-4: automatic handoff sends automatic=true and PAUSED response preserves buffer without restarting', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Native pause races ahead of automatic handoff and returns code: 'PAUSED'.
+      fake.musicCrossfadeResult = (ok: false, code: 'PAUSED');
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeAutomaticCalls, [true]);
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.bufferedNext, isTrue);
+
+      // Explicit manual skipNext() sends automatic=false.
+      fake.musicCrossfadeResult = (ok: true, code: 'OK');
+      await ctrl.skipNext();
+      expect(fake.musicCrossfadeAutomaticCalls.last, isFalse);
+    });
+
     test('npuReleased does not trigger prebuffer when paused, stopped, or playing favorite', () async {
       await ctrl.togglePlayPause();
       final segId = fake.musicStartCalls.first.segmentId;

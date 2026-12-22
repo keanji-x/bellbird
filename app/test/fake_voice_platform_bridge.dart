@@ -495,6 +495,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<String> musicDeletedFavoriteIds = [];
   final List<String> musicPlayedFavoriteIds = [];
   int musicCrossfadeCount = 0;
+  final List<bool> musicCrossfadeAutomaticCalls = [];
   int musicPauseCount = 0;
   int musicResumeCount = 0;
   int? musicResumeEventSeq;
@@ -572,8 +573,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<({bool ok, String code})> musicCrossfadeToNext() async {
+  Future<({bool ok, String code})> musicCrossfadeToNext({
+    bool automatic = false,
+  }) async {
     musicCrossfadeCount++;
+    musicCrossfadeAutomaticCalls.add(automatic);
     return musicCrossfadeResult;
   }
 

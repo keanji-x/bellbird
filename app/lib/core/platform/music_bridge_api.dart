@@ -24,7 +24,9 @@ abstract class MusicBridgeApi {
     required String presetId,
     required int seed,
   });
-  Future<({bool ok, String code})> musicCrossfadeToNext();
+  Future<({bool ok, String code})> musicCrossfadeToNext({
+    bool automatic = false,
+  });
   Future<void> musicPause();
   Future<int?> musicResume();
   Future<void> musicStop();
@@ -132,10 +134,13 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
-  Future<({bool ok, String code})> musicCrossfadeToNext() async {
+  Future<({bool ok, String code})> musicCrossfadeToNext({
+    bool automatic = false,
+  }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'musicCrossfadeToNext',
+        automatic ? const {'automatic': true} : null,
       );
       return (
         ok: raw?['ok'] == true,

@@ -220,8 +220,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     seed: seed,
   );
   @override
-  Future<({bool ok, String code})> musicCrossfadeToNext() =>
-      _music.musicCrossfadeToNext();
+  Future<({bool ok, String code})> musicCrossfadeToNext({
+    bool automatic = false,
+  }) => _music.musicCrossfadeToNext(automatic: automatic);
   @override
   Future<void> musicPause() => _music.musicPause();
   @override

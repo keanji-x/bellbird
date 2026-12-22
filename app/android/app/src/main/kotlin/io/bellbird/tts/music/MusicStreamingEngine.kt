@@ -1052,6 +1052,53 @@ internal fun runMusicStreamLoop(
     }
 }
 
+/**
+ * Nested RAII cleanup ensuring a throw while cancelling the poller or freeing
+ * the stream handle still detaches and frees the native cancel token under [tokenLock].
+ */
+internal fun cleanupMusicStreamSlots(
+    cancelPoller: () -> Unit,
+    streamSlot: ActiveStreamSlot,
+    tokenSlot: NativeCancelTokenSlot,
+    tokenLock: Any,
+) {
+    try {
+        try {
+            cancelPoller()
+        } finally {
+            streamSlot.detachAndFree()
+        }
+    } finally {
+        synchronized(tokenLock) {
+            tokenSlot.detachAndFree()
+        }
+    }
+}
+
+/**
+ * Tracks whether this specific background prebuffer invocation actually called
+ * [PrebufferNpuHandoff.markAcquired] so a cancelled/timed-out invocation that never
+ * acquired the permit never decrements a replacement prebuffer's hold count.
+ */
+internal class ScopedPrebufferHandoffHold(
+    private val handoff: PrebufferNpuHandoff,
+    private val enabled: Boolean,
+) {
+    private val acquired = AtomicBoolean(false)
+
+    fun acquire() {
+        if (enabled && acquired.compareAndSet(false, true)) {
+            handoff.markAcquired()
+        }
+    }
+
+    fun releaseIfAcquired() {
+        if (acquired.compareAndSet(true, false)) {
+            handoff.markReleased()
+        }
+    }
+}
+
 /** R2 P1-4: Wrap write invocation converting thrown exceptions into fatal error code `-1`. */
 internal fun writeAudioSafely(
     writeBlock: () -> Int,

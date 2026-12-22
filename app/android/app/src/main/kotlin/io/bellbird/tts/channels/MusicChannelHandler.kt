@@ -53,7 +53,8 @@ internal class MusicChannelHandler(
                 }
             }
             "musicCrossfadeToNext" -> {
-                val (ok, code) = musicPlayer.crossfadeToNext()
+                val automatic = call.argument<Boolean>("automatic") ?: false
+                val (ok, code) = musicPlayer.crossfadeToNext(automatic = automatic)
                 result.success(mapOf("ok" to ok, "code" to code))
             }
             "musicPause" -> {

@@ -1076,11 +1076,21 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> _crossfadeOrRestart(int expectedGen) async {
     _prebuffer.setAwaitingStartSegmentId(_prebuffer.prebufferedSegmentId);
-    final res = await bridge.musicCrossfadeToNext();
+    final res = await bridge.musicCrossfadeToNext(automatic: true);
     if (_disposed || expectedGen != _opGen) return;
     if (res.ok) {
       // Keep wait state & prebufferedSegmentId alive until target B emits playing/generating.
       _prebuffer.markCrossfadeStarted();
+      _notify();
+      return;
+    }
+    if (res.code == 'PAUSED' ||
+        _bufferingPaused ||
+        _state == MusicPlaybackState.paused) {
+      // Pause raced ahead of automatic handoff: stay paused and preserve buffered candidate.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.setContinuingForSegmentId(null);
+      _prebuffer.cancelTimer();
       _notify();
       return;
     }

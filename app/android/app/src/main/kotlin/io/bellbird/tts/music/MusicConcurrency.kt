@@ -3,6 +3,7 @@ package io.bellbird.tts.music
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 internal data class BufferedMusicSegment(
@@ -87,6 +88,34 @@ internal class ActiveStreamSlot(
     }
 }
 
+/**
+ * Seqlock bracket guarding atomic updates to `(genGuard, producerGen, handle.liveness)`
+ * under `stateLock` so lock-free `StreamProducerHandle.isStale(...)` readers never
+ * observe a torn snapshot across promotion transitions.
+ */
+internal inline fun <T> withLivenessTransition(
+    seq: AtomicLong,
+    block: () -> T,
+): T {
+    seq.incrementAndGet() // even -> odd
+    return try {
+        block()
+    } finally {
+        seq.incrementAndGet() // odd -> even
+    }
+}
+
+/**
+ * Returns `true` when an automatic (non-user-initiated) handoff must be suppressed
+ * to respect pause flags without clearing pause state or discarding buffered audio.
+ */
+internal fun isAutomaticHandoffBlockedByPause(
+    automatic: Boolean,
+    bufferingPaused: Boolean,
+    pauseSignalPaused: Boolean,
+    state: String,
+): Boolean = automatic && (bufferingPaused || pauseSignalPaused || state == "paused")
+
 /** Immutable liveness tuple enabling lock-free staleness checks across promotion transitions. */
 internal data class HandleLiveness(
     val isForeground: Boolean,
@@ -146,8 +175,11 @@ internal class StreamProducerHandle(
     val isRetired: Boolean
         get() = livenessRef.get().retired
 
-    /** Lock-free staleness check safe to invoke from `StreamingMusicSegment.readFrame` and pollers. */
-    fun isStale(
+    /**
+     * Direct staleness check for callers already holding `stateLock` (outside any
+     * concurrent `withLivenessTransition` spin). Do NOT use lock-free.
+     */
+    fun isStaleLocked(
         destroyed: Boolean,
         genGuard: MusicGenerationGuard,
         currentProducerGen: Long,
@@ -159,17 +191,50 @@ internal class StreamProducerHandle(
             return !genGuard.isPlaybackCurrent(l.playGen) || currentProducerGen != l.producerGen
         }
         val pbGen = l.prebufferGen ?: return true
-        val prebufValid = (prebufferTask?.notified?.get() != true) &&
-            genGuard.isPrebufferCurrent(l.playGen, pbGen)
-        if (prebufValid) return false
-        // Re-read once in case promotion switched this handle to foreground between
-        // reading livenessRef and checking genGuard (e.g. Seg 3 incremented prebufferGen).
-        val after = livenessRef.get()
-        if (after.retired || after.cancelled) return true
-        if (after.isForeground) {
-            return !genGuard.isPlaybackCurrent(after.playGen) || currentProducerGen != after.producerGen
+        return (prebufferTask?.notified?.get() == true) ||
+            !genGuard.isPrebufferCurrent(l.playGen, pbGen)
+    }
+
+    /**
+     * Lock-free seqlock staleness check safe to invoke from `StreamingMusicSegment.readFrame`,
+     * pollers, and producer loops without acquiring `stateLock`.
+     * Reads `(liveness, genGuard, producerGen)` consistently between matching even values
+     * of [transitionSeq], eliminating torn snapshots during promotion.
+     */
+    fun isStale(
+        destroyed: () -> Boolean,
+        genGuard: MusicGenerationGuard,
+        currentProducerGen: () -> Long,
+        transitionSeq: AtomicLong,
+        afterReadLivenessForTest: (() -> Unit)? = null,
+    ): Boolean {
+        if (destroyed()) return true
+        var spins = 0
+        while (true) {
+            val s1 = transitionSeq.get()
+            if ((s1 and 1L) != 0L) {
+                if (++spins > 64) Thread.yield()
+                continue
+            }
+            val l = livenessRef.get()
+            if (l.retired || l.cancelled) return true
+            afterReadLivenessForTest?.invoke()
+            val stale = if (l.isForeground) {
+                !genGuard.isPlaybackCurrent(l.playGen) || currentProducerGen() != l.producerGen
+            } else {
+                val pbGen = l.prebufferGen
+                if (pbGen == null) {
+                    true
+                } else {
+                    (prebufferTask?.notified?.get() == true) ||
+                        !genGuard.isPrebufferCurrent(l.playGen, pbGen)
+                }
+            }
+            if (transitionSeq.get() == s1) {
+                return stale
+            }
+            if (++spins > 64) Thread.yield()
         }
-        return true
     }
 
     /** Caller must hold `stateLock`. Marks this unpromoted prebuffer ready for streaming handoff iff `(npuReleased && startGateOpened)` and live. */
@@ -185,7 +250,7 @@ internal class StreamProducerHandle(
         if (!npuReleased || !startGateOpened) {
             return false
         }
-        if (isStale(destroyed, genGuard, currentProducerGen)) {
+        if (isStaleLocked(destroyed, genGuard, currentProducerGen)) {
             return false
         }
         readyForStreamingHandoff = true
@@ -239,6 +304,85 @@ internal class StreamProducerHandle(
         readyForStreamingHandoff = false
         tokenSlot.cancel()
         segment.cancel()
+    }
+}
+
+/** Result of an atomic prebuffer-to-foreground promotion under `stateLock`. */
+internal data class PromotionCommitResult(
+    val handle: StreamProducerHandle,
+    val playGen: Long,
+    val producerGen: Long,
+)
+
+/**
+ * Caller must hold `stateLock`. Validates [prebuf] against the CURRENT generation
+ * FIRST (before mutating `genGuard` or `producerGen`), then atomically advances
+ * `playGen` (when [advancePlaybackGen] is true), advances `producerGen`, retires
+ * any prior foreground handle, and flips [prebuf] to foreground inside a single
+ * [withLivenessTransition] seqlock bracket.
+ */
+internal fun promoteActivePrebufferAtomicLocked(
+    destroyed: Boolean,
+    thermalAllowed: Boolean,
+    prebuf: StreamProducerHandle?,
+    activeForeground: StreamProducerHandle?,
+    genGuard: MusicGenerationGuard,
+    producerGen: AtomicLong,
+    livenessTransitionSeq: AtomicLong,
+    advancePlaybackGen: Boolean,
+    retireOldForeground: Boolean = true,
+    onCommitted: (PromotionCommitResult) -> Unit = {},
+): PromotionCommitResult? {
+    if (destroyed || !thermalAllowed || prebuf == null) return null
+    if (prebuf.promotedToForeground || !prebuf.readyForStreamingHandoff) return null
+    if (prebuf.isStaleLocked(destroyed, genGuard, producerGen.get())) return null
+
+    return withLivenessTransition(livenessTransitionSeq) {
+        if (retireOldForeground && activeForeground != null && activeForeground !== prebuf) {
+            activeForeground.retire()
+            activeForeground.segment.cancel()
+        }
+        val targetPlayGen = if (advancePlaybackGen) {
+            genGuard.nextPlayback()
+        } else {
+            genGuard.currentPlayback()
+        }
+        val targetProdGen = producerGen.incrementAndGet()
+        if (!prebuf.promoteToForegroundLocked(
+                newPlayGen = targetPlayGen,
+                newProducerGen = targetProdGen,
+                thermalAllowed = true,
+            )
+        ) {
+            return@withLivenessTransition null
+        }
+        val result = PromotionCommitResult(
+            handle = prebuf,
+            playGen = targetPlayGen,
+            producerGen = targetProdGen,
+        )
+        onCommitted(result)
+        result
+    }
+}
+
+/**
+ * Caller must hold `stateLock`. Atomically cancels and detaches a failed/aborted
+ * unpromoted prebuffer so Segment A cannot promote it before `prebufferCancelled`
+ * is emitted outside `stateLock`. Returns `true` if [handle] was the active prebuffer.
+ */
+internal fun detachFailedUnpromotedPrebufferLocked(
+    handle: StreamProducerHandle,
+    activePrebufferHandle: () -> StreamProducerHandle?,
+    clearPrebuffer: () -> Unit,
+): Boolean {
+    if (handle.promotedToForeground) return false
+    handle.cancel()
+    return if (activePrebufferHandle() === handle) {
+        clearPrebuffer()
+        true
+    } else {
+        false
     }
 }
 

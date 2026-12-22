@@ -38,6 +38,7 @@ internal class StereoMusicPlayer(
 
     private val genGuard = MusicGenerationGuard()
     private val producerGen = AtomicLong(0L)
+    private val livenessTransitionSeq = AtomicLong(0L)
     private val prebufferNpuHandoff = PrebufferNpuHandoff()
     private val pauseSignal = PauseCrossfadeSignal()
     private val thermalGate = MusicPrebufferThermalGate()
@@ -137,39 +138,31 @@ internal class StereoMusicPlayer(
             !prebuf.isRetired
     }
 
-    /** Caller must hold `stateLock`. Promotes `activePrebufferHandle` iff ready, live, and thermal-allowed. */
+    /** Caller must hold `stateLock`. Validates `activePrebufferHandle` against the current
+     *  generation FIRST, then atomically advances `playGen` (when [advancePlaybackGen] is true),
+     *  advances `producerGen`, retires any old foreground handle, and promotes inside a single
+     *  [withLivenessTransition] seqlock bracket. */
     private fun promotePrebufferToForegroundLocked(
-        myPlayGen: Long,
-        newProducerGen: Long? = null,
+        advancePlaybackGen: Boolean,
         retireOldForeground: Boolean = true,
-    ): StreamProducerHandle? {
-        if (destroyed.get() || !thermalGate.canStartPrebuffer()) return null
-        val prebuf = activePrebufferHandle ?: return null
-        if (prebuf.promotedToForeground || !prebuf.readyForStreamingHandoff) return null
-        if (prebuf.isStale(destroyed.get(), genGuard, producerGen.get())) return null
-
-        if (retireOldForeground) {
-            val oldFg = activeForegroundHandle
-            if (oldFg != null && oldFg !== prebuf) {
-                oldFg.retire()
-                oldFg.segment.cancel()
-            }
-        }
-        val targetProdGen = newProducerGen ?: producerGen.incrementAndGet()
-        if (!prebuf.promoteToForegroundLocked(
-                newPlayGen = myPlayGen,
-                newProducerGen = targetProdGen,
-                thermalAllowed = thermalGate.canStartPrebuffer(),
-            )
-        ) {
-            return null
-        }
-        activeForegroundHandle = prebuf
+    ): PromotionCommitResult? {
+        val committed = promoteActivePrebufferAtomicLocked(
+            destroyed = destroyed.get(),
+            thermalAllowed = thermalGate.canStartPrebuffer(),
+            prebuf = activePrebufferHandle,
+            activeForeground = activeForegroundHandle,
+            genGuard = genGuard,
+            producerGen = producerGen,
+            livenessTransitionSeq = livenessTransitionSeq,
+            advancePlaybackGen = advancePlaybackGen,
+            retireOldForeground = retireOldForeground,
+        ) ?: return null
+        activeForegroundHandle = committed.handle
         clearPrebufferLocked(clearBufferedNext = false)
         launchingBufferedNext = false
         bufferingPaused = false
-        npuReleased = prebuf.npuReleased
-        return prebuf
+        npuReleased = committed.handle.npuReleased
+        return committed
     }
 
     private fun takeOrPromoteStreamingHandoffLocked(
@@ -186,7 +179,7 @@ internal class StereoMusicPlayer(
             }
         }
         if (!allowPromoteFromPrebuffer) return null
-        return promotePrebufferToForegroundLocked(myPlayGen = myPlayGen, newProducerGen = null)
+        return promotePrebufferToForegroundLocked(advancePlaybackGen = false)?.handle
     }
 
     @Volatile private var bufferingPaused: Boolean = false
@@ -215,19 +208,22 @@ internal class StereoMusicPlayer(
             ) {
                 return@synchronized (null to null)
             }
-            producerGen.incrementAndGet()
-            launchingBufferedNext = false
-            npuReleased = false
-            lastError = errorCode
-            state = "error"
-            amplitude = 0.0
-            val task = activePrebufferTask
-            val newGen = genGuard.invalidateAll()
-            pauseSignal.reset()
-            cancelAllHandlesLocked()
-            streaming?.cancel()
-            prebufferNpuHandoff.wakeAll()
-            clearPrebufferLocked()
+            val (newGen, task) = withLivenessTransition(livenessTransitionSeq) {
+                producerGen.incrementAndGet()
+                launchingBufferedNext = false
+                npuReleased = false
+                lastError = errorCode
+                state = "error"
+                amplitude = 0.0
+                val t = activePrebufferTask
+                val g = genGuard.invalidateAll()
+                pauseSignal.reset()
+                cancelAllHandlesLocked()
+                streaming?.cancel()
+                prebufferNpuHandoff.wakeAll()
+                clearPrebufferLocked()
+                g to t
+            }
             newGen to task
         }
         if (cancelledPrebuf != null && errorGen != null) {
@@ -251,13 +247,17 @@ internal class StereoMusicPlayer(
                 val prebuf = activePrebufferHandle
                 val task = activePrebufferTask
                 if (prebuf != null && !prebuf.promotedToForeground) {
-                    genGuard.nextPrebuffer()
-                    prebuf.cancel()
-                    clearPrebufferLocked()
+                    withLivenessTransition(livenessTransitionSeq) {
+                        genGuard.nextPrebuffer()
+                        prebuf.cancel()
+                        clearPrebufferLocked()
+                    }
                     Triple(task, true, state == "idle")
                 } else if (task != null) {
-                    genGuard.nextPrebuffer()
-                    clearPrebufferLocked()
+                    withLivenessTransition(livenessTransitionSeq) {
+                        genGuard.nextPrebuffer()
+                        clearPrebufferLocked()
+                    }
                     Triple(task, true, state == "idle")
                 } else {
                     Triple(null, true, state == "idle")
@@ -482,7 +482,19 @@ internal class StereoMusicPlayer(
             }
         }
         if (launchBuffered) {
-            crossfadeToNext()
+            val (ok, _) = crossfadeToNext(automatic = false)
+            if (!ok) {
+                synchronized(stateLock) {
+                    if (!destroyed.get() &&
+                        (prebufferInFlight || bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked())
+                    ) {
+                        changedToWait = true
+                        remoteHandled = true
+                    } else {
+                        remoteHandled = false
+                    }
+                }
+            }
         }
         return if (emitEvent) {
             pushState(
@@ -728,46 +740,52 @@ internal class StereoMusicPlayer(
         val fgHandle: StreamProducerHandle
         synchronized(stateLock) {
             if (destroyed.get()) return
-            explicitlyStopped = false
-            myPlayGen = genGuard.nextPlayback()
-            myProducerGen = producerGen.incrementAndGet()
-            pauseSignal.reset()
-            thermalGate.wakeAll()
-            prebufferNpuHandoff.wakeAll()
-            cancelAllHandlesLocked()
-            clearPrebufferLocked()
-            launchingBufferedNext = false
-            npuReleased = false
-            rolling.clear()
-            runCatching { currentTrack?.pause() }
-            activeSegmentId = segmentId
-            activePresetId = presetId
-            activeSeed = seed
-            lastError = null
-            state = "generating"
-            stage = "encoding_text"
-            stageCurrent = 0L
-            stageTotal = 0L
-            positionMs = 0L
-            durationMs = 0L
-            amplitude = 0.0
-            fgHandle = StreamProducerHandle(
-                segment = streamingSeg,
-                tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree),
-                streamSlot = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree),
-                initialPlayGen = myPlayGen,
-                initialProducerGen = myProducerGen,
-                isBackgroundInitial = false,
-            )
-            activeForegroundHandle = fgHandle
-            inFlightHandles.add(fgHandle)
+            val (pg, prg, h) = withLivenessTransition(livenessTransitionSeq) {
+                explicitlyStopped = false
+                val nextPlayGen = genGuard.nextPlayback()
+                val nextProdGen = producerGen.incrementAndGet()
+                pauseSignal.reset()
+                thermalGate.wakeAll()
+                prebufferNpuHandoff.wakeAll()
+                cancelAllHandlesLocked()
+                clearPrebufferLocked()
+                launchingBufferedNext = false
+                npuReleased = false
+                rolling.clear()
+                runCatching { currentTrack?.pause() }
+                activeSegmentId = segmentId
+                activePresetId = presetId
+                activeSeed = seed
+                lastError = null
+                state = "generating"
+                stage = "encoding_text"
+                stageCurrent = 0L
+                stageTotal = 0L
+                positionMs = 0L
+                durationMs = 0L
+                amplitude = 0.0
+                val handle = StreamProducerHandle(
+                    segment = streamingSeg,
+                    tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree),
+                    streamSlot = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree),
+                    initialPlayGen = nextPlayGen,
+                    initialProducerGen = nextProdGen,
+                    isBackgroundInitial = false,
+                )
+                activeForegroundHandle = handle
+                inFlightHandles.add(handle)
+                Triple(nextPlayGen, nextProdGen, handle)
+            }
+            myPlayGen = pg
+            myProducerGen = prg
+            fgHandle = h
         }
         pushState(expectedPlaybackGen = myPlayGen)
 
         // All foreground generation calls are serialized on genExecutor.
         val submitted = submitSafe(genExecutor) {
             val isProducerCurrent = {
-                !fgHandle.isStale(destroyed.get(), genGuard, producerGen.get())
+                !fgHandle.isStale(destroyed::get, genGuard, producerGen::get, livenessTransitionSeq)
             }
             try {
                 val proceed = synchronized(stateLock) {
@@ -899,7 +917,9 @@ internal class StereoMusicPlayer(
                     activePrebufferHandle?.takeIf { !it.promotedToForeground }?.cancel()
                     bufferedNext = null
                     resetPrebufferProgressLocked()
-                    val (pg, bg) = genGuard.nextPrebuffer()
+                    val (pg, bg) = withLivenessTransition(livenessTransitionSeq) {
+                        genGuard.nextPrebuffer()
+                    }
                     val t = PrebufferTaskState(pg, bg, segmentId)
                     val seg = StreamingMusicSegment(
                         segmentId = segmentId,
@@ -938,7 +958,7 @@ internal class StereoMusicPlayer(
         val task = quad[2] as PrebufferTaskState
         val handle = quad[3] as StreamProducerHandle
         val isHandleStale = {
-            handle.isStale(destroyed.get(), genGuard, producerGen.get())
+            handle.isStale(destroyed::get, genGuard, producerGen::get, livenessTransitionSeq)
         }
         val submitted = submitSafe(prebufferExecutor) {
             try {
@@ -963,7 +983,7 @@ internal class StereoMusicPlayer(
                 }
                 var thermalRejectReason: String? = null
                 val proceed = synchronized(stateLock) {
-                    if (isHandleStale()) {
+                    if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get())) {
                         return@synchronized false
                     }
                     val advice = thermalGate.currentAdvice()
@@ -1050,7 +1070,9 @@ internal class StereoMusicPlayer(
                         preOpenThermalReject = {
                             // R4 P2-2: Re-check thermal gate right after acquiring NPU permit, before openMusicStream.
                             synchronized(stateLock) {
-                                if (isHandleStale() || handle.promotedToForeground) {
+                                if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()) ||
+                                    handle.promotedToForeground
+                                ) {
                                     null
                                 } else {
                                     val advice = thermalGate.currentAdvice()
@@ -1068,7 +1090,7 @@ internal class StereoMusicPlayer(
                             val shouldPush = synchronized(stateLock) {
                                 if (handle.promotedToForeground ||
                                     handle.readyForStreamingHandoff ||
-                                    isHandleStale()
+                                    handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get())
                                 ) {
                                     false
                                 } else {
@@ -1142,7 +1164,7 @@ internal class StereoMusicPlayer(
                             if (handle.promotedToForeground) {
                                 // Promoted stream reached EOF: wake consumer via markEof(), never commit into bufferedNext.
                                 handle.segment.markEof()
-                                if (!isHandleStale()) {
+                                if (!handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get())) {
                                     durationMs = handle.segment.exactDurationMs
                                     promotedEofPlayGen = handle.activePlayGen
                                 }
@@ -1181,49 +1203,70 @@ internal class StereoMusicPlayer(
                         }
                     }
                     is NativeStreamOutcome.Failed -> {
-                        val promotedInfo = synchronized(stateLock) {
+                        var promotedInfo: Triple<Long, Long, Boolean>? = null
+                        var shouldEmitCancel = false
+                        var cancelReason = "error"
+                        synchronized(stateLock) {
                             if (handle.promotedToForeground) {
                                 handle.segment.markError(outcome.errorCode)
-                                Triple(handle.activePlayGen, handle.activeProducerGen, true)
+                                promotedInfo = Triple(handle.activePlayGen, handle.activeProducerGen, true)
                             } else {
-                                handle.segment.cancel()
-                                null
+                                val wasActive = detachFailedUnpromotedPrebufferLocked(
+                                    handle = handle,
+                                    activePrebufferHandle = { activePrebufferHandle },
+                                    clearPrebuffer = { clearPrebufferLocked() },
+                                )
+                                if (!destroyed.get()) {
+                                    if (wasActive || genGuard.isPrebufferCurrent(myPlayGen, myPrebufGen)) {
+                                        shouldEmitCancel = true
+                                        cancelReason = postPermitThermalRejectReason
+                                            ?: if (!thermalGate.currentAdvice().allowPrebuffer) "thermal_critical" else "error"
+                                    } else if (!thermalGate.currentAdvice().allowPrebuffer) {
+                                        shouldEmitCancel = true
+                                        cancelReason = "thermal_critical"
+                                    }
+                                }
                             }
                         }
-                        if (promotedInfo != null) {
+                        val info = promotedInfo
+                        if (info != null) {
                             abortPlaybackFailure(
-                                myPlayGen = promotedInfo.first,
+                                myPlayGen = info.first,
                                 errorCode = outcome.errorCode,
                                 streaming = handle.segment,
-                                expectedProducerGen = promotedInfo.second,
+                                expectedProducerGen = info.second,
                                 requireStreamingMatch = true,
                             )
-                        } else {
-                            val shouldEmit = synchronized(stateLock) {
-                                genGuard.isPrebufferCurrent(myPlayGen, myPrebufGen) && !destroyed.get()
-                            }
-                            if (shouldEmit) {
-                                val reason = postPermitThermalRejectReason
-                                    ?: if (!thermalGate.currentAdvice().allowPrebuffer) "thermal_critical" else "error"
-                                emitPrebufferCancelledOnce(task, reason)
-                            } else if (!thermalGate.currentAdvice().allowPrebuffer && !destroyed.get()) {
-                                emitPrebufferCancelledOnce(task, "thermal_critical")
-                            }
+                        } else if (shouldEmitCancel) {
+                            emitPrebufferCancelledOnce(task, cancelReason)
                         }
                     }
                     NativeStreamOutcome.Aborted -> {
-                        handle.segment.cancel()
-                        if (!handle.promotedToForeground) {
-                            val shouldEmit = synchronized(stateLock) {
-                                genGuard.isPrebufferCurrent(myPlayGen, myPrebufGen) && !destroyed.get()
+                        var shouldEmitCancel = false
+                        var cancelReason = "error"
+                        synchronized(stateLock) {
+                            if (handle.promotedToForeground) {
+                                handle.segment.cancel()
+                            } else {
+                                val wasActive = detachFailedUnpromotedPrebufferLocked(
+                                    handle = handle,
+                                    activePrebufferHandle = { activePrebufferHandle },
+                                    clearPrebuffer = { clearPrebufferLocked() },
+                                )
+                                if (!destroyed.get()) {
+                                    if (wasActive || genGuard.isPrebufferCurrent(myPlayGen, myPrebufGen)) {
+                                        shouldEmitCancel = true
+                                        cancelReason = postPermitThermalRejectReason
+                                            ?: if (!thermalGate.currentAdvice().allowPrebuffer) "thermal_critical" else "error"
+                                    } else if (!thermalGate.currentAdvice().allowPrebuffer) {
+                                        shouldEmitCancel = true
+                                        cancelReason = "thermal_critical"
+                                    }
+                                }
                             }
-                            if (shouldEmit) {
-                                val reason = postPermitThermalRejectReason
-                                    ?: if (!thermalGate.currentAdvice().allowPrebuffer) "thermal_critical" else "error"
-                                emitPrebufferCancelledOnce(task, reason)
-                            } else if (!thermalGate.currentAdvice().allowPrebuffer && !destroyed.get()) {
-                                emitPrebufferCancelledOnce(task, "thermal_critical")
-                            }
+                        }
+                        if (shouldEmitCancel) {
+                            emitPrebufferCancelledOnce(task, cancelReason)
                         }
                     }
                 }
@@ -1250,12 +1293,21 @@ internal class StereoMusicPlayer(
         }
     }
 
-    fun crossfadeToNext(): Pair<Boolean, String> {
+    fun crossfadeToNext(automatic: Boolean = false): Pair<Boolean, String> {
         var launchBuffered: BufferedMusicSegment? = null
         var launchStreaming: StreamProducerHandle? = null
         var launchGen = 0L
         synchronized(stateLock) {
             if (destroyed.get()) return false to "DESTROYED"
+            if (isAutomaticHandoffBlockedByPause(
+                    automatic = automatic,
+                    bufferingPaused = bufferingPaused,
+                    pauseSignalPaused = pauseSignal.paused,
+                    state = state,
+                )
+            ) {
+                return false to "PAUSED"
+            }
             val hasBuffered = bufferedNext != null
             val hasStreamingReady = isPrebufferReadyForStreamingHandoffLocked()
             if (!hasBuffered && !hasStreamingReady) return false to "NO_BUFFERED_SEGMENT"
@@ -1263,48 +1315,44 @@ internal class StereoMusicPlayer(
             if (hasBuffered) {
                 // P2-2 / R3 P1-1: Atomically retire the current foreground producer (if any) under stateLock,
                 // keeping its segment alive so runStreamingSegmentLoop can blend its 2 s tail.
-                activeForegroundHandle?.let { oldFg ->
-                    producerGen.incrementAndGet()
-                    oldFg.retire()
-                    activeForegroundHandle = null
+                val loopAbsent = !activePlayLoop.get() || playLoopExiting
+                withLivenessTransition(livenessTransitionSeq) {
+                    activeForegroundHandle?.let { oldFg ->
+                        producerGen.incrementAndGet()
+                        oldFg.retire()
+                        activeForegroundHandle = null
+                    }
+                    if (loopAbsent) {
+                        launchGen = genGuard.nextPlayback()
+                    }
                 }
                 bufferingPaused = false
                 pauseSignal.requestCrossfadeAndWake()
                 runCatching { currentTrack?.play() }
-                if (!activePlayLoop.get() || playLoopExiting) {
+                if (loopAbsent) {
                     launchBuffered = bufferedNext
                     bufferedNext = null
                     // R4 P2-1 / P2-3: Keep service in STATE_BUFFERING and launch directly if loop is absent or exiting.
                     launchingBufferedNext = true
                     playLoopExiting = false
-                    launchGen = genGuard.nextPlayback()
                 }
             } else {
-                // Late streaming handoff: promote immediately under stateLock so thermal critical
-                // can never cancel the segment after crossfadeToNext() returns OK.
-                bufferingPaused = false
+                // Late streaming handoff: validate candidate against CURRENT generation FIRST,
+                // then atomically advance playGen (when loop absent/exiting) + producerGen + liveness
+                // inside a single seqlock transition so thermal critical can never cancel after OK.
                 val loopAbsent = !activePlayLoop.get() || playLoopExiting
+                val committed = promotePrebufferToForegroundLocked(
+                    advancePlaybackGen = loopAbsent,
+                    retireOldForeground = true,
+                ) ?: return false to "NO_BUFFERED_SEGMENT"
                 if (loopAbsent) {
-                    val nextPlayGen = genGuard.nextPlayback()
-                    val nextProdGen = producerGen.incrementAndGet()
-                    val promoted = promotePrebufferToForegroundLocked(
-                        myPlayGen = nextPlayGen,
-                        newProducerGen = nextProdGen,
-                        retireOldForeground = true,
-                    ) ?: return false to "NO_BUFFERED_SEGMENT"
                     pauseSignal.consumeCrossfade()
                     launchingBufferedNext = true
                     playLoopExiting = false
-                    launchGen = nextPlayGen
-                    launchStreaming = promoted
+                    launchGen = committed.playGen
+                    launchStreaming = committed.handle
                 } else {
-                    val curPlayGen = genGuard.currentPlayback()
-                    val promoted = promotePrebufferToForegroundLocked(
-                        myPlayGen = curPlayGen,
-                        newProducerGen = null,
-                        retireOldForeground = true,
-                    ) ?: return false to "NO_BUFFERED_SEGMENT"
-                    pendingStreamingHandoff = promoted
+                    pendingStreamingHandoff = committed.handle
                     pauseSignal.requestCrossfadeAndWake()
                     runCatching { currentTrack?.play() }
                 }
@@ -1343,24 +1391,26 @@ internal class StereoMusicPlayer(
 
     fun stop(emitIdle: Boolean = true) {
         synchronized(stateLock) {
-            explicitlyStopped = true
-            genGuard.invalidateAll()
-            producerGen.incrementAndGet()
-            pauseSignal.reset()
-            thermalGate.wakeAll()
-            prebufferNpuHandoff.wakeAll()
-            warmupCoord.cancelActive()
-            cancelAllHandlesLocked()
-            clearPrebufferLocked()
-            launchingBufferedNext = false
-            npuReleased = false
-            rolling.clear()
-            // Never call track.release() concurrently; owning playLoop releases it in finally.
-            runCatching { currentTrack?.pause() }
-            state = "idle"
-            amplitude = 0.0
-            positionMs = 0L
-            durationMs = 0L
+            withLivenessTransition(livenessTransitionSeq) {
+                explicitlyStopped = true
+                genGuard.invalidateAll()
+                producerGen.incrementAndGet()
+                pauseSignal.reset()
+                thermalGate.wakeAll()
+                prebufferNpuHandoff.wakeAll()
+                warmupCoord.cancelActive()
+                cancelAllHandlesLocked()
+                clearPrebufferLocked()
+                launchingBufferedNext = false
+                npuReleased = false
+                rolling.clear()
+                // Never call track.release() concurrently; owning playLoop releases it in finally.
+                runCatching { currentTrack?.pause() }
+                state = "idle"
+                amplitude = 0.0
+                positionMs = 0L
+                durationMs = 0L
+            }
         }
         MusicPlaybackService.stopService(appContext)
         if (emitIdle) pushState(forceServiceSync = true)
@@ -1388,23 +1438,25 @@ internal class StereoMusicPlayer(
     /** Reserve a fresh playback generation synchronously before reading a favorite WAV off disk. */
     fun reservePlaybackGeneration(): Long = synchronized(stateLock) {
         if (destroyed.get()) return@synchronized -1L
-        explicitlyStopped = false
-        val myPlayGen = genGuard.nextPlayback()
-        producerGen.incrementAndGet()
-        pauseSignal.reset()
-        prebufferNpuHandoff.wakeAll()
-        warmupCoord.cancelActive()
-        cancelAllHandlesLocked()
-        clearPrebufferLocked()
-        npuReleased = false
-        rolling.clear()
-        runCatching { currentTrack?.pause() }
-        lastError = null
-        state = "idle"
-        amplitude = 0.0
-        positionMs = 0L
-        durationMs = 0L
-        myPlayGen
+        withLivenessTransition(livenessTransitionSeq) {
+            explicitlyStopped = false
+            val myPlayGen = genGuard.nextPlayback()
+            producerGen.incrementAndGet()
+            pauseSignal.reset()
+            prebufferNpuHandoff.wakeAll()
+            warmupCoord.cancelActive()
+            cancelAllHandlesLocked()
+            clearPrebufferLocked()
+            npuReleased = false
+            rolling.clear()
+            runCatching { currentTrack?.pause() }
+            lastError = null
+            state = "idle"
+            amplitude = 0.0
+            positionMs = 0L
+            durationMs = 0L
+            myPlayGen
+        }
     }
 
     fun loadFavoritePcm(id: String): ByteArray? {
@@ -1449,24 +1501,26 @@ internal class StereoMusicPlayer(
     fun destroy() {
         synchronized(stateLock) {
             if (destroyed.getAndSet(true)) return
-            explicitlyStopped = true
-            genGuard.invalidateAll()
-            producerGen.incrementAndGet()
-            pauseSignal.reset()
-            thermalGate.wakeAll()
-            prebufferNpuHandoff.wakeAll()
-            warmupCoord.cancelActive()
-            warmupCoord.clearWarmed()
-            cancelAllHandlesLocked()
-            clearPrebufferLocked()
-            rolling.clear()
-            // Never call track.release() concurrently; owning playLoop releases it in finally.
-            runCatching { currentTrack?.pause() }
-            npuReleased = false
-            state = "idle"
-            amplitude = 0.0
-            positionMs = 0L
-            durationMs = 0L
+            withLivenessTransition(livenessTransitionSeq) {
+                explicitlyStopped = true
+                genGuard.invalidateAll()
+                producerGen.incrementAndGet()
+                pauseSignal.reset()
+                thermalGate.wakeAll()
+                prebufferNpuHandoff.wakeAll()
+                warmupCoord.cancelActive()
+                warmupCoord.clearWarmed()
+                cancelAllHandlesLocked()
+                clearPrebufferLocked()
+                rolling.clear()
+                // Never call track.release() concurrently; owning playLoop releases it in finally.
+                runCatching { currentTrack?.pause() }
+                npuReleased = false
+                state = "idle"
+                amplitude = 0.0
+                positionMs = 0L
+                durationMs = 0L
+            }
             pollExecutor.shutdownNow()
             genExecutor.shutdownNow()
             val drainedPrebuffer = prebufferExecutor.shutdownNow()
@@ -1544,7 +1598,7 @@ internal class StereoMusicPlayer(
         }
         var timedOut = false
         val npuReleaseSignal = NpuReleaseSignal(EngineBridge.MUSIC_FLAG_NPU_RELEASED)
-        val releasedMarked = AtomicBoolean(false)
+        val handoffHold = ScopedPrebufferHandoffHold(prebufferNpuHandoff, enabled = isBackgroundPrebuffer)
         val result = try {
             PlaybackAdmission.npu.withReleasablePermit(
                 enabled = EngineBridge.isHtpActiveIfInitialized(),
@@ -1554,14 +1608,10 @@ internal class StereoMusicPlayer(
                     onError("NPU_BUSY")
                 },
             ) { releaseEarly ->
-                if (isBackgroundPrebuffer) {
-                    prebufferNpuHandoff.markAcquired()
-                }
+                handoffHold.acquire()
                 val handleNpuReleased: () -> Unit = {
                     releaseEarly()
-                    if (isBackgroundPrebuffer && releasedMarked.compareAndSet(false, true)) {
-                        prebufferNpuHandoff.markReleased()
-                    }
+                    handoffHold.releaseIfAcquired()
                     onNpuReleased?.invoke()
                 }
             val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
@@ -1605,11 +1655,12 @@ internal class StereoMusicPlayer(
                     onError(err)
                     return@withReleasablePermit NativeStreamOutcome.Failed(err)
                 }
+                // Publish immediately before any allocation or logging so cancellation/cleanup never leaks streamPtr.
+                streamSlot.publish(streamPtr)
                 val streamOpenMs = SystemClock.elapsedRealtime()
                 val lastLoggedStage = java.util.concurrent.atomic.AtomicReference("")
                 val streamRole = if (isBackgroundPrebuffer) "bg" else "fg"
                 Log.i("BellbirdMusic", "stream_open role=$streamRole")
-                streamSlot.publish(streamPtr)
                 if (emitProgress || prebufferHeartbeat != null) {
                     val pollProg = LongArray(5)
                     val intervalMs = if (emitProgress) 200L else 500L
@@ -1725,18 +1776,17 @@ internal class StereoMusicPlayer(
                 }
             } finally {
                 // Stop periodic poller and detach/free stream BEFORE freeing cancel token,
-                // and complete all native cleanup before withReleasablePermit's finally fallback.
-                poller?.cancel(false)
-                streamSlot.detachAndFree()
-                synchronized(stateLock) {
-                    tokenSlot.detachAndFree()
-                }
+                // using nested finally blocks so a throw during stream cleanup still frees token.
+                cleanupMusicStreamSlots(
+                    cancelPoller = { poller?.cancel(false) },
+                    streamSlot = streamSlot,
+                    tokenSlot = tokenSlot,
+                    tokenLock = stateLock,
+                )
             }
         }
         } finally {
-            if (isBackgroundPrebuffer && releasedMarked.compareAndSet(false, true)) {
-                prebufferNpuHandoff.markReleased()
-            }
+            handoffHold.releaseIfAcquired()
         }
         return when {
             timedOut -> NativeStreamOutcome.Failed("NPU_BUSY")
@@ -2093,9 +2143,11 @@ internal class StereoMusicPlayer(
                                 false
                             } else {
                                 if (activeForegroundHandle === handle) {
-                                    producerGen.incrementAndGet()
-                                    handle.retire()
-                                    activeForegroundHandle = null
+                                    withLivenessTransition(livenessTransitionSeq) {
+                                        producerGen.incrementAndGet()
+                                        handle.retire()
+                                        activeForegroundHandle = null
+                                    }
                                 }
                                 true
                             }
@@ -2142,12 +2194,12 @@ internal class StereoMusicPlayer(
                                 )
                             },
                             onMarkExiting = {
-                                if (activeForegroundHandle === handle) {
-                                    activeForegroundHandle = null
-                                }
                                 playLoopExiting = true
                             },
                             onEmitIdle = {
+                                if (activeForegroundHandle === handle) {
+                                    activeForegroundHandle = null
+                                }
                                 npuReleased = false
                                 state = "idle"
                                 amplitude = 0.0
