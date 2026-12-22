@@ -322,6 +322,214 @@ pub fn markov_add_bias_f16(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], 
     markov_add_bias_f16_scalar(w1, w2_chunk, out_chunk, dim);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+unsafe fn fmla_f16x8(
+    mut acc: core::arch::aarch64::uint16x8_t,
+    a: core::arch::aarch64::uint16x8_t,
+    b: core::arch::aarch64::uint16x8_t,
+) -> core::arch::aarch64::uint16x8_t {
+    unsafe {
+        core::arch::asm!(
+            "fmla {acc:v}.8h, {a:v}.8h, {b:v}.8h",
+            acc = inout(vreg) acc,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+unsafe fn hsum_f16x8_pair_to_f32(
+    a0: core::arch::aarch64::uint16x8_t,
+    a1: core::arch::aarch64::uint16x8_t,
+) -> f32 {
+    use core::arch::aarch64::*;
+    unsafe {
+        let (lo0, hi0) = f16x8_to_f32x4_pair(a0);
+        let (lo1, hi1) = f16x8_to_f32x4_pair(a1);
+        vaddvq_f32(vaddq_f32(vaddq_f32(lo0, hi0), vaddq_f32(lo1, hi1)))
+    }
+}
+
+#[inline]
+fn markov_add_bias_f16_row_f32(w1_f16: &[u16], w2_row: &[u16], dim: usize) -> f32 {
+    w1_f16[..dim]
+        .iter()
+        .zip(&w2_row[..dim])
+        .map(|(&a, &b)| f16_to_f32(a) * f16_to_f32(b))
+        .sum()
+}
+
+#[inline]
+fn markov_add_bias_f16_packed_scalar(
+    w1_f16: &[u16],
+    w2_chunk: &[u16],
+    out_chunk: &mut [f32],
+    dim: usize,
+) {
+    assert!(w1_f16.len() >= dim, "markov w1_f16 shorter than dim");
+    if dim == 0 {
+        return;
+    }
+    for (dst, w2) in out_chunk.iter_mut().zip(w2_chunk.chunks_exact(dim)) {
+        *dst += markov_add_bias_f16_row_f32(w1_f16, w2, dim);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn markov_add_bias_f16_packed_neon(
+    w1_f16: &[u16],
+    w2_chunk: &[u16],
+    out_chunk: &mut [f32],
+    dim: usize,
+) {
+    use core::arch::aarch64::*;
+    assert!(w1_f16.len() >= dim, "markov w1_f16 shorter than dim");
+    if dim == 0 {
+        return;
+    }
+    let rows = out_chunk.len().min(w2_chunk.len() / dim);
+    let w1_ptr = w1_f16.as_ptr();
+    let mut r = 0usize;
+
+    while r + 4 <= rows {
+        let row0 = &w2_chunk[r * dim..(r + 1) * dim];
+        let row1 = &w2_chunk[(r + 1) * dim..(r + 2) * dim];
+        let row2 = &w2_chunk[(r + 2) * dim..(r + 3) * dim];
+        let row3 = &w2_chunk[(r + 3) * dim..(r + 4) * dim];
+        let p0 = row0.as_ptr();
+        let p1 = row1.as_ptr();
+        let p2 = row2.as_ptr();
+        let p3 = row3.as_ptr();
+        let mut j = 0usize;
+        let (mut s0, mut s1, mut s2, mut s3) = unsafe {
+            let mut a0_0 = vdupq_n_u16(0);
+            let mut a0_1 = vdupq_n_u16(0);
+            let mut a1_0 = vdupq_n_u16(0);
+            let mut a1_1 = vdupq_n_u16(0);
+            let mut a2_0 = vdupq_n_u16(0);
+            let mut a2_1 = vdupq_n_u16(0);
+            let mut a3_0 = vdupq_n_u16(0);
+            let mut a3_1 = vdupq_n_u16(0);
+            while j + 16 <= dim {
+                let x0 = vld1q_u16(w1_ptr.add(j));
+                let x1 = vld1q_u16(w1_ptr.add(j + 8));
+                a0_0 = fmla_f16x8(a0_0, x0, vld1q_u16(p0.add(j)));
+                a0_1 = fmla_f16x8(a0_1, x1, vld1q_u16(p0.add(j + 8)));
+                a1_0 = fmla_f16x8(a1_0, x0, vld1q_u16(p1.add(j)));
+                a1_1 = fmla_f16x8(a1_1, x1, vld1q_u16(p1.add(j + 8)));
+                a2_0 = fmla_f16x8(a2_0, x0, vld1q_u16(p2.add(j)));
+                a2_1 = fmla_f16x8(a2_1, x1, vld1q_u16(p2.add(j + 8)));
+                a3_0 = fmla_f16x8(a3_0, x0, vld1q_u16(p3.add(j)));
+                a3_1 = fmla_f16x8(a3_1, x1, vld1q_u16(p3.add(j + 8)));
+                j += 16;
+            }
+            while j + 8 <= dim {
+                let x0 = vld1q_u16(w1_ptr.add(j));
+                a0_0 = fmla_f16x8(a0_0, x0, vld1q_u16(p0.add(j)));
+                a1_0 = fmla_f16x8(a1_0, x0, vld1q_u16(p1.add(j)));
+                a2_0 = fmla_f16x8(a2_0, x0, vld1q_u16(p2.add(j)));
+                a3_0 = fmla_f16x8(a3_0, x0, vld1q_u16(p3.add(j)));
+                j += 8;
+            }
+            (
+                hsum_f16x8_pair_to_f32(a0_0, a0_1),
+                hsum_f16x8_pair_to_f32(a1_0, a1_1),
+                hsum_f16x8_pair_to_f32(a2_0, a2_1),
+                hsum_f16x8_pair_to_f32(a3_0, a3_1),
+            )
+        };
+        while j < dim {
+            let x = f16_to_f32(w1_f16[j]);
+            s0 += x * f16_to_f32(row0[j]);
+            s1 += x * f16_to_f32(row1[j]);
+            s2 += x * f16_to_f32(row2[j]);
+            s3 += x * f16_to_f32(row3[j]);
+            j += 1;
+        }
+        if !s0.is_finite() {
+            s0 = markov_add_bias_f16_row_f32(w1_f16, row0, dim);
+        }
+        if !s1.is_finite() {
+            s1 = markov_add_bias_f16_row_f32(w1_f16, row1, dim);
+        }
+        if !s2.is_finite() {
+            s2 = markov_add_bias_f16_row_f32(w1_f16, row2, dim);
+        }
+        if !s3.is_finite() {
+            s3 = markov_add_bias_f16_row_f32(w1_f16, row3, dim);
+        }
+        out_chunk[r] += s0;
+        out_chunk[r + 1] += s1;
+        out_chunk[r + 2] += s2;
+        out_chunk[r + 3] += s3;
+        r += 4;
+    }
+
+    while r < rows {
+        let row = &w2_chunk[r * dim..(r + 1) * dim];
+        let p = row.as_ptr();
+        let mut j = 0usize;
+        let mut s = unsafe {
+            let mut a0 = vdupq_n_u16(0);
+            let mut a1 = vdupq_n_u16(0);
+            while j + 16 <= dim {
+                let x0 = vld1q_u16(w1_ptr.add(j));
+                let x1 = vld1q_u16(w1_ptr.add(j + 8));
+                a0 = fmla_f16x8(a0, x0, vld1q_u16(p.add(j)));
+                a1 = fmla_f16x8(a1, x1, vld1q_u16(p.add(j + 8)));
+                j += 16;
+            }
+            while j + 8 <= dim {
+                let x0 = vld1q_u16(w1_ptr.add(j));
+                a0 = fmla_f16x8(a0, x0, vld1q_u16(p.add(j)));
+                j += 8;
+            }
+            hsum_f16x8_pair_to_f32(a0, a1)
+        };
+        while j < dim {
+            s += f16_to_f32(w1_f16[j]) * f16_to_f32(row[j]);
+            j += 1;
+        }
+        if !s.is_finite() {
+            s = markov_add_bias_f16_row_f32(w1_f16, row, dim);
+        }
+        out_chunk[r] += s;
+        r += 1;
+    }
+}
+
+/// Accumulate `out[r] += dot(f16(w1_f16[..dim]), f16(w2_chunk[r*dim..(r+1)*dim]))` for every row `r`.
+///
+/// On `aarch64` with `FEAT_FP16`, executes 4-row-batched native FP16 `fmla .8h` accumulation
+/// with zero `fcvtl`/`fcvtl2` inside the inner dot-product loop, reducing once per row to `f32`.
+/// If any row's FP16 accumulation overflows or becomes non-finite, that row transparently falls
+/// back to exact FP32 accumulation so finite inputs never produce `NaN`/`Inf`.
+#[inline]
+pub fn markov_add_bias_f16_packed(
+    w1_f16: &[u16],
+    w2_chunk: &[u16],
+    out_chunk: &mut [f32],
+    dim: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if has_arm_fp16() {
+        // SAFETY: guarded by runtime `has_arm_fp16()` check.
+        unsafe {
+            markov_add_bias_f16_packed_neon(w1_f16, w2_chunk, out_chunk, dim);
+        }
+        return;
+    }
+    markov_add_bias_f16_packed_scalar(w1_f16, w2_chunk, out_chunk, dim);
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn gdn_rollback_head_update_scalar(
@@ -540,5 +748,55 @@ mod tests {
         for (a, b) in out_g.iter().zip(&ref_g) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn markov_packed_matches_fp32_across_tails_and_overflow_fallback() {
+        let mut seed = 0x5EED_CAFE_1234u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 0.4
+        };
+        // Cover realistic Markov dim=256 as well as non-multiple-of-16 dims and non-multiple-of-4 rows.
+        for &dim in &[1usize, 7, 8, 13, 16, 25, 256] {
+            for &rows in &[0usize, 1, 2, 3, 4, 5, 7, 9] {
+                let w1_f16: Vec<u16> = (0..dim).map(|_| f16_from_f32_finite(rnd())).collect();
+                let w2_f16: Vec<u16> = (0..rows * dim).map(|_| f16_from_f32_finite(rnd())).collect();
+                let mut out_packed = vec![0.25f32; rows];
+                let mut out_ref = vec![0.25f32; rows];
+                markov_add_bias_f16_packed(&w1_f16, &w2_f16, &mut out_packed, dim);
+                markov_add_bias_f16_packed_scalar(&w1_f16, &w2_f16, &mut out_ref, dim);
+                let tol = if has_arm_fp16() { 2e-2 } else { 1e-6 };
+                for (r, (&got, &exp)) in out_packed.iter().zip(&out_ref).enumerate() {
+                    assert!(
+                        got.is_finite() && (got - exp).abs() <= tol + tol * exp.abs(),
+                        "dim={dim} rows={rows} r={r} got={got} exp={exp}"
+                    );
+                }
+            }
+        }
+        // Overflow guard: large finite values whose dot product exceeds FP16 max (65504)
+        // must fall back per-row to exact FP32 accumulation instead of returning Inf/NaN.
+        let dim = 32usize;
+        let rows = 6usize;
+        let w1_big = vec![f16_from_f32_finite(200.0); dim];
+        let mut w2_big = vec![f16_from_f32_finite(0.1); rows * dim];
+        // Row 1 overflows positively (> 65504); row 4 overflows and cancels across halves.
+        for j in 0..dim {
+            w2_big[dim + j] = f16_from_f32_finite(500.0);
+            w2_big[4 * dim + j] = f16_from_f32_finite(if j < 16 { 500.0 } else { -500.0 });
+        }
+        let mut out_big = vec![1.0f32; rows];
+        let mut ref_big = vec![1.0f32; rows];
+        markov_add_bias_f16_packed(&w1_big, &w2_big, &mut out_big, dim);
+        markov_add_bias_f16_packed_scalar(&w1_big, &w2_big, &mut ref_big, dim);
+        for (r, (&got, &exp)) in out_big.iter().zip(&ref_big).enumerate() {
+            assert!(got.is_finite(), "overflow fallback failed at row {r}: got={got}");
+            assert!((got - exp).abs() <= 1e-2 + 1e-2 * exp.abs(), "row={r} got={got} exp={exp}");
+        }
+        assert!((out_big[1] - (1.0 + 32.0 * 200.0 * 500.0)).abs() < 1e-2);
+        assert!((out_big[4] - 1.0).abs() < 1e-2);
     }
 }

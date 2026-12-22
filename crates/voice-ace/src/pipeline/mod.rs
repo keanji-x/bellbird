@@ -12,7 +12,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     thread::ThreadId,
     time::Duration,
 };
@@ -245,6 +248,117 @@ impl NpuStageGate {
     }
 }
 
+struct GpuDecodeState {
+    in_use: bool,
+    waiters: Vec<u64>,
+}
+
+/// Lowest-ticket-first (foreground-priority) GPU decode gate.
+///
+/// Each `generate_streaming_*` call allocates a monotonically increasing ticket; earlier
+/// (foreground playing) segments always acquire the next `decode_128` call ahead of newer
+/// (background prebuffer) segments, while cancelled waiters vacate promptly without leaking.
+struct GpuDecodeGate {
+    next_ticket: AtomicU64,
+    state: Mutex<GpuDecodeState>,
+    cv: Condvar,
+}
+
+struct GpuDecodeGuard<'a> {
+    gate: &'a GpuDecodeGate,
+}
+
+impl Drop for GpuDecodeGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_use = false;
+        self.gate.cv.notify_all();
+    }
+}
+
+impl GpuDecodeGate {
+    fn new() -> Self {
+        Self {
+            next_ticket: AtomicU64::new(0),
+            state: Mutex::new(GpuDecodeState {
+                in_use: false,
+                waiters: Vec::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn allocate_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn acquire(&self, ticket: u64, cancel: &CancelToken) -> Result<GpuDecodeGuard<'_>, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        struct WaiterGuard<'a> {
+            gate: &'a GpuDecodeGate,
+            ticket: u64,
+            armed: bool,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pos) = st.waiters.iter().position(|&t| t == self.ticket) {
+                        st.waiters.swap_remove(pos);
+                    }
+                    self.gate.cv.notify_all();
+                }
+            }
+        }
+        let mut waiter_guard = WaiterGuard {
+            gate: self,
+            ticket,
+            armed: true,
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiters.push(ticket);
+        loop {
+            if cancel.is_cancelled() {
+                if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
+                    st.waiters.swap_remove(pos);
+                }
+                waiter_guard.armed = false;
+                self.cv.notify_all();
+                return Err(TtsError::Cancelled);
+            }
+            if !st.in_use && st.waiters.iter().min().copied() == Some(ticket) {
+                if let Some(pos) = st.waiters.iter().position(|&t| t == ticket) {
+                    st.waiters.swap_remove(pos);
+                }
+                st.in_use = true;
+                waiter_guard.armed = false;
+                return Ok(GpuDecodeGuard { gate: self });
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(st, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            st = next;
+        }
+    }
+}
+
+struct PrioritizedDecoder {
+    inner: Arc<dyn LatentDecoder>,
+    gate: Arc<GpuDecodeGate>,
+    ticket: u64,
+    cancel: CancelToken,
+}
+
+impl LatentDecoder for PrioritizedDecoder {
+    fn decode_128(&self, latents_128x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
+        let _guard = self.gate.acquire(self.ticket, &self.cancel)?;
+        self.inner.decode_128(latents_128x128, spectrum_out)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum NpuGroupSlot {
     Lm,
@@ -444,6 +558,7 @@ pub struct AceMusicPipeline {
     text_cache: Mutex<TextCondCache>,
     resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
+    gpu_gate: Arc<GpuDecodeGate>,
 }
 
 impl AceMusicPipeline {
@@ -453,10 +568,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     #[cfg(test)]
     fn with_backend_factory_and_decoder(
@@ -466,7 +581,7 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new() }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -724,6 +839,13 @@ impl AceMusicPipeline {
     ) -> Result<GeneratedSongInfo, TtsError> {
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
+        let gpu_ticket = self.gpu_gate.allocate_ticket();
+        let prioritized_decoder: Arc<dyn LatentDecoder> = Arc::new(PrioritizedDecoder {
+            inner: self.decoder.clone(),
+            gate: self.gpu_gate.clone(),
+            ticket: gpu_ticket,
+            cancel: cancel.clone(),
+        });
         let resolved_reference = resolve_reference();
         let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
         req.sample_params.validate()?;
@@ -915,7 +1037,7 @@ impl AceMusicPipeline {
                     let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
                     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
                     let gpu_handle = scope.spawn(spawn_gpu_worker(
-                        lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+                        lat_rx, pcm_tx, prioritized_decoder.clone(), self.assets.clone(), cancel.clone(),
                     ));
                     let mut lat_tx_opt = Some(lat_tx);
                     let mut pcm_rx_opt = Some(pcm_rx);
@@ -1338,7 +1460,7 @@ impl AceMusicPipeline {
             let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
             let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
             let gpu_handle = scope.spawn(spawn_gpu_worker(
-                lat_rx, pcm_tx, self.decoder.clone(), self.assets.clone(), cancel.clone(),
+                lat_rx, pcm_tx, prioritized_decoder.clone(), self.assets.clone(), cancel.clone(),
             ));
 
             let mut lat_tx_opt = Some(lat_tx);
@@ -3425,5 +3547,193 @@ mod tests {
         );
         assert!(f_pipe.warmup(&req, &CancelToken::new()).is_ok());
         assert_eq!(f_counts.lock().unwrap().get("music0").copied(), Some(1));
+    }
+
+    #[test]
+    fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_panic() {
+        let gate = Arc::new(GpuDecodeGate::new());
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        struct GateTestDec {
+            label: &'static str,
+            order: Arc<Mutex<Vec<&'static str>>>,
+            hold: Option<Arc<(Mutex<bool>, Condvar)>>,
+            entered: Option<Arc<(Mutex<bool>, Condvar)>>,
+            panic: bool,
+        }
+        impl LatentDecoder for GateTestDec {
+            fn decode_128(&self, _lat: &[f32], _out: &mut [f32]) -> Result<(), TtsError> {
+                if let Some(entered) = &self.entered {
+                    let (mu, cv) = &**entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                self.order.lock().unwrap().push(self.label);
+                if let Some(hold) = &self.hold {
+                    let (mu, cv) = &**hold;
+                    let mut g = mu.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                if self.panic {
+                    panic!("simulated decode panic");
+                }
+                Ok(())
+            }
+        }
+
+        let dummy_lat = vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM];
+        let dummy_spec = vec![0.0f32; 8];
+
+        // 1. Lower ticket (foreground=0) always acquires next decode_128 ahead of waiting higher ticket (background=2).
+        let t_fg = gate.allocate_ticket();
+        let t_holder = gate.allocate_ticket();
+        let t_bg = gate.allocate_ticket();
+        assert!(t_fg < t_holder && t_holder < t_bg);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let holder_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "holder",
+                order: order.clone(),
+                hold: Some(release.clone()),
+                entered: Some(entered.clone()),
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_holder,
+            cancel: CancelToken::new(),
+        };
+        let bg_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "bg",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_bg,
+            cancel: CancelToken::new(),
+        };
+        let fg_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "fg",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: t_fg,
+            cancel: CancelToken::new(),
+        };
+
+        let (lat_h, lat_b, lat_f) = (dummy_lat.clone(), dummy_lat.clone(), dummy_lat.clone());
+        let h_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            holder_dec.decode_128(&lat_h, &mut out).unwrap();
+        });
+        {
+            let (mu, cv) = &*entered;
+            let mut g = mu.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // Enqueue bg FIRST, then fg, while holder is still inside decode_128.
+        let b_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            bg_dec.decode_128(&lat_b, &mut out).unwrap();
+        });
+        wait_for_waiters(&gate, 1);
+
+        let f_thread = std::thread::spawn(move || {
+            let mut out = vec![0.0f32; 8];
+            fg_dec.decode_128(&lat_f, &mut out).unwrap();
+        });
+        wait_for_waiters(&gate, 2);
+
+        // Release holder; fg (ticket 0) must run before bg (ticket 2).
+        {
+            let (mu, cv) = &*release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        h_thread.join().unwrap();
+        f_thread.join().unwrap();
+        b_thread.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["holder", "fg", "bg"]);
+        assert!(gate.state.lock().unwrap().waiters.is_empty());
+
+        // 2. Cancelling a waiting lower ticket wakes promptly and unblocks the higher ticket.
+        let t_holder2 = gate.allocate_ticket();
+        let t_low = gate.allocate_ticket();
+        let t_high = gate.allocate_ticket();
+        let low_cancel = CancelToken::new();
+        let holder_guard = gate.acquire(t_holder2, &CancelToken::new()).unwrap();
+        let (gate_l, cancel_l) = (gate.clone(), low_cancel.clone());
+        let low_handle = std::thread::spawn(move || {
+            matches!(gate_l.acquire(t_low, &cancel_l), Err(TtsError::Cancelled))
+        });
+        let gate_h = gate.clone();
+        let high_handle = std::thread::spawn(move || {
+            let _g = gate_h.acquire(t_high, &CancelToken::new()).unwrap();
+        });
+        wait_for_waiters(&gate, 2);
+        // Cancel the waiting lower ticket while holder is still active; it must exit promptly
+        // and vacate `waiters` so `t_high` can proceed as soon as holder drops.
+        low_cancel.cancel();
+        assert!(low_handle.join().unwrap());
+        assert_eq!(gate.state.lock().unwrap().waiters, vec![t_high]);
+        drop(holder_guard);
+        high_handle.join().unwrap();
+        assert!(gate.state.lock().unwrap().waiters.is_empty());
+
+        // 3. Panic inside decode_128 releases the gate cleanly so subsequent callers proceed.
+        let panic_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "panic",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: true,
+            }),
+            gate: gate.clone(),
+            ticket: gate.allocate_ticket(),
+            cancel: CancelToken::new(),
+        };
+        let mut out_p = dummy_spec.clone();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = panic_dec.decode_128(&dummy_lat, &mut out_p);
+        }))
+        .is_err());
+        assert!(!gate.state.lock().unwrap().in_use);
+        let ok_dec = PrioritizedDecoder {
+            inner: Arc::new(GateTestDec {
+                label: "after_panic",
+                order: order.clone(),
+                hold: None,
+                entered: None,
+                panic: false,
+            }),
+            gate: gate.clone(),
+            ticket: gate.allocate_ticket(),
+            cancel: CancelToken::new(),
+        };
+        let mut out_ok = dummy_spec;
+        ok_dec.decode_128(&dummy_lat, &mut out_ok).unwrap();
+        assert_eq!(order.lock().unwrap().last().copied(), Some("after_panic"));
+    }
+
+    fn wait_for_waiters(gate: &GpuDecodeGate, expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while gate.state.lock().unwrap().waiters.len() < expected {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {expected} GPU gate waiters");
+            std::thread::yield_now();
+        }
     }
 }

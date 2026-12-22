@@ -9,9 +9,9 @@ use std::path::Path;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::f16_kernels::{
     all_f32_finite, copy_roundtrip_f16_slice as hal_copy_roundtrip_f16_slice,
-    gdn_rollback_head_update, markov_add_bias_f16, roundtrip_f16_slice as hal_roundtrip_f16_slice,
+    gdn_rollback_head_update, markov_add_bias_f16_packed,
+    roundtrip_f16_slice as hal_roundtrip_f16_slice,
 };
-use voice_hal::quant::f16_to_f32;
 use crate::{config::dspark_ctrl_width, invalid, music::SampleParams};
 
 pub const MARKOV_MAGIC: &[u8; 8] = b"ACMK0001";
@@ -365,17 +365,11 @@ impl MarkovHead {
     pub fn vocab(&self) -> usize { self.vocab }
     pub fn dim(&self) -> usize { self.dim }
 
-    #[inline]
-    fn add_bias_chunk(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], dim: usize) {
-        markov_add_bias_f16(w1, w2_chunk, out_chunk, dim);
-    }
-
     /// Add `dot(w1[prev_token], w2[v])` into `out[v]` for all `v in 0..vocab`.
     ///
     /// Note: `MarkovHead` biases **only** the speculative draft distribution `q` (which
-    /// rejection sampling corrects to the exact target distribution `p`). On `aarch64`,
-    /// contiguous NEON lane accumulation (`vfmaq_f32` + pairwise horizontal reduction) may
-    /// differ in low-order FP32 ULPs from left-to-right scalar summation.
+    /// rejection sampling corrects to the exact target distribution `p`). On `aarch64` with
+    /// `FEAT_FP16`, executes packed FP16 `fmla .8h` accumulation with per-row finite fallback.
     pub fn add_bias(&self, prev_token: usize, out: &mut [f32]) -> Result<(), TtsError> {
         self.add_bias_with_pool(prev_token, out, None)
     }
@@ -391,15 +385,6 @@ impl MarkovHead {
         }
         let dim = self.dim;
         let w1_src = &self.w1_f16[prev_token * dim..(prev_token + 1) * dim];
-        let mut stack_w1 = [0.0f32; 512];
-        let heap_w1: Vec<f32>;
-        let w1: &[f32] = if dim <= stack_w1.len() {
-            for (d, &h) in stack_w1[..dim].iter_mut().zip(w1_src) { *d = f16_to_f32(h); }
-            &stack_w1[..dim]
-        } else {
-            heap_w1 = w1_src.iter().map(|&h| f16_to_f32(h)).collect();
-            &heap_w1
-        };
         if let Some(pool) = pool.filter(|_| self.vocab >= 2048) {
             let rows_per_chunk = self.vocab.div_ceil(4);
             let w2_chunk_elems = rows_per_chunk * dim;
@@ -408,10 +393,10 @@ impl MarkovHead {
             let queue = std::sync::Mutex::new(work);
             pool.dispatch(count, &|_| {
                 let Some((oc, wc)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
-                Self::add_bias_chunk(w1, wc, oc, dim);
+                markov_add_bias_f16_packed(w1_src, wc, oc, dim);
             });
         } else {
-            Self::add_bias_chunk(w1, &self.w2_f16, out, dim);
+            markov_add_bias_f16_packed(w1_src, &self.w2_f16, out, dim);
         }
         Ok(())
     }
@@ -639,15 +624,41 @@ fn sampling_probs_into(
     for &i in history.iter().rev().take(params.rep_window) {
         if let Some(v) = scores.get_mut(i) { if v.is_finite() { *v = if *v < 0.0 { *v * pen } else { *v / pen }; } }
     }
+    let (mut max_val, mut max_idx) = (f32::NEG_INFINITY, 0usize);
+    for (i, &v) in scores.iter().enumerate() {
+        if v > max_val {
+            max_val = v;
+            max_idx = i;
+        }
+    }
+    if !max_val.is_finite() { return Err(invalid("no finite logits to sample")); }
     if params.temperature <= 0.0 {
-        let (best, val) = scores.iter().enumerate().max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i))).unwrap();
-        if !val.is_finite() { return Err(invalid("no finite logits to sample")); }
-        probs[best] = 1.0;
+        if max_val == 0.0 && max_val.is_sign_negative() {
+            if let Some(pos_zero) = scores.iter().position(|&v| v.to_bits() == 0) {
+                max_idx = pos_zero;
+            }
+        }
+        probs[max_idx] = 1.0;
         return Ok(());
     }
     let k = params.top_k.clamp(1, scores.len());
     order.clear();
-    order.extend(0..scores.len());
+    if k < scores.len() {
+        let thr = max_val - (params.temperature * 8.0).max(6.0);
+        if thr.is_finite() {
+            for (i, &v) in scores.iter().enumerate() {
+                if v >= thr {
+                    order.push(i);
+                }
+            }
+        }
+        if order.len() < k {
+            order.clear();
+            order.extend(0..scores.len());
+        }
+    } else {
+        order.extend(0..scores.len());
+    }
     if k < order.len() { order.select_nth_unstable_by(k, |&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j))); order.truncate(k); }
     order.sort_unstable_by(|&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
     let max = scores[order[0]];
