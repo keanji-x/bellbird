@@ -3,6 +3,7 @@ package io.bellbird.tts
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -127,6 +128,7 @@ internal fun runUnifiedLocalImport(
     dispatchReply: (Map<String, Any?>) -> Unit,
     onRejectedSubmit: (block: () -> Unit) -> Boolean = { it(); true },
     cleanupImportedBenchmarks: ((imported: List<String>) -> Unit)? = null,
+    onFailureLog: ((code: String) -> Unit)? = null,
     activate: ((imported: List<String>, switchSeq: Long, emitInitializing: () -> Unit) -> Pair<Boolean, Boolean>)? = null,
     importWork: (
         token: ModelDownloadManager.CancelToken,
@@ -169,6 +171,9 @@ internal fun runUnifiedLocalImport(
             isCancelled = token::isCancelled,
             isEngineInitialized = isEngineInitialized,
             buildFallbackEvent = { state, code, initializedNow ->
+                if (state == "failed") {
+                    runCatching { onFailureLog?.invoke(code) }
+                }
                 LocalModelImporter.buildLocalImportProgressEvent(
                     sessionId = sessionId,
                     stage = state,
@@ -258,6 +263,10 @@ internal fun runUnifiedLocalImport(
                 "OK"
             } else {
                 errorCode.ifEmpty { "FAILED" }
+            }
+            if (terminalState == "failed") {
+                val logCode = if (importOk) "ACTIVATION_FAILED" else terminalCode
+                runCatching { onFailureLog?.invoke(logCode) }
             }
             val terminalEvent = LocalModelImporter.buildLocalImportProgressEvent(
                 sessionId = sessionId,
@@ -1087,6 +1096,12 @@ internal class ModelsChannelHandler(
                 for (name in imported) {
                     removeBenchmarksForTarget(name)
                 }
+            },
+            onFailureLog = { code ->
+                val safeCode = code.filter {
+                    it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_'
+                }.ifEmpty { "UNKNOWN" }
+                Log.w("BellbirdModels", "Local model import failed: code=$safeCode")
             },
             activate = { imported, switchSeq, emitInitializing ->
                 val target = pickLocalImportActivationTarget(

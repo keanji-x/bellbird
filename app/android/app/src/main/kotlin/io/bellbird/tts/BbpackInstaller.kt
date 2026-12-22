@@ -3,9 +3,7 @@ package io.bellbird.tts
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -17,8 +15,6 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantReadWriteLock
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
 import kotlin.concurrent.withLock
 
 internal data class BbpackManifest(
@@ -272,159 +268,14 @@ internal object BbpackInstaller {
         zipFile: File,
         maxEntries: Int = MAX_ZIP_ENTRIES,
         maxCdBytes: Long = MAX_ZIP_CD_BYTES,
-    ): String? {
-        return try {
-            RandomAccessFile(zipFile, "r").use { raf ->
-                val fileLen = raf.length()
-                if (fileLen < 22L) return "INVALID_ARCHIVE"
-                val searchLen = minOf(fileLen, 65_557L).toInt()
-                val tail = ByteArray(searchLen)
-                raf.seek(fileLen - searchLen)
-                raf.readFully(tail)
-
-                var eocdRel = -1
-                for (i in searchLen - 22 downTo 0) {
-                    if (tail[i] == 0x50.toByte() &&
-                        tail[i + 1] == 0x4B.toByte() &&
-                        tail[i + 2] == 0x05.toByte() &&
-                        tail[i + 3] == 0x06.toByte()
-                    ) {
-                        val commentLen = readUInt16LE(tail, i + 20)
-                        if (i + 22 + commentLen == searchLen) {
-                            eocdRel = i
-                            break
-                        }
-                    }
-                }
-                if (eocdRel < 0) return "INVALID_ARCHIVE"
-
-                val diskNum = readUInt16LE(tail, eocdRel + 4)
-                val cdStartDisk = readUInt16LE(tail, eocdRel + 6)
-                val entriesOnDisk = readUInt16LE(tail, eocdRel + 8)
-                val totalEntries32 = readUInt16LE(tail, eocdRel + 10)
-                val cdSize32 = readUInt32LE(tail, eocdRel + 12)
-                val cdOffset32 = readUInt32LE(tail, eocdRel + 16)
-                val eocdAbs = (fileLen - searchLen) + eocdRel
-
-                val hasZip64Sentinel =
-                    diskNum == 0xFFFF ||
-                        cdStartDisk == 0xFFFF ||
-                        entriesOnDisk == 0xFFFF ||
-                        totalEntries32 == 0xFFFF ||
-                        cdSize32 == 0xFFFFFFFFL ||
-                        cdOffset32 == 0xFFFFFFFFL
-
-                var hasZip64Locator = false
-                val locBuf = ByteArray(20)
-                if (eocdAbs >= 20L) {
-                    raf.seek(eocdAbs - 20L)
-                    raf.readFully(locBuf)
-                    if (readUInt32LE(locBuf, 0) == 0x07064b50L) {
-                        hasZip64Locator = true
-                    }
-                }
-
-                val totalEntries: Long
-                val cdSize: Long
-                val cdOffset: Long
-                val cdLimitAbs: Long
-
-                if (hasZip64Sentinel || hasZip64Locator) {
-                    if (!hasZip64Locator) return "INVALID_ARCHIVE"
-                    val locDisk = readUInt32LE(locBuf, 4)
-                    val z64Offset = readUInt64LE(locBuf, 8)
-                    val totalDisks = readUInt32LE(locBuf, 16)
-                    if (locDisk != 0L || totalDisks != 1L) return "INVALID_ARCHIVE"
-                    if (z64Offset < 0L || z64Offset + 56L > eocdAbs - 20L) return "INVALID_ARCHIVE"
-
-                    val z64Buf = ByteArray(56)
-                    raf.seek(z64Offset)
-                    raf.readFully(z64Buf)
-                    if (readUInt32LE(z64Buf, 0) != 0x06064b50L) return "INVALID_ARCHIVE"
-                    val recordSize = readUInt64LE(z64Buf, 4)
-                    if (recordSize < 44L || z64Offset + 12L + recordSize > eocdAbs - 20L) {
-                        return "INVALID_ARCHIVE"
-                    }
-                    val z64Disk = readUInt32LE(z64Buf, 16)
-                    val z64CdDisk = readUInt32LE(z64Buf, 20)
-                    val z64EntriesOnDisk = readUInt64LE(z64Buf, 24)
-                    val z64TotalEntries = readUInt64LE(z64Buf, 32)
-                    val z64CdSize = readUInt64LE(z64Buf, 40)
-                    val z64CdOffset = readUInt64LE(z64Buf, 48)
-                    if (z64Disk != 0L || z64CdDisk != 0L || z64EntriesOnDisk != z64TotalEntries) {
-                        return "INVALID_ARCHIVE"
-                    }
-                    if (z64TotalEntries < 0L || z64CdSize < 0L || z64CdOffset < 0L) {
-                        return "INVALID_ARCHIVE"
-                    }
-                    totalEntries = z64TotalEntries
-                    cdSize = z64CdSize
-                    cdOffset = z64CdOffset
-                    cdLimitAbs = z64Offset
-                } else {
-                    if (diskNum != 0 || cdStartDisk != 0 || entriesOnDisk != totalEntries32) {
-                        return "INVALID_ARCHIVE"
-                    }
-                    totalEntries = totalEntries32.toLong()
-                    cdSize = cdSize32
-                    cdOffset = cdOffset32
-                    cdLimitAbs = eocdAbs
-                }
-
-                if (totalEntries > maxEntries.toLong()) return "TOO_MANY_ENTRIES"
-                if (cdSize > maxCdBytes) return "INVALID_ARCHIVE"
-                if (cdOffset > cdLimitAbs || cdSize > cdLimitAbs - cdOffset) {
-                    return "INVALID_ARCHIVE"
-                }
-                val cdEnd = cdOffset + cdSize
-                val hdr = ByteArray(46)
-                var pos = cdOffset
-                var seen = 0L
-                while (seen < totalEntries) {
-                    if (pos + 46L > cdEnd) return "INVALID_ARCHIVE"
-                    raf.seek(pos)
-                    raf.readFully(hdr)
-                    if (readUInt32LE(hdr, 0) != 0x02014b50L) return "INVALID_ARCHIVE"
-                    val nameLen = readUInt16LE(hdr, 28)
-                    val extraLen = readUInt16LE(hdr, 30)
-                    val commentLen = readUInt16LE(hdr, 32)
-                    val externalAttr = readUInt32LE(hdr, 38)
-                    val unixMode = (externalAttr ushr 16).toInt()
-                    val fileType = unixMode and 0xF000
-                    if (fileType != 0 && fileType != 0x8000) {
-                        return "SYMLINK_REJECTED"
-                    }
-                    val nextPos = pos + 46L + nameLen + extraLen + commentLen
-                    if (nextPos <= pos || nextPos > cdEnd) return "INVALID_ARCHIVE"
-                    pos = nextPos
-                    seen += 1L
-                }
-                if (pos != cdEnd || seen != totalEntries) {
-                    return "INVALID_ARCHIVE"
-                }
-                null
-            }
-        } catch (_: Exception) {
-            "INVALID_ARCHIVE"
-        }
-    }
-
-    private fun readUInt64LE(buf: ByteArray, offset: Int): Long {
-        var result = 0L
-        for (i in 0 until 8) {
-            result = result or ((buf[offset + i].toLong() and 0xFFL) shl (8 * i))
-        }
-        return result
-    }
+    ): String? = BbpackZipReader.validateCentralDirectory(
+        zipFile = zipFile,
+        maxEntries = maxEntries,
+        maxCdBytes = maxCdBytes,
+    )
 
     internal fun hasSymlinkOrSpecialUnixEntry(zipFile: File): Boolean =
         validateCentralDirectory(zipFile) != null
-
-    private fun readUInt16LE(buf: ByteArray, offset: Int): Int =
-        (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
-
-    private fun readUInt32LE(buf: ByteArray, offset: Int): Long =
-        ByteBuffer.wrap(buf, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
 
     private fun bytesToLowerHex(bytes: ByteArray): String {
         val alphabet = "0123456789abcdef"
@@ -791,13 +642,10 @@ internal object BbpackInstaller {
         if (!enoughSpace) {
             return BbpackInstallResult(false, "INSUFFICIENT_STORAGE")
         }
-        val cdError = validateCentralDirectory(zipFile)
-        if (cdError != null) {
-            return BbpackInstallResult(false, cdError)
-        }
-
         val zf = try {
-            ZipFile(zipFile)
+            BbpackZipReader.open(zipFile)
+        } catch (e: BbpackZipException) {
+            return BbpackInstallResult(false, e.code)
         } catch (_: Exception) {
             return BbpackInstallResult(false, "INVALID_ARCHIVE")
         }
@@ -805,14 +653,12 @@ internal object BbpackInstaller {
         var stageDir: File? = null
         try {
             zf.use { zip ->
-                val entriesByName = linkedMapOf<String, ZipEntry>()
-                val enumEntries = zip.entries()
-                while (enumEntries.hasMoreElements()) {
+                val entriesByName = linkedMapOf<String, BbpackZipEntry>()
+                for (entry in zip.entries) {
                     if (isCancelled()) return BbpackInstallResult(false, "CANCELLED")
                     if (entriesByName.size >= MAX_ZIP_ENTRIES) {
                         return BbpackInstallResult(false, "TOO_MANY_ENTRIES")
                     }
-                    val entry = enumEntries.nextElement()
                     val name = entry.name
                     if (entry.isDirectory) {
                         return BbpackInstallResult(false, "INVALID_ARCHIVE_ENTRY")
@@ -829,7 +675,7 @@ internal object BbpackInstaller {
                 onProgress?.invoke("verifying", 0L, 0L)
                 val manifestEntry = entriesByName[MANIFEST_NAME]
                     ?: return BbpackInstallResult(false, "MISSING_MANIFEST")
-                val manifestBytes = zip.getInputStream(manifestEntry).use { input ->
+                val manifestBytes = zip.openEntryStream(manifestEntry).use { input ->
                     readBoundedBytes(input, MAX_MANIFEST_BYTES)
                 } ?: return BbpackInstallResult(false, "INVALID_MANIFEST")
                 val manifest = parseManifestBytes(manifestBytes)
@@ -844,7 +690,7 @@ internal object BbpackInstaller {
 
                 val sigEntry = entriesByName[SIGNATURE_NAME]
                 val sigBytes = if (sigEntry != null) {
-                    zip.getInputStream(sigEntry).use { input ->
+                    zip.openEntryStream(sigEntry).use { input ->
                         readBoundedBytes(input, MAX_SIGNATURE_BYTES)
                     } ?: return BbpackInstallResult(false, "UNTRUSTED_SIGNATURE", manifest.packId, manifest.modelFile)
                 } else {
@@ -883,7 +729,7 @@ internal object BbpackInstaller {
                 var sumExtractBytes = 0L
                 var hasUnknownExtractSize = false
                 for (rel in manifest.files.keys) {
-                    val entrySize = entriesByName[rel]?.size ?: -1L
+                    val entrySize = entriesByName[rel]?.uncompressedSize ?: -1L
                     if (entrySize < 0L || entrySize > Long.MAX_VALUE - sumExtractBytes) {
                         hasUnknownExtractSize = true
                         break
@@ -923,7 +769,7 @@ internal object BbpackInstaller {
                     val header = if (isModelFile) ByteArray(QTTS_HEADER_BYTES) else null
                     var headerRead = 0
 
-                    zip.getInputStream(entry).use { input ->
+                    zip.openEntryStream(entry).use { input ->
                         FileOutputStream(outFile).use { out ->
                             while (true) {
                                 if (isCancelled()) {
@@ -1044,6 +890,8 @@ internal object BbpackInstaller {
                 }
                 return result
             }
+        } catch (e: BbpackZipException) {
+            return BbpackInstallResult(false, e.code)
         } catch (_: IOException) {
             return BbpackInstallResult(false, "IO_ERROR")
         } catch (_: Exception) {
