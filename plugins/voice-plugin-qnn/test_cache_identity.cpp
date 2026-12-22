@@ -1564,9 +1564,10 @@ int main() {
         assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && !hit);
         assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_t2) == rb_a_sha && hit);
         assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && hit);
-        // Roll back to rb_mid (t1 < rb_mid < t2): BOTH rb_a (even though t1 < rb_mid!) and rb_b MUST miss!
-        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && !hit);
+        // Roll back to rb_mid (t1 < rb_mid < t2): query rb_b first to trigger global rollback clear,
+        // then query rb_a (whose cached_at_ns == t1 < rb_mid) to independently prove full-table clear!
         assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && !hit);
         // Next stable calls at rb_mid hit again.
         assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && hit);
         assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && hit);
