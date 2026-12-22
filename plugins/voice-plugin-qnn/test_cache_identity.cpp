@@ -2256,6 +2256,57 @@ int main() {
                 [&]() { ++probe_calls; return true; }));
             assert(direct_calls == 1 && probe_calls == 1);
         }
+        // 14e. Per-subgraph `QnnHtpShared` policy + `allow_htp_shared=false` fail-closed group open.
+        {
+            bool parsed = false;
+            assert(!voice_qnn::parse_env_bool_flag(nullptr, &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("", &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("maybe", &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("1", nullptr));
+            for (const char* t : {"1", "true", "TRUE", "on", "Yes"}) {
+                parsed = false;
+                assert(voice_qnn::parse_env_bool_flag(t, &parsed) && parsed);
+            }
+            for (const char* f : {"0", "false", "FALSE", "off", "No"}) {
+                parsed = true;
+                assert(voice_qnn::parse_env_bool_flag(f, &parsed) && !parsed);
+            }
+
+            // Default: Ming stateless subgraphs disabled; VoxCPM2 enabled.
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dec0", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.prefill0", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave0", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locdit.b1", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locenc.b1", nullptr, nullptr));
+
+            // Global kill-switch disables everything and overrides stateless override.
+            assert(!voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", "1", nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", "1", "1"));
+
+            // Explicit stateless override applies to ming.* when global kill-switch is off.
+            assert(voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, "1"));
+            assert(voice_qnn::subgraph_uses_htp_shared("ming.dec3", "0", "true"));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave5", "0", "0"));
+
+            // `try_open_shared_session_group_fail_closed(..., allow_htp_shared=false)` never tries shared=true.
+            struct FakeSess { int id = 0; };
+            bool dangling = false;
+            std::vector<bool> seen_shared;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> grp;
+            const bool ok = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/false, /*has_b4=*/false, &dangling,
+                [&](voice_qnn::SharedSessionRole, bool, bool, bool use_htp_shared) {
+                    seen_shared.push_back(use_htp_shared);
+                    return std::make_unique<FakeSess>();
+                },
+                [](const char*) {},
+                &grp,
+                /*allow_htp_shared=*/false);
+            assert(ok && !dangling && !grp.htp_shared_enabled && grp.m1 != nullptr);
+            assert(seen_shared.size() == 1u && !seen_shared[0]);
+        }
     }
 
     // Cleanup temp files

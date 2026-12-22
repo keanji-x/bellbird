@@ -20,7 +20,7 @@ use voice_contract::CancelToken;
 use voice_hal::plugin_abi::{AccelRunParams, TensorIn, TensorOut};
 use voice_nn::KvCache;
 use voice_runtime::accel::{
-    read_bundle_manifest_subgraphs, AccelBackend, CompiledSubgraph, PerfHint,
+    read_bundle_manifest_subgraphs, AccelBackend, AccelBackendHealth, CompiledSubgraph, PerfHint,
 };
 
 pub(super) const CAPACITY: usize = 383;
@@ -199,11 +199,13 @@ pub(super) fn fill_mask(pos: usize, capacity: usize, mask: &mut [f32]) {
 
 pub(super) struct Decode {
     graphs: Vec<Arc<dyn CompiledSubgraph>>,
+    lm_health: Arc<AccelBackendHealth>,
     capacity: usize,
 }
 
 impl Decode {
     /// Open all 6 required `ming.dec0..5` subgraphs. Fails closed on missing manifest or shard.
+    #[cfg(test)]
     pub fn open(
         backend: &dyn AccelBackend,
         dir: &Path,
@@ -213,12 +215,31 @@ impl Decode {
         Self::open_with_capacity(backend, dir, fp, hint, CAPACITY)
     }
 
+    #[cfg(test)]
     pub(super) fn open_with_capacity(
         backend: &dyn AccelBackend,
         dir: &Path,
         fp: [u8; 16],
         hint: PerfHint,
         capacity: usize,
+    ) -> Result<Self, TtsError> {
+        Self::open_with_health(
+            backend,
+            dir,
+            fp,
+            hint,
+            capacity,
+            Arc::new(AccelBackendHealth::new()),
+        )
+    }
+
+    pub(super) fn open_with_health(
+        backend: &dyn AccelBackend,
+        dir: &Path,
+        fp: [u8; 16],
+        hint: PerfHint,
+        capacity: usize,
+        lm_health: Arc<AccelBackendHealth>,
     ) -> Result<Self, TtsError> {
         if capacity == 0 {
             return Err(TtsError::InvalidModel(
@@ -237,7 +258,11 @@ impl Decode {
             }
             graphs.push(backend.open_subgraph(&name, dir, fp, hint)?);
         }
-        Ok(Self { graphs, capacity })
+        Ok(Self {
+            graphs,
+            lm_health,
+            capacity,
+        })
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -283,7 +308,9 @@ impl Decode {
                 (&scratch.x_b, &mut scratch.x_a)
             };
             let past_slice = &scratch.past[grp * slice_len..(grp + 1) * slice_len];
-            graph.run_guarded(
+            crate::run_lm_shard_isolated(
+                graph.as_ref(),
+                &self.lm_health,
                 "ming.dec",
                 &[
                     TensorIn::new(c"x", in_x, 2, x_shape),
@@ -392,7 +419,14 @@ mod tests {
                 }) as Arc<dyn CompiledSubgraph>
             })
             .collect();
-        (Decode { graphs, capacity: cap }, seen)
+        (
+            Decode {
+                graphs,
+                lm_health: Arc::new(AccelBackendHealth::new()),
+                capacity: cap,
+            },
+            seen,
+        )
     }
 
     #[test]

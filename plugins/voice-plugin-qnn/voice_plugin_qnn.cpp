@@ -580,6 +580,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
 
         bool htp_shared_enabled = false;
         bool append_htp_shared_enabled = false;
+        const bool allow_htp_shared = voice_qnn::subgraph_uses_htp_shared(
+            sg,
+            std::getenv("VOICE_QNN_DISABLE_SHMEM"),
+            std::getenv("VOICE_QNN_STATELESS_SHMEM"));
         std::unique_ptr<Ort::Session> pending_b4_session;
         {
             static std::mutex g_ort_share_mu;
@@ -619,7 +623,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 [&](const char* msg) {
                     VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                 },
-                &group);
+                &group,
+                allow_htp_shared);
             if (!group_ok) {
                 set_global_error(
                     "voice_accel_open_v3(" + sg +
@@ -718,21 +723,22 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         } else if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv && (*kv)->b4) {
             aux_tag = "b4";
         }
+        const char* disabled_or_fallback = allow_htp_shared ? "fallback" : "off";
         std::string htp_shared_tag = "na";
         if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
-            const char* p_tag = (*kv)->uses_shared ? "ok" : "fallback";
+            const char* p_tag = (*kv)->uses_shared ? "ok" : disabled_or_fallback;
             if ((*kv)->b4 != nullptr) {
-                const char* b_tag = (*kv)->b4->uses_shared ? "ok" : "fallback";
+                const char* b_tag = (*kv)->b4->uses_shared ? "ok" : disabled_or_fallback;
                 htp_shared_tag = std::string(p_tag) + "/" + b_tag;
             } else {
                 htp_shared_tag = p_tag;
             }
         } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
-            htp_shared_tag = (*st)->uses_shared ? "ok" : "fallback";
+            htp_shared_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
         } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
-            htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : "fallback";
+            htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
         } else if (auto* kp = std::get_if<std::unique_ptr<KvPairState>>(&h->state); kp && *kp) {
-            const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : "fallback";
+            const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
             if ((*kp)->has_append) {
                 const char* a_tag = !voice_qnn::kv_pair_append_uses_htp_shared()
                                         ? "off"

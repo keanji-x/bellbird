@@ -13,9 +13,10 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Mutex,
     },
+    time::Instant,
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
 use voice_hal::{adpf::query_thermal_headroom, ClusterRole, ClusterThreadPool, DeviceProfile};
@@ -38,6 +39,115 @@ fn decode_perf_hint(base_hint: PerfHint) -> PerfHint {
     match base_hint {
         PerfHint::Burst => PerfHint::Burst,
         PerfHint::Sustained | PerfHint::Balanced | PerfHint::Eco => PerfHint::Eco,
+    }
+}
+
+fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_ming_decode_perf_hint(
+    base_hint: PerfHint,
+    eco: bool,
+    override_raw: Option<&str>,
+) -> PerfHint {
+    if eco {
+        return PerfHint::Eco;
+    }
+    if let Some(raw) = override_raw {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eco" => return PerfHint::Eco,
+            "balanced" => return PerfHint::Balanced,
+            "sustained" => return PerfHint::Sustained,
+            "burst" => return PerfHint::Burst,
+            _ => {}
+        }
+    }
+    decode_perf_hint(base_hint)
+}
+
+fn detect_ming_waveform_anomaly(
+    frames: usize,
+    peak_abs: f32,
+    hard_jumps: u64,
+) -> Option<&'static str> {
+    if frames >= 12 && peak_abs < 1e-4 {
+        return Some("silent_output");
+    }
+    if hard_jumps >= 6 {
+        return Some("hard_jump_explosion");
+    }
+    None
+}
+
+#[derive(Default)]
+struct PieceStats {
+    frames: usize,
+    stopped_by_head: bool,
+    used_npu_lm: bool,
+    fallback_triggered: bool,
+    fallback_reason: Option<String>,
+    prefill_ms: f64,
+    lm_ms: f64,
+    dit_ms: f64,
+    wave_ms: f64,
+    peak_abs: f32,
+    sum_sq: f64,
+    sample_count: u64,
+    hard_jumps: u64,
+    prev_sample: Option<f32>,
+}
+
+impl PieceStats {
+    fn record_pcm(&mut self, samples: &[f32]) {
+        for &s in samples {
+            let a = s.abs();
+            if a.is_finite() {
+                if a > self.peak_abs {
+                    self.peak_abs = a;
+                }
+                self.sum_sq += (s as f64) * (s as f64);
+                self.sample_count += 1;
+                if let Some(prev) = self.prev_sample {
+                    if (s - prev).abs() >= 0.5 {
+                        self.hard_jumps += 1;
+                    }
+                }
+                self.prev_sample = Some(s);
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &PieceStats) {
+        self.frames += other.frames;
+        self.stopped_by_head |= other.stopped_by_head;
+        self.used_npu_lm |= other.used_npu_lm;
+        self.fallback_triggered |= other.fallback_triggered;
+        if self.fallback_reason.is_none() {
+            self.fallback_reason = other.fallback_reason.clone();
+        }
+        self.prefill_ms += other.prefill_ms;
+        self.lm_ms += other.lm_ms;
+        self.dit_ms += other.dit_ms;
+        self.wave_ms += other.wave_ms;
+        self.peak_abs = self.peak_abs.max(other.peak_abs);
+        self.sum_sq += other.sum_sq;
+        self.sample_count += other.sample_count;
+        self.hard_jumps += other.hard_jumps;
+        self.prev_sample = other.prev_sample;
+    }
+
+    fn rms_dbfs(&self) -> f64 {
+        if self.sample_count == 0 || self.sum_sq <= 0.0 {
+            return -120.0;
+        }
+        let rms = (self.sum_sq / self.sample_count as f64).sqrt();
+        20.0 * rms.max(1e-6).log10()
     }
 }
 
@@ -88,6 +198,7 @@ struct Resident {
     prefill: prefill::Prefill,
     decode: decode::Decode,
     wave: Arc<Wave>,
+    lm_npu_disabled: AtomicBool,
     /// Reusable per-stream CPU/NPU scratch & KV state paired with the active leased byte count
     /// under a single mutex so `memory_footprint()` never observes stale pre-growth sizes.
     scratch: Mutex<ScratchSlot>,
@@ -102,18 +213,28 @@ impl Resident {
     ) -> Result<Self, TtsError> {
         let step = AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?;
         let wave = Arc::new(Wave::open(pkg, backend, graphs, hint)?);
-        let prefill = prefill::Prefill::open(backend, graphs, pkg.model_fingerprint, hint)?;
-        let decode = decode::Decode::open(
+        let lm_health = Arc::new(AccelBackendHealth::new());
+        let prefill = prefill::Prefill::open_with_health(
+            backend,
+            graphs,
+            pkg.model_fingerprint,
+            hint,
+            lm_health.clone(),
+        )?;
+        let decode = decode::Decode::open_with_health(
             backend,
             graphs,
             pkg.model_fingerprint,
             decode_perf_hint(hint),
+            decode::CAPACITY,
+            lm_health,
         )?;
         Ok(Self {
             step,
             prefill,
             decode,
             wave,
+            lm_npu_disabled: AtomicBool::new(false),
             scratch: Mutex::new(ScratchSlot::new()),
         })
     }
@@ -300,6 +421,8 @@ impl LoadedModel for MingPipeline {
                 self.hint,
             )?));
         }
+        // Clear any stale VoxCPM2 operator inventory so Ming diagnostics never report foreign subgraphs.
+        observation::Catalog::default().publish();
         Ok(())
     }
     fn is_healthy(&self) -> bool {
@@ -368,13 +491,35 @@ impl VoicePipeline for MingPipeline {
         let tx = StreamSender::new(tx, rate)?;
         let budget = tx.budget();
         let token = cancel.clone();
+        let started = Instant::now();
+        let trace = observation::Observation::default();
+        let trace_worker = trace.clone();
+        let backend_label = self
+            .execution_info()
+            .map(|i| i.loc_dit_backend)
+            .unwrap_or_else(|| "cpu".into());
+        let force_cpu_lm =
+            parse_bool_flag(std::env::var("VOICE_MING_CPU_LM").ok().as_deref()).unwrap_or(false);
+        let steady_wave = parse_bool_flag(std::env::var("VOICE_MING_STEADY_WAVE").ok().as_deref())
+            .unwrap_or(false);
+        let decode_perf_override = std::env::var("VOICE_MING_DECODE_PERF").ok();
         let worker = std::thread::Builder::new()
             .name("ming".into())
             .spawn(move || {
                 let _permit = permit;
-                let run = || -> Result<(), TtsError> {
+                let _scope = trace_worker.attach();
+                let clamped_rate = req.clamped_rate();
+                trace_worker.update(|s| {
+                    s.setup_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                    s.speed = (clamped_rate * 100.0).round() as u32;
+                    s.scaler = (clamped_rate - 1.0).abs() >= 1e-3;
+                });
+                let mut total_stats = PieceStats::default();
+                let mut last_decode_hint = decode_perf_hint(base_hint);
+                let mut last_early_wave = !steady_wave;
+                let mut first_emit_recorded = false;
+                let mut run = || -> Result<(), TtsError> {
                     let cpu = PoolCpuBackend::new(&pool);
-                    let clamped_rate = req.clamped_rate();
                     let mut boundary = AudioBoundaryAssembler::new(44100, rate, clamped_rate);
                     let mut obs = NoopBoundaryObserver;
                     let mut wave_frag = Fragment::new(resident.wave.clone(), base_hint);
@@ -419,20 +564,40 @@ impl VoicePipeline for MingPipeline {
                             None
                         };
                         let active_hint = if eco { PerfHint::Eco } else { base_hint };
-                        let decode_hint = if eco {
-                            PerfHint::Eco
-                        } else {
-                            decode_perf_hint(base_hint)
-                        };
+                        let decode_hint = resolve_ming_decode_perf_hint(
+                            base_hint,
+                            eco,
+                            decode_perf_override.as_deref(),
+                        );
+                        last_decode_hint = decode_hint;
+                        let early_wave = piece_idx == 0 && !steady_wave;
+                        last_early_wave = early_wave;
                         wave_frag.reset();
                         wave_frag.set_perf_hint(active_hint);
-                        wave_frag.set_early_first_window(piece_idx == 0);
-                        let mut emit_bytes =
-                            |bytes: Vec<u8>| tx.send(StreamItem::PcmBytes(bytes), &token);
+                        wave_frag.set_early_first_window(early_wave);
+                        let mut piece_stats = PieceStats::default();
+                        let mut emit_bytes = |bytes: Vec<u8>| {
+                            if !first_emit_recorded && !bytes.is_empty() {
+                                first_emit_recorded = true;
+                                trace_worker.update(|s| {
+                                    s.first_emit_ms =
+                                        Some(started.elapsed().as_secs_f64() * 1000.0);
+                                });
+                            }
+                            tx.send(StreamItem::PcmBytes(bytes), &token)
+                        };
                         let mut emit_pcm = |samples_44k: &[f32]| -> Result<(), TtsError> {
                             boundary.push_native(samples_44k, 0.0, &mut obs, &mut emit_bytes)
                         };
-                        resident.generate_streaming(
+                        let mut on_first_frame = || {
+                            trace_worker.update(|s| {
+                                if s.first_patch_ms.is_none() {
+                                    s.first_patch_ms =
+                                        Some(started.elapsed().as_secs_f64() * 1000.0);
+                                }
+                            });
+                        };
+                        resident.generate_streaming_with_stats(
                             lm,
                             &cpu,
                             state_lease.state_mut(),
@@ -442,7 +607,10 @@ impl VoicePipeline for MingPipeline {
                             &mut rng,
                             active_hint,
                             decode_hint,
+                            force_cpu_lm,
                             &token,
+                            &mut piece_stats,
+                            &mut on_first_frame,
                             &mut emit_pcm,
                         )?;
                         boundary.finish_chunk(
@@ -452,17 +620,78 @@ impl VoicePipeline for MingPipeline {
                             &mut obs,
                             &mut emit_bytes,
                         )?;
+                        if piece_stats.used_npu_lm {
+                            if let Some(anomaly) = detect_ming_waveform_anomaly(
+                                piece_stats.frames,
+                                piece_stats.peak_abs,
+                                piece_stats.hard_jumps,
+                            ) {
+                                resident.lm_npu_disabled.store(true, Ordering::Release);
+                                piece_stats.fallback_triggered = true;
+                                piece_stats.fallback_reason = Some(anomaly.into());
+                                let peak = piece_stats.peak_abs;
+                                let rms = piece_stats.rms_dbfs();
+                                let jumps = piece_stats.hard_jumps;
+                                let frames = piece_stats.frames;
+                                diagnostics::log(|| {
+                                    format!(
+                                        "stage=ming_anomaly piece={piece_idx} reason={anomaly} frames={frames} peak_abs={peak:.4} rms_dbfs={rms:.1} hard_jumps={jumps} switching_lm_to_cpu=true"
+                                    )
+                                });
+                            }
+                        }
+                        total_stats.merge(&piece_stats);
                     }
                     Ok(())
                 };
-                let end = match run() {
+                let result = run();
+                let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let audio_ms = (total_stats.sample_count as f64) * 1000.0 / 44_100.0;
+                let rtf = if audio_ms > 0.0 {
+                    wall_ms / audio_ms
+                } else {
+                    0.0
+                };
+                let ttfa_ms = trace_worker.update(|s| {
+                    s.total = Some(wall_ms);
+                    s.prefill = total_stats.prefill_ms;
+                    s.lm = total_stats.lm_ms;
+                    s.dit = total_stats.dit_ms;
+                    s.vae = total_stats.wave_ms;
+                    s.eos = total_stats.stopped_by_head;
+                    s.limit = !total_stats.stopped_by_head && total_stats.frames >= 639;
+                    s.first_emit_ms.unwrap_or(-1.0)
+                });
+                let lm_backend = if force_cpu_lm
+                    || resident.lm_npu_disabled.load(Ordering::Acquire)
+                    || !total_stats.used_npu_lm
+                {
+                    "cpu"
+                } else {
+                    "npu"
+                };
+                let fallback_reason = total_stats.fallback_reason.as_deref().unwrap_or("none");
+                diagnostics::log(|| {
+                    format!(
+                        "stage=ming_stream backend={backend_label} lm_backend={lm_backend} early_wave={last_early_wave} decode_hint={last_decode_hint:?} frames={} eos={} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} peak_abs={:.4} rms_dbfs={:.1} hard_jumps={} fallback_triggered={} fallback_reason={fallback_reason}",
+                        total_stats.frames,
+                        total_stats.stopped_by_head,
+                        total_stats.peak_abs,
+                        total_stats.rms_dbfs(),
+                        total_stats.hard_jumps,
+                        total_stats.fallback_triggered,
+                    )
+                });
+                let end = match result {
                     Ok(()) => StreamItem::Done,
                     Err(e) => StreamItem::Error(e),
                 };
                 let _ = tx.send(end, &token);
             })
             .map_err(|e| TtsError::Internal(e.to_string()))?;
-        Ok(Box::new(WorkerPcmStream::new(rx, cancel, worker, budget)))
+        Ok(Box::new(
+            WorkerPcmStream::new(rx, cancel, worker, budget).observed(trace),
+        ))
     }
 }
 
@@ -515,10 +744,22 @@ impl Resident {
         let cap = self.decode.capacity();
         if *on_npu {
             let pos = state.decode.len();
-            if pos < cap {
-                return self
+            if pos < cap && !self.lm_npu_disabled.load(Ordering::Acquire) {
+                match self
                     .decode
-                    .step(&mut state.decode, x, pos, decode_hint, token);
+                    .step(&mut state.decode, x, pos, decode_hint, token)
+                {
+                    Ok(hidden) => return Ok(hidden),
+                    Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+                    Err(err) => {
+                        self.lm_npu_disabled.store(true, Ordering::Release);
+                        diagnostics::log(|| {
+                            format!(
+                                "stage=ming_fallback component=decode pos={pos} reason={err}"
+                            )
+                        });
+                    }
+                }
             }
             self.mutate_scratch(state, |s| -> Result<(), TtsError> {
                 s.decode.export_to_cache(&mut s.cache)?;
@@ -538,6 +779,7 @@ impl Resident {
         Ok(hidden)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming(
         &self,
@@ -553,24 +795,93 @@ impl Resident {
         token: &CancelToken,
         on_pcm: &mut impl FnMut(&[f32]) -> Result<(), TtsError>,
     ) -> Result<(), TtsError> {
+        let mut stats = PieceStats::default();
+        self.generate_streaming_with_stats(
+            lm,
+            cpu,
+            state,
+            wave_frag,
+            voice_id,
+            text,
+            rng,
+            hint,
+            decode_hint,
+            false,
+            token,
+            &mut stats,
+            &mut || {},
+            on_pcm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_with_stats(
+        &self,
+        lm: &Backbone<'_>,
+        cpu: &PoolCpuBackend<'_>,
+        state: &mut State,
+        wave_frag: &mut Fragment,
+        voice_id: &str,
+        text: &str,
+        rng: &mut SplitMix64,
+        hint: PerfHint,
+        decode_hint: PerfHint,
+        force_cpu_lm: bool,
+        token: &CancelToken,
+        stats: &mut PieceStats,
+        on_first_frame: &mut impl FnMut(),
+        on_pcm: &mut impl FnMut(&[f32]) -> Result<(), TtsError>,
+    ) -> Result<(), TtsError> {
         let prompt = lm.prompt_for(voice_id, text)?;
         let cap = self.decode.capacity();
-        let need_prefix_batch = !self.prefill.has_cached_prefix(voice_id);
-        self.mutate_scratch(state, |s| {
-            if need_prefix_batch {
-                s.reserve_batch(prefill::PREFIX_LEN);
+        let use_npu_lm = !force_cpu_lm && !self.lm_npu_disabled.load(Ordering::Acquire);
+        let t_prefill = Instant::now();
+        let mut hidden = if use_npu_lm {
+            let need_prefix_batch = !self.prefill.has_cached_prefix(voice_id);
+            self.mutate_scratch(state, |s| {
+                if need_prefix_batch {
+                    s.reserve_batch(prefill::PREFIX_LEN);
+                }
+                s.reserve_prefill(
+                    prefill::PREFIX_LEN,
+                    prompt
+                        .len()
+                        .saturating_sub(prefill::PREFIX_LEN)
+                        .min(prefill::WINDOW_LEN),
+                );
+            });
+            match self
+                .prefill
+                .run(voice_id, &prompt, lm, cpu, state, hint, token)
+            {
+                Ok(h) => {
+                    stats.used_npu_lm = true;
+                    h
+                }
+                Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+                Err(err) => {
+                    self.lm_npu_disabled.store(true, Ordering::Release);
+                    stats.fallback_triggered = true;
+                    stats.fallback_reason = Some(err.to_string());
+                    diagnostics::log(|| {
+                        format!("stage=ming_fallback component=prefill reason={err}")
+                    });
+                    self.mutate_scratch(state, |s| {
+                        s.cache.reset();
+                        s.cache.ensure_capacity(prompt.len());
+                        s.reserve_batch(prompt.len());
+                    });
+                    lm.prefill_batch(cpu, state, &prompt, token)?
+                }
             }
-            s.reserve_prefill(
-                prefill::PREFIX_LEN,
-                prompt
-                    .len()
-                    .saturating_sub(prefill::PREFIX_LEN)
-                    .min(prefill::WINDOW_LEN),
-            );
-        });
-        let mut hidden = self
-            .prefill
-            .run(voice_id, &prompt, lm, cpu, state, hint, token)?;
+        } else {
+            self.mutate_scratch(state, |s| {
+                s.cache.reset();
+                s.cache.ensure_capacity(prompt.len());
+                s.reserve_batch(prompt.len());
+            });
+            lm.prefill_batch(cpu, state, &prompt, token)?
+        };
         self.sync_leased_scratch_bytes(state);
         let processed = state.cache.len();
         if processed < prompt.len() {
@@ -581,8 +892,12 @@ impl Resident {
             hidden = lm.prefill_batch(cpu, state, &prompt[processed..], token)?;
             self.sync_leased_scratch_bytes(state);
         }
+        stats.prefill_ms += t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prompt_len = state.cache.len();
-        let mut on_npu = if prompt_len <= cap {
+        let mut on_npu = if !force_cpu_lm
+            && !self.lm_npu_disabled.load(Ordering::Acquire)
+            && prompt_len <= cap
+        {
             self.mutate_scratch(state, |s| s.decode.ensure_capacity(cap));
             state.decode.import_from_cache(&state.cache, prompt_len)?;
             self.sync_leased_scratch_bytes(state);
@@ -596,27 +911,52 @@ impl Resident {
             let (cond, stop) = lm.condition(cpu, hidden)?;
             let mut noise = [0.; 64];
             rng.fill_normal_f32(&mut noise);
+            let t_dit = Instant::now();
             let z = self
                 .step
                 .advance_flow_with_params(&cond, &prev, noise, &params, token)?;
+            stats.dit_ms += t_dit.elapsed().as_secs_f64() * 1000.0;
+            observation::record(|s| s.patch(&z));
+            if i == 0 {
+                on_first_frame();
+            }
+            stats.frames += 1;
+            let t_wave = Instant::now();
             let ready_pcm = wave_frag.push_frame(z, cpu.pool(), token)?;
+            stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
             if !ready_pcm.is_empty() {
+                stats.record_pcm(&ready_pcm);
                 on_pcm(&ready_pcm)?;
             }
             if stop && i > 3 {
+                stats.stopped_by_head = true;
                 break;
             }
             if i == 639 {
                 return Err(TtsError::Internal("Ming stop not reached".into()));
             }
+            let t_fb = Instant::now();
             let next = self
                 .step
                 .advance_feedback_with_params(&z, &params, token)?;
+            stats.dit_ms += t_fb.elapsed().as_secs_f64() * 1000.0;
             prev = z;
+            let was_on_npu = on_npu;
+            let t_lm = Instant::now();
             hidden = self.step_lm(lm, cpu, state, next, &mut on_npu, decode_hint, token)?;
+            stats.lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
+            if was_on_npu && !on_npu && self.lm_npu_disabled.load(Ordering::Acquire) {
+                stats.fallback_triggered = true;
+                if stats.fallback_reason.is_none() {
+                    stats.fallback_reason = Some("decode_shard_error".into());
+                }
+            }
         }
+        let t_wave = Instant::now();
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
+        stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
         if !tail_pcm.is_empty() {
+            stats.record_pcm(&tail_pcm);
             on_pcm(&tail_pcm)?;
         }
         self.sync_leased_scratch_bytes(state);
@@ -849,6 +1189,7 @@ mod tests {
             prefill,
             decode,
             wave,
+            lm_npu_disabled: AtomicBool::new(false),
             scratch: Mutex::new(ScratchSlot::new()),
         };
 
@@ -1092,6 +1433,7 @@ mod tests {
                 prefill,
                 decode,
                 wave: wave.clone(),
+                lm_npu_disabled: AtomicBool::new(false),
                 scratch: Mutex::new(ScratchSlot::new()),
             };
             let mut lease = ScratchLease::acquire(&resident);
@@ -1146,6 +1488,7 @@ mod tests {
                 prefill,
                 decode,
                 wave: wave.clone(),
+                lm_npu_disabled: AtomicBool::new(false),
                 scratch: Mutex::new(ScratchSlot::new()),
             };
             let mut lease = ScratchLease::acquire(&resident);
@@ -1218,6 +1561,7 @@ mod tests {
             prefill,
             decode,
             wave,
+            lm_npu_disabled: AtomicBool::new(false),
             scratch: Mutex::new(ScratchSlot::new()),
         };
 
@@ -1357,6 +1701,7 @@ mod tests {
             prefill,
             decode,
             wave,
+            lm_npu_disabled: AtomicBool::new(false),
             scratch: Mutex::new(ScratchSlot::new()),
         });
 
@@ -1411,6 +1756,287 @@ mod tests {
         );
 
         drop(lease);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn waveform_anomaly_detector_and_env_overrides() {
+        assert_eq!(detect_ming_waveform_anomaly(11, 0.0, 0), None);
+        assert_eq!(detect_ming_waveform_anomaly(12, 0.0, 0), Some("silent_output"));
+        assert_eq!(detect_ming_waveform_anomaly(40, 1e-5, 0), Some("silent_output"));
+        assert_eq!(detect_ming_waveform_anomaly(40, 0.25, 5), None);
+        assert_eq!(
+            detect_ming_waveform_anomaly(40, 0.25, 6),
+            Some("hard_jump_explosion")
+        );
+
+        assert_eq!(parse_bool_flag(None), None);
+        assert_eq!(parse_bool_flag(Some("")), None);
+        assert_eq!(parse_bool_flag(Some("maybe")), None);
+        for t in ["1", "true", "TRUE", "on", "Yes"] {
+            assert_eq!(parse_bool_flag(Some(t)), Some(true));
+        }
+        for f in ["0", "false", "FALSE", "off", "No"] {
+            assert_eq!(parse_bool_flag(Some(f)), Some(false));
+        }
+
+        assert_eq!(
+            resolve_ming_decode_perf_hint(PerfHint::Balanced, false, None),
+            PerfHint::Eco
+        );
+        assert_eq!(
+            resolve_ming_decode_perf_hint(PerfHint::Balanced, false, Some("balanced")),
+            PerfHint::Balanced
+        );
+        assert_eq!(
+            resolve_ming_decode_perf_hint(PerfHint::Balanced, false, Some("sustained")),
+            PerfHint::Sustained
+        );
+        // Thermal Eco always overrides env preference.
+        assert_eq!(
+            resolve_ming_decode_perf_hint(PerfHint::Balanced, true, Some("burst")),
+            PerfHint::Eco
+        );
+        // Unknown override falls back safely to default decode_perf_hint.
+        assert_eq!(
+            resolve_ming_decode_perf_hint(PerfHint::Balanced, false, Some("invalid")),
+            PerfHint::Eco
+        );
+    }
+
+    struct FailingShardBackend {
+        health: Arc<AccelBackendHealth>,
+        fail_id: String,
+        fail_at_pos: Option<usize>,
+    }
+
+    struct FailingShardSubgraph {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        fail_id: String,
+        fail_at_pos: Option<usize>,
+    }
+
+    impl CompiledSubgraph for FailingShardSubgraph {
+        fn subgraph_id(&self) -> &str {
+            &self.id
+        }
+        fn backend_name(&self) -> &str {
+            "mock-fail"
+        }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo {
+            unreachable!()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn run_raw(
+            &self,
+            inputs: &[TensorIn],
+            outputs: &mut [TensorOut],
+            _params: &AccelRunParams,
+        ) -> Result<(), String> {
+            if self.id == self.fail_id {
+                let should_fail = match self.fail_at_pos {
+                    None => true,
+                    Some(target_pos) if self.id.starts_with("ming.dec") => {
+                        let mask = inputs[4].data;
+                        let cap = mask.len() - 1;
+                        let pos = mask[..cap].iter().take_while(|&&v| v == 0.0).count();
+                        pos == target_pos
+                    }
+                    Some(_) => false,
+                };
+                if should_fail {
+                    return Err(format!("simulated failure on {}", self.id));
+                }
+            }
+            for out in outputs {
+                out.data.fill(0.0);
+            }
+            Ok(())
+        }
+    }
+
+    impl AccelBackend for FailingShardBackend {
+        fn backend_id(&self) -> &str {
+            "qnn"
+        }
+        fn target(&self) -> AccelTarget {
+            AccelTarget::from_tag("qnn:v85").unwrap()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn open_subgraph(
+            &self,
+            subgraph_id: &str,
+            _graph_dir: &Path,
+            _model_fp: [u8; 16],
+            _initial_perf_hint: PerfHint,
+        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            Ok(Arc::new(FailingShardSubgraph {
+                id: subgraph_id.to_string(),
+                health: self.health.clone(),
+                fail_id: self.fail_id.clone(),
+                fail_at_pos: self.fail_at_pos,
+            }))
+        }
+    }
+
+    fn write_full_ming_manifest(base: &Path) {
+        let mut full: Vec<String> = vec!["ming.dit".into(), "ming.feedback".into()];
+        full.extend((0..6).map(|i| format!("ming.wave{i}")));
+        full.extend((0..6).map(|i| format!("ming.prefill{i}")));
+        full.extend((0..6).map(|i| format!("ming.dec{i}")));
+        std::fs::write(
+            base.join("accel_bundle_manifest.json"),
+            serde_json::json!({ "subgraphs": full }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prefill_failure_falls_back_to_cpu_without_poisoning_backend() {
+        let base =
+            std::env::temp_dir().join(format!("ming-prefill-fb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        write_full_ming_manifest(&base);
+        let qtts_path = base.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+
+        let shared_health = Arc::new(AccelBackendHealth::new());
+        let backend = FailingShardBackend {
+            health: shared_health.clone(),
+            fail_id: "ming.prefill2".into(),
+            fail_at_pos: None,
+        };
+        let resident = Resident::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap();
+        resident
+            .prefill
+            .seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
+
+        let payloads = super::backbone::tests::make_zero_row_q8_payloads();
+        let embed_bytes = vec![0u8; 256 * 896 * 2];
+        let lm = super::backbone::tests::make_synthetic_backbone_shared(
+            24,
+            &payloads,
+            &embed_bytes,
+            "v",
+            prefill::PREFIX_LEN,
+            1,
+            [0.0, 1.0],
+        );
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let cpu = PoolCpuBackend::new(&pool);
+        let mut lease = ScratchLease::acquire(&resident);
+        let mut frag = Fragment::new(resident.wave.clone(), PerfHint::Balanced);
+        let mut rng = SplitMix64::new(7);
+        let mut stats = PieceStats::default();
+
+        resident
+            .generate_streaming_with_stats(
+                &lm,
+                &cpu,
+                lease.state_mut(),
+                &mut frag,
+                "v",
+                "a",
+                &mut rng,
+                PerfHint::Balanced,
+                PerfHint::Eco,
+                false,
+                &CancelToken::new(),
+                &mut stats,
+                &mut || {},
+                &mut |_| Ok(()),
+            )
+            .expect("prefill failure must fall back cleanly to CPU LM");
+
+        assert!(resident.lm_npu_disabled.load(Ordering::Acquire));
+        assert!(stats.fallback_triggered);
+        assert!(!stats.used_npu_lm);
+        assert!(stats.stopped_by_head);
+        assert!(!shared_health.is_poisoned(), "shared dit/wave health must stay unpoisoned");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_failure_exports_kv_and_falls_back_to_cpu_without_poisoning_backend() {
+        let base =
+            std::env::temp_dir().join(format!("ming-decode-fb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        write_full_ming_manifest(&base);
+        let qtts_path = base.join("ming.qtts");
+        write_minimal_ming_qtts(&qtts_path);
+        let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap();
+
+        let text = "hi";
+        let payloads = super::backbone::tests::make_zero_row_q8_payloads();
+        let embed_bytes = vec![0u8; 256 * 896 * 2];
+        let lm = super::backbone::tests::make_synthetic_backbone_shared(
+            24,
+            &payloads,
+            &embed_bytes,
+            "v",
+            prefill::PREFIX_LEN,
+            1,
+            [0.0, 1.0],
+        );
+        let prompt_len = lm.prompt_for("v", text).unwrap().len();
+        let fail_pos = prompt_len + 1;
+
+        let shared_health = Arc::new(AccelBackendHealth::new());
+        let backend = FailingShardBackend {
+            health: shared_health.clone(),
+            fail_id: "ming.dec3".into(),
+            fail_at_pos: Some(fail_pos),
+        };
+        let resident = Resident::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap();
+        resident
+            .prefill
+            .seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
+
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let cpu = PoolCpuBackend::new(&pool);
+        let mut lease = ScratchLease::acquire(&resident);
+        let mut frag = Fragment::new(resident.wave.clone(), PerfHint::Balanced);
+        let mut rng = SplitMix64::new(7);
+        let mut stats = PieceStats::default();
+
+        resident
+            .generate_streaming_with_stats(
+                &lm,
+                &cpu,
+                lease.state_mut(),
+                &mut frag,
+                "v",
+                text,
+                &mut rng,
+                PerfHint::Balanced,
+                PerfHint::Eco,
+                false,
+                &CancelToken::new(),
+                &mut stats,
+                &mut || {},
+                &mut |_| Ok(()),
+            )
+            .expect("decode shard failure must export KV and fall back cleanly to CPU LM");
+
+        assert!(resident.lm_npu_disabled.load(Ordering::Acquire));
+        assert!(stats.fallback_triggered);
+        assert!(stats.stopped_by_head);
+        assert_eq!(lease.state_mut().cache.len(), prompt_len + 4);
+        assert!(!shared_health.is_poisoned(), "shared dit/wave health must stay unpoisoned");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

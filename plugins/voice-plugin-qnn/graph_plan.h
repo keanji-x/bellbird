@@ -114,6 +114,54 @@ inline constexpr bool kv_pair_append_uses_htp_shared() noexcept {
     return false;
 }
 
+// Parse an optional ASCII boolean env flag ("1"/"true"/"on"/"yes" vs "0"/"false"/"off"/"no").
+// Returns false if unset, empty, or unrecognized (leaving `*out_value` untouched).
+inline bool parse_env_bool_flag(const char* raw, bool* out_value) noexcept {
+    if (raw == nullptr || raw[0] == '\0' || out_value == nullptr) {
+        return false;
+    }
+    std::string lower;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (lower.size() >= 8u) return false;
+        const char ch = *p;
+        lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch);
+    }
+    if (lower == "1" || lower == "true" || lower == "on" || lower == "yes") {
+        *out_value = true;
+        return true;
+    }
+    if (lower == "0" || lower == "false" || lower == "off" || lower == "no") {
+        *out_value = false;
+        return true;
+    }
+    return false;
+}
+
+// Runtime `QnnHtpShared` selection policy by subgraph id and optional env overrides.
+// - Global kill-switch `VOICE_QNN_DISABLE_SHMEM=1` always disables shared ION buffers.
+// - `ming.*` stateless subgraphs default to `false` (uniform CPU I/O): ORT 1.29 + QNN HTP
+//   silently corrupts small tensors (`time [1]`, `guidance [1]`, `cos/sin [1,64]`,
+//   `mask [1,1,1,384]`) under `QnnHtpShared` and allocates 86 simultaneous ION buffers across
+//   20 Ming sessions. `VOICE_QNN_STATELESS_SHMEM=1|0` overrides `ming.*` for A/B testing.
+// - All other subgraphs (including `voxcpm2.*`) default to `true`.
+inline bool subgraph_uses_htp_shared(
+    const std::string& subgraph_id,
+    const char*        disable_shmem_env,
+    const char*        stateless_shmem_env
+) noexcept {
+    bool parsed = false;
+    if (parse_env_bool_flag(disable_shmem_env, &parsed) && parsed) {
+        return false;
+    }
+    if (subgraph_id.rfind("ming.", 0u) == 0u) {
+        if (parse_env_bool_flag(stateless_shmem_env, &parsed)) {
+            return parsed;
+        }
+        return false;
+    }
+    return true;
+}
+
 // Open an independent non-weight-shared session (e.g. `dspark_draft.append.ctx.onnx`).
 // When `allow_htp_shared` is true, tries `use_htp_shared=true`, then falls back to `false`
 // without touching any other session. When false, skips the shared attempt and opens straight
@@ -173,11 +221,12 @@ inline auto open_shared_session_group(
     bool     has_pf16,
     bool     has_b4,
     OpenFn&& open_fn,
-    WarnFn&& on_warn
+    WarnFn&& on_warn,
+    bool     allow_htp_shared = true
 ) -> SharedSessionGroup<decltype(open_fn(SharedSessionRole::Primary, false, false, true))> {
     using SessionPtr = decltype(open_fn(SharedSessionRole::Primary, false, false, true));
     SharedSessionGroup<SessionPtr> out{};
-    out.htp_shared_enabled = true;
+    out.htp_shared_enabled = allow_htp_shared;
     out.share_group_closed = true;
     bool share_group_open = false;
 
@@ -265,7 +314,8 @@ inline bool try_open_shared_session_group_fail_closed(
     bool*                           dangling,
     OpenFn&&                        open_fn,
     WarnFn&&                        on_warn,
-    SharedSessionGroup<SessionPtr>* out_group
+    SharedSessionGroup<SessionPtr>* out_group,
+    bool                            allow_htp_shared = true
 ) {
     const bool plan_needs_share = has_pf16 || has_b4;
     if (out_group != nullptr) {
@@ -278,7 +328,8 @@ inline bool try_open_shared_session_group_fail_closed(
     auto group = open_shared_session_group(
         has_pf16, has_b4,
         std::forward<OpenFn>(open_fn),
-        std::forward<WarnFn>(on_warn));
+        std::forward<WarnFn>(on_warn),
+        allow_htp_shared);
     if (plan_needs_share && !group.share_group_closed) {
         if (dangling != nullptr) {
             *dangling = true;
