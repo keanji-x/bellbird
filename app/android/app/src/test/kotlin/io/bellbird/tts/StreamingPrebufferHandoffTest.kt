@@ -3,6 +3,7 @@ package io.bellbird.tts
 import io.bellbird.tts.engine.PlaybackAdmission
 import io.bellbird.tts.music.ActiveStreamSlot
 import io.bellbird.tts.music.BufferedMusicSegment
+import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicResumeAction
@@ -11,15 +12,19 @@ import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
 import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.PrebufferTaskState
+import io.bellbird.tts.music.ReloadDrainGate
 import io.bellbird.tts.music.ScopedPrebufferHandoffHold
 import io.bellbird.tts.music.StreamProducerHandle
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.StreamingStartGate
+import io.bellbird.tts.music.TrackedStreamRunnable
 import io.bellbird.tts.music.applyCrossfadePauseSignal
 import io.bellbird.tts.music.beginInitialTrackLocked
+import io.bellbird.tts.music.cleanupDrainedStreamRunnables
 import io.bellbird.tts.music.cleanupMusicStreamSlots
 import io.bellbird.tts.music.detachFailedUnpromotedPrebufferLocked
+import io.bellbird.tts.music.isAutomaticHandoffAlreadyActive
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByPause
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByStop
 import io.bellbird.tts.music.promoteActivePrebufferAtomicLocked
@@ -1046,5 +1051,138 @@ class StreamingPrebufferHandoffTest {
         assertFalse(pauseSignalBuffered.paused)
         assertTrue(pauseSignalBuffered.isCrossfadeRequested)
         assertTrue(existingTrackPlayed)
+    }
+
+    @Test
+    fun isAutomaticHandoffAlreadyActiveHandlesReversedReplyBeforeEvent() {
+        // Automatic handoff sees native already launching or playing B (even before
+        // playing snapshot reaches Flutter) -> must report ALREADY_PLAYING.
+        assertTrue(
+            isAutomaticHandoffAlreadyActive(
+                automatic = true,
+                launchingBufferedNext = true,
+                state = "idle",
+                activePlayLoop = false,
+                playLoopExiting = false,
+            ),
+        )
+        assertTrue(
+            isAutomaticHandoffAlreadyActive(
+                automatic = true,
+                launchingBufferedNext = false,
+                state = "playing",
+                activePlayLoop = false,
+                playLoopExiting = false,
+            ),
+        )
+        assertTrue(
+            isAutomaticHandoffAlreadyActive(
+                automatic = true,
+                launchingBufferedNext = false,
+                state = "idle",
+                activePlayLoop = true,
+                playLoopExiting = false,
+            ),
+        )
+        // Exiting loop with no launch and not playing -> still NO_BUFFERED_SEGMENT so Dart recovers.
+        assertFalse(
+            isAutomaticHandoffAlreadyActive(
+                automatic = true,
+                launchingBufferedNext = false,
+                state = "idle",
+                activePlayLoop = true,
+                playLoopExiting = true,
+            ),
+        )
+        assertFalse(
+            isAutomaticHandoffAlreadyActive(
+                automatic = true,
+                launchingBufferedNext = false,
+                state = "idle",
+                activePlayLoop = false,
+                playLoopExiting = false,
+            ),
+        )
+        // Manual crossfade never suppresses via ALREADY_PLAYING.
+        assertFalse(
+            isAutomaticHandoffAlreadyActive(
+                automatic = false,
+                launchingBufferedNext = true,
+                state = "playing",
+                activePlayLoop = true,
+                playLoopExiting = false,
+            ),
+        )
+    }
+
+    @Test
+    fun reloadDrainGateAndTrackedStreamRunnableDrainQueuedTasksToZero() {
+        val gate = ReloadDrainGate()
+        assertFalse(gate.isDraining())
+        gate.begin()
+        gate.begin()
+        assertTrue(gate.isDraining())
+        gate.end()
+        assertTrue(gate.isDraining())
+        gate.end()
+        assertFalse(gate.isDraining())
+        gate.end()
+        assertFalse(gate.isDraining())
+
+        // Simulate destroy() draining queued unstarted foreground/prebuffer tasks via shutdownNow().
+        val tracker = InFlightStreamTracker()
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val queuedBodyRan = AtomicBoolean(false)
+        val runningCleanupCount = AtomicInteger(0)
+        val queuedCleanupCount = AtomicInteger(0)
+
+        try {
+            tracker.enter()
+            val runningTask = TrackedStreamRunnable(
+                onCleanup = {
+                    runningCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                blockerEntered.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            executor.execute(runningTask)
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            tracker.enter()
+            val queuedTask = TrackedStreamRunnable(
+                onCleanup = {
+                    queuedCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                queuedBodyRan.set(true)
+            }
+            executor.execute(queuedTask)
+            assertEquals(2, tracker.activeCount())
+
+            val drained = executor.shutdownNow()
+            cleanupDrainedStreamRunnables(drained)
+            // Calling cancelBeforeStart again is a strict no-op (zero double-decrement).
+            cleanupDrainedStreamRunnables(drained)
+            assertEquals(1, queuedCleanupCount.get())
+            assertFalse(queuedBodyRan.get())
+
+            releaseBlocker.countDown()
+            assertTrue(tracker.awaitIdle(timeoutMs = 2_000L))
+            assertEquals(0, tracker.activeCount())
+            assertEquals(1, runningCleanupCount.get())
+            assertEquals(1, queuedCleanupCount.get())
+        } finally {
+            releaseBlocker.countDown()
+            executor.shutdownNow()
+        }
     }
 }

@@ -4627,5 +4627,111 @@ void main() {
 
       ctrl.dispose();
     });
+
+    test('MF-5 P1: ALREADY_PLAYING reply arriving before remote Play snapshot never starts segment C', () async {
+      final crossfadeGate = Completer<({bool ok, String code})>();
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+        ..musicCrossfadeGate = crossfadeGate;
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final segA = fake.musicStartCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 30000,
+          segmentId: segA,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final segB = fake.musicPrebufferCalls.first.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          positionMs: 30000,
+          durationMs: 30000,
+          segmentId: segA,
+          bufferedNext: true,
+          bufferedMs: 30000,
+          prebufferSegmentId: segB,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(ctrl.state, MusicPlaybackState.idle);
+
+      // Reversed delivery order: ALREADY_PLAYING reply arrives BEFORE remote Play event!
+      crossfadeGate.complete((ok: false, code: 'ALREADY_PLAYING'));
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+
+      // Delayed remote Play snapshot for segment B arrives cleanly afterwards.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 30000,
+          segmentId: segB,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.segmentId, segB);
+
+      ctrl.dispose();
+    });
+
+    test('MF-2 P1: remoteAction stop emitted by hot-reload drain halts continuous radio without restarting', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.continuousRadioActive, isTrue);
+
+      // Hot-reload stopAndAwaitStreamsIdle emits explicit remoteAction='stop' while
+      // generating with no prebuffer yet -> must NOT auto-start a replacement segment.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          remoteAction: 'stop',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.continuousRadioActive, isFalse);
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(fake.musicStartCalls.length, 1);
+
+      // Even a late plain idle snapshot afterwards must NOT restart continuous radio.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+
+      ctrl.dispose();
+    });
   });
 }

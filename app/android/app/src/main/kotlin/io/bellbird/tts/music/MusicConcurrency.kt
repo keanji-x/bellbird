@@ -126,6 +126,19 @@ internal fun isAutomaticHandoffBlockedByPause(
     state: String,
 ): Boolean = automatic && (bufferingPaused || pauseSignalPaused || state == "paused")
 
+/**
+ * Returns `true` when an automatic handoff finds no queued candidate because playback
+ * is already active or launching (e.g., remote Play already promoted segment B before
+ * its `playing` snapshot reached Flutter).
+ */
+internal fun isAutomaticHandoffAlreadyActive(
+    automatic: Boolean,
+    launchingBufferedNext: Boolean,
+    state: String,
+    activePlayLoop: Boolean,
+    playLoopExiting: Boolean = false,
+): Boolean = automatic && (launchingBufferedNext || state == "playing" || (activePlayLoop && !playLoopExiting))
+
 /** Immutable liveness tuple enabling lock-free staleness checks across promotion transitions. */
 internal data class HandleLiveness(
     val isForeground: Boolean,
@@ -650,6 +663,62 @@ internal class InFlightStreamTracker {
     }
 }
 
+/**
+ * Guard tracking active hot-reload stream-drain windows (caller holds `stateLock`) so
+ * `startSegment`, `prebufferNext`, `warmup`, and `reservePlaybackGeneration` cannot open
+ * new streams on the old model while `stopAndAwaitStreamsIdle()` is waiting for teardown.
+ */
+internal class ReloadDrainGate {
+    private var depth: Int = 0
+
+    fun isDraining(): Boolean = depth > 0
+
+    fun begin() {
+        depth++
+    }
+
+    fun end() {
+        if (depth > 0) depth--
+    }
+}
+
+/**
+ * Named Runnable wrapping foreground/prebuffer stream tasks so `shutdownNow()` can
+ * invoke [cancelBeforeStart] on queued unstarted tasks and release their in-flight
+ * handle/tracker slot strictly once (zero counter leak).
+ */
+internal class TrackedStreamRunnable(
+    private val onCleanup: () -> Unit,
+    private val body: () -> Unit,
+) : Runnable {
+    private val cleaned = AtomicBoolean(false)
+
+    fun cancelBeforeStart() {
+        if (cleaned.compareAndSet(false, true)) {
+            onCleanup()
+        }
+    }
+
+    override fun run() {
+        if (cleaned.get()) return
+        try {
+            body()
+        } finally {
+            if (cleaned.compareAndSet(false, true)) {
+                onCleanup()
+            }
+        }
+    }
+}
+
+internal fun cleanupDrainedStreamRunnables(drained: List<Runnable>) {
+    for (task in drained) {
+        if (task is TrackedStreamRunnable) {
+            task.cancelBeforeStart()
+        }
+    }
+}
+
 /** Safely submit work to an executor that may be concurrently shut down during `destroy()`. */
 internal fun submitIfNotDestroyed(
     destroyed: AtomicBoolean,
@@ -659,6 +728,21 @@ internal fun submitIfNotDestroyed(
     if (destroyed.get() || executor.isShutdown) return false
     return try {
         executor.execute(block)
+        true
+    } catch (_: RejectedExecutionException) {
+        false
+    }
+}
+
+/** Safely submit a [Runnable] (e.g. [TrackedStreamRunnable]) to an executor that may shut down. */
+internal fun submitRunnableIfNotDestroyed(
+    destroyed: AtomicBoolean,
+    executor: ExecutorService,
+    task: Runnable,
+): Boolean {
+    if (destroyed.get() || executor.isShutdown) return false
+    return try {
+        executor.execute(task)
         true
     } catch (_: RejectedExecutionException) {
         false

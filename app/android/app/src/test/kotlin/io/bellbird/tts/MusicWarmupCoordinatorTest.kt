@@ -415,11 +415,12 @@ class MusicWarmupCoordinatorTest {
     fun rapidPreset1ToPreset2SwitchWhilePreset1HoldsNpuWaitsForPreset1WithoutNpuBusy() {
         val lock = Any()
         val coord = MusicWarmupCoordinator(lock)
-        val gate = PlaybackAdmission(100)
+        val gate = PlaybackAdmission(1_500)
         val warmupExecutor = Executors.newSingleThreadExecutor()
         val t1HoldingNpu = CountDownLatch(1)
         val t1Cancelled = CountDownLatch(1)
         val allowT1Release = CountDownLatch(1)
+        val t2Cancelled = CountDownLatch(1)
         val t2Ran = AtomicBoolean(false)
 
         try {
@@ -455,7 +456,7 @@ class MusicWarmupCoordinatorTest {
                 presetId = "preset_2",
                 modelGeneration = 1L,
                 canStart = { true },
-                cancelFn = {},
+                cancelFn = { t2Cancelled.countDown() },
             )!!
             warmupExecutor.execute(
                 WarmupRunnable(
@@ -469,8 +470,8 @@ class MusicWarmupCoordinatorTest {
             assertTrue(t1.cancelled.get())
             assertFalse(t2.cancelled.get())
 
-            val startEnteredNpu = AtomicBoolean(false)
-            val startReturned = CountDownLatch(1)
+            val awaitReturned = CountDownLatch(1)
+            val permitFreeImmediately = AtomicBoolean(false)
             val startThread = Thread {
                 val ok = coord.awaitOrCancelForStart(
                     presetId = "preset_3",
@@ -478,26 +479,116 @@ class MusicWarmupCoordinatorTest {
                     pollMs = 5L,
                 )
                 assertTrue(ok)
-                val res = gate.withPermit(enabled = true, cancelled = { false }) {
-                    startEnteredNpu.set(true)
-                    "ok"
-                }
-                assertEquals("ok", res)
-                startReturned.countDown()
+                // Must already be free strictly upon return (no 100ms sleep masking).
+                val acquired = gate.tryEnter()
+                permitFreeImmediately.set(acquired)
+                if (acquired) gate.leave()
+                awaitReturned.countDown()
             }
             startThread.start()
 
-            // Even though t2 was cancelled immediately while unstarted, startSegment MUST still
-            // wait for superseded t1 to release the NPU permit!
-            Thread.sleep(40L)
-            assertTrue("active t2 should be cancelled immediately", t2.cancelled.get())
+            // Deterministically wait for t2 cancellation instead of sleeping.
+            assertTrue(t2Cancelled.await(2, TimeUnit.SECONDS))
             assertEquals("unstarted cancelled t2 latch must reach 0", 0L, t2.done.count)
-            assertFalse("startSegment must wait for superseded t1 holding NPU", startEnteredNpu.get())
+            assertEquals("t1 must still hold NPU", 1L, t1.done.count)
+            assertEquals("startSegment must still wait for superseded t1", 1L, awaitReturned.count)
 
             allowT1Release.countDown()
-            assertTrue(startReturned.await(2, TimeUnit.SECONDS))
-            assertTrue("startSegment must acquire NPU without spurious NPU_BUSY", startEnteredNpu.get())
+            assertTrue(awaitReturned.await(2, TimeUnit.SECONDS))
+            assertTrue("NPU permit must be free immediately upon awaitOrCancelForStart return", permitFreeImmediately.get())
             assertFalse("superseded/cancelled t2 must never run", t2Ran.get())
+        } finally {
+            allowT1Release.countDown()
+            warmupExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun awaitOrCancelForStartSamePresetAsQueuedT2WaitsForSupersededT1WithoutCancellingT2() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val gate = PlaybackAdmission(1_500)
+        val warmupExecutor = Executors.newSingleThreadExecutor()
+        val t1HoldingNpu = CountDownLatch(1)
+        val t1Cancelled = CountDownLatch(1)
+        val allowT1Release = CountDownLatch(1)
+        val t2Skipped = CountDownLatch(1)
+        val t2Cancelled = AtomicBoolean(false)
+        val t2BodyRan = AtomicBoolean(false)
+
+        try {
+            val t1 = coord.tryBegin(
+                requestJson = """{"caption":"p1","warmup_only":true}""",
+                presetId = "preset_1",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = { t1Cancelled.countDown() },
+            )!!
+            warmupExecutor.execute(
+                WarmupRunnable(
+                    ticket = t1,
+                    onSkipped = { coord.finish(t1, succeeded = false) },
+                ) {
+                    try {
+                        gate.withTryPermit(enabled = true, cancelled = { false }) {
+                            t1HoldingNpu.countDown()
+                            assertTrue(t1Cancelled.await(2, TimeUnit.SECONDS))
+                            assertTrue(allowT1Release.await(2, TimeUnit.SECONDS))
+                        }
+                    } finally {
+                        coord.finish(t1, succeeded = false)
+                    }
+                },
+            )
+            assertTrue(t1HoldingNpu.await(2, TimeUnit.SECONDS))
+
+            val t2 = coord.tryBegin(
+                requestJson = """{"caption":"p2","warmup_only":true}""",
+                presetId = "preset_2",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = { t2Cancelled.set(true) },
+            )!!
+            warmupExecutor.execute(
+                WarmupRunnable(
+                    ticket = t2,
+                    onSkipped = {
+                        coord.finish(t2, succeeded = false)
+                        t2Skipped.countDown()
+                    },
+                ) {
+                    // Simulate StereoMusicPlayer.warmup() seeing state=="generating" and exiting immediately.
+                    t2BodyRan.set(true)
+                    coord.finish(t2, succeeded = false)
+                },
+            )
+
+            val awaitReturned = CountDownLatch(1)
+            val permitFreeImmediately = AtomicBoolean(false)
+            val startThread = Thread {
+                val ok = coord.awaitOrCancelForStart(
+                    presetId = "preset_2",
+                    shouldAbort = { false },
+                    pollMs = 5L,
+                )
+                assertTrue(ok)
+                val acquired = gate.tryEnter()
+                permitFreeImmediately.set(acquired)
+                if (acquired) gate.leave()
+                awaitReturned.countDown()
+            }
+            startThread.start()
+
+            // Verify t1 is still unwinding and awaitOrCancelForStart("preset_2") did NOT cancel t2.
+            assertEquals(1L, t1.done.count)
+            assertFalse("same-preset start must NOT cancel active queued t2", t2Cancelled.get())
+            assertEquals(1L, awaitReturned.count)
+
+            allowT1Release.countDown()
+            assertTrue(awaitReturned.await(2, TimeUnit.SECONDS))
+            assertTrue("NPU permit must be free immediately upon return", permitFreeImmediately.get())
+            assertFalse(t2Cancelled.get())
+            assertTrue(t2BodyRan.get() || t2Skipped.count == 0L)
         } finally {
             allowT1Release.countDown()
             warmupExecutor.shutdownNow()

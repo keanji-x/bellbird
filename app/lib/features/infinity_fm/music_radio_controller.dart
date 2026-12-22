@@ -1130,11 +1130,12 @@ class MusicRadioController extends ChangeNotifier {
       _notify();
       return;
     }
-    if (_state == MusicPlaybackState.playing ||
+    if (res.code == 'ALREADY_PLAYING' ||
+        _state == MusicPlaybackState.playing ||
         _state == MusicPlaybackState.generating ||
         !_prebuffer.waitingForLatePrebuffer) {
-      // Playback already started/resumed (e.g. remote Play promoted B) or wait was cancelled:
-      // never tear down an active segment with _startNewSegment.
+      // Playback already started/resumed (e.g. remote Play promoted B before its event
+      // arrived) or wait was cancelled: never tear down an active segment with _startNewSegment.
       _prebuffer.setAwaitingStartSegmentId(null);
       _prebuffer.setContinuingForSegmentId(null);
       _prebuffer.cancelTimer();
