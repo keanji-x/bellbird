@@ -901,6 +901,109 @@ void main() {
       expect(ctrl.waitingForLatePrebuffer, isTrue);
     });
 
+    test('R3 P1: remote Play and repeat Play during live in-flight prebuffer keep waiting and hand off to B without restarting', () async {
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.first.segmentId;
+
+      // Seg 1 releases NPU -> Seg 2 prebuffer is in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 1000,
+          durationMs: 28160,
+          segmentId: seg1,
+          thermalLevel: 'normal',
+          npuReleased: true,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final seg2 = fake.musicPrebufferCalls.first.segmentId;
+
+      // Seg 1 finishes into idle while Seg 2 is still in flight.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+      expect(ctrl.prebuffering, isTrue);
+
+      // First remote Play arrives while Seg 2 is live (even if remoteHandled=false).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          remoteAction: 'play',
+          remoteHandled: false,
+          remoteActionSeq: 60,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.prebuffering, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Second repeat remote Play arrives while Seg 2 is still live.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: false,
+          prebufferSegmentId: seg2,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 61,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.prebuffering, isTrue);
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Seg 2 becomes ready -> automatic handoff to Seg 2 succeeds cleanly!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg1,
+          bufferedNext: true,
+          bufferedMs: 15680,
+          prebufferSegmentId: seg2,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicCrossfadeCount, 1);
+      expect(fake.musicStartCalls.length, 1);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 0,
+          durationMs: 28160,
+          segmentId: seg2,
+          bufferedNext: false,
+          npuReleased: true,
+          thermalLevel: 'normal',
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentId, seg2);
+      expect(ctrl.waitingForLatePrebuffer, isFalse);
+      expect(ctrl.state, MusicPlaybackState.playing);
+    });
+
     test('npuReleased does not trigger prebuffer when paused, stopped, or playing favorite', () async {
       await ctrl.togglePlayPause();
       final segId = fake.musicStartCalls.first.segmentId;

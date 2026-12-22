@@ -830,6 +830,7 @@ class MusicRadioController extends ChangeNotifier {
           !event.remoteHandled &&
           event.state == MusicPlaybackState.idle &&
           !event.bufferedNext &&
+          event.prebufferSegmentId.isEmpty &&
           !_explicitlyStopped &&
           _playingFavoriteId == null;
       final resumingIntoWait =

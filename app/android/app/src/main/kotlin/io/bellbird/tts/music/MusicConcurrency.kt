@@ -411,34 +411,32 @@ internal fun detachFailedUnpromotedPrebufferLocked(
     }
 }
 
-/** Monotonic generation guard for serialized foreground playback and background prebuffering. */
+/** Lock-free monotonic generation guard backed by an immutable [GenPair] in an [AtomicReference]. */
 internal class MusicGenerationGuard {
-    private val lock = Any()
-    private var playbackGen: Long = 0L
-    private var prebufferGen: Long = 0L
+    private data class GenPair(val playback: Long, val prebuffer: Long)
 
-    fun nextPlayback(): Long = synchronized(lock) {
-        prebufferGen++
-        ++playbackGen
+    private val state = AtomicReference(GenPair(0L, 0L))
+
+    fun nextPlayback(): Long =
+        state.updateAndGet { GenPair(it.playback + 1L, it.prebuffer + 1L) }.playback
+
+    fun nextPrebuffer(): Pair<Long, Long> {
+        val next = state.updateAndGet { GenPair(it.playback, it.prebuffer + 1L) }
+        return next.playback to next.prebuffer
     }
 
-    fun nextPrebuffer(): Pair<Long, Long> = synchronized(lock) {
-        playbackGen to ++prebufferGen
-    }
+    fun invalidateAll(): Long =
+        state.updateAndGet { GenPair(it.playback + 1L, it.prebuffer + 1L) }.playback
 
-    fun invalidateAll(): Long = synchronized(lock) {
-        prebufferGen++
-        ++playbackGen
-    }
+    fun currentPlayback(): Long = state.get().playback
 
-    fun currentPlayback(): Long = synchronized(lock) { playbackGen }
+    fun currentPrebuffer(): Long = state.get().prebuffer
 
-    fun currentPrebuffer(): Long = synchronized(lock) { prebufferGen }
+    fun isPlaybackCurrent(gen: Long): Boolean = state.get().playback == gen
 
-    fun isPlaybackCurrent(gen: Long): Boolean = synchronized(lock) { gen == playbackGen }
-
-    fun isPrebufferCurrent(playGen: Long, prebufGen: Long): Boolean = synchronized(lock) {
-        playGen == playbackGen && prebufGen == prebufferGen
+    fun isPrebufferCurrent(playGen: Long, prebufGen: Long): Boolean {
+        val cur = state.get()
+        return cur.playback == playGen && cur.prebuffer == prebufGen
     }
 }
 
@@ -582,6 +580,8 @@ internal fun resolveMusicResumeAction(
     bufferingPaused -> MusicResumeAction.NONE
     state == "paused" -> MusicResumeAction.RESUME_TRACK
     launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
+    state == "idle" && prebufferInFlight && !hasBufferedNext && !launchingBufferedNext ->
+        MusicResumeAction.WAIT_FOR_PREBUFFER
     else -> MusicResumeAction.NONE
 }
 

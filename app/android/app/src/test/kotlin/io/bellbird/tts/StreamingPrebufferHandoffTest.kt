@@ -916,4 +916,79 @@ class StreamingPrebufferHandoffTest {
             ),
         )
     }
+
+    @Test
+    fun r3_p1_remotePlayDuringUnpausedInFlightPrebufferWaitsWithoutReturningNone() {
+        assertEquals(
+            MusicResumeAction.WAIT_FOR_PREBUFFER,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = true,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.WAIT_FOR_PREBUFFER,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = false,
+                prebufferInFlight = true,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = true,
+                state = "idle",
+                launchingBufferedNext = true,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.NONE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "idle",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+    }
+
+    @Test
+    fun r3_p2_generationGuardUpdatesAreLockFreeAndMonotonic() {
+        val guard = MusicGenerationGuard()
+        val p0 = guard.currentPlayback()
+        val b0 = guard.currentPrebuffer()
+        assertEquals(0L, p0)
+        assertEquals(0L, b0)
+
+        val p1 = guard.nextPlayback()
+        assertEquals(1L, p1)
+        assertEquals(1L, guard.currentPrebuffer())
+        assertTrue(guard.isPlaybackCurrent(p1))
+        assertFalse(guard.isPlaybackCurrent(p0))
+
+        val (pbPlay, pbGen) = guard.nextPrebuffer()
+        assertEquals(p1, pbPlay)
+        assertEquals(2L, pbGen)
+        assertTrue(guard.isPrebufferCurrent(pbPlay, pbGen))
+
+        val inv = guard.invalidateAll()
+        assertEquals(2L, inv)
+        assertEquals(3L, guard.currentPrebuffer())
+        assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen))
+        assertFalse(guard.isPlaybackCurrent(p1))
+        assertTrue(guard.isPlaybackCurrent(inv))
+    }
 }
