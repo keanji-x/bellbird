@@ -762,11 +762,12 @@ impl AceMusicPipeline {
     /// Park and drop both LM and Flow resident `Flash` handles so CDSP VA is freed immediately.
     ///
     /// Atomically try-acquires `npu_gate` so direct calls during `warmup()`, `generate_*()`,
-    /// or reentrant callbacks fail immediately without racing. Detaches slots under the short
-    /// `resident` lock, releases both locks, and parks/drops outside all locks.
+    /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until both
+    /// detached slots finish `park_npu()`/`Drop`, while keeping `resident` and `npu_gate.state`
+    /// mutexes strictly unlocked during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
+        let _gate = self.npu_gate.try_acquire_for_park()?;
         let (lm, flow) = {
-            let _gate = self.npu_gate.try_acquire_for_park()?;
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.lm.take().map(|(_, f)| f),
@@ -1043,7 +1044,11 @@ impl AceMusicPipeline {
             }
         };
         let res = f(&flash);
+        let unhealthy = !flash.is_healthy();
         let _ = flash.park_npu();
+        if res.is_err() || unhealthy {
+            self.evict_unhealthy_slots();
+        }
         res
     }
 
@@ -4139,6 +4144,181 @@ mod tests {
             let g = pipe.resident.lock().unwrap();
             assert!(g.lm.is_none());
             assert!(g.flow.is_none());
+        }
+    }
+
+    #[test]
+    fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TeardownSg {
+            id: String,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            block_drop: Arc<AtomicBool>,
+            drop_entered: Arc<(Mutex<bool>, Condvar)>,
+            drop_release: Arc<(Mutex<bool>, Condvar)>,
+            poison_lyrics0_run: Arc<AtomicBool>,
+        }
+        impl Drop for TeardownSg {
+            fn drop(&mut self) {
+                if self.id == "music0" && self.block_drop.swap(false, Ordering::SeqCst) {
+                    {
+                        let (mu, cv) = &*self.drop_entered;
+                        *mu.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (mu, cv) = &*self.drop_release;
+                    let mut g = mu.lock().unwrap();
+                    while !*g { g = cv.wait(g).unwrap(); }
+                }
+            }
+        }
+        impl CompiledSubgraph for TeardownSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.id == "lyrics0" && self.poison_lyrics0_run.swap(false, Ordering::SeqCst) {
+                    self.health.poison();
+                    return Err("simulated ephemeral lyrics0 shared fault".into());
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct TeardownBe {
+            health: Arc<AccelBackendHealth>,
+            block_drop: Arc<AtomicBool>,
+            drop_entered: Arc<(Mutex<bool>, Condvar)>,
+            drop_release: Arc<(Mutex<bool>, Condvar)>,
+            poison_lyrics0_run: Arc<AtomicBool>,
+            reopen_after_park: Arc<AtomicBool>,
+            track_reopen: Arc<AtomicBool>,
+        }
+        impl AccelBackend for TeardownBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                if self.track_reopen.load(Ordering::SeqCst) {
+                    self.reopen_after_park.store(true, Ordering::SeqCst);
+                }
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(TeardownSg {
+                    id: id.to_string(),
+                    health: self.health.clone(),
+                    info,
+                    block_drop: self.block_drop.clone(),
+                    drop_entered: self.drop_entered.clone(),
+                    drop_release: self.drop_release.clone(),
+                    poison_lyrics0_run: self.poison_lyrics0_run.clone(),
+                }))
+            }
+        }
+
+        let tmp = crate::TempTestDir::new("pipe_park_drop_ephemeral_poison");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x47; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let mk_req = |caption: &str| MusicRequest {
+            prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        // 1. park_resident_npu() holds npu_gate (with resident & gate.state unlocked) until Drop completes,
+        //    blocking concurrent warmup() and rejecting a second park_resident_npu().
+        let block_drop = Arc::new(AtomicBool::new(false));
+        let drop_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let drop_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let reopen_after_park = Arc::new(AtomicBool::new(false));
+        let track_reopen = Arc::new(AtomicBool::new(false));
+        let pipe = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(),
+            Arc::new(TeardownBe {
+                health: Arc::new(AccelBackendHealth::new()),
+                block_drop: block_drop.clone(),
+                drop_entered: drop_entered.clone(),
+                drop_release: drop_release.clone(),
+                poison_lyrics0_run: Arc::new(AtomicBool::new(false)),
+                reopen_after_park: reopen_after_park.clone(),
+                track_reopen: track_reopen.clone(),
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        ));
+        pipe.warmup(&mk_req("first prompt"), &CancelToken::new()).unwrap();
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        block_drop.store(true, Ordering::SeqCst);
+        track_reopen.store(true, Ordering::SeqCst);
+        let p_park = pipe.clone();
+        let park_th = std::thread::spawn(move || p_park.park_resident_npu());
+        {
+            let (mu, cv) = &*drop_entered;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+        }
+        // Mutexes are unlocked during Drop while npu_gate stays held.
+        assert!(pipe.resident.try_lock().is_ok_and(|g| g.lm.is_none() && g.flow.is_none()));
+        assert!(pipe.npu_gate.is_held());
+        assert!(pipe.park_resident_npu().is_err(), "second park_resident_npu must fail while teardown holds npu_gate");
+
+        let p_warm = pipe.clone();
+        let warm_th = std::thread::spawn(move || p_warm.warmup(&mk_req("first prompt"), &CancelToken::new()));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!reopen_after_park.load(Ordering::SeqCst), "warmup must wait until park teardown drops npu_gate");
+
+        {
+            let (mu, cv) = &*drop_release;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        park_th.join().unwrap().unwrap();
+        warm_th.join().unwrap().unwrap();
+        assert!(reopen_after_park.load(Ordering::SeqCst));
+        assert!(pipe.resident.lock().unwrap().lm.is_some());
+        assert!(pipe.resident.lock().unwrap().flow.is_some());
+
+        // 2. Dual warmup -> text-cache miss -> lyrics0 run fails and poisons shared health ->
+        //    BOTH resident LM and Flow slots are immediately evicted.
+        let shared_health2 = Arc::new(AccelBackendHealth::new());
+        let poison_lyrics0 = Arc::new(AtomicBool::new(false));
+        let pipe2 = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(TeardownBe {
+                health: shared_health2.clone(),
+                block_drop: Arc::new(AtomicBool::new(false)),
+                drop_entered: Arc::new((Mutex::new(false), Condvar::new())),
+                drop_release: Arc::new((Mutex::new(false), Condvar::new())),
+                poison_lyrics0_run: poison_lyrics0.clone(),
+                reopen_after_park: Arc::new(AtomicBool::new(false)),
+                track_reopen: Arc::new(AtomicBool::new(false)),
+            }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        pipe2.warmup(&mk_req("cached station"), &CancelToken::new()).unwrap();
+        assert!(pipe2.resident.lock().unwrap().lm.is_some());
+        assert!(pipe2.resident.lock().unwrap().flow.is_some());
+
+        poison_lyrics0.store(true, Ordering::SeqCst);
+        assert!(pipe2.warmup(&mk_req("new uncached station"), &CancelToken::new()).is_err());
+        assert!(shared_health2.is_poisoned());
+        {
+            let g = pipe2.resident.lock().unwrap();
+            assert!(g.lm.is_none(), "resident LM must be evicted when ephemeral lyrics0 poisons shared health");
+            assert!(g.flow.is_none(), "resident Flow must be evicted when ephemeral lyrics0 poisons shared health");
         }
     }
 
