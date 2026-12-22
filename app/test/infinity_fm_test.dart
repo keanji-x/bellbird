@@ -3999,5 +3999,39 @@ void main() {
       busyCtrl.dispose();
       ctrl.dispose();
     });
+
+    test('swallows synchronous and asynchronous StateError from musicWarmup bridge without zone errors', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final syncFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..onMusicWarmup = (_, _) {
+            throw StateError('sync warmup boom');
+          };
+        final syncCtrl = MusicRadioController(bridge: syncFake);
+        await syncCtrl.activate();
+        await syncCtrl.selectPreset('rainy_jazz');
+        await pumpEventQueue();
+        expect(syncFake.musicWarmupCalls.length, 2);
+        syncCtrl.dispose();
+
+        final asyncFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..onMusicWarmup = (_, _) => Future<void>.error(StateError('async warmup boom'));
+        final asyncCtrl = MusicRadioController(bridge: asyncFake);
+        await asyncCtrl.activate();
+        await asyncCtrl.applyTune(
+          const MusicTuneConfig(
+            presetId: 'city_pop',
+            renderMode: MusicRenderMode.turbo,
+          ),
+        );
+        await pumpEventQueue();
+        expect(asyncFake.musicWarmupCalls.length, 2);
+        asyncCtrl.dispose();
+      }, (error, _) {
+        uncaught.add(error);
+      });
+      await pumpEventQueue();
+      expect(uncaught, isEmpty);
+    });
   });
 }

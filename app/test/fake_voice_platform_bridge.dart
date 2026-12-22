@@ -487,6 +487,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final StreamController<MusicPlaybackEvent> musicEventsController =
       StreamController<MusicPlaybackEvent>.broadcast();
   final List<({String requestJson, String presetId})> musicWarmupCalls = [];
+  Future<void> Function(String requestJson, String presetId)? onMusicWarmup;
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicStartCalls = [];
   final List<({String requestJson, String segmentId, String presetId, int seed})>
@@ -525,8 +526,13 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> musicWarmup({
     required String requestJson,
     required String presetId,
-  }) async {
+  }) {
     musicWarmupCalls.add((requestJson: requestJson, presetId: presetId));
+    final handler = onMusicWarmup;
+    if (handler != null) {
+      return handler(requestJson, presetId);
+    }
+    return Future<void>.value();
   }
 
   @override

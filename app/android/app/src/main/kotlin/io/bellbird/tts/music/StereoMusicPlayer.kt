@@ -505,10 +505,12 @@ internal class StereoMusicPlayer(
 
     fun warmup(requestJson: String, presetId: String) {
         if (requestJson.isBlank()) return
+        val initialModelGen = EngineBridge.currentSnapshot()?.generation ?: 0L
         val tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
         val ticket = warmupCoord.tryBegin(
             requestJson = requestJson,
             presetId = presetId,
+            modelGeneration = initialModelGen,
             canStart = {
                 !destroyed.get() &&
                     state == "idle" &&
@@ -516,10 +518,11 @@ internal class StereoMusicPlayer(
             },
             cancelFn = { tokenSlot.cancel() },
         ) ?: return
-        val submitted = submitSafe(prebufferExecutor) {
+        val warmupTask = WarmupRunnable(ticket) {
             val startMs = SystemClock.elapsedRealtime()
             var outcome = "skipped"
             var succeeded = false
+            var finishModelGen = initialModelGen
             try {
                 val stillIdle = synchronized(stateLock) {
                     !destroyed.get() &&
@@ -529,16 +532,17 @@ internal class StereoMusicPlayer(
                 }
                 if (!stillIdle) {
                     outcome = "superseded"
-                    return@submitSafe
+                    return@WarmupRunnable
                 }
                 if (!EngineBridge.ensureInitialized(appContext)) {
                     outcome = "not_ready"
-                    return@submitSafe
+                    return@WarmupRunnable
                 }
                 val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
+                finishModelGen = snapshotGen
                 if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) {
                     outcome = "not_music"
-                    return@submitSafe
+                    return@WarmupRunnable
                 }
                 val cancelledCheck = {
                     destroyed.get() ||
@@ -606,9 +610,21 @@ internal class StereoMusicPlayer(
                 outcome = "error"
             } finally {
                 // Count down strictly AFTER withTryPermit has released the NPU permit.
-                warmupCoord.finish(ticket, succeeded = succeeded)
+                warmupCoord.finish(ticket, succeeded = succeeded, currentModelGeneration = finishModelGen)
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 Log.i("BellbirdMusic", "warmup_done elapsed_ms=$elapsedMs outcome=$outcome")
+            }
+        }
+        val submitted = synchronized(stateLock) {
+            if (destroyed.get() || prebufferExecutor.isShutdown) {
+                false
+            } else {
+                try {
+                    prebufferExecutor.execute(warmupTask)
+                    true
+                } catch (_: RejectedExecutionException) {
+                    false
+                }
             }
         }
         if (!submitted) {
@@ -1142,8 +1158,9 @@ internal class StereoMusicPlayer(
             durationMs = 0L
             pollExecutor.shutdownNow()
             genExecutor.shutdownNow()
-            prebufferExecutor.shutdownNow()
+            val drainedPrebuffer = prebufferExecutor.shutdownNow()
             playExecutor.shutdownNow()
+            warmupCoord.finishDrainedRunnables(drainedPrebuffer)
         }
         // Only detach here if prebufferExecutor has already exited; otherwise its finally owns
         // freeing the native handle after prebufferToken.cancel() unwinds read_pcm_into (no UAF).

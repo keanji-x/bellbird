@@ -164,6 +164,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> activate() async {
     if (_disposed || _active) return;
     _active = true;
+    _lastWarmupKey = null;
     final gen = ++_opGen;
     _eventSub ??= bridge.musicEvents().listen(_onMusicEvent, onError: (_) {});
     await Future.wait([loadFavorites(expectedGen: gen), _syncStateFromNative(gen)]);
@@ -434,12 +435,18 @@ class MusicRadioController extends ChangeNotifier {
     final requestJson = _tune.toRequestJson(seed: 0, warmupOnly: true);
     if (requestJson == _lastWarmupKey) return;
     _lastWarmupKey = requestJson;
-    unawaited(
-      bridge.musicWarmup(
+    unawaited(_runWarmup(requestJson, _tune.presetId));
+  }
+
+  Future<void> _runWarmup(String requestJson, String presetId) async {
+    try {
+      await bridge.musicWarmup(
         requestJson: requestJson,
-        presetId: _tune.presetId,
-      ),
-    );
+        presetId: presetId,
+      );
+    } catch (_) {
+      // Best-effort opportunistic warmup must never surface uncaught errors.
+    }
   }
 
   /// Saves the latest 30 seconds from the native rolling stereo buffer as a WAV clip.

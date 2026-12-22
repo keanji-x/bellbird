@@ -2,6 +2,7 @@ package io.bellbird.tts
 
 import io.bellbird.tts.engine.PlaybackAdmission
 import io.bellbird.tts.music.MusicWarmupCoordinator
+import io.bellbird.tts.music.WarmupRunnable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -276,5 +277,133 @@ class MusicWarmupCoordinatorTest {
         // Cancelled ticket must NOT repopulate warmedKey.
         assertNull(coord.currentWarmedKey())
         assertFalse(coord.hasActiveWarmup())
+    }
+
+    @Test
+    fun queuedWarmupOnOccupiedExecutorFinishesLatchOnDestroyDrain() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val executor = Executors.newSingleThreadExecutor()
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val cancelCalls = AtomicInteger(0)
+        val warmupBodyRan = AtomicBoolean(false)
+
+        try {
+            // Occupy the single-threaded prebufferExecutor with an in-flight task.
+            executor.execute {
+                blockerEntered.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            val t1 = coord.tryBegin(
+                requestJson = """{"caption":"lofi","warmup_only":true}""",
+                presetId = "lofi_piano",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = { cancelCalls.incrementAndGet() },
+            )!!
+            val t2 = coord.tryBegin(
+                requestJson = """{"caption":"jazz","warmup_only":true}""",
+                presetId = "rainy_jazz",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = { cancelCalls.incrementAndGet() },
+            )!!
+            executor.execute(WarmupRunnable(t1) { warmupBodyRan.set(true) })
+            executor.execute(WarmupRunnable(t2) { warmupBodyRan.set(true) })
+
+            // Simulate StereoMusicPlayer.destroy() draining unstarted queued Runnables.
+            coord.cancelActive()
+            coord.clearWarmed()
+            val drained = executor.shutdownNow()
+            coord.finishDrainedRunnables(drained)
+
+            assertFalse("unstarted queued warmup must not execute", warmupBodyRan.get())
+            assertEquals("superseded queued ticket latch must reach 0", 0L, t1.done.count)
+            assertEquals("active queued ticket latch must reach 0", 0L, t2.done.count)
+            assertTrue(t1.cancelled.get())
+            assertTrue(t2.cancelled.get())
+            assertFalse(coord.hasActiveWarmup())
+            assertNull(coord.currentWarmedKey())
+            assertEquals(2, cancelCalls.get())
+        } finally {
+            releaseBlocker.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun modelGenerationChangeInvalidatesDedupeAndExecutesFreshWarmup() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val req = """{"caption":"lofi","duration_secs":28.16,"warmup_only":true}"""
+
+        val t1 = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = {},
+        )
+        assertNotNull(t1)
+        coord.finish(t1!!, succeeded = true, currentModelGeneration = 1L)
+        assertEquals(req, coord.currentWarmedKey())
+        assertEquals(1L, coord.currentWarmedModelGen())
+
+        // Same preset + same model generation -> dedupe skips.
+        assertNull(
+            coord.tryBegin(
+                requestJson = req,
+                presetId = "lofi_piano",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = {},
+            ),
+        )
+
+        // Same preset + bumped model generation (hot-reload) -> runs fresh warmup!
+        val t2 = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 2L,
+            canStart = { true },
+            cancelFn = {},
+        )
+        assertNotNull("hot-reload modelGeneration bump must bypass stale warmedKey", t2)
+        assertNull("stale warmedKey must be cleared on generation mismatch", coord.currentWarmedKey())
+
+        // Finishing with a mismatched generation (raced with another reload) must NOT cache.
+        coord.finish(t2!!, succeeded = true, currentModelGeneration = 3L)
+        assertNull(coord.currentWarmedKey())
+        assertEquals(0L, coord.currentWarmedModelGen())
+
+        // Warmup finishing on matching gen 3 caches cleanly under gen 3.
+        val t3 = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 3L,
+            canStart = { true },
+            cancelFn = {},
+        )
+        assertNotNull(t3)
+        coord.finish(t3!!, succeeded = true, currentModelGeneration = 3L)
+        assertEquals(req, coord.currentWarmedKey())
+        assertEquals(3L, coord.currentWarmedModelGen())
+        // Zero/uninitialized generation must never dedupe against a warmed key.
+        assertNotNull(
+            coord.tryBegin(
+                requestJson = req,
+                presetId = "lofi_piano",
+                modelGeneration = 0L,
+                canStart = { true },
+                cancelFn = {},
+            ),
+        )
     }
 }
