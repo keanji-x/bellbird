@@ -31,6 +31,7 @@ import io.bellbird.tts.speech.RmsPauseScanner
 import io.bellbird.tts.speech.SafeCancelToken
 import io.bellbird.tts.speech.SlicePcmWriter
 import io.bellbird.tts.speech.ValidatedBatchRequest
+import io.bellbird.tts.speech.SupportedLanguagesCache
 import io.bellbird.tts.speech.VoicePreferences
 import io.bellbird.tts.speech.WarmedVoiceTracker
 import io.bellbird.tts.speech.resolveEffectiveSpeechRate
@@ -278,6 +279,16 @@ class BellbirdEngineService : Service() {
                 warmedArr.put(voiceId)
             }
 
+            val supportedLanguagesArr = JSONArray()
+            val supportedLanguages = if (ready) {
+                snap!!.supportedLanguages
+            } else {
+                SupportedLanguagesCache.get(applicationContext)
+            }
+            for (code in supportedLanguages) {
+                supportedLanguagesArr.put(code)
+            }
+
             return JSONObject()
                 .put("ok", ready)
                 .put("apiVersion", API_VERSION)
@@ -305,6 +316,7 @@ class BellbirdEngineService : Service() {
                         .put("maxPackedInts", PackedAlignmentEncoder.MAX_PACKED_INTS),
                 )
                 .put("warmedVoices", warmedArr)
+                .put("supportedLanguages", supportedLanguagesArr)
                 .put("stylePresets", presetsArr)
                 .put("voices", voicesArr)
                 .put("defaultVoiceId", voices.resolveVoiceId(VoicePreferences.getDefaultVoiceId(applicationContext)))

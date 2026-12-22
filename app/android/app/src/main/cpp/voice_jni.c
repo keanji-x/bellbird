@@ -896,6 +896,18 @@ Java_io_bellbird_tts_EngineBridge_nativeListVoicesJson(
     return result;
 }
 
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeListSupportedLanguagesJson(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)clazz;
+    char* json = bellbird_list_supported_languages_json();
+    jstring result = utf8_json_array_to_jstring(env, json);
+    voice_free_string(json);
+    return result;
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeCancelTokenNew(
     JNIEnv* env,

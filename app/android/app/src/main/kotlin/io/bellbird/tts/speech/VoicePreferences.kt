@@ -25,6 +25,7 @@ object VoicePreferences {
     private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
+    private const val KEY_LAST_SUPPORTED_LANGUAGES_CSV = "last_supported_languages_csv"
     private const val KEY_PREFERRED_LOCAL_MODEL = "preferred_local_model"
     private const val KEY_MODEL_BENCHMARKS_JSON = "model_benchmarks_json"
     private const val KEY_APP_LANGUAGE = "app_language"
@@ -219,6 +220,36 @@ object VoicePreferences {
         }
         editor.apply()
     }
+
+    internal fun getLastSupportedLanguages(sharedPrefs: android.content.SharedPreferences): List<String>? =
+        sharedPrefs.getString(KEY_LAST_SUPPORTED_LANGUAGES_CSV, null)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let(LanguageRegistryGen::normalizeSupportedLanguages)
+
+    fun getLastSupportedLanguages(context: Context): List<String>? =
+        getLastSupportedLanguages(prefs(context))
+
+    internal fun setLastSupportedLanguages(
+        sharedPrefs: android.content.SharedPreferences,
+        languages: Iterable<String>?,
+    ) {
+        val editor = sharedPrefs.edit()
+        val normalized = languages
+            ?.let(LanguageRegistryGen::normalizeSupportedLanguages)
+            ?.takeIf { it.isNotEmpty() }
+        if (normalized == null) {
+            editor.remove(KEY_LAST_SUPPORTED_LANGUAGES_CSV)
+        } else {
+            editor.putString(KEY_LAST_SUPPORTED_LANGUAGES_CSV, normalized.joinToString(","))
+        }
+        editor.apply()
+    }
+
+    fun setLastSupportedLanguages(context: Context, languages: Iterable<String>?) =
+        setLastSupportedLanguages(prefs(context), languages)
 
     /**
      * Truncate a string by Unicode code points (never splitting a UTF-16 surrogate pair).

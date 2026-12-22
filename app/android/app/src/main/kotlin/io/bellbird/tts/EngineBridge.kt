@@ -35,6 +35,8 @@ import io.bellbird.tts.roles.hasPersistedVoiceAnchor
 import io.bellbird.tts.roles.isSafeCustomVoiceId
 import io.bellbird.tts.roles.seedBundledBuiltinAnchors
 import io.bellbird.tts.speech.EngineInitGate
+import io.bellbird.tts.speech.LanguageRegistryGen
+import io.bellbird.tts.speech.SupportedLanguagesCache
 import io.bellbird.tts.speech.VoiceCatalog
 import io.bellbird.tts.speech.VoicePreferences
 import java.io.File
@@ -65,6 +67,7 @@ internal data class EngineSnapshot(
     val voices: List<VoiceEntry> = emptyList(),
     val voiceRevision: Long = 0L,
     val modality: Int = EngineBridge.MODALITY_UNKNOWN,
+    val supportedLanguages: List<String> = LanguageRegistryGen.DEFAULT_SUPPORTED_LANGUAGES,
 ) {
     val chunkBytes: Int get() = outputHz / 5 * 2 // 200 ms mono PCM16
     val isMusic: Boolean get() = modality == EngineBridge.MODALITY_MUSIC
@@ -326,6 +329,9 @@ object EngineBridge {
 
     @JvmStatic
     external fun nativeListVoicesJson(): String
+
+    @JvmStatic
+    external fun nativeListSupportedLanguagesJson(): String
 
     @JvmStatic
     external fun nativeListStylePresetsJson(): String
@@ -623,6 +629,9 @@ object EngineBridge {
      */
     fun reloadModel(context: Context): Boolean {
         val appCtx = context.applicationContext
+        if (!initGate.initialized) {
+            SupportedLanguagesCache.invalidate(appCtx)
+        }
         return initGate.reload(
             resetLocked = { clearState ->
                 streamResetLock.write {
@@ -631,14 +640,15 @@ object EngineBridge {
                         Log.w(TAG, "Unable to reset active native engine for hot-reload (status=$status)")
                         false
                     } else {
-                        // Clear snapshot, presets, initialized flag, and voice catalog atomically
-                        // BEFORE releasing streamResetLock.writeLock().
+                        // Clear snapshot, presets, language cache, initialized flag, and voice catalog
+                        // atomically BEFORE releasing streamResetLock.writeLock().
                         synchronized(snapshotLock) {
                             activeSnapshot = null
                         }
                         synchronized(presetCacheLock) {
                             cachedBuiltinStylePresets = null
                         }
+                        SupportedLanguagesCache.invalidate(appCtx)
                         clearState()
                         true
                     }
@@ -990,6 +1000,8 @@ object EngineBridge {
                 val loadedBatch4 = nativeSupportsBatch4()
                 val loadedStyleControl = nativeSupportsStyleControl()
                 val loadedVoiceCloning = nativeSupportsVoiceCloning()
+                val loadedSupportedLanguages = parseSupportedLanguagesJson(nativeListSupportedLanguagesJson())
+                    ?: LanguageRegistryGen.DEFAULT_SUPPORTED_LANGUAGES
                 val loadedVoices = cachedVoices.refresh()
                 val loadedVoiceRev = voiceRevisionSeq.incrementAndGet()
                 synchronized(presetCacheLock) {
@@ -1009,6 +1021,7 @@ object EngineBridge {
                         voices = loadedVoices,
                         voiceRevision = loadedVoiceRev,
                         modality = loadedModality,
+                        supportedLanguages = loadedSupportedLanguages,
                     )
                     lastInitError = null
                 }
@@ -1016,6 +1029,7 @@ object EngineBridge {
                 if (source.sourceKey.isNotEmpty()) {
                     VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
                 }
+                SupportedLanguagesCache.publish(loadedSupportedLanguages, appCtx)
                 Diagnostics.engine = Diagnostics.engine.progress(InitState.READY)
                 Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
             },
@@ -1315,6 +1329,22 @@ object EngineBridge {
     fun listVoicesJson(context: Context): String {
         if (!ensureInitialized(context)) return "[]"
         return nativeListVoicesJson()
+    }
+
+    private fun parseSupportedLanguagesJson(raw: String?): List<String>? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val arr = JSONArray(raw)
+            val codes = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val code = arr.optString(i).trim()
+                if (code.isNotEmpty()) codes.add(code)
+            }
+            if (codes.isEmpty()) null else LanguageRegistryGen.normalizeSupportedLanguages(codes)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse supported languages JSON: ${e.message}")
+            null
+        }
     }
 
     private fun parseVoicesJson(raw: String): List<VoiceEntry>? {
