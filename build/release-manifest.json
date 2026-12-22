@@ -1,27 +1,6 @@
 {
-  "downloads": "preview",
-  "archive": {
-    "core_qcom": {
-      "tag": "v0.2.2",
-      "file": "bellbird-v0.2.2-qcom-arm64.apk",
-      "bytes": 44436632,
-      "sha256": "a0340ecf978b4ed89f76c1d106e9755087b9bbdbe14f81beaccf5c2856eaea62"
-    },
-    "detect": {
-      "tag": "detect-v0.2.0",
-      "file": "Bellbird-Detect.apk",
-      "bytes": 2681611,
-      "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d"
-    }
-  },
-  "preview": {
-    "core_qcom": {
-      "tag": "v0.3.0-rc.2",
-      "file": "bellbird-v0.3.0-rc.2-qcom-arm64.apk",
-      "bytes": 44535660,
-      "sha256": "78dac5f1fe02748ca7d829392e9dcf198f660cf8db6f6ebb663b3f74b5d4e9a1"
-    }
-  },
+  "downloads": "stable",
+  "preview": {},
   "devices": [
     {
       "soc": "sm8750",
@@ -34,9 +13,10 @@
     {
       "soc": "sm8650",
       "device": {
-        "zh": "联想 TB710FU",
-        "en": "Lenovo TB710FU",
-        "issue": 17
+        "zh": "小米 14 Pro / 联想 TB710FU",
+        "en": "Xiaomi 14 Pro / Lenovo TB710FU",
+        "verified": true,
+        "issue": 68
       }
     },
     {
@@ -64,13 +44,27 @@
     }
   ],
   "notes": {
-    "v0.2.2": "历史版本（新增 5 秒设备自检、诊断报告和西班牙语界面）。该版本早于 v0.4.0，已停止推荐。\n\nHistorical release (5-second self-check, diagnostics and Spanish UI). Predates v0.4.0 and is retired.",
     "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
-    "v0.3.0-rc.2": "历史测试版（启动先显示界面再加载模型、修复音色列表与原生采样率播放）。该版本早于 v0.4.0（不含应用内 .bbpack 下载），已停止推荐。\n\nHistorical preview release (non-blocking startup UI, voice list and native sample-rate fixes). Predates v0.4.0 in-app .bbpack downloads and is retired."
+    "v0.4.0": "Bellbird v0.4.0 正式版：内置 QAIRT 2.53.0（骁龙 5 代旗舰 v73/v75/v79/v81/v85）+ LiteRT v2.5.0（天玑/Tensor 实验 NPU）、< 2W 20 图全 NPU Ming 3.0 TTS 0.5B、不服跑个分、单 Core APK + 应用内直下签名 .bbpack。\n\nBellbird v0.4.0 stable: bundled QAIRT 2.53.0 (5 Snapdragon flagship generations v73/v75/v79/v81/v85) + LiteRT v2.5.0 (experimental Dimensity/Tensor NPU), < 2W 20-graph Full-NPU Ming 3.0 TTS 0.5B, in-app NPU benchmark, and single Core APK with signed .bbpack downloads."
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
   "scope": {
-    "zh": "支持具备原生 W4A16 的高通骁龙旗舰芯片（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包；天玑等非高通芯片规划走 Vulkan GPU。",
-    "en": "Supports Qualcomm Snapdragon flagships with native W4A16 (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2 and newer). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned separately via Vulkan GPU."
+    "zh": "支持高通骁龙 5 代旗舰（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上，QAIRT 2.53.0），并通过内置 LiteRT v2.5.0 实验性支持联发科天玑 / Google Tensor NPU；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。",
+    "en": "Supports 5 generations of Qualcomm Snapdragon flagships (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2+, QAIRT 2.53.0) plus experimental MediaTek Dimensity & Google Tensor NPU via bundled LiteRT v2.5.0; v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported."
+  },
+  "stable": {
+    "core_qcom": {
+      "tag": "v0.4.0",
+      "file": "bellbird-v0.4.0-qcom-arm64.apk",
+      "version_code": 40099,
+      "bytes": 61424681,
+      "sha256": "9e9da0244b4724ff6400086992da38b484376bc7f9689ffaa4fa9e68e58a34f0"
+    },
+    "detect": {
+      "tag": "detect-v0.2.0",
+      "file": "Bellbird-Detect.apk",
+      "bytes": 2681611,
+      "sha256": "b1ed65286519ec4970940618a0d6dcefb7aec99fbeaa14dae3d51eec1072429d"
+    }
   }
 }
