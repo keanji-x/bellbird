@@ -112,14 +112,33 @@ impl SampleParams {
 }
 
 /// Official ACE Music sampling with repetition penalty, top-k, top-p, and temperature.
+///
+/// Filters `NaN` and `+Inf` logits (treating them as `-Inf`) so corrupted logits can never
+/// win via `f32::total_cmp`, while preserving intentional `-Inf` EOS masking.
 pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, seed: &mut u64) -> usize {
     if scores.is_empty() { return 0; }
+    for v in &mut scores {
+        if v.is_nan() || *v == f32::INFINITY {
+            *v = f32::NEG_INFINITY;
+        }
+    }
     let pen = params.rep_penalty.max(1e-6);
     for &i in history.iter().rev().take(params.rep_window) {
-        if let Some(v) = scores.get_mut(i) { *v = if *v < 0.0 { *v * pen } else { *v / pen }; }
+        if let Some(v) = scores.get_mut(i) {
+            if v.is_finite() {
+                *v = if *v < 0.0 { *v * pen } else { *v / pen };
+            }
+        }
     }
     if params.temperature <= 0.0 {
-        return scores.iter().enumerate().max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i))).map(|(i, _)| i).unwrap_or(0);
+        let Some((best, val)) = scores
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)))
+        else {
+            return 0;
+        };
+        return if val.is_finite() { best } else { 0 };
     }
     let k = params.top_k.clamp(1, scores.len());
     let mut order: Vec<usize> = (0..scores.len()).collect();
@@ -128,8 +147,15 @@ pub fn choose(mut scores: Vec<f32>, history: &[usize], params: &SampleParams, se
         order.truncate(k);
     }
     order.sort_unstable_by(|&i, &j| scores[j].total_cmp(&scores[i]).then(i.cmp(&j)));
-    let (max, mut total, mut sum) = (scores[order[0]], 0.0f32, 0.0f32);
+    let max = scores[order[0]];
+    if !max.is_finite() {
+        return 0;
+    }
+    let (mut total, mut sum) = (0.0f32, 0.0f32);
     for &i in &order { scores[i] = ((scores[i] - max) / params.temperature).exp(); total += scores[i]; }
+    if !total.is_finite() || total <= 0.0 {
+        return order[0];
+    }
     for &i in &order { sum += scores[i]; if sum >= total * params.top_p { break; } }
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     let mut draw = ((*seed >> 40) as f32 / 16_777_216.0) * sum;
@@ -483,6 +509,26 @@ mod tests {
         let mut values = vec![-100.0f32; LM_VOCAB];
         values[50] = 100.0;
         assert_eq!(choose(values, &[], &SampleParams::default(), &mut 43), 50);
+
+        // Non-finite NaN / +Inf logits must never beat finite logits in greedy or stochastic mode.
+        let mut poisoned = vec![-10.0f32; 8];
+        poisoned[1] = f32::NAN;
+        poisoned[2] = f32::INFINITY;
+        poisoned[5] = 1.0;
+        assert_eq!(
+            choose(poisoned.clone(), &[], &SampleParams { temperature: 0.0, ..Default::default() }, &mut 7),
+            5
+        );
+        for s in 0..16u64 {
+            assert_eq!(
+                choose(poisoned.clone(), &[], &SampleParams { temperature: 1.0, top_k: 4, top_p: 1.0, rep_penalty: 1.0, rep_window: 0 }, &mut s.clone()),
+                5
+            );
+        }
+        assert_eq!(
+            choose(vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &[], &SampleParams::default(), &mut 1),
+            0
+        );
 
         let (mut state, mut update, decay) = (vec![0.0; LM_WIDTH], vec![0.0; LM_WIDTH], vec![1.0; LM_WIDTH]);
         (state[0], state[1], update[0]) = (3.0, 4.0, 2.0);

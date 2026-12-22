@@ -1,5 +1,13 @@
 //! End-to-end staged ACE Music Flash pipeline (TextEnc -> LM -> Multi-Window DiT -> Streaming iSTFT).
 
+pub mod audio;
+pub mod factory;
+pub mod flow;
+pub mod music;
+pub mod vk_decoder;
+
+pub use factory::{AceLoadedModel, AceModelFactory, AceMusicRunner};
+
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -16,8 +24,8 @@ use crate::{
     config::{AceConfig, DIT_HIDDEN_DIM, LM_WIDTH},
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
-    flow::{self, FlowShards}, frontend::{prepare_song, SongPrompt}, invalid,
-    music::{self, SampleParams}, perf_hint_from_env, vk_decoder::VkAceDecoder, wall_ms, ExpectedRecurrent, Flash,
+    flow::FlowShards, frontend::{prepare_song, SongPrompt}, invalid,
+    music::SampleParams, perf_hint_from_env, vk_decoder::VkAceDecoder, wall_ms, ExpectedRecurrent, Flash,
 };
 
 const TEXT_COND_CACHE_CAP: usize = 4;
