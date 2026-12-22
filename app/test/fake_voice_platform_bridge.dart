@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:bellbird/models/diagnostic_snapshot.dart';
-import 'package:bellbird/models/model_benchmark.dart';
-import 'package:bellbird/models/model_guide_info.dart';
-import 'package:bellbird/models/music_radio_models.dart';
-import 'package:bellbird/models/prosody_models.dart';
-import 'package:bellbird/models/reading_setup.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
+import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/core/platform/prosody_models.dart';
+import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
 
 class FakeVoicePlatformBridge implements VoicePlatformBridge {
   /// Generic multi-speaker test catalog decoupled from any production model.

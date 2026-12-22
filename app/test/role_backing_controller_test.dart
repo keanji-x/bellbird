@@ -1,10 +1,10 @@
-import 'package:bellbird/controllers/home_playback_controller.dart';
-import 'package:bellbird/controllers/role_editor_controller.dart';
-import 'package:bellbird/l10n/app_strings.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/services/bellbird_channels.dart';
-import 'package:bellbird/services/role_api.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
+import 'package:bellbird/features/tts_reading/home_playback_controller.dart';
+import 'package:bellbird/features/voice_studio/role_editor_controller.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/core/platform/bellbird_channels.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';

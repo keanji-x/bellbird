@@ -1,14 +1,14 @@
 import 'dart:async';
 
-import 'package:bellbird/l10n/app_strings.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
-import 'package:bellbird/models/model_benchmark.dart';
-import 'package:bellbird/models/model_guide_info.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/benchmark_page.dart';
-import 'package:bellbird/screens/model_selection_page.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
+import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/diagnostics/benchmark_page.dart';
+import 'package:bellbird/features/models/model_selection_page.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';

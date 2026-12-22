@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:bellbird/models/passage_timeline.dart';
-import 'package:bellbird/models/voice_models.dart';
+import 'package:bellbird/features/tts_reading/passage_timeline.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
 
 void main() {
   test('Autumn opening flows across two lines without shifting seeks', () {

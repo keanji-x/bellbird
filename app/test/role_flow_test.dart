@@ -3,9 +3,9 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
-import 'package:bellbird/services/role_api.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
 
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';

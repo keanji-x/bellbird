@@ -1,13 +1,13 @@
 import 'dart:async';
 
-import 'package:bellbird/controllers/benchmark_controller.dart';
-import 'package:bellbird/controllers/model_selection_controller.dart';
-import 'package:bellbird/models/model_benchmark.dart';
-import 'package:bellbird/models/model_catalog.dart';
-import 'package:bellbird/models/model_guide_info.dart';
-import 'package:bellbird/models/model_identity.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/features/diagnostics/benchmark_controller.dart';
+import 'package:bellbird/features/models/model_selection_controller.dart';
+import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/features/models/model_catalog.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/features/models/model_identity.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fake_voice_platform_bridge.dart';

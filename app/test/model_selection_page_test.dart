@@ -1,17 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:bellbird/l10n/app_strings.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
-import 'package:bellbird/models/model_benchmark.dart';
-import 'package:bellbird/models/model_catalog.dart';
-import 'package:bellbird/models/model_guide_info.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/model_selection_page.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
-import 'package:bellbird/widgets/player_controls.dart';
-import 'package:bellbird/widgets/voice_header.dart';
+import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/features/models/model_catalog.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/models/model_selection_page.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/tts_reading/player_controls.dart';
+import 'package:bellbird/shell/voice_header.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';

@@ -7,16 +7,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:bellbird/l10n/app_strings.dart';
-import 'package:bellbird/models/diagnostic_snapshot.dart';
-import 'package:bellbird/models/model_benchmark.dart';
-import 'package:bellbird/models/model_guide_info.dart';
-import 'package:bellbird/models/reading_setup.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
-import 'package:bellbird/screens/model_selection_page.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
+import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/features/models/model_selection_page.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
 
 import 'fake_voice_platform_bridge.dart';
 import 'fake_roles.dart';

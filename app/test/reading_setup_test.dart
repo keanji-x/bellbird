@@ -1,10 +1,10 @@
 import 'package:flutter/services.dart';
-import 'package:bellbird/services/tts_platform_channel.dart';
+import 'package:bellbird/core/platform/tts_platform_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:bellbird/models/reading_setup.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
+import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
 

@@ -28,10 +28,10 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 维护试听页
 
-- [BraunVoiceHome](lib/screens/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/widgets/voice_header.dart) 与 [PlayerControls](lib/widgets/player_controls.dart) 通过回调传递操作。切换音色沿用原有 Android 存储键，不改变系统朗读引擎。
-- [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/speech/PreviewPlayer.kt) 的截取逻辑。
-- [音色列表](lib/widgets/voice_list_sheet.dart)、[文本编辑](lib/widgets/excerpt_editor_sheet.dart) 和 [朗读设置](lib/widgets/reading_settings_sheet.dart) 共用 [SheetContainer](lib/widgets/sheet_container.dart)。[音色切换测试](test/voice_selection_test.dart) 覆盖首次加载、保存回调顺序和小屏大字号。
-- [ReadingWindow](lib/widgets/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
+- [BraunVoiceHome](lib/shell/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/shell/voice_header.dart) 与 [PlayerControls](lib/features/tts_reading/player_controls.dart) 通过回调传递操作。切换音色沿用原有 Android 存储键，不改变系统朗读引擎。
+- [PassageTimeline](lib/features/tts_reading/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/speech/PreviewPlayer.kt) 的截取逻辑。
+- [音色列表](lib/features/tts_reading/voice_list_sheet.dart)、[文本编辑](lib/features/tts_reading/excerpt_editor_sheet.dart) 和 [朗读设置](lib/shell/reading_settings_sheet.dart) 共用 [SheetContainer](lib/core/design/sheet_container.dart)。[音色切换测试](test/voice_selection_test.dart) 覆盖首次加载、保存回调顺序和小屏大字号。
+- [ReadingWindow](lib/features/tts_reading/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 
 在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 会将播放器截图写入 `build/review/`，系统朗读流程的 9 张截图位于 `build/review/setup/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
 
@@ -47,15 +47,15 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 系统朗读启用
 
-[ReadingSetupState](lib/models/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。
+[ReadingSetupState](lib/features/tts_reading/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。
 
 [流程测试](test/reading_setup_test.dart) 模拟系统设置直达、手动搜索、跳转失败、读取异常及外部切换。设备验证时还要确认 ROM 的页面名称、后台设置入口和第三方应用的实际发声。
 
 ## 声音笔记与角色
 
-支持原生风格控制的 VoxCPM2 使用[角色列表](lib/widgets/voice_list_sheet.dart)。点整行切换、保存并朗读，右上角「新建」进入[声音笔记](lib/screens/role_editor.dart)。当前模型不支持风格时沿用音色列表。只有具备音频编码能力的模型才显示导入入口。
+支持原生风格控制的 VoxCPM2 使用[角色列表](lib/features/tts_reading/voice_list_sheet.dart)。点整行切换、保存并朗读，右上角「新建」进入[声音笔记](lib/features/voice_studio/role_editor.dart)。当前模型不支持风格时沿用音色列表。只有具备音频编码能力的模型才显示导入入口。
 
-- [RoleApi](lib/services/role_api.dart) 将预设 ID 与用于合成的声音 ID 分开。角色可包含文字、参考声音或两者。编辑页用独立的负请求编号试听，点击句子可换词，点击整条波形控制播放。草稿不会切换当前角色。保存新角色后自动使用，未命名时生成名称。修改其他角色时维持原选择。
+- [RoleApi](lib/features/voice_studio/role_api.dart) 将预设 ID 与用于合成的声音 ID 分开。角色可包含文字、参考声音或两者。编辑页用独立的负请求编号试听，点击句子可换词，点击整条波形控制播放。草稿不会切换当前角色。保存新角色后自动使用，未命名时生成名称。修改其他角色时维持原选择。
 - [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/roles/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
 - 确认截取后，原生层先创建可试听的本地声音。编辑器关闭和启动时回收不再被引用的编辑器声音。复制角色共用同一声音。保存后只保留声音特征和风格，不复制完整源文件；要重新截取已保存角色，请重新选择素材。
 - [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/speech/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。

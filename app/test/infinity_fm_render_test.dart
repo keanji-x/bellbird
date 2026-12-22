@@ -1,13 +1,13 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:bellbird/l10n/app_strings.dart';
-import 'package:bellbird/models/music_radio_models.dart';
-import 'package:bellbird/models/voice_models.dart';
-import 'package:bellbird/screens/braun_voice_home.dart';
-import 'package:bellbird/theme/morandi_palettes.dart';
-import 'package:bellbird/widgets/radio_library_sheet.dart';
-import 'package:bellbird/widgets/radio_tune_sheet.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/infinity_fm/radio_library_sheet.dart';
+import 'package:bellbird/features/infinity_fm/radio_tune_sheet.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';

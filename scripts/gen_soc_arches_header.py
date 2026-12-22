@@ -4,7 +4,7 @@
 Outputs:
     - `crates/voice-hal/include/voice_soc_arches.h`
     - `app/android/app/src/main/kotlin/io/bellbird/tts/packaging/SocGuideSpecsGen.kt`
-    - `app/lib/models/soc_arches_gen.dart`
+    - `app/lib/features/models/soc_arches_gen.dart`
 
 Usage:
     python3 scripts/gen_soc_arches_header.py --write
@@ -39,7 +39,7 @@ KOTLIN_GEN_PATH = (
     / "packaging"
     / "SocGuideSpecsGen.kt"
 )
-DART_GEN_PATH = REPO_ROOT / "app" / "lib" / "models" / "soc_arches_gen.dart"
+DART_GEN_PATH = REPO_ROOT / "app" / "lib" / "features" / "models" / "soc_arches_gen.dart"
 
 
 def _kt_string(value: str) -> str:
