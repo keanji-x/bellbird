@@ -34,6 +34,11 @@ internal object LocalModelImporter {
     private const val QTTS_MIN_TENSOR_INDEX_ENTRY_BYTES = 60L
     private const val BUFFER_BYTES = 64 * 1024
     private const val IMPORT_TMP_SUFFIX = ".import.tmp"
+    private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY =
+        "com.android.externalstorage.documents"
+    private const val DOWNLOADS_DOCUMENTS_AUTHORITY =
+        "com.android.providers.downloads.documents"
+    private val MEDIASTORE_TRASHED_OR_PENDING_PREFIX = Regex("^\\.(?:trashed|pending)-\\d+-")
     private val QTTS_MAGIC_BYTES = "QTTS0001".toByteArray(Charsets.US_ASCII)
     private val importInProgress = AtomicBoolean(false)
 
@@ -585,24 +590,24 @@ internal object LocalModelImporter {
         if (importedCount != null) put("importedCount", importedCount.coerceAtLeast(0))
     }
 
-    internal fun isHiddenOrTrashedSafDocument(docId: String, displayName: String?): Boolean {
+    internal fun isHiddenOrTrashedSafDocument(
+        docId: String,
+        displayName: String?,
+        authority: String? = null,
+    ): Boolean {
         if (displayName != null && displayName.trimStart().startsWith('.')) {
             return true
         }
-        val trimmed = docId.trimEnd('/', '\\')
-        val lastSlash = maxOf(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
-        val lastColon = trimmed.lastIndexOf(':')
-        val leaf = if (lastSlash >= 0 && lastSlash > lastColon) {
-            trimmed.substring(lastSlash + 1)
-        } else if (lastColon >= 0) {
-            trimmed.substring(lastColon + 1)
-        } else {
-            trimmed
-        }
-        if (leaf.startsWith('.')) return true
-        val relative = trimmed.substringAfter(':', trimmed)
+        val relative = docId.substringAfter(':', docId).trimEnd('/')
         if (relative.isEmpty()) return false
-        return relative.split('/', '\\').any { it.startsWith('.') }
+        val isPathBasedProvider =
+            authority == EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY ||
+                (authority == DOWNLOADS_DOCUMENTS_AUTHORITY && docId.startsWith("raw:"))
+        if (isPathBasedProvider) {
+            return relative.split('/').any { it.isNotEmpty() && it.startsWith('.') }
+        }
+        val leaf = relative.substringAfterLast('/', relative)
+        return MEDIASTORE_TRASHED_OR_PENDING_PREFIX.containsMatchIn(leaf)
     }
 
     internal data class DocumentMeta(
@@ -928,6 +933,7 @@ internal object LocalModelImporter {
                 val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val treeAuthority = treeUri.authority
                 while (c.moveToNext()) {
                     if (isCancelled()) {
                         return mapOf(
@@ -944,7 +950,7 @@ internal object LocalModelImporter {
                     if (!isQtts && !isBbpack) continue
                     val docId = if (idIdx >= 0) c.getString(idIdx) else null
                     if (docId.isNullOrEmpty()) continue
-                    if (isHiddenOrTrashedSafDocument(docId, displayName)) continue
+                    if (isHiddenOrTrashedSafDocument(docId, displayName, treeAuthority)) continue
                     val sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
                     entries.add(ImportEntry(docId, displayName, isBbpack, sizeBytes))
                 }
