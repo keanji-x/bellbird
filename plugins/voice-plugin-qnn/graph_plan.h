@@ -312,15 +312,19 @@ inline bool convert_f32_to_f16_checked(const float* src, uint16_t* dst, size_t n
     size_t i = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     const float32x4_t limit = vdupq_n_f32(65520.0f);
+    const uint16x4_t f16_exp_mask = vdup_n_u16(0x7C00u);
     uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint16x4_t bad_h = vdup_n_u16(0u);
     for (; i + 4u <= n; i += 4u) {
         const float32x4_t v = vld1q_f32(src + i);
         ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v), limit));
         float16x4_t h;
         __asm__("fcvtn %0.4h, %1.4s" : "=w"(h) : "w"(v));
-        vst1_u16(dst + i, vreinterpret_u16_f16(h));
+        const uint16x4_t hu = vreinterpret_u16_f16(h);
+        bad_h = vorr_u16(bad_h, vceq_u16(vand_u16(hu, f16_exp_mask), f16_exp_mask));
+        vst1_u16(dst + i, hu);
     }
-    if (vminvq_u32(ok) != 0xFFFFFFFFu) return false;
+    if (vminvq_u32(ok) != 0xFFFFFFFFu || vmaxv_u16(bad_h) != 0u) return false;
 #endif
     for (; i < n; ++i) {
         const uint16_t h = f32_to_f16_bits(src[i]);
