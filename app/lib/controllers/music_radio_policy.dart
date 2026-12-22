@@ -5,6 +5,8 @@
 /// exercised directly in pure unit tests.
 library;
 
+import '../models/music_radio_models.dart';
+
 /// Returns `false` for stale `EventChannel` snapshots belonging to an old
 /// segment/favorite or empty-ID `idle` initialization snapshots when a session
 /// target is already bound.
@@ -57,6 +59,23 @@ double prebufferTriggerRatioForThermal(String thermalLevel) =>
 /// permitted under the given device [thermalLevel].
 bool allowsAutoPrebufferForThermal(String thermalLevel) =>
     thermalLevel != 'critical';
+
+/// Whether a segment whose NPU stages have already released ([npuReleased]) may
+/// launch background prebuffering immediately to overlap next-segment NPU work
+/// with current-segment GPU decoding.
+///
+/// Only permitted under `'normal'` thermal level while `generating` or
+/// `playing`; under `'moderate'`, `'severe'`, or `'critical'`, returns `false`
+/// so playback falls back to the 50% / 70% / disabled thermal backoff policy.
+bool shouldTriggerEarlyPrebuffer({
+  required bool npuReleased,
+  required String thermalLevel,
+  required MusicPlaybackState state,
+}) =>
+    npuReleased &&
+    thermalLevel == 'normal' &&
+    (state == MusicPlaybackState.generating ||
+        state == MusicPlaybackState.playing);
 
 /// Stateful gate suppressing duplicate lockscreen / Bluetooth remote actions
 /// using monotonic sequence numbers when present, falling back to a 400 ms

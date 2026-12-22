@@ -2,6 +2,7 @@ package io.bellbird.tts
 
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.ceil
@@ -633,6 +634,281 @@ internal fun abortPlaybackFailureState(
     streamingSeg?.cancel()
     prebufferToken.cancel()
     return errorGen
+}
+
+/**
+ * Tracks whether this player's background prebuffer currently holds the NPU
+ * permit so a foreground `startSegment()` can wait for its own cancelled
+ * prebuffer to finish unwinding native open/init without tripping the
+ * external-caller 1,500 ms `NPU_BUSY` timeout.
+ */
+internal class PrebufferNpuHandoff(
+    private val maxWaitMs: Long = DEFAULT_MAX_WAIT_MS,
+) {
+    private val lock = Object()
+    @Volatile private var holding = false
+
+    val isHolding: Boolean
+        get() = holding
+
+    fun markAcquired() = synchronized(lock) {
+        holding = true
+    }
+
+    fun markReleased() = synchronized(lock) {
+        holding = false
+        lock.notifyAll()
+    }
+
+    fun wakeAll() = synchronized(lock) {
+        lock.notifyAll()
+    }
+
+    /**
+     * Waits until the cancelled background prebuffer releases the NPU permit,
+     * [isStale] becomes `true`, or [maxWaitMs] elapses. Returns `true` if the
+     * permit was released before timeout/stale.
+     */
+    fun awaitRelease(isStale: () -> Boolean): Boolean {
+        if (!holding) return true
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs)
+        synchronized(lock) {
+            while (holding && !isStale()) {
+                val leftNs = deadline - System.nanoTime()
+                if (leftNs <= 0L) return false
+                val waitMs = minOf(TimeUnit.NANOSECONDS.toMillis(leftNs).coerceAtLeast(1L), 25L)
+                try {
+                    lock.wait(waitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return !holding
+                }
+            }
+            return !holding
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_WAIT_MS = 20_000L
+    }
+}
+
+/**
+ * Atomically verifies playback generation and streaming segment identity under [lock]
+ * before retiring the foreground producer, preventing a stale playLoop handoff from
+ * cancelling a newer `startSegment(C)`.
+ */
+internal fun retireForegroundProducerIfCurrent(
+    lock: Any,
+    genGuard: MusicGenerationGuard,
+    producerGen: java.util.concurrent.atomic.AtomicLong,
+    expectedPlayGen: Long,
+    expectedSeg: StreamingMusicSegment,
+    currentSeg: () -> StreamingMusicSegment?,
+    clearCurrentSeg: () -> Unit,
+    activeToken: NativeCancelTokenSlot,
+    cancelSeg: Boolean = true,
+): Boolean = synchronized(lock) {
+    if (!genGuard.isPlaybackCurrent(expectedPlayGen) || currentSeg() !== expectedSeg) {
+        return@synchronized false
+    }
+    producerGen.incrementAndGet()
+    activeToken.cancel()
+    clearCurrentSeg()
+    if (cancelSeg) {
+        expectedSeg.cancel()
+    }
+    true
+}
+
+/**
+ * Evaluates whether a background prebuffer should be rejected after cooldown due to
+ * thermal escalation relative to the current foreground playback state and position.
+ */
+internal fun prebufferThermalRejectionReason(
+    allowPrebuffer: Boolean,
+    levelName: String,
+    playerState: String,
+    positionMs: Long,
+    durationMs: Long,
+): String? {
+    if (!allowPrebuffer) return "thermal_critical"
+    if (playerState == "generating" && levelName != "normal") {
+        return "thermal_$levelName"
+    }
+    if (playerState == "playing" && durationMs > 0L) {
+        if (levelName == "moderate" && positionMs * 100L < durationMs * 50L) {
+            return "thermal_moderate"
+        }
+        if (levelName == "severe" && positionMs * 100L < durationMs * 70L) {
+            return "thermal_severe"
+        }
+    }
+    return null
+}
+
+internal sealed class StreamingExitAction {
+    data class HandOffToBuffered(val segment: BufferedMusicSegment) : StreamingExitAction()
+    data class AbortError(val errorCode: String) : StreamingExitAction()
+    object EmitIdle : StreamingExitAction()
+    object ExitSilent : StreamingExitAction()
+}
+
+/**
+ * Atomically resolves `playStreamingLoop` exit under [lock].
+ * A confirmed manual `crossfadeToNext()` handoff (`isCrossfadeRequested && bufferedNext != null`)
+ * always takes precedence over a racing error/cancellation from the retiring streaming segment A
+ * so segment B is never dropped.
+ */
+internal fun resolveStreamingLoopExit(
+    lock: Any,
+    destroyed: () -> Boolean,
+    genGuard: MusicGenerationGuard,
+    expectedPlayGen: Long,
+    expectedSeg: StreamingMusicSegment,
+    currentSeg: () -> StreamingMusicSegment?,
+    streamErrorCode: String?,
+    pauseSignal: PauseCrossfadeSignal,
+    takeBufferedNext: () -> BufferedMusicSegment?,
+    onMarkExiting: () -> Unit = {},
+    onEmitIdle: () -> Unit,
+): StreamingExitAction = synchronized(lock) {
+    if (destroyed() || !genGuard.isPlaybackCurrent(expectedPlayGen)) {
+        return@synchronized StreamingExitAction.ExitSilent
+    }
+    val candidate = if (pauseSignal.isCrossfadeRequested) takeBufferedNext() else null
+    if (candidate != null) {
+        pauseSignal.consumeCrossfade()
+        return@synchronized StreamingExitAction.HandOffToBuffered(candidate)
+    }
+    // R5 P1: Mark playLoopExiting atomically while still holding stateLock and after
+    // confirming expectedPlayGen is current so any subsequent crossfadeToNext()
+    // launches bufferedNext directly instead of signaling a loop that is exiting.
+    onMarkExiting()
+    if (streamErrorCode != null) {
+        return@synchronized if (currentSeg() === expectedSeg) {
+            StreamingExitAction.AbortError(streamErrorCode)
+        } else {
+            StreamingExitAction.ExitSilent
+        }
+    }
+    onEmitIdle()
+    StreamingExitAction.EmitIdle
+}
+
+/**
+ * Waits for this player's cancelled background prebuffer to release the NPU permit
+ * before entering [PlaybackAdmission.npu]. Distinguishes internal handoff timeout
+ * (`"PREBUFFER_HANDOFF_TIMEOUT"`) from external-caller `"NPU_BUSY"`.
+ */
+internal inline fun <T> runAfterPrebufferHandoff(
+    handoff: PrebufferNpuHandoff,
+    noinline isStale: () -> Boolean,
+    onStale: () -> T,
+    onHandoffTimeout: (errorCode: String) -> T,
+    block: () -> T,
+): T {
+    val released = handoff.awaitRelease(isStale)
+    if (isStale()) return onStale()
+    if (!released) return onHandoffTimeout("PREBUFFER_HANDOFF_TIMEOUT")
+    return block()
+}
+
+/**
+ * One-shot detector for `BELLBIRD_MUSIC_FLAG_NPU_RELEASED` (`1L`) shared across
+ * concurrent poller and read-loop observers so early NPU permit release and
+ * `npuReleased` snapshot notifications fire strictly once per stream.
+ */
+internal class NpuReleaseSignal(
+    private val flagMask: Long = 1L,
+) {
+    private val signaled = AtomicBoolean(false)
+
+    val isSignaled: Boolean
+        get() = signaled.get()
+
+    fun checkFlags(flags: Long, onReleased: () -> Unit): Boolean {
+        if ((flags and flagMask) == 0L) return false
+        if (!signaled.compareAndSet(false, true)) return false
+        onReleased()
+        return true
+    }
+
+    fun checkProgress(prog: LongArray, onReleased: () -> Unit): Boolean {
+        if (prog.size < 5) return false
+        return checkFlags(prog[4], onReleased)
+    }
+}
+
+internal data class MusicReadResult(
+    val status: Int,
+    val bytesRead: Int,
+    val eof: Boolean,
+    val readStartMs: Long,
+    val readEndMs: Long,
+)
+
+internal sealed class MusicStreamLoopResult {
+    object Completed : MusicStreamLoopResult()
+    object Aborted : MusicStreamLoopResult()
+    data class Failed(val errorCode: String) : MusicStreamLoopResult()
+}
+
+/**
+ * Pure-JVM pull loop driving a native music stream.
+ * Checks [npuReleaseSignal] after every successful read while not yet signaled so
+ * `NPU_RELEASED` is observed immediately even if the periodic poller stopped on
+ * first chunk or missed the transition on a fast / multi-window stream.
+ */
+internal fun runMusicStreamLoop(
+    npuReleaseSignal: NpuReleaseSignal,
+    readProgress: LongArray,
+    statusOk: Int,
+    statusCancelled: Int,
+    isStale: () -> Boolean,
+    readOnce: () -> MusicReadResult,
+    pollProgress: (LongArray) -> Int,
+    onNpuReleased: () -> Unit,
+    onChunk: (bytesRead: Int, readStartMs: Long, readEndMs: Long, eof: Boolean) -> Unit,
+    onEof: (readStartMs: Long, readEndMs: Long) -> Unit,
+    onError: (errorCode: String) -> Unit,
+): MusicStreamLoopResult {
+    var reachedEof = false
+    while (!isStale()) {
+        val r = readOnce()
+        if (isStale()) {
+            return MusicStreamLoopResult.Aborted
+        }
+        if (r.status != statusOk) {
+            val err = if (r.status == statusCancelled) {
+                "MUSIC_CANCELLED"
+            } else {
+                "MUSIC_READ_FAILED:${r.status}"
+            }
+            onError(err)
+            return MusicStreamLoopResult.Failed(err)
+        }
+        if (!npuReleaseSignal.isSignaled && pollProgress(readProgress) == statusOk) {
+            npuReleaseSignal.checkProgress(readProgress, onNpuReleased)
+        }
+        if (r.bytesRead > 0) {
+            onChunk(r.bytesRead, r.readStartMs, r.readEndMs, r.eof)
+        } else if (r.eof) {
+            onEof(r.readStartMs, r.readEndMs)
+        }
+        if (isStale()) {
+            return MusicStreamLoopResult.Aborted
+        }
+        if (r.eof) {
+            reachedEof = true
+            break
+        }
+    }
+    return if (reachedEof && !isStale()) {
+        MusicStreamLoopResult.Completed
+    } else {
+        MusicStreamLoopResult.Aborted
+    }
 }
 
 /** R2 P1-4: Wrap write invocation converting thrown exceptions into fatal error code `-1`. */

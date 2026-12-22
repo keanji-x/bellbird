@@ -145,6 +145,9 @@ internal class PauseCrossfadeSignal {
         monitor.notifyAll()
     }
 
+    val isCrossfadeRequested: Boolean
+        get() = synchronized(monitor) { crossfadeRequested }
+
     fun consumeCrossfade(): Boolean = synchronized(monitor) {
         val v = crossfadeRequested
         crossfadeRequested = false

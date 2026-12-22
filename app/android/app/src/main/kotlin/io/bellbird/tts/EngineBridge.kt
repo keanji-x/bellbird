@@ -199,6 +199,7 @@ object EngineBridge {
     const val MUSIC_SAMPLE_RATE = 48_000
     const val MUSIC_CHANNELS = 2
     const val MUSIC_FRAME_BYTES = 4
+    const val MUSIC_FLAG_NPU_RELEASED = 1L
 
     @Volatile
     private var thermalRegistered = false
