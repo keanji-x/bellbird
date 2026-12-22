@@ -4,12 +4,15 @@
 #include "cache_identity.h"
 #include "graph_plan.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void write_file(const std::string& path, const std::string& body) {
@@ -1387,6 +1390,347 @@ int main() {
                 }
             }
         }
+    }
+
+    // 9. Process-local VerifiedSha256Cache + racy-stat protection
+    {
+        constexpr int64_t kNsPerSec = 1000000000LL;
+        constexpr int64_t kGuardNs = 2LL * kNsPerSec;
+        auto stat_max_ns = [&](const std::string& p) -> int64_t {
+            struct stat st {};
+            assert(::lstat(p.c_str(), &st) == 0);
+            const auto key = voice_qnn::make_file_stat_key(st);
+            const int64_t m_ns = key.mtim_sec * kNsPerSec + key.mtim_nsec;
+            const int64_t c_ns = key.ctim_sec * kNsPerSec + key.ctim_nsec;
+            return std::max(m_ns, c_ns);
+        };
+        auto overwrite_in_place = [&](const std::string& p, const std::string& body) {
+            const int fd = ::open(p.c_str(), O_WRONLY);
+            assert(fd >= 0);
+            assert(::lseek(fd, 0, SEEK_SET) == 0);
+            const ssize_t wrote = ::write(fd, body.data(), body.size());
+            assert(wrote == static_cast<ssize_t>(body.size()));
+            assert(::close(fd) == 0);
+        };
+
+        const std::string sc_dir = tmp + "/sha_stat_cache";
+        assert(::mkdir(sc_dir.c_str(), 0755) == 0);
+        voice_qnn::clear_verified_sha256_cache();
+
+        // 9a. Stable file (> 2s old): 1st miss, 2nd hit, exact digest; boundary & rollback bypass.
+        const std::string stable_p = sc_dir + "/stable.bin";
+        write_file(stable_p, "STABLE_MODEL_BYTES_V1");
+        const std::string expected_v1 = voice_qnn::sha256_file_hex(stable_p);
+        assert(expected_v1.size() == 64u);
+        const int64_t t_stable = stat_max_ns(stable_p);
+
+        bool hit = true;
+        // Clock rollback -> must bypass cache and not populate.
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable - 1000LL) == expected_v1);
+        assert(!hit);
+        // Just below 2s guard (1,999,999,999 ns) -> must bypass cache and not populate.
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable + kGuardNs - 1LL) == expected_v1);
+        assert(!hit);
+        // Exactly at 2s guard -> miss (populates cache).
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable + kGuardNs) == expected_v1);
+        assert(!hit);
+        // Subsequent call at stable timestamp -> HIT with identical digest.
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable + kGuardNs + 500LL) == expected_v1);
+        assert(hit);
+        // clear_verified_sha256_cache() forces miss again.
+        voice_qnn::clear_verified_sha256_cache();
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable + 10LL * kNsPerSec) == expected_v1);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(stable_p, &hit, kGuardNs, t_stable + 10LL * kNsPerSec) == expected_v1);
+        assert(hit);
+
+        // 9b. Racy file (< 2s): same-size in-place overwrite MUST never cache & MUST detect tampering.
+        const std::string racy_p = sc_dir + "/racy.bin";
+        write_file(racy_p, "AAAA1111");
+        const std::string racy_a = voice_qnn::sha256_file_hex(racy_p);
+        const int64_t t_racy = stat_max_ns(racy_p);
+        const int64_t racy_now = t_racy + 500000000LL;  // 0.5s < 2s
+        assert(voice_qnn::sha256_file_hex_cached(racy_p, &hit, kGuardNs, racy_now) == racy_a);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(racy_p, &hit, kGuardNs, racy_now) == racy_a);
+        assert(!hit);
+        overwrite_in_place(racy_p, "BBBB2222");
+        const std::string racy_b = voice_qnn::sha256_file_hex(racy_p);
+        assert(racy_b != racy_a);
+        // Even if caller passes the exact same injected now_realtime_ns, racy file recomputes & catches change!
+        assert(voice_qnn::sha256_file_hex_cached(racy_p, &hit, kGuardNs, racy_now) == racy_b);
+        assert(!hit);
+
+        // 9c. Stable cached file invalidated on size change, inode replacement, symlink swap, and deletion.
+        const std::string inv_p = sc_dir + "/invalidate.bin";
+        const std::string inv_target = sc_dir + "/symlink_target.bin";
+        const std::string inv_new = sc_dir + "/replacement.bin";
+        write_file(inv_p, "INV_PAYLOAD_01");
+        const std::string inv_sha1 = voice_qnn::sha256_file_hex(inv_p);
+        const int64_t inv_now_base = stat_max_ns(inv_p) + 10LL * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_base) == inv_sha1);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_base) == inv_sha1);
+        assert(hit);
+
+        // c1: Size change (append 1 byte) -> MUST miss & return updated hash.
+        write_file(inv_p, "INV_PAYLOAD_01X");
+        const std::string inv_sha2 = voice_qnn::sha256_file_hex(inv_p);
+        assert(inv_sha2 != inv_sha1);
+        const int64_t inv_now_2 = stat_max_ns(inv_p) + 10LL * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_2) == inv_sha2);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_2) == inv_sha2);
+        assert(hit);
+
+        // c2: Inode replacement (rename new file with identical bytes) -> MUST miss (different st_ino).
+        write_file(inv_new, "INV_PAYLOAD_01X");
+        assert(::rename(inv_new.c_str(), inv_p.c_str()) == 0);
+        const int64_t inv_now_3 = stat_max_ns(inv_p) + 10LL * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_3) == inv_sha2);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_3) == inv_sha2);
+        assert(hit);
+
+        // c3: Symlink swap -> MUST fail closed and evict cached entry.
+        write_file(inv_target, "INV_PAYLOAD_01X");
+        assert(::unlink(inv_p.c_str()) == 0);
+        assert(::symlink(inv_target.c_str(), inv_p.c_str()) == 0);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_3 + kGuardNs).empty());
+        assert(!hit);
+        assert(::unlink(inv_p.c_str()) == 0);
+
+        // c4: Re-cache then delete -> MUST fail closed and never return stale digest.
+        write_file(inv_p, "INV_PAYLOAD_DEL");
+        const std::string inv_sha_del = voice_qnn::sha256_file_hex(inv_p);
+        const int64_t inv_now_4 = stat_max_ns(inv_p) + 10LL * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_4) == inv_sha_del);
+        assert(!hit);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_4) == inv_sha_del);
+        assert(hit);
+        assert(::unlink(inv_p.c_str()) == 0);
+        assert(voice_qnn::sha256_file_hex_cached(inv_p, &hit, kGuardNs, inv_now_4 + kGuardNs).empty());
+        assert(!hit);
+
+        // c5: Capacity limit (512 entries) clears cleanly and evicts old entries while retaining new ones.
+        voice_qnn::clear_verified_sha256_cache();
+        std::string first_cap_p;
+        std::string first_cap_sha;
+        std::string last_cap_p;
+        std::string last_cap_sha;
+        int64_t cap_now = 0;
+        for (size_t i = 0; i < voice_qnn::VerifiedSha256Cache::kMaxEntries; ++i) {
+            const std::string cp = sc_dir + "/cap_" + std::to_string(i) + ".bin";
+            const std::string body = "CAP_" + std::to_string(i);
+            write_file(cp, body);
+            if (i == 0) {
+                first_cap_p = cp;
+                first_cap_sha = voice_qnn::sha256_file_hex(cp);
+                cap_now = stat_max_ns(cp) + int64_t{10} * kNsPerSec;
+            }
+            cap_now = std::max(cap_now, static_cast<int64_t>(stat_max_ns(cp) + int64_t{10} * kNsPerSec));
+            assert(!voice_qnn::sha256_file_hex_cached(cp, &hit, kGuardNs, cap_now).empty());
+            assert(!hit);
+        }
+        // Exactly at 512 entries, entry 0 MUST still hit.
+        assert(voice_qnn::sha256_file_hex_cached(first_cap_p, &hit, kGuardNs, cap_now) == first_cap_sha);
+        assert(hit);
+        // 513th distinct entry triggers clear() and inserts itself.
+        last_cap_p = sc_dir + "/cap_" + std::to_string(voice_qnn::VerifiedSha256Cache::kMaxEntries) + ".bin";
+        write_file(last_cap_p, "CAP_OVERFLOW");
+        last_cap_sha = voice_qnn::sha256_file_hex(last_cap_p);
+        cap_now = std::max(cap_now, static_cast<int64_t>(stat_max_ns(last_cap_p) + int64_t{10} * kNsPerSec));
+        assert(voice_qnn::sha256_file_hex_cached(last_cap_p, &hit, kGuardNs, cap_now) == last_cap_sha);
+        assert(!hit);
+        // New entry hits while evicted entry 0 misses.
+        assert(voice_qnn::sha256_file_hex_cached(last_cap_p, &hit, kGuardNs, cap_now) == last_cap_sha);
+        assert(hit);
+        assert(voice_qnn::sha256_file_hex_cached(first_cap_p, &hit, kGuardNs, cap_now) == first_cap_sha);
+        assert(!hit);
+
+        // 9e. Clock rollback invalidates the ENTIRE cache (even entries cached at t1 < t_mid < t2).
+        voice_qnn::clear_verified_sha256_cache();
+        const std::string rb_a = sc_dir + "/rollback_a.bin";
+        const std::string rb_b = sc_dir + "/rollback_b.bin";
+        write_file(rb_a, "ROLLBACK_A_DATA");
+        write_file(rb_b, "ROLLBACK_B_DATA");
+        const std::string rb_a_sha = voice_qnn::sha256_file_hex(rb_a);
+        const std::string rb_b_sha = voice_qnn::sha256_file_hex(rb_b);
+        const int64_t rb_t1 = std::max(stat_max_ns(rb_a), stat_max_ns(rb_b)) + int64_t{10} * kNsPerSec;
+        const int64_t rb_mid = rb_t1 + kNsPerSec;
+        const int64_t rb_t2 = rb_t1 + int64_t{2} * kNsPerSec;
+        // Cache rb_a at t1 and rb_b at t2 (> t1), confirm both hit at t2.
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_t1) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_t2) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_t2) == rb_b_sha && hit);
+        // Roll back to rb_mid (t1 < rb_mid < t2): query rb_b first to trigger global rollback clear,
+        // then query rb_a (whose cached_at_ns == t1 < rb_mid) to independently prove full-table clear!
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && !hit);
+        // Next stable calls at rb_mid hit again.
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_mid) == rb_a_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_b, &hit, kGuardNs, rb_mid) == rb_b_sha && hit);
+        // clear_verified_sha256_cache() resets last_observed_realtime_ns so a lower timestamp can cache cleanly.
+        voice_qnn::clear_verified_sha256_cache();
+        const int64_t rb_reset_t = rb_t1 - int64_t{5} * kNsPerSec;
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && !hit);
+        assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && hit);
+
+        // 9e2. Keyed erase (`erase_verified_sha256_if_matching`) & update_fd/post-fstat fail-closed assertions.
+        {
+            struct stat st_a {};
+            voice_qnn::ScopedFd fd_a(voice_qnn::open_regular_nofollow(rb_a, &st_a));
+            assert(fd_a.fd >= 0);
+            const voice_qnn::FileStatKey real_key = voice_qnn::make_file_stat_key(st_a);
+            voice_qnn::FileStatKey stale_key = real_key;
+            stale_key.ino ^= 0x1u;
+
+            // Mismatched key MUST NOT evict the live valid entry.
+            voice_qnn::erase_verified_sha256_if_matching(rb_a, stale_key);
+            assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && hit);
+            // Matching key MUST evict the entry.
+            voice_qnn::erase_verified_sha256_if_matching(rb_a, real_key);
+            assert(voice_qnn::sha256_file_hex_cached(rb_a, &hit, kGuardNs, rb_reset_t) == rb_a_sha && !hit);
+
+            // post_hash_fstat_matches: matches valid regular fd+key; rejects invalid fd, dir fd, and mismatched key.
+            assert(voice_qnn::post_hash_fstat_matches(fd_a.fd, real_key));
+            assert(!voice_qnn::post_hash_fstat_matches(-1, real_key));
+            assert(!voice_qnn::post_hash_fstat_matches(fd_a.fd, stale_key));
+            voice_qnn::ScopedFd dir_fd(::open(sc_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            assert(dir_fd.fd >= 0);
+            assert(!voice_qnn::post_hash_fstat_matches(dir_fd.fd, real_key));
+
+            // Sha256::update_fd: rejects invalid fd and write-only fd (EBADF).
+            voice_qnn::Sha256 bad_h;
+            assert(!bad_h.update_fd(-1));
+            voice_qnn::ScopedFd wo_fd(::open(rb_a.c_str(), O_WRONLY | O_CLOEXEC));
+            assert(wo_fd.fd >= 0);
+            assert(!bad_h.update_fd(wo_fd.fd));
+            // Directory path fails closed returning empty string.
+            assert(voice_qnn::sha256_file_hex_cached(sc_dir, &hit, kGuardNs, rb_reset_t).empty());
+            assert(!hit);
+        }
+
+        // 9f. Timestamp nanosecond conversion extreme overflow & invalid-input bounds.
+        {
+            const int64_t i64_max = std::numeric_limits<int64_t>::max();
+            const int64_t i64_min = std::numeric_limits<int64_t>::min();
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_max, 0, i64_max, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_max / kNsPerSec, kNsPerSec - 1, i64_max, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(-1, 0, 10LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(i64_min, 0, 10LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, -1, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, kNsPerSec, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, i64_max, 20LL * kNsPerSec, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 0, -1, kGuardNs));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 0, 20LL * kNsPerSec, -1));
+            assert(!voice_qnn::is_timestamp_stable_ns(10, 500, 10LL * kNsPerSec + 500 + kGuardNs - 1, kGuardNs));
+            assert(voice_qnn::is_timestamp_stable_ns(10, 500, 10LL * kNsPerSec + 500 + kGuardNs, kGuardNs));
+        }
+
+        // 9g. Multi-threaded concurrent verification, invalidation, and rollback safety.
+        {
+            voice_qnn::clear_verified_sha256_cache();
+            const std::string mt_s0 = sc_dir + "/mt_stable_0.bin";
+            const std::string mt_s1 = sc_dir + "/mt_stable_1.bin";
+            const std::string mt_rw = sc_dir + "/mt_rw.bin";
+            write_file(mt_s0, std::string(16384, 'M'));
+            write_file(mt_s1, std::string(16384, 'T'));
+            write_file(mt_rw, "MT_PAYLOAD_A");
+            const std::string sha_s0 = voice_qnn::sha256_file_hex(mt_s0);
+            const std::string sha_s1 = voice_qnn::sha256_file_hex(mt_s1);
+            const std::string sha_rw_a = voice_qnn::sha256_file_hex(mt_rw);
+            write_file(mt_rw, "MT_PAYLOAD_B");
+            const std::string sha_rw_b = voice_qnn::sha256_file_hex(mt_rw);
+            const int64_t mt_now = std::max({stat_max_ns(mt_s0), stat_max_ns(mt_s1), stat_max_ns(mt_rw)}) +
+                                   int64_t{10} * kNsPerSec;
+
+            std::atomic<bool> stop{false};
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> workers;
+            for (int t = 0; t < 4; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int i = 0; i < 150; ++i) {
+                        bool thit = false;
+                        const std::string& p = ((t + i) % 2 == 0) ? mt_s0 : mt_s1;
+                        const std::string& exp = ((t + i) % 2 == 0) ? sha_s0 : sha_s1;
+                        const std::string got = voice_qnn::sha256_file_hex_cached(p, &thit, kGuardNs, mt_now);
+                        if (got != exp) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                });
+            }
+            workers.emplace_back([&]() {
+                for (int i = 0; i < 100 && !stop.load(); ++i) {
+                    if (i % 3 == 0) {
+                        voice_qnn::clear_verified_sha256_cache();
+                    } else if (i % 3 == 1) {
+                        // Trigger clock rollback check against a smaller valid timestamp.
+                        bool thit = false;
+                        const std::string got =
+                            voice_qnn::sha256_file_hex_cached(mt_s0, &thit, kGuardNs, mt_now - kNsPerSec);
+                        if (got != sha_s0) {
+                            failed.store(true);
+                            return;
+                        }
+                    } else {
+                        overwrite_in_place(mt_rw, (i % 2 == 0) ? "MT_PAYLOAD_A" : "MT_PAYLOAD_B");
+                        bool thit = false;
+                        const std::string got =
+                            voice_qnn::sha256_file_hex_cached(mt_rw, &thit, kGuardNs, mt_now);
+                        if (!got.empty() && got != sha_rw_a && got != sha_rw_b) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                }
+            });
+            for (auto& w : workers) {
+                w.join();
+            }
+            stop.store(true);
+            assert(!failed.load());
+        }
+
+        // 9d. verify_precompiled_bundle_manifest() hits cache on repeated stable calls
+        //     and immediately fails when the artifact is tampered in place.
+        const std::string mb_dir = tmp + "/manifest_stat_cache";
+        assert(::mkdir(mb_dir.c_str(), 0755) == 0);
+        const std::string mb_ctx = sg + ".ctx.onnx";
+        const std::string mb_bin = sg + ".ctx_qnn.bin";
+        const std::string mb_ctx_path = mb_dir + "/" + mb_ctx;
+        const std::string mb_bin_path = mb_dir + "/" + mb_bin;
+        write_file(mb_ctx_path, make_epctx_onnx(0, mb_bin));
+        write_file(mb_bin_path, "STABLE_QNN_WEIGHT_BYTES_V79");
+        const std::string mb_ctx_sha = voice_qnn::sha256_file_hex(mb_ctx_path);
+        const std::string mb_bin_sha = voice_qnn::sha256_file_hex(mb_bin_path);
+        const std::string mb_manifest =
+            "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+            "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
+            "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + mb_ctx + "\":\"" + mb_ctx_sha + "\",\"" +
+            mb_bin + "\":\"" + mb_bin_sha + "\"}}}}";
+        write_file(mb_dir + "/accel_bundle_manifest.json", mb_manifest);
+
+        // Wait past the real 2s CLOCK_REALTIME racy-stat guard window.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+        voice_qnn::clear_verified_sha256_cache();
+
+        assert(voice_qnn::verify_precompiled_bundle_manifest(
+            mb_dir, fp, "qnn", "qnn:v79", sg, mb_ctx, "", &merr));
+        assert(voice_qnn::sha256_file_hex_cached(mb_ctx_path, &hit) == mb_ctx_sha && hit);
+        assert(voice_qnn::sha256_file_hex_cached(mb_bin_path, &hit) == mb_bin_sha && hit);
+        // Repeated verification succeeds with warm cache.
+        assert(voice_qnn::verify_precompiled_bundle_manifest(
+            mb_dir, fp, "qnn", "qnn:v79", sg, mb_ctx, "", &merr));
+
+        // Same-size in-place tamper MUST immediately fail verification.
+        overwrite_in_place(mb_bin_path, "TAMPER_QNN_WEIGHT_BYTES_V79");
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(
+            mb_dir, fp, "qnn", "qnn:v79", sg, mb_ctx, "", &merr));
+        assert(merr.find("SHA-256 mismatch") != std::string::npos);
     }
 
     // Cleanup temp files
