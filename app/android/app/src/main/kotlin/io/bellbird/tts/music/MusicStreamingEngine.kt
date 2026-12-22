@@ -281,6 +281,8 @@ internal class StreamingStartGate(
                 deliveredAudioMs = blockAudioAfterMs
                 blockIdx++
             }
+            opened = true
+            return true
         }
 
         if (appendedTotalMs >= requiredGpuBufferMs) {

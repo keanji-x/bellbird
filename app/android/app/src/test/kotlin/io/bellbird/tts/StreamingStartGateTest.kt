@@ -618,14 +618,18 @@ class StreamingStartGateTest {
 
     @Test
     fun aceV3Exact320FrameAlignmentBudgets3DecodesNot4() {
-        // 320 frames = 12,800ms: needFrames for block 3 is 128 + 2*96 = 320 == totalFrames,
-        // so block 3 IS the final block delivering all 12,800ms (no extra 4th padded decode).
-        // With onNpuActive=1s, w0=2s, block=4s: 3-decode check gives (14.6-10)+1.5 = 6.1s <= 8s (PASS),
-        // whereas a phantom 4th decode would give (19.2-10)+1.5 = 10.7s > 8s (FAIL).
+        // Discriminating Astra R4 case: 320f = 12,800ms, onNpuActive=1s, w0=11.3s, w1=21.6s,
+        // block=4.8s (inflated=5.52s). Exact 3-block deadline at 20.9s:
+        // (21,600 + 5,520 - 20,900) + 1,500 = 7,720ms <= 8,000ms -> MUST open (true).
+        // Both a phantom 4th decode AND approximate requiredGpuBufferMs=8,700ms would fail!
         val gate = StreamingStartGate(estimatedDurationMs = 12_800L, streamStartMs = 1_000L)
         gate.onNpuActive(1_000L)
-        assertFalse(gate.onReadResult(2_000L, 6_000L, 4_160L, eof = false, npuReleased = false))
-        assertTrue(gate.onReadResult(6_000L, 10_000L, 8_000L, eof = false, npuReleased = false))
+        assertFalse(gate.onReadResult(11_300L, 16_100L, 4_160L, eof = false, npuReleased = false))
+        assertTrue(gate.onReadResult(16_100L, 20_900L, 8_000L, eof = false, npuReleased = false))
         assertTrue(gate.isOpened)
+        // 3rd (final) block arrives at 21,600 + 4,800 = 26,400ms: consumed=5,500ms < 8,000ms.
+        val block3ReadyMs = 21_600L + 4_800L
+        assertTrue(block3ReadyMs - 20_900L < 8_000L)
+        assertFalse(gate.onReadResult(21_600L, block3ReadyMs, 12_800L, eof = true, npuReleased = true))
     }
 }
