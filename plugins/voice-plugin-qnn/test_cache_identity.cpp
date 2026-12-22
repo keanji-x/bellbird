@@ -1831,166 +1831,140 @@ int main() {
         }
     }
 
-    // 11. Shared-context failure-close guard (`open_shared_session_group` 5-arg overload).
+    // 11. Pure fail-closed shared EP context semantics (using the graph-map fake).
     {
         using Role = voice_qnn::SharedSessionRole;
-        struct MockSess { Role role; };
-        // 11a. Trailing pf16 (no b4) fails both attempts -> close_share called once, group closed.
-        {
-            int close_calls = 0; int warns = 0; bool group_open = false;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/false,
-                [&](Role r, bool share, bool stop, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) {
-                        if (share && !stop) group_open = true;
-                        return std::make_unique<MockSess>(MockSess{r});
-                    }
-                    throw std::runtime_error("pf16 failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() { ++close_calls; group_open = false; return true; });
-            assert(g.m1 && !g.pf16 && !g.b4 && close_calls == 1 && !group_open && g.share_group_closed && warns == 1);
-        }
-        // 11b. Trailing b4 fails both attempts -> close_share called once, group closed.
-        {
-            int close_calls = 0; int warns = 0; bool group_open = false;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/true,
-                [&](Role r, bool share, bool stop, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) {
-                        if (share && !stop) group_open = true;
-                        return std::make_unique<MockSess>(MockSess{r});
-                    }
-                    if (r == Role::Prefill) return std::make_unique<MockSess>(MockSess{r});
-                    throw std::runtime_error("b4 failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() { ++close_calls; group_open = false; return true; });
-            assert(g.m1 && g.pf16 && !g.b4 && close_calls == 1 && !group_open && g.share_group_closed && warns == 1);
-        }
-        // 11c. Both pf16 and b4 fail -> close_share called exactly once, group closed.
-        {
-            int close_calls = 0; int warns = 0; bool group_open = false;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/true,
-                [&](Role r, bool share, bool stop, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) {
-                        if (share && !stop) group_open = true;
-                        return std::make_unique<MockSess>(MockSess{r});
-                    }
-                    throw std::runtime_error("sibling failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() { ++close_calls; group_open = false; return true; });
-            assert(g.m1 && !g.pf16 && !g.b4 && close_calls == 1 && !group_open && g.share_group_closed && warns == 2);
-        }
-        // 11d. Trailing sibling succeeds -> close_share NOT called, group closed.
-        {
-            int close_calls = 0; int warns = 0;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/false,
-                [&](Role r, bool, bool, bool) -> std::unique_ptr<MockSess> {
-                    return std::make_unique<MockSess>(MockSess{r});
-                },
-                [&](const char*) { ++warns; },
-                [&]() { ++close_calls; return true; });
-            assert(g.m1 && g.pf16 && close_calls == 0 && g.share_group_closed && warns == 0);
-        }
-        // 11e. close_share returns false or throws -> share_group_closed is false and warning emitted.
-        {
-            int close_calls = 0; int warns = 0;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/false,
-                [&](Role r, bool, bool, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) return std::make_unique<MockSess>(MockSess{r});
-                    throw std::runtime_error("pf16 failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() -> bool { ++close_calls; return false; });
-            assert(g.m1 && !g.pf16 && close_calls == 1 && !g.share_group_closed && warns == 2);
-        }
-        {
-            int close_calls = 0; int warns = 0;
-            auto g = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/false, /*has_b4=*/true,
-                [&](Role r, bool, bool, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) return std::make_unique<MockSess>(MockSess{r});
-                    throw std::runtime_error("b4 failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() -> bool { ++close_calls; throw std::runtime_error("sentinel error"); });
-            assert(g.m1 && !g.b4 && close_calls == 1 && !g.share_group_closed && warns == 2);
-        }
-        // 11f. Dangling recovery state machine:
-        //   (a) two consecutive opens when cleanup is unavailable or throws must fail closed
-        //       on the second open and preserve the dangling flag + recovery path.
-        //   (b) an intervening standalone append open (share_any=false) must NOT clear the
-        //       dangling flag unless confirmed cleanup actually succeeded.
-        {
-            voice_qnn::SharedEpContextState st;
-            const std::string primary_ctx = "/bundle/primary.ctx.onnx";
+        struct FakeSess { Role role; bool htp; };
+        struct Faults {
+            bool pf_pre_s = false, pf_pre_c = false, pf_post_s = false, pf_post_c = false;
+            bool b4_pre_s = false, b4_pre_c = false, b4_post_s = false, b4_post_c = false;
+        };
+        auto make_open_fn = [](bool has_b4, Faults fl, std::vector<std::string>* gmap,
+                               int* m1_opens, int* total_opens) {
+            return [has_b4, fl, gmap, m1_opens, total_opens](
+                       Role r, bool share, bool stop, bool htp) -> std::unique_ptr<FakeSess> {
+                auto has_g = [&](const std::string& k) {
+                    return std::find(gmap->begin(), gmap->end(), k) != gmap->end();
+                };
+                auto reg_g = [&](const std::string& k) {
+                    if (has_g(k)) throw std::runtime_error("dup graph " + k);
+                    gmap->push_back(k);
+                };
+                auto pop_g = [&](const std::string& k) {
+                    auto it = std::find(gmap->begin(), gmap->end(), k);
+                    if (it == gmap->end()) throw std::runtime_error("missing graph " + k);
+                    gmap->erase(it);
+                };
+                ++(*total_opens);
+                if (r == Role::Primary) {
+                    ++(*m1_opens);
+                    if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
+                } else if (r == Role::Prefill) {
+                    if ((htp && fl.pf_pre_s) || (!htp && fl.pf_pre_c)) throw std::runtime_error("pf pre");
+                    pop_g("pf");
+                    if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c)) throw std::runtime_error("pf post");
+                } else {
+                    (void)stop;
+                    if ((htp && fl.b4_pre_s) || (!htp && fl.b4_pre_c)) throw std::runtime_error("b4 pre");
+                    pop_g("b4");
+                    if ((htp && fl.b4_post_s) || (!htp && fl.b4_post_c)) throw std::runtime_error("b4 post");
+                }
+                return std::make_unique<FakeSess>(FakeSess{r, htp});
+            };
+        };
 
-            // First shared open: trailing sibling fails and fallback close returns false.
-            int close_calls = 0; int warns = 0;
-            auto g1 = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/true, /*has_b4=*/false,
-                [&](Role r, bool, bool, bool) -> std::unique_ptr<MockSess> {
-                    if (r == Role::Primary) return std::make_unique<MockSess>(MockSess{r});
-                    throw std::runtime_error("pf16 failed");
-                },
-                [&](const char*) { ++warns; },
-                [&]() -> bool { ++close_calls; return false; });
-            assert(g1.m1 && !g1.pf16 && !g1.share_group_closed && close_calls == 1);
-            voice_qnn::record_shared_ep_context_result(&st, g1.share_group_closed, primary_ctx);
-            assert(st.dangling && st.recovery_ctx_path == primary_ctx);
+        // 11a. Trailing pf16 fails pre-consumption (both attempts):
+        //   - Primary NEVER reopened (m1_opens == 1)
+        //   - open fails closed (returns false, all sessions dropped)
+        //   - dangling latches true
+        //   - subsequent shared open fails closed immediately without touching graph map
+        //   - intervening standalone non-shared open does NOT clear dangling
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl; fl.pf_pre_s = true; fl.pf_pre_c = true;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
+            assert(gm.size() == 1 && gm[0] == "pf");
 
-            // Second open with unavailable/failing cleanup fails closed and retains state.
-            std::string seen_path;
-            int retry_calls = 0;
-            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) {
-                ++retry_calls;
-                seen_path = p;
-                return false;
-            }));
-            assert(retry_calls == 1 && seen_path == primary_ctx && st.dangling && st.recovery_ctx_path == primary_ctx);
+            // Subsequent shared-group open fails closed immediately without touching graph map.
+            const std::vector<std::string> gm_snap = gm;
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && !g.m1 && !g.pf16 && total_opens == opens_before && gm == gm_snap && dangling);
 
-            // Second open where cleanup throws also fails closed and retains state.
-            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) -> bool {
-                ++retry_calls;
-                seen_path = p;
-                throw std::runtime_error("stop_share threw");
-            }));
-            assert(retry_calls == 2 && seen_path == primary_ctx && st.dangling && st.recovery_ctx_path == primary_ctx);
+            // Intervening standalone non-shared open (e.g., standalone .append) does NOT clear dangling.
+            const bool ok_standalone = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/false, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(ok_standalone && g.m1 && g.share_group_closed && dangling && gm == gm_snap);
+        }
 
-            // Intervening standalone append open (`share_any=false`) does NOT call
-            // record_shared_ep_context_result and leaves `st.dangling == true`.
-            const bool standalone_share_any = false;
-            auto g_append = voice_qnn::open_shared_session_group(
-                /*has_pf16=*/false, /*has_b4=*/false,
-                [&](Role r, bool share, bool stop, bool) -> std::unique_ptr<MockSess> {
-                    assert(r == Role::Primary && !share && !stop);
-                    return std::make_unique<MockSess>(MockSess{r});
-                },
-                [&](const char*) { ++warns; },
-                [&]() -> bool { ++close_calls; return true; });
-            assert(g_append.m1 && g_append.share_group_closed && close_calls == 1);
-            if (standalone_share_any) {
-                voice_qnn::record_shared_ep_context_result(&st, g_append.share_group_closed, "/bundle/append.ctx.onnx");
-            }
-            assert(st.dangling && st.recovery_ctx_path == primary_ctx);
+        // 11b. Trailing pf16 fails post-consumption -> same pure fail-closed invariant.
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl; fl.pf_post_s = true; fl.pf_post_c = true;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && m1_opens == 1 && dangling && warns == 1);
 
-            // Subsequent open where precompiled recovery succeeds clears dangling state.
-            assert(voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string& p) {
-                ++retry_calls;
-                seen_path = p;
-                return true;
-            }));
-            assert(retry_calls == 3 && seen_path == primary_ctx && !st.dangling && st.recovery_ctx_path.empty());
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && total_opens == opens_before && dangling);
+        }
 
-            // Empty recovery path fails closed when dangling is somehow set directly.
-            st.dangling = true;
-            assert(!voice_qnn::ensure_shared_ep_context_clean(&st, [&](const std::string&) { return true; }));
-            assert(st.dangling);
+        // 11c. Trailing b4 fails (pre-consumption and post-consumption) -> Primary never reopened,
+        //      all opened sessions (m1 + pf16) dropped, dangling latched, next shared open blocked.
+        for (bool post_fail : {false, true}) {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl;
+            if (post_fail) { fl.b4_post_s = true; fl.b4_post_c = true; }
+            else { fl.b4_pre_s = true; fl.b4_pre_c = true; }
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
+
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && total_opens == opens_before && dangling);
+        }
+
+        // 11d. Healthy trailing sibling delivers stop_share -> share_group_closed=true, dangling=false.
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(ok && g.m1 && g.pf16 && g.b4 && g.share_group_closed && !dangling && gm.empty() && warns == 0);
         }
     }
 

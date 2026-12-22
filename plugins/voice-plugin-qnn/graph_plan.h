@@ -16,7 +16,6 @@
 #include <cstring>
 #include <limits>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -143,106 +142,17 @@ struct SharedSessionGroup {
     bool       share_group_closed = true;
 };
 
-// Tracks whether a shared EP context group remained dangling after a trailing sibling
-// and fallback stop_share close failed. Stores the verified precompiled primary context
-// path that opened the group so subsequent opens can recover on precompiled-only runtimes
-// (without libQnnHtpPrepare.so) and fail closed until closure is confirmed.
-struct SharedEpContextState {
-    bool        dangling = false;
-    std::string recovery_ctx_path;
-};
-
-template <typename CloseShareFn>
-inline bool ensure_shared_ep_context_clean(
-    SharedEpContextState* state,
-    CloseShareFn&&        close_share_fn
-) {
-    if (state == nullptr || !state->dangling) {
-        return true;
-    }
-    if (state->recovery_ctx_path.empty()) {
-        return false;
-    }
-    bool closed = false;
-    try {
-        closed = static_cast<bool>(close_share_fn(state->recovery_ctx_path));
-    } catch (...) {
-        closed = false;
-    }
-    if (closed) {
-        state->dangling = false;
-        state->recovery_ctx_path.clear();
-        return true;
-    }
-    return false;
-}
-
-inline void record_shared_ep_context_result(
-    SharedEpContextState* state,
-    bool                  share_group_closed,
-    const std::string&    primary_ctx_path
-) {
-    if (state == nullptr) {
-        return;
-    }
-    if (share_group_closed) {
-        state->dangling = false;
-        state->recovery_ctx_path.clear();
-    } else {
-        state->dangling = true;
-        state->recovery_ctx_path = primary_ctx_path;
-    }
-}
-
-namespace graph_plan_detail {
-
-struct NoopCloseShare {};
-
-template <typename CloseShareFn, typename WarnFn>
-inline void close_shared_group_if_open(
-    bool*          share_group_open,
-    bool*          share_group_closed,
-    CloseShareFn&& close_share_fn,
-    WarnFn&&       on_warn
-) {
-    if (!*share_group_open) {
-        *share_group_closed = true;
-        return;
-    }
-    if constexpr (std::is_same_v<std::decay_t<CloseShareFn>, NoopCloseShare>) {
-        *share_group_closed = false;
-        return;
-    } else {
-        bool closed = false;
-        try {
-            closed = static_cast<bool>(close_share_fn());
-        } catch (...) {
-            closed = false;
-        }
-        if (closed) {
-            *share_group_open = false;
-            *share_group_closed = true;
-        } else {
-            *share_group_closed = false;
-            on_warn("failed closing shared EP context group after sibling failure");
-        }
-    }
-}
-
-}  // namespace graph_plan_detail
-
-// Per-session no-reopen fallback state machine for ORT weight-shared session groups.
-// Never destroys or reopens an already-opened Primary session, avoiding ORT 1.29
-// duplicate-graph registration collisions in `ep_context_model_graph_map`.
-// Tracks `share_group_open` and deterministically invokes `close_share_fn()` whenever
-// the trailing sibling (which carries `ep.stop_share_ep_contexts=1`) fails to open.
-template <typename OpenFn, typename WarnFn, typename CloseShareFn>
+// Pure fail-closed helper for ORT weight-shared session groups.
+// Never destroys or reopens an already-opened Primary session (avoiding ORT 1.29
+// duplicate-graph registration collisions in `ep_context_model_graph_map`), and never
+// replays an old context path. Tracks whether `ep.stop_share_ep_contexts=1` was actually
+// delivered by a successful trailing sibling open (`out.share_group_closed`).
+template <typename OpenFn, typename WarnFn>
 inline auto open_shared_session_group(
-    bool           has_pf16,
-    bool           has_b4,
-    OpenFn&&       open_fn,
-    WarnFn&&       on_warn,
-    CloseShareFn&& close_share_fn
+    bool     has_pf16,
+    bool     has_b4,
+    OpenFn&& open_fn,
+    WarnFn&& on_warn
 ) -> SharedSessionGroup<decltype(open_fn(SharedSessionRole::Primary, false, false, true))> {
     using SessionPtr = decltype(open_fn(SharedSessionRole::Primary, false, false, true));
     SharedSessionGroup<SessionPtr> out{};
@@ -250,22 +160,20 @@ inline auto open_shared_session_group(
     out.share_group_closed = true;
     bool share_group_open = false;
 
-    struct ShareGroupGuard {
-        bool*         open;
-        bool*         closed;
-        CloseShareFn& close_fn;
-        WarnFn&       warn_fn;
-        bool          active = true;
-        void finalize() {
+    // Finalize `out.share_group_closed` strictly before return-value initialization
+    // (safe even under C++17 `-fno-elide-constructors`).
+    struct FinalizeGuard {
+        bool* open;
+        bool* closed;
+        bool  active = true;
+        void run() noexcept {
             if (!active) return;
             active = false;
-            graph_plan_detail::close_shared_group_if_open(open, closed, close_fn, warn_fn);
+            *closed = !*open;
         }
-        ~ShareGroupGuard() {
-            finalize();
-        }
+        ~FinalizeGuard() noexcept { run(); }
     };
-    ShareGroupGuard share_guard{&share_group_open, &out.share_group_closed, close_share_fn, on_warn};
+    FinalizeGuard guard{&share_group_open, &out.share_group_closed};
 
     auto try_open = [&](SharedSessionRole role, bool share_ctx, bool stop_share,
                         SessionPtr* dst, const char* warn_msg) -> bool {
@@ -305,7 +213,7 @@ inline auto open_shared_session_group(
             const bool pf_stop = !has_b4;
             const bool pf_ok = try_open(
                 SharedSessionRole::Prefill, true, pf_stop, &out.pf16,
-                "optional prefill sibling failed; keeping primary session");
+                "optional prefill sibling failed; shared EP context group left open");
             if (pf_ok && pf_stop) {
                 share_group_open = false;
             }
@@ -313,30 +221,56 @@ inline auto open_shared_session_group(
         if (has_b4) {
             const bool b4_ok = try_open(
                 SharedSessionRole::Batch4, true, true, &out.b4,
-                "optional sibling session failed; keeping opened sessions");
+                "optional sibling session failed; shared EP context group left open");
             if (b4_ok) {
                 share_group_open = false;
             }
         }
     }
-    // Finalize BEFORE `return out;` so `out.share_group_closed` is settled before
-    // return value initialization (even under `-fno-elide-constructors`).
-    share_guard.finalize();
+    guard.run();
     return out;
 }
 
-template <typename OpenFn, typename WarnFn>
-inline auto open_shared_session_group(
-    bool     has_pf16,
-    bool     has_b4,
-    OpenFn&& open_fn,
-    WarnFn&& on_warn
-) -> SharedSessionGroup<decltype(open_fn(SharedSessionRole::Primary, false, false, true))> {
-    return open_shared_session_group(
+// Fail-closed orchestrator matching `voice_accel_open_v3` under `g_ort_share_mu`.
+// - If `plan_needs_share && *dangling`, fails closed immediately without opening any session
+//   or replaying any old context path.
+// - If `plan_needs_share && !group.share_group_closed`, latches `*dangling = true`, drops all
+//   sessions opened during this call, leaves `*out_group` empty, and returns `false`.
+// - Non-shared opens (`!plan_needs_share`) never touch or clear `*dangling`.
+template <typename OpenFn, typename WarnFn, typename SessionPtr>
+inline bool try_open_shared_session_group_fail_closed(
+    bool                            has_pf16,
+    bool                            has_b4,
+    bool*                           dangling,
+    OpenFn&&                        open_fn,
+    WarnFn&&                        on_warn,
+    SharedSessionGroup<SessionPtr>* out_group
+) {
+    const bool plan_needs_share = has_pf16 || has_b4;
+    if (out_group != nullptr) {
+        *out_group = SharedSessionGroup<SessionPtr>{};
+    }
+    if (plan_needs_share && dangling != nullptr && *dangling) {
+        on_warn("prior shared EP context group is dangling; failing closed");
+        return false;
+    }
+    auto group = open_shared_session_group(
         has_pf16, has_b4,
         std::forward<OpenFn>(open_fn),
-        std::forward<WarnFn>(on_warn),
-        graph_plan_detail::NoopCloseShare{});
+        std::forward<WarnFn>(on_warn));
+    if (plan_needs_share && !group.share_group_closed) {
+        if (dangling != nullptr) {
+            *dangling = true;
+        }
+        group.b4.reset();
+        group.pf16.reset();
+        group.m1.reset();
+        return false;
+    }
+    if (out_group != nullptr) {
+        *out_group = std::move(group);
+    }
+    return true;
 }
 
 struct RecurrentSpec {
