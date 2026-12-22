@@ -523,6 +523,8 @@ def test_bbpack_total_bytes_cap_matches_android():
 def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("cryptography")
     import builtins
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
     seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     other_seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
@@ -531,12 +533,34 @@ def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch
     priv = tmp_path / "ed25519.pem"
     priv.write_bytes(bbpack._encode_ed25519_pkcs8_pem(seed))
     os.chmod(priv, 0o600)
-    pub_hex = bbpack._ed25519_public_bytes_from_seed(seed).hex()
-    other_pub_hex = bbpack._ed25519_public_bytes_from_seed(other_seed).hex()
+    expected_pub_hex = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw().hex()
+    other_pub_hex = Ed25519PrivateKey.from_private_bytes(other_seed).public_key().public_bytes_raw().hex()
 
-    # Path 1: cryptography (constant-time OpenSSL backend)
-    sig_crypto = bbpack._sign_manifest_bytes(msg, priv)
-    bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
+    # Path 1: prove `cryptography` actually executes for pubkey, sign, AND verify (never stdlib).
+    def _forbid_stdlib(*_args, **_kwargs):
+        raise AssertionError("pure-Python stdlib Ed25519 fallback must not run when cryptography is installed")
+
+    with monkeypatch.context() as m:
+        m.setattr(bbpack, "_ed25519_public_bytes_from_seed", _forbid_stdlib)
+        m.setattr(bbpack, "_ed25519_sign_seed", _forbid_stdlib)
+        m.setattr(bbpack, "_ed25519_verify_raw", _forbid_stdlib)
+        pub_hex = bbpack.public_key_hex_from_private_key(priv)
+        assert pub_hex == expected_pub_hex
+        sig_crypto = bbpack._sign_manifest_bytes(msg, priv)
+        bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
+
+        # UnsupportedAlgorithm must raise sanitized BbpackError without falling back to stdlib.
+        def _raise_unsupported(_bytes):
+            raise UnsupportedAlgorithm("simulated unsupported Ed25519")
+
+        m.setattr(Ed25519PrivateKey, "from_private_bytes", staticmethod(_raise_unsupported))
+        m.setattr(Ed25519PublicKey, "from_public_bytes", staticmethod(_raise_unsupported))
+        with pytest.raises(bbpack.BbpackError, match="public key derivation failed"):
+            bbpack.public_key_hex_from_private_key(priv)
+        with pytest.raises(bbpack.BbpackError, match="signing failed"):
+            bbpack._sign_manifest_bytes(msg, priv)
+        with pytest.raises(bbpack.BbpackError, match="backend error"):
+            bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
 
     # Path 2: simulate missing `cryptography` -> pure-Python stdlib fallback
     real_import = builtins.__import__
@@ -546,13 +570,15 @@ def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch
             raise ImportError("simulated missing cryptography")
         return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "__import__", _block_cryptography)
-    sig_stdlib = bbpack._sign_manifest_bytes(msg, priv)
-    assert sig_crypto == sig_stdlib
-    bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", _block_cryptography)
+        pub_stdlib = bbpack.public_key_hex_from_private_key(priv)
+        sig_stdlib = bbpack._sign_manifest_bytes(msg, priv)
+        assert pub_stdlib == pub_hex
+        assert sig_crypto == sig_stdlib
+        bbpack._verify_ed25519_signature(msg, sig_crypto, pub_hex)
 
-    # Re-enable cryptography and cross-verify stdlib signature + rejection cases.
-    monkeypatch.setattr(builtins, "__import__", real_import)
+    # Cross-verify stdlib signature under cryptography + rejection cases.
     bbpack._verify_ed25519_signature(msg, sig_stdlib, pub_hex)
 
     tampered = bytearray(bytes.fromhex(sig_crypto.decode("ascii")))

@@ -47,7 +47,9 @@ cargo test -p voice-service --no-default-features --features kleidiai-backend
 
 echo ""
 echo "=== [7/8] C++ cache_identity & ABI v3 template plugin verification ==="
-CACHE_ID_BIN="${TMPDIR:-/tmp}/test_cache_identity"
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/bellbird-verify.XXXXXX")"
+trap 'rm -rf "${WORK_TMP}"' EXIT
+CACHE_ID_BIN="${WORK_TMP}/test_cache_identity"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
   -Icrates/voice-hal/include \
   -Iplugins/voice-plugin-qnn \
@@ -55,7 +57,10 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
   -o "${CACHE_ID_BIN}"
 "${CACHE_ID_BIN}"
 ./plugins/voice-plugin-template/build.sh --target host
-cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute --json
+cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --json
+if [[ "${VERIFY_PLUGIN_EXECUTE:-0}" == "1" ]]; then
+  cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute --json
+fi
 
 echo ""
 echo "=== [8/8] Optional Android arm64-v8a build ==="

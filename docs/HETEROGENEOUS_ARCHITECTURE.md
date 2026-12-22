@@ -300,12 +300,11 @@ int32_t voice_accel_prepare_cache_v3(
 
 ## 5. 资产与缓存体系：`.qtts` 单一真相源 + 零投毒
 
-当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003`、`crates/voice-models/src/code2wav/cache.rs` 的 `C2WI8P01` 与 `plugins/voice-plugin-qnn/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
+当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003` 与 `plugins/voice-plugin-qnn/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
 
 ```text
 <cache_dir>/
   ├── <fp>_arm_i8mm_v3.repack                            # CPU KleidiAI 2D Q4 权重缓存（QRPK0003, <fp>_<isa>_v3.repack，只读 mmap 按需缺页）
-  ├── <fp>_c2w_i8p_v1.bin                                # CPU INT8 声码器缓存（<fp>_c2w_<key>_v1.bin，可选）
   └── accel/qnn/gen_<stamp>/                             # Android 预编译加速资产（fail-closed 隔离目录）
         ├── accel_bundle_manifest.json                   # model_fp + target_tag + runtime_abi=3 + 全文件 SHA-256
         ├── voxcpm2.*.ctx.onnx                           # 离线预编译 QNN Context 壳（ir_version <= 10）

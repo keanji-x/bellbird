@@ -52,7 +52,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx onnxruntime flatbuffers ai-edge-litert
+          python3 -m pip install "numpy>=1.26" "pytest>=8.0" cryptography onnx onnxruntime flatbuffers ai-edge-litert
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \

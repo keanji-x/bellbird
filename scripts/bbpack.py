@@ -728,18 +728,34 @@ def _load_ed25519_seed(key_path: Path) -> bytes:
         raise BbpackError("Failed to load Ed25519 signing key (<redacted>)") from None
 
 
+def _ed25519_public_bytes_prefer_cryptography(seed: bytes) -> bytes:
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError:
+        return _ed25519_public_bytes_from_seed(seed)
+    try:
+        return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    except (UnsupportedAlgorithm, ValueError, TypeError):
+        raise BbpackError("Ed25519 public key derivation failed (<redacted>)") from None
+
+
 def public_key_hex_from_private_key(key_path: Path) -> str:
     seed = _load_ed25519_seed(key_path)
-    return _ed25519_public_bytes_from_seed(seed).hex()
+    return _ed25519_public_bytes_prefer_cryptography(seed).hex()
 
 
 def _sign_manifest_bytes(manifest_bytes: bytes, key_path: Path) -> bytes:
     seed = _load_ed25519_seed(key_path)
     try:
+        from cryptography.exceptions import UnsupportedAlgorithm
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     except ImportError:
         return _ed25519_sign_seed(seed, manifest_bytes).hex().encode("ascii")
-    sig_raw = Ed25519PrivateKey.from_private_bytes(seed).sign(manifest_bytes)
+    try:
+        sig_raw = Ed25519PrivateKey.from_private_bytes(seed).sign(manifest_bytes)
+    except (UnsupportedAlgorithm, ValueError, TypeError):
+        raise BbpackError("Ed25519 signing failed (<redacted>)") from None
     return sig_raw.hex().encode("ascii")
 
 
@@ -755,7 +771,7 @@ def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_he
     pub_bytes = bytes.fromhex(pubkey_hex)
     sig_raw = bytes.fromhex(sig_text)
     try:
-        from cryptography.exceptions import InvalidSignature
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     except ImportError:
         if not _ed25519_verify_raw(pub_bytes, sig_raw, manifest_bytes):
@@ -766,8 +782,8 @@ def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_he
         pub_key.verify(sig_raw, manifest_bytes)
     except InvalidSignature as exc:
         raise BbpackError("Ed25519 signature verification failed") from exc
-    except ValueError as exc:
-        raise BbpackError("Invalid Ed25519 public key bytes") from exc
+    except (UnsupportedAlgorithm, ValueError, TypeError) as exc:
+        raise BbpackError("Ed25519 signature verification backend error") from exc
 
 
 def _write_zip_entry_from_file(zf: zipfile.ZipFile, arc_path: str, src: Path, compress_type: int) -> None:
@@ -805,7 +821,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
 
     seed = secrets.token_bytes(32)
     pem_bytes = _encode_ed25519_pkcs8_pem(seed)
-    pub_hex = _ed25519_public_bytes_from_seed(seed).hex()
+    pub_hex = _ed25519_public_bytes_prefer_cryptography(seed).hex()
 
     tmp_path: Path | None = None
     try:
