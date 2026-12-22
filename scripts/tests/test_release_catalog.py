@@ -1,8 +1,11 @@
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
-from release_catalog import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from release_catalog import (  # noqa: E402
     GUIDE,
     MANIFEST,
     MIRRORS,

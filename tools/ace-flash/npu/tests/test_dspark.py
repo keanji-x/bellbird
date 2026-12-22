@@ -10,7 +10,7 @@ import numpy as np
 import onnx
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_fast_bundle as bfb
 import cache_graph as cg
 import calibrate_flash as cf

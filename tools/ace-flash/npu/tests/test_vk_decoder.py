@@ -2,12 +2,17 @@
 
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from pack_decoder_vk import (
+NPU_DIR = Path(__file__).resolve().parents[1]
+if str(NPU_DIR) not in sys.path:
+    sys.path.insert(0, str(NPU_DIR))
+
+from pack_decoder_vk import (  # noqa: E402
     BLOCK_SPECS,
     EXPECTED_SHAPES,
     MAGIC,
@@ -18,7 +23,7 @@ from pack_decoder_vk import (
     read_toc,
 )
 
-VK_DIR = Path(__file__).resolve().parent / "vk_decoder"
+VK_DIR = NPU_DIR / "vk_decoder"
 
 
 def _expected_bytes(name: str, shape: tuple[int, ...]) -> int:

@@ -13,7 +13,7 @@ import pytest
 from gguf import GGUFValueType, GGUFWriter
 from onnx import TensorProto, helper as h
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 REPO_ROOT = HERE.parents[2]
 for _p in (str(HERE), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tools" / "qtts-packer")):
     if _p not in sys.path:

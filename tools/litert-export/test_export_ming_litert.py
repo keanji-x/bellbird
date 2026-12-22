@@ -236,3 +236,36 @@ def test_canonical_20_subgraphs_decode_contract_and_source_resolution(tmp_path: 
     assert np.all(mask0[..., :40] == 0.0)
     assert np.all(mask0[..., 40:383] == -10000.0)
     assert mask0[0, 0, 0, 383] == 0.0
+
+
+def test_read_qtts_model_fp_validates_crc_and_version(tmp_path: Path):
+    import struct
+    import zlib
+
+    fp = bytes.fromhex("1a2af02c09f2b35b24005d87a872ce36")
+    meta = b'{"model_arch":"ming"}'
+    hdr = bytearray(128)
+    hdr[0:8] = b"QTTS0001"
+    struct.pack_into("<II", hdr, 8, 1, 0)
+    hdr[16:32] = fp
+    struct.pack_into("<QQQQQQQQI", hdr, 32, 128, len(meta), 0, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<I", hdr, 100, zlib.crc32(hdr[:100]) & 0xFFFFFFFF)
+
+    good = tmp_path / "good.qtts"
+    good.write_bytes(bytes(hdr) + meta)
+    assert MOD.read_qtts_model_fp(good) == fp.hex()
+
+    bad_crc_hdr = bytearray(hdr)
+    bad_crc_hdr[100] ^= 0xFF
+    bad_crc = tmp_path / "bad_crc.qtts"
+    bad_crc.write_bytes(bytes(bad_crc_hdr) + meta)
+    with pytest.raises(ValueError, match="CRC32"):
+        MOD.read_qtts_model_fp(bad_crc)
+
+    bad_ver_hdr = bytearray(hdr)
+    struct.pack_into("<I", bad_ver_hdr, 8, 2)
+    struct.pack_into("<I", bad_ver_hdr, 100, zlib.crc32(bad_ver_hdr[:100]) & 0xFFFFFFFF)
+    bad_ver = tmp_path / "bad_ver.qtts"
+    bad_ver.write_bytes(bytes(bad_ver_hdr) + meta)
+    with pytest.raises(ValueError, match="Unsupported QTTS version"):
+        MOD.read_qtts_model_fp(bad_ver)

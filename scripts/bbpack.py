@@ -39,7 +39,6 @@ from bellbird_tools.fs_safe import (  # noqa: E402
 )
 from bellbird_tools.qtts_header import (  # noqa: E402
     QTTS_HEADER_LEN as QTTS_HEADER_BYTES,
-    QTTS_MAGIC,
     read_qtts_header as _read_qtts_header,
     verify_qtts_header_bytes as _verify_qtts_header_bytes,
 )
@@ -52,7 +51,8 @@ MAX_SIGNATURE_BYTES = 256
 MAX_ZIP_ENTRIES = 512
 MAX_ZIP_CD_BYTES = 16 * 1024 * 1024
 MAX_ENTRY_BYTES = 6 * 1024 * 1024 * 1024
-MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
+# Keep parity with Android `BbpackInstaller.kt` (`MAX_TOTAL_BYTES = 12 GiB`).
+MAX_TOTAL_BYTES = 12 * 1024 * 1024 * 1024
 ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 HASH_CHUNK_BYTES = 1024 * 1024
 
@@ -728,15 +728,40 @@ def _load_ed25519_seed(key_path: Path) -> bytes:
         raise BbpackError("Failed to load Ed25519 signing key (<redacted>)") from None
 
 
+def _ed25519_public_bytes_prefer_cryptography(seed: bytes) -> bytes:
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    except ImportError:
+        return _ed25519_public_bytes_from_seed(seed)
+    try:
+        return (
+            Ed25519PrivateKey.from_private_bytes(seed)
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
+    except (UnsupportedAlgorithm, ValueError, TypeError):
+        raise BbpackError("Ed25519 public key derivation failed (<redacted>)") from None
+
+
 def public_key_hex_from_private_key(key_path: Path) -> str:
     seed = _load_ed25519_seed(key_path)
-    return _ed25519_public_bytes_from_seed(seed).hex()
+    return _ed25519_public_bytes_prefer_cryptography(seed).hex()
 
 
 def _sign_manifest_bytes(manifest_bytes: bytes, key_path: Path) -> bytes:
     seed = _load_ed25519_seed(key_path)
-    sig_hex = _ed25519_sign_seed(seed, manifest_bytes).hex()
-    return sig_hex.encode("ascii")
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError:
+        return _ed25519_sign_seed(seed, manifest_bytes).hex().encode("ascii")
+    try:
+        sig_raw = Ed25519PrivateKey.from_private_bytes(seed).sign(manifest_bytes)
+    except (UnsupportedAlgorithm, ValueError, TypeError):
+        raise BbpackError("Ed25519 signing failed (<redacted>)") from None
+    return sig_raw.hex().encode("ascii")
 
 
 def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_hex: str) -> None:
@@ -748,8 +773,22 @@ def _verify_ed25519_signature(manifest_bytes: bytes, sig_bytes: bytes, pubkey_he
         raise BbpackError(f"{SIGNATURE_NAME} is not valid ASCII") from exc
     if not ED25519_SIG_HEX_RE.match(sig_text):
         raise BbpackError(f"{SIGNATURE_NAME} must be 128 lowercase hex chars")
-    if not _ed25519_verify_raw(bytes.fromhex(pubkey_hex), bytes.fromhex(sig_text), manifest_bytes):
-        raise BbpackError("Ed25519 signature verification failed")
+    pub_bytes = bytes.fromhex(pubkey_hex)
+    sig_raw = bytes.fromhex(sig_text)
+    try:
+        from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        if not _ed25519_verify_raw(pub_bytes, sig_raw, manifest_bytes):
+            raise BbpackError("Ed25519 signature verification failed")
+        return
+    try:
+        pub_key = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        pub_key.verify(sig_raw, manifest_bytes)
+    except InvalidSignature as exc:
+        raise BbpackError("Ed25519 signature verification failed") from exc
+    except (UnsupportedAlgorithm, ValueError, TypeError) as exc:
+        raise BbpackError("Ed25519 signature verification backend error") from exc
 
 
 def _write_zip_entry_from_file(zf: zipfile.ZipFile, arc_path: str, src: Path, compress_type: int) -> None:
@@ -787,7 +826,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
 
     seed = secrets.token_bytes(32)
     pem_bytes = _encode_ed25519_pkcs8_pem(seed)
-    pub_hex = _ed25519_public_bytes_from_seed(seed).hex()
+    pub_hex = _ed25519_public_bytes_prefer_cryptography(seed).hex()
 
     tmp_path: Path | None = None
     try:

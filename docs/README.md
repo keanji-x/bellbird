@@ -1,11 +1,12 @@
 # Bellbird 开发文档导航
 
-Bellbird 当前聚焦于 **VoxCPM2 2.0B（48 kHz）** 与可选 **0.6B 情感导演模型**的端侧 NPU 离线听书优化，核心原生库 `libvoice_engine.so`（`~1.8 MB`）严守零厂商 SDK 污染，通过 ABI v3 按需加载独立加速器插件，异常时 fail-closed 回退至 Arm KleidiAI CPU。
+Bellbird 当前聚焦于 **VoxCPM2 2.0B（48 kHz）**、**Ming 3.0 TTS 0.5B**、**ACE Music Flash** 与可选 **0.6B 情感导演模型**的端侧 NPU 离线推理优化，核心原生库 `libvoice_engine.so`（`~1.8 MB`）严守零厂商 SDK 污染，通过 ABI v3 按需加载独立加速器插件，异常时 fail-closed 回退至 Arm KleidiAI CPU。
 
 ## 文档索引
 
 | 主题 | 文档 | 说明 |
 | :--- | :--- | :--- |
+| **目录与分层导航** | [Rust Crates 说明](../crates/README.md) · [离线工具说明](../tools/README.md) | 14-crate 沙漏分层职责，以及导出/打包/探测/评测工具目录地图 |
 | **手机适配（AI 领航 / 小白向）** | [AI 领航手册（中文）](AI_ONBOARDING.zh-CN.md) · [AI Playbook (EN)](AI_ONBOARDING.md) | 直接交给任意 AI，一步步完成手机检测、ADB 排障、硬件上报或 12 行 SoC PR |
 | **NPU 贡献与插件开发** | [NPU 贡献指南（中文）](CONTRIBUTING_NPU.zh-CN.md) · [Contributing NPU (EN)](CONTRIBUTING_NPU.md) | Level 0 硬件报告、Level 1 真机升格（`scripts/contrib-npu-verify.sh`）、Level 2 ABI v3 独立插件与 `verify-plugin` |
 | **配置化打包 APK** | [APK 打包指南（中文）](BUILD_APK.zh-CN.md) · [APK Build Guide (EN)](BUILD_APK.md) | `scripts/build-apk.py` + `build/profiles/`，默认 Full-NPU 精简打包，支持 `--bundle-prosody` 内嵌导演 |
@@ -35,14 +36,11 @@ PYTHONPATH=tools/qtts-packer pytest -q \
   tools/qnn-locdit-export/test_model_recipe.py \
   tools/qnn-locdit-export/test_lm_prefill.py \
   tools/qnn-locdit-export/test_export_common.py \
-  scripts/test_verify_npu_summary.py \
-  scripts/test_release_catalog.py \
-  scripts/test_device_guide_sync.py \
-  scripts/test_bbpack.py \
-  scripts/test_build_apk.py \
-  scripts/test_docs_links.py \
+  scripts/tests \
   tools/ming-export/test_ming_export.py \
-  tools/litert-export/test_export_ming_litert.py
+  tools/litert-export/test_export_ming_litert.py \
+  tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
+  tools/ace-flash/npu/tests/test_vk_decoder.py
 ```
 
 交叉编译 Android `arm64-v8a` 真实推理库（需提前安装 Rust `aarch64-linux-android` 目标与 Android NDK r29）：

@@ -46,7 +46,7 @@ cargo test -p voice-hal --features device-probe -- --test-threads=2
 PYTHONPATH=tools/qtts-packer pytest -q \
   tools/qtts-packer/tests \
   tools/qnn-locdit-export/test_compile_htp_offline.py \
-  scripts/test_verify_npu_summary.py
+  scripts/tests/test_verify_npu_summary.py
 
 # 4. Template plugin & ABI v3 compliance check (if touching HAL/plugin code)
 ./plugins/voice-plugin-template/build.sh --target host

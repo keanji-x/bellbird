@@ -15,11 +15,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import (
-    HOST_PACKAGE_NAME,
     LITERT_DUAL_ACCELERATOR_LIBS,
     LITERT_DUAL_OPTIONAL_LIBS,
     LITERT_DUAL_REQUIRED_LIBS,
-    QNN_ARCH_LIB_REGEX,
     QttsInfo,
     ResolvedPlan,
     _assert_direct_regular_file,
@@ -35,24 +33,20 @@ from . import (
     inspect_qtts_header,
     model_recipe,
     validate_accel_backend_id,
-    validate_safe_basename,
     validate_so_basename,
 )
 from .doctor import (
     ACE_MODEL_ID,
     _import_compile_htp_offline,
-    _verify_recipe_inputs,
     emit_litert_bundle_manifest,
     find_litert_subgraph_artifacts,
     find_subgraph_artifacts,
     validate_ace_bundle_dir,
 )
-from .profiles import plan_to_dict, resolve_bbpack_target_arch
+from .profiles import resolve_bbpack_target_arch
 from .toolchains import (
     _expected_keystore_sha256,
     _find_build_tools,
-    _resolve_flutter_cmd,
-    _resolve_java_home,
     discover_runtime_libs,
     list_online_adb_devices,
     resolve_adb_serial,

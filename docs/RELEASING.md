@@ -71,7 +71,7 @@ Manual schema rules for `build/release-manifest.json`:
 
 ```sh
 python3 scripts/release_catalog.py --refresh --notes-dir dist/release-notes
-pytest -q scripts/test_release_catalog.py
+pytest -q scripts/tests/test_release_catalog.py
 python3 scripts/release_catalog.py --refresh --check
 ```
 

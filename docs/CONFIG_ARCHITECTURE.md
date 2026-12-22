@@ -25,7 +25,7 @@ crates/voice-hal/                build/profiles/*.toml               crates/voic
 **Single Source of Truth** for SoC identity, Hexagon ISA tier, `native_w4a16` capability, and `target_tag`:
 
 - **Rust HAL** (`crates/voice-hal/build.rs`): code-generates `soc_registry_gen.rs` for runtime `DeviceProfile` classification and fail-closed `AccelAuthPolicy` (`Authoritative` / `AllowSelfProbe` / `Denied`).
-- **C++ QNN Plugin** (`crates/voice-hal/include/voice_soc_arches.h`): synced via `scripts/gen_soc_arches_header.py --check`.
+- **C++ / Kotlin / Dart Generated SoC Tables**: `scripts/gen_soc_arches_header.py --check` keeps all 3 targets in lockstep from `soc_registry.toml`: `crates/voice-hal/include/voice_soc_arches.h` (C++), `SocGuideSpecsGen.kt` (Android Kotlin), and `soc_arches_gen.dart` (Flutter Dart).
 - **Offline HTP Compiler** (`tools/qnn-locdit-export/compile_htp_offline.py`): resolves QNN `soc_model` and `native_w4a16` guards.
 - **APK Builder** (`scripts/build-apk.py`): requires a registered `accel.hexagon_arch` for `backend = "qnn"`, auto-derives `target_tag` (e.g. `qnn:v79`) and validates that `required_runtime_libs` includes all 5 baseline arch-matched QNN libraries (`libonnxruntime.so`, `libQnnHtp.so`, `libQnnHtpV<N>Skel.so`, `libQnnHtpV<N>Stub.so`, `libQnnSystem.so`, allowing extra libs while rejecting empty lists or mismatched generations), and fails fast if `slim_npu = true` is paired with `native_w4a16 = false` or missing any of the **5** Full-NPU subgraphs (`base_lm.p0`, `base_lm.p1`, `res_lm`, `locdit.b1`, `locenc.b1`, all stripped from CPU weights by `prune_npu_slim.py`).
 
@@ -39,7 +39,8 @@ crates/voice-hal/                build/profiles/*.toml               crates/voic
   - `_base.toml` *(model-agnostic & backend-agnostic base)*: `schema_version = 1`, `[native]` (`kleidiai-backend`, API 31), `[signing]`, `[audit]` (`16 KB` alignment + forbidden `QUERY_ALL_PACKAGES`; main app allows `INTERNET` strictly for model catalog/download with 100% offline inference, while custom TOMLs may opt-in to forbidding `INTERNET` and `--mode bbpack` emits signed pure-data `.bbpack` archives). Inherit from `_base` for CPU-only shells, non-QNN backends, non-`native_w4a16` hybrid targets (e.g. `v69`), or Hybrid `B=4` profiles (`slim_npu = false`).
   - `_voxcpm2_qnn_full.toml` *(VoxCPM2 2.0B Full-NPU QNN template)*: `extends = "_base"`, shared 5-subgraph Full-NPU VoxCPM2 (`base_lm.p0`, `base_lm.p1`, `res_lm`, `locdit.b1`, `locenc.b1`) + `slim_npu = true` + `quantize_embed_q8 = true` + QNN ORT settings + companion prosody defaults. Inherit from `_voxcpm2_qnn_full` only for `native_w4a16 = true` Qualcomm Hexagon Full-NPU buckets (`v73`/`v75`/`v79`/`v81`/`v85`).
   - `_ming_qnn.toml` *(Ming 3.0 QNN template)*: `extends = "_base"`, shared Ming 3.0 QNN configuration inherited by `ming-npu-v79`.
-- Selectable profiles: `shell`, `voxcpm2-core-qcom`, `voxcpm2-core-litert`, `voxcpm2-litert-hybrid`, `voxcpm2-npu-v69`, `voxcpm2-npu-v75`, `voxcpm2-npu-v79`, `voxcpm2-npu-v81`, `voxcpm2-npu-v85`, `ming-npu-v79`, and `ming-litert-npu`. Profiles inherit via `extends` and declare only their delta (`hexagon_arch`, `graph_dirs`, `runtime_libs_dir`, or LiteRT backend config).
+  - `_ace_qnn.toml` *(ACE Music Flash QNN template)*: `extends = "_base"`, shared ACE varlen HTP configuration inherited by `ace-npu-v79`.
+- Selectable profiles: `shell`, `voxcpm2-core-qcom`, `voxcpm2-core-litert`, `voxcpm2-litert-hybrid`, `voxcpm2-npu-v69`, `voxcpm2-npu-v75`, `voxcpm2-npu-v79`, `voxcpm2-npu-v81`, `voxcpm2-npu-v85`, `ming-npu-v79`, `ming-litert-npu`, and `ace-npu-v79`. Profiles inherit via `extends` and declare only their delta (`hexagon_arch`, `graph_dirs`, `runtime_libs_dir`, or LiteRT backend config).
 - Path & security guards in `scripts/build-apk.py`: `--config <path>` resolves relative to `Path.cwd()`; `extends` accepts only a single `[A-Za-z0-9_-]+` stem inside `build/profiles/` (no `/`, `\`, `..`); lexical symlink checks walk from `REPO_ROOT` through `build/` and `build/profiles/` before `.resolve()`; enforces cycle detection and `depth <= 4`, and always retains `DEFAULT_FORBID_PERMISSIONS`.
 - Optional machine-local overrides live in gitignored `build/local.toml` (`CLI > local.toml by_profile > local.toml global > profile TOML`).
 
@@ -59,7 +60,7 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
 | :--- | :--- | :--- |
 | `Auto` *(default)* | `auto` | Manifest/bundle-driven best effort: **FullAccel** (`base_lm.p0/p1 + res_lm + locdit.b1 + locenc.b1`, when `is_v2 && native_w4a16`) → **Hybrid B4** (`locdit.b4 + locenc.b4`, when `locdit.b4` in bundle) → **Hybrid B1** (`locdit.b1 + optional locenc.b1`) → **CpuOnly**. If FullAccel LM open fails, falls back cleanly to Hybrid (B4 if present, else B1). |
 | `CpuOnly` | `cpu` / `cpu-only` | Never touches plugins or staged manifests; immediately returns `ExecutionProfile::CpuOnly`. |
-| `Hybrid { prefer_batch4, offload_locenc }` | `hybrid` / `hybrid-b1` / `hybrid-b4` | Never loads LM shards; opens `locdit.b1`, optional `locdit.b4`, optional `locenc.b1`, and optional `locenc.b4` (only when both `locdit.b4` and `locenc.b1` opened). |
+| `Hybrid { prefer_batch4, offload_encoder }` | `hybrid` / `hybrid-b1` / `hybrid-b4` | Never loads LM shards; opens `locdit.b1`, optional `locdit.b4`, optional `locenc.b1`, and optional `locenc.b4` (only when both `locdit.b4` and `locenc.b1` opened). |
 | `FullAccel` | `full` / `full-accel` | Attempts Full-Accel (`base_lm.p0/p1 + res_lm + locdit.b1 + locenc.b1`, never opening `b4`); falls back to Hybrid B1 / CpuOnly if unavailable. |
 
 ### Unified `voice-cli` Accelerator Flags & Per-Subcommand Defaults
@@ -73,8 +74,8 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
 | :--- | :--- | :--- | :--- |
 | `synth` | `Auto` | `Sustained` | Full unified flags supported. |
 | `stream-sim` | `Auto` | `Balanced` | Exercises production 6-API streaming pipeline. |
-| `bench-vox2-batch` | `Hybrid { prefer_batch4: batch_size > 1, offload_locenc: true }` *(default `--batch-size 4` → `hybrid-b4`; `--batch-size 1` → `hybrid-b1`)* | `Sustained` | Rejects `--batch-size > 1` + `--accel-policy full`/`--htp-lm`. Under `--accel-policy auto`, if `FullAccel` activates, runs `effective_batch=1` and reports both `requested_batch` and `effective_batch` plus actual `htp_lm`. |
-| `bench-stage --stage locdit` | `Hybrid { prefer_batch4: false, offload_locenc: false }` | `Sustained` | Only `bench-stage` stage supporting accelerator offload. |
+| `bench-vox2-batch` | `Hybrid { prefer_batch4: batch_size > 1, offload_encoder: true }` *(default `--batch-size 4` → `hybrid-b4`; `--batch-size 1` → `hybrid-b1`)* | `Sustained` | Rejects `--batch-size > 1` + `--accel-policy full`/`--htp-lm`. Under `--accel-policy auto`, if `FullAccel` activates, runs `effective_batch=1` and reports both `requested_batch` and `effective_batch` plus actual `htp_lm`. |
+| `bench-stage --stage locdit` | `Hybrid { prefer_batch4: false, offload_encoder: false }` | `Sustained` | Only `bench-stage` stage supporting accelerator offload. |
 | `bench-stage` *(all other stages: `frontend`, `qwen-ar`, `vox-ar`, `code2wav`, `audiovae`, `resample`, `sonic`)* | `CpuOnly` | `Sustained` | Fixed CPU-only stages; explicitly reject `--plugin-dir`, `--graph-dir`, `--accel-perf`/`--htp-perf`, legacy HTP flags, and any `--accel-policy` other than `cpu`. |
 | `render-demo` | `FullAccel` when `--plugin-dir` is passed, else `CpuOnly` | `Sustained` | Explicit `--accel-policy` (including `cpu` with `--plugin-dir`), `--graph-dir`, and `--accel-perf` always override defaults. |
 
@@ -104,7 +105,7 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
 ### Recipe B — Add a New NPU Backend Plugin (e.g. LiteRT / Vulkan / CoreML)
 
 1. Implement the frozen 6-symbol `voice_accel_v3` C-ABI (`crates/voice-hal/include/voice_accel_plugin.h`) as `libvoice_plugin_<backend>.so`.
-2. Register `<backend>` in `DEFAULT_PLUGIN_BACKENDS` (`crates/voice-hal/src/plugin_abi.rs`) and authorize target SoCs in `soc_registry.toml` (or `AllowSelfProbe`).
+2. Register `<backend>` in `DEFAULT_PLUGIN_BACKENDS` (`crates/voice-hal/src/abi/plugin_abi.rs`) and authorize target SoCs in `soc_registry.toml` (or `AllowSelfProbe`).
 3. Add backend-specific graph staging & manifest emission in `scripts/build-apk.py` (Step 3 currently handles QNN `.ctx.onnx` / `.onnx` artifacts via `compile_htp_offline.py`; non-QNN backends need a matching staging branch that packages their native graph format and writes `accel_bundle_manifest.json`).
 4. Add a build profile with `extends = "_base"` and `[accel] backend = "<backend>"`, `target_tag = "<backend>:<subtag>"`, `subgraphs = [...]`, `required_runtime_libs = [...]`.
 5. Once `accel_bundle_manifest.json` declares the backend's `subgraphs`, `AccelPolicy::Auto` discovers and selects the active profile with zero changes to `voice-service` or `voice-contract`.
@@ -119,4 +120,4 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
   1. Pack the distilled `.qtts` (`dit_mean_mode = true`) and matching 5 Full-NPU subgraphs, then add a profile inheriting from `_voxcpm2_qnn_full` overriding `[model]` and `graph_dirs`.
 - **Future Full-NPU `B=4`**:
   - Current Full-NPU LM shards (`base_lm.p0`, `base_lm.p1`, `res_lm`) execute `B=1` only. Full-NPU `B=4` is a future extension once NPU `LM B=4` graphs and batched stateful KV sessions exist.
-- Validate any new variant with `cargo test --workspace` and `pytest scripts/test_build_apk.py`.
+- Validate any new variant with `cargo test --workspace` and `pytest scripts/tests/test_build_apk.py`.

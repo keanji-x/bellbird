@@ -9,37 +9,44 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 REPO_ROOT = HERE.parents[2]
 for _p in (str(HERE), str(REPO_ROOT / "tools" / "qtts-packer")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 
-def _ensure_optional_import_stubs() -> None:
-    """Allow importing pack_ace_qtts pure helpers when gguf/onnx are absent in minimal test envs."""
-    if "gguf" not in sys.modules:
-        try:
-            import gguf  # noqa: F401
-        except ModuleNotFoundError:
-            g = types.ModuleType("gguf")
-            g.GGUFReader = object
-            g.GGUFValueType = types.SimpleNamespace(ARRAY=9, UINT8=0)
-            sys.modules["gguf"] = g
-    if "onnx" not in sys.modules:
-        try:
-            import onnx  # noqa: F401
-        except ModuleNotFoundError:
-            o = types.ModuleType("onnx")
-            o.TensorProto = object
-            o.numpy_helper = types.ModuleType("onnx.numpy_helper")
-            o.helper = types.ModuleType("onnx.helper")
-            sys.modules["onnx"] = o
+def _import_pack_ace_qtts():
+    """Import pack_ace_qtts without leaking gguf/onnx stubs into the pytest session."""
+    injected: list[str] = []
+    try:
+        if "gguf" not in sys.modules:
+            try:
+                import gguf  # noqa: F401
+            except ModuleNotFoundError:
+                g = types.ModuleType("gguf")
+                g.GGUFReader = object
+                g.GGUFValueType = types.SimpleNamespace(ARRAY=9, UINT8=0)
+                sys.modules["gguf"] = g
+                injected.append("gguf")
+        if "onnx" not in sys.modules:
+            try:
+                import onnx  # noqa: F401
+            except ModuleNotFoundError:
+                o = types.ModuleType("onnx")
+                o.TensorProto = object
+                o.numpy_helper = types.ModuleType("onnx.numpy_helper")
+                o.helper = types.ModuleType("onnx.helper")
+                sys.modules["onnx"] = o
+                injected.append("onnx")
+        import pack_ace_qtts as mod  # noqa: E402
+        return mod
+    finally:
+        for name in injected:
+            sys.modules.pop(name, None)
 
 
-_ensure_optional_import_stubs()
-
-import pack_ace_qtts as paq  # noqa: E402
+paq = _import_pack_ace_qtts()
 from qtts_packer.format import QuantDType, inspect_qtts_container  # noqa: E402
 
 
