@@ -116,6 +116,43 @@ pub struct GeneratedSong {
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
 }
 
+thread_local! {
+    static ACTIVE_PIPELINES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Covers the entire `generate_streaming_*` lifetime (including GPU drain and join) so
+/// same-thread reentrancy always fails fast without blocking cross-thread NPU || GPU overlap.
+struct PipelineReentrantGuard {
+    key: usize,
+}
+
+impl PipelineReentrantGuard {
+    fn enter(pipe: &AceMusicPipeline) -> Result<Self, TtsError> {
+        let key = pipe as *const AceMusicPipeline as usize;
+        ACTIVE_PIPELINES.with(|active| {
+            let mut list = active.borrow_mut();
+            if list.contains(&key) {
+                return Err(TtsError::Internal(
+                    "AceMusicPipeline generation already in progress".into(),
+                ));
+            }
+            list.push(key);
+            Ok(Self { key })
+        })
+    }
+}
+
+impl Drop for PipelineReentrantGuard {
+    fn drop(&mut self) {
+        ACTIVE_PIPELINES.with(|active| {
+            let mut list = active.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|&k| k == self.key) {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
 /// Cancellable NPU stage gate allowing cross-segment NPU || GPU overlap while failing fast
 /// on same-thread reentrancy and waking waiters promptly on cancellation.
 struct NpuStageGate {
@@ -228,16 +265,55 @@ impl AceMusicPipeline {
         self.generate_streaming_with_hooks(req, cancel, on_progress, on_pcm_chunk, &mut |_| {})
     }
 
-    /// Run all stages end-to-end, releasing the NPU gate and invoking `on_npu_released` with
-    /// the finalized DiT latents once all flow windows complete and `FLOW_SHARDS` are parked,
-    /// before blocking to drain remaining GPU-decoded PCM chunks.
+    /// Run all stages end-to-end, invoking `on_npu_released` with the finalized DiT latents once
+    /// all flow windows complete and `FLOW_SHARDS` are parked (just before releasing the NPU gate
+    /// so waiters always observe published state), then draining remaining GPU-decoded PCM chunks.
     pub fn generate_streaming_with_hooks(
         &self, req: &MusicRequest, cancel: &CancelToken,
         on_progress: &mut dyn FnMut(MusicProgress),
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
         on_npu_released: &mut dyn FnMut(&[f32]),
     ) -> Result<GeneratedSongInfo, TtsError> {
+        self.generate_streaming_inner(
+            req,
+            cancel,
+            &mut || req.initial_reference_latents.clone(),
+            on_progress,
+            on_pcm_chunk,
+            on_npu_released,
+        )
+    }
+
+    /// Streaming variant that resolves `initial_reference_latents` only after acquiring the NPU
+    /// stage gate, guaranteeing visibility of any `Pending` anchor published by the preceding
+    /// stream before it released the gate.
+    pub fn generate_streaming_with_deferred_ref(
+        &self, req: &MusicRequest, cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        self.generate_streaming_inner(
+            req,
+            cancel,
+            resolve_reference,
+            on_progress,
+            on_pcm_chunk,
+            on_npu_released,
+        )
+    }
+
+    fn generate_streaming_inner(
+        &self, req: &MusicRequest, cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
+        let resolved_reference = resolve_reference();
         let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -313,13 +389,13 @@ impl AceMusicPipeline {
             if sd.frames < 4 || music_tokens.len() > sd.frames {
                 return false;
             }
-            if req.initial_reference_latents.is_none() {
+            if resolved_reference.is_none() {
                 return true;
             }
             let sd_redo = (sd.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
             let long_redo = (cfg.frames / 2).min(256).min(ROLLING_REDO_FRAMES);
-            let short_ref = resolve_effective_reference(req.initial_reference_latents.as_deref(), music_tokens.len(), sd.frames, sd_redo);
-            let long_ref = resolve_effective_reference(req.initial_reference_latents.as_deref(), music_tokens.len(), cfg.frames, long_redo);
+            let short_ref = resolve_effective_reference(resolved_reference.as_deref(), music_tokens.len(), sd.frames, sd_redo);
+            let long_ref = resolve_effective_reference(resolved_reference.as_deref(), music_tokens.len(), cfg.frames, long_redo);
             matches!((short_ref, long_ref), (None, None)) || matches!((short_ref, long_ref), (Some((_, sn)), Some((_, ln))) if sn == ln)
         });
         let (flow_shards, flow_frames) = match (&cfg.short_dit, use_short_dit) {
@@ -329,7 +405,7 @@ impl AceMusicPipeline {
         let flow_shard_refs = flow_shards.as_refs();
         let redo_frames = (flow_frames / 2).min(256).min(ROLLING_REDO_FRAMES);
         let (effective_ref, skip_frames) = match resolve_effective_reference(
-            req.initial_reference_latents.as_deref(),
+            resolved_reference.as_deref(),
             music_tokens.len(),
             flow_frames,
             redo_frames,
@@ -509,12 +585,13 @@ impl AceMusicPipeline {
                 }
             };
 
-            // Release the NPU gate immediately so a subsequent stream can overlap its
-            // NPU stages with this stream's remaining GPU decode drain.
-            drop(npu_guard.take());
+            // Invoke on_npu_released BEFORE dropping npu_guard (FLOW_SHARDS are already parked &
+            // dropped) so any waiter awakened by drop(npu_guard) is guaranteed to observe published
+            // speculative anchors and flags.
             if !cancel.is_cancelled() {
                 on_npu_released(&latents);
             }
+            drop(npu_guard.take());
 
             let mut drain_err: Option<TtsError> = None;
             if let Some(rx) = pcm_rx_opt.as_ref() {
@@ -1138,7 +1215,27 @@ mod tests {
     #[test]
     fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::Barrier;
+
+        struct WaitGate { open: Mutex<bool>, cv: Condvar }
+        impl WaitGate {
+            fn new() -> Self { Self { open: Mutex::new(false), cv: Condvar::new() } }
+            fn open(&self) {
+                *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.cv.notify_all();
+            }
+            fn wait_timeout(&self, dur: Duration) -> bool {
+                let deadline = std::time::Instant::now() + dur;
+                let mut g = self.open.lock().unwrap_or_else(|e| e.into_inner());
+                while !*g {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        return false;
+                    };
+                    let (n, _) = self.cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                    g = n;
+                }
+                true
+            }
+        }
 
         let tmp = crate::TempTestDir::new("pipe_cross_seg");
         let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
@@ -1151,31 +1248,29 @@ mod tests {
         };
         write_audits(&tmp.0, &cfg);
 
-        // Stream 1 blocks in GPU decode while holding gpu_barrier; Stream 2 MUST acquire NPU,
-        // run its NPU stage (tail), and hit gpu_barrier BEFORE Stream 1's GPU decode can finish.
-        // If NPU were still held across GPU decode, this Barrier would deadlock!
-        let gpu_barrier = Arc::new(Barrier::new(2));
+        // Stream 1 blocks in GPU decode waiting on s2_npu_done_gate; Stream 2 MUST acquire NPU,
+        // resolve Stream 1's published latent via deferred_ref, complete its NPU stage, and open
+        // s2_npu_done_gate BEFORE Stream 1's GPU decode can finish.
+        let s2_npu_done_gate = Arc::new(WaitGate::new());
         let stream1_in_gpu = Arc::new(AtomicBool::new(false));
         let stream2_npu_while_stream1_gpu = Arc::new(AtomicBool::new(false));
         let dec_calls = Arc::new(AtomicUsize::new(0));
         let stream1_release_count = Arc::new(AtomicUsize::new(0));
-        let stream2_npu_done = Arc::new(AtomicBool::new(false));
         let s1_gpu_done = Arc::new(AtomicBool::new(false));
+        let published_ref = Arc::new(Mutex::new(None::<Vec<f32>>));
 
         struct CrossDec {
             calls: Arc<AtomicUsize>,
             s1_in_gpu: Arc<AtomicBool>,
             s1_gpu_done: Arc<AtomicBool>,
-            s2_npu_done: Arc<AtomicBool>,
-            barrier: Arc<Barrier>,
+            s2_npu_done_gate: Arc<WaitGate>,
         }
         impl LatentDecoder for CrossDec {
             fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
                 let c = self.calls.fetch_add(1, Ordering::SeqCst);
                 if c == 0 {
                     self.s1_in_gpu.store(true, Ordering::SeqCst);
-                    self.barrier.wait();
-                    assert!(self.s2_npu_done.load(Ordering::SeqCst));
+                    assert!(self.s2_npu_done_gate.wait_timeout(Duration::from_secs(5)), "timed out waiting for stream 2 NPU");
                     self.s1_gpu_done.store(true, Ordering::SeqCst);
                 }
                 out.fill(0.0);
@@ -1193,8 +1288,7 @@ mod tests {
                 calls: dec_calls,
                 s1_in_gpu: stream1_in_gpu.clone(),
                 s1_gpu_done: s1_gpu_done.clone(),
-                s2_npu_done: stream2_npu_done.clone(),
-                barrier: gpu_barrier.clone(),
+                s2_npu_done_gate: s2_npu_done_gate.clone(),
             }),
         ));
         let req = MusicRequest {
@@ -1203,8 +1297,14 @@ mod tests {
             dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
         };
 
-        let s1_released_tx = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (p1, r1, rel1, rel_cnt1) = (pipe.clone(), req.clone(), s1_released_tx.clone(), stream1_release_count.clone());
+        let s1_released_tx = Arc::new(AtomicBool::new(false));
+        let (p1, r1, rel1, rel_cnt1, pub1) = (
+            pipe.clone(),
+            req.clone(),
+            s1_released_tx.clone(),
+            stream1_release_count.clone(),
+            published_ref.clone(),
+        );
         let t1 = std::thread::spawn(move || {
             p1.generate_streaming_with_hooks(
                 &r1,
@@ -1213,6 +1313,7 @@ mod tests {
                 &mut |_| {},
                 &mut |lat| {
                     assert_eq!(lat.len(), 50 * LATENT_DIM);
+                    *pub1.lock().unwrap() = Some(lat[..20 * LATENT_DIM].to_vec());
                     rel_cnt1.fetch_add(1, Ordering::SeqCst);
                     rel1.store(true, Ordering::Release);
                 },
@@ -1227,30 +1328,37 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // Stream 2 runs concurrently: its NPU phase completes and releases BEFORE Stream 1 finishes GPU!
-        let (p2, r2, s1_done_c, s2_done_c, ov_c, bar2) = (
+        // Stream 2 runs concurrently: deferred_ref sees Stream 1's published anchor after acquiring NPU gate.
+        let (p2, r2, s1_done_c, s2_gate, ov_c, pub2) = (
             pipe.clone(),
             req.clone(),
             s1_gpu_done.clone(),
-            stream2_npu_done.clone(),
+            s2_npu_done_gate,
             stream2_npu_while_stream1_gpu.clone(),
-            gpu_barrier,
+            published_ref,
         );
         let t2 = std::thread::spawn(move || {
-            p2.generate_streaming_with_hooks(
+            let mut saw_ref = false;
+            let info = p2.generate_streaming_with_deferred_ref(
                 &r2,
                 &CancelToken::new(),
+                &mut || {
+                    let r = pub2.lock().unwrap().clone();
+                    saw_ref = r.is_some();
+                    r
+                },
                 &mut |_| {},
                 &mut |_| {},
                 &mut |_| {
                     if !s1_done_c.load(Ordering::SeqCst) {
                         ov_c.store(true, Ordering::SeqCst);
                     }
-                    s2_done_c.store(true, Ordering::SeqCst);
-                    bar2.wait();
+                    s2_gate.open();
                 },
             )
-            .unwrap()
+            .unwrap();
+            assert!(saw_ref, "deferred_ref must observe stream 1 published anchor");
+            info
         });
 
         let info1 = t1.join().unwrap();
@@ -1258,6 +1366,26 @@ mod tests {
         assert_eq!((info1.frames, info2.frames), (50, 50));
         assert_eq!(stream1_release_count.load(Ordering::SeqCst), 1);
         assert!(stream2_npu_while_stream1_gpu.load(Ordering::SeqCst));
+
+        // Same-thread reentrancy inside BOTH on_npu_released AND GPU-drain on_pcm_chunk fails fast!
+        let mut reenter_rel_err = String::new();
+        let mut reenter_pcm_err = String::new();
+        let res = pipe.generate_streaming_with_hooks(
+            &req,
+            &CancelToken::new(),
+            &mut |_| {},
+            &mut |_| {
+                if reenter_pcm_err.is_empty() {
+                    reenter_pcm_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
+                }
+            },
+            &mut |_| {
+                reenter_rel_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
+            },
+        );
+        assert!(res.is_ok());
+        assert!(reenter_rel_err.contains("already in progress"), "on_npu_released reenter: {reenter_rel_err}");
+        assert!(reenter_pcm_err.contains("already in progress"), "on_pcm_chunk reenter: {reenter_pcm_err}");
 
         // Waiting on NpuStageGate cancels promptly (< 100 ms).
         let gate_guard = pipe.npu_gate.acquire(&CancelToken::new()).unwrap();
@@ -1351,17 +1479,18 @@ mod tests {
             },
             &mut |_| {},
             &mut |lat| {
-                // Verify NPU gate is already released when callback fires, and all DiT windows finished.
-                let gate_free = pipe.npu_gate.holder.lock().unwrap().is_none();
-                release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_free));
+                // on_npu_released runs after all DiT windows finished and FLOW_SHARDS are parked,
+                // while npu_guard is still held so waiters cannot wake before publication completes.
+                let gate_held = pipe.npu_gate.holder.lock().unwrap().is_some();
+                release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_held));
             },
         ).unwrap();
         assert_eq!(info.frames, 137);
         assert_eq!(release_events.len(), 1);
-        let (lat_len, tails, flow_prog, gate_free) = release_events[0];
+        let (lat_len, tails, flow_prog, gate_held) = release_events[0];
         assert_eq!(lat_len, 137 * LATENT_DIM);
         assert!(tails >= 3, "expected >= 3 DiT window tail runs before release, got {tails}");
         assert_eq!(flow_prog, Some((9, 9))); // 3 windows * (dit_steps=2 + 1) = 9
-        assert!(gate_free, "NPU gate must be released before on_npu_released runs");
+        assert!(gate_held, "on_npu_released must run before dropping npu_guard to order waiters");
     }
 }

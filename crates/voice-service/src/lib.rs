@@ -10,7 +10,7 @@ pub mod music;
 pub mod prosody;
 
 use music::{
-    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingAnchorState, MUSIC_SAMPLE_RATE,
+    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingAnchorStore, MUSIC_SAMPLE_RATE,
 };
 
 use std::path::{Path, PathBuf};
@@ -107,7 +107,7 @@ struct DefaultMusicBinding {
     protected: ProtectedHandle,
     model: Arc<dyn LoadedModel>,
     runner: Arc<dyn MusicRunner>,
-    rolling_anchor: Arc<Mutex<RollingAnchorState>>,
+    rolling_anchor: Arc<Mutex<RollingAnchorStore>>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
 }
@@ -604,7 +604,7 @@ fn init_with_output_and_config(
                     protected,
                     model,
                     runner,
-                    rolling_anchor: Arc::new(Mutex::new(RollingAnchorState::default())),
+                    rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
                     thermal,
                     source: key,
                 });
