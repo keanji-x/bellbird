@@ -51,7 +51,7 @@ For playback or loading problems, include your device model, Android version, Co
 
 [Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md)
 
-Supported hardware covers Qualcomm Snapdragon flagships with native `W4A16`: **`v85`** (8 Elite Gen 6), **`v81`** (8 Elite Gen 5), **`v79`** (8 Elite), **`v75`** (8 Gen 3), and **`v73`** (8 Gen 2; Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` pending real-device `soc_id` verification). **`v69`** (Snapdragon 8+/8 Gen 1 and earlier, lacking native `W4A16`) and pure-CPU generic builds are not supported. On MediaTek Dimensity (e.g. 9400+), the NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
+Supported hardware covers Qualcomm Snapdragon flagships with native `W4A16`: **`v85`** (8 Elite Gen 6), **`v81`** (8 Elite Gen 5), **`v79`** (8 Elite), **`v75`** (8 Gen 3, verified on real silicon), and **`v73`** (8 Gen 2; Snapdragon 8s Gen 3/4 and 7+ Gen 3 remain `detect_only` because QAIRT 2.53.0 confirms their `v73` HTP lacks native FP16 support—error `3110`—so they cannot load current FP16/mixed-FP16 `v73` packs without a future integer-only QDQ export). **`v69`** (Snapdragon 8+/8 Gen 1 and earlier, lacking native `W4A16`) and pure-CPU generic builds are not supported. On MediaTek Dimensity (e.g. 9400+), the NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
 
 ## Development and license
 

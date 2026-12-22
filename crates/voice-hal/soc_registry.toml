@@ -86,6 +86,22 @@ hexagon_arch = 79
 status = "verified"
 
 [[soc]]
+id = "sm8650"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Gen 3"
+# Dual real-device verified on Hexagon v75:
+#   - Issue #17: Lenovo Xiaoxin Pad Pro GT (TB710FU, SM8650Q 6-core tablet, soc_id=696)
+#   - Issue #68: Xiaomi 14 Pro (SM8650, 5s self-check verdict=HEALTHY, rtf=0.969, 5/5 HTP)
+# Linux qcom,ids.h: 557=SM8650 (unverified downstream candidate 577 omitted pending real-device confirm).
+model_tokens = ["SM8650", "SM8650Q"]
+soc_ids = [557, 696]
+qnn_soc_model = 57
+backend = "qnn"
+target_tag = "qnn:v75"
+hexagon_arch = 75
+status = "verified"
+
+[[soc]]
 id = "sm8475"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8+ Gen 1"
@@ -124,20 +140,6 @@ qnn_soc_model = 43
 backend = "qnn"
 target_tag = "qnn:v73"
 hexagon_arch = 73
-status = "compat"
-
-[[soc]]
-id = "sm8650"
-vendor = "qualcomm"
-marketing_name = "Snapdragon 8 Gen 3"
-# Linux qcom,ids.h: 557=SM8650 (unverified downstream candidate 577 omitted pending real-device confirm);
-# 696 is real-device SM8650Q 6-core tablet variant (Lenovo Xiaoxin Pad Pro GT TB710FU, Issue #17).
-model_tokens = ["SM8650", "SM8650Q"]
-soc_ids = [557, 696]
-qnn_soc_model = 57
-backend = "qnn"
-target_tag = "qnn:v75"
-hexagon_arch = 75
 status = "compat"
 
 [[soc]]
@@ -184,6 +186,9 @@ status = "compat"
 id = "sm8635"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8s Gen 3"
+# Absent from Linux mainline qcom,ids.h. QAIRT 2.53.0 empirical proof: Palawan, soc_model=68,
+# v73, lacks native HTP FP16 (error 3110: "The SocModel doesn't support FP16");
+# future support requires full integer-only zero-FP16 QDQ graphs.
 model_tokens = ["SM8635"]
 soc_ids = []
 qnn_soc_model = 0
@@ -196,6 +201,9 @@ status = "detect_only"
 id = "sm8735"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8s Gen 4"
+# Absent from Linux mainline qcom,ids.h. QAIRT 2.53.0 empirical proof: Bonito, soc_model=85,
+# v73, lacks native HTP FP16 (error 3110: "The SocModel doesn't support FP16");
+# future support requires full integer-only zero-FP16 QDQ graphs.
 model_tokens = ["SM8735"]
 soc_ids = []
 qnn_soc_model = 0
@@ -208,8 +216,11 @@ status = "detect_only"
 id = "sm7675"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 7+ Gen 3"
+# Real-device soc_id 632 (OnePlus Ace 3V PJF110, Issue #122); absent from Linux mainline qcom,ids.h.
+# QAIRT 2.53.0 empirical proof: Lamma, soc_model=70, v73, VTCM=4MB, lacks native HTP FP16
+# (error 3110: "The SocModel doesn't support FP16"); cannot load FP16/mixed-FP16 v73 packs.
 model_tokens = ["SM7675"]
-soc_ids = []
+soc_ids = [632]
 qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v73"
