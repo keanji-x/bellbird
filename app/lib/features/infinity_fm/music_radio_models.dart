@@ -128,6 +128,10 @@ enum MusicRenderMode {
   final int ditCache;
 }
 
+/// Default segment length aligned to exact 3x256f DiT windows (256+224+224 = 704f)
+/// and exact 7x128f/96s Vulkan blocks (128+6*96 = 704f), eliminating wasted tail work.
+const double kDefaultMusicSegmentDurationSecs = 28.16;
+
 /// Active radio tuning parameters serialized to `MusicRequestParams` JSON.
 class MusicTuneConfig {
   static const double fastStartDurationSecs = 5.12;
@@ -138,7 +142,7 @@ class MusicTuneConfig {
     this.customLyrics,
     this.bpm,
     this.keyscale,
-    this.durationSecs = 30.0,
+    this.durationSecs = kDefaultMusicSegmentDurationSecs,
     this.rollingContinuation = false,
     this.fastStart = false,
     this.renderMode = MusicRenderMode.extreme,
@@ -198,6 +202,7 @@ class MusicTuneConfig {
     String? rollingSessionId,
     bool? continueRolling,
     double? durationSecsOverride,
+    bool warmupOnly = false,
   }) {
     final sid = rollingSessionId?.trim() ?? '';
     final shouldContinue =
@@ -220,6 +225,7 @@ class MusicTuneConfig {
       'seed': seed < 0 ? 0 : seed,
       'continue_rolling': shouldContinue,
       if (sid.isNotEmpty) 'rolling_session_id': sid,
+      if (warmupOnly) 'warmup_only': true,
     };
     return jsonEncode(payload);
   }

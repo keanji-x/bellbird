@@ -583,6 +583,8 @@ pub struct MusicRequestParams {
     pub continue_rolling: bool,
     #[serde(default)]
     pub rolling_session_id: Option<String>,
+    #[serde(default)]
+    pub warmup_only: bool,
 }
 
 impl MusicRequestParams {
@@ -658,6 +660,7 @@ impl MusicRequestParams {
             loop_depth: None,
             continue_rolling: false,
             rolling_session_id: None,
+            warmup_only: false,
         }
     }
 }
@@ -733,8 +736,53 @@ pub(crate) trait MusicRunner: Send + Sync {
         )
     }
 
+    fn warmup(
+        &self,
+        _params: &MusicRequestParams,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        Ok(())
+    }
+
     fn window_frames(&self) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(any(feature = "ace", test))]
+fn params_to_ace_request(params: &MusicRequestParams) -> voice_ace::MusicRequest {
+    let mut sample_params = voice_ace::music::SampleParams::default();
+    if let Some(t) = params.temperature {
+        sample_params.temperature = t;
+    }
+    if let Some(k) = params.top_k {
+        sample_params.top_k = k;
+    }
+    if let Some(p) = params.top_p {
+        sample_params.top_p = p;
+    }
+    if let Some(r) = params.rep_penalty {
+        sample_params.rep_penalty = r;
+    }
+    voice_ace::MusicRequest {
+        prompt: voice_ace::frontend::SongPrompt {
+            caption: params.caption.clone(),
+            lyrics: params.lyrics.clone(),
+            duration_secs: params.duration_secs,
+            bpm: params.bpm,
+            keyscale: params.keyscale.clone(),
+            timesignature: params.timesignature.clone(),
+            language: params.language.clone(),
+        },
+        seed: params.seed,
+        sample_params,
+        dit_steps: params.dit_steps,
+        dit_cache: params.dit_cache,
+        loop_depth: params.loop_depth,
+        initial_reference_latents: None,
     }
 }
 
@@ -790,19 +838,6 @@ impl MusicRunner for AceRunnerAdapter {
         on_pcm_f32: &mut dyn FnMut(&[f32]),
         on_npu_released: &mut dyn FnMut(&[f32]),
     ) -> Result<Option<RollingLatentTail>, TtsError> {
-        let mut sample_params = voice_ace::music::SampleParams::default();
-        if let Some(t) = params.temperature {
-            sample_params.temperature = t;
-        }
-        if let Some(k) = params.top_k {
-            sample_params.top_k = k;
-        }
-        if let Some(p) = params.top_p {
-            sample_params.top_p = p;
-        }
-        if let Some(r) = params.rep_penalty {
-            sample_params.rep_penalty = r;
-        }
         let window_frames = self.0.window_frames();
         let mut validate_ref = || -> Option<Vec<f32>> {
             let ref_lat = resolve_reference()?;
@@ -815,23 +850,7 @@ impl MusicRunner for AceRunnerAdapter {
             }
             Some(ref_lat)
         };
-        let req = voice_ace::MusicRequest {
-            prompt: voice_ace::frontend::SongPrompt {
-                caption: params.caption.clone(),
-                lyrics: params.lyrics.clone(),
-                duration_secs: params.duration_secs,
-                bpm: params.bpm,
-                keyscale: params.keyscale.clone(),
-                timesignature: params.timesignature.clone(),
-                language: params.language.clone(),
-            },
-            seed: params.seed,
-            sample_params,
-            dit_steps: params.dit_steps,
-            dit_cache: params.dit_cache,
-            loop_depth: params.loop_depth,
-            initial_reference_latents: None,
-        };
+        let req = params_to_ace_request(params);
         let mut prog_cb = |p: voice_ace::MusicProgress| {
             let code = match p.stage {
                 voice_ace::MusicStage::EncodingText => MUSIC_STAGE_ENCODING_TEXT,
@@ -863,6 +882,15 @@ impl MusicRunner for AceRunnerAdapter {
             None
         };
         Ok(tail)
+    }
+
+    fn warmup(
+        &self,
+        params: &MusicRequestParams,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let req = params_to_ace_request(params);
+        self.0.warmup(&req, cancel)
     }
 
     fn window_frames(&self) -> Option<usize> {

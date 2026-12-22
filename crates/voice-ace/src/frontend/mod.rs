@@ -113,7 +113,7 @@ pub fn prepare_song(
         lm_prefix_ids.push(tok);
         lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
     }
-    let target_frames = (prompt.duration_secs * 25.0_f32).floor().clamp(2.0, max_frames as f32) as usize;
+    let target_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4).floor().clamp(2.0, max_frames as f64) as usize;
     if lm_prefix_ids.len().checked_add(target_frames).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("lm_prefix ({}) + target_frames ({target_frames}) > capacity ({})", lm_prefix_ids.len(), cfg.capacity)));
     }
@@ -166,8 +166,9 @@ mod tests {
         assert_eq!(prepare_song(&SongPrompt { lyrics: "  ".into(), ..p.clone() }, &tok, sp, &cfg, 768).unwrap().lyrics, "[Instrumental]");
         assert!(prepare_song(&p, &tok, sp, &varlen_cfg(64, 256, 384, 510), 768).is_err());
         assert!(prepare_song(&p, &tok, sp, &cfg, 1).is_err());
-        assert!(prepare_song(&SongPrompt { duration_secs: 30.72, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames == 768);
-        assert!(prepare_song(&SongPrompt { duration_secs: 5.12, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames == 128);
+        assert_eq!(prepare_song(&SongPrompt { duration_secs: 28.16, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames, 704);
+        assert_eq!(prepare_song(&SongPrompt { duration_secs: 30.72, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames, 768);
+        assert_eq!(prepare_song(&SongPrompt { duration_secs: 5.12, ..p.clone() }, &tok, sp, &cfg, 768).unwrap().target_frames, 128);
         // UTF-8 Chinese truncation never splits a 3-byte char and keeps full <|endoftext|>\n suffix.
         let zh_body = "末班车开过长街车窗里亮起了月亮";
         let zh_ids = encode_truncated_with_trailing(zh_body, &tok, &[sp.eos, 10], 12).unwrap();

@@ -18,6 +18,16 @@ internal class MusicChannelHandler(
 ) : TtsMethodHandler {
     override fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
+            "musicWarmup" -> {
+                val requestJson = call.argument<String>("requestJson").orEmpty()
+                val presetId = call.argument<String>("presetId").orEmpty()
+                if (requestJson.isBlank()) {
+                    result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
+                } else {
+                    musicPlayer.warmup(requestJson, presetId)
+                    result.success(mapOf("ok" to true, "code" to "OK"))
+                }
+            }
             "musicStartSegment" -> {
                 val requestJson = call.argument<String>("requestJson").orEmpty()
                 val segmentId = call.argument<String>("segmentId").orEmpty()

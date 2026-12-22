@@ -353,6 +353,7 @@ fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
             loop_depth: None,
             continue_rolling: false,
             rolling_session_id: None,
+            warmup_only: false,
         };
         params.validate().map_err(|e| format!("{e}"))?;
         MusicRequestMode::Params(Box::new(params))

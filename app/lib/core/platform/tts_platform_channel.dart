@@ -188,6 +188,14 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Stream<MusicPlaybackEvent> musicEvents() => _music.musicEvents();
   @override
+  Future<void> musicWarmup({
+    required String requestJson,
+    required String presetId,
+  }) => _music.musicWarmup(
+    requestJson: requestJson,
+    presetId: presetId,
+  );
+  @override
   Future<bool> musicStartSegment({
     required String requestJson,
     required String segmentId,

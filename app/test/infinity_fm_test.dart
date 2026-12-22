@@ -130,6 +130,8 @@ void main() {
       );
 
       const fallbackTune = MusicTuneConfig(presetId: 'lofi_piano');
+      expect(fallbackTune.durationSecs, kDefaultMusicSegmentDurationSecs);
+      expect(kDefaultMusicSegmentDurationSecs, 28.16);
       final fallbackJson =
           jsonDecode(fallbackTune.toRequestJson(seed: 42))
               as Map<String, dynamic>;
@@ -137,9 +139,17 @@ void main() {
         fallbackJson['caption'],
         RadioPreset.byId('lofi_piano').caption,
       );
+      expect(fallbackJson['duration_secs'], 28.16);
       expect(fallbackJson['bpm'], 84);
       expect(fallbackJson['continue_rolling'], isFalse);
       expect(fallbackJson.containsKey('rolling_session_id'), isFalse);
+      expect(fallbackJson.containsKey('warmup_only'), isFalse);
+
+      final warmupJson =
+          jsonDecode(fallbackTune.toRequestJson(seed: 0, warmupOnly: true))
+              as Map<String, dynamic>;
+      expect(warmupJson['warmup_only'], isTrue);
+      expect(warmupJson['duration_secs'], 28.16);
 
       const rollingTune = MusicTuneConfig(
         presetId: 'lofi_piano',
@@ -913,7 +923,7 @@ void main() {
       expect(req1['dit_steps'], 15);
       expect(req1['dit_cache'], 0);
 
-      // Auto-prebuffer always uses full 30.0s.
+      // Auto-prebuffer always uses full 28.16s default.
       final seg1 = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -928,7 +938,7 @@ void main() {
       final prebufReq =
           jsonDecode(fake.musicPrebufferCalls.first.requestJson)
               as Map<String, dynamic>;
-      expect(prebufReq['duration_secs'], 30.0);
+      expect(prebufReq['duration_secs'], 28.16);
       expect(prebufReq['loop_depth'], 2);
       expect(prebufReq['dit_steps'], 15);
       expect(prebufReq['dit_cache'], 0);
@@ -958,7 +968,7 @@ void main() {
       expect(tuneReq['dit_steps'], 8);
       expect(tuneReq['dit_cache'], 1);
 
-      // Post-EOF idle continuation -> full 30.0s (never fast-start).
+      // Post-EOF idle continuation -> full 28.16s (never fast-start).
       final segTune = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -967,11 +977,11 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(ctrl.durationMs, 30000);
+      expect(ctrl.durationMs, 28160);
       final contReq =
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
-      expect(contReq['duration_secs'], 30.0);
+      expect(contReq['duration_secs'], 28.16);
 
       // Restart from error -> 5.12s fast start.
       final segCont = fake.musicStartCalls.last.segmentId;
@@ -990,7 +1000,7 @@ void main() {
               as Map<String, dynamic>;
       expect(errRetryReq['duration_secs'], 5.12);
 
-      // Turning fastStart OFF sends full 30.0s even on active tune switch.
+      // Turning fastStart OFF sends full 28.16s even on active tune switch.
       await ctrl.applyTune(
         const MusicTuneConfig(
           presetId: 'morning_folk',
@@ -998,11 +1008,11 @@ void main() {
           renderMode: MusicRenderMode.turbo,
         ),
       );
-      expect(ctrl.durationMs, 30000);
+      expect(ctrl.durationMs, 28160);
       final fullReq =
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
-      expect(fullReq['duration_secs'], 30.0);
+      expect(fullReq['duration_secs'], 28.16);
 
       // Preserves fastStart=false across selectPreset as well.
       await ctrl.selectPreset('tea_chamber');
@@ -1228,7 +1238,7 @@ void main() {
       expect(
         (jsonDecode(fake.musicStartCalls.last.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        30.0,
+        28.16,
       );
 
       // Prebuffer failure during late wait auto restarts instead of hanging idle.
@@ -1244,7 +1254,7 @@ void main() {
       expect(
         (jsonDecode(fake.musicStartCalls.last.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        30.0,
+        28.16,
       );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -1269,7 +1279,7 @@ void main() {
       expect(
         (jsonDecode(fake.musicStartCalls.last.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        30.0,
+        28.16,
       );
       fake.musicPrebufferGate = null;
       prebufFailCtrl.dispose();
@@ -1324,12 +1334,12 @@ void main() {
       expect(
         (jsonDecode(localFake.musicStartCalls.first.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        30.0,
+        28.16,
       );
       expect(
         (jsonDecode(localFake.musicStartCalls.last.requestJson)
             as Map<String, dynamic>)['duration_secs'],
-        30.0,
+        28.16,
       );
       expect(localCtrl.waitingForLatePrebuffer, isFalse);
 
@@ -1591,7 +1601,7 @@ void main() {
       expect(sid1, isNotNull);
       expect(sid1, isNotEmpty);
       expect(req1['continue_rolling'], isFalse);
-      expect(req1['duration_secs'], 30.0);
+      expect(req1['duration_secs'], 28.16);
 
       // Crossing 30% auto-prebuffers with continue_rolling=true and SAME session ID.
       final seg1 = fake.musicStartCalls.first.segmentId;
@@ -1608,7 +1618,7 @@ void main() {
       final prebufReq = jsonDecode(fake.musicPrebufferCalls.first.requestJson) as Map<String, dynamic>;
       expect(prebufReq['continue_rolling'], isTrue);
       expect(prebufReq['rolling_session_id'], sid1);
-      expect(prebufReq['duration_secs'], 30.0);
+      expect(prebufReq['duration_secs'], 28.16);
 
       // Manual skipNext resets session ID and starts a fresh non-continuing motif.
       await ctrl.skipNext();
@@ -1616,7 +1626,7 @@ void main() {
       final sid2 = reqSkip['rolling_session_id'] as String?;
       expect(sid2, isNot(sid1));
       expect(reqSkip['continue_rolling'], isFalse);
-      expect(reqSkip['duration_secs'], 30.0);
+      expect(reqSkip['duration_secs'], 28.16);
 
       // Switching channel resets session ID and keeps rollingContinuation enabled.
       await ctrl.selectPreset('rainy_jazz');
@@ -1624,7 +1634,7 @@ void main() {
       final sid3 = reqPreset['rolling_session_id'] as String?;
       expect(sid3, isNot(sid2));
       expect(reqPreset['continue_rolling'], isFalse);
-      expect(reqPreset['duration_secs'], 30.0);
+      expect(reqPreset['duration_secs'], 28.16);
 
       // Disabling rollingContinuation clears rolling_session_id.
       await ctrl.applyTune(
@@ -1633,7 +1643,7 @@ void main() {
       final reqOff = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
       expect(reqOff['continue_rolling'], isFalse);
       expect(reqOff.containsKey('rolling_session_id'), isFalse);
-      expect(reqOff['duration_secs'], 30.0);
+      expect(reqOff['duration_secs'], 28.16);
     });
 
     test('M4: thermalLevel adapts prebuffer ratios (30%/50%/70%/paused) and critical blocks prebuffer', () async {
@@ -3514,12 +3524,12 @@ void main() {
         expect(
           (jsonDecode(localFake.musicStartCalls.first.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          30.0,
+          28.16,
         );
         expect(
           (jsonDecode(localFake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          30.0,
+          28.16,
         );
         expect(localCtrl.waitingForLatePrebuffer, isFalse);
 
@@ -3585,12 +3595,12 @@ void main() {
         expect(
           (jsonDecode(fake.musicStartCalls.first.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          30.0,
+          28.16,
         );
         expect(
           (jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>)['duration_secs'],
-          30.0,
+          28.16,
         );
       },
     );
@@ -3920,5 +3930,152 @@ void main() {
         localCtrl.dispose();
       },
     );
+  });
+
+  group('Background silent warmup dispatch', () {
+    test('activate and idle applyTune/selectPreset dispatch deduped warmup_only requests and skip when active', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(bridge: fake);
+
+      // Inactive controller never warms.
+      expect(fake.musicWarmupCalls, isEmpty);
+
+      // Activating while idle dispatches one warmup_only request for default 28.16s preset.
+      await ctrl.activate();
+      expect(fake.musicWarmupCalls.length, 1);
+      final w1 = fake.musicWarmupCalls.first;
+      expect(w1.presetId, 'lofi_piano');
+      final w1Json = jsonDecode(w1.requestJson) as Map<String, dynamic>;
+      expect(w1Json['warmup_only'], isTrue);
+      expect(w1Json['duration_secs'], 28.16);
+
+      // Re-applying identical tune while idle dedupes.
+      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'));
+      expect(fake.musicWarmupCalls.length, 1);
+
+      // Switching station while idle dispatches warmup for the new preset.
+      await ctrl.selectPreset('rainy_jazz');
+      expect(fake.musicWarmupCalls.length, 2);
+      expect(fake.musicWarmupCalls.last.presetId, 'rainy_jazz');
+      final w2Json = jsonDecode(fake.musicWarmupCalls.last.requestJson) as Map<String, dynamic>;
+      expect(w2Json['warmup_only'], isTrue);
+
+      // Changing renderMode while idle dispatches warmup for the new config.
+      await ctrl.applyTune(
+        const MusicTuneConfig(
+          presetId: 'rainy_jazz',
+          renderMode: MusicRenderMode.studio,
+        ),
+      );
+      expect(fake.musicWarmupCalls.length, 3);
+      final w3Json = jsonDecode(fake.musicWarmupCalls.last.requestJson) as Map<String, dynamic>;
+      expect(w3Json['dit_steps'], 15);
+      expect(w3Json['warmup_only'], isTrue);
+
+      // While playing/generating, applyTune starts playback instead of warming.
+      await ctrl.togglePlayPause();
+      final warmCountBeforePlay = fake.musicWarmupCalls.length;
+      await ctrl.selectPreset('city_pop');
+      expect(fake.musicWarmupCalls.length, warmCountBeforePlay);
+
+      // Deactivating and re-activating resets dedupe key so re-entry warms again.
+      await ctrl.deactivate();
+      await ctrl.activate();
+      expect(fake.musicWarmupCalls.length, warmCountBeforePlay + 1);
+      expect(fake.musicWarmupCalls.last.presetId, 'city_pop');
+
+      // Activating while native is already playing does NOT fire warmup.
+      final busyFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+        ..musicState = const MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: 'seg_native',
+          positionMs: 5000,
+          durationMs: 28160,
+        );
+      final busyCtrl = MusicRadioController(bridge: busyFake);
+      await busyCtrl.activate();
+      expect(busyFake.musicWarmupCalls, isEmpty);
+
+      busyCtrl.dispose();
+      ctrl.dispose();
+    });
+
+    test('swallows synchronous and asynchronous StateError from musicWarmup bridge without zone errors', () async {
+      final uncaught = <Object>[];
+      await runZonedGuarded(() async {
+        final syncFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..onMusicWarmup = (_, _) {
+            throw StateError('sync warmup boom');
+          };
+        final syncCtrl = MusicRadioController(bridge: syncFake);
+        await syncCtrl.activate();
+        await syncCtrl.selectPreset('rainy_jazz');
+        await pumpEventQueue();
+        expect(syncFake.musicWarmupCalls.length, 2);
+        syncCtrl.dispose();
+
+        final asyncFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..onMusicWarmup = (_, _) => Future<void>.error(StateError('async warmup boom'));
+        final asyncCtrl = MusicRadioController(bridge: asyncFake);
+        await asyncCtrl.activate();
+        await asyncCtrl.applyTune(
+          const MusicTuneConfig(
+            presetId: 'city_pop',
+            renderMode: MusicRenderMode.turbo,
+          ),
+        );
+        await pumpEventQueue();
+        expect(asyncFake.musicWarmupCalls.length, 2);
+        asyncCtrl.dispose();
+      }, (error, _) {
+        uncaught.add(error);
+      });
+      await pumpEventQueue();
+      expect(uncaught, isEmpty);
+    });
+
+    test('engineGeneration bump while active re-warms without deactivation and dedupes same generation', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(bridge: fake);
+
+      await ctrl.activate(engineGeneration: 1);
+      expect(fake.musicWarmupCalls.length, 1);
+
+      // Same generation notification stays deduped.
+      ctrl.onEngineGenerationChanged(1);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 1);
+
+      // Hot-reload to generation 2 while still active & idle re-dispatches warmup.
+      ctrl.onEngineGenerationChanged(2);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 2);
+      expect(fake.musicWarmupCalls.last.presetId, 'lofi_piano');
+      expect(
+        (jsonDecode(fake.musicWarmupCalls.last.requestJson)
+            as Map<String, dynamic>)['warmup_only'],
+        isTrue,
+      );
+
+      // Duplicate generation 2 stays deduped.
+      ctrl.onEngineGenerationChanged(2);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, 2);
+
+      // Generation bump while playing does NOT disturb playback or fire warmup.
+      await ctrl.togglePlayPause();
+      final countWhilePlaying = fake.musicWarmupCalls.length;
+      ctrl.onEngineGenerationChanged(3);
+      await pumpEventQueue();
+      expect(fake.musicWarmupCalls.length, countWhilePlaying);
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // Deactivating resets _activeEngineGeneration so re-activating on same generation re-warms.
+      await ctrl.deactivate();
+      await ctrl.activate(engineGeneration: 3);
+      expect(fake.musicWarmupCalls.length, countWhilePlaying + 1);
+
+      ctrl.dispose();
+    });
   });
 }
