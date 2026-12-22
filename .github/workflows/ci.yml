@@ -45,6 +45,9 @@ jobs:
       - name: Verify soc_registry.toml -> voice_soc_arches.h sync
         run: python3 scripts/gen_soc_arches_header.py --check
 
+      - name: Verify language_registry.toml -> LanguageRegistryGen.kt sync
+        run: python3 scripts/gen_language_registry.py --check
+
       - name: Check release catalog and support tables
         run: python3 scripts/release_catalog.py --check
 

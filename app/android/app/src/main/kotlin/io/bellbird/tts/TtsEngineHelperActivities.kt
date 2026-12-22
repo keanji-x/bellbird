@@ -4,18 +4,24 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import io.bellbird.tts.speech.LanguageRegistryGen
+import io.bellbird.tts.speech.SupportedLanguagesCache
 
 /**
  * Responds to Android's CHECK_TTS_DATA query so System TTS Settings & reading apps
- * (Legado / WeRead) immediately recognize Bellbird's built-in offline languages.
+ * (Legado / WeRead) immediately recognize the active model's offline languages.
+ * Reads [SupportedLanguagesCache] directly without loading `libvoice_engine.so`.
  */
 class CheckVoiceDataActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val availableVoices = SupportedLanguagesCache.get(applicationContext)
+            .mapNotNull(LanguageRegistryGen::androidVoiceTagFor)
+            .ifEmpty { listOf("zho-CHN", "eng-USA") }
         val resultIntent = Intent().apply {
             putStringArrayListExtra(
                 TextToSpeech.Engine.EXTRA_AVAILABLE_VOICES,
-                arrayListOf("zho-CHN", "eng-USA"),
+                ArrayList(availableVoices),
             )
             putStringArrayListExtra(
                 TextToSpeech.Engine.EXTRA_UNAVAILABLE_VOICES,
@@ -33,12 +39,8 @@ class CheckVoiceDataActivity : Activity() {
 class GetSampleTextActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val lang = intent?.getStringExtra("language")?.lowercase() ?: "zho"
-        val sample = if (lang == "eng" || lang == "en") {
-            "Across the quiet harbor, the first morning light touched the sails."
-        } else {
-            "那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。"
-        }
+        val lang = intent?.getStringExtra("language")
+        val sample = LanguageRegistryGen.sampleTextFor(lang)
         val resultIntent = Intent().apply {
             putExtra(TextToSpeech.Engine.EXTRA_SAMPLE_TEXT, sample)
         }

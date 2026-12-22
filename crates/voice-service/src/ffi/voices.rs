@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     create_voice_from_pcm, create_voice_from_style, delete_custom_voice, export_anchor_wav,
-    import_anchor_wav, list_custom_voices, list_style_presets, rename_custom_voice,
-    set_voices_dir, supports_style_control, supports_voice_cloning,
+    import_anchor_wav, list_custom_voices, list_style_presets, list_supported_languages,
+    rename_custom_voice, set_voices_dir, supports_style_control, supports_voice_cloning,
 };
 
 #[derive(Serialize)]
@@ -57,6 +57,14 @@ impl<'a> From<&'a StylePreset> for StylePresetJson<'a> {
             description: p.description,
         }
     }
+}
+
+/// Private adapter for the app bridge: returns the active model's declared canonical BCP-47
+/// primary language codes as a UTF-8 JSON array (falls back to `["zh","en"]` when uninitialized).
+/// Caller frees the returned pointer via [`super::voice_free_string`].
+#[no_mangle]
+pub extern "C" fn bellbird_list_supported_languages_json() -> *mut c_char {
+    serialize_to_c_json(&list_supported_languages()).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 /// Private adapter for the app bridge, outside the frozen public `voice_*` C-ABI.

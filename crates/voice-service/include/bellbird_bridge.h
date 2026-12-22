@@ -102,6 +102,7 @@ int32_t bellbird_batch_stream_take_alignment_tokens(
 );
 
 /* Style presets, custom voices & anchor WAV import/export (ffi/voices.rs) */
+char* bellbird_list_supported_languages_json(void);
 char* bellbird_list_style_presets_json(void);
 uint8_t bellbird_supports_style_control(void);
 VoiceStatus bellbird_set_voices_dir(const char* voices_dir);

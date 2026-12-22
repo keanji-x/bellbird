@@ -1,7 +1,10 @@
 package io.bellbird.tts
 
+import android.speech.tts.TextToSpeech
 import io.bellbird.tts.roles.VoiceEntry
 import io.bellbird.tts.speech.EngineInitGate
+import io.bellbird.tts.speech.LanguageRegistryGen
+import io.bellbird.tts.speech.SupportedLanguagesCache
 import io.bellbird.tts.speech.VoiceCatalog
 import io.bellbird.tts.speech.VoicePreferences
 import java.util.Locale
@@ -877,6 +880,170 @@ class BellbirdTtsMetadataTest {
                 preferredVoiceId = "custom_deleted_01",
                 requestedVoiceName = TtsMetadataResolver.COLD_START_ENGLISH_VOICE_ID,
                 lang = "eng",
+            ),
+        )
+    }
+
+    @Test
+    fun multilingualProjection_supportsVoxCpm2ThaiSpanishAndDropsThaiOnSwitchToMing() {
+        val voxSupported = listOf("zh", "en", "th", "es", "ja", "ko", "de", "fr")
+        val mingSupported = listOf("zh", "en", "de", "es", "fr", "ko", "ja")
+        val voxVoices = listOf(voxDefault, customZh)
+        val mingDefault = VoiceEntry("ming_default", "默认", "zh-CN", "")
+        val mingVoices = listOf(mingDefault)
+
+        // LanguageRegistryGen lookups across ISO-639-1, ISO-639-3, aliases, and BCP-47.
+        assertEquals("tha-THA", LanguageRegistryGen.androidVoiceTagFor("th"))
+        assertEquals("th_default", LanguageRegistryGen.syntheticAliasIdFor("th"))
+        assertEquals("th", LanguageRegistryGen.canonicalCode("tha"))
+        assertEquals("zh", LanguageRegistryGen.canonicalCode("cmn"))
+        assertEquals("tl", LanguageRegistryGen.canonicalCode("fil"))
+        assertEquals("he", LanguageRegistryGen.canonicalCode("iw"))
+        assertEquals("id", LanguageRegistryGen.canonicalCode("in"))
+        assertEquals("no", LanguageRegistryGen.canonicalCode("nb-NO"))
+        assertTrue(LanguageRegistryGen.sampleTextFor("th").contains("สายลม"))
+        assertTrue(LanguageRegistryGen.sampleTextFor("es-MX").startsWith("La brisa"))
+        assertEquals(30, LanguageRegistryGen.ALL.size)
+
+        // VoxCPM2 exposes zh, en, th, es consistently and routes every synthetic alias to active voice.
+        for ((lang, expectedAlias, expectedLocale) in listOf(
+            Triple("zh-CN", "zh_default", Locale.SIMPLIFIED_CHINESE),
+            Triple("en-US", "en_default", Locale.US),
+            Triple("th-TH", "th_default", Locale.forLanguageTag("th-TH")),
+            Triple("tha", "th_default", Locale.forLanguageTag("th-TH")),
+            Triple("es-ES", "es_default", Locale.forLanguageTag("es-ES")),
+            Triple("es-MX", "es_default", Locale.forLanguageTag("es-ES")),
+        )) {
+            assertTrue(TtsMetadataResolver.isSupportedLanguage(lang, voxSupported))
+            val defaultName = TtsMetadataResolver.resolveDefaultVoiceName(
+                voxVoices,
+                customZh.voiceId,
+                lang,
+                voxSupported,
+            )
+            assertEquals(expectedAlias, defaultName)
+            assertTrue(
+                TtsMetadataResolver.isValidVoiceName(
+                    voxVoices,
+                    customZh.voiceId,
+                    defaultName,
+                    voxSupported,
+                ),
+            )
+            val exposed = TtsMetadataResolver.resolveVoices(voxVoices, customZh.voiceId, voxSupported)
+            val entry = exposed.firstOrNull { it.voiceId == defaultName }
+            assertTrue("expected $defaultName in exposed voices", entry != null)
+            assertEquals(expectedLocale, Locale.forLanguageTag(entry!!.languageTag))
+            assertEquals(
+                customZh.voiceId,
+                TtsMetadataResolver.resolveSynthesisVoiceName(
+                    initializedVoices = voxVoices,
+                    preferredVoiceId = customZh.voiceId,
+                    requestedVoiceName = defaultName,
+                    lang = lang,
+                ),
+            )
+        }
+
+        // Exact vs regional variant vs unsupported availability codes.
+        assertEquals(
+            TextToSpeech.LANG_COUNTRY_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("th", "TH", null, voxSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_COUNTRY_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("tha", "THA", null, voxSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_COUNTRY_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("es", "", null, voxSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("es", "MX", null, voxSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("es-MX", null, null, voxSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_NOT_SUPPORTED,
+            TtsMetadataResolver.languageAvailability("th", "TH", null, mingSupported),
+        )
+        assertEquals(
+            TextToSpeech.LANG_NOT_SUPPORTED,
+            TtsMetadataResolver.languageAvailability("tha", "THA", null, mingSupported),
+        )
+
+        // Model switch VoxCPM2 -> Ming 3.0 via single-source SupportedLanguagesCache clears
+        // stale `th` and `th_default` immediately on both successful and failed reloads.
+        SupportedLanguagesCache.publish(voxSupported)
+        assertTrue("th" in SupportedLanguagesCache.getSnapshotOrDefault())
+        assertTrue(
+            TtsMetadataResolver.isValidVoiceName(
+                voxVoices,
+                customZh.voiceId,
+                "th_default",
+                SupportedLanguagesCache.getSnapshotOrDefault(),
+            ),
+        )
+
+        // Switch to Ming 3.0 (no Thai).
+        SupportedLanguagesCache.invalidate()
+        SupportedLanguagesCache.publish(mingSupported)
+        assertFalse("th" in SupportedLanguagesCache.getSnapshotOrDefault())
+        assertEquals(
+            TextToSpeech.LANG_NOT_SUPPORTED,
+            TtsMetadataResolver.languageAvailability("th", "TH", null, SupportedLanguagesCache.getSnapshotOrDefault()),
+        )
+        assertFalse(
+            TtsMetadataResolver.isValidVoiceName(
+                mingVoices,
+                mingDefault.voiceId,
+                "th_default",
+                SupportedLanguagesCache.getSnapshotOrDefault(),
+            ),
+        )
+        assertTrue(
+            TtsMetadataResolver.isValidVoiceName(
+                mingVoices,
+                mingDefault.voiceId,
+                "es_default",
+                SupportedLanguagesCache.getSnapshotOrDefault(),
+            ),
+        )
+        assertEquals(
+            TextToSpeech.LANG_COUNTRY_AVAILABLE,
+            TtsMetadataResolver.languageAvailability("es", "ES", null, SupportedLanguagesCache.getSnapshotOrDefault()),
+        )
+
+        // Failed reload invalidates stale VoxCPM2 cache back to conservative default (`zh`, `en`).
+        SupportedLanguagesCache.publish(voxSupported)
+        assertTrue("th" in SupportedLanguagesCache.getSnapshotOrDefault())
+        SupportedLanguagesCache.invalidate()
+        assertFalse("th" in SupportedLanguagesCache.getSnapshotOrDefault())
+        assertEquals(
+            LanguageRegistryGen.DEFAULT_SUPPORTED_LANGUAGES,
+            SupportedLanguagesCache.getSnapshotOrDefault(),
+        )
+        assertEquals(
+            TextToSpeech.LANG_NOT_SUPPORTED,
+            TtsMetadataResolver.languageAvailability("th", "TH", null, SupportedLanguagesCache.getSnapshotOrDefault()),
+        )
+        assertFalse(
+            TtsMetadataResolver.isValidVoiceName(
+                emptyList(),
+                VoicePreferences.DEFAULT_VOICE_ID,
+                "th_default",
+                SupportedLanguagesCache.getSnapshotOrDefault(),
+            ),
+        )
+        assertTrue(
+            TtsMetadataResolver.isValidVoiceName(
+                emptyList(),
+                VoicePreferences.DEFAULT_VOICE_ID,
+                "voxcpm_default",
+                SupportedLanguagesCache.getSnapshotOrDefault(),
             ),
         )
     }
