@@ -1,0 +1,333 @@
+// ExecMode::Stateless executor for static float32 ONNX graphs (incl. optional .pf16 / .v8 siblings).
+
+#include "plugin_internal.h"
+
+namespace voice_qnn_plugin {
+
+namespace {
+
+void setup_stateless_buffers(
+    const Ort::MemoryInfo&           mem_info,
+    const voice_qnn::StatelessPlan&  plan,
+    std::vector<std::vector<float>>& in_bufs,
+    std::vector<const char*>&        in_names,
+    std::vector<Ort::Value>&         in_tensors,
+    std::vector<std::vector<float>>& out_bufs,
+    std::vector<const char*>&        out_names,
+    std::vector<Ort::Value>&         out_tensors
+) {
+    const size_t n_in = plan.inputs.size();
+    in_bufs.resize(n_in);
+    in_names.resize(n_in);
+    in_tensors.reserve(n_in);
+    for (size_t i = 0; i < n_in; ++i) {
+        const auto& slot = plan.inputs[i];
+        in_bufs[i].assign(slot.numel, 0.0f);
+        in_names[i] = slot.name.c_str();
+        in_tensors.push_back(Ort::Value::CreateTensor<float>(
+            mem_info,
+            in_bufs[i].data(),
+            in_bufs[i].size(),
+            slot.shape.data(),
+            slot.shape.size()));
+    }
+    const size_t n_out = plan.outputs.size();
+    out_bufs.resize(n_out);
+    out_names.resize(n_out);
+    out_tensors.reserve(n_out);
+    for (size_t i = 0; i < n_out; ++i) {
+        const auto& slot = plan.outputs[i];
+        out_bufs[i].assign(slot.numel, 0.0f);
+        out_names[i] = slot.name.c_str();
+        out_tensors.push_back(Ort::Value::CreateTensor<float>(
+            mem_info,
+            out_bufs[i].data(),
+            out_bufs[i].size(),
+            slot.shape.data(),
+            slot.shape.size()));
+    }
+}
+
+}  // namespace
+
+int32_t init_stateless_executor(
+    QnnPluginHandle*                          h,
+    const std::vector<voice_qnn::TensorDesc>& in_descs,
+    const std::vector<voice_qnn::TensorDesc>& out_descs,
+    bool                                      aux_is_v8,
+    std::string*                              err_out
+) {
+    if (!aux_is_v8) h->aux_session.reset();
+
+    auto st = std::make_unique<StatelessState>();
+    std::string plan_err;
+    if (!voice_qnn::build_stateless_plan(in_descs, out_descs, kMaxBatch, &st->plan, &plan_err)) {
+        if (err_out) *err_out = "voice_accel_open_v3(" + h->subgraph_id + "): " + plan_err;
+        return VOICE_ACCEL_ERR_INVALID;
+    }
+    h->static_batch = st->plan.static_batch;
+
+    setup_stateless_buffers(
+        h->mem_info,
+        st->plan,
+        st->in_bufs, st->in_names, st->in_tensors,
+        st->out_bufs, st->out_names, st->out_tensors);
+
+    size_t max_in_slots = st->plan.inputs.size();
+    size_t max_out_slots = st->plan.outputs.size();
+
+    auto try_bind_alt = [&](Ort::Session* sess, uint32_t* perf_ptr, const char* label) -> bool {
+        if (!sess) return false;
+        try {
+            std::vector<voice_qnn::TensorDesc> alt_in_descs, alt_out_descs;
+            reflect_session_io(*sess, &alt_in_descs, &alt_out_descs);
+            auto alt = std::make_unique<StatelessAlt>();
+            std::string alt_err;
+            if (!voice_qnn::build_stateless_plan(
+                    alt_in_descs, alt_out_descs, kMaxBatch, &alt->plan, &alt_err)) {
+                VOICE_QNN_LOGW("%s: ignoring incompatible stateless %s sibling (%s)",
+                               h->subgraph_id.c_str(), label, alt_err.c_str());
+                return false;
+            }
+            alt->session = sess;
+            alt->last_perf_hint = perf_ptr;
+            setup_stateless_buffers(
+                h->mem_info, alt->plan,
+                alt->in_bufs, alt->in_names, alt->in_tensors,
+                alt->out_bufs, alt->out_names, alt->out_tensors);
+            max_in_slots = std::max(max_in_slots, alt->plan.inputs.size());
+            max_out_slots = std::max(max_out_slots, alt->plan.outputs.size());
+            st->alts.push_back(std::move(alt));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    if (h->lm_pf16_session != nullptr &&
+        !try_bind_alt(h->lm_pf16_session.get(), &h->pf16_last_perf_hint, "pf16")) {
+        clear_lm_pf16_state(h);
+    }
+    if (h->aux_session != nullptr &&
+        !try_bind_alt(h->aux_session.get(), &h->aux_last_perf_hint, "v8")) {
+        h->aux_session.reset();
+    }
+
+    st->plan_ptrs.reserve(1u + st->alts.size());
+    st->plan_ptrs.push_back(&st->plan);
+    for (const auto& alt : st->alts) {
+        st->plan_ptrs.push_back(&alt->plan);
+    }
+    st->scratch_in_map.resize(max_in_slots);
+    st->scratch_in_copy.resize(max_in_slots);
+    st->scratch_out_map.resize(max_out_slots);
+    st->scratch_out_copy.resize(max_out_slots);
+    st->scratch_zc_in.reserve(max_in_slots);
+    st->scratch_zc_out.reserve(max_out_slots);
+
+    h->state = std::move(st);
+    return VOICE_ACCEL_OK;
+}
+
+int32_t run_stateless(
+    QnnPluginHandle*           h,
+    const VoiceAccelRunParams* params,
+    const VoiceTensorIn*       inputs,
+    uint32_t                   n_in,
+    const VoiceTensorOut*      outputs,
+    uint32_t                   n_out
+) {
+    auto* st_ptr = std::get_if<std::unique_ptr<StatelessState>>(&h->state);
+    if (!st_ptr || !*st_ptr) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: stateless state missing");
+    }
+    auto& st = **st_ptr;
+
+    if (params->seq_pos != 0u) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): stateless graph requires seq_pos=0");
+    }
+    uint32_t max_b = st.plan.static_batch;
+    for (const auto& alt : st.alts) {
+        max_b = std::max(max_b, alt->plan.static_batch);
+    }
+    const uint32_t B = params->batch_size;
+    if (B == 0u || B > max_b) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_UNSUP,
+            "voice_accel_run_v3(" + h->subgraph_id + "): batch_size=" + std::to_string(B) +
+                " unsupported (allowed 1.." + std::to_string(max_b) + ")");
+    }
+    if (params->perf_hint >= h->run_opts_by_perf.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
+    }
+
+    std::lock_guard<std::mutex> lock(h->run_mu);
+    CallTimerGuard timer(h);
+
+    std::string match_err;
+    const size_t plan_idx = voice_qnn::select_stateless_plan_index(
+        st.plan_ptrs.data(), st.plan_ptrs.size(), B,
+        inputs, n_in, outputs, n_out,
+        st.scratch_in_map.data(), st.scratch_out_map.data(),
+        st.scratch_in_copy.data(), st.scratch_out_copy.data(),
+        &match_err);
+    if (plan_idx >= st.plan_ptrs.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): " + match_err);
+    }
+
+    const voice_qnn::StatelessPlan* active_plan = &st.plan;
+    Ort::Session* active_session = h->session.get();
+    uint32_t* active_last_perf_ptr = &h->session_last_perf_hint;
+    auto* active_in_bufs = &st.in_bufs;
+    auto* active_out_bufs = &st.out_bufs;
+    auto* active_in_names = &st.in_names;
+    auto* active_out_names = &st.out_names;
+    auto* active_in_tensors = &st.in_tensors;
+    auto* active_out_tensors = &st.out_tensors;
+    if (plan_idx > 0u) {
+        auto& alt = *st.alts[plan_idx - 1u];
+        active_plan = &alt.plan;
+        active_session = alt.session;
+        active_last_perf_ptr = alt.last_perf_hint;
+        active_in_bufs = &alt.in_bufs;
+        active_out_bufs = &alt.out_bufs;
+        active_in_names = &alt.in_names;
+        active_out_names = &alt.out_names;
+        active_in_tensors = &alt.in_tensors;
+        active_out_tensors = &alt.out_tensors;
+    }
+
+    const size_t n_slots_in = active_plan->inputs.size();
+    const size_t n_slots_out = active_plan->outputs.size();
+    bool exact_zero_copy = true;
+    for (size_t s = 0; s < n_slots_in; ++s) {
+        const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
+        const size_t copy_n = st.scratch_in_copy[s];
+        if (!all_finite(caller.data, copy_n)) {
+            return set_handle_error(
+                h, VOICE_ACCEL_ERR_INVALID,
+                "voice_accel_run_v3(" + h->subgraph_id + "): non-finite input tensor element");
+        }
+        if (copy_n != active_plan->inputs[s].numel) {
+            exact_zero_copy = false;
+        }
+    }
+    for (size_t s = 0; s < n_slots_out; ++s) {
+        if (st.scratch_out_copy[s] != active_plan->outputs[s].numel) {
+            exact_zero_copy = false;
+        }
+    }
+    // Disallow aliasing between caller input and output slices in zero-copy mode.
+    if (exact_zero_copy) {
+        for (size_t si = 0; si < n_slots_in && exact_zero_copy; ++si) {
+            const float* in_lo = inputs[st.scratch_in_map[si]].data;
+            const float* in_hi = in_lo + st.scratch_in_copy[si];
+            for (size_t so = 0; so < n_slots_out; ++so) {
+                const float* out_lo = outputs[st.scratch_out_map[so]].data;
+                const float* out_hi = out_lo + st.scratch_out_copy[so];
+                if (in_lo < out_hi && out_lo < in_hi) {
+                    exact_zero_copy = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    try {
+        uint32_t& active_last_perf = *active_last_perf_ptr;
+        const Ort::RunOptions& run_opts = select_run_opts(h, active_last_perf, params->perf_hint);
+
+        if (exact_zero_copy) {
+            struct ZeroCopyClearGuard {
+                std::vector<Ort::Value>& in;
+                std::vector<Ort::Value>& out;
+                ~ZeroCopyClearGuard() {
+                    in.clear();
+                    out.clear();
+                }
+            };
+            st.scratch_zc_in.clear();
+            st.scratch_zc_out.clear();
+            ZeroCopyClearGuard zc_guard{st.scratch_zc_in, st.scratch_zc_out};
+            for (size_t s = 0; s < n_slots_in; ++s) {
+                const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
+                const auto& slot = active_plan->inputs[s];
+                st.scratch_zc_in.push_back(Ort::Value::CreateTensor<float>(
+                    h->mem_info,
+                    const_cast<float*>(caller.data),
+                    slot.numel,
+                    slot.shape.data(),
+                    slot.shape.size()));
+            }
+            for (size_t s = 0; s < n_slots_out; ++s) {
+                const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
+                const auto& slot = active_plan->outputs[s];
+                st.scratch_zc_out.push_back(Ort::Value::CreateTensor<float>(
+                    h->mem_info,
+                    caller.data,
+                    slot.numel,
+                    slot.shape.data(),
+                    slot.shape.size()));
+            }
+            if (active_session == h->session.get()) ++h->primary_calls;
+            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+            else ++h->aux_calls;
+            const auto run_t0 = SteadyClock::now();
+            active_session->Run(
+                run_opts,
+                active_in_names->data(),
+                st.scratch_zc_in.data(),
+                st.scratch_zc_in.size(),
+                active_out_names->data(),
+                st.scratch_zc_out.data(),
+                st.scratch_zc_out.size());
+            timer.record_run(run_t0, SteadyClock::now());
+            active_last_perf = params->perf_hint;
+        } else {
+            for (size_t s = 0; s < n_slots_in; ++s) {
+                const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
+                const size_t copy_n = st.scratch_in_copy[s];
+                auto& dst = (*active_in_bufs)[s];
+                std::memcpy(dst.data(), caller.data, copy_n * sizeof(float));
+                if (copy_n < dst.size()) {
+                    std::fill(dst.begin() + static_cast<std::ptrdiff_t>(copy_n), dst.end(), 0.0f);
+                }
+            }
+            if (active_session == h->session.get()) ++h->primary_calls;
+            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+            else ++h->aux_calls;
+            const auto run_t0 = SteadyClock::now();
+            active_session->Run(
+                run_opts,
+                active_in_names->data(),
+                active_in_tensors->data(),
+                active_in_tensors->size(),
+                active_out_names->data(),
+                active_out_tensors->data(),
+                active_out_tensors->size());
+            timer.record_run(run_t0, SteadyClock::now());
+            active_last_perf = params->perf_hint;
+
+            for (size_t s = 0; s < n_slots_out; ++s) {
+                const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
+                std::memcpy(caller.data, (*active_out_bufs)[s].data(),
+                            st.scratch_out_copy[s] * sizeof(float));
+            }
+        }
+        h->last_error[0] = '\0';
+        return VOICE_ACCEL_OK;
+    } catch (const std::exception& e) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
+    } catch (...) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown stateless exception");
+    }
+}
+
+}  // namespace voice_qnn_plugin
