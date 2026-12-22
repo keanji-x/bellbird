@@ -8,6 +8,7 @@ import '../features/models/model_store_controller.dart';
 import '../features/infinity_fm/music_radio_controller.dart';
 import '../core/l10n/app_strings.dart';
 import '../core/capabilities/model_capabilities.dart';
+import '../core/capabilities/terminal_workspace.dart';
 import '../features/models/model_catalog.dart';
 import '../features/models/model_guide_info.dart';
 import '../features/tts_reading/reading_setup.dart';
@@ -16,15 +17,13 @@ import '../features/voice_studio/role_api.dart';
 import '../core/platform/tts_platform_channel.dart';
 import '../core/design/morandi_palettes.dart';
 import '../features/tts_reading/excerpt_editor_sheet.dart';
-import '../features/infinity_fm/infinity_fm_canvas.dart';
+import '../features/infinity_fm/infinity_fm_workspace.dart';
 import '../features/models/model_info_sheet.dart';
-import '../features/tts_reading/player_controls.dart';
 import '../features/infinity_fm/radio_library_sheet.dart';
 import '../features/infinity_fm/radio_tune_sheet.dart';
 import 'reading_settings_sheet.dart';
-import '../features/tts_reading/reading_window.dart';
+import '../features/tts_reading/tts_reading_workspace.dart';
 import '../features/voice_studio/role_menu.dart';
-import '../features/tts_reading/vertical_glass_vernier.dart';
 import 'voice_header.dart';
 import '../features/tts_reading/voice_list_sheet.dart';
 import '../features/diagnostics/benchmark_page.dart';
@@ -543,29 +542,47 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     unawaited(_ctrl.jumpToLine(lineIndex));
   }
 
+  TerminalWorkspace _resolveWorkspace({required bool showMissingModel}) {
+    final capabilities = _ctrl.capabilities;
+    if (!showMissingModel &&
+        _ctrl.engineStatus.ready &&
+        capabilities.modality == ModelModality.music) {
+      return InfinityFmWorkspace(
+        controller: _musicCtrl,
+        onOpenTune: _openRadioTuneSheet,
+        onOpenLibrary: _openRadioLibrarySheet,
+        onSaveFavorite: () => unawaited(_saveCurrentRadioClip()),
+      );
+    }
+    return TtsReadingWorkspace(
+      controller: _ctrl,
+      capabilities: capabilities,
+      requestId: _ctrl.requestId,
+      isMounted: () => mounted,
+      onOpenVoiceSheet: _openVoiceSheet,
+      onCreateRole: () => _manageRole(null),
+      onOpenExcerptSheet: _openExcerptSheet,
+      onOpenSettings: _openSettings,
+      onEnableReading: _enableReading,
+      onSwitchVoiceByDelta: (delta) => unawaited(_switchVoiceByDelta(delta)),
+      onOpenModelInfoSheet: _openModelInfoSheet,
+      onJumpToLine: _jumpToLine,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final showMissingModel = _ctrl.missingModel;
-    final isMusic =
-        !showMissingModel &&
-        _ctrl.engineStatus.ready &&
-        _ctrl.capabilities.modality == ModelModality.music;
-    final targetPalette = isMusic
-        ? _musicCtrl.palette
-        : _ctrl.currentVoice.palette;
-    final fromPalette = isMusic ? _musicCtrl.fromPalette : _ctrl.fromPalette;
-    final paletteEpoch = isMusic
-        ? 'music_${_musicCtrl.paletteEpoch}'
-        : 'tts_${_ctrl.paletteEpoch}';
+    final workspace = _resolveWorkspace(showMissingModel: showMissingModel);
     final content = PaletteTransitionScope(
-      fromPalette: fromPalette,
-      targetPalette: targetPalette,
-      epoch: paletteEpoch,
+      fromPalette: workspace.fromPalette,
+      targetPalette: workspace.targetPalette,
+      epoch: workspace.paletteEpoch,
       builder: (context, pal) => _buildSurfaceScaffold(
         pal: pal,
         body: showMissingModel
             ? _buildMissingModelBranch(pal)
-            : _buildReadyBranch(pal),
+            : _buildReadyBranch(pal, workspace),
       ),
     );
     if (AppLanguageScope.maybeOf(context) != null) return content;
@@ -628,36 +645,24 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Widget Function(bool compact, double maxHeight) _buildReadyBranch(
     MorandiPalette pal,
+    TerminalWorkspace workspace,
   ) {
-    return (compact, maxHeight) {
-      final request = _ctrl.requestId;
-      final capabilities = _ctrl.capabilities;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _buildHeaderSlot(pal, compact, capabilities),
-          if (_ctrl.voicesUnavailable &&
-              capabilities.modality == ModelModality.tts)
-            Expanded(child: _voiceLoadError(pal))
-          else ...[
-            Expanded(child: _buildCanvasSlot(pal, capabilities)),
-            _buildControlsSlot(
-              pal,
-              compact,
-              request,
-              capabilities,
-            ),
-          ],
-          SizedBox(height: compact ? 12 : maxHeight * 0.076),
-        ],
-      );
-    };
+    return (compact, maxHeight) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildHeaderSlot(pal, compact, workspace),
+        Expanded(child: workspace.buildCanvas(context, pal)),
+        if (workspace.showControls)
+          workspace.buildControls(context, pal, compact),
+        workspace.buildFooter(context, pal, compact, maxHeight),
+      ],
+    );
   }
 
   Widget _buildHeaderSlot(
     MorandiPalette pal,
     bool compact,
-    ModelCapabilities capabilities,
+    TerminalWorkspace workspace,
   ) {
     final s = AppStrings.of(context);
     final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
@@ -665,187 +670,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final modelLabel = _ctrl.engineStatus.ready
         ? safeModelDisplayLabel(_ctrl.engineStatus, s)
         : null;
-    final isMusic = capabilities.modality == ModelModality.music;
+    final header = workspace.headerConfig(context);
     return VoiceHeader(
       palette: pal,
       voice: _ctrl.currentVoice,
-      titleOverride: isMusic ? _musicCtrl.preset.localizedName(s) : null,
+      titleOverride: header.titleOverride,
       modelLabel: modelLabel,
-      isMusic: isMusic,
+      isMusic: header.isMusic,
       onSwitchModel: _openModelSelectionPage,
       htpActive: _ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null,
       showLoadingBadge: _ctrl.loading && _ctrl.showLoadingHint && !initTerminal,
       compact: compact,
-      playing: isMusic
-          ? _musicCtrl.isPlaying
-          : _ctrl.phase == PreviewPhase.playing,
-      amplitude: isMusic ? _musicCtrl.amplitude : _ctrl.amplitude,
-      onSelect: isMusic
-          ? _openRadioLibrarySheet
-          : capabilities.hasVoiceListAction
-          ? _openVoiceSheet
-          : null,
-      onCreate: capabilities.canCreateRole && _ctrl.catalog != null
-          ? () => _manageRole(null)
-          : null,
+      playing: header.playing,
+      amplitude: header.amplitude,
+      onSelect: header.onSelect,
+      onCreate: header.onCreate,
       onSettings: _openSettings,
-    );
-  }
-
-  Widget _buildCanvasSlot(
-    MorandiPalette pal,
-    ModelCapabilities capabilities,
-  ) {
-    return switch (capabilities.modality) {
-      ModelModality.tts => AnimatedOpacity(
-        opacity: _ctrl.loading && _ctrl.showLoadingHint ? 0.45 : 1.0,
-        duration: const Duration(milliseconds: 240),
-        child: _buildReader(pal, capabilities),
-      ),
-      ModelModality.music => InfinityFmCanvas(
-        palette: pal,
-        preset: _musicCtrl.preset,
-        tune: _musicCtrl.tune,
-        state: _musicCtrl.state,
-        stage: _musicCtrl.stage,
-        stageCurrent: _musicCtrl.stageCurrent,
-        stageTotal: _musicCtrl.stageTotal,
-        waitingForLatePrebuffer: _musicCtrl.waitingForLatePrebuffer,
-        prebufferStage: _musicCtrl.prebufferStage,
-        prebufferStageCurrent: _musicCtrl.prebufferStageCurrent,
-        prebufferStageTotal: _musicCtrl.prebufferStageTotal,
-        positionMs: _musicCtrl.positionMs,
-        durationMs: _musicCtrl.durationMs,
-        bufferedNext: _musicCtrl.bufferedNext,
-        bufferedMs: _musicCtrl.bufferedMs,
-        amplitude: _musicCtrl.amplitude,
-        playingFavoriteId: _musicCtrl.playingFavoriteId,
-        savedBannerActive: _musicCtrl.savedBannerActive,
-        saveFailedBanner: _musicCtrl.saveFailedBanner,
-        segmentsPlayed: _musicCtrl.segmentsPlayed,
-        errorMessage: _musicCtrl.errorMessage,
-        thermalLevel: _musicCtrl.thermalLevel,
-        rollingContinuation: _musicCtrl.tune.rollingContinuation,
-        onOpenTune: _openRadioTuneSheet,
-      ),
-    };
-  }
-
-  Widget _buildControlsSlot(
-    MorandiPalette pal,
-    bool compact,
-    int request,
-    ModelCapabilities capabilities,
-  ) {
-    if (capabilities.modality == ModelModality.music) {
-      return InfinityFmControls(
-        palette: pal,
-        compact: compact,
-        state: _musicCtrl.state,
-        waitingForLatePrebuffer: _musicCtrl.waitingForLatePrebuffer,
-        isFavorited: _musicCtrl.isCurrentSegmentFavorited,
-        savingFavorite: _musicCtrl.savingFavorite,
-        onTune: _openRadioTuneSheet,
-        onSkip: () => unawaited(_musicCtrl.skipNext()),
-        onPlayPause: () => unawaited(_musicCtrl.togglePlayPause()),
-        onFavorite: () => unawaited(_saveCurrentRadioClip()),
-        onLibrary: _openRadioLibrarySheet,
-      );
-    }
-    return PlayerControls(
-      palette: pal,
-      compact: compact,
-      phase: _ctrl.phase,
-      capabilities: capabilities,
-      roleMode: _ctrl.catalog != null,
-      showWaitHint: _ctrl.showWaitHint,
-      initProgress: _ctrl.initProgress,
-      showLoadingHint: _ctrl.showLoadingHint,
-      engineStatus: _ctrl.engineStatus,
-      prompt: _ctrl.reading.prompt,
-      hideMissingModelNotice: false,
-      onEdit: _openExcerptSheet,
-      onSettings: _openSettings,
-      onEnable: _enableReading,
-      onSkip: _switchVoiceByDelta,
-      onPlay: () {
-        if (mounted && request == _ctrl.requestId) {
-          unawaited(_ctrl.togglePlayPause());
-        }
-      },
-      onVoices: _openVoiceSheet,
-      onModelInfo: _openModelInfoSheet,
-    );
-  }
-
-  Widget _voiceLoadError(MorandiPalette palette) {
-    final strings = AppStrings.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(strings.voicesUnavailable, style: TextStyle(color: palette.ink)),
-          TextButton(
-            key: const Key('voice_error_settings_btn'),
-            onPressed: _openSettings,
-            child: Text(
-              strings.voiceSettingsTitle,
-              style: TextStyle(color: palette.ink),
-            ),
-          ),
-          TextButton(
-            key: const Key('retry_voice_load'),
-            onPressed: _ctrl.reloadVoices,
-            child: Text(strings.retry, style: TextStyle(color: palette.accent)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildReader(MorandiPalette pal, ModelCapabilities capabilities) {
-    final activeLine = _ctrl.activeLineIndex();
-    final visualProgress =
-        _ctrl.scrubProgress ??
-        _ctrl.timeline.sliderAt(activeLine, _ctrl.progress);
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onHorizontalDragEnd: !capabilities.supportsVoiceSwitching
-          ? null
-          : (details) {
-              final v = details.primaryVelocity ?? 0;
-              if (v.abs() > 260) {
-                unawaited(_switchVoiceByDelta(v < 0 ? 1 : -1));
-              }
-            },
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ReadingWindow(
-            key: ObjectKey(_ctrl.passage),
-            lines: _ctrl.passage.lines,
-            activeLine: activeLine,
-            ink: pal.ink,
-            onSelect: _jumpToLine,
-          ),
-          Positioned(
-            top: 46,
-            bottom: 28,
-            right: 2,
-            width: 48,
-            child: VerticalGlassVernier(
-              key: const Key('vertical_glass_vernier'),
-              palette: pal,
-              progress: visualProgress,
-              totalSeconds: _ctrl.totalSeconds,
-              lineCount: _ctrl.passage.lines.length,
-              onScrubUpdate: _ctrl.updateScrub,
-              onScrubCancel: _ctrl.cancelScrub,
-              onScrubEnd: _ctrl.finishScrub,
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
