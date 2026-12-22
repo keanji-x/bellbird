@@ -22,7 +22,7 @@ Bellbird is an open-source text-to-speech engine for Android with 100% offline N
 <!-- support:start -->
 Supports 5 generations of Qualcomm Snapdragon flagships (v85 / v81 / v79 / v75 / v73, Snapdragon 8 Gen 2+, QAIRT 2.53.0) plus experimental MediaTek Dimensity & Google Tensor NPU via bundled LiteRT v2.5.0; v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported. [Installation guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)
 
-1. **Install 1 Qualcomm multi-arch Core APK.** [Download 61.4 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.4.0/bellbird-v0.4.0-qcom-arm64.apk)
+1. **Install 1 Qualcomm multi-arch Core APK.** [Download 61.4 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.4.1/bellbird-v0.4.1-qcom-arm64.apk)
 2. **Open Bellbird and download `.bbpack` in-app.** Choose [ModelScope (CN)](https://modelscope.cn/models/KeanjiX/bellbird), [Hugging Face (Global)](https://huggingface.co/xiejiann/bellbird), or Local Folder.
 
 | Chipset | Arch | Device history | Model status |

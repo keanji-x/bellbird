@@ -45,7 +45,7 @@
   ],
   "notes": {
     "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
-    "v0.4.0": "Bellbird v0.4.0 正式版：内置 QAIRT 2.53.0（骁龙 5 代旗舰 v73/v75/v79/v81/v85）+ LiteRT v2.5.0（天玑/Tensor 实验 NPU）、< 2W 20 图全 NPU Ming 3.0 TTS 0.5B、不服跑个分、单 Core APK + 应用内直下签名 .bbpack。\n\nBellbird v0.4.0 stable: bundled QAIRT 2.53.0 (5 Snapdragon flagship generations v73/v75/v79/v81/v85) + LiteRT v2.5.0 (experimental Dimensity/Tensor NPU), < 2W 20-graph Full-NPU Ming 3.0 TTS 0.5B, in-app NPU benchmark, and single Core APK with signed .bbpack downloads."
+    "v0.4.1": "Bellbird 高通多架构主程序（v0.4.1），支持应用内选源直下 .bbpack 模型。\n\nBellbird Qualcomm multi-arch Core (v0.4.1) with in-app .bbpack downloads."
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
   "scope": {
@@ -54,11 +54,11 @@
   },
   "stable": {
     "core_qcom": {
-      "tag": "v0.4.0",
-      "file": "bellbird-v0.4.0-qcom-arm64.apk",
-      "version_code": 40099,
-      "bytes": 61424681,
-      "sha256": "9e9da0244b4724ff6400086992da38b484376bc7f9689ffaa4fa9e68e58a34f0"
+      "tag": "v0.4.1",
+      "file": "bellbird-v0.4.1-qcom-arm64.apk",
+      "version_code": 40199,
+      "bytes": 61424661,
+      "sha256": "be6cc4a58a13770491ea03fa8581bb54fe32bf05d186be0bbb9b8bd0b85579eb"
     },
     "detect": {
       "tag": "detect-v0.2.0",
