@@ -1262,8 +1262,10 @@ int32_t run_kv_pair_stateful(
         return Ort::Value::CreateTensor(buf.mem_info(bank.shared_mem_info, cpu_mi), buf.data(),
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
+    const OrtMemoryInfo* append_mi =
+        voice_qnn::kv_pair_append_uses_htp_shared() ? bank.append_shared_mem_info : nullptr;
     auto append_f16_tensor = [&](QnnPluginHandle::RecurrentBuf& buf, size_t elems, const int64_t* sh, size_t rank) {
-        return Ort::Value::CreateTensor(buf.mem_info(bank.append_shared_mem_info, cpu_mi), buf.data(),
+        return Ort::Value::CreateTensor(buf.mem_info(append_mi, cpu_mi), buf.data(),
                                         elems * sizeof(uint16_t), sh, rank, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
     };
     if (h_in && c_in) {
@@ -2358,7 +2360,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                         &append_htp_shared_enabled,
                         [&](const char* msg) {
                             VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
-                        });
+                        },
+                        voice_qnn::kv_pair_append_uses_htp_shared());
                 } catch (...) {
                     VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
                     set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
@@ -2739,8 +2742,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
                                 &bank->shared_mem_info, &bank->shared_alloc);
             if (bank->has_append) {
-                try_init_htp_shared(*h->aux_session, append_htp_shared_enabled, sg.c_str(), "append",
-                                    &bank->append_shared_mem_info, &bank->append_shared_alloc);
+                const bool use_append_shared =
+                    voice_qnn::kv_pair_append_uses_htp_shared() && append_htp_shared_enabled;
+                if (use_append_shared) {
+                    try_init_htp_shared(*h->aux_session, true, sg.c_str(), "append",
+                                        &bank->append_shared_mem_info, &bank->append_shared_alloc);
+                }
                 const auto& a = bank->append_spec;
                 size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u;
                 if (!checked_mul_size(a.layers, a.kv_heads, &t1) ||
@@ -2750,9 +2757,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     set_global_error("voice_accel_open_v3(" + sg + "): kv_pair append buffer overflow");
                     return VOICE_ACCEL_ERR_INVALID;
                 }
-                bank->k_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
-                bank->v_new_buf.assign_zero(bank->append_shared_alloc, kv_new_cap);
-                bank->taps_f16_buf.assign_zero(bank->append_shared_alloc, taps_cap);
+                OrtAllocator* append_buf_alloc = use_append_shared ? bank->append_shared_alloc : nullptr;
+                bank->k_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
+                bank->v_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
+                bank->taps_f16_buf.assign_zero(append_buf_alloc, taps_cap);
             }
             h->kv_pair = std::move(bank);
             h->static_batch = 1u;
@@ -2873,7 +2881,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         } else if (h->kv_pair != nullptr) {
             const char* p_tag = (h->kv_pair->shared_alloc != nullptr) ? "ok" : "fallback";
             if (h->kv_pair->has_append) {
-                const char* a_tag = (h->kv_pair->append_shared_alloc != nullptr) ? "ok" : "fallback";
+                const char* a_tag = !voice_qnn::kv_pair_append_uses_htp_shared()
+                                        ? "off"
+                                        : ((h->kv_pair->append_shared_alloc != nullptr) ? "ok" : "fallback");
                 htp_shared_tag = std::string(p_tag) + "/" + a_tag;
             } else {
                 htp_shared_tag = p_tag;
