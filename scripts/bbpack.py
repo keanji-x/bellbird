@@ -732,10 +732,15 @@ def _ed25519_public_bytes_prefer_cryptography(seed: bytes) -> bytes:
     try:
         from cryptography.exceptions import UnsupportedAlgorithm
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
     except ImportError:
         return _ed25519_public_bytes_from_seed(seed)
     try:
-        return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+        return (
+            Ed25519PrivateKey.from_private_bytes(seed)
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
     except (UnsupportedAlgorithm, ValueError, TypeError):
         raise BbpackError("Ed25519 public key derivation failed (<redacted>)") from None
 

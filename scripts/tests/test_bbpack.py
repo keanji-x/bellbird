@@ -525,6 +525,7 @@ def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch
     import builtins
     from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
     seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     other_seed = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
@@ -533,8 +534,18 @@ def test_ed25519_cryptography_and_stdlib_paths_match(tmp_path: Path, monkeypatch
     priv = tmp_path / "ed25519.pem"
     priv.write_bytes(bbpack._encode_ed25519_pkcs8_pem(seed))
     os.chmod(priv, 0o600)
-    expected_pub_hex = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw().hex()
-    other_pub_hex = Ed25519PrivateKey.from_private_bytes(other_seed).public_key().public_bytes_raw().hex()
+    expected_pub_hex = (
+        Ed25519PrivateKey.from_private_bytes(seed)
+        .public_key()
+        .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        .hex()
+    )
+    other_pub_hex = (
+        Ed25519PrivateKey.from_private_bytes(other_seed)
+        .public_key()
+        .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        .hex()
+    )
 
     # Path 1: prove `cryptography` actually executes for pubkey, sign, AND verify (never stdlib).
     def _forbid_stdlib(*_args, **_kwargs):
