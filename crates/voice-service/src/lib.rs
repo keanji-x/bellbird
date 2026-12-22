@@ -10,7 +10,7 @@ pub mod music;
 pub mod prosody;
 
 use music::{
-    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingLatentAnchor, MUSIC_SAMPLE_RATE,
+    MusicRequestParams, MusicRunner, MusicStreamHandle, RollingAnchorState, MUSIC_SAMPLE_RATE,
 };
 
 use std::path::{Path, PathBuf};
@@ -107,7 +107,7 @@ struct DefaultMusicBinding {
     protected: ProtectedHandle,
     model: Arc<dyn LoadedModel>,
     runner: Arc<dyn MusicRunner>,
-    rolling_anchor: Arc<Mutex<Option<RollingLatentAnchor>>>,
+    rolling_anchor: Arc<Mutex<RollingAnchorState>>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
 }
@@ -310,7 +310,7 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                     match runtime().unload_protected_take(b.protected) {
                         Ok(removed) => {
                             if let Ok(mut guard) = b.rolling_anchor.lock() {
-                                *guard = None;
+                                guard.clear();
                             }
                             drop(_init_guard);
                             drop((
@@ -604,7 +604,7 @@ fn init_with_output_and_config(
                     protected,
                     model,
                     runner,
-                    rolling_anchor: Arc::new(Mutex::new(None)),
+                    rolling_anchor: Arc::new(Mutex::new(RollingAnchorState::default())),
                     thermal,
                     source: key,
                 });

@@ -1,5 +1,7 @@
 //! Pull-mode 48 kHz stereo music generation stream and progress state for `voice-service`.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,6 +19,7 @@ pub const MUSIC_CHANNEL_DEPTH: usize = 8;
 pub const ROLLING_REF_FRAMES: usize = 128;
 pub const ROLLING_LATENT_DIM: usize = 128;
 pub const MAX_ROLLING_SESSION_ID_BYTES: usize = 128;
+const MAX_ROLLED_BACK_GENS: usize = 64;
 pub const SELF_CHECK_CAPTION: &str =
     "warm ambient lofi piano, soft vinyl crackle, relaxing study beat";
 
@@ -38,6 +41,145 @@ impl RollingLatentAnchor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct PendingRollingAnchor {
+    gen: u64,
+    anchor: RollingLatentAnchor,
+    dep_gen: Option<u64>,
+}
+
+/// Dual-slot Rolling Latent anchor state supporting speculative `pending` publication on NPU
+/// release, atomic promotion to `committed` on clean EOF, and orphan-safe rollback on failure.
+#[derive(Debug, Default)]
+pub struct RollingAnchorState {
+    committed: Option<RollingLatentAnchor>,
+    pending: Option<PendingRollingAnchor>,
+    next_anchor_gen: u64,
+    rolled_back_gens: VecDeque<u64>,
+}
+
+impl RollingAnchorState {
+    pub fn clear(&mut self) {
+        self.committed = None;
+        self.pending = None;
+        self.rolled_back_gens.clear();
+    }
+
+    fn is_rolled_back(&self, gen: u64) -> bool {
+        self.rolled_back_gens.contains(&gen)
+    }
+
+    fn record_rolled_back(&mut self, gen: u64) {
+        if gen == 0 || self.rolled_back_gens.contains(&gen) {
+            return;
+        }
+        if self.rolled_back_gens.len() >= MAX_ROLLED_BACK_GENS {
+            self.rolled_back_gens.pop_front();
+        }
+        self.rolled_back_gens.push_back(gen);
+    }
+
+    fn alloc_gen(&mut self) -> u64 {
+        self.next_anchor_gen = self.next_anchor_gen.wrapping_add(1);
+        if self.next_anchor_gen == 0 {
+            self.next_anchor_gen = 1;
+        }
+        self.next_anchor_gen
+    }
+
+    fn read_for_session(&self, sid: &str) -> (Option<Vec<f32>>, Option<u64>) {
+        if let Some(p) = self.pending.as_ref() {
+            let dep_ok = p.dep_gen.is_none_or(|d| !self.is_rolled_back(d));
+            if p.anchor.session_id == sid
+                && p.anchor.is_valid()
+                && !self.is_rolled_back(p.gen)
+                && dep_ok
+            {
+                return (Some(p.anchor.latents.clone()), Some(p.gen));
+            }
+        }
+        if let Some(c) = self.committed.as_ref() {
+            if c.session_id == sid && c.is_valid() {
+                return (Some(c.latents.clone()), None);
+            }
+        }
+        (None, None)
+    }
+
+    fn publish_pending(&mut self, anchor: RollingLatentAnchor, dep_gen: Option<u64>) -> Option<u64> {
+        if !anchor.is_valid() {
+            return None;
+        }
+        if dep_gen.is_some_and(|d| self.is_rolled_back(d)) {
+            return None;
+        }
+        let gen = self.alloc_gen();
+        self.pending = Some(PendingRollingAnchor {
+            gen,
+            anchor,
+            dep_gen,
+        });
+        Some(gen)
+    }
+
+    fn rollback(&mut self, my_gen: u64) {
+        if my_gen == 0 {
+            return;
+        }
+        self.record_rolled_back(my_gen);
+        if let Some(p) = self.pending.as_ref() {
+            if p.gen == my_gen || p.dep_gen == Some(my_gen) {
+                let child_gen = p.gen;
+                self.pending = None;
+                if child_gen != my_gen {
+                    self.record_rolled_back(child_gen);
+                }
+            }
+        }
+    }
+
+    fn commit_clear(&mut self) {
+        self.committed = None;
+        if let Some(p) = self.pending.take() {
+            self.record_rolled_back(p.gen);
+        }
+    }
+
+    fn commit_set(
+        &mut self,
+        my_gen: Option<u64>,
+        dep_gen: Option<u64>,
+        candidate: RollingLatentAnchor,
+    ) {
+        let tainted = dep_gen.is_some_and(|d| self.is_rolled_back(d))
+            || my_gen.is_some_and(|g| self.is_rolled_back(g));
+        if let Some(g) = my_gen {
+            if self.pending.as_ref().is_some_and(|p| p.gen == g) {
+                self.pending = None;
+            }
+            if tainted {
+                self.record_rolled_back(g);
+            }
+        }
+        if tainted {
+            return;
+        }
+        if candidate.is_valid() {
+            self.committed = Some(candidate);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn committed_ref(&self) -> Option<&RollingLatentAnchor> {
+        self.committed.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ref(&self) -> Option<&RollingLatentAnchor> {
+        self.pending.as_ref().map(|p| &p.anchor)
+    }
+}
+
 /// Trailing latent slice returned by a [`MusicRunner`] after a successful generation.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RollingLatentTail {
@@ -45,7 +187,6 @@ pub(crate) struct RollingLatentTail {
     pub(crate) frames: usize,
 }
 
-#[cfg(any(feature = "kleidiai-backend", test))]
 impl RollingLatentTail {
     pub(crate) fn from_full_latents(
         latents: &[f32],
@@ -84,17 +225,28 @@ pub const MUSIC_STAGE_RENDERING_FLOW: u8 = 2;
 pub const MUSIC_STAGE_DECODING_AUDIO: u8 = 3;
 pub const MUSIC_STAGE_DONE: u8 = 4;
 
+pub const MUSIC_FLAG_NPU_RELEASED: u8 = 1;
+
 /// C-ABI compatible snapshot of background music generation progress (pull-only, zero JNI callbacks).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BellbirdMusicProgress {
     pub stage: u8,
-    pub _pad: [u8; 3],
+    pub flags: u8,
+    pub _pad: [u8; 2],
     pub current: u32,
     pub total: u32,
     pub _pad2: u32,
     pub emitted_samples: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<BellbirdMusicProgress>() == 24);
+const _: () = assert!(std::mem::align_of::<BellbirdMusicProgress>() == 8);
+const _: () = assert!(std::mem::offset_of!(BellbirdMusicProgress, stage) == 0);
+const _: () = assert!(std::mem::offset_of!(BellbirdMusicProgress, flags) == 1);
+const _: () = assert!(std::mem::offset_of!(BellbirdMusicProgress, current) == 4);
+const _: () = assert!(std::mem::offset_of!(BellbirdMusicProgress, total) == 8);
+const _: () = assert!(std::mem::offset_of!(BellbirdMusicProgress, emitted_samples) == 16);
 
 /// Strictly validated parameters parsed from `bellbird_music_open_stream` JSON.
 #[derive(Debug, Clone, Deserialize)]
@@ -248,6 +400,22 @@ pub(crate) trait MusicRunner: Send + Sync {
         on_progress: &mut dyn FnMut(u8, u32, u32),
         on_pcm_f32: &mut dyn FnMut(&[f32]),
     ) -> Result<Option<RollingLatentTail>, TtsError>;
+
+    fn run_streaming_with_hooks(
+        &self,
+        params: &MusicRequestParams,
+        initial_reference: Option<&[f32]>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        _on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming(params, initial_reference, cancel, on_progress, on_pcm_f32)
+    }
+
+    fn window_frames(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -262,6 +430,25 @@ impl MusicRunner for AceRunnerAdapter {
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(u8, u32, u32),
         on_pcm_f32: &mut dyn FnMut(&[f32]),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming_with_hooks(
+            params,
+            initial_reference,
+            cancel,
+            on_progress,
+            on_pcm_f32,
+            &mut |_| {},
+        )
+    }
+
+    fn run_streaming_with_hooks(
+        &self,
+        params: &MusicRequestParams,
+        initial_reference: Option<&[f32]>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
     ) -> Result<Option<RollingLatentTail>, TtsError> {
         let mut sample_params = voice_ace::music::SampleParams::default();
         if let Some(t) = params.temperature {
@@ -319,9 +506,13 @@ impl MusicRunner for AceRunnerAdapter {
                 u32::try_from(p.total).unwrap_or(u32::MAX),
             );
         };
-        let info = self
-            .0
-            .generate_streaming(&req, cancel, &mut prog_cb, on_pcm_f32)?;
+        let info = self.0.generate_streaming_with_hooks(
+            &req,
+            cancel,
+            &mut prog_cb,
+            on_pcm_f32,
+            on_npu_released,
+        )?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -333,12 +524,20 @@ impl MusicRunner for AceRunnerAdapter {
         };
         Ok(tail)
     }
+
+    fn window_frames(&self) -> Option<usize> {
+        self.0.window_frames()
+    }
 }
 
 enum RollingAnchorUpdate {
     Preserve,
     Clear,
-    Set(RollingLatentAnchor),
+    Set {
+        my_gen: Option<u64>,
+        dep_gen: Option<u64>,
+        candidate: RollingLatentAnchor,
+    },
 }
 
 enum MusicStreamMsg {
@@ -349,10 +548,11 @@ enum MusicStreamMsg {
 
 struct MusicReaderState {
     rx: Option<Receiver<MusicStreamMsg>>,
-    rolling_anchor: Option<Arc<Mutex<Option<RollingLatentAnchor>>>>,
+    rolling_anchor: Option<Arc<Mutex<RollingAnchorState>>>,
     pending: Vec<u8>,
     pending_off: usize,
     finished: bool,
+    eof_committed: bool,
 }
 
 /// Opaque Pull-mode 48 kHz stereo music generation stream.
@@ -363,6 +563,7 @@ pub struct MusicStreamHandle {
     reader: Mutex<MusicReaderState>,
     cancel: CancelToken,
     progress: Arc<Mutex<BellbirdMusicProgress>>,
+    published_gen: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
     _lease: Option<NpuLeaseGuard>,
 }
@@ -372,34 +573,36 @@ impl MusicStreamHandle {
         runner: Arc<dyn MusicRunner>,
         params: MusicRequestParams,
         cancel: CancelToken,
-        rolling_anchor: Option<Arc<Mutex<Option<RollingLatentAnchor>>>>,
+        rolling_anchor: Option<Arc<Mutex<RollingAnchorState>>>,
         lease: Option<NpuLeaseGuard>,
     ) -> Result<Self, TtsError> {
         let (tx, rx) = mpsc::sync_channel::<MusicStreamMsg>(MUSIC_CHANNEL_DEPTH);
         let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
+        let published_gen = Arc::new(AtomicU64::new(0));
         let worker_progress = Arc::clone(&progress);
+        let worker_published_gen = Arc::clone(&published_gen);
+        let worker_anchor_arc = rolling_anchor.as_ref().map(Arc::clone);
         let worker_cancel = cancel.clone();
         let active_sid = normalized_rolling_session_id(params.rolling_session_id.as_deref())
             .map(str::to_owned);
         let clear_on_eof =
             rolling_anchor.is_some() && !params.continue_rolling && active_sid.is_none();
-        // P1-4: Read-only snapshot in spawn(); NEVER clear or mutate rolling_anchor until
-        // read_pcm_into() cleanly consumes Eof without cancellation.
-        let initial_reference = if params.continue_rolling {
+        // P1-4: Read-only snapshot in spawn(); prefer valid speculative pending anchor
+        // over committed anchor within the same rolling_session_id.
+        let (initial_reference, dep_gen) = if params.continue_rolling {
             match (&rolling_anchor, active_sid.as_deref()) {
-                (Some(anchor_arc), Some(sid)) => anchor_arc.lock().ok().and_then(|guard| {
-                    guard
-                        .as_ref()
-                        .filter(|a| a.session_id == sid && a.is_valid())
-                        .map(|a| a.latents.clone())
-                }),
-                _ => None,
+                (Some(anchor_arc), Some(sid)) => anchor_arc
+                    .lock()
+                    .map(|guard| guard.read_for_session(sid))
+                    .unwrap_or((None, None)),
+                _ => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
-        let worker_has_anchor = rolling_anchor.is_some();
+        let worker_has_anchor = worker_anchor_arc.is_some();
+        let window_frames_hook = runner.window_frames();
         let worker = std::thread::Builder::new()
             .name("bellbird-music".into())
             .spawn(move || {
@@ -431,29 +634,90 @@ impl MusicStreamHandle {
                             guard.emitted_samples.saturating_add(added_samples);
                     }
                 };
-                let res = runner.run_streaming(
+                let mut published_candidate: Option<RollingLatentAnchor> = None;
+                let mut on_npu_released = |latents: &[f32]| {
+                    if worker_cancel.is_cancelled() {
+                        return;
+                    }
+                    // Publish speculative pending anchor BEFORE setting NPU_RELEASED so any
+                    // stream spawned immediately upon observing the flag sees the tail anchor.
+                    if let (Some(anchor_arc), Some(sid)) =
+                        (worker_anchor_arc.as_ref(), active_sid.as_deref())
+                    {
+                        if let Some(tail) = RollingLatentTail::from_full_latents(
+                            latents,
+                            latents.len() / ROLLING_LATENT_DIM,
+                            window_frames_hook,
+                        ) {
+                            let candidate = RollingLatentAnchor {
+                                session_id: sid.to_owned(),
+                                latents: tail.latents,
+                                frames: tail.frames,
+                            };
+                            if candidate.is_valid() {
+                                if let Ok(mut guard) = anchor_arc.lock() {
+                                    if !worker_cancel.is_cancelled() {
+                                        if let Some(gen) =
+                                            guard.publish_pending(candidate.clone(), dep_gen)
+                                        {
+                                            worker_published_gen.store(gen, Ordering::Release);
+                                            published_candidate = Some(candidate);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !worker_cancel.is_cancelled() {
+                        if let Ok(mut guard) = worker_progress.lock() {
+                            guard.flags |= MUSIC_FLAG_NPU_RELEASED;
+                        }
+                    }
+                };
+                let res = runner.run_streaming_with_hooks(
                     &params,
                     initial_reference.as_deref(),
                     &worker_cancel,
                     &mut on_progress,
                     &mut on_pcm_f32,
+                    &mut on_npu_released,
                 );
+                let rollback_pending = || {
+                    let g = worker_published_gen.load(Ordering::Acquire);
+                    if g != 0 {
+                        if let Some(anchor_arc) = worker_anchor_arc.as_ref() {
+                            if let Ok(mut guard) = anchor_arc.lock() {
+                                guard.rollback(g);
+                            }
+                        }
+                    }
+                };
                 match res {
                     Ok(tail_opt) if !worker_cancel.is_cancelled() => {
+                        let my_gen = match worker_published_gen.load(Ordering::Acquire) {
+                            0 => None,
+                            g => Some(g),
+                        };
                         let update = if !worker_has_anchor {
                             RollingAnchorUpdate::Preserve
                         } else if clear_on_eof {
                             RollingAnchorUpdate::Clear
-                        } else if let (Some(sid), Some(tail)) = (&active_sid, tail_opt) {
-                            let candidate = RollingLatentAnchor {
-                                session_id: sid.clone(),
-                                latents: tail.latents,
-                                frames: tail.frames,
-                            };
-                            if candidate.is_valid() {
-                                RollingAnchorUpdate::Set(candidate)
-                            } else {
-                                RollingAnchorUpdate::Preserve
+                        } else if let Some(sid) = active_sid.as_ref() {
+                            let candidate = tail_opt
+                                .map(|tail| RollingLatentAnchor {
+                                    session_id: sid.clone(),
+                                    latents: tail.latents,
+                                    frames: tail.frames,
+                                })
+                                .filter(RollingLatentAnchor::is_valid)
+                                .or_else(|| published_candidate.take());
+                            match candidate {
+                                Some(cand) => RollingAnchorUpdate::Set {
+                                    my_gen,
+                                    dep_gen,
+                                    candidate: cand,
+                                },
+                                None => RollingAnchorUpdate::Preserve,
                             }
                         } else {
                             RollingAnchorUpdate::Preserve
@@ -467,9 +731,11 @@ impl MusicStreamHandle {
                         let _ = tx.send(MusicStreamMsg::Eof(update));
                     }
                     Ok(_) => {
+                        rollback_pending();
                         let _ = tx.send(MusicStreamMsg::Err(TtsError::Cancelled));
                     }
                     Err(err) => {
+                        rollback_pending();
                         let _ = tx.send(MusicStreamMsg::Err(err));
                     }
                 }
@@ -483,12 +749,29 @@ impl MusicStreamHandle {
                 pending: Vec::new(),
                 pending_off: 0,
                 finished: false,
+                eof_committed: false,
             }),
             cancel,
             progress,
+            published_gen,
             worker: Some(worker),
             _lease: lease,
         })
+    }
+
+    fn rollback_if_uncommitted(&self, reader: &MusicReaderState) {
+        if reader.eof_committed {
+            return;
+        }
+        let g = self.published_gen.load(Ordering::Acquire);
+        if g == 0 {
+            return;
+        }
+        if let Some(anchor_arc) = reader.rolling_anchor.as_ref() {
+            if let Ok(mut guard) = anchor_arc.lock() {
+                guard.rollback(g);
+            }
+        }
     }
 
     pub fn progress(&self) -> BellbirdMusicProgress {
@@ -515,6 +798,7 @@ impl MusicStreamHandle {
         }
         if self.cancel.is_cancelled() {
             reader.finished = true;
+            self.rollback_if_uncommitted(&reader);
             return Err(TtsError::Cancelled);
         }
         let max_bytes = (out_buf.len() / MUSIC_FRAME_BYTES) * MUSIC_FRAME_BYTES;
@@ -551,6 +835,7 @@ impl MusicStreamHandle {
                 Ok(MusicStreamMsg::Pcm(chunk)) => {
                     if self.cancel.is_cancelled() {
                         reader.finished = true;
+                        self.rollback_if_uncommitted(&reader);
                         return Err(TtsError::Cancelled);
                     }
                     reader.pending = chunk;
@@ -558,11 +843,13 @@ impl MusicStreamHandle {
                 }
                 Ok(MusicStreamMsg::Err(err)) => {
                     reader.finished = true;
+                    self.rollback_if_uncommitted(&reader);
                     return Err(err);
                 }
                 Ok(MusicStreamMsg::Eof(update)) => {
                     reader.finished = true;
                     if self.cancel.is_cancelled() {
+                        self.rollback_if_uncommitted(&reader);
                         return Err(TtsError::Cancelled);
                     }
                     // P1-4: Commit rolling anchor mutation strictly upon clean EOF consumption.
@@ -571,22 +858,26 @@ impl MusicStreamHandle {
                             RollingAnchorUpdate::Preserve => {}
                             RollingAnchorUpdate::Clear => {
                                 if let Ok(mut guard) = anchor_arc.lock() {
-                                    *guard = None;
+                                    guard.commit_clear();
                                 }
                             }
-                            RollingAnchorUpdate::Set(candidate) => {
-                                if candidate.is_valid() {
-                                    if let Ok(mut guard) = anchor_arc.lock() {
-                                        *guard = Some(candidate);
-                                    }
+                            RollingAnchorUpdate::Set {
+                                my_gen,
+                                dep_gen,
+                                candidate,
+                            } => {
+                                if let Ok(mut guard) = anchor_arc.lock() {
+                                    guard.commit_set(my_gen, dep_gen, candidate);
                                 }
                             }
                         }
                     }
+                    reader.eof_committed = true;
                     return Ok(None);
                 }
                 Err(_) => {
                     reader.finished = true;
+                    self.rollback_if_uncommitted(&reader);
                     return Err(if self.cancel.is_cancelled() {
                         TtsError::Cancelled
                     } else {
@@ -598,6 +889,7 @@ impl MusicStreamHandle {
 
         if self.cancel.is_cancelled() {
             reader.finished = true;
+            self.rollback_if_uncommitted(&reader);
             return Err(TtsError::Cancelled);
         }
         let bytes_written = u32::try_from(written).unwrap_or(u32::MAX);
@@ -617,6 +909,9 @@ impl Drop for MusicStreamHandle {
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        }
+        if let Ok(reader) = self.reader.lock() {
+            self.rollback_if_uncommitted(&reader);
         }
     }
 }
@@ -760,7 +1055,7 @@ mod tests {
                 protected,
                 model: Arc::clone(&model) as Arc<dyn LoadedModel>,
                 runner: Arc::clone(&runner) as Arc<dyn MusicRunner>,
-                rolling_anchor: Arc::new(Mutex::new(None)),
+                rolling_anchor: Arc::new(Mutex::new(RollingAnchorState::default())),
                 thermal: runtime().thermal().clone(),
                 source: ModelSourceKey::Path("ace_test.qtts".into()),
             });
@@ -844,7 +1139,7 @@ mod tests {
                 protected: cancel_prot,
                 model: cancel_model,
                 runner: cancel_runner,
-                rolling_anchor: Arc::new(Mutex::new(None)),
+                rolling_anchor: Arc::new(Mutex::new(RollingAnchorState::default())),
                 thermal: runtime().thermal().clone(),
                 source: ModelSourceKey::Path("ace_cancel.qtts".into()),
             });
@@ -1008,7 +1303,7 @@ mod tests {
             DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
         };
 
-        let anchor_arc = Arc::new(Mutex::new(None));
+        let anchor_arc = Arc::new(Mutex::new(RollingAnchorState::default()));
         let model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });
         let protected = runtime()
             .register_protected(Arc::clone(&model) as Arc<dyn LoadedModel>)
@@ -1051,7 +1346,7 @@ mod tests {
         drain(crate::open_music_stream(p1, CancelToken::new()).unwrap());
         assert!(runner.seen_ref.lock().unwrap().is_none());
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| (a.session_id.as_str(), a.frames)),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| (a.session_id.as_str(), a.frames)),
             Some(("s1", 4))
         );
 
@@ -1067,7 +1362,7 @@ mod tests {
         drain(crate::open_music_self_check(CancelToken::new()).unwrap());
         assert!(runner.seen_ref.lock().unwrap().is_none());
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| a.session_id.as_str()),
             Some("s1")
         );
 
@@ -1079,7 +1374,7 @@ mod tests {
         drain(crate::open_music_stream(p3, CancelToken::new()).unwrap());
         assert!(runner.seen_ref.lock().unwrap().is_none());
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| a.session_id.as_str()),
             Some("s2")
         );
 
@@ -1087,7 +1382,7 @@ mod tests {
         let p4 = parse_music_request_json(r#"{"caption":"folk","duration_secs":10.0}"#).unwrap();
         drain(crate::open_music_stream(p4, CancelToken::new()).unwrap());
         assert!(runner.seen_ref.lock().unwrap().is_none());
-        assert!(anchor_arc.lock().unwrap().is_none());
+        assert!(anchor_arc.lock().unwrap().committed_ref().is_none());
 
         // 6. P1-4: Cancelled non-rolling request must NOT clear existing anchor, and
         //    cancelled/dropped rolling request before reading EOF must NOT overwrite anchor.
@@ -1097,7 +1392,7 @@ mod tests {
         .unwrap();
         drain(crate::open_music_stream(p_seed, CancelToken::new()).unwrap());
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| a.session_id.as_str()),
             Some("s3")
         );
 
@@ -1112,7 +1407,7 @@ mod tests {
         assert_eq!(h_cc.read_pcm_into(&mut tmp_buf).unwrap_err(), TtsError::Cancelled);
         drop(h_cc);
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| a.session_id.as_str()),
             Some("s3")
         );
 
@@ -1125,13 +1420,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         drop(h_drop);
         assert_eq!(
-            anchor_arc.lock().unwrap().as_ref().map(|a| a.session_id.as_str()),
+            anchor_arc.lock().unwrap().committed_ref().map(|a| a.session_id.as_str()),
             Some("s3")
         );
 
         // 7. Unload clears anchor cleanly.
         unload_model(handle_id).unwrap();
-        assert!(anchor_arc.lock().unwrap().is_none());
+        assert!(anchor_arc.lock().unwrap().committed_ref().is_none());
+        assert!(anchor_arc.lock().unwrap().pending_ref().is_none());
 
         if let Some(binding) = prev_music {
             *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
@@ -1248,5 +1544,252 @@ mod tests {
         if let Some(binding) = prev_music {
             *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
         }
+    }
+
+    #[test]
+    fn bellbird_music_progress_layout_and_npu_released_flag() {
+        assert_eq!(std::mem::size_of::<BellbirdMusicProgress>(), 24);
+        assert_eq!(std::mem::align_of::<BellbirdMusicProgress>(), 8);
+        assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, stage), 0);
+        assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, flags), 1);
+        assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, current), 4);
+        assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, total), 8);
+        assert_eq!(std::mem::offset_of!(BellbirdMusicProgress, emitted_samples), 16);
+
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        struct HookRunner {
+            gate: Arc<std::sync::Barrier>,
+        }
+        impl MusicRunner for HookRunner {
+            fn run_streaming(
+                &self,
+                _: &MusicRequestParams,
+                _: Option<&[f32]>,
+                _: &CancelToken,
+                _: &mut dyn FnMut(u8, u32, u32),
+                _: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                unreachable!()
+            }
+            fn run_streaming_with_hooks(
+                &self,
+                _: &MusicRequestParams,
+                _: Option<&[f32]>,
+                _: &CancelToken,
+                on_progress: &mut dyn FnMut(u8, u32, u32),
+                on_pcm_f32: &mut dyn FnMut(&[f32]),
+                on_npu_released: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                on_progress(MUSIC_STAGE_RENDERING_FLOW, 2, 2);
+                let lat = vec![0.25f32; 4 * ROLLING_LATENT_DIM];
+                on_npu_released(&lat);
+                self.gate.wait(); // hold GPU phase until test observes flag
+                on_pcm_f32(&[0.1, -0.1, 0.2, -0.2]);
+                Ok(None)
+            }
+        }
+        let handle = MusicStreamHandle::spawn(
+            Arc::new(HookRunner { gate: Arc::clone(&gate) }),
+            MusicRequestParams::self_check(),
+            CancelToken::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while handle.progress().flags & MUSIC_FLAG_NPU_RELEASED == 0 {
+            assert!(std::time::Instant::now() < deadline, "flag not set in time");
+            std::thread::yield_now();
+        }
+        assert_eq!(handle.progress().stage, MUSIC_STAGE_RENDERING_FLOW);
+        assert_eq!(handle.progress().flags, MUSIC_FLAG_NPU_RELEASED);
+        gate.wait();
+
+        let mut buf = [0u8; 32];
+        while handle.read_pcm_into(&mut buf).unwrap().is_some() {}
+        let done = handle.progress();
+        assert_eq!(done.stage, MUSIC_STAGE_DONE);
+        assert_eq!(done.flags, MUSIC_FLAG_NPU_RELEASED);
+    }
+
+    #[test]
+    fn speculative_rolling_anchor_overlap_promotion_and_orphan_rollback() {
+        let mk_lat = |val: f32| vec![val; 4 * ROLLING_LATENT_DIM];
+        let anchor_arc = Arc::new(Mutex::new(RollingAnchorState::default()));
+
+        struct ScriptedRunner {
+            tag: f32,
+            seen_ref: Arc<Mutex<Option<Vec<f32>>>>,
+            after_release: Option<Arc<std::sync::Barrier>>,
+            fail_gpu: bool,
+        }
+        impl MusicRunner for ScriptedRunner {
+            fn run_streaming(
+                &self,
+                _: &MusicRequestParams,
+                _: Option<&[f32]>,
+                _: &CancelToken,
+                _: &mut dyn FnMut(u8, u32, u32),
+                _: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                unreachable!()
+            }
+            fn run_streaming_with_hooks(
+                &self,
+                _: &MusicRequestParams,
+                initial_reference: Option<&[f32]>,
+                cancel: &CancelToken,
+                _: &mut dyn FnMut(u8, u32, u32),
+                on_pcm_f32: &mut dyn FnMut(&[f32]),
+                on_npu_released: &mut dyn FnMut(&[f32]),
+            ) -> Result<Option<RollingLatentTail>, TtsError> {
+                *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
+                let lat = vec![self.tag; 4 * ROLLING_LATENT_DIM];
+                on_npu_released(&lat);
+                if let Some(bar) = &self.after_release {
+                    bar.wait();
+                }
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                if self.fail_gpu {
+                    return Err(TtsError::Internal("gpu tail failed".into()));
+                }
+                on_pcm_f32(&[0.1, -0.1]);
+                Ok(Some(RollingLatentTail { latents: lat, frames: 4 }))
+            }
+        }
+
+        let drain = |h: &MusicStreamHandle| {
+            let mut buf = [0u8; 32];
+            while h.read_pcm_into(&mut buf).unwrap().is_some() {}
+        };
+        let wait_npu_released = |h: &MusicStreamHandle| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while h.progress().flags & MUSIC_FLAG_NPU_RELEASED == 0 {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for NPU_RELEASED");
+                std::thread::yield_now();
+            }
+        };
+        let p_roll = |cont: bool, sid: &str| {
+            parse_music_request_json(&format!(
+                r#"{{"caption":"rolling","duration_secs":10.0,"continue_rolling":{cont},"rolling_session_id":"{sid}"}}"#
+            ))
+            .unwrap()
+        };
+
+        // Seed stream 0 -> committed = 0.0
+        let h0 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 0.0, seen_ref: Arc::new(Mutex::new(None)), after_release: None, fail_gpu: false }),
+            p_roll(false, "s1"),
+            CancelToken::new(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        drain(&h0);
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(0.0));
+        assert!(anchor_arc.lock().unwrap().pending_ref().is_none());
+
+        // --- Case A: Stream 1 publishes pending(1.0); before GPU finishes, Stream 2 reads pending(1.0);
+        //             Stream 1 EOF promotes committed=1.0; Stream 2 EOF promotes committed=2.0. ---
+        let b1 = Arc::new(std::sync::Barrier::new(2));
+        let h1 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 1.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&b1)), fail_gpu: false }),
+            p_roll(true, "s1"),
+            CancelToken::new(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        wait_npu_released(&h1);
+        assert_eq!(anchor_arc.lock().unwrap().pending_ref().unwrap().latents, mk_lat(1.0));
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(0.0));
+
+        let seen2 = Arc::new(Mutex::new(None));
+        let h2 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 2.0, seen_ref: Arc::clone(&seen2), after_release: None, fail_gpu: false }),
+            p_roll(true, "s1"),
+            CancelToken::new(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        wait_npu_released(&h2);
+        assert_eq!(seen2.lock().unwrap().as_deref(), Some(mk_lat(1.0).as_slice()));
+        assert_eq!(anchor_arc.lock().unwrap().pending_ref().unwrap().latents, mk_lat(2.0));
+
+        // Release Stream 1 GPU and drain Stream 1 first -> committed becomes 1.0, pending stays 2.0.
+        b1.wait();
+        drain(&h1);
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(1.0));
+        assert_eq!(anchor_arc.lock().unwrap().pending_ref().unwrap().latents, mk_lat(2.0));
+
+        // Drain Stream 2 -> committed becomes 2.0, pending cleared.
+        drain(&h2);
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(2.0));
+        assert!(anchor_arc.lock().unwrap().pending_ref().is_none());
+
+        // --- Case B: Stream 3 publishes pending(3.0), Stream 4 depends on it (reads 3.0),
+        //             Stream 3 fails in GPU tail -> pending cleared, committed stays 2.0,
+        //             and orphan Stream 4 reaching EOF does NOT corrupt committed! ---
+        let b3 = Arc::new(std::sync::Barrier::new(2));
+        let h3 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 3.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&b3)), fail_gpu: true }),
+            p_roll(true, "s1"),
+            CancelToken::new(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        wait_npu_released(&h3);
+        assert_eq!(anchor_arc.lock().unwrap().pending_ref().unwrap().latents, mk_lat(3.0));
+
+        let seen4 = Arc::new(Mutex::new(None));
+        let b4 = Arc::new(std::sync::Barrier::new(2));
+        let h4 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 4.0, seen_ref: Arc::clone(&seen4), after_release: Some(Arc::clone(&b4)), fail_gpu: false }),
+            p_roll(true, "s1"),
+            CancelToken::new(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        wait_npu_released(&h4);
+        assert_eq!(seen4.lock().unwrap().as_deref(), Some(mk_lat(3.0).as_slice()));
+
+        // Stream 3 fails in GPU tail.
+        b3.wait();
+        let mut buf = [0u8; 32];
+        let err3 = h3.read_pcm_into(&mut buf).unwrap_err();
+        assert!(matches!(err3, TtsError::Internal(msg) if msg.contains("gpu tail failed")));
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(2.0));
+
+        // Orphan Stream 4 finishes EOF cleanly, but MUST NOT overwrite committed=2.0 with 4.0!
+        b4.wait();
+        drain(&h4);
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(2.0));
+        assert!(anchor_arc.lock().unwrap().pending_ref().is_none());
+
+        // --- Case C: Stream 5 publishes pending(5.0) and is cancelled before EOF -> rollback clears pending,
+        //             committed remains 2.0. ---
+        let cancel5 = CancelToken::new();
+        let b5 = Arc::new(std::sync::Barrier::new(2));
+        let h5 = MusicStreamHandle::spawn(
+            Arc::new(ScriptedRunner { tag: 5.0, seen_ref: Arc::new(Mutex::new(None)), after_release: Some(Arc::clone(&b5)), fail_gpu: false }),
+            p_roll(true, "s1"),
+            cancel5.clone(),
+            Some(Arc::clone(&anchor_arc)),
+            None,
+        )
+        .unwrap();
+        wait_npu_released(&h5);
+        assert_eq!(anchor_arc.lock().unwrap().pending_ref().unwrap().latents, mk_lat(5.0));
+        cancel5.cancel();
+        b5.wait();
+        assert_eq!(h5.read_pcm_into(&mut buf).unwrap_err(), TtsError::Cancelled);
+        assert!(anchor_arc.lock().unwrap().pending_ref().is_none());
+        assert_eq!(anchor_arc.lock().unwrap().committed_ref().unwrap().latents, mk_lat(2.0));
     }
 }

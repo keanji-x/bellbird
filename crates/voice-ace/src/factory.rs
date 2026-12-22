@@ -26,6 +26,17 @@ pub trait AceMusicRunner: Send + Sync {
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<GeneratedSongInfo, TtsError>;
 
+    fn generate_streaming_with_hooks(
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        _on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        self.generate_streaming(req, cancel, on_progress, on_pcm_chunk)
+    }
+
     fn is_healthy(&self) -> bool {
         true
     }
@@ -48,6 +59,19 @@ impl AceMusicRunner for AceMusicPipeline {
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<GeneratedSongInfo, TtsError> {
         AceMusicPipeline::generate_streaming(self, req, cancel, on_progress, on_pcm_chunk)
+    }
+
+    fn generate_streaming_with_hooks(
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        AceMusicPipeline::generate_streaming_with_hooks(
+            self, req, cancel, on_progress, on_pcm_chunk, on_npu_released,
+        )
     }
 
     fn is_healthy(&self) -> bool {

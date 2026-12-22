@@ -4,7 +4,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc, Condvar, Mutex},
+    thread::ThreadId,
     time::Duration,
 };
 use voice_contract::{CancelToken, TtsError};
@@ -115,6 +116,55 @@ pub struct GeneratedSong {
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
 }
 
+/// Cancellable NPU stage gate allowing cross-segment NPU || GPU overlap while failing fast
+/// on same-thread reentrancy and waking waiters promptly on cancellation.
+struct NpuStageGate {
+    holder: Mutex<Option<ThreadId>>,
+    cv: Condvar,
+}
+
+struct NpuStageGuard<'a> {
+    gate: &'a NpuStageGate,
+}
+
+impl Drop for NpuStageGuard<'_> {
+    fn drop(&mut self) {
+        let mut holder = self.gate.holder.lock().unwrap_or_else(|e| e.into_inner());
+        *holder = None;
+        self.gate.cv.notify_all();
+    }
+}
+
+impl NpuStageGate {
+    fn new() -> Self {
+        Self { holder: Mutex::new(None), cv: Condvar::new() }
+    }
+
+    fn acquire(&self, cancel: &CancelToken) -> Result<NpuStageGuard<'_>, TtsError> {
+        let me = std::thread::current().id();
+        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *holder == Some(me) {
+                return Err(TtsError::Internal(
+                    "AceMusicPipeline generation already in progress".into(),
+                ));
+            }
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            if holder.is_none() {
+                *holder = Some(me);
+                return Ok(NpuStageGuard { gate: self });
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(holder, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            holder = next;
+        }
+    }
+}
+
 /// Staged ACE Music pipeline that activates and parks each subgraph group sequentially.
 pub struct AceMusicPipeline {
     assets: Arc<AceAssets>,
@@ -124,7 +174,7 @@ pub struct AceMusicPipeline {
     decoder: Arc<dyn LatentDecoder>,
     backend_override: Option<Arc<dyn AccelBackend>>,
     text_cache: Mutex<TextCondCache>,
-    in_flight: Mutex<()>,
+    npu_gate: NpuStageGate,
 }
 
 impl AceMusicPipeline {
@@ -134,10 +184,10 @@ impl AceMusicPipeline {
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), in_flight: Mutex::new(()) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), npu_gate: NpuStageGate::new() }
     }
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), in_flight: Mutex::new(()) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), npu_gate: NpuStageGate::new() }
     }
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
@@ -175,8 +225,19 @@ impl AceMusicPipeline {
         &self, req: &MusicRequest, cancel: &CancelToken,
         on_progress: &mut dyn FnMut(MusicProgress), on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<GeneratedSongInfo, TtsError> {
-        let _in_flight = self.in_flight.try_lock()
-            .map_err(|_| TtsError::Internal("AceMusicPipeline generation already in progress".into()))?;
+        self.generate_streaming_with_hooks(req, cancel, on_progress, on_pcm_chunk, &mut |_| {})
+    }
+
+    /// Run all stages end-to-end, releasing the NPU gate and invoking `on_npu_released` with
+    /// the finalized DiT latents once all flow windows complete and `FLOW_SHARDS` are parked,
+    /// before blocking to drain remaining GPU-decoded PCM chunks.
+    pub fn generate_streaming_with_hooks(
+        &self, req: &MusicRequest, cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -441,11 +502,19 @@ impl AceMusicPipeline {
             let latents = match flow_res {
                 Ok(l) => l,
                 Err(err) => {
+                    drop(npu_guard.take());
                     drop(pcm_rx_opt.take());
                     let _ = gpu_handle.join();
                     return Err(err);
                 }
             };
+
+            // Release the NPU gate immediately so a subsequent stream can overlap its
+            // NPU stages with this stream's remaining GPU decode drain.
+            drop(npu_guard.take());
+            if !cancel.is_cancelled() {
+                on_npu_released(&latents);
+            }
 
             let mut drain_err: Option<TtsError> = None;
             if let Some(rx) = pcm_rx_opt.as_ref() {
@@ -1064,5 +1133,235 @@ mod tests {
         assert_eq!(fb_song.frames, probe.target_frames);
         let fb_opened = opened.lock().unwrap();
         assert!(fb_opened.iter().any(|s| s == "head") && !fb_opened.iter().any(|s| s == "dspark_draft" || s == "head_raw"));
+    }
+
+    #[test]
+    fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let tmp = crate::TempTestDir::new("pipe_cross_seg");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+
+        // Stream 1 blocks in GPU decode while holding gpu_barrier; Stream 2 MUST acquire NPU,
+        // run its NPU stage (tail), and hit gpu_barrier BEFORE Stream 1's GPU decode can finish.
+        // If NPU were still held across GPU decode, this Barrier would deadlock!
+        let gpu_barrier = Arc::new(Barrier::new(2));
+        let stream1_in_gpu = Arc::new(AtomicBool::new(false));
+        let stream2_npu_while_stream1_gpu = Arc::new(AtomicBool::new(false));
+        let dec_calls = Arc::new(AtomicUsize::new(0));
+        let stream1_release_count = Arc::new(AtomicUsize::new(0));
+        let stream2_npu_done = Arc::new(AtomicBool::new(false));
+        let s1_gpu_done = Arc::new(AtomicBool::new(false));
+
+        struct CrossDec {
+            calls: Arc<AtomicUsize>,
+            s1_in_gpu: Arc<AtomicBool>,
+            s1_gpu_done: Arc<AtomicBool>,
+            s2_npu_done: Arc<AtomicBool>,
+            barrier: Arc<Barrier>,
+        }
+        impl LatentDecoder for CrossDec {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                let c = self.calls.fetch_add(1, Ordering::SeqCst);
+                if c == 0 {
+                    self.s1_in_gpu.store(true, Ordering::SeqCst);
+                    self.barrier.wait();
+                    assert!(self.s2_npu_done.load(Ordering::SeqCst));
+                    self.s1_gpu_done.store(true, Ordering::SeqCst);
+                }
+                out.fill(0.0);
+                let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+                for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+                Ok(())
+            }
+        }
+        let pipe = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            Arc::new(CrossDec {
+                calls: dec_calls,
+                s1_in_gpu: stream1_in_gpu.clone(),
+                s1_gpu_done: s1_gpu_done.clone(),
+                s2_npu_done: stream2_npu_done.clone(),
+                barrier: gpu_barrier.clone(),
+            }),
+        ));
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "cross segment overlap".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 21, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+
+        let s1_released_tx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p1, r1, rel1, rel_cnt1) = (pipe.clone(), req.clone(), s1_released_tx.clone(), stream1_release_count.clone());
+        let t1 = std::thread::spawn(move || {
+            p1.generate_streaming_with_hooks(
+                &r1,
+                &CancelToken::new(),
+                &mut |_| {},
+                &mut |_| {},
+                &mut |lat| {
+                    assert_eq!(lat.len(), 50 * LATENT_DIM);
+                    rel_cnt1.fetch_add(1, Ordering::SeqCst);
+                    rel1.store(true, Ordering::Release);
+                },
+            )
+            .unwrap()
+        });
+
+        // Wait until Stream 1 has released NPU and entered GPU decode.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !(s1_released_tx.load(Ordering::Acquire) && stream1_in_gpu.load(Ordering::Acquire)) {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for stream 1 GPU decode");
+            std::thread::yield_now();
+        }
+
+        // Stream 2 runs concurrently: its NPU phase completes and releases BEFORE Stream 1 finishes GPU!
+        let (p2, r2, s1_done_c, s2_done_c, ov_c, bar2) = (
+            pipe.clone(),
+            req.clone(),
+            s1_gpu_done.clone(),
+            stream2_npu_done.clone(),
+            stream2_npu_while_stream1_gpu.clone(),
+            gpu_barrier,
+        );
+        let t2 = std::thread::spawn(move || {
+            p2.generate_streaming_with_hooks(
+                &r2,
+                &CancelToken::new(),
+                &mut |_| {},
+                &mut |_| {},
+                &mut |_| {
+                    if !s1_done_c.load(Ordering::SeqCst) {
+                        ov_c.store(true, Ordering::SeqCst);
+                    }
+                    s2_done_c.store(true, Ordering::SeqCst);
+                    bar2.wait();
+                },
+            )
+            .unwrap()
+        });
+
+        let info1 = t1.join().unwrap();
+        let info2 = t2.join().unwrap();
+        assert_eq!((info1.frames, info2.frames), (50, 50));
+        assert_eq!(stream1_release_count.load(Ordering::SeqCst), 1);
+        assert!(stream2_npu_while_stream1_gpu.load(Ordering::SeqCst));
+
+        // Waiting on NpuStageGate cancels promptly (< 100 ms).
+        let gate_guard = pipe.npu_gate.acquire(&CancelToken::new()).unwrap();
+        let cancel_tok = CancelToken::new();
+        let cancel_bg = cancel_tok.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            cancel_bg.cancel();
+        });
+        let start = std::time::Instant::now();
+        let pipe_wait = pipe.clone();
+        let req_wait = req;
+        let wait_err = std::thread::spawn(move || {
+            pipe_wait.generate_streaming(&req_wait, &cancel_tok, &mut |_| {}, &mut |_| {})
+        })
+        .join()
+        .unwrap()
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        drop(gate_guard);
+        canceller.join().unwrap();
+        assert_eq!(wait_err, TtsError::Cancelled);
+        assert!(elapsed < Duration::from_millis(100), "cancel took {elapsed:?}");
+    }
+
+    #[test]
+    fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = crate::TempTestDir::new("pipe_mw_rel");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+
+        let tail_calls = Arc::new(AtomicUsize::new(0));
+        struct CountTailSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, tail_calls: Arc<AtomicUsize> }
+        impl CompiledSubgraph for CountTailSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                if self.id == "tail" {
+                    self.tail_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "head" { o.data[1] = 5.0; } else if self.id == "tail" { o.data.fill(0.1); }
+                }
+                Ok(())
+            }
+        }
+        struct CountTailBe { health: Arc<AccelBackendHealth>, tail_calls: Arc<AtomicUsize> }
+        impl AccelBackend for CountTailBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(CountTailSg { id: id.to_string(), health: self.health.clone(), info, tail_calls: self.tail_calls.clone() }))
+            }
+        }
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets,
+            tmp.0.clone(),
+            cfg,
+            Arc::new(CountTailBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: tail_calls.clone() }),
+            Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        );
+        // 5.5s -> 137 frames (> 72 window frames -> 3 DiT windows).
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "multi window release".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let mut release_events = Vec::new();
+        let last_flow_prog = Cell::new(None);
+        let info = pipe.generate_streaming_with_hooks(
+            &req,
+            &CancelToken::new(),
+            &mut |p| {
+                if p.stage == MusicStage::RenderingFlow {
+                    last_flow_prog.set(Some((p.current, p.total)));
+                }
+            },
+            &mut |_| {},
+            &mut |lat| {
+                // Verify NPU gate is already released when callback fires, and all DiT windows finished.
+                let gate_free = pipe.npu_gate.holder.lock().unwrap().is_none();
+                release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_free));
+            },
+        ).unwrap();
+        assert_eq!(info.frames, 137);
+        assert_eq!(release_events.len(), 1);
+        let (lat_len, tails, flow_prog, gate_free) = release_events[0];
+        assert_eq!(lat_len, 137 * LATENT_DIM);
+        assert!(tails >= 3, "expected >= 3 DiT window tail runs before release, got {tails}");
+        assert_eq!(flow_prog, Some((9, 9))); // 3 windows * (dit_steps=2 + 1) = 9
+        assert!(gate_free, "NPU gate must be released before on_npu_released runs");
     }
 }
