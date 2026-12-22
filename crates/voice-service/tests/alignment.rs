@@ -129,10 +129,10 @@ fn batch_pcm_and_per_owner_end_markers_are_identical() {
                     0
                 );
                 let n = bellbird_batch_stream_take_alignment_tokens(&mut on, index, ptr, 1152);
-                assert_eq!(n, [6, 0, 3, 3][i]);
+                assert_eq!(n, [6, 0, 9, 3][i]);
                 if n != 0 {
                     assert_eq!(out[n as usize - 1], frames[i]);
-                    assert_eq!(out[0], [1, 0, 0x10006, 1][i]);
+                    assert_eq!(out[0], [1, 0, 0x10002, 1][i]);
                 }
             }
             assert_eq!(

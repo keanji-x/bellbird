@@ -413,7 +413,7 @@ pub(crate) fn finalize_spoken(raw: &str, break_after: super::BreakKind) -> Strin
     if compact.is_empty() {
         return String::new();
     }
-    let chinese = compact.chars().any(is_cjk);
+    let chinese = super::is_chinese_context(&compact);
     let shells = strip_empty_pairs(&compact);
     let unbracketed = if chinese {
         unwrap_lenticular_brackets(&shells)

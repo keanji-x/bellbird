@@ -1,0 +1,310 @@
+# Single Source of Truth for Bellbird multilingual metadata.
+#
+# Drives:
+#   - Rust:   crates/voice-models/build.rs -> OUT_DIR/language_registry_gen.rs
+#   - Kotlin: scripts/gen_language_registry.py -> app/android/app/src/main/kotlin/io/bellbird/tts/speech/LanguageRegistryGen.kt
+#
+# Declares the 30 official VoxCPM2 languages (strict superset of Ming 3.0's 7 languages).
+# Every `sample_text` is short, neutral, literary, BMP-safe, and free of quotes/escapes.
+
+schema_version = 1
+
+[[language]]
+code = "zh"
+default_region = "CN"
+iso639_3 = "zho"
+iso639_aliases = ["cmn"]
+iso3166_3 = "CHN"
+endonym = "简体中文"
+script_class = "cjk"
+sample_text = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。"
+
+[[language]]
+code = "en"
+default_region = "US"
+iso639_3 = "eng"
+iso639_aliases = []
+iso3166_3 = "USA"
+endonym = "English"
+script_class = "spaced"
+sample_text = "The evening breeze drifted gently across the quiet cobblestone street."
+
+[[language]]
+code = "th"
+default_region = "TH"
+iso639_3 = "tha"
+iso639_aliases = []
+iso3166_3 = "THA"
+endonym = "ไทย"
+script_class = "unspaced_seasia"
+sample_text = "สายลมยามเย็นพัดผ่านถนนสายเงียบสงบ แสงอาทิตย์ลับขอบฟ้าอย่างอ่อนโยน"
+
+[[language]]
+code = "es"
+default_region = "ES"
+iso639_3 = "spa"
+iso639_aliases = []
+iso3166_3 = "ESP"
+endonym = "Español"
+script_class = "spaced"
+sample_text = "La brisa de la tarde cruzó suavemente la calle tranquila de piedra."
+
+[[language]]
+code = "ja"
+default_region = "JP"
+iso639_3 = "jpn"
+iso639_aliases = []
+iso3166_3 = "JPN"
+endonym = "日本語"
+script_class = "cjk"
+sample_text = "夕暮れの風が静かな石畳の路地を優しく通り抜けていきました。"
+
+[[language]]
+code = "ko"
+default_region = "KR"
+iso639_3 = "kor"
+iso639_aliases = []
+iso3166_3 = "KOR"
+endonym = "한국어"
+script_class = "spaced"
+sample_text = "저녁 바람이 조용한 돌길 위로 부드럽게 불어 지나갔습니다."
+
+[[language]]
+code = "de"
+default_region = "DE"
+iso639_3 = "deu"
+iso639_aliases = ["ger"]
+iso3166_3 = "DEU"
+endonym = "Deutsch"
+script_class = "spaced"
+sample_text = "Die milde Abendbrise zog leise über die ruhige Kopfsteinpflasterstraße."
+
+[[language]]
+code = "fr"
+default_region = "FR"
+iso639_3 = "fra"
+iso639_aliases = ["fre"]
+iso3166_3 = "FRA"
+endonym = "Français"
+script_class = "spaced"
+sample_text = "La brise du soir glissait doucement le long de la rue pavée."
+
+[[language]]
+code = "vi"
+default_region = "VN"
+iso639_3 = "vie"
+iso639_aliases = []
+iso3166_3 = "VNM"
+endonym = "Tiếng Việt"
+script_class = "spaced"
+sample_text = "Làn gió chiều nhẹ nhàng thổi qua con phố đá yên tĩnh."
+
+[[language]]
+code = "id"
+default_region = "ID"
+iso639_3 = "ind"
+iso639_aliases = ["in"]
+iso3166_3 = "IDN"
+endonym = "Bahasa Indonesia"
+script_class = "spaced"
+sample_text = "Angin sore berembus lembut menyusuri jalan batu yang tenang."
+
+[[language]]
+code = "ar"
+default_region = "SA"
+iso639_3 = "ara"
+iso639_aliases = []
+iso3166_3 = "SAU"
+endonym = "العربية"
+script_class = "rtl"
+sample_text = "هبّ نسيم المساء بهدوء عبر الطريق المرصوف بالحجارة الهادئ."
+
+[[language]]
+code = "ru"
+default_region = "RU"
+iso639_3 = "rus"
+iso639_aliases = []
+iso3166_3 = "RUS"
+endonym = "Русский"
+script_class = "spaced"
+sample_text = "Вечерний ветер тихо пролетал над спокойной мощеной улицей."
+
+[[language]]
+code = "pt"
+default_region = "BR"
+iso639_3 = "por"
+iso639_aliases = []
+iso3166_3 = "BRA"
+endonym = "Português"
+script_class = "spaced"
+sample_text = "A brisa da tarde soprou suavemente pela rua silenciosa de pedra."
+
+[[language]]
+code = "it"
+default_region = "IT"
+iso639_3 = "ita"
+iso639_aliases = []
+iso3166_3 = "ITA"
+endonym = "Italiano"
+script_class = "spaced"
+sample_text = "La brezza della sera scivolava leggera lungo la via silenziosa."
+
+[[language]]
+code = "tr"
+default_region = "TR"
+iso639_3 = "tur"
+iso639_aliases = []
+iso3166_3 = "TUR"
+endonym = "Türkçe"
+script_class = "spaced"
+sample_text = "Akşam rüzgarı sessiz taş sokağın üzerinden usulca geçti."
+
+[[language]]
+code = "pl"
+default_region = "PL"
+iso639_3 = "pol"
+iso639_aliases = []
+iso3166_3 = "POL"
+endonym = "Polski"
+script_class = "spaced"
+sample_text = "Wieczorny wiatr delikatnie przepływał cichą brukowaną ulicą."
+
+[[language]]
+code = "nl"
+default_region = "NL"
+iso639_3 = "nld"
+iso639_aliases = ["dut"]
+iso3166_3 = "NLD"
+endonym = "Nederlands"
+script_class = "spaced"
+sample_text = "De avondbries waaide zachtjes door de stille geplaveide straat."
+
+[[language]]
+code = "hi"
+default_region = "IN"
+iso639_3 = "hin"
+iso639_aliases = []
+iso3166_3 = "IND"
+endonym = "हिन्दी"
+script_class = "spaced"
+sample_text = "शाम की हल्की हवा शांत पत्थरों वाली गली से धीरे-धीरे गुज़र गई।"
+
+[[language]]
+code = "ms"
+default_region = "MY"
+iso639_3 = "msa"
+iso639_aliases = ["may"]
+iso3166_3 = "MYS"
+endonym = "Bahasa Melayu"
+script_class = "spaced"
+sample_text = "Bayu petang bertiup lembut menyusuri lorong batu yang sunyi."
+
+[[language]]
+code = "tl"
+default_region = "PH"
+iso639_3 = "tgl"
+iso639_aliases = ["fil"]
+iso3166_3 = "PHL"
+endonym = "Tagalog"
+script_class = "spaced"
+sample_text = "Marahang umihip ang hangin ng gabi sa tahimik na kalsadang bato."
+
+[[language]]
+code = "sv"
+default_region = "SE"
+iso639_3 = "swe"
+iso639_aliases = []
+iso3166_3 = "SWE"
+endonym = "Svenska"
+script_class = "spaced"
+sample_text = "Kvällsbrisen svepte stilla över den tysta kullerstensgatan."
+
+[[language]]
+code = "da"
+default_region = "DK"
+iso639_3 = "dan"
+iso639_aliases = []
+iso3166_3 = "DNK"
+endonym = "Dansk"
+script_class = "spaced"
+sample_text = "Aftenbrisen gled stille hen over den rolige brostensgade."
+
+[[language]]
+code = "fi"
+default_region = "FI"
+iso639_3 = "fin"
+iso639_aliases = []
+iso3166_3 = "FIN"
+endonym = "Suomi"
+script_class = "spaced"
+sample_text = "Iltatuuli kulki lempeästi hiljaisen mukulakivikadun halki."
+
+[[language]]
+code = "no"
+default_region = "NO"
+iso639_3 = "nor"
+iso639_aliases = ["nb", "nn", "nob", "nno"]
+iso3166_3 = "NOR"
+endonym = "Norsk"
+script_class = "spaced"
+sample_text = "Kveldsbrisen strøk stille gjennom den rolige brosteinsgaten."
+
+[[language]]
+code = "el"
+default_region = "GR"
+iso639_3 = "ell"
+iso639_aliases = ["gre"]
+iso3166_3 = "GRC"
+endonym = "Ελληνικά"
+script_class = "spaced"
+sample_text = "Το απογευματινό αεράκι πέρασε απαλά από το ήσυχο πλακόστρωτο δρομάκι."
+
+[[language]]
+code = "he"
+default_region = "IL"
+iso639_3 = "heb"
+iso639_aliases = ["iw"]
+iso3166_3 = "ISR"
+endonym = "עברית"
+script_class = "rtl"
+sample_text = "רוח הערב חלפה ברכות לאורך הרחוב השקט והמרוצף באבן."
+
+[[language]]
+code = "sw"
+default_region = "KE"
+iso639_3 = "swa"
+iso639_aliases = []
+iso3166_3 = "KEN"
+endonym = "Kiswahili"
+script_class = "spaced"
+sample_text = "Upepo wa jioni ulipita kwa upole katika barabara tulivu ya mawe."
+
+[[language]]
+code = "my"
+default_region = "MM"
+iso639_3 = "mya"
+iso639_aliases = ["bur"]
+iso3166_3 = "MMR"
+endonym = "မြန်မာ"
+script_class = "unspaced_seasia"
+sample_text = "ညနေခင်းလေပြည်သည် တိတ်ဆိတ်သော ကျောက်ခင်းလမ်းပေါ်သို့ ညင်သာစွာ တိုက်ခတ်နေသည်။"
+
+[[language]]
+code = "km"
+default_region = "KH"
+iso639_3 = "khm"
+iso639_aliases = []
+iso3166_3 = "KHM"
+endonym = "ខ្មែរ"
+script_class = "unspaced_seasia"
+sample_text = "ខ្យល់ល្ងាចបក់កាត់ផ្លូវថ្មដ៏ស្ងប់ស្ងាត់យ៉ាងស្រាលស្រទន់។"
+
+[[language]]
+code = "lo"
+default_region = "LA"
+iso639_3 = "lao"
+iso639_aliases = []
+iso3166_3 = "LAO"
+endonym = "ລາວ"
+script_class = "unspaced_seasia"
+sample_text = "ສາຍລົມຍາມແລງພັດຜ່ານຖະໜົນຫີນທີ່ງຽບສະຫງົບຢ່າງອ່ອນໂຍນ."

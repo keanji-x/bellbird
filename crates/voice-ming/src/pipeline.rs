@@ -313,12 +313,18 @@ impl LoadedModel for MingPipeline {
     }
 }
 
+/// Canonical BCP-47 primary language codes natively supported by Ming 3.0 (7 languages; no Thai).
+pub const MING_SUPPORTED_LANGUAGES: &[&str] = &["zh", "en", "de", "es", "fr", "ko", "ja"];
+
 impl VoicePipeline for MingPipeline {
     fn pipeline_name(&self) -> &'static str {
         "ming_dense"
     }
     fn output_sample_rate(&self) -> u32 {
         self.rate
+    }
+    fn supported_languages(&self) -> &'static [&'static str] {
+        MING_SUPPORTED_LANGUAGES
     }
     fn list_voices(&self) -> Vec<VoiceInfo> {
         self.weights.borrow_owner().voices()
@@ -1412,5 +1418,21 @@ mod tests {
 
         drop(lease);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ming_supported_languages_are_all_registered_and_exclude_thai() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(MING_SUPPORTED_LANGUAGES.len(), 7);
+        assert!(!MING_SUPPORTED_LANGUAGES.contains(&"th"));
+        let mut seen = BTreeSet::new();
+        for &code in MING_SUPPORTED_LANGUAGES {
+            assert!(seen.insert(code), "duplicate Ming language `{code}`");
+            assert!(
+                voice_models::language_registry::is_registered_language(code),
+                "Ming declares unregistered language `{code}`"
+            );
+        }
     }
 }

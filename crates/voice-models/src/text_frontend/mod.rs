@@ -25,6 +25,7 @@ mod markup;
 mod numbers;
 mod preclean;
 mod prosody;
+mod script;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,18 @@ use numbers::{
 };
 use preclean::{is_cjk, preclean};
 use prosody::{finalize_spoken, has_speakable_char, is_hard_wrap_join};
+pub(crate) use script::{
+    char_budget_weight, is_chinese_context, is_local_chinese_context, is_unspaced_seasia_char,
+    seasia_word_segmenter, str_budget_weight,
+};
+
+/// Hard ceiling on combining marks glued to a single base character so pathological inputs
+/// (e.g. `ก` + 100× `\u{0E34}`) cannot form an oversized token that overflows HTP 256.
+const MAX_COMBINING_MARKS_PER_BASE: usize = 8;
+
+/// Cap for SE-Asian B=4 batch segments in weighted units (`32` Thai chars = max `96` tokens
+/// even under 100% 3-byte fallback, leaving `>= 100` decode slots on HTP static KV=256).
+const MAX_SEASIA_BATCH_SEGMENT_UNITS: usize = 64;
 
 /// Minimum speakable characters on each side of a newline before splitting as a dialogue turn,
 /// preventing 1-character replies (`"去。"`, `"嗯。"`) from becoming isolated glitchy utterances.
@@ -417,7 +430,7 @@ fn linguistic_token_units(tok: &str) -> usize {
             ascii_alnum += 1;
             has_non_space = true;
         } else if !c.is_ascii() {
-            non_ascii += 1;
+            non_ascii += char_budget_weight(c);
             has_non_space = true;
         } else if !c.is_ascii_whitespace() {
             has_non_space = true;
@@ -454,16 +467,19 @@ fn next_token_step(text: &str, pos: usize, chinese: bool, keep_words: bool) -> T
     });
     let prefix = &text[..pos];
     let ratio = prefix.ends_with("比分") || prefix.ends_with("比例") || prefix.ends_with("比值");
+    let local_chinese = is_local_chinese_context(text, pos);
     let reading = match c {
         '第' => chapter(s),
         '0'..='9' if boundary => date(s)
-            .or_else(|| temperature_range(s))
-            .or_else(|| temperature(s))
+            .or_else(|| local_chinese.then(|| temperature_range(s)).flatten())
+            .or_else(|| local_chinese.then(|| temperature(s)).flatten())
             .or_else(|| chinese.then(|| percentage_range(s)).flatten())
             .or_else(|| chinese.then(|| percentage(s)).flatten())
             .or_else(|| (chinese && !ratio).then(|| clock(s)).flatten()),
-        '-' | '−' if boundary => temperature_range(s)
-            .or_else(|| temperature(s))
+        '-' | '−' if boundary => local_chinese
+            .then(|| temperature_range(s))
+            .flatten()
+            .or_else(|| local_chinese.then(|| temperature(s)).flatten())
             .or_else(|| chinese.then(|| percentage_range(s)).flatten())
             .or_else(|| chinese.then(|| percentage(s)).flatten()),
         _ => None,
@@ -490,11 +506,15 @@ fn next_token_step(text: &str, pos: usize, chinese: bool, keep_words: bool) -> T
         }
         (None, None) => c.len_utf8(),
     };
-    if keep_words && reading.is_none() && punct_run.is_none() {
+    if (keep_words || is_unspaced_seasia_char(c)) && reading.is_none() && punct_run.is_none() {
         use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+        let mut attached = 0usize;
         for m in s[len..].chars() {
-            if m.general_category_group() == GeneralCategoryGroup::Mark {
+            if attached < MAX_COMBINING_MARKS_PER_BASE
+                && m.general_category_group() == GeneralCategoryGroup::Mark
+            {
                 len += m.len_utf8();
+                attached += 1;
             } else {
                 break;
             }
@@ -511,12 +531,13 @@ fn next_token_step(text: &str, pos: usize, chinese: bool, keep_words: bool) -> T
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ClausePriority {
-    Whitespace = 1,
-    Enumeration = 2,    // 、
-    Comma = 3,          // ， , PauseRun
-    Colon = 4,          // ： :
-    Semicolon = 5,      // ； ;
-    InlineFootnote = 6, // terminal punctuation followed by inline `[1]` citation
+    SeAsiaWord = 1,     // ICU4X LSTM word boundary in unspaced Thai/Lao/Khmer/Myanmar
+    Whitespace = 2,
+    Enumeration = 3,    // 、
+    Comma = 4,          // ， , PauseRun
+    Colon = 5,          // ： :
+    Semicolon = 6,      // ； ;
+    InlineFootnote = 7, // terminal punctuation followed by inline `[1]` citation
 }
 
 struct ParsedToken {
@@ -528,6 +549,8 @@ struct ParsedToken {
     clause_after: Option<ClausePriority>,
     break_override: Option<BreakKind>,
     is_closing: bool,
+    is_non_leading: bool,
+    is_whitespace: bool,
     speakable: bool,
 }
 
@@ -581,10 +604,73 @@ fn token_clause_priority(tok: &str, punct_run: Option<PunctRunKind>) -> Option<C
     }
 }
 
+/// Inject ICU4X LSTM word-level soft split points inside contiguous unspaced SE-Asian runs so
+/// long spaceless Thai/Lao/Khmer/Myanmar prose breaks cleanly at real word boundaries without
+/// splitting combining marks or separating Thai repetition sign `ๆ` (U+0E46) from its word.
+fn inject_seasia_word_boundaries(text: &str, tokens: &mut [ParsedToken]) {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    let seg = seasia_word_segmenter();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let slice = &text[tokens[i].mapped_start..tokens[i].mapped_end];
+        if tokens[i].reading.is_some() || !slice.chars().any(is_unspaced_seasia_char) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let run_byte_start = tokens[run_start].mapped_start;
+        let mut j = i + 1;
+        while j < tokens.len() {
+            let tok = &tokens[j];
+            if tok.reading.is_some() || tok.mapped_start != tokens[j - 1].mapped_end {
+                break;
+            }
+            let s = &text[tok.mapped_start..tok.mapped_end];
+            if !s.chars().any(is_unspaced_seasia_char) {
+                break;
+            }
+            j += 1;
+        }
+        let run_byte_end = tokens[j - 1].mapped_end;
+        let run_str = &text[run_byte_start..run_byte_end];
+        if j - run_start >= 2 {
+            let mut tok_idx = run_start;
+            for b in seg.segment_str(run_str) {
+                if b == 0 || b == run_str.len() {
+                    continue;
+                }
+                let abs_b = run_byte_start + b;
+                while tok_idx < j && tokens[tok_idx].mapped_end < abs_b {
+                    tok_idx += 1;
+                }
+                if tok_idx + 1 >= j || tokens[tok_idx].mapped_end != abs_b {
+                    continue;
+                }
+                let next_first = text[tokens[tok_idx + 1].mapped_start..].chars().next();
+                if let Some(nc) = next_first {
+                    if nc == '\u{0E46}'
+                        || nc.general_category_group() == GeneralCategoryGroup::Mark
+                    {
+                        continue;
+                    }
+                }
+                if tokens[tok_idx + 1].is_closing {
+                    continue;
+                }
+                tokens[tok_idx].clause_after = tokens[tok_idx]
+                    .clause_after
+                    .max(Some(ClausePriority::SeAsiaWord));
+            }
+        }
+        i = j;
+    }
+}
+
 /// Pass 1: single linear scan over `MappedText` producing atomic tokens and complete natural
 /// `SentenceUnit` spans (never breaking mid-token, mid-sentence, or away from tiny replies).
 fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken>, Vec<SentenceUnit>) {
-    let chinese = text.chars().any(is_cjk);
+    let chinese = is_chinese_context(text);
+    let has_seasia = text.chars().any(is_unspaced_seasia_char);
     let keep_words = window.weight == WeightMode::Linguistic;
     let use_linguistic = window.weight == WeightMode::Linguistic;
     let mut tokens = Vec::new();
@@ -695,7 +781,7 @@ fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken
         let tok_units = if use_linguistic {
             linguistic_token_units(measured)
         } else {
-            width
+            str_budget_weight(tok_str)
         };
         let clause_after = if reading.is_none() {
             token_clause_priority(tok_str, punct_run)
@@ -721,6 +807,8 @@ fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken
             clause_after,
             break_override: None,
             is_closing: len == c.len_utf8() && is_closing_punct(c),
+            is_non_leading: c == '\u{0E46}',
+            is_whitespace: tok_str.chars().all(char::is_whitespace),
             speakable: tok_speakable,
         });
         unit_chars += tok_chars;
@@ -771,6 +859,8 @@ fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken
                     clause_after: None,
                     break_override: None,
                     is_closing: true,
+                    is_non_leading: false,
+                    is_whitespace: false,
                     speakable: false,
                 });
                 buf.push(close);
@@ -801,6 +891,8 @@ fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken
                         clause_after: Some(ClausePriority::InlineFootnote),
                         break_override: Some(bk),
                         is_closing: false,
+                        is_non_leading: false,
+                        is_whitespace: false,
                         speakable: has_speakable_char(cite_str),
                     });
                     buf.push_str(cite_str);
@@ -854,6 +946,10 @@ fn parse_sentence_units(text: &str, window: SynthesisWindow) -> (Vec<ParsedToken
         &mut buf,
         BreakKind::End,
     );
+
+    if has_seasia {
+        inject_seasia_word_boundaries(text, &mut tokens);
+    }
 
     (tokens, units)
 }
@@ -939,8 +1035,15 @@ fn split_oversized_unit(
                 continue;
             }
             if let Some(prio) = tok.clause_after {
-                // Skip splits that would orphan an immediately following closing quote/bracket.
-                if tokens[split_at].is_closing {
+                // Skip splits that would orphan an immediately following closing quote/bracket
+                // or a Thai repetition sign `ๆ` (including spaced `ก ๆ`).
+                let mut next_ns = split_at;
+                while next_ns < end && tokens[next_ns].is_whitespace {
+                    next_ns += 1;
+                }
+                if tokens[split_at].is_closing
+                    || (next_ns < end && tokens[next_ns].is_non_leading)
+                {
                     continue;
                 }
                 let dist_units = prefix_units.abs_diff(target_units);
@@ -984,6 +1087,19 @@ fn split_oversized_unit(
         // Never split right before trailing closing punctuation (e.g. `3.14` | `。` or `甲*64` | `。`).
         while cut < end && tokens[cut].is_closing {
             cut += 1;
+        }
+        // Never orphan Thai repetition sign `ๆ` at the start of the next chunk (including spaced
+        // `ก ๆ`), even on hard cuts.
+        while cut > start + 1 && cut < end {
+            let mut next_ns = cut;
+            while next_ns < end && tokens[next_ns].is_whitespace {
+                next_ns += 1;
+            }
+            if next_ns < end && tokens[next_ns].is_non_leading {
+                cut -= 1;
+            } else {
+                break;
+            }
         }
         let break_after = if cut == end {
             unit.break_after
@@ -1150,39 +1266,101 @@ fn split_impl(
     out
 }
 
-/// Maximum character length of a single owner segment emitted for batched synthesis (`B=4`).
+/// Maximum weighted unit length of a single owner segment emitted for batched synthesis (`B=4`).
+/// ASCII/CJK scalars count as 1 unit; high byte-fallback SE-Asian scalars count as 2 units so
+/// Thai B=4 segments stay well below the HTP 256-slot static KV limit.
 pub const MAX_BATCH_SEGMENT_CHARS: usize = 96;
 
-/// Split a raw string into trimmed, `MAX_BATCH_SEGMENT_CHARS`-bounded segments matching batched
-/// synthesis (`B=4`) planning and reader-side alignment.
+/// Split a raw string into trimmed, grapheme-safe, `MAX_BATCH_SEGMENT_CHARS`-unit-bounded segments
+/// matching batched synthesis (`B=4`) planning and reader-side alignment.
 pub fn split_batch_segments(raw: &str) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
     let mut parts = Vec::new();
     for piece in split_sentences(raw) {
         let trimmed = piece.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.chars().count() <= MAX_BATCH_SEGMENT_CHARS {
-            parts.push(trimmed.to_owned());
+        let has_seasia = trimmed.chars().any(is_unspaced_seasia_char);
+        let segment_unit_cap = if has_seasia {
+            MAX_SEASIA_BATCH_SEGMENT_UNITS
         } else {
-            // Hard char-boundary split for abnormally long unpunctuated runs.
-            let mut start_byte = 0usize;
-            let mut count = 0usize;
-            for (byte_idx, _) in trimmed.char_indices() {
-                if count == MAX_BATCH_SEGMENT_CHARS {
-                    let chunk = trimmed[start_byte..byte_idx].trim();
-                    if !chunk.is_empty() {
-                        parts.push(chunk.to_owned());
+            MAX_BATCH_SEGMENT_CHARS
+        };
+        if str_budget_weight(trimmed) <= segment_unit_cap {
+            parts.push(trimmed.to_owned());
+            continue;
+        }
+        let word_breaks: Vec<usize> = if has_seasia {
+            seasia_word_segmenter()
+                .segment_str(trimmed)
+                .filter(|&b| b > 0 && b < trimmed.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Grapheme-safe weighted split preferring whitespace or ICU4X LSTM word boundaries
+        // (and never splitting immediately before Thai repetition sign `ๆ`, even when spaced).
+        let g_list: Vec<(usize, &str)> = trimmed.grapheme_indices(true).collect();
+        let next_non_ws_is_rep = |from_idx: usize| -> bool {
+            let mut j = from_idx;
+            while j < g_list.len() && g_list[j].1.chars().all(char::is_whitespace) {
+                j += 1;
+            }
+            j < g_list.len() && g_list[j].1.starts_with('\u{0E46}')
+        };
+        let mut start_byte = 0usize;
+        let mut cur_weight = 0usize;
+        let mut last_soft_break: Option<usize> = None;
+        let mut wb_idx = 0usize;
+        for (gi, &(byte_idx, g)) in g_list.iter().enumerate() {
+            let g_end = byte_idx + g.len();
+            let g_weight = str_budget_weight(g);
+            if cur_weight > 0 && cur_weight + g_weight > segment_unit_cap {
+                let cut = match last_soft_break.filter(|&b| b > start_byte) {
+                    Some(b) => b,
+                    None if next_non_ws_is_rep(gi) => {
+                        // Back up before the repeated base grapheme (and any intervening spaces)
+                        // so `trimmed[cut..].trim()` never begins with `ๆ`.
+                        let mut k = gi;
+                        while k > 0 && g_list[k - 1].0 > start_byte {
+                            let prev_g = g_list[k - 1].1;
+                            k -= 1;
+                            if !prev_g.chars().all(char::is_whitespace) {
+                                break;
+                            }
+                        }
+                        if g_list[k].0 > start_byte {
+                            g_list[k].0
+                        } else {
+                            byte_idx
+                        }
                     }
-                    start_byte = byte_idx;
-                    count = 0;
+                    None => byte_idx,
+                };
+                let chunk = trimmed[start_byte..cut].trim();
+                if !chunk.is_empty() {
+                    parts.push(chunk.to_owned());
                 }
-                count += 1;
+                start_byte = cut;
+                cur_weight = str_budget_weight(&trimmed[start_byte..byte_idx]);
+                last_soft_break = None;
             }
-            let tail = trimmed[start_byte..].trim();
-            if !tail.is_empty() {
-                parts.push(tail.to_owned());
+            cur_weight += g_weight;
+            while wb_idx < word_breaks.len() && word_breaks[wb_idx] < g_end {
+                wb_idx += 1;
             }
+            if !next_non_ws_is_rep(gi + 1) && g_end < trimmed.len() {
+                let is_space_break = g.chars().all(char::is_whitespace);
+                let is_word_break = wb_idx < word_breaks.len() && word_breaks[wb_idx] == g_end;
+                if is_space_break || is_word_break {
+                    last_soft_break = Some(g_end);
+                }
+            }
+        }
+        let tail = trimmed[start_byte..].trim();
+        if !tail.is_empty() {
+            parts.push(tail.to_owned());
         }
     }
     parts

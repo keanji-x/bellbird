@@ -6,7 +6,10 @@ use voice_align::{AlignmentPlan, Atom};
 
 use super::mapping::{MappedText, Origin};
 use super::prosody::has_speakable_char;
-use super::{is_cjk, split_impl, split_with_ranges_budget, ChunkBudget};
+use super::{
+    is_cjk, is_unspaced_seasia_char, seasia_word_segmenter, split_impl, split_with_ranges_budget,
+    ChunkBudget,
+};
 
 // Budget per item (KiB): byte map + cleaned text 19, original EGC table 8,
 // current scalar origins 4, actual segment storage 10, compact atoms 3.
@@ -181,6 +184,7 @@ impl Trace {
         let mut clause_start = true;
         let mut pending: Option<Atom> = None;
         let mut latin = false;
+        let mut seasia = false;
         let mut vowel = false;
         let mut has_vowel = false;
         while !remaining.is_empty() {
@@ -189,8 +193,24 @@ impl Trace {
                 return None;
             }
             remaining = remaining.strip_prefix(segment.as_str())?.trim_start();
+            let seg_word_breaks: Vec<usize> = if segment.chars().any(is_unspaced_seasia_char) {
+                seasia_word_segmenter()
+                    .segment_str(segment.as_str())
+                    .filter(|&b| b > 0 && b < segment.len())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut wb_idx = 0usize;
             let mut at_cut = true;
-            for g in segment.graphemes(true) {
+            for (g_byte_idx, g) in segment.grapheme_indices(true) {
+                while wb_idx < seg_word_breaks.len() && seg_word_breaks[wb_idx] < g_byte_idx {
+                    wb_idx += 1;
+                }
+                let at_seasia_word_break = !seg_word_breaks.is_empty()
+                    && wb_idx < seg_word_breaks.len()
+                    && seg_word_breaks[wb_idx] == g_byte_idx
+                    && !g.starts_with('\u{0E46}');
                 let c = g.chars().next()?;
                 if !has_speakable_char(g) {
                     clause_start |= matches!(
@@ -209,6 +229,7 @@ impl Trace {
                             | '、'
                     );
                     latin = false;
+                    seasia = false;
                     continue;
                 }
                 let (original, range) = source.next()?;
@@ -220,22 +241,26 @@ impl Trace {
                 {
                     return None;
                 }
-                let letter = c.is_alphabetic() && !is_cjk(c);
+                let is_seasia_char = is_unspaced_seasia_char(c);
+                let letter = c.is_alphabetic() && !is_cjk(c) && !is_seasia_char;
                 if letter && self.word_end == Some(span.id) {
                     return None; // production soft cut inside a word
                 }
                 self.word_end = None;
                 let is_vowel = matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+                let continue_word = (latin && letter) || (seasia && is_seasia_char && !at_seasia_word_break);
                 if let Some(atom) = pending
                     .as_mut()
-                    .filter(|a| a.start == span.id || (latin && letter && a.end == span.id))
+                    .filter(|a| a.start == span.id || (continue_word && a.end == span.id))
                 {
                     // The batch hard cut can also divide a single expanded reading.
                     if at_cut {
                         return None;
                     }
-                    if atom.start == span.id || (is_vowel && !vowel && has_vowel) {
+                    if atom.start == span.id || (latin && letter && is_vowel && !vowel && has_vowel) {
                         atom.syllables += 1;
+                    } else if seasia && is_seasia_char {
+                        atom.syllables = atom.syllables.saturating_add(1);
                     }
                     atom.end = span.end;
                 } else {
@@ -252,6 +277,7 @@ impl Trace {
                 }
                 at_cut = false;
                 latin = letter;
+                seasia = is_seasia_char;
                 vowel = is_vowel;
                 has_vowel |= is_vowel;
                 clause_start = false;

@@ -106,6 +106,10 @@ impl VoicePipeline for MockPipeline {
         self.voices.clone()
     }
 
+    fn supported_languages(&self) -> &'static [&'static str] {
+        &["zh", "en"]
+    }
+
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,
@@ -414,5 +418,18 @@ mod tests {
                 ThermalLevel::None,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn mock_supported_languages_are_registered_and_unique() {
+        let pipe = MockPipeline::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for &code in pipe.supported_languages() {
+            assert!(seen.insert(code), "duplicate mock language `{code}`");
+            assert!(
+                crate::language_registry::is_registered_language(code),
+                "mock declares unregistered language `{code}`"
+            );
+        }
     }
 }

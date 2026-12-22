@@ -45,6 +45,7 @@ pub const MAX_VOICE_NAME_CHARS: usize = 24;
 
 const BBAN_CHUNK_ID: &[u8; 4] = b"bban";
 const CONTENT_DIGEST_DOMAIN: &[u8] = b"bbanchor-content-v1";
+#[cfg(test)]
 const DEFAULT_CUSTOM_PREVIEW_TEXT: &str =
     "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。";
 
@@ -193,11 +194,7 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 pub fn default_preview_text_for_lang(lang: &str) -> String {
-    if lang.to_ascii_lowercase().starts_with("en") {
-        "The evening breeze drifted gently across the quiet cobblestone street.".to_string()
-    } else {
-        DEFAULT_CUSTOM_PREVIEW_TEXT.to_string()
-    }
+    crate::language_registry::default_sample_text(lang).to_string()
 }
 
 /// Return the isolated subdirectory storing built-in voice anchors (`<voices_dir>/anchors`).
