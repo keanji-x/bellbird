@@ -1,5 +1,8 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.music.StreamingStartGate
+import io.bellbird.tts.music.parseContinueRolling
+import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

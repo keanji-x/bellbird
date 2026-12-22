@@ -22,14 +22,14 @@ flutter build apk --debug --target-platform android-arm64
 
 ## Android 朗读文本
 
-系统 TTS 与应用试听在进入 JNI 前共用 [spokenText](android/app/src/main/kotlin/io/bellbird/tts/SpokenText.kt)。Android 侧只负责按 UTF-16 字素簇边界安全切片（若起点落在组合字符或代理对内部则跳到下一个完整字符）与纯符号/纯表情/纯键帽快速短路（与 Rust UAX #44 `Letter|Number` 对齐，不触发 1.5 GB 模型初始化）；所有文本预处理（Emoji、不可见字符、网址、Markdown、四级停顿规范化与口语化）统一收敛在 Rust `voice-models::text_frontend`，JNI 桥接层通过 UTF-16 转标准 UTF-8 确保辅助平面字符安全透传，预览播放器也将纯网址等零字节正常 EOF 视为正常完成。
+系统 TTS 与应用试听在进入 JNI 前共用 [spokenText](android/app/src/main/kotlin/io/bellbird/tts/speech/SpokenText.kt)。Android 侧只负责按 UTF-16 字素簇边界安全切片（若起点落在组合字符或代理对内部则跳到下一个完整字符）与纯符号/纯表情/纯键帽快速短路（与 Rust UAX #44 `Letter|Number` 对齐，不触发 1.5 GB 模型初始化）；所有文本预处理（Emoji、不可见字符、网址、Markdown、四级停顿规范化与口语化）统一收敛在 Rust `voice-models::text_frontend`，JNI 桥接层通过 UTF-16 转标准 UTF-8 确保辅助平面字符安全透传，预览播放器也将纯网址等零字节正常 EOF 视为正常完成。
 
 [设备回归用例](../tools/resident/DeviceSpokenText.kt) 与 Android 壳的 Kotlin 源文件一起编译，用 `app_process` 和独立的 mock 引擎验证切片偏移、空请求回调和标准 UTF-8 JNI 透传。该用例不播放声音。请勿将测试用的 mock 动态库打入发布包。
 
 ## 维护试听页
 
 - [BraunVoiceHome](lib/screens/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/widgets/voice_header.dart) 与 [PlayerControls](lib/widgets/player_controls.dart) 通过回调传递操作。切换音色沿用原有 Android 存储键，不改变系统朗读引擎。
-- [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/PreviewPlayer.kt) 的截取逻辑。
+- [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/speech/PreviewPlayer.kt) 的截取逻辑。
 - [音色列表](lib/widgets/voice_list_sheet.dart)、[文本编辑](lib/widgets/excerpt_editor_sheet.dart) 和 [朗读设置](lib/widgets/reading_settings_sheet.dart) 共用 [SheetContainer](lib/widgets/sheet_container.dart)。[音色切换测试](test/voice_selection_test.dart) 覆盖首次加载、保存回调顺序和小屏大字号。
 - [ReadingWindow](lib/widgets/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 
@@ -56,7 +56,7 @@ flutter build apk --debug --target-platform android-arm64
 支持原生风格控制的 VoxCPM2 使用[角色列表](lib/widgets/voice_list_sheet.dart)。点整行切换、保存并朗读，右上角「新建」进入[声音笔记](lib/screens/role_editor.dart)。当前模型不支持风格时沿用音色列表。只有具备音频编码能力的模型才显示导入入口。
 
 - [RoleApi](lib/services/role_api.dart) 将预设 ID 与用于合成的声音 ID 分开。角色可包含文字、参考声音或两者。编辑页用独立的负请求编号试听，点击句子可换词，点击整条波形控制播放。草稿不会切换当前角色。保存新角色后自动使用，未命名时生成名称。修改其他角色时维持原选择。
-- [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
+- [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/roles/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
 - 确认截取后，原生层先创建可试听的本地声音。编辑器关闭和启动时回收不再被引用的编辑器声音。复制角色共用同一声音。保存后只保留声音特征和风格，不复制完整源文件；要重新截取已保存角色，请重新选择素材。
-- [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
+- [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/speech/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
 - 运行 `flutter test` 后可查看 `build/review/roles/`。测试使用模拟平台事件与参考音轨，覆盖导入授权、失败重试、复制与删除、草稿回退、窄屏和长素材选段。实机需另验音轨解码、克隆质量、重启恢复、系统服务发声与不同模型兼容性。

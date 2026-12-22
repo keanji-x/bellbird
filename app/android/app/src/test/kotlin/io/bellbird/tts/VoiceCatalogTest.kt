@@ -1,5 +1,12 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.roles.VoiceEntry
+import io.bellbird.tts.speech.EngineInitGate
+import io.bellbird.tts.speech.ModelSwitchCoordinator
+import io.bellbird.tts.speech.VoiceCatalog
+import io.bellbird.tts.speech.WarmedVoiceTracker
+import io.bellbird.tts.speech.isLocalQttsTargetActive
+import io.bellbird.tts.speech.resolveVoiceId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test

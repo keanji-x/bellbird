@@ -1,6 +1,9 @@
 package io.bellbird.tts
 
 import android.content.SharedPreferences
+import io.bellbird.tts.engine.StrictJsonParser
+import io.bellbird.tts.roles.StylePresetEntry
+import io.bellbird.tts.speech.VoicePreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull

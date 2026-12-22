@@ -1,10 +1,21 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.packaging.CHIP_SUPPORT_NEEDS_ADAPTATION
+import io.bellbird.tts.packaging.CHIP_SUPPORT_SUPPORTED
+import io.bellbird.tts.packaging.CHIP_SUPPORT_UNSUPPORTED
+import io.bellbird.tts.packaging.MODEL_GUIDE_BASE_URL
+import io.bellbird.tts.packaging.MODEL_GUIDE_OTHER_URL
+import io.bellbird.tts.packaging.SOC_GUIDE_SPECS
+import io.bellbird.tts.packaging.UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED
+import io.bellbird.tts.packaging.UNSUPPORTED_REASON_NON_QUALCOMM_NPU
+import io.bellbird.tts.packaging.UNSUPPORTED_REASON_V69_NO_W4A16
+import io.bellbird.tts.packaging.isAllowedExternalUrl
+import io.bellbird.tts.packaging.resolveDeviceModelGuideInfo
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 private data class RegistryHexagonArch(
     val arch: Int,

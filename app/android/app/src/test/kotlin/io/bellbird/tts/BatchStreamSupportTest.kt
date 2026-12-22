@@ -1,12 +1,27 @@
 package io.bellbird.tts
 
-import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import io.bellbird.tts.roles.StylePresetEntry
+import io.bellbird.tts.speech.BatchMode
+import io.bellbird.tts.speech.BatchStreamLimits
+import io.bellbird.tts.speech.BatchStreamValidator
+import io.bellbird.tts.speech.BatchStylePresetMeta
+import io.bellbird.tts.speech.BatchValidationResult
+import io.bellbird.tts.speech.PackedAlignmentEncoder
+import io.bellbird.tts.speech.PlaybackRunwayTracker
+import io.bellbird.tts.speech.PreviewStartResolution
+import io.bellbird.tts.speech.RawBatchItem
+import io.bellbird.tts.speech.RawBatchRequest
+import io.bellbird.tts.speech.RmsPauseScanner
+import io.bellbird.tts.speech.SafeCancelToken
+import io.bellbird.tts.speech.SlicePcmWriter
+import io.bellbird.tts.speech.ValidatedBatchItem
+import io.bellbird.tts.speech.ValidatedBatchRequest
+import io.bellbird.tts.speech.VoicePreferences
+import io.bellbird.tts.speech.resolveEffectiveSpeechRate
+import io.bellbird.tts.speech.resolvePreviewStartRequest
+import io.bellbird.tts.speech.spokenText
+import io.bellbird.tts.speech.toBatchStylePresetMeta
+import io.bellbird.tts.speech.useStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -19,6 +34,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.sin
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 class BatchStreamSupportTest {
 

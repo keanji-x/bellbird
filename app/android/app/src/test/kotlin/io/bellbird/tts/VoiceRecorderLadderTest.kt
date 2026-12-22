@@ -1,5 +1,7 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.roles.VoiceRecorder
+import io.bellbird.tts.roles.selectPreferredSampleRate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test

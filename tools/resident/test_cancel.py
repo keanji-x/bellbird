@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
     code = (here / 'CancelHarness.kt').read_text()
     for cls, name, lock in [('BellbirdTtsService', 'onStop', 'cancelLock'),
-                            ('PreviewPlayer', 'stop', 'stateLock')]:
+                            ('speech/PreviewPlayer', 'stop', 'stateLock')]:
         code += extract((source / (cls + '.kt')).read_text(), name, lock)
     (path / 'Test.kt').write_text(code)
     if 'KOTLIN_LIB' in os.environ:

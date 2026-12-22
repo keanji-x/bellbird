@@ -1,11 +1,12 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.packaging.Ed25519Verifier
+import java.math.BigInteger
+import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.math.BigInteger
-import java.nio.charset.StandardCharsets
 
 class Ed25519VerifierTest {
 

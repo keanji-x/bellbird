@@ -6,7 +6,37 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
-import org.json.JSONArray
+import io.bellbird.tts.diagnostics.Diagnostics
+import io.bellbird.tts.diagnostics.EngineFacts
+import io.bellbird.tts.diagnostics.InitState
+import io.bellbird.tts.diagnostics.PackState
+import io.bellbird.tts.diagnostics.previousBreadcrumb
+import io.bellbird.tts.engine.EngineAccelCoordinator
+import io.bellbird.tts.engine.EngineInitProgress
+import io.bellbird.tts.engine.EngineInitProgressBus
+import io.bellbird.tts.engine.ModelSourceBundle
+import io.bellbird.tts.engine.ModelSourcePayload
+import io.bellbird.tts.engine.ModelSourceTier
+import io.bellbird.tts.engine.buildOrderedModelSources
+import io.bellbird.tts.engine.cleanModelDisplayLabel
+import io.bellbird.tts.engine.isFirstRunLiteRtCompile
+import io.bellbird.tts.engine.markLiteRtCompileComplete
+import io.bellbird.tts.engine.prioritizeExplicitLocalModel
+import io.bellbird.tts.engine.prioritizeLastWinner
+import io.bellbird.tts.engine.tryInitializeOrderedModelSources
+import io.bellbird.tts.packaging.BbpackInstaller
+import io.bellbird.tts.packaging.DeviceModelGuide
+import io.bellbird.tts.roles.CustomVoiceBridge
+import io.bellbird.tts.roles.CustomVoiceEntry
+import io.bellbird.tts.roles.StylePresetEntry
+import io.bellbird.tts.roles.VoiceEntry
+import io.bellbird.tts.roles.VoiceOperationResult
+import io.bellbird.tts.roles.hasPersistedVoiceAnchor
+import io.bellbird.tts.roles.isSafeCustomVoiceId
+import io.bellbird.tts.roles.seedBundledBuiltinAnchors
+import io.bellbird.tts.speech.EngineInitGate
+import io.bellbird.tts.speech.VoiceCatalog
+import io.bellbird.tts.speech.VoicePreferences
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -15,6 +45,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.withLock
 import kotlin.concurrent.write
+import org.json.JSONArray
 
 /**
  * Immutable metadata snapshot for the currently loaded native engine instance.
