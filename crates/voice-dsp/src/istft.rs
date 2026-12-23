@@ -458,7 +458,7 @@ pub struct StereoIstft {
 
 impl StereoIstft {
     pub fn new(n: usize, hop: usize, stft_steps: usize) -> Self {
-        assert!(hop > 0 && hop < n && n.is_multiple_of(2) && stft_steps > 0);
+        assert!(hop > 0 && hop <= n / 2 && n >= 2 && n.is_multiple_of(2) && stft_steps > 0);
         let real_ifft = HalfRealIfft::new(n);
         let ola_len = (stft_steps - 1) * hop + n;
         let chunk_frames_pcm = stft_steps * hop;
@@ -562,7 +562,7 @@ pub struct StreamingStereoIstft {
 
 impl StreamingStereoIstft {
     pub fn new(n: usize, hop: usize) -> Self {
-        assert!(hop > 0 && hop < n && n.is_multiple_of(2));
+        assert!(hop > 0 && hop <= n / 2 && n >= 2 && n.is_multiple_of(2));
         let real_ifft = HalfRealIfft::new(n);
         let half = real_ifft.half();
         let window_sq: Vec<f64> = real_ifft.window.iter().map(|&w| (w as f64) * (w as f64)).collect();

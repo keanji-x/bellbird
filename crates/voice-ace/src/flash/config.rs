@@ -750,7 +750,7 @@ struct ManifestDto {
     #[serde(default)] lyrics_len: usize,
     dit_seq: usize,
     // Legacy fields accepted and ignored for backward compatibility with existing manifests.
-    #[serde(default, rename = "include_decoder")] _include_decoder: Option<bool>,
+    #[serde(default)] include_decoder: Option<bool>,
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] loop_depth: Option<usize>,
     #[serde(default)] dit_steps: Option<usize>,
@@ -786,17 +786,17 @@ struct AceBundleMeta {
     // Legacy fields accepted and ignored for backward compatibility with existing manifests.
     #[serde(default, rename = "dit_masked")] _dit_masked: bool,
     #[serde(default, rename = "front_split")] _front_split: bool,
-    #[serde(default, rename = "include_decoder")] _include_decoder: Option<bool>,
+    #[serde(default)] include_decoder: Option<bool>,
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
     #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
-fn validate_legacy_decoder_backend(backend: Option<&str>) -> Result<(), TtsError> {
-    match backend {
-        Some("qnn") | Some("vulkan") | None => Ok(()),
-        Some(other) => Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
+fn validate_legacy_decoder_backend(explicit: Option<bool>, backend: Option<&str>) -> Result<(), TtsError> {
+    match (explicit, backend) {
+        (Some(_), _) | (None, Some("qnn") | Some("vulkan") | None) => Ok(()),
+        (None, Some(other)) => Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
     }
 }
 
@@ -812,7 +812,7 @@ impl AceConfig {
             if d.compile_options.lm_max_seq.is_some_and(|m| m != b.capacity) {
                 return Err(invalid("compile_options.lm_max_seq disagrees with ace_bundle.capacity"));
             }
-            validate_legacy_decoder_backend(b.decoder_backend.as_deref())?;
+            validate_legacy_decoder_backend(b.include_decoder, b.decoder_backend.as_deref())?;
             let render_profiles = b.render_profiles;
             Self {
                 target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
@@ -831,7 +831,7 @@ impl AceConfig {
                 Some("nested") | None => false,
                 Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
             };
-            validate_legacy_decoder_backend(dto.decoder_backend.as_deref())?;
+            validate_legacy_decoder_backend(dto.include_decoder, dto.decoder_backend.as_deref())?;
             let render_profiles = dto.render_profiles;
             let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
             Self {
