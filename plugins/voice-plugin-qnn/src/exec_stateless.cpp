@@ -115,7 +115,13 @@ int32_t init_stateless_executor(
     }
     h->static_batch = st->plan.static_batch;
 
-    try_init_htp_shared(*h->session, htp_shared_enabled, h->subgraph_id.c_str(), "primary",
+    const bool primary_uses_shared =
+        htp_shared_enabled && voice_qnn::stateless_plan_uses_htp_shared(st->plan);
+    if (htp_shared_enabled && !primary_uses_shared) {
+        VOICE_QNN_LOGI("%s: skipping QnnHtpShared for large stateless plan (primary); using CPU zero-copy",
+                       h->subgraph_id.c_str());
+    }
+    try_init_htp_shared(*h->session, primary_uses_shared, h->subgraph_id.c_str(), "primary",
                         &st->shared_mem_info, &st->shared_alloc, /*allow_input_probe=*/true);
     st->uses_shared = setup_stateless_buffers(
         h->mem_info, st->shared_mem_info, st->shared_alloc,
@@ -142,7 +148,13 @@ int32_t init_stateless_executor(
             }
             alt->session = sess;
             alt->last_perf_hint = perf_ptr;
-            try_init_htp_shared(*sess, htp_shared_enabled, h->subgraph_id.c_str(), label,
+            const bool alt_uses_shared =
+                htp_shared_enabled && voice_qnn::stateless_plan_uses_htp_shared(alt->plan);
+            if (htp_shared_enabled && !alt_uses_shared) {
+                VOICE_QNN_LOGI("%s: skipping QnnHtpShared for large stateless plan (%s); using CPU zero-copy",
+                               h->subgraph_id.c_str(), label);
+            }
+            try_init_htp_shared(*sess, alt_uses_shared, h->subgraph_id.c_str(), label,
                                 &alt->shared_mem_info, &alt->shared_alloc, /*allow_input_probe=*/true);
             alt->uses_shared = setup_stateless_buffers(
                 h->mem_info, alt->shared_mem_info, alt->shared_alloc,

@@ -542,14 +542,14 @@ fn rolling_latent_anchor_reuses_same_session_isolates_switch_self_check_and_unlo
 }
 
 #[test]
-fn rolling_tail_clamps_to_128_and_half_window_and_rejects_non_finite() {
+fn rolling_tail_clamps_to_64_and_half_window_and_rejects_non_finite() {
     let mut big = vec![0.0f32; 200 * ROLLING_LATENT_DIM];
     for f in 0..200 {
         big[f * ROLLING_LATENT_DIM] = f as f32;
     }
     let tail = RollingLatentTail::from_full_latents(&big, 200, Some(768)).unwrap();
     assert_eq!(tail.frames, ROLLING_REF_FRAMES);
-    assert_eq!(tail.latents[0], (200 - 128) as f32);
+    assert_eq!(tail.latents[0], (200 - 64) as f32);
 
     let half_capped = RollingLatentTail::from_full_latents(&big, 200, Some(80)).unwrap();
     assert_eq!(half_capped.frames, 40);
@@ -598,7 +598,7 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
     )
     .unwrap();
 
-    // Reference > ROLLING_REF_FRAMES (129) is dropped safely at adapter boundary.
+    // Reference > ROLLING_REF_FRAMES (65) is dropped safely at adapter boundary.
     let huge_ref = vec![0.1f32; (ROLLING_REF_FRAMES + 1) * ROLLING_LATENT_DIM];
     let tail = adapter
         .run_streaming(&params, Some(&huge_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})

@@ -411,9 +411,12 @@ fn parse_perf_hint(raw: Option<&str>) -> PerfHint {
 ///
 /// Honors explicit `env_global` (`ACE_PERF_HINT`) across both stages and optional
 /// `env_flow` (`ACE_FLOW_PERF_HINT`) overriding `flow_perf`. Otherwise adapts to
-/// background prebuffering and live `ThermalLevel`:
-/// - `thermal >= Moderate` -> `(Balanced, Eco)`
-/// - `is_background || thermal == Light` -> `(Sustained, Eco)`
+/// background prebuffering and live `ThermalLevel` (backed by real-device Joules data:
+/// LM `Burst` matches `Sustained` net energy while avoiding CPU big-core slowdown, and
+/// DiT `Eco` cuts ~31-46% energy for <0.5 s latency):
+/// - `thermal >= Severe` -> `(Balanced, Eco)`
+/// - `thermal == Moderate` -> `(Sustained, Eco)`
+/// - `is_background || thermal == Light` -> `(Burst, Eco)`
 /// - foreground cold (`!is_background && thermal == None`) -> `(Burst, Balanced)`
 pub fn select_stage_perf_hints_with_env(
     is_background: bool,
@@ -427,10 +430,12 @@ pub fn select_stage_perf_hints_with_env(
             (global, global)
         }
         None => {
-            if thermal >= ThermalLevel::Moderate {
+            if thermal >= ThermalLevel::Severe {
                 (PerfHint::Balanced, PerfHint::Eco)
-            } else if is_background || thermal == ThermalLevel::Light {
+            } else if thermal == ThermalLevel::Moderate {
                 (PerfHint::Sustained, PerfHint::Eco)
+            } else if is_background || thermal == ThermalLevel::Light {
+                (PerfHint::Burst, PerfHint::Eco)
             } else {
                 (PerfHint::Burst, PerfHint::Balanced)
             }
@@ -474,12 +479,11 @@ pub fn select_text_perf_hint() -> PerfHint {
 /// Pure env-parameterized `PerfHint` policy for the NPU FP16 vocoder (`dec_pre`/`dec_front`/`dec_tail`).
 ///
 /// Honors explicit `env_dec` (`ACE_DEC_PERF_HINT`) first, then `env_global` (`ACE_PERF_HINT`).
-/// Otherwise uses:
-/// - foreground cold (`!is_background && thermal == None`) -> `PerfHint::Burst`
-/// - background prebuffer or warm (`is_background || thermal >= Light`) -> `PerfHint::Balanced`
+/// Otherwise returns `PerfHint::Balanced` for all states (measured <0.15 s slower than `Burst`
+/// while cutting 17-38 J/song).
 pub fn select_decoder_perf_hint_with_env(
-    is_background: bool,
-    thermal: ThermalLevel,
+    _is_background: bool,
+    _thermal: ThermalLevel,
     env_global: Option<&str>,
     env_dec: Option<&str>,
 ) -> PerfHint {
@@ -491,11 +495,7 @@ pub fn select_decoder_perf_hint_with_env(
     if let Some(raw) = env_global.map(str::trim).filter(|s| !s.is_empty()) {
         return PerfHint::from_str_name(raw).unwrap_or(PerfHint::Burst);
     }
-    if !is_background && thermal == ThermalLevel::None {
-        PerfHint::Burst
-    } else {
-        PerfHint::Balanced
-    }
+    PerfHint::Balanced
 }
 
 /// Resolve NPU decoder `PerfHint` using live `ACE_PERF_HINT` / `ACE_DEC_PERF_HINT` env vars.

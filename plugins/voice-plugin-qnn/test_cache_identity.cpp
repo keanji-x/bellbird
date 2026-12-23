@@ -2499,6 +2499,69 @@ int main() {
                 assert(s3 != nullptr && opts_unsup && opts_active == 0u);
                 assert(opts_lats.size() == 2u && opts_lats[0] == 100u && opts_lats[1] == 0u);
             }
+
+            // 14g. `stateless_plan_uses_htp_shared` caps oversized stateless I/O to 16 MiB
+            // (preserving QnnHtpShared on DiT / small subgraphs and freeing domain mappings on dec_front/dec_tail).
+            {
+                auto make_slot = [](const char* name, size_t numel) {
+                    voice_qnn::StatelessSlot s;
+                    s.name = name;
+                    s.numel = numel;
+                    return s;
+                };
+                // Empty plan <= 16 MiB.
+                voice_qnn::StatelessPlan empty_plan;
+                assert(voice_qnn::stateless_plan_uses_htp_shared(empty_plan));
+
+                // Exact 16 MiB (4M floats) returns true; 16 MiB + 4 bytes returns false.
+                const size_t exact_16m_floats = voice_qnn::kMaxStatelessHtpSharedBytes / sizeof(float);
+                voice_qnn::StatelessPlan exact_plan;
+                exact_plan.inputs.push_back(make_slot("in", exact_16m_floats));
+                assert(voice_qnn::stateless_plan_uses_htp_shared(exact_plan));
+
+                voice_qnn::StatelessPlan over_by_one;
+                over_by_one.inputs.push_back(make_slot("in", exact_16m_floats));
+                over_by_one.outputs.push_back(make_slot("out", 1u));
+                assert(!voice_qnn::stateless_plan_uses_htp_shared(over_by_one));
+
+                // Real ACE shapes: dit0_s256 (~6.2 MiB) & dit0_long (~12.4 MiB) keep QnnHtpShared.
+                voice_qnn::StatelessPlan dit0_s256;
+                dit0_s256.inputs.push_back(make_slot("x", 384u * 2048u));
+                dit0_s256.inputs.push_back(make_slot("mask", 384u * 384u));
+                dit0_s256.outputs.push_back(make_slot("y", 384u * 2048u));
+                assert(voice_qnn::stateless_plan_uses_htp_shared(dit0_s256));
+
+                voice_qnn::StatelessPlan dit0_long;
+                dit0_long.inputs.push_back(make_slot("x", 768u * 2048u));
+                dit0_long.inputs.push_back(make_slot("mask", 768u));
+                dit0_long.outputs.push_back(make_slot("y", 768u * 2048u));
+                assert(voice_qnn::stateless_plan_uses_htp_shared(dit0_long));
+
+                // dec_front (~69.2 MiB) exceeds 16 MiB -> CPU zero-copy.
+                voice_qnn::StatelessPlan dec_front;
+                dec_front.inputs.push_back(make_slot("side_in", 1024u * 64u * 8u));
+                dec_front.outputs.push_back(make_slot("b4_out", 512u * 256u * 128u));
+                assert(!voice_qnn::stateless_plan_uses_htp_shared(dec_front));
+
+                // dec_tail (16 strip inputs + spectrum output ~= 31.4 MiB) exceeds 16 MiB -> CPU zero-copy.
+                voice_qnn::StatelessPlan dec_tail;
+                for (int i = 0; i < 16; ++i) {
+                    const size_t strip_w = (i == 0 || i == 15) ? 11u : 14u;
+                    dec_tail.inputs.push_back(make_slot("strip", 512u * 64u * strip_w));
+                }
+                dec_tail.outputs.push_back(make_slot("spectrum", 2u * 64u * 2048u));
+                assert(!voice_qnn::stateless_plan_uses_htp_shared(dec_tail));
+
+                // Overflow checks: single-slot multiplication overflow & cross-slot addition overflow.
+                voice_qnn::StatelessPlan mul_overflow;
+                mul_overflow.inputs.push_back(make_slot("huge", std::numeric_limits<size_t>::max() / sizeof(float) + 1u));
+                assert(!voice_qnn::stateless_plan_uses_htp_shared(mul_overflow));
+
+                voice_qnn::StatelessPlan add_overflow;
+                add_overflow.inputs.push_back(make_slot("a", std::numeric_limits<size_t>::max() / sizeof(float)));
+                add_overflow.outputs.push_back(make_slot("b", 1u));
+                assert(!voice_qnn::stateless_plan_uses_htp_shared(add_overflow, std::numeric_limits<size_t>::max()));
+            }
         }
     }
 

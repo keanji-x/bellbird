@@ -1,10 +1,14 @@
 //! Halo-tiled V79 NPU FP16 vocoder (`dec_pre` -> `dec_front` -> `dec_tail`) with continuous
 //! streaming 48 kHz stereo iSTFT. Zero GPU / Vulkan dependencies.
 
+use std::{
+    sync::mpsc,
+    time::Duration,
+};
 use voice_contract::{CancelToken, TtsError};
 use crate::{
-    audio::{StreamingStereoIstft, ACE_CHANNELS},
-    config::{NpuDecoderMeta, LATENT_DIM},
+    audio::{StreamingStereoIstft, ACE_CHANNELS, ACE_SAMPLES_PER_LATENT},
+    config::{NpuDecoderMeta, NpuDecoderStripMeta, LATENT_DIM},
     invalid, Flash,
 };
 
@@ -37,6 +41,12 @@ pub(crate) trait NpuVocoderRunner {
         out[..produced.len()].copy_from_slice(&produced);
         Ok(produced.len())
     }
+
+    /// Returns `true` when outputs written by `run_multi` / `run_multi_into` are already
+    /// guaranteed finite (e.g. checked by `CompiledSubgraph::run_guarded` via ARM64 NEON).
+    fn outputs_preverified_finite(&self) -> bool {
+        false
+    }
 }
 
 impl NpuVocoderRunner for Flash {
@@ -58,11 +68,18 @@ impl NpuVocoderRunner for Flash {
     ) -> Result<usize, TtsError> {
         Flash::run_multi_into(self, id, inputs, out, cancel)
     }
+
+    fn outputs_preverified_finite(&self) -> bool {
+        true
+    }
 }
 
-/// Circular time-major `[cap_t, C, W]` sliding ring buffer holding contiguous unconsumed frames
-/// starting at global frame index `base_t` and physical slot `head_slot`.
-struct RingTCW {
+/// Circular channel-major `[C, cap_t, W]` sliding ring buffer holding contiguous unconsumed
+/// frames starting at global frame index `base_t` and physical slot `head_slot`.
+///
+/// Channel-major storage matches NCHW layout directly, turning `append_from_nchw` and
+/// `slice_to_nchw` into large contiguous per-channel copies (no double transpose, no `drain`).
+struct RingCTW {
     channels: usize,
     width: usize,
     base_t: usize,
@@ -73,7 +90,10 @@ struct RingTCW {
     data: Vec<f32>,
 }
 
-impl RingTCW {
+const RING_PAR_MIN_CHANNELS: usize = 64;
+const RING_PAR_MAX_THREADS: usize = 4;
+
+impl RingCTW {
     #[cfg(test)]
     fn new(channels: usize, width: usize) -> Self {
         Self {
@@ -104,8 +124,8 @@ impl RingTCW {
     }
 
     #[inline]
-    fn frame_stride(&self) -> usize {
-        self.channels * self.width
+    fn ch_stride(&self) -> usize {
+        self.cap_t * self.width
     }
 
     #[cfg(test)]
@@ -114,23 +134,32 @@ impl RingTCW {
     }
 
     fn grow_to(&mut self, new_cap_t: usize) -> Result<(), TtsError> {
-        let stride = self.frame_stride();
-        if new_cap_t <= self.cap_t || stride == 0 {
+        let c_dim = self.channels;
+        let w = self.width;
+        if new_cap_t <= self.cap_t || c_dim == 0 || w == 0 {
             return Ok(());
         }
-        let alloc_elems = new_cap_t
-            .checked_mul(stride)
-            .ok_or_else(|| invalid("RingTCW buffer element count overflow"))?;
+        let alloc_elems = c_dim
+            .checked_mul(new_cap_t)
+            .and_then(|v| v.checked_mul(w))
+            .ok_or_else(|| invalid("RingCTW buffer element count overflow"))?;
         let mut next = vec![0.0f32; alloc_elems];
         if self.len_t > 0 {
-            let first = self.len_t.min(self.cap_t - self.head_slot);
-            next[..first * stride].copy_from_slice(
-                &self.data[self.head_slot * stride..(self.head_slot + first) * stride],
-            );
+            let old_cap = self.cap_t;
+            let first = self.len_t.min(old_cap - self.head_slot);
             let rem = self.len_t - first;
-            if rem > 0 {
-                next[first * stride..(first + rem) * stride]
-                    .copy_from_slice(&self.data[..rem * stride]);
+            let first_elems = first * w;
+            let rem_elems = rem * w;
+            for c in 0..c_dim {
+                let src_base = c * old_cap * w;
+                let dst_base = c * new_cap_t * w;
+                let s0 = src_base + self.head_slot * w;
+                next[dst_base..dst_base + first_elems]
+                    .copy_from_slice(&self.data[s0..s0 + first_elems]);
+                if rem_elems > 0 {
+                    next[dst_base + first_elems..dst_base + first_elems + rem_elems]
+                        .copy_from_slice(&self.data[src_base..src_base + rem_elems]);
+                }
             }
         }
         self.data = next;
@@ -139,7 +168,8 @@ impl RingTCW {
         Ok(())
     }
 
-    /// Append `[local_lo .. local_hi)` time frames extracted from an NCHW `[C, total_t, W]` tensor.
+    /// Append `[local_lo .. local_hi)` time frames from an NCHW `[C, total_t, W]` tensor
+    /// using at most two contiguous copies per channel.
     fn append_from_nchw(
         &mut self,
         src: &[f32],
@@ -154,12 +184,12 @@ impl RingTCW {
         let need_t = self
             .len_t
             .checked_add(add_t)
-            .ok_or_else(|| invalid("RingTCW frame count overflow"))?;
+            .ok_or_else(|| invalid("RingCTW frame count overflow"))?;
         if need_t > self.cap_t {
             let new_cap = if let Some(max_cap) = self.max_cap_t {
                 if need_t > max_cap {
                     return Err(invalid(format!(
-                        "RingTCW required frames {need_t} exceed bounded cap {max_cap}"
+                        "RingCTW required frames {need_t} exceed bounded cap {max_cap}"
                     )));
                 }
                 max_cap
@@ -170,18 +200,45 @@ impl RingTCW {
             };
             self.grow_to(new_cap)?;
         }
-        let stride = self.frame_stride();
         let c_dim = self.channels;
         let w = self.width;
-        for dt in 0..add_t {
-            let slot = (self.head_slot + self.len_t + dt) % self.cap_t;
-            let dst_frame = &mut self.data[slot * stride..(slot + 1) * stride];
-            let src_t = local_lo + dt;
-            for c in 0..c_dim {
-                let src_off = (c * total_t + src_t) * w;
-                let dst_off = c * w;
-                dst_frame[dst_off..dst_off + w].copy_from_slice(&src[src_off..src_off + w]);
+        let cap_t = self.cap_t;
+        let dst_ch_stride = cap_t * w;
+        let src_ch_stride = total_t * w;
+        let tail_slot = (self.head_slot + self.len_t) % cap_t;
+        let first = add_t.min(cap_t - tail_slot);
+        let rem = add_t - first;
+        let first_elems = first * w;
+        let rem_elems = rem * w;
+        let tail_off = tail_slot * w;
+        let lo_off = local_lo * w;
+
+        let copy_chunk = |c_lo: usize, dst_chunk: &mut [f32]| {
+            let n_ch = dst_chunk.len() / dst_ch_stride;
+            for dc in 0..n_ch {
+                let c = c_lo + dc;
+                let s0 = c * src_ch_stride + lo_off;
+                let d0 = dc * dst_ch_stride + tail_off;
+                dst_chunk[d0..d0 + first_elems].copy_from_slice(&src[s0..s0 + first_elems]);
+                if rem_elems > 0 {
+                    let d1 = dc * dst_ch_stride;
+                    dst_chunk[d1..d1 + rem_elems]
+                        .copy_from_slice(&src[s0 + first_elems..s0 + first_elems + rem_elems]);
+                }
             }
+        };
+
+        if c_dim >= RING_PAR_MIN_CHANNELS && add_t * w >= 1024 {
+            let ch_per_thread = c_dim.div_ceil(RING_PAR_MAX_THREADS);
+            let chunk_elems = ch_per_thread * dst_ch_stride;
+            std::thread::scope(|scope| {
+                for (t_idx, dst_chunk) in self.data.chunks_mut(chunk_elems).enumerate() {
+                    let c_lo = t_idx * ch_per_thread;
+                    scope.spawn(move || copy_chunk(c_lo, dst_chunk));
+                }
+            });
+        } else {
+            copy_chunk(0, &mut self.data);
         }
         self.len_t = need_t;
         Ok(())
@@ -193,36 +250,150 @@ impl RingTCW {
         let end_avail = self.base_t + self.len_t;
         if start_t < self.base_t || start_t > end_avail {
             return Err(invalid(format!(
-                "RingTCW slice start {start_t} out of bounds [{}..={end_avail}]",
+                "RingCTW slice start {start_t} out of bounds [{}..={end_avail}]",
                 self.base_t
             )));
         }
         let valid_t = (end_avail - start_t).min(tile_t);
         let c_dim = self.channels;
         let w = self.width;
-        let stride = self.frame_stride();
+        let cap_t = self.cap_t;
+        let src_ch_stride = self.ch_stride();
+        let dst_ch_stride = tile_t * w;
+        if valid_t == 0 {
+            dst[..c_dim * dst_ch_stride].fill(0.0);
+            return Ok(());
+        }
         let local_base = start_t - self.base_t;
-        for dt in 0..valid_t {
-            let slot = (self.head_slot + local_base + dt) % self.cap_t;
-            let src_frame = &self.data[slot * stride..(slot + 1) * stride];
-            for c in 0..c_dim {
-                let dst_off = (c * tile_t + dt) * w;
-                let src_off = c * w;
-                dst[dst_off..dst_off + w].copy_from_slice(&src_frame[src_off..src_off + w]);
+        let src_slot = (self.head_slot + local_base) % cap_t;
+        let first = valid_t.min(cap_t - src_slot);
+        let rem = valid_t - first;
+        let first_elems = first * w;
+        let rem_elems = rem * w;
+        let slot_off = src_slot * w;
+        let pad_elems = (tile_t - valid_t) * w;
+        let valid_elems = valid_t * w;
+
+        for c in 0..c_dim {
+            let s_base = c * src_ch_stride;
+            let d_base = c * dst_ch_stride;
+            dst[d_base..d_base + first_elems]
+                .copy_from_slice(&self.data[s_base + slot_off..s_base + slot_off + first_elems]);
+            if rem_elems > 0 {
+                dst[d_base + first_elems..d_base + first_elems + rem_elems]
+                    .copy_from_slice(&self.data[s_base..s_base + rem_elems]);
+            }
+            if pad_elems > 0 {
+                dst[d_base + valid_elems..d_base + dst_ch_stride].fill(0.0);
             }
         }
-        if valid_t < tile_t {
-            let pad_len = (tile_t - valid_t) * w;
-            for c in 0..c_dim {
-                let pad_off = (c * tile_t + valid_t) * w;
-                dst[pad_off..pad_off + pad_len].fill(0.0);
+        Ok(())
+    }
+
+    /// Extract all frequency strips for `[start_t .. start_t + tile_t)` in a single channel-major
+    /// pass (reading each source row once while hot in L1), parallelized across up to 4 threads.
+    fn slice_all_strips_to_nchw(
+        &self,
+        start_t: usize,
+        tile_t: usize,
+        strips: &[NpuDecoderStripMeta],
+        strip_bufs: &mut [Vec<f32>],
+    ) -> Result<(), TtsError> {
+        let end_avail = self.base_t + self.len_t;
+        if start_t < self.base_t || start_t > end_avail {
+            return Err(invalid(format!(
+                "RingCTW strip slice start {start_t} out of bounds [{}..={end_avail}]",
+                self.base_t
+            )));
+        }
+        if strips.len() != strip_bufs.len() {
+            return Err(invalid("RingCTW strip count mismatch"));
+        }
+        let valid_t = (end_avail - start_t).min(tile_t);
+        let c_dim = self.channels;
+        let w = self.width;
+        if valid_t == 0 {
+            for (strip, buf) in strips.iter().zip(strip_bufs.iter_mut()) {
+                let sw = strip.b4_hi - strip.b4_lo;
+                buf[..c_dim * tile_t * sw].fill(0.0);
             }
+            return Ok(());
+        }
+        let cap_t = self.cap_t;
+        let src_ch_stride = self.ch_stride();
+        let local_base = start_t - self.base_t;
+        let src_slot = (self.head_slot + local_base) % cap_t;
+        let first = valid_t.min(cap_t - src_slot);
+        let data = self.data.as_slice();
+
+        let extract_range = |c_lo: usize, c_hi: usize, dsts: &mut [&mut [f32]]| {
+            let pad_t = tile_t - valid_t;
+            for c in c_lo..c_hi {
+                let dc = c - c_lo;
+                let ch_base = c * src_ch_stride;
+                for dt in 0..valid_t {
+                    let row_slot = if dt < first {
+                        src_slot + dt
+                    } else {
+                        dt - first
+                    };
+                    let row_off = ch_base + row_slot * w;
+                    let src_row = &data[row_off..row_off + w];
+                    for (strip, dst) in strips.iter().zip(dsts.iter_mut()) {
+                        let sw = strip.b4_hi - strip.b4_lo;
+                        let dst_off = (dc * tile_t + dt) * sw;
+                        dst[dst_off..dst_off + sw]
+                            .copy_from_slice(&src_row[strip.b4_lo..strip.b4_hi]);
+                    }
+                }
+                if pad_t > 0 {
+                    for (strip, dst) in strips.iter().zip(dsts.iter_mut()) {
+                        let sw = strip.b4_hi - strip.b4_lo;
+                        let pad_off = (dc * tile_t + valid_t) * sw;
+                        let pad_len = pad_t * sw;
+                        dst[pad_off..pad_off + pad_len].fill(0.0);
+                    }
+                }
+            }
+        };
+
+        if c_dim >= RING_PAR_MIN_CHANNELS && strips.len() > 1 {
+            let n_threads = RING_PAR_MAX_THREADS.min(c_dim / 16).max(1);
+            let ch_per_thread = c_dim.div_ceil(n_threads);
+            let mut tails: Vec<&mut [f32]> = strip_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut work: Vec<(usize, usize, Vec<&mut [f32]>)> = Vec::with_capacity(n_threads);
+            let mut c_lo = 0usize;
+            while c_lo < c_dim {
+                let c_hi = (c_lo + ch_per_thread).min(c_dim);
+                let n_ch = c_hi - c_lo;
+                let mut part_dsts: Vec<&mut [f32]> = Vec::with_capacity(strips.len());
+                let mut next_tails: Vec<&mut [f32]> = Vec::with_capacity(strips.len());
+                for (strip, tail) in strips.iter().zip(tails) {
+                    let sw = strip.b4_hi - strip.b4_lo;
+                    let (head, rest) = tail.split_at_mut(n_ch * tile_t * sw);
+                    part_dsts.push(head);
+                    next_tails.push(rest);
+                }
+                tails = next_tails;
+                work.push((c_lo, c_hi, part_dsts));
+                c_lo = c_hi;
+            }
+            std::thread::scope(|scope| {
+                for (lo, hi, mut part_dsts) in work {
+                    scope.spawn(move || extract_range(lo, hi, &mut part_dsts));
+                }
+            });
+        } else {
+            let mut all_dsts: Vec<&mut [f32]> =
+                strip_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+            extract_range(0, c_dim, &mut all_dsts);
         }
         Ok(())
     }
 
     /// Extract one frequency strip `[b4_lo .. b4_hi)` over `[start_t .. start_t + tile_t)` into
     /// NCHW `[1, C, tile_t, b4_hi - b4_lo]`, zero-padding only `[valid_t .. tile_t)` when short.
+    #[cfg(test)]
     fn slice_strip_to_nchw(
         &self,
         start_t: usize,
@@ -231,35 +402,16 @@ impl RingTCW {
         b4_hi: usize,
         dst: &mut [f32],
     ) -> Result<(), TtsError> {
-        let end_avail = self.base_t + self.len_t;
-        if start_t < self.base_t || start_t > end_avail {
-            return Err(invalid(format!(
-                "RingTCW strip slice start {start_t} out of bounds [{}..={end_avail}]",
-                self.base_t
-            )));
-        }
-        let valid_t = (end_avail - start_t).min(tile_t);
-        let strip_w = b4_hi - b4_lo;
-        let c_dim = self.channels;
-        let w = self.width;
-        let stride = self.frame_stride();
-        let local_base = start_t - self.base_t;
-        for dt in 0..valid_t {
-            let slot = (self.head_slot + local_base + dt) % self.cap_t;
-            let src_frame = &self.data[slot * stride..(slot + 1) * stride];
-            for c in 0..c_dim {
-                let dst_off = (c * tile_t + dt) * strip_w;
-                let src_off = c * w + b4_lo;
-                dst[dst_off..dst_off + strip_w].copy_from_slice(&src_frame[src_off..src_off + strip_w]);
-            }
-        }
-        if valid_t < tile_t {
-            let pad_len = (tile_t - valid_t) * strip_w;
-            for c in 0..c_dim {
-                let pad_off = (c * tile_t + valid_t) * strip_w;
-                dst[pad_off..pad_off + pad_len].fill(0.0);
-            }
-        }
+        let strip = NpuDecoderStripMeta {
+            input: String::new(),
+            b4_lo,
+            b4_hi,
+            out_lo: 0,
+            out_hi: 0,
+        };
+        let mut tmp = vec![dst.to_vec()];
+        self.slice_all_strips_to_nchw(start_t, tile_t, &[strip], &mut tmp)?;
+        dst.copy_from_slice(&tmp[0]);
         Ok(())
     }
 
@@ -289,11 +441,20 @@ impl RingTCW {
     }
 }
 
+struct IstftJob {
+    spec: Vec<f32>,
+    valid_t: usize,
+    is_final: bool,
+}
+
+/// Number of pipelined `spec_chunk` buffers accounted in RSS (1 active + 2 queued in channel).
+const SPEC_POOL_SLOTS: usize = 3;
+
 /// Streaming, zero-seam halo-tiled V79 NPU FP16 vocoder (`dec_pre` -> `dec_front` -> `dec_tail`)
-/// coupled directly to [`StreamingStereoIstft`].
+/// coupled to [`StreamingStereoIstft`] running concurrently on a scoped worker thread.
 ///
 /// Advances each stage strictly once per global tile position (zero duplicate NPU calls across
-/// DiT windows) while reusing persistent output/spec buffers and circular inter-stage halo rings
+/// DiT windows) while reusing persistent output/spec buffers and channel-major circular halo rings
 /// to keep steady-state per-tile heap allocations at 0 and streaming out 48 kHz interleaved stereo
 /// PCM as soon as each `dec_tail` tile completes.
 pub(crate) struct NpuAceDecoder {
@@ -303,9 +464,11 @@ pub(crate) struct NpuAceDecoder {
     front_in: Vec<f32>,
     strip_bufs: Vec<Vec<f32>>,
     out_buf: Vec<f32>,
-    spec_chunk: Vec<f32>,
-    pre_ring: [RingTCW; ACE_CHANNELS],
-    b4_ring: [RingTCW; ACE_CHANNELS],
+    spec_pool: Vec<Vec<f32>>,
+    max_spec_elems: usize,
+    pre_ring: [RingCTW; ACE_CHANNELS],
+    b4_ring: [RingCTW; ACE_CHANNELS],
+    base_lat: usize,
     last_seen_frames: usize,
     pre_next_start: usize,
     pre_valid_end: usize,
@@ -321,12 +484,12 @@ pub(crate) struct NpuAceDecoder {
 }
 
 /// Hard aggregate worst-case byte budget for [`NpuAceDecoder`] covering input scratch
-/// (~29.3 MiB), shared `out_buf` (64 MiB), `spec_chunk` (2 MiB), and bounded stereo circular
-/// halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~266.8 MiB total on ace-v5.
+/// (~29.3 MiB), shared `out_buf` (64 MiB), pipelined `spec_pool` (3 x 2 MiB = 6 MiB), and bounded
+/// stereo circular halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~270.8 MiB on ace-v5.
 pub(crate) const MAX_NPU_DECODER_SCRATCH_BYTES: usize = 320 * 1024 * 1024;
 
 /// Compute the conservative steady-state byte footprint of an [`NpuAceDecoder`] instance for
-/// `meta` (input scratch + shared output buffer + `spec_chunk` + stereo circular halo rings).
+/// `meta` (input scratch + shared output buffer + `spec_pool` + stereo circular halo rings).
 pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u64> {
     let pre_c = meta.pre.output_shape[1];
     let pre_w = meta.pre.output_shape[3];
@@ -346,7 +509,11 @@ pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u6
     let front_out_elems = b4_c.checked_mul(b4_t)?.checked_mul(b4_w)?;
     let tail_out_elems = ACE_CHANNELS.checked_mul(meta.tail.stft_frames)?.checked_mul(meta.freq_bins)?;
     let out_elems = pre_out_elems.max(front_out_elems).max(tail_out_elems);
-    let spec_elems = ACE_CHANNELS.checked_mul(2)?.checked_mul(meta.tail.stft_frames)?.checked_mul(meta.freq_bins)?;
+    let spec_elems = ACE_CHANNELS
+        .checked_mul(2)?
+        .checked_mul(meta.tail.stft_frames)?
+        .checked_mul(meta.freq_bins)?
+        .checked_mul(SPEC_POOL_SLOTS)?;
 
     let (pre_ring_cap, b4_ring_cap) = ring_caps_for_meta(meta)?;
     let pre_ring_elems = ACE_CHANNELS.checked_mul(pre_ring_cap)?.checked_mul(pre_c)?.checked_mul(pre_w)?;
@@ -452,23 +619,27 @@ impl NpuAceDecoder {
             .map(|n| vec![0.0f32; n])
             .collect();
         let out_buf = vec![0.0f32; max_out_elems];
-        let spec_chunk = Vec::with_capacity(max_spec_elems);
-        Ok(Self {
+        let spec_pool = (0..SPEC_POOL_SLOTS)
+            .map(|_| Vec::with_capacity(max_spec_elems))
+            .collect();
+        let mut dec = Self {
             meta,
             istft: StreamingStereoIstft::new(),
             pre_in,
             front_in,
             strip_bufs,
             out_buf,
-            spec_chunk,
+            spec_pool,
+            max_spec_elems,
             pre_ring: [
-                RingTCW::new_bounded(pre_c, pre_w, pre_ring_cap),
-                RingTCW::new_bounded(pre_c, pre_w, pre_ring_cap),
+                RingCTW::new_bounded(pre_c, pre_w, pre_ring_cap),
+                RingCTW::new_bounded(pre_c, pre_w, pre_ring_cap),
             ],
             b4_ring: [
-                RingTCW::new_bounded(b4_c, b4_w, b4_ring_cap),
-                RingTCW::new_bounded(b4_c, b4_w, b4_ring_cap),
+                RingCTW::new_bounded(b4_c, b4_w, b4_ring_cap),
+                RingCTW::new_bounded(b4_c, b4_w, b4_ring_cap),
             ],
+            base_lat: 0,
             last_seen_frames: 0,
             pre_next_start: 0,
             pre_valid_end: 0,
@@ -478,18 +649,63 @@ impl NpuAceDecoder {
             front_done: false,
             tail_next_start: 0,
             tail_done: false,
-            remaining_skip_samples: initial_skip_samples,
+            remaining_skip_samples: 0,
             emitted_samples: 0,
             finished: false,
-        })
+        };
+        dec.apply_skip_decode_base(initial_skip_samples);
+        Ok(dec)
     }
 
     pub(crate) fn estimated_rss_bytes(&self) -> u64 {
         estimate_npu_decoder_rss_bytes(&self.meta).unwrap_or(0)
     }
 
+    /// Configure leading PCM samples to skip; when called before any decoding starts, shifts all
+    /// stage cursors forward to `skip_frames - halo_latents` so discarded rolling prefix frames are
+    /// never passed through `dec_pre` / `dec_front` / `dec_tail`.
+    fn apply_skip_decode_base(&mut self, skip_samples: usize) {
+        let can_rebase = self.last_seen_frames == 0
+            && !self.pre_done
+            && !self.front_done
+            && !self.tail_done
+            && self.pre_next_start == self.base_lat
+            && self.front_next_start == self.base_lat
+            && self.tail_next_start == self.base_lat.saturating_mul(self.meta.stft_scale);
+        if !can_rebase {
+            self.remaining_skip_samples = skip_samples;
+            return;
+        }
+        let samples_per_latent = ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+        let skip_frames = skip_samples / samples_per_latent;
+        let halo_latents = self
+            .meta
+            .pre
+            .halo_frames
+            .saturating_add(self.meta.front.halo_frames)
+            .saturating_add(self.meta.tail.halo_stft.div_ceil(self.meta.stft_scale))
+            .saturating_add(4);
+        let base_lat = skip_frames.saturating_sub(halo_latents);
+        let scale = self.meta.stft_scale;
+        let base_stft = base_lat.saturating_mul(scale);
+        self.base_lat = base_lat;
+        self.pre_next_start = base_lat;
+        self.pre_valid_end = base_lat;
+        self.front_next_start = base_lat;
+        self.front_valid_end = base_stft;
+        self.tail_next_start = base_stft;
+        for ring in &mut self.pre_ring {
+            ring.base_t = base_lat;
+        }
+        for ring in &mut self.b4_ring {
+            ring.base_t = base_stft;
+        }
+        self.remaining_skip_samples =
+            skip_samples.saturating_sub(base_lat.saturating_mul(samples_per_latent));
+    }
+
     pub(crate) fn set_initial_skip_samples(&mut self, skip_samples: usize) {
-        self.remaining_skip_samples = skip_samples;
+        self.apply_skip_decode_base(skip_samples);
     }
 
     #[cfg(test)]
@@ -497,22 +713,132 @@ impl NpuAceDecoder {
         self.emitted_samples
     }
 
-    fn verify_output(name: &str, out: &[f32], expected_len: usize) -> Result<(), TtsError> {
+    fn verify_output(
+        name: &str,
+        out: &[f32],
+        expected_len: usize,
+        preverified_finite: bool,
+    ) -> Result<(), TtsError> {
         if out.len() != expected_len {
             return Err(invalid(format!(
                 "NPU vocoder {name} output len {} != expected {expected_len}",
                 out.len()
             )));
         }
-        if out.iter().any(|v| !v.is_finite()) {
+        if !preverified_finite && out.iter().any(|v| !v.is_finite()) {
             return Err(invalid(format!("NPU vocoder {name} produced non-finite output")));
         }
         Ok(())
     }
 
+    fn emit_pcm_chunk(
+        skip_ref: &mut usize,
+        emitted_ref: &mut usize,
+        cancel: &CancelToken,
+        item: Result<Vec<f32>, TtsError>,
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        let pcm = item?;
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let slice = if *skip_ref >= pcm.len() {
+            *skip_ref -= pcm.len();
+            return Ok(());
+        } else if *skip_ref > 0 {
+            let s = &pcm[*skip_ref..];
+            *skip_ref = 0;
+            s
+        } else {
+            pcm.as_slice()
+        };
+        if !slice.is_empty() {
+            *emitted_ref += slice.len();
+            on_pcm_chunk(slice);
+        }
+        Ok(())
+    }
+
+    fn drain_ready_istft(
+        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+        skip_ref: &mut usize,
+        emitted_ref: &mut usize,
+        cancel: &CancelToken,
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        while let Ok(item) = pcm_rx.try_recv() {
+            Self::emit_pcm_chunk(skip_ref, emitted_ref, cancel, item, on_pcm_chunk)?;
+        }
+        Ok(())
+    }
+
+    fn drain_recycled_specs(
+        recycle_rx: &mpsc::Receiver<Vec<f32>>,
+        spec_pool: &mut Vec<Vec<f32>>,
+    ) {
+        while let Ok(buf) = recycle_rx.try_recv() {
+            if spec_pool.len() < SPEC_POOL_SLOTS {
+                spec_pool.push(buf);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_istft_job(
+        mut pending: Option<IstftJob>,
+        job_tx: &mpsc::SyncSender<IstftJob>,
+        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+        recycle_rx: &mpsc::Receiver<Vec<f32>>,
+        spec_pool: &mut Vec<Vec<f32>>,
+        skip_ref: &mut usize,
+        emitted_ref: &mut usize,
+        cancel: &CancelToken,
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        while let Some(job) = pending.take() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            Self::drain_recycled_specs(recycle_rx, spec_pool);
+            Self::drain_ready_istft(pcm_rx, skip_ref, emitted_ref, cancel, on_pcm_chunk)?;
+            match job_tx.try_send(job) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                    match pcm_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(item) => {
+                            Self::emit_pcm_chunk(skip_ref, emitted_ref, cancel, item, on_pcm_chunk)?
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(if cancel.is_cancelled() {
+                                TtsError::Cancelled
+                            } else {
+                                TtsError::Internal("iSTFT worker thread disconnected".into())
+                            });
+                        }
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    Self::drain_ready_istft(pcm_rx, skip_ref, emitted_ref, cancel, on_pcm_chunk)?;
+                    return Err(if cancel.is_cancelled() {
+                        TtsError::Cancelled
+                    } else {
+                        TtsError::Internal("iSTFT worker thread disconnected".into())
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn drain_tail(
         &mut self,
         runner: &dyn NpuVocoderRunner,
+        job_tx: &mpsc::SyncSender<IstftJob>,
+        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+        recycle_rx: &mpsc::Receiver<Vec<f32>>,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
@@ -520,14 +846,16 @@ impl NpuAceDecoder {
         let tail_halo = self.meta.tail.halo_stft;
         let tail_stride = self.meta.tail.stride_stft;
         let freq_bins = self.meta.freq_bins;
+        let base_stft = self.base_lat * self.meta.stft_scale;
         let expected_tail_out = ACE_CHANNELS * tail_t * freq_bins;
+        let preverified = runner.outputs_preverified_finite();
 
         while !self.tail_done && self.tail_next_start < self.front_valid_end {
             if !self.front_done && self.tail_next_start + tail_t > self.front_valid_end {
                 break;
             }
             let is_tail_last = self.front_done && self.tail_next_start + tail_t >= self.front_valid_end;
-            let local_t_lo = if self.tail_next_start == 0 { 0 } else { tail_halo };
+            let local_t_lo = if self.tail_next_start == base_stft { 0 } else { tail_halo };
             let local_t_hi = if is_tail_last {
                 self.front_valid_end - self.tail_next_start
             } else {
@@ -539,22 +867,24 @@ impl NpuAceDecoder {
             let valid_t = local_t_hi - local_t_lo;
             let chunk_plane = valid_t * freq_bins;
             let spec_len = ACE_CHANNELS * 2 * chunk_plane;
-            self.spec_chunk.resize(spec_len, 0.0);
+            Self::drain_recycled_specs(recycle_rx, &mut self.spec_pool);
+            let mut spec_buf = self
+                .spec_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(self.max_spec_elems));
+            spec_buf.resize(spec_len, 0.0);
             let src_plane = tail_t * freq_bins;
 
             for side in 0..ACE_CHANNELS {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                for (k, strip) in self.meta.tail.strips.iter().enumerate() {
-                    self.b4_ring[side].slice_strip_to_nchw(
-                        self.tail_next_start,
-                        tail_t,
-                        strip.b4_lo,
-                        strip.b4_hi,
-                        &mut self.strip_bufs[k],
-                    )?;
-                }
+                self.b4_ring[side].slice_all_strips_to_nchw(
+                    self.tail_next_start,
+                    tail_t,
+                    &self.meta.tail.strips,
+                    &mut self.strip_bufs,
+                )?;
                 let inputs: Vec<(&str, &[f32])> = self
                     .meta
                     .tail
@@ -570,12 +900,17 @@ impl NpuAceDecoder {
                     cancel,
                 )?;
                 let side_spec = &self.out_buf[..written];
-                Self::verify_output(&self.meta.tail.subgraph, side_spec, expected_tail_out)?;
+                Self::verify_output(
+                    &self.meta.tail.subgraph,
+                    side_spec,
+                    expected_tail_out,
+                    preverified,
+                )?;
 
                 for part in 0..2 {
                     let src_off = part * src_plane + local_t_lo * freq_bins;
                     let dst_off = (side * 2 + part) * chunk_plane;
-                    self.spec_chunk[dst_off..dst_off + chunk_plane]
+                    spec_buf[dst_off..dst_off + chunk_plane]
                         .copy_from_slice(&side_spec[src_off..src_off + chunk_plane]);
                 }
             }
@@ -583,24 +918,21 @@ impl NpuAceDecoder {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            let skip_ref = &mut self.remaining_skip_samples;
-            let emitted_ref = &mut self.emitted_samples;
-            self.istft.push_stft_frames(&self.spec_chunk[..spec_len], valid_t, is_tail_last, &mut |pcm| {
-                let slice = if *skip_ref >= pcm.len() {
-                    *skip_ref -= pcm.len();
-                    return;
-                } else if *skip_ref > 0 {
-                    let s = &pcm[*skip_ref..];
-                    *skip_ref = 0;
-                    s
-                } else {
-                    pcm
-                };
-                if !slice.is_empty() {
-                    *emitted_ref += slice.len();
-                    on_pcm_chunk(slice);
-                }
-            })?;
+            Self::submit_istft_job(
+                Some(IstftJob {
+                    spec: spec_buf,
+                    valid_t,
+                    is_final: is_tail_last,
+                }),
+                job_tx,
+                pcm_rx,
+                recycle_rx,
+                &mut self.spec_pool,
+                &mut self.remaining_skip_samples,
+                &mut self.emitted_samples,
+                cancel,
+                on_pcm_chunk,
+            )?;
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -620,9 +952,13 @@ impl NpuAceDecoder {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drain_front(
         &mut self,
         runner: &dyn NpuVocoderRunner,
+        job_tx: &mpsc::SyncSender<IstftJob>,
+        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
+        recycle_rx: &mpsc::Receiver<Vec<f32>>,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
@@ -634,13 +970,14 @@ impl NpuAceDecoder {
         let b4_t = self.meta.front.output_shape[2];
         let b4_w = self.meta.front.output_shape[3];
         let expected_front_out = b4_c * b4_t * b4_w;
+        let preverified = runner.outputs_preverified_finite();
 
         while !self.front_done && self.front_next_start < self.pre_valid_end {
             if !self.pre_done && self.front_next_start + front_f > self.pre_valid_end {
                 break;
             }
             let is_front_last = self.pre_done && self.front_next_start + front_f >= self.pre_valid_end;
-            let local_lat_lo = if self.front_next_start == 0 { 0 } else { front_halo };
+            let local_lat_lo = if self.front_next_start == self.base_lat { 0 } else { front_halo };
             let local_lat_hi = if is_front_last {
                 self.pre_valid_end - self.front_next_start
             } else {
@@ -666,7 +1003,12 @@ impl NpuAceDecoder {
                     cancel,
                 )?;
                 let b4_out = &self.out_buf[..written];
-                Self::verify_output(&self.meta.front.subgraph, b4_out, expected_front_out)?;
+                Self::verify_output(
+                    &self.meta.front.subgraph,
+                    b4_out,
+                    expected_front_out,
+                    preverified,
+                )?;
                 self.b4_ring[side].append_from_nchw(
                     b4_out,
                     b4_t,
@@ -686,13 +1028,13 @@ impl NpuAceDecoder {
                     ring.trim_before(self.front_next_start);
                 }
             }
-            self.drain_tail(runner, cancel, on_pcm_chunk)?;
+            self.drain_tail(runner, job_tx, pcm_rx, recycle_rx, cancel, on_pcm_chunk)?;
         }
         Ok(())
     }
 
     /// Push the monotonically growing finalized latent prefix `[0 .. avail)` and decode every
-    /// newly ready tile across `dec_pre` -> `dec_front` -> `dec_tail` -> `StreamingStereoIstft`.
+    /// newly ready tile across `dec_pre` -> `dec_front` -> `dec_tail` -> pipelined `StreamingStereoIstft`.
     pub(crate) fn push_finalized_latents(
         &mut self,
         runner: &dyn NpuVocoderRunner,
@@ -723,6 +1065,11 @@ impl NpuAceDecoder {
         if is_final && avail == 0 {
             return Err(invalid("cannot finalize NPU audio decode with 0 latent frames"));
         }
+        if is_final && avail <= self.base_lat {
+            return Err(invalid(
+                "cannot finalize NPU audio decode: initial_skip_samples exceeds total audio",
+            ));
+        }
 
         let pre_f = self.meta.pre.frames;
         let pre_halo = self.meta.pre.halo_frames;
@@ -731,63 +1078,189 @@ impl NpuAceDecoder {
         let pre_w = self.meta.pre.output_shape[3];
         let side_elems = pre_c * pre_f * pre_w;
         let expected_pre_out = ACE_CHANNELS * side_elems;
+        let preverified = runner.outputs_preverified_finite();
 
-        while !self.pre_done && self.pre_next_start < avail {
-            if !is_final && self.pre_next_start + pre_f > avail {
-                break;
-            }
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            let valid_in = (avail - self.pre_next_start).min(pre_f);
-            self.pre_in.fill(0.0);
-            let src_off = self.pre_next_start * LATENT_DIM;
-            self.pre_in[..valid_in * LATENT_DIM]
-                .copy_from_slice(&all_finalized_latents[src_off..src_off + valid_in * LATENT_DIM]);
-            let written = runner.run_multi_into(
-                &self.meta.pre.subgraph,
-                &[(self.meta.pre.input.as_str(), &self.pre_in)],
-                &mut self.out_buf[..expected_pre_out],
-                cancel,
-            )?;
-            let pre_out = &self.out_buf[..written];
-            Self::verify_output(&self.meta.pre.subgraph, pre_out, expected_pre_out)?;
+        // Borrow `self.istft` inside a scoped consumer thread so `StreamingStereoIstft` runs in
+        // parallel with V79 NPU while `on_pcm_chunk` executes strictly on the caller thread.
+        let mut istft_holder = std::mem::take(&mut self.istft);
+        let run_res = std::thread::scope(|scope| -> Result<(), TtsError> {
+            let (job_tx, job_rx) = mpsc::sync_channel::<IstftJob>(SPEC_POOL_SLOTS - 1);
+            let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(SPEC_POOL_SLOTS);
+            let worker_cancel = cancel.clone();
+            let istft_ref = &mut istft_holder;
+            let worker = scope.spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if worker_cancel.is_cancelled() {
+                        let _ = pcm_tx.send(Err(TtsError::Cancelled));
+                        return;
+                    }
+                    let mut send_failed = false;
+                    let res = istft_ref.push_stft_frames(
+                        &job.spec,
+                        job.valid_t,
+                        job.is_final,
+                        &mut |pcm| {
+                            if send_failed {
+                                return;
+                            }
+                            if worker_cancel.is_cancelled() {
+                                send_failed = true;
+                                return;
+                            }
+                            if pcm_tx.send(Ok(pcm.to_vec())).is_err() {
+                                send_failed = true;
+                            }
+                        },
+                    );
+                    let _ = recycle_tx.try_send(job.spec);
+                    if let Err(err) = res {
+                        let _ = pcm_tx.send(Err(err));
+                        return;
+                    }
+                    if send_failed {
+                        return;
+                    }
+                }
+            });
 
-            let is_pre_last = is_final && self.pre_next_start + pre_f >= avail;
-            let local_lo = if self.pre_next_start == 0 { 0 } else { pre_halo };
-            let local_hi = if is_pre_last {
-                avail - self.pre_next_start
-            } else {
-                pre_f - pre_halo
-            };
-            if local_hi <= local_lo {
-                return Err(invalid("NPU vocoder dec_pre produced empty valid span"));
-            }
-            for (side, ring) in self.pre_ring.iter_mut().enumerate().take(ACE_CHANNELS) {
-                let s_off = side * side_elems;
-                ring.append_from_nchw(
-                    &pre_out[s_off..s_off + side_elems],
-                    pre_f,
-                    local_lo,
-                    local_hi,
-                )?;
-            }
-            self.pre_valid_end = self.pre_next_start + local_hi;
-            if is_pre_last {
-                self.pre_done = true;
-            } else {
-                self.pre_next_start += pre_stride;
-            }
-            self.drain_front(runner, cancel, on_pcm_chunk)?;
-        }
+            let mut job_tx = Some(job_tx);
+            let mut pcm_rx = Some(pcm_rx);
+            let mut stage_res: Result<(), TtsError> = Ok(());
 
-        // Flush any remaining front/tail stages if pre completed without entering the loop.
-        if !self.front_done {
-            self.drain_front(runner, cancel, on_pcm_chunk)?;
-        }
-        if !self.tail_done {
-            self.drain_tail(runner, cancel, on_pcm_chunk)?;
-        }
+            while stage_res.is_ok() && !self.pre_done && self.pre_next_start < avail {
+                if !is_final && self.pre_next_start + pre_f > avail {
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    stage_res = Err(TtsError::Cancelled);
+                    break;
+                }
+                let valid_in = (avail - self.pre_next_start).min(pre_f);
+                let src_off = self.pre_next_start * LATENT_DIM;
+                self.pre_in[..valid_in * LATENT_DIM].copy_from_slice(
+                    &all_finalized_latents[src_off..src_off + valid_in * LATENT_DIM],
+                );
+                if valid_in < pre_f {
+                    self.pre_in[valid_in * LATENT_DIM..].fill(0.0);
+                }
+                let run_r = runner.run_multi_into(
+                    &self.meta.pre.subgraph,
+                    &[(self.meta.pre.input.as_str(), &self.pre_in)],
+                    &mut self.out_buf[..expected_pre_out],
+                    cancel,
+                );
+                let written = match run_r {
+                    Ok(n) => n,
+                    Err(e) => {
+                        stage_res = Err(e);
+                        break;
+                    }
+                };
+                let pre_out = &self.out_buf[..written];
+                if let Err(e) = Self::verify_output(
+                    &self.meta.pre.subgraph,
+                    pre_out,
+                    expected_pre_out,
+                    preverified,
+                ) {
+                    stage_res = Err(e);
+                    break;
+                }
+
+                let is_pre_last = is_final && self.pre_next_start + pre_f >= avail;
+                let local_lo = if self.pre_next_start == self.base_lat { 0 } else { pre_halo };
+                let local_hi = if is_pre_last {
+                    avail - self.pre_next_start
+                } else {
+                    pre_f - pre_halo
+                };
+                if local_hi <= local_lo {
+                    stage_res = Err(invalid("NPU vocoder dec_pre produced empty valid span"));
+                    break;
+                }
+                for (side, ring) in self.pre_ring.iter_mut().enumerate().take(ACE_CHANNELS) {
+                    let s_off = side * side_elems;
+                    if let Err(e) = ring.append_from_nchw(
+                        &pre_out[s_off..s_off + side_elems],
+                        pre_f,
+                        local_lo,
+                        local_hi,
+                    ) {
+                        stage_res = Err(e);
+                        break;
+                    }
+                }
+                if stage_res.is_err() {
+                    break;
+                }
+                self.pre_valid_end = self.pre_next_start + local_hi;
+                if is_pre_last {
+                    self.pre_done = true;
+                } else {
+                    self.pre_next_start += pre_stride;
+                }
+                stage_res = self.drain_front(
+                    runner,
+                    job_tx.as_ref().expect("job_tx live"),
+                    pcm_rx.as_ref().expect("pcm_rx live"),
+                    &recycle_rx,
+                    cancel,
+                    on_pcm_chunk,
+                );
+            }
+
+            if stage_res.is_ok() && !self.front_done {
+                stage_res = self.drain_front(
+                    runner,
+                    job_tx.as_ref().expect("job_tx live"),
+                    pcm_rx.as_ref().expect("pcm_rx live"),
+                    &recycle_rx,
+                    cancel,
+                    on_pcm_chunk,
+                );
+            }
+            if stage_res.is_ok() && !self.tail_done {
+                stage_res = self.drain_tail(
+                    runner,
+                    job_tx.as_ref().expect("job_tx live"),
+                    pcm_rx.as_ref().expect("pcm_rx live"),
+                    &recycle_rx,
+                    cancel,
+                    on_pcm_chunk,
+                );
+            }
+
+            // Close `job_tx` so the worker exits after flushing queued chunks.
+            drop(job_tx.take());
+            if stage_res.is_ok() {
+                if let Some(rx) = pcm_rx.as_ref() {
+                    while let Ok(item) = rx.recv() {
+                        if let Err(e) = Self::emit_pcm_chunk(
+                            &mut self.remaining_skip_samples,
+                            &mut self.emitted_samples,
+                            cancel,
+                            item,
+                            on_pcm_chunk,
+                        ) {
+                            stage_res = Err(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            // Drop `pcm_rx` before joining so a stalled worker `pcm_tx.send` always unblocks.
+            drop(pcm_rx.take());
+            let join_res = worker.join();
+            Self::drain_recycled_specs(&recycle_rx, &mut self.spec_pool);
+            if join_res.is_err() && stage_res.is_ok() {
+                return Err(TtsError::Internal("iSTFT worker thread panicked".into()));
+            }
+            stage_res
+        });
+        self.istft = istft_holder;
+        run_res?;
+
         if is_final {
             if !self.pre_done || !self.front_done || !self.tail_done {
                 return Err(invalid("NPU vocoder failed to complete all tiled stages on final push"));
@@ -1255,7 +1728,7 @@ mod tests {
             }
             v
         };
-        let mut ring = RingTCW::new(c_dim, w);
+        let mut ring = RingCTW::new(c_dim, w);
         let src_0 = mk_nchw(0, 6);
         ring.append_from_nchw(&src_0, 6, 0, 6).unwrap();
         assert_eq!(ring.cap_frames(), 6);
@@ -1324,7 +1797,7 @@ mod tests {
         assert!(empty_dst.iter().all(|&v| v == 0.0));
 
         // Bounded ring fails closed instead of doubling past max_cap_t.
-        let mut bounded = RingTCW::new_bounded(c_dim, w, 2);
+        let mut bounded = RingCTW::new_bounded(c_dim, w, 2);
         let src_3 = mk_nchw(0, 3);
         assert!(bounded.append_from_nchw(&src_3, 3, 0, 3).is_err());
 
@@ -1456,5 +1929,181 @@ mod tests {
         let ace_v5_rss = estimate_npu_decoder_rss_bytes(&ace_v5_meta).unwrap();
         assert!(ace_v5_rss <= MAX_NPU_DECODER_SCRATCH_BYTES as u64, "ace-v5 rss={ace_v5_rss}");
         assert!(ace_v5_rss > 260 * 1024 * 1024 && ace_v5_rss < 275 * 1024 * 1024, "ace-v5 rss={ace_v5_rss}");
+    }
+
+    #[test]
+    fn npu_vocoder_skip_decode_skips_prefix_tiles_and_matches_full_decode() {
+        use std::sync::atomic::Ordering;
+        // Exact ace-v5 tile/halo/stride geometry (pre=128/2/124, front=64/5/54, tail=64/9/46,
+        // stft_scale=4) with compact channel/width dimensions so skip-decode triggers cleanly
+        // at both 64f and 128f on a 200f song.
+        let meta = NpuDecoderMeta {
+            schema_version: 1,
+            sample_rate: 48_000,
+            stft_scale: 4,
+            freq_bins: 2048,
+            pre: NpuDecoderPreMeta {
+                subgraph: "dec_pre".into(),
+                input: "latent".into(),
+                output: "pre_out".into(),
+                input_shape: [128, LATENT_DIM],
+                output_shape: [2, 2, 128, 4],
+                frames: 128,
+                halo_frames: 2,
+                stride_frames: 124,
+            },
+            front: NpuDecoderFrontMeta {
+                subgraph: "dec_front".into(),
+                input: "side_in".into(),
+                output: "b4_out".into(),
+                input_shape: [1, 2, 64, 4],
+                output_shape: [1, 2, 256, 8],
+                frames: 64,
+                halo_frames: 5,
+                stride_frames: 54,
+            },
+            tail: NpuDecoderTailMeta {
+                subgraph: "dec_tail".into(),
+                output: "spectrum".into(),
+                output_shape: [1, 2, 64, 2048],
+                stft_frames: 64,
+                halo_stft: 9,
+                stride_stft: 46,
+                num_strips: 2,
+                b4_freq_bins: 8,
+                strips: vec![
+                    NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 5, out_lo: 0, out_hi: 1024 },
+                    NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 3, b4_hi: 8, out_lo: 1024, out_hi: 2048 },
+                ],
+            },
+        };
+        let total_lat = 200usize;
+        let latents: Vec<f32> = (0..total_lat * LATENT_DIM)
+            .map(|i| (i as f32 * 0.07).sin() * 0.35)
+            .collect();
+        let samples_per_lat = ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+
+        let full_runner = SynthConvRunner::new(meta.clone());
+        let mut full_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+        let mut full_pcm = Vec::new();
+        full_dec
+            .push_finalized_latents(&full_runner, &latents, true, &CancelToken::new(), &mut |c| {
+                full_pcm.extend_from_slice(c)
+            })
+            .unwrap();
+        let full_pre = full_runner.pre_calls.load(Ordering::Relaxed);
+        let full_front = full_runner.front_calls.load(Ordering::Relaxed);
+        let full_tail = full_runner.tail_calls.load(Ordering::Relaxed);
+
+        for skip_frames in [64usize, 128usize] {
+            let skip_samples = skip_frames * samples_per_lat;
+            let skip_runner = SynthConvRunner::new(meta.clone());
+            // Exercise set_initial_skip_samples after new(meta, 0) (streaming path).
+            let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+            dec.set_initial_skip_samples(skip_samples);
+            assert!(dec.base_lat > 0, "expected skip-decode base_lat > 0 for skip={skip_frames}");
+            let mut pcm = Vec::new();
+            dec.push_finalized_latents(&skip_runner, &latents, true, &CancelToken::new(), &mut |c| {
+                pcm.extend_from_slice(c)
+            })
+            .unwrap();
+
+            assert_eq!(pcm.len(), full_pcm.len() - skip_samples, "skip={skip_frames}");
+            assert_eq!(dec.emitted_samples(), pcm.len(), "skip={skip_frames}");
+            let max_err = pcm
+                .iter()
+                .zip(&full_pcm[skip_samples..])
+                .map(|(a, b)| (*a - *b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "skip={skip_frames} max_err={max_err}");
+
+            let sp = skip_runner.pre_calls.load(Ordering::Relaxed);
+            let sf = skip_runner.front_calls.load(Ordering::Relaxed);
+            let st = skip_runner.tail_calls.load(Ordering::Relaxed);
+            assert!(
+                sp < full_pre || sf < full_front || st < full_tail,
+                "skip={skip_frames} expected fewer calls: ({sp},{sf},{st}) vs full ({full_pre},{full_front},{full_tail})"
+            );
+            assert!(sf < full_front && st < full_tail, "skip={skip_frames}: front {sf} vs {full_front}, tail {st} vs {full_tail}");
+        }
+
+        // Exact skip == total audio emits 0 samples; skip beyond base_lat fails cleanly on finalization.
+        let eq_runner = SynthConvRunner::new(meta.clone());
+        let mut dec_eq =
+            NpuAceDecoder::new_with_structural_validation(meta.clone(), total_lat * samples_per_lat)
+                .unwrap();
+        let mut eq_pcm = Vec::new();
+        dec_eq
+            .push_finalized_latents(&eq_runner, &latents, true, &CancelToken::new(), &mut |c| {
+                eq_pcm.extend_from_slice(c)
+            })
+            .unwrap();
+        assert_eq!(eq_pcm.len(), 0);
+        assert_eq!(dec_eq.emitted_samples(), 0);
+
+        let err_runner = SynthConvRunner::new(meta.clone());
+        let mut dec_over = NpuAceDecoder::new_with_structural_validation(
+            meta,
+            (total_lat + 20) * samples_per_lat,
+        )
+        .unwrap();
+        assert!(dec_over.base_lat >= total_lat);
+        assert!(dec_over
+            .push_finalized_latents(&err_runner, &latents, true, &CancelToken::new(), &mut |_| {})
+            .is_err());
+    }
+
+    #[test]
+    fn ring_ctw_parallel_multi_strip_and_preverified_output_contract() {
+        // Exercise parallel branch (C=64 >= RING_PAR_MIN_CHANNELS) across wrap boundary + partial pad.
+        let (c_dim, w, tile_t) = (64usize, 16usize, 8usize);
+        let mk_nchw = |start_t: usize, n_t: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; c_dim * n_t * w];
+            for c in 0..c_dim {
+                for t in 0..n_t {
+                    for x in 0..w {
+                        v[(c * n_t + t) * w + x] = ((c * 1000) + (start_t + t) * 20 + x) as f32;
+                    }
+                }
+            }
+            v
+        };
+        let mut ring = RingCTW::new_bounded(c_dim, w, 10);
+        ring.append_from_nchw(&mk_nchw(0, 8), 8, 0, 8).unwrap();
+        ring.trim_before(5);
+        ring.append_from_nchw(&mk_nchw(8, 5), 5, 0, 5).unwrap(); // wraps across physical slot 0
+
+        let strips = vec![
+            NpuDecoderStripMeta { input: "s0".into(), b4_lo: 0, b4_hi: 6, out_lo: 0, out_hi: 1 },
+            NpuDecoderStripMeta { input: "s1".into(), b4_lo: 3, b4_hi: 11, out_lo: 1, out_hi: 2 },
+            NpuDecoderStripMeta { input: "s2".into(), b4_lo: 9, b4_hi: 16, out_lo: 2, out_hi: 3 },
+        ];
+        let mut bufs: Vec<Vec<f32>> = strips
+            .iter()
+            .map(|s| vec![f32::NAN; c_dim * tile_t * (s.b4_hi - s.b4_lo)])
+            .collect();
+        // Start at 7, 6 valid frames [7..13), 2 padded frames [6..8).
+        ring.slice_all_strips_to_nchw(7, tile_t, &strips, &mut bufs).unwrap();
+        for (strip, buf) in strips.iter().zip(&bufs) {
+            let sw = strip.b4_hi - strip.b4_lo;
+            for c in 0..c_dim {
+                for dt in 0..tile_t {
+                    for dx in 0..sw {
+                        let got = buf[(c * tile_t + dt) * sw + dx];
+                        if dt < 6 {
+                            let exp = (c * 1000 + (7 + dt) * 20 + strip.b4_lo + dx) as f32;
+                            assert_eq!(got, exp);
+                        } else {
+                            assert_eq!(got, 0.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Preverified outputs skip scalar finiteness scan while still rejecting length mismatch.
+        assert!(NpuAceDecoder::verify_output("ok", &[f32::NAN; 4], 4, true).is_ok());
+        assert!(NpuAceDecoder::verify_output("bad_len", &[0.0; 3], 4, true).is_err());
+        assert!(NpuAceDecoder::verify_output("bad_nan", &[f32::NAN; 4], 4, false).is_err());
     }
 }
