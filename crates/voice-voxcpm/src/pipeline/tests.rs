@@ -1473,14 +1473,22 @@ fn select_stream_and_prefill_perf_hints_honor_rate_thermal_and_toggles() {
         select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::None, false, false),
         PerfHint::Balanced
     );
-    // Warm thermal or hot ADPF headroom always drops to PerfHint::from_thermal.
+    // Warm thermal or hot ADPF headroom always steps down to Eco (never upgrades Balanced/Eco).
     assert_eq!(
         select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::Moderate, false, true),
-        PerfHint::from_thermal(ThermalLevel::Moderate)
+        PerfHint::Eco
+    );
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.0, ThermalLevel::None, true, true),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Eco, 1.0, ThermalLevel::None, true, true),
+        PerfHint::Eco
     );
     assert_eq!(
         select_stream_perf_hint(true, PerfHint::Sustained, 1.5, ThermalLevel::Light, true, true),
-        PerfHint::from_thermal(ThermalLevel::Light)
+        PerfHint::Eco
     );
     assert_eq!(
         select_stream_perf_hint(false, PerfHint::Sustained, 1.5, ThermalLevel::None, false, true),

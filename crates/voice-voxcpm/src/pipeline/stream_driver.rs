@@ -128,6 +128,8 @@ pub(super) fn select_htp_vocoder_cores(
 
 /// Elevate `Balanced` to `Sustained` when cool (`< Moderate`, `!headroom_hot`) and playback
 /// speed exceeds `1.15x` to eliminate underruns without incurring unnecessary heat at `1.0x`.
+/// Under warm thermal (`>= Moderate`) or hot ADPF headroom (`>= 0.95`), always step down to
+/// `PerfHint::Eco` so hot devices never get upgraded to `Sustained`.
 pub(super) fn select_stream_perf_hint(
     htp_offloaded: bool,
     base_hint: PerfHint,
@@ -136,8 +138,11 @@ pub(super) fn select_stream_perf_hint(
     headroom_hot: bool,
     rate_adapt_enabled: bool,
 ) -> PerfHint {
-    if !htp_offloaded || lvl >= ThermalLevel::Moderate || headroom_hot {
+    if !htp_offloaded {
         return PerfHint::from_thermal(lvl);
+    }
+    if lvl >= ThermalLevel::Moderate || headroom_hot {
+        return PerfHint::Eco;
     }
     if rate_adapt_enabled && speech_rate > 1.15 && base_hint == PerfHint::Balanced {
         PerfHint::Sustained
@@ -250,21 +255,23 @@ impl StreamJob {
                 let cancel_check = self.cancel.clone();
                 let mut try_fallback = |err: &TtsError| -> bool {
                     if let TtsError::Internal(reason) = err {
-                        if htp_offloaded
-                            && !npu_only
-                            && !fallback_triggered
-                            && !emitted_any_pcm.load(Ordering::Acquire)
-                            && !cancel_check.is_cancelled()
-                        {
+                        if htp_offloaded && !cancel_check.is_cancelled() {
+                            // Always poison the failing HTP backend latch so subsequent requests
+                            // recover cleanly even if PCM was already emitted on this stream.
                             resident.borrow_owner().2.poison();
-                            fallback_triggered = true;
-                            fallback_reason = Some(reason.clone());
-                            diagnostics::log(|| {
-                                format!(
-                                    "stage=vox_fallback backend={last_backend_label} reason={reason} action=retry_cpu_only"
-                                )
-                            });
-                            return true;
+                            if !npu_only
+                                && !fallback_triggered
+                                && !emitted_any_pcm.load(Ordering::Acquire)
+                            {
+                                fallback_triggered = true;
+                                fallback_reason = Some(reason.clone());
+                                diagnostics::log(|| {
+                                    format!(
+                                        "stage=vox_fallback backend={last_backend_label} reason={reason} action=retry_cpu_only"
+                                    )
+                                });
+                                return true;
+                            }
                         }
                     }
                     false
@@ -409,6 +416,7 @@ impl StreamJob {
             s.tail_peak = 0.0;
             s.latent_bad = 0;
             s.anchor_failed = false;
+            s.fault = Default::default();
             s.first_patch_ms = None;
             s.first_emit_ms = None;
             s.metrics = Default::default();

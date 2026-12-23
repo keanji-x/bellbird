@@ -13,7 +13,7 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc, Mutex,
     },
     time::Instant,
@@ -73,14 +73,17 @@ fn resolve_ming_decode_perf_hint(
 
 fn detect_ming_waveform_anomaly(
     frames: usize,
+    sample_count: u64,
     peak_abs: f32,
     hard_jumps: u64,
 ) -> Option<&'static str> {
     if frames >= 12 && peak_abs < 1e-4 {
         return Some("silent_output");
     }
-    if hard_jumps >= 6 {
-        return Some("hard_jump_explosion");
+    if sample_count > 0
+        && (peak_abs > 4.0 || (hard_jumps >= 64 && hard_jumps.saturating_mul(200) >= sample_count))
+    {
+        return Some("waveform_explosion");
     }
     None
 }
@@ -198,7 +201,9 @@ struct Resident {
     prefill: prefill::Prefill,
     decode: decode::Decode,
     wave: Arc<Wave>,
-    lm_npu_disabled: AtomicBool,
+    /// Single source of truth for Ming LM NPU shard health (`ming.prefill*` / `ming.dec*`).
+    /// Poisoning this falls back cleanly to CPU `Backbone` without touching `dit`/`wave` health.
+    lm_health: Arc<AccelBackendHealth>,
     /// Reusable per-stream CPU/NPU scratch & KV state paired with the active leased byte count
     /// under a single mutex so `memory_footprint()` never observes stale pre-growth sizes.
     scratch: Mutex<ScratchSlot>,
@@ -238,7 +243,7 @@ impl Resident {
                 pkg.model_fingerprint,
                 decode_perf_hint(hint),
                 decode::CAPACITY,
-                lm_health,
+                lm_health.clone(),
             )?
         };
         Ok(Self {
@@ -246,7 +251,7 @@ impl Resident {
             prefill,
             decode,
             wave,
-            lm_npu_disabled: AtomicBool::new(false),
+            lm_health,
             scratch: Mutex::new(ScratchSlot::new()),
         })
     }
@@ -644,10 +649,11 @@ impl VoicePipeline for MingPipeline {
                         if piece_stats.used_npu_lm {
                             if let Some(anomaly) = detect_ming_waveform_anomaly(
                                 piece_stats.frames,
+                                piece_stats.sample_count,
                                 piece_stats.peak_abs,
                                 piece_stats.hard_jumps,
                             ) {
-                                resident.lm_npu_disabled.store(true, Ordering::Release);
+                                resident.lm_health.poison();
                                 piece_stats.fallback_triggered = true;
                                 piece_stats.fallback_reason = Some(anomaly.into());
                                 let peak = piece_stats.peak_abs;
@@ -684,7 +690,7 @@ impl VoicePipeline for MingPipeline {
                     s.first_emit_ms.unwrap_or(-1.0)
                 });
                 let lm_backend = if force_cpu_lm
-                    || resident.lm_npu_disabled.load(Ordering::Acquire)
+                    || resident.lm_health.is_poisoned()
                     || !total_stats.used_npu_lm
                 {
                     "cpu"
@@ -765,7 +771,7 @@ impl Resident {
         let cap = self.decode.capacity();
         if *on_npu {
             let pos = state.decode.len();
-            if pos < cap && !self.lm_npu_disabled.load(Ordering::Acquire) {
+            if pos < cap && !self.lm_health.is_poisoned() {
                 match self
                     .decode
                     .step(&mut state.decode, x, pos, decode_hint, token)
@@ -773,7 +779,7 @@ impl Resident {
                     Ok(hidden) => return Ok(hidden),
                     Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                     Err(err) => {
-                        self.lm_npu_disabled.store(true, Ordering::Release);
+                        self.lm_health.poison();
                         diagnostics::log(|| {
                             format!(
                                 "stage=ming_fallback component=decode pos={pos} reason={err}"
@@ -855,7 +861,7 @@ impl Resident {
     ) -> Result<(), TtsError> {
         let prompt = lm.prompt_for(voice_id, text)?;
         let cap = self.decode.capacity();
-        let use_npu_lm = !force_cpu_lm && !self.lm_npu_disabled.load(Ordering::Acquire);
+        let use_npu_lm = !force_cpu_lm && !self.lm_health.is_poisoned();
         let t_prefill = Instant::now();
         let mut hidden = if use_npu_lm {
             let need_prefix_batch = !self.prefill.has_cached_prefix(voice_id);
@@ -881,7 +887,7 @@ impl Resident {
                 }
                 Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                 Err(err) => {
-                    self.lm_npu_disabled.store(true, Ordering::Release);
+                    self.lm_health.poison();
                     stats.fallback_triggered = true;
                     stats.fallback_reason = Some(err.to_string());
                     diagnostics::log(|| {
@@ -916,7 +922,7 @@ impl Resident {
         stats.prefill_ms += t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prompt_len = state.cache.len();
         let mut on_npu = if !force_cpu_lm
-            && !self.lm_npu_disabled.load(Ordering::Acquire)
+            && !self.lm_health.is_poisoned()
             && prompt_len <= cap
         {
             self.mutate_scratch(state, |s| s.decode.ensure_capacity(cap));
@@ -966,7 +972,7 @@ impl Resident {
             let t_lm = Instant::now();
             hidden = self.step_lm(lm, cpu, state, next, &mut on_npu, decode_hint, token)?;
             stats.lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
-            if was_on_npu && !on_npu && self.lm_npu_disabled.load(Ordering::Acquire) {
+            if was_on_npu && !on_npu && self.lm_health.is_poisoned() {
                 stats.fallback_triggered = true;
                 if stats.fallback_reason.is_none() {
                     stats.fallback_reason = Some("decode_shard_error".into());
@@ -1210,7 +1216,7 @@ mod tests {
             prefill,
             decode,
             wave,
-            lm_npu_disabled: AtomicBool::new(false),
+            lm_health: Arc::new(AccelBackendHealth::new()),
             scratch: Mutex::new(ScratchSlot::new()),
         };
 
@@ -1454,7 +1460,7 @@ mod tests {
                 prefill,
                 decode,
                 wave: wave.clone(),
-                lm_npu_disabled: AtomicBool::new(false),
+                lm_health: Arc::new(AccelBackendHealth::new()),
                 scratch: Mutex::new(ScratchSlot::new()),
             };
             let mut lease = ScratchLease::acquire(&resident);
@@ -1509,7 +1515,7 @@ mod tests {
                 prefill,
                 decode,
                 wave: wave.clone(),
-                lm_npu_disabled: AtomicBool::new(false),
+                lm_health: Arc::new(AccelBackendHealth::new()),
                 scratch: Mutex::new(ScratchSlot::new()),
             };
             let mut lease = ScratchLease::acquire(&resident);
@@ -1582,7 +1588,7 @@ mod tests {
             prefill,
             decode,
             wave,
-            lm_npu_disabled: AtomicBool::new(false),
+            lm_health: Arc::new(AccelBackendHealth::new()),
             scratch: Mutex::new(ScratchSlot::new()),
         };
 
@@ -1722,7 +1728,7 @@ mod tests {
             prefill,
             decode,
             wave,
-            lm_npu_disabled: AtomicBool::new(false),
+            lm_health: Arc::new(AccelBackendHealth::new()),
             scratch: Mutex::new(ScratchSlot::new()),
         });
 
@@ -1782,13 +1788,26 @@ mod tests {
 
     #[test]
     fn waveform_anomaly_detector_and_env_overrides() {
-        assert_eq!(detect_ming_waveform_anomaly(11, 0.0, 0), None);
-        assert_eq!(detect_ming_waveform_anomaly(12, 0.0, 0), Some("silent_output"));
-        assert_eq!(detect_ming_waveform_anomaly(40, 1e-5, 0), Some("silent_output"));
-        assert_eq!(detect_ming_waveform_anomaly(40, 0.25, 5), None);
+        assert_eq!(detect_ming_waveform_anomaly(11, 40_000, 0.0, 0), None);
         assert_eq!(
-            detect_ming_waveform_anomaly(40, 0.25, 6),
-            Some("hard_jump_explosion")
+            detect_ming_waveform_anomaly(12, 44_100, 0.0, 0),
+            Some("silent_output")
+        );
+        assert_eq!(
+            detect_ming_waveform_anomaly(40, 140_000, 1e-5, 0),
+            Some("silent_output")
+        );
+        // Normal bright speech (e.g. sibilants/plosives) with sporadic |delta|>=0.5 must NOT kill NPU LM.
+        assert_eq!(detect_ming_waveform_anomaly(40, 140_000, 0.95, 25), None);
+        assert_eq!(detect_ming_waveform_anomaly(80, 280_000, 1.25, 100), None);
+        // Catastrophic peak overflow or high-density rail-to-rail static trips waveform_explosion.
+        assert_eq!(
+            detect_ming_waveform_anomaly(40, 140_000, 4.5, 0),
+            Some("waveform_explosion")
+        );
+        assert_eq!(
+            detect_ming_waveform_anomaly(40, 10_000, 0.95, 64),
+            Some("waveform_explosion")
         );
 
         assert_eq!(parse_bool_flag(None), None);
@@ -1979,7 +1998,7 @@ mod tests {
             )
             .expect("prefill failure must fall back cleanly to CPU LM");
 
-        assert!(resident.lm_npu_disabled.load(Ordering::Acquire));
+        assert!(resident.lm_health.is_poisoned());
         assert!(stats.fallback_triggered);
         assert!(!stats.used_npu_lm);
         assert!(stats.stopped_by_head);
@@ -2053,7 +2072,7 @@ mod tests {
             )
             .expect("decode shard failure must export KV and fall back cleanly to CPU LM");
 
-        assert!(resident.lm_npu_disabled.load(Ordering::Acquire));
+        assert!(resident.lm_health.is_poisoned());
         assert!(stats.fallback_triggered);
         assert!(stats.stopped_by_head);
         assert_eq!(lease.state_mut().cache.len(), prompt_len + 4);

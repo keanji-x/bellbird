@@ -212,23 +212,37 @@ inline constexpr bool kv_pair_append_uses_htp_shared() noexcept {
     return false;
 }
 
-// Parse an optional ASCII boolean env flag ("1"/"true"/"on"/"yes" vs "0"/"false"/"off"/"no").
+// Parse an optional ASCII boolean env flag ("1"/"true"/"on"/"yes" vs "0"/"false"/"off"/"no"),
+// ignoring leading/trailing ASCII whitespace. Strictly allocation-free and `noexcept`.
 // Returns false if unset, empty, or unrecognized (leaving `*out_value` untouched).
 inline bool parse_env_bool_flag(const char* raw, bool* out_value) noexcept {
-    if (raw == nullptr || raw[0] == '\0' || out_value == nullptr) {
+    if (raw == nullptr || out_value == nullptr) {
         return false;
     }
-    std::string lower;
-    for (const char* p = raw; *p != '\0'; ++p) {
-        if (lower.size() >= 8u) return false;
-        const char ch = *p;
-        lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch);
+    auto is_ws = [](char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
+    const char* begin = raw;
+    while (*begin != '\0' && is_ws(*begin)) ++begin;
+    const char* end = begin;
+    while (*end != '\0') ++end;
+    while (end > begin && is_ws(*(end - 1))) --end;
+    const size_t len = static_cast<size_t>(end - begin);
+    if (len == 0u || len > 5u) {
+        return false;
     }
-    if (lower == "1" || lower == "true" || lower == "on" || lower == "yes") {
+    char lower[6]{};
+    for (size_t i = 0u; i < len; ++i) {
+        const char ch = begin[i];
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    }
+    if (std::strcmp(lower, "1") == 0 || std::strcmp(lower, "true") == 0 ||
+        std::strcmp(lower, "on") == 0 || std::strcmp(lower, "yes") == 0) {
         *out_value = true;
         return true;
     }
-    if (lower == "0" || lower == "false" || lower == "off" || lower == "no") {
+    if (std::strcmp(lower, "0") == 0 || std::strcmp(lower, "false") == 0 ||
+        std::strcmp(lower, "off") == 0 || std::strcmp(lower, "no") == 0) {
         *out_value = false;
         return true;
     }
@@ -269,7 +283,18 @@ inline uint32_t parse_rpc_control_latency_us(
     const char* raw,
     uint32_t    default_us = 100u
 ) noexcept {
-    if (raw == nullptr || raw[0] == '\0') {
+    if (raw == nullptr) {
+        return default_us;
+    }
+    auto is_ws = [](char ch) noexcept {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
+    const char* begin = raw;
+    while (*begin != '\0' && is_ws(*begin)) ++begin;
+    const char* end = begin;
+    while (*end != '\0') ++end;
+    while (end > begin && is_ws(*(end - 1))) --end;
+    if (begin == end) {
         return default_us;
     }
     bool parsed_bool = false;
@@ -277,7 +302,7 @@ inline uint32_t parse_rpc_control_latency_us(
         return 0u;
     }
     uint64_t val = 0u;
-    for (const char* p = raw; *p != '\0'; ++p) {
+    for (const char* p = begin; p < end; ++p) {
         if (*p < '0' || *p > '9') {
             return default_us;
         }
@@ -287,6 +312,64 @@ inline uint32_t parse_rpc_control_latency_us(
         }
     }
     return static_cast<uint32_t>(val);
+}
+
+// Two-phase session opener that safely handles optional `rpc_control_latency` fallback:
+// 1. Options build (`make_opts_fn(rpc_lat)`, e.g. `AppendExecutionProvider("QNN", ...)`):
+//    if this throws with `rpc_lat > 0`, retries with `0` and latches `*rpc_lat_unsupported = true`
+//    before `Ort::Session` starts (safe even when `share_ctx == true`).
+// 2. Session creation (`create_sess_fn(opts)`):
+//    - When `share_ctx == true` or `use_htp_shared == true`, never retries on failure so ORT's
+//      shared EP context fail-closed invariant is preserved and `QnnHtpShared` failures are never
+//      misattributed to `rpc_control_latency`.
+//    - When `!share_ctx && !use_htp_shared && rpc_lat > 0`, retries once with `rpc_lat = 0` and
+//      latches `*rpc_lat_unsupported = true` on success so subsequent subgraphs skip the option.
+template <typename MakeOptsFn, typename CreateSessFn, typename WarnFn>
+inline auto open_session_with_rpc_latency_fallback(
+    uint32_t       configured_rpc_lat,
+    bool           share_ctx,
+    bool           use_htp_shared,
+    bool*          rpc_lat_unsupported,
+    uint32_t*      out_active_rpc_lat,
+    MakeOptsFn&&   make_opts_fn,
+    CreateSessFn&& create_sess_fn,
+    WarnFn&&       on_warn
+) -> decltype(create_sess_fn(make_opts_fn(0u))) {
+    const bool already_unsupported =
+        (rpc_lat_unsupported != nullptr && *rpc_lat_unsupported);
+    uint32_t rpc_lat = already_unsupported ? 0u : configured_rpc_lat;
+    if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = rpc_lat;
+
+    using OptsT = decltype(make_opts_fn(0u));
+    OptsT opts = [&]() -> OptsT {
+        if (rpc_lat == 0u) {
+            return make_opts_fn(0u);
+        }
+        try {
+            return make_opts_fn(rpc_lat);
+        } catch (...) {
+            on_warn("AppendExecutionProvider failed with rpc_control_latency; retrying without it");
+            rpc_lat = 0u;
+            if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
+            if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
+            return make_opts_fn(0u);
+        }
+    }();
+
+    if (rpc_lat == 0u || share_ctx || use_htp_shared) {
+        return create_sess_fn(opts);
+    }
+
+    try {
+        return create_sess_fn(opts);
+    } catch (...) {
+        on_warn("session open failed with rpc_control_latency; retrying without it");
+        OptsT fallback_opts = make_opts_fn(0u);
+        auto sess = create_sess_fn(fallback_opts);
+        if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
+        if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
+        return sess;
+    }
 }
 
 // Open an independent non-weight-shared session (e.g. `dspark_draft.append.ctx.onnx`).

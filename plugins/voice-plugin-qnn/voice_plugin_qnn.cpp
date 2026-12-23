@@ -588,36 +588,41 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             sg,
             std::getenv("VOICE_QNN_DISABLE_SHMEM"),
             std::getenv("VOICE_QNN_STATELESS_SHMEM"));
+        static std::atomic<bool> g_rpc_latency_unsupported{false};
         const uint32_t configured_rpc_lat =
             voice_qnn::parse_rpc_control_latency_us(std::getenv("VOICE_QNN_RPC_LATENCY"), 100u);
-        uint32_t active_rpc_lat = configured_rpc_lat;
+        uint32_t active_rpc_lat =
+            g_rpc_latency_unsupported.load(std::memory_order_acquire) ? 0u : configured_rpc_lat;
         auto open_ort_session = [&](const char* path,
                                     bool share_ctx,
                                     bool stop_share,
                                     bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
-            try {
-                auto opts = make_qnn_session_opts(
-                    rdir, init_perf, share_ctx, stop_share, use_htp_shared, active_rpc_lat);
-                return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
-            } catch (const std::exception& e) {
-                if (active_rpc_lat == 0u) throw;
-                VOICE_QNN_LOGW("%s: session open failed with rpc_control_latency=%u (%s); retrying without it",
-                               sg.c_str(), static_cast<unsigned>(active_rpc_lat), e.what());
-                auto opts = make_qnn_session_opts(
-                    rdir, init_perf, share_ctx, stop_share, use_htp_shared, 0u);
-                auto sess = std::make_unique<Ort::Session>(get_ort_env(), path, opts);
-                active_rpc_lat = 0u;
-                return sess;
-            } catch (...) {
-                if (active_rpc_lat == 0u) throw;
-                VOICE_QNN_LOGW("%s: session open failed with rpc_control_latency=%u; retrying without it",
-                               sg.c_str(), static_cast<unsigned>(active_rpc_lat));
-                auto opts = make_qnn_session_opts(
-                    rdir, init_perf, share_ctx, stop_share, use_htp_shared, 0u);
-                auto sess = std::make_unique<Ort::Session>(get_ort_env(), path, opts);
-                active_rpc_lat = 0u;
-                return sess;
-            }
+            bool rpc_unsupported = g_rpc_latency_unsupported.load(std::memory_order_acquire);
+            struct PublishLatch {
+                const bool* flag;
+                ~PublishLatch() noexcept {
+                    if (*flag) {
+                        g_rpc_latency_unsupported.store(true, std::memory_order_release);
+                    }
+                }
+            } publish_latch{&rpc_unsupported};
+            return voice_qnn::open_session_with_rpc_latency_fallback(
+                configured_rpc_lat,
+                share_ctx,
+                use_htp_shared,
+                &rpc_unsupported,
+                &active_rpc_lat,
+                [&](uint32_t rpc_lat) {
+                    return make_qnn_session_opts(
+                        rdir, init_perf, share_ctx, stop_share, use_htp_shared, rpc_lat);
+                },
+                [&](const Ort::SessionOptions& opts) {
+                    return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
+                },
+                [&](const char* msg) {
+                    VOICE_QNN_LOGW("%s: %s (rpc_lat=%u)",
+                                   sg.c_str(), msg, static_cast<unsigned>(configured_rpc_lat));
+                });
         };
         std::unique_ptr<Ort::Session> pending_b4_session;
         {
