@@ -378,11 +378,16 @@ class ModelDownloadService : Service() {
                     fileName = fileName,
                     initialState = normalizedState,
                     launchForegroundService = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            appCtx.startForegroundService(intent)
-                        } else {
-                            appCtx.startService(intent)
-                        }
+                        launchForegroundWithChannelCheck(
+                            ensureChannel = { ensureChannel(appCtx) },
+                            startService = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    appCtx.startForegroundService(intent)
+                                } else {
+                                    appCtx.startService(intent)
+                                }
+                            },
+                        )
                     },
                     notifyImmediate = { _, snap ->
                         postNotificationRaw(appCtx, snap)
@@ -521,6 +526,16 @@ class ModelDownloadService : Service() {
                 .setOnlyAlertOnce(true)
                 .setContentIntent(contentIntent)
                 .build()
+        }
+
+        internal fun launchForegroundWithChannelCheck(
+            ensureChannel: () -> Boolean,
+            startService: () -> Unit,
+        ) {
+            if (!ensureChannel()) {
+                throw IllegalStateException("notification channel unavailable")
+            }
+            startService()
         }
 
         internal fun <T> buildNotificationWithFallback(

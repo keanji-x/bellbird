@@ -400,4 +400,53 @@ class ModelDownloadServiceControllerTest {
         assertEquals("primary", primaryOk)
         assertEquals(4, errors.size)
     }
+
+    @Test
+    fun launchForegroundWithChannelCheckAbortsBeforeStartServiceAndRollsBackController() {
+        val controller = ModelDownloadService.Controller(clockMs = { 0L })
+        var startCalls = 0
+
+        val rejectedOnFalse = runCatching {
+            controller.start(
+                fileName = "model.bbpack",
+                launchForegroundService = {
+                    ModelDownloadService.launchForegroundWithChannelCheck(
+                        ensureChannel = { false },
+                        startService = { startCalls++ },
+                    )
+                },
+            )
+        }
+        assertTrue(rejectedOnFalse.isFailure)
+        assertEquals(0, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
+
+        val rejectedOnThrow = runCatching {
+            controller.start(
+                fileName = "model.bbpack",
+                launchForegroundService = {
+                    ModelDownloadService.launchForegroundWithChannelCheck(
+                        ensureChannel = { throw SecurityException("channel blocked") },
+                        startService = { startCalls++ },
+                    )
+                },
+            )
+        }
+        assertTrue(rejectedOnThrow.exceptionOrNull() is SecurityException)
+        assertEquals(0, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
+
+        val token = controller.start(
+            fileName = "model.bbpack",
+            launchForegroundService = {
+                ModelDownloadService.launchForegroundWithChannelCheck(
+                    ensureChannel = { true },
+                    startService = { startCalls++ },
+                )
+            },
+        )
+        assertTrue(token > 0L)
+        assertEquals(1, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.STARTING, controller.lifecycleForTest())
+    }
 }

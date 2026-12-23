@@ -550,6 +550,7 @@ class DiagnosticsTest {
         assertEquals(CrashKind.ILLEGAL_STATE, classifyCrashKind(IllegalStateException("other")))
 
         assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("ForegroundServiceTimeout reached"))
+        assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("ForegroundServiceDidNotStopInTimeException: dataSync"))
         assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("fgs_timeout exceeded"))
         assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("A foreground service of type dataSync did not stop within its timeout"))
         assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("time limit exceeded for fgs"))

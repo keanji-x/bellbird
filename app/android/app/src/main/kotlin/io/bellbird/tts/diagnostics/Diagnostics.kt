@@ -47,6 +47,7 @@ internal fun classifyExitHint(description: String?): ExitHint {
         normalized.contains("foregroundservicestartnotallowed") ||
             normalized.contains("not allowed to start foreground") -> ExitHint.FGS_NOT_ALLOWED
         normalized.contains("foregroundservicetimeout") ||
+            normalized.contains("foregroundservicedidnotstopintime") ||
             normalized.contains("fgs timeout") ||
             normalized.contains("fgs_timeout") ||
             normalized.contains("datasync timeout") ||

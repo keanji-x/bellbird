@@ -645,15 +645,22 @@ object EngineBridge {
         assetName: String,
         sourceLabel: String,
         cacheDir: String,
+        setNativeOpened: (Boolean) -> Unit,
     ): String? {
+        var opened = false
         return try {
             val status = assets.openFd(assetName).use { afd ->
-                nativeInitFromFd(
+                val rc = nativeInitFromFd(
                     afd.parcelFileDescriptor.fd,
                     afd.startOffset,
                     afd.length,
                     cacheDir,
                 )
+                if (rc == STATUS_OK) {
+                    opened = true
+                    setNativeOpened(true)
+                }
+                rc
             }
             if (status == STATUS_ERR_INVALID_MODEL) {
                 Diagnostics.updateEngine { it.progress(InitState.INVALID_MODEL) }
@@ -667,6 +674,10 @@ object EngineBridge {
                 err
             }
         } catch (e: IOException) {
+            if (opened) {
+                rollbackOpenedNativeEngine()
+                setNativeOpened(false)
+            }
             val err = "模型无法零拷贝打开（$sourceLabel / $assetName）：${e.message}"
             Log.e(TAG, err)
             err
@@ -685,6 +696,58 @@ object EngineBridge {
      * without requiring a process restart. Returns `false` cleanly if a synthesis stream is
      * currently active (preserving the existing loaded model).
      */
+    internal fun completeReloadReset(
+        resetNative: () -> Int,
+        clearCaches: () -> Unit,
+        clearState: () -> Unit,
+        resetDiagnostics: () -> Unit,
+        invalidateLanguagesCache: () -> Unit,
+        onInvalidateError: (Throwable) -> Unit = {},
+    ): Boolean {
+        if (resetNative() != STATUS_OK) {
+            return false
+        }
+        // Clear snapshot, presets, initialized flag, voice catalog, and diagnostics
+        // BEFORE non-fatal cache invalidation and BEFORE releasing streamResetLock.writeLock().
+        clearCaches()
+        clearState()
+        resetDiagnostics()
+        runCatching { invalidateLanguagesCache() }
+            .onFailure(onInvalidateError)
+        return true
+    }
+
+    internal fun openLocalModelWithStampCheck(
+        computeStamp: () -> String,
+        openNative: () -> Int,
+        resetNative: () -> Unit,
+        setNativeOpened: (Boolean) -> Unit,
+        onInvalidModel: () -> Unit,
+        onStampMismatch: () -> String,
+        onOpenSuccess: (stamp: String) -> String?,
+        onOpenFailure: (status: Int) -> String,
+    ): String? {
+        val stampBefore = computeStamp()
+        val status = openNative()
+        if (status == STATUS_OK) {
+            setNativeOpened(true)
+        }
+        if (status == STATUS_ERR_INVALID_MODEL) {
+            onInvalidModel()
+        }
+        if (status != STATUS_OK) {
+            return onOpenFailure(status)
+        }
+        val stampAfter = computeStamp()
+        return if (stampBefore.isEmpty() || stampAfter != stampBefore) {
+            resetNative()
+            setNativeOpened(false)
+            onStampMismatch()
+        } else {
+            onOpenSuccess(stampBefore)
+        }
+    }
+
     fun reloadModel(context: Context): Boolean {
         val appCtx = context.applicationContext
         if (!initGate.initialized) {
@@ -693,23 +756,33 @@ object EngineBridge {
         return initGate.reload(
             resetLocked = { clearState ->
                 streamResetLock.write {
-                    val status = nativeResetEngine()
-                    if (status != STATUS_OK) {
-                        Log.w(TAG, "Unable to reset active native engine for hot-reload (status=$status)")
-                        false
-                    } else {
-                        // Clear snapshot, presets, language cache, initialized flag, and voice catalog
-                        // atomically BEFORE releasing streamResetLock.writeLock().
-                        synchronized(snapshotLock) {
-                            activeSnapshot = null
-                        }
-                        synchronized(presetCacheLock) {
-                            cachedBuiltinStylePresets = null
-                        }
-                        SupportedLanguagesCache.invalidate(appCtx)
-                        clearState()
-                        true
-                    }
+                    completeReloadReset(
+                        resetNative = {
+                            nativeResetEngine().also { status ->
+                                if (status != STATUS_OK) {
+                                    Log.w(TAG, "Unable to reset active native engine for hot-reload (status=$status)")
+                                }
+                            }
+                        },
+                        clearCaches = {
+                            synchronized(snapshotLock) {
+                                activeSnapshot = null
+                            }
+                            synchronized(presetCacheLock) {
+                                cachedBuiltinStylePresets = null
+                            }
+                        },
+                        clearState = clearState,
+                        resetDiagnostics = {
+                            Diagnostics.updateEngine { it.copy(init = InitState.UNKNOWN) }
+                        },
+                        invalidateLanguagesCache = {
+                            SupportedLanguagesCache.invalidate(appCtx)
+                        },
+                        onInvalidateError = { e ->
+                            Log.w(TAG, "SupportedLanguagesCache invalidate failed during reload: ${e.javaClass.simpleName}")
+                        },
+                    )
                 }
             },
             initializeLocked = { initializeLocked(appCtx) },
@@ -763,7 +836,7 @@ object EngineBridge {
         Diagnostics.updateEngine { EngineFacts(init = InitState.LOADING, initStep = InitStep.VOICES_DIR) }
         var nativeOpened = false
         return try {
-            initializeLockedBody(appCtx, markNativeOpened = { nativeOpened = true })
+            initializeLockedBody(appCtx, setNativeOpened = { nativeOpened = it })
         } catch (t: Throwable) {
             if (nativeOpened) {
                 rollbackOpenedNativeEngine()
@@ -788,7 +861,7 @@ object EngineBridge {
 
     private fun initializeLockedBody(
         appCtx: Context,
-        markNativeOpened: () -> Unit,
+        setNativeOpened: (Boolean) -> Unit,
     ): Boolean {
         emitInitProgress(EngineInitProgress.STAGE_DISCOVERING)
         val bundledBackends = resolveBundledAccelBackends(appCtx)
@@ -1033,11 +1106,15 @@ object EngineBridge {
                             assetName = modelName,
                             sourceLabel = source.sourceLabel,
                             cacheDir = cacheDir,
+                            setNativeOpened = setNativeOpened,
                         )
                     }
                     is ModelSourcePayload.BbpackPayload -> {
                         val modelFile = payload.installed.modelFileHandle
                         val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
+                        if (status == STATUS_OK) {
+                            setNativeOpened(true)
+                        }
                         if (status == STATUS_ERR_INVALID_MODEL) {
                             Diagnostics.updateEngine { it.progress(InitState.INVALID_MODEL) }
                         }
@@ -1055,33 +1132,34 @@ object EngineBridge {
                         if (modelFile == null) {
                             "本地模型文件缺失（$modelName）"
                         } else {
-                            val stampBefore = BbpackInstaller.computeLocalQttsStamp(modelFile).orEmpty()
-                            val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
-                            if (status == STATUS_ERR_INVALID_MODEL) {
-                                Diagnostics.updateEngine { it.progress(InitState.INVALID_MODEL) }
-                            }
-                            if (status == STATUS_OK) {
-                                val stampAfter = BbpackInstaller.computeLocalQttsStamp(modelFile).orEmpty()
-                                if (stampBefore.isEmpty() || stampAfter != stampBefore) {
-                                    nativeResetEngine()
+                            openLocalModelWithStampCheck(
+                                computeStamp = { BbpackInstaller.computeLocalQttsStamp(modelFile).orEmpty() },
+                                openNative = { nativeInitFromPath(modelFile.absolutePath, cacheDir) },
+                                resetNative = { nativeResetEngine() },
+                                setNativeOpened = setNativeOpened,
+                                onInvalidModel = {
+                                    Diagnostics.updateEngine { it.progress(InitState.INVALID_MODEL) }
+                                },
+                                onStampMismatch = {
                                     val err = "本地模型在加载期间已变更（${modelFile.name}）"
                                     Log.w(TAG, err)
                                     err
-                                } else {
+                                },
+                                onOpenSuccess = { stampBefore ->
                                     lastOpenedLocalStamp = stampBefore
                                     Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
                                     null
-                                }
-                            } else {
-                                val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
-                                Log.e(TAG, err)
-                                err
-                            }
+                                },
+                                onOpenFailure = { status ->
+                                    val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
+                                    Log.e(TAG, err)
+                                    err
+                                },
+                            )
                         }
                     }
                 }.also { error ->
                     if (error == null) {
-                        markNativeOpened()
                         if (initStage == EngineInitProgress.STAGE_COMPILING_NPU) {
                             markLiteRtCompileComplete(File(cacheDir))
                         }

@@ -750,4 +750,150 @@ class VoiceCatalogTest {
         assertEquals("boom", fallback["lastError"])
         assertEquals(emptyList<Map<String, Any?>>(), fallback["models"])
     }
+
+    @Test
+    fun openLocalModelWithStampCheckTracksNativeOpenedBeforePostOpenWorkAndResetsOnMismatch() {
+        var nativeOpened = false
+        var stampCalls = 0
+        var resetCalls = 0
+        var invalidCalls = 0
+
+        // Exception during post-open stamp verification sees nativeOpened == true.
+        val boom = runCatching {
+            EngineBridge.openLocalModelWithStampCheck(
+                computeStamp = {
+                    stampCalls += 1
+                    if (stampCalls == 1) "s1" else error("stat failed")
+                },
+                openNative = { EngineBridge.STATUS_OK },
+                resetNative = { resetCalls += 1 },
+                setNativeOpened = { nativeOpened = it },
+                onInvalidModel = { invalidCalls += 1 },
+                onStampMismatch = { "mismatch" },
+                onOpenSuccess = { null },
+                onOpenFailure = { "fail:$it" },
+            )
+        }
+        assertTrue(boom.isFailure)
+        assertTrue(nativeOpened)
+        assertEquals(0, resetCalls)
+
+        // Stamp mismatch resets native engine and clears nativeOpened back to false.
+        nativeOpened = false
+        stampCalls = 0
+        val mismatchErr = EngineBridge.openLocalModelWithStampCheck(
+            computeStamp = {
+                stampCalls += 1
+                if (stampCalls == 1) "s1" else "s2"
+            },
+            openNative = { EngineBridge.STATUS_OK },
+            resetNative = {
+                assertTrue(nativeOpened)
+                resetCalls += 1
+            },
+            setNativeOpened = { nativeOpened = it },
+            onInvalidModel = { invalidCalls += 1 },
+            onStampMismatch = { "mismatch" },
+            onOpenSuccess = { null },
+            onOpenFailure = { "fail:$it" },
+        )
+        assertEquals("mismatch", mismatchErr)
+        assertEquals(1, resetCalls)
+        assertFalse(nativeOpened)
+
+        // Invalid model status never marks nativeOpened and invokes onInvalidModel.
+        val invalidErr = EngineBridge.openLocalModelWithStampCheck(
+            computeStamp = { "s1" },
+            openNative = { EngineBridge.STATUS_ERR_INVALID_MODEL },
+            resetNative = { resetCalls += 1 },
+            setNativeOpened = { nativeOpened = it },
+            onInvalidModel = { invalidCalls += 1 },
+            onStampMismatch = { "mismatch" },
+            onOpenSuccess = { null },
+            onOpenFailure = { "fail:$it" },
+        )
+        assertEquals("fail:${EngineBridge.STATUS_ERR_INVALID_MODEL}", invalidErr)
+        assertFalse(nativeOpened)
+        assertEquals(1, invalidCalls)
+
+        // Exception during onOpenSuccess preserves nativeOpened == true so caller rolls back.
+        stampCalls = 0
+        val postOpenBoom = runCatching {
+            EngineBridge.openLocalModelWithStampCheck(
+                computeStamp = { "s1" },
+                openNative = { EngineBridge.STATUS_OK },
+                resetNative = { resetCalls += 1 },
+                setNativeOpened = { nativeOpened = it },
+                onInvalidModel = { invalidCalls += 1 },
+                onStampMismatch = { "mismatch" },
+                onOpenSuccess = { error("log failed") },
+                onOpenFailure = { "fail:$it" },
+            )
+        }
+        assertTrue(postOpenBoom.isFailure)
+        assertTrue(nativeOpened)
+    }
+
+    @Test
+    fun completeReloadResetClearsStateAndDiagnosticsBeforeNonFatalCacheInvalidation() {
+        val steps = mutableListOf<String>()
+
+        // Failed native reset leaves caches, state, and diagnostics untouched.
+        val busyOk = EngineBridge.completeReloadReset(
+            resetNative = {
+                steps.add("resetNative")
+                EngineBridge.STATUS_ERR_INTERNAL
+            },
+            clearCaches = { steps.add("clearCaches") },
+            clearState = { steps.add("clearState") },
+            resetDiagnostics = { steps.add("resetDiagnostics") },
+            invalidateLanguagesCache = { steps.add("invalidateLanguagesCache") },
+        )
+        assertFalse(busyOk)
+        assertEquals(listOf("resetNative"), steps)
+
+        // Successful native reset clears state & diagnostics before calling cache invalidation,
+        // and swallows any exception thrown by invalidateLanguagesCache.
+        steps.clear()
+        val ok = EngineBridge.completeReloadReset(
+            resetNative = {
+                steps.add("resetNative")
+                EngineBridge.STATUS_OK
+            },
+            clearCaches = { steps.add("clearCaches") },
+            clearState = { steps.add("clearState") },
+            resetDiagnostics = { steps.add("resetDiagnostics") },
+            invalidateLanguagesCache = {
+                steps.add("invalidateLanguagesCache")
+                throw IllegalStateException("prefs corrupt")
+            },
+        )
+        assertTrue(ok)
+        assertEquals(
+            listOf("resetNative", "clearCaches", "clearState", "resetDiagnostics", "invalidateLanguagesCache"),
+            steps,
+        )
+    }
+
+    @Test
+    fun prosodySubmitTaskSafeCatchesRejectedExecutionAndCallbackFailure() {
+        var failedWith: Throwable? = null
+        val rejected = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
+            submit = { throw java.util.concurrent.RejectedExecutionException("pool closed") },
+            onFailure = { err ->
+                failedWith = err
+                throw RuntimeException("callback boom")
+            },
+        )
+        assertFalse(rejected)
+        assertTrue(failedWith is java.util.concurrent.RejectedExecutionException)
+
+        var ran = false
+        val accepted = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
+            submit = { ran = true },
+            onFailure = { error("should not fail") },
+        )
+        assertTrue(accepted)
+        assertTrue(ran)
+    }
 }
