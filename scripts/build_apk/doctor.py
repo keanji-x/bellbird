@@ -22,6 +22,7 @@ from . import (
     _read_qtts_header,
     _repo_root,
     _sha256_file,
+    core_native_symbols_dir,
     inspect_qtts_header,
     model_recipe,
     release_catalog,
@@ -654,9 +655,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             )
 
     if not is_bbpack and plan.android_ndk is not None and plan.skip_native:
-        core_sym_dir = (
-            _repo_root() / "app" / "android" / "app" / "src" / "main" / "symbols" / "arm64-v8a"
-        )
+        core_sym_dir = core_native_symbols_dir(_repo_root())
         missing_core_debug = [
             f"{lib}.debug"
             for lib in ("libvoice_engine.so", "libvoice_jni.so")

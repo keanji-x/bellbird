@@ -15,7 +15,7 @@ STRIP="$TOOLCHAIN/llvm-strip"
 ADDR2LINE="$TOOLCHAIN/llvm-addr2line"
 
 JNILIBS_DIR="$REPO_ROOT/app/android/app/src/main/jniLibs/arm64-v8a"
-SYMBOLS_DIR="${SYMBOLS_DIR:-$JNILIBS_DIR/../symbols/arm64-v8a}"
+SYMBOLS_DIR="${SYMBOLS_DIR:-$REPO_ROOT/app/android/app/src/main/symbols/arm64-v8a}"
 mkdir -p "$JNILIBS_DIR" "$SYMBOLS_DIR"
 
 sh_quote() {
@@ -144,15 +144,15 @@ verify_build_id_and_symbolize() {
   local debug_so="$2"
   local known_sym="$3"
   local bid_s bid_d addr a2l_out resolved loc dwarfdump dwarf_out
-  bid_s=$("$READELF" -n "$stripped" | awk '/Build ID:/ {print $3; exit}')
-  bid_d=$("$READELF" -n "$debug_so" | awk '/Build ID:/ {print $3; exit}')
+  bid_s=$("$READELF" -n "$stripped" | awk '/Build ID:/ && !found {print $3; found=1}')
+  bid_d=$("$READELF" -n "$debug_so" | awk '/Build ID:/ && !found {print $3; found=1}')
   if [[ -z "$bid_s" || "$bid_s" != "$bid_d" ]]; then
     echo "ERROR: Build ID mismatch or missing for $(basename "$stripped") (stripped=$bid_s debug=$bid_d)" >&2
     exit 1
   fi
   echo "  Build ID ($(basename "$stripped")): $bid_s"
   if [[ -x "$ADDR2LINE" ]]; then
-    addr=$("$TOOLCHAIN/llvm-nm" -D --defined-only "$stripped" | awk -v s="$known_sym" '$3 == s {print $1; exit}')
+    addr=$("$TOOLCHAIN/llvm-nm" -D --defined-only "$stripped" | awk -v s="$known_sym" '$3 == s && !found {print $1; found=1}')
     if [[ -z "$addr" ]]; then
       echo "ERROR: Symbol $known_sym not found in $stripped" >&2
       exit 1

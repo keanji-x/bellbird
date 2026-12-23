@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import stat
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from build_apk import doctor as doctor_mod  # noqa: E402
+from build_apk import core_native_symbols_dir, doctor as doctor_mod  # noqa: E402
 from build_apk.builders import (  # noqa: E402
     _archive_native_symbols,
     _audit_debug_line_paths,
@@ -530,3 +531,83 @@ exit 1
     assert prior_manifest.read_text(encoding="utf-8") == '{"core_code": 7}\n'
     assert not list(out_dir.glob(".symbols.staging-*"))
     assert not list(out_dir.glob(".symbols.backup-*"))
+
+
+def test_core_native_symbols_dir_ssot_outside_jnilibs() -> None:
+    expected = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "symbols" / "arm64-v8a"
+    jnilibs_root = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "jniLibs"
+    actual = core_native_symbols_dir(REPO_ROOT)
+    assert actual == expected
+    assert jnilibs_root not in actual.parents
+    assert actual != jnilibs_root
+
+    doctor_src = (REPO_ROOT / "scripts" / "build_apk" / "doctor.py").read_text(encoding="utf-8")
+    builders_src = (REPO_ROOT / "scripts" / "build_apk" / "builders.py").read_text(encoding="utf-8")
+    native_sh = (REPO_ROOT / "app" / "scripts" / "build_native.sh").read_text(encoding="utf-8")
+    assert "core_native_symbols_dir(_repo_root())" in doctor_src
+    assert "core_native_symbols_dir(_repo_root())" in builders_src
+    assert 'jnilibs_dir.parent / "symbols"' not in builders_src
+    assert (
+        'SYMBOLS_DIR="${SYMBOLS_DIR:-$REPO_ROOT/app/android/app/src/main/symbols/arm64-v8a}"'
+        in native_sh
+    )
+    assert "$JNILIBS_DIR/../symbols" not in native_sh
+
+    gitignore = (REPO_ROOT / "app" / "android" / ".gitignore").read_text(encoding="utf-8")
+    assert "app/src/main/symbols/" in gitignore
+    assert "app/src/main/jniLibs/symbols/" in gitignore
+
+
+def test_build_scripts_avoid_early_exit_awk_on_elf_pipes() -> None:
+    import re
+
+    scripts = (
+        REPO_ROOT / "app" / "scripts" / "build_native.sh",
+        REPO_ROOT / "plugins" / "voice-plugin-qnn" / "build.sh",
+        REPO_ROOT / "plugins" / "voice-plugin-litert" / "build.sh",
+    )
+    early_exit_re = re.compile(r"(READELF|NM|llvm-nm).*\|.*awk\s+'.*\bexit\b")
+    for script in scripts:
+        text = script.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            assert not early_exit_re.search(line), f"{script}:{lineno}: early exit in awk pipe: {line}"
+        assert "!found {print $3; found=1}" in text
+        assert "!found {print $1; found=1}" in text
+
+
+def test_nm_awk_pipe_drains_large_stdout_without_epipe(tmp_path: Path) -> None:
+    import re
+
+    fake_nm = tmp_path / "llvm-nm"
+    fake_nm.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+echo "0000000000012340 T voice_accel_probe_v3"
+i=0
+while [ "$i" -lt 8000 ]; do
+  echo "0000000000020000 T filler_symbol_with_a_longer_name_to_exceed_pipe_buffer_${i}"
+  i=$((i + 1))
+done
+""",
+        encoding="utf-8",
+    )
+    fake_nm.chmod(fake_nm.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    qnn_sh = (REPO_ROOT / "plugins" / "voice-plugin-qnn" / "build.sh").read_text(encoding="utf-8")
+    match = re.search(r"PROBE_ADDR=\$\([^\n]+\)", qnn_sh)
+    assert match is not None
+    cmd = f'set -euo pipefail; NM={shlex.quote(str(fake_nm))}; OUT_SO=/dev/null; {match.group(0)}; echo "$PROBE_ADDR"'
+    proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    assert proc.stdout.strip() == "0000000000012340"
+
+    native_sh = (REPO_ROOT / "app" / "scripts" / "build_native.sh").read_text(encoding="utf-8")
+    match_native = re.search(r"addr=\$\([^\n]+\)", native_sh)
+    assert match_native is not None
+    cmd_native = (
+        f'set -euo pipefail; TOOLCHAIN={shlex.quote(str(tmp_path))}; '
+        f'stripped=/dev/null; known_sym=voice_accel_probe_v3; {match_native.group(0)}; echo "$addr"'
+    )
+    proc_native = subprocess.run(["bash", "-c", cmd_native], capture_output=True, text=True, check=False)
+    assert proc_native.returncode == 0, f"stderr={proc_native.stderr!r}"
+    assert proc_native.stdout.strip() == "0000000000012340"
