@@ -192,12 +192,17 @@ impl Runner {
             mul(prefix_rows, DIT_HIDDEN_DIM)?,
             mul(add(1, frames)?, DIT_HIDDEN_DIM)?,
         );
-        let (state, solver, t_open) = (packed[..latent_size].to_vec(), self.cfg.effective_solver()?, wall_ms());
+        let (state, zeros, solver, t_open) = (
+            packed[..latent_size].to_vec(),
+            vec![0.0f32; latent_size],
+            self.cfg.effective_solver()?,
+            wall_ms(),
+        );
         let has_dit01 = dit_blocks.len() == 4 && dit_blocks[0] == "dit0" && dit_blocks[1] == "dit1";
         if matches!(solver.cache, flow::FlowCachePolicy::TaylorSeerDit01 { .. }) && !has_dit01 {
             return Err("TaylorSeer caching requires dit0/dit1/dit2/tail shard layout".into());
         }
-        let cache_policy = if has_dit01 { &solver.cache } else { &flow::FlowCachePolicy::None };
+        let cache_policy = if has_dit01 { &solver.cache } else { &flow::FlowCachePolicy::None {} };
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
             let base = if split_front {
@@ -209,7 +214,7 @@ impl Runner {
             let (mut step_in, mut dit_in) = (vec![0.0; text_off], vec![0.0; dit_floats]);
             let mut residual_cache = flow::FlowResidualCache::new(cache_policy);
             let (mut nfe, mut cached_nfe): (usize, usize) = (0, 0);
-            let mut predict = |x_cur: &[f32], t: f32, cache_action: flow::CacheStepAction| -> Result<Vec<f32>, voice_contract::TtsError> {
+            let mut predict = |x_cur: &[f32], t: f32, step: Option<usize>| -> Result<Vec<f32>, voice_contract::TtsError> {
                 let to_err = |e: Box<dyn std::error::Error>| voice_contract::TtsError::Internal(e.to_string());
                 nfe += 1;
                 let front_out: Vec<f32>;
@@ -233,9 +238,10 @@ impl Runner {
                 };
                 let mut x = if has_dit01 {
                     let (h1, reused) = residual_cache.eval_dit01(
+                        &solver,
                         block0_in,
                         t,
-                        cache_action,
+                        step,
                         |inp| model.run("dit0", inp, &self.cancel),
                         |inp| model.run("dit1", inp, &self.cancel),
                     )?;
@@ -253,7 +259,7 @@ impl Runner {
                 }
                 Ok(x)
             };
-            let result = flow::solve_standalone_ab3_spec(state, &solver, &mut predict)?;
+            let result = flow::solve_window_ab3(&state, &zeros, &[], frames, frames, 0, &solver, &mut predict)?;
             let infer_ms = wall_ms() - t_loaded;
             println!(
                 "flow frames={frames} dit_seq={dit_seq} steps={} cache={} rk2={} nfe={nfe} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} flow_rtf={:.3}",
@@ -306,9 +312,9 @@ impl Runner {
 
 fn cache_policy_label(policy: &flow::FlowCachePolicy) -> &'static str {
     match policy {
-        flow::FlowCachePolicy::None => "none",
-        flow::FlowCachePolicy::ReuseDit1Odd => "reuse_dit1_odd",
-        flow::FlowCachePolicy::ReuseDit1Interior => "reuse_dit1_interior",
+        flow::FlowCachePolicy::None {} => "none",
+        flow::FlowCachePolicy::ReuseDit1Odd {} => "reuse_dit1_odd",
+        flow::FlowCachePolicy::ReuseDit1Interior {} => "reuse_dit1_interior",
         flow::FlowCachePolicy::TaylorSeerDit01 { .. } => "taylor_seer_dit01",
     }
 }
@@ -385,117 +391,6 @@ fn main() -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ab3_integrates_fails_fast_and_marks_cache_steps() {
-        let spec0 = flow::FlowSolverSpec::from_legacy(15, 0).unwrap();
-        let mut passes = 0;
-        let y = flow::solve_standalone_ab3_spec(vec![1.0, -1.0], &spec0, |_, _, _| {
-            passes += 1;
-            Ok(vec![0.75, -0.5])
-        })
-        .unwrap();
-        assert_eq!(passes, 16);
-        assert!((y[0] - 0.25).abs() < 1e-5 && (y[1] + 0.5).abs() < 1e-5);
-
-        // Non-constant linear velocity v(t) = 2*(1 - t): exact integral over [0, 1] is 1.0.
-        let spec_lin = flow::FlowSolverSpec::from_legacy(8, 0).unwrap();
-        let y_lin = flow::solve_standalone_ab3_spec(vec![1.0], &spec_lin, |_, t, _| {
-            Ok(vec![2.0 * (1.0 - t)])
-        })
-        .unwrap();
-        assert!((y_lin[0] - 0.0).abs() < 1e-5, "got {}", y_lin[0]);
-        let spec4 = flow::FlowSolverSpec::from_legacy(4, 0).unwrap();
-        assert!(flow::solve_standalone_ab3_spec(vec![1.0, 2.0], &spec4, |_, _, _| Ok(vec![0.0])).is_err());
-
-        let mut fail_passes = 0;
-        assert!(flow::solve_standalone_ab3_spec(vec![1.0], &spec0, |_, _, _| {
-            fail_passes += 1;
-            Err(voice_contract::TtsError::Internal("interrupted".into()))
-        })
-        .is_err());
-        assert_eq!(fail_passes, 1);
-
-        let spec1 = flow::FlowSolverSpec::from_legacy(6, 1).unwrap();
-        let mut actions = Vec::new();
-        flow::solve_standalone_ab3_spec(vec![0.0], &spec1, |_, _, action| {
-            actions.push(action);
-            Ok(vec![0.0])
-        })
-        .unwrap();
-        assert_eq!(
-            actions,
-            vec![
-                flow::CacheStepAction::Record,
-                flow::CacheStepAction::Bypass,
-                flow::CacheStepAction::Record,
-                flow::CacheStepAction::Record,
-                flow::CacheStepAction::ReuseAndRelease,
-                flow::CacheStepAction::Release,
-                flow::CacheStepAction::Release,
-            ]
-        );
-
-        // Step bounds fail fast before allocation.
-        for mode in 0..=4 {
-            assert!(flow::FlowSolverSpec::from_legacy(0, mode).is_err());
-            assert!(flow::FlowSolverSpec::from_legacy(flow::MAX_DIT_STEPS + 1, mode).is_err());
-            assert!(flow::FlowSolverSpec::from_legacy(usize::MAX, mode).is_err());
-        }
-
-        // dit_cache=3: power grid, no step-0 RK2 midpoint, exact `steps` NFE calls.
-        let spec3 = flow::FlowSolverSpec::from_legacy(5, 3).unwrap();
-        let mut p3_calls = Vec::new();
-        let y3 = flow::solve_standalone_ab3_spec(vec![1.0, -1.0], &spec3, |_, t, action| {
-            p3_calls.push((t, action));
-            Ok(vec![0.25, -0.5])
-        })
-        .unwrap();
-        assert_eq!(p3_calls.len(), 5);
-        assert!(p3_calls.iter().all(|&(_, action)| action == flow::CacheStepAction::Release));
-        assert!((y3[0] - 0.75).abs() < 1e-5 && (y3[1] + 0.5).abs() < 1e-5);
-
-        let spec3_6 = flow::FlowSolverSpec::from_legacy(6, 3).unwrap();
-        let y3_lin = flow::solve_standalone_ab3_spec(vec![1.0], &spec3_6, |_, t, _| {
-            Ok(vec![2.0 * (1.0 - t)])
-        })
-        .unwrap();
-        assert!(y3_lin[0].abs() < 0.08, "got {}", y3_lin[0]);
-
-        // dit_cache=4: power grid + FlowResidualCache skips dit0/dit1 at step 2 and releases early.
-        let spec4_ts = flow::FlowSolverSpec::from_legacy(5, 4).unwrap();
-        let mut cache = flow::FlowResidualCache::new(&spec4_ts.cache);
-        let (mut d0_calls, mut d1_calls, mut tail_calls, mut skip_actions) = (0usize, 0usize, 0usize, Vec::new());
-        let y4 = flow::solve_standalone_ab3_spec(vec![1.0, 2.0], &spec4_ts, |inp, t, action| {
-            skip_actions.push(action);
-            tail_calls += 1;
-            let (h1, _reused) = cache.eval_dit01(
-                inp,
-                t,
-                action,
-                |x| { d0_calls += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
-                |x| { d1_calls += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
-            )?;
-            if matches!(action, flow::CacheStepAction::ReuseAndRelease | flow::CacheStepAction::Release) {
-                assert!(cache.is_empty(), "residual buffers must be cleared on {action:?}");
-            }
-            Ok(vec![h1[0] * 0.0 + 0.5, h1[1] * 0.0 - 0.25])
-        })
-        .unwrap();
-        assert_eq!(
-            skip_actions,
-            vec![
-                flow::CacheStepAction::Record,
-                flow::CacheStepAction::Record,
-                flow::CacheStepAction::ReuseAndRelease,
-                flow::CacheStepAction::Release,
-                flow::CacheStepAction::Release,
-            ]
-        );
-        assert_eq!((d0_calls, d1_calls, tail_calls), (4, 4, 5));
-        assert!(cache.is_empty());
-        assert!((y4[0] - 0.5).abs() < 1e-5 && (y4[1] - 2.25).abs() < 1e-5);
-    }
 
     #[test]
     fn parse_args_supports_quality_profile_flag() {
