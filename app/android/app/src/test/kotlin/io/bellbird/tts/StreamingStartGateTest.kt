@@ -1559,4 +1559,206 @@ class StreamingStartGateTest {
             availableBeforeBlock = audioMs
         }
     }
+
+    private data class AceV5TileEvent(
+        val windowIdx: Int,
+        val cumTiles: Int,
+        val readyMs: Long,
+        val audioMs: Long,
+        val isFinal: Boolean,
+    )
+
+    /**
+     * Exact ace-v5 NpuAceDecoder streaming tile schedule for 704f (28,160 ms, 3 windows [240, 464, 704]):
+     *   - pre:   128f, halo 2, stride 124 -> finalized 126 / 374 / 704
+     *   - front: 64f,  halo 5, stride 54 (x4 STFT) -> 113 / 329 / 704 latent (452 / 1316 / 2816 STFT)
+     *   - tail:  64,   halo 9, stride 46 -> cumulative 9 / 28 / 61 tiles, 423 / 1297 / 2816 emitted STFT
+     *   - center crop 2048 samples at 48 kHz (hop=480) -> 4187.33 ms / 12927.33 ms / 28160.00 ms
+     */
+    private fun buildRealAceV5TileArrivals(
+        winNpuEndMs: LongArray,
+        preMs: Long,
+        frontPairMs: Long,
+        tailPairMs: Long,
+    ): List<AceV5TileEvent> {
+        val availByWin = intArrayOf(240, 464, 704)
+        val events = ArrayList<AceV5TileEvent>()
+        var preNext = 0; var preValid = 0; var preDone = false
+        var frontNext = 0; var frontValid = 0; var frontDone = false
+        var tailNext = 0; var tailDone = false
+        var emittedStft = 0
+        var cumTiles = 0
+
+        for (wIdx in availByWin.indices) {
+            val avail = availByWin[wIdx]
+            val isFin = (wIdx == availByWin.lastIndex)
+            var t = winNpuEndMs[wIdx]
+            while (!preDone && preNext < avail) {
+                if (!isFin && preNext + 128 > avail) break
+                t += preMs
+                val isPreLast = isFin && preNext + 128 >= avail
+                val localHi = if (isPreLast) avail - preNext else 126
+                preValid = preNext + localHi
+                if (isPreLast) preDone = true else preNext += 124
+                while (!frontDone && frontNext < preValid) {
+                    if (!preDone && frontNext + 64 > preValid) break
+                    t += frontPairMs
+                    val isFrontLast = preDone && frontNext + 64 >= preValid
+                    val localLatHi = if (isFrontLast) preValid - frontNext else 59
+                    frontValid = (frontNext + localLatHi) * 4
+                    if (isFrontLast) frontDone = true else frontNext += 54
+                    while (!tailDone && tailNext < frontValid) {
+                        if (!frontDone && tailNext + 64 > frontValid) break
+                        t += tailPairMs
+                        val isTailLast = frontDone && tailNext + 64 >= frontValid
+                        val localTLo = if (tailNext == 0) 0 else 9
+                        val localTHi = if (isTailLast) frontValid - tailNext else 55
+                        emittedStft += (localTHi - localTLo)
+                        val totalSamples = emittedStft.toLong() * 480L - (if (isTailLast) 0L else 2048L)
+                        val audioMs = totalSamples / 48L
+                        cumTiles++
+                        events.add(AceV5TileEvent(wIdx, cumTiles, t, audioMs, isTailLast))
+                        if (isTailLast) tailDone = true else tailNext += 46
+                    }
+                }
+            }
+        }
+        return events
+    }
+
+    private fun replayAceV5With200msReads(
+        events: List<AceV5TileEvent>,
+        explicitFalse: Boolean,
+        autoDetect: Boolean = true,
+        streamStartMs: Long = 1_000L,
+        npuActiveMs: Long = 1_000L,
+    ): Pair<Long, Long> {
+        val gate = StreamingStartGate(
+            estimatedDurationMs = 28_160L,
+            streamStartMs = streamStartMs,
+            autoDetectChunk256 = autoDetect,
+        )
+        gate.onNpuActive(npuActiveMs)
+        if (explicitFalse) {
+            gate.onDecoderChunkMode(false)
+        }
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        var appendedMs = 0L
+        var prevReadyMs = streamStartMs
+        for (ev in events) {
+            var firstSlice = true
+            while (appendedMs < ev.audioMs) {
+                val readStart = if (firstSlice) prevReadyMs else ev.readyMs
+                firstSlice = false
+                appendedMs = (appendedMs + 200L).coerceAtMost(ev.audioMs)
+                val eof = ev.isFinal && appendedMs >= ev.audioMs
+                if (gate.onReadResult(readStart, ev.readyMs, appendedMs, eof = eof, npuReleased = eof)) {
+                    openCount++
+                    openTimeMs = ev.readyMs
+                    openAudioMs = appendedMs
+                }
+            }
+            prevReadyMs = ev.readyMs
+        }
+        assertEquals("Gate must open strictly once", 1, openCount)
+        assertTrue("Gate must open with positive audio", openTimeMs > 0L && openAudioMs > 0L)
+        var available = openAudioMs
+        for (ev in events) {
+            if (ev.readyMs <= openTimeMs) {
+                available = maxOf(available, ev.audioMs)
+                continue
+            }
+            val consumed = ev.readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${ev.readyMs}ms (open=$openTimeMs, tile=${ev.cumTiles}): consumed=$consumed >= available=$available",
+                consumed < available,
+            )
+            available = ev.audioMs
+        }
+        return openTimeMs to openAudioMs
+    }
+
+    @Test
+    fun allNpuCold28sExactTileCadenceHasZeroUnderrun() {
+        val events = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 22_500L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+        )
+        // Verify exact ace-v5 cumulative tile counts and cropped audio durations per window.
+        val afterW0 = events.last { it.windowIdx == 0 }
+        val afterW1 = events.last { it.windowIdx == 1 }
+        val afterW2 = events.last { it.windowIdx == 2 }
+        assertEquals(9, afterW0.cumTiles)
+        assertEquals(4_187L, afterW0.audioMs) // 4,187.33 ms
+        assertEquals(28, afterW1.cumTiles)
+        assertEquals(12_927L, afterW1.audioMs) // 12,927.33 ms
+        assertEquals(61, afterW2.cumTiles)
+        assertEquals(28_160L, afterW2.audioMs)
+
+        val eofMs = afterW2.readyMs
+        val (openTimeMs, openAudioMs) = replayAceV5With200msReads(events, explicitFalse = true)
+        assertTrue(
+            "Cold ~28s All-NPU must open pre-EOF (open=${openTimeMs}ms, eof=${eofMs}ms)",
+            openTimeMs < eofMs,
+        )
+        // Cross-window 4160 -> 8000 jump is treated conservatively (never opens prematurely at Win1).
+        assertTrue(
+            "Expected conservative pre-EOF start after Win2 begins streaming (openAudio=${openAudioMs}ms)",
+            openAudioMs >= 19_000L,
+        )
+    }
+
+    @Test
+    fun allNpuWarm36sExactTileCadenceHasZeroUnderrun() {
+        val events = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(8_500L, 19_000L, 29_500L),
+            preMs = 160L,
+            frontPairMs = 340L,
+            tailPairMs = 110L,
+        )
+        assertEquals(9, events.last { it.windowIdx == 0 }.cumTiles)
+        assertEquals(28, events.last { it.windowIdx == 1 }.cumTiles)
+        assertEquals(61, events.last { it.windowIdx == 2 }.cumTiles)
+        val eofMs = events.last().readyMs
+        val (openTimeMs, _) = replayAceV5With200msReads(events, explicitFalse = true)
+        assertTrue(
+            "Warm ~36s All-NPU must open pre-EOF (open=${openTimeMs}ms, eof=${eofMs}ms)",
+            openTimeMs < eofMs,
+        )
+    }
+
+    @Test
+    fun allNpuAutoDetectAndUnevenSlowWin2HaveZeroUnderrun() {
+        // Without explicit onDecoderChunkMode(false), auto-detect fallback still yields 0 underrun.
+        val cold = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 22_500L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+        )
+        val (openAuto, _) = replayAceV5With200msReads(cold, explicitFalse = false, autoDetect = true)
+        assertTrue("Auto-detect cold All-NPU should open pre-EOF", openAuto < cold.last().readyMs)
+
+        // Uneven slow Win2 (still opens pre-EOF safely with 0 underrun).
+        val uneven = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 34_000L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+        )
+        replayAceV5With200msReads(uneven, explicitFalse = true)
+
+        // Extreme Win2 stall (fast Win0/Win1, very slow Win2) waits cleanly for EOF with 0 underrun.
+        val extreme = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(5_500L, 11_500L, 42_000L),
+            preMs = 110L,
+            frontPairMs = 220L,
+            tailPairMs = 80L,
+        )
+        replayAceV5With200msReads(extreme, explicitFalse = true)
+    }
 }

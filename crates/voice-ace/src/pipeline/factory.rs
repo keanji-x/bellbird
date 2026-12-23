@@ -12,7 +12,7 @@ use voice_runtime::{
 };
 
 use crate::assets::{AceAssets, ACE_ARCH};
-use crate::config::AceConfig;
+use crate::config::{resolve_decoder_backend, AceConfig, DecoderBackendChoice};
 use crate::pipeline::{AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest};
 use crate::vk_decoder::{VkAceDecoder, VK_ACE_MODE_FP32};
 
@@ -292,23 +292,43 @@ impl ModelFactory for AceModelFactory {
         let model_id = pkg.metadata.model_id.clone();
         let assets = Arc::new(AceAssets::from_container(pkg)?);
         cfg.verify_against_assets(&assets)?;
-        let decoder = Arc::new(VkAceDecoder::open_auto(
-            req.config.accel.plugin_dir.as_deref(),
-            assets.vk_decoder_blob()?,
-            VK_ACE_MODE_FP32,
-        )?);
-        let _ = assets.reclaim_vk_decoder_blob_pages();
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
-        let pipeline = Arc::new(
-            AceMusicPipeline::with_backend_and_decoder(
-                assets,
-                bundle_dir,
-                cfg,
-                backend_arc,
-                decoder,
-            )
-            .with_thermal(Arc::clone(&req.thermal)),
-        );
+        let pipeline = match resolve_decoder_backend(&cfg, &bundle_dir)? {
+            DecoderBackendChoice::Npu => {
+                let meta = cfg
+                    .npu_decoder
+                    .clone()
+                    .ok_or_else(|| crate::invalid("npu_decoder metadata missing"))?;
+                Arc::new(
+                    AceMusicPipeline::with_backend_and_npu_decoder(
+                        assets,
+                        bundle_dir,
+                        cfg,
+                        backend_arc,
+                        meta,
+                    )
+                    .with_thermal(Arc::clone(&req.thermal)),
+                )
+            }
+            DecoderBackendChoice::Vulkan => {
+                let decoder = Arc::new(VkAceDecoder::open_auto(
+                    req.config.accel.plugin_dir.as_deref(),
+                    assets.vk_decoder_blob()?,
+                    VK_ACE_MODE_FP32,
+                )?);
+                let _ = assets.reclaim_vk_decoder_blob_pages();
+                Arc::new(
+                    AceMusicPipeline::with_backend_and_decoder(
+                        assets,
+                        bundle_dir,
+                        cfg,
+                        backend_arc,
+                        decoder,
+                    )
+                    .with_thermal(Arc::clone(&req.thermal)),
+                )
+            }
+        };
         Ok(Arc::new(AceLoadedModel::new(pipeline, model_id)))
     }
 }

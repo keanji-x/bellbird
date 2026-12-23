@@ -7,6 +7,7 @@ pub mod music;
 pub mod vk_decoder;
 
 mod gpu_gate;
+mod npu_decoder;
 mod residency;
 mod streaming;
 mod text_cache;
@@ -28,13 +29,13 @@ use voice_runtime::{AccelBackend, LoadedModel};
 use crate::{
     assets::AceAssets,
     audio::LatentDecoder,
-    config::AceConfig,
+    config::{resolve_decoder_backend, AceConfig, DecoderBackendChoice, NpuDecoderMeta},
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
     frontend::{prepare_song, SongPrompt},
     invalid,
     music::SampleParams,
-    select_stage_perf_hints, select_text_perf_hint,
+    select_decoder_perf_hint, select_stage_perf_hints, select_text_perf_hint,
     vk_decoder::VkAceDecoder,
 };
 use gpu_gate::GpuDecodeGate;
@@ -75,13 +76,18 @@ pub struct GeneratedSong {
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
 }
 
+enum AceDecoderBackend {
+    External(Arc<dyn LatentDecoder>),
+    Npu(Box<NpuDecoderMeta>),
+}
+
 /// Staged ACE Music pipeline that activates and parks each subgraph group sequentially.
 pub struct AceMusicPipeline {
     assets: Arc<AceAssets>,
     cfg: AceConfig,
     runtime_dir: PathBuf,
     bundle_dir: PathBuf,
-    decoder: Arc<dyn LatentDecoder>,
+    decoder_backend: AceDecoderBackend,
     backend_override: Option<Arc<dyn AccelBackend>>,
     #[cfg(test)]
     backend_factory: Option<Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>>,
@@ -95,17 +101,36 @@ pub struct AceMusicPipeline {
 impl AceMusicPipeline {
     pub fn open(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, vk_mode: i32) -> Result<Self, TtsError> {
         cfg.verify_against_assets(&assets)?;
-        let decoder = Arc::new(VkAceDecoder::open_auto(Some(&runtime_dir), assets.vk_decoder_blob()?, vk_mode)?);
-        let _ = assets.reclaim_vk_decoder_blob_pages();
-        Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
+        match resolve_decoder_backend(&cfg, &bundle_dir)? {
+            DecoderBackendChoice::Npu => {
+                let meta = cfg
+                    .npu_decoder
+                    .clone()
+                    .ok_or_else(|| invalid("npu_decoder metadata missing"))?;
+                Ok(Self::with_npu_decoder(assets, runtime_dir, bundle_dir, cfg, meta))
+            }
+            DecoderBackendChoice::Vulkan => {
+                let decoder = Arc::new(VkAceDecoder::open_auto(Some(&runtime_dir), assets.vk_decoder_blob()?, vk_mode)?);
+                let _ = assets.reclaim_vk_decoder_blob_pages();
+                Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
+            }
+        }
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+    }
+
+    pub fn with_npu_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, meta: NpuDecoderMeta) -> Self {
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+    }
+
+    pub fn with_backend_and_npu_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, meta: NpuDecoderMeta) -> Self {
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     #[cfg(test)]
@@ -116,7 +141,11 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+    }
+
+    pub fn uses_npu_decoder(&self) -> bool {
+        matches!(self.decoder_backend, AceDecoderBackend::Npu(_))
     }
 
     /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.
@@ -131,41 +160,51 @@ impl AceMusicPipeline {
 
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
-    pub fn decoder_supports_256(&self) -> bool { self.decoder.supports_256() }
+    pub fn decoder_supports_256(&self) -> bool {
+        match &self.decoder_backend {
+            AceDecoderBackend::External(dec) => dec.supports_256(),
+            AceDecoderBackend::Npu(_) => false,
+        }
+    }
 
     pub fn is_healthy(&self) -> bool {
         if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {
             return false;
         }
-        let (lm, flow) = {
+        let (lm, flow, dec) = {
             let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.lm.as_ref().map(|(_, f)| f.clone()),
                 guard.flow.as_ref().map(|(_, f)| f.clone()),
+                guard.dec.as_ref().map(|(_, f)| f.clone()),
             )
         };
-        lm.is_none_or(|f| f.is_healthy()) && flow.is_none_or(|f| f.is_healthy())
+        lm.is_none_or(|f| f.is_healthy())
+            && flow.is_none_or(|f| f.is_healthy())
+            && dec.is_none_or(|f| f.is_healthy())
     }
 
-    /// Park and drop both LM and Flow resident `Flash` handles so CDSP VA is freed immediately.
+    /// Park and drop LM, Flow, and Dec resident `Flash` handles so CDSP VA is freed immediately.
     ///
     /// Atomically try-acquires `npu_gate` so direct calls during `warmup()`, `generate_*()`,
-    /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until both
+    /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until all
     /// detached slots finish `park_npu()`/`Drop`, while keeping `resident` and `npu_gate.state`
     /// mutexes strictly unlocked during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
         let _gate = self.npu_gate.try_acquire_for_park()?;
-        let (lm, flow, lm_cache) = {
+        let (lm, flow, dec, lm_cache) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.lm.take().map(|(_, f)| f),
                 guard.flow.take().map(|(_, f)| f),
+                guard.dec.take().map(|(_, f)| f),
                 guard.lm_prefix_cache.take(),
             )
         };
         drop(lm_cache);
         ResidentNpuGroups::park_and_drop_detached(lm);
         ResidentNpuGroups::park_and_drop_detached(flow);
+        ResidentNpuGroups::park_and_drop_detached(dec);
         Ok(())
     }
 
@@ -227,6 +266,26 @@ impl AceMusicPipeline {
                     }
                     if self.resident.lock().unwrap_or_else(|e| e.into_inner()).lm.is_none() {
                         return Err(err);
+                    }
+                }
+            }
+        }
+        if let AceDecoderBackend::Npu(ref npu_meta) = self.decoder_backend {
+            let (dual_ok, triple_ok) = {
+                let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                (guard.dual_residency_enabled, guard.triple_residency_enabled)
+            };
+            if dual_ok && triple_ok {
+                let dec_perf = select_decoder_perf_hint(true, self.current_thermal());
+                let dec_ids = npu_meta.subgraph_ids();
+                match self.ensure_resident_slot(&cfg, NpuGroupSlot::Dec, &dec_ids, dec_perf, false, cancel) {
+                    Ok(_) => {}
+                    Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+                    Err(err) => {
+                        if !self.is_healthy() {
+                            self.evict_unhealthy_slots();
+                            return Err(err);
+                        }
                     }
                 }
             }

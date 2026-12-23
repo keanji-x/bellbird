@@ -89,7 +89,7 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
@@ -196,7 +196,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -284,7 +284,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -333,7 +333,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -460,7 +460,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 4, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
-        dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -553,7 +553,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
             dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps, dit_cache,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
-            dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+            dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
         };
         write_audits(&tmp.0, &cfg);
         let counts = Arc::new(Mutex::new(HashMap::new()));
@@ -592,7 +592,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -633,7 +633,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
-        short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_flow_audits(&tmp.0, sd_frames, sd_seq, &format!("_s{sd_frames}"));
@@ -701,7 +701,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         dit_seq: budget + 2 + fb_frames,
         tokens: fb_frames,
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-        short_dit: None,
+        short_dit: None, npu_decoder: None,
         ..cfg
     };
     write_audits(&fb_dir, &fb_cfg);
@@ -749,7 +749,7 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -927,7 +927,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -1011,7 +1011,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -1117,7 +1117,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
         }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
@@ -1303,7 +1303,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
-        short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     // Only write dit0..2_s72 and tail_s72 (NO front_cond_s72 / front_step_s72) to verify shared front reuse!
@@ -1436,7 +1436,7 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let live_a = Arc::new(AtomicUsize::new(0));
@@ -1527,7 +1527,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |c: &str| MusicRequest {
@@ -1599,7 +1599,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -1674,7 +1674,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -1875,7 +1875,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -2021,7 +2021,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -2079,7 +2079,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -2217,7 +2217,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2389,7 +2389,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2534,7 +2534,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |caption: &str| MusicRequest {
@@ -3204,7 +3204,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
         }),
-        short_dit: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
@@ -3323,7 +3323,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         flat_layout: true,
         model_fp: Some(fp),
         dspark: None,
-        short_dit: None,
+        short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles {
             fast: RenderProfile {
                 loop_depth: 1,
@@ -3623,7 +3623,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -3655,5 +3655,266 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
     if std::env::var_os("ACE_PERF_HINT").is_none() && std::env::var_os("ACE_FLOW_PERF_HINT").is_none() {
         assert_eq!(first_lm, voice_hal::plugin_abi::AccelPerfHint::Burst as u32);
         assert_eq!(first_dit, voice_hal::plugin_abi::AccelPerfHint::Eco as u32);
+    }
+}
+
+fn synth_test_npu_decoder_meta() -> crate::config::NpuDecoderMeta {
+    crate::config::NpuDecoderMeta {
+        schema_version: 1,
+        sample_rate: 48_000,
+        stft_scale: 4,
+        freq_bins: 2048,
+        pre: crate::config::NpuDecoderPreMeta {
+            subgraph: "dec_pre".into(),
+            input: "latent".into(),
+            output: "pre_out".into(),
+            input_shape: [128, LATENT_DIM],
+            output_shape: [2, 1024, 128, 8],
+            frames: 128,
+            halo_frames: 2,
+            stride_frames: 124,
+        },
+        front: crate::config::NpuDecoderFrontMeta {
+            subgraph: "dec_front".into(),
+            input: "side_in".into(),
+            output: "b4_out".into(),
+            input_shape: [1, 1024, 64, 8],
+            output_shape: [1, 512, 256, 128],
+            frames: 64,
+            halo_frames: 5,
+            stride_frames: 54,
+        },
+        tail: crate::config::NpuDecoderTailMeta {
+            subgraph: "dec_tail".into(),
+            output: "spectrum".into(),
+            output_shape: [1, 2, 64, 2048],
+            stft_frames: 64,
+            halo_stft: 9,
+            stride_stft: 46,
+            num_strips: 16,
+            b4_freq_bins: 128,
+            strips: vec![
+                crate::config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 11, out_lo: 0, out_hi: 128 },
+                crate::config::NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 5, b4_hi: 19, out_lo: 128, out_hi: 256 },
+                crate::config::NpuDecoderStripMeta { input: "x_2".into(), b4_lo: 13, b4_hi: 27, out_lo: 256, out_hi: 384 },
+                crate::config::NpuDecoderStripMeta { input: "x_3".into(), b4_lo: 21, b4_hi: 35, out_lo: 384, out_hi: 512 },
+                crate::config::NpuDecoderStripMeta { input: "x_4".into(), b4_lo: 29, b4_hi: 43, out_lo: 512, out_hi: 640 },
+                crate::config::NpuDecoderStripMeta { input: "x_5".into(), b4_lo: 37, b4_hi: 51, out_lo: 640, out_hi: 768 },
+                crate::config::NpuDecoderStripMeta { input: "x_6".into(), b4_lo: 45, b4_hi: 59, out_lo: 768, out_hi: 896 },
+                crate::config::NpuDecoderStripMeta { input: "x_7".into(), b4_lo: 53, b4_hi: 67, out_lo: 896, out_hi: 1024 },
+                crate::config::NpuDecoderStripMeta { input: "x_8".into(), b4_lo: 61, b4_hi: 75, out_lo: 1024, out_hi: 1152 },
+                crate::config::NpuDecoderStripMeta { input: "x_9".into(), b4_lo: 69, b4_hi: 83, out_lo: 1152, out_hi: 1280 },
+                crate::config::NpuDecoderStripMeta { input: "x_10".into(), b4_lo: 77, b4_hi: 91, out_lo: 1280, out_hi: 1408 },
+                crate::config::NpuDecoderStripMeta { input: "x_11".into(), b4_lo: 85, b4_hi: 99, out_lo: 1408, out_hi: 1536 },
+                crate::config::NpuDecoderStripMeta { input: "x_12".into(), b4_lo: 93, b4_hi: 107, out_lo: 1536, out_hi: 1664 },
+                crate::config::NpuDecoderStripMeta { input: "x_13".into(), b4_lo: 101, b4_hi: 115, out_lo: 1664, out_hi: 1792 },
+                crate::config::NpuDecoderStripMeta { input: "x_14".into(), b4_lo: 109, b4_hi: 123, out_lo: 1792, out_hi: 1920 },
+                crate::config::NpuDecoderStripMeta { input: "x_15".into(), b4_lo: 117, b4_hi: 128, out_lo: 1920, out_hi: 2048 },
+            ],
+        },
+    }
+}
+
+#[test]
+fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups() {
+    use std::sync::atomic::AtomicBool;
+    use voice_runtime::CompiledSubgraph;
+
+    struct NpuTrackSg {
+        id: String,
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        events: Arc<Mutex<Vec<String>>>,
+        released: Arc<AtomicBool>,
+        open_set: Arc<Mutex<Vec<String>>>,
+    }
+    impl Drop for NpuTrackSg {
+        fn drop(&mut self) {
+            let mut set = self.open_set.lock().unwrap();
+            if let Some(pos) = set.iter().position(|s| s == &self.id) {
+                set.swap_remove(pos);
+            }
+        }
+    }
+    impl CompiledSubgraph for NpuTrackSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[voice_hal::plugin_abi::TensorIn<'_>], outs: &mut [voice_hal::plugin_abi::TensorOut<'_>], _: &voice_hal::plugin_abi::AccelRunParams) -> Result<(), String> {
+            if self.id.starts_with("dec_") {
+                assert!(!self.released.load(std::sync::atomic::Ordering::SeqCst), "{} ran AFTER on_npu_released!", self.id);
+                self.events.lock().unwrap().push(self.id.clone());
+            }
+            for o in outs { o.data.fill(0.0); }
+            Ok(())
+        }
+    }
+    struct NpuTrackBe {
+        h: Arc<AccelBackendHealth>,
+        opened: Arc<Mutex<Vec<String>>>,
+        events: Arc<Mutex<Vec<String>>>,
+        released: Arc<AtomicBool>,
+        fail_dec_while_flow_open: Arc<AtomicBool>,
+        fail_dec_while_lm_open: Arc<AtomicBool>,
+        open_set: Arc<Mutex<Vec<String>>>,
+    }
+    impl AccelBackend for NpuTrackBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened.lock().unwrap().push(id.to_string());
+            let open_now = self.open_set.lock().unwrap().clone();
+            if id == "dec_pre" {
+                if self.fail_dec_while_flow_open.load(std::sync::atomic::Ordering::SeqCst)
+                    && open_now.iter().any(|s| s == "dit0")
+                {
+                    return Err(TtsError::Internal("OOM dec while flow open".into()));
+                }
+                if self.fail_dec_while_lm_open.load(std::sync::atomic::Ordering::SeqCst)
+                    && open_now.iter().any(|s| s == "music0")
+                {
+                    return Err(TtsError::Internal("OOM dec while lm open".into()));
+                }
+            }
+            self.open_set.lock().unwrap().push(id.to_string());
+            let info = voice_hal::plugin_abi::AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(NpuTrackSg {
+                id: id.to_string(),
+                h: self.h.clone(),
+                info,
+                events: self.events.clone(),
+                released: self.released.clone(),
+                open_set: self.open_set.clone(),
+            }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("pipe_npu_voc");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x99; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let meta = synth_test_npu_decoder_meta();
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    // Write real ace-v5 metrics-only audit files for dec_pre/dec_front/dec_tail.
+    for id in meta.subgraph_ids() {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(r#"{{"subgraph":"{id}","vtcm_mb":8}}"#)).unwrap();
+    }
+
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let released = Arc::new(AtomicBool::new(false));
+    let be = Arc::new(NpuTrackBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        opened: opened.clone(),
+        events: events.clone(),
+        released: released.clone(),
+        fail_dec_while_flow_open: Arc::new(AtomicBool::new(false)),
+        fail_dec_while_lm_open: Arc::new(AtomicBool::new(false)),
+        open_set: Arc::new(Mutex::new(Vec::new())),
+    });
+    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone());
+    assert!(pipe.uses_npu_decoder());
+    assert!(!pipe.decoder_supports_256());
+
+    let req = MusicRequest {
+        prompt: SongPrompt { caption: "cool npu".into(), lyrics: "".into(), duration_secs: 1.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+    };
+
+    // 1. Warmup loads all 3 resident groups (lm, flow, dec).
+    pipe.warmup(&req, &CancelToken::new()).unwrap();
+    {
+        let g = pipe.resident.lock().unwrap();
+        assert!(g.lm.is_some() && g.flow.is_some() && g.dec.is_some(), "warmup must preload all 3 groups");
+    }
+
+    // 2. Generation keeps NPU held until AFTER last dec_tail call completes and never flags 256f Vulkan!
+    let mut pcm = Vec::new();
+    let mut saw_mode_256 = false;
+    let info = pipe
+        .generate_streaming_with_mode(
+            &req,
+            &CancelToken::new(),
+            &mut || None,
+            &mut |_| {},
+            &mut |c| pcm.extend_from_slice(c),
+            &mut |_| {
+                released.store(true, std::sync::atomic::Ordering::SeqCst);
+                events.lock().unwrap().push("on_npu_released".into());
+            },
+            &mut |is_256| {
+                if is_256 {
+                    saw_mode_256 = true;
+                }
+            },
+        )
+        .unwrap();
+    assert!(!saw_mode_256, "NPU vocoder must never signal Vulkan F=256 mode");
+    assert_eq!(pcm.len(), info.frames * 1920 * 2);
+    let ev = events.lock().unwrap().clone();
+    let rel_pos = ev.iter().position(|s| s == "on_npu_released").expect("on_npu_released must fire");
+    assert_eq!(rel_pos, ev.len() - 1, "on_npu_released must fire strictly after final dec_tail: {ev:?}");
+    assert!(ev.iter().any(|s| s == "dec_tail"));
+
+    // 3. park_resident_npu clears lm, flow, AND dec.
+    pipe.park_resident_npu().unwrap();
+    {
+        let g = pipe.resident.lock().unwrap();
+        assert!(g.lm.is_none() && g.flow.is_none() && g.dec.is_none());
+    }
+
+    // 4. Lower-RAM fallback #1: dec fails alongside lm+flow -> parks flow -> retries dec cleanly (lm stays resident!).
+    let be_fb = Arc::new(NpuTrackBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        opened: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        released: Arc::new(AtomicBool::new(false)),
+        fail_dec_while_flow_open: Arc::new(AtomicBool::new(true)),
+        fail_dec_while_lm_open: Arc::new(AtomicBool::new(false)),
+        open_set: Arc::new(Mutex::new(Vec::new())),
+    });
+    let pipe_fb = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be_fb, meta.clone());
+    let cancel = CancelToken::new();
+    let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
+    let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    {
+        let g = pipe_fb.resident.lock().unwrap();
+        assert!(g.dual_residency_enabled, "dual residency should stay enabled when lm+dec coexist");
+        assert!(!g.triple_residency_enabled, "triple residency must disable after OOM fallback");
+        assert!(g.flow.is_none(), "flow must be parked when dec falls back");
+        assert!(g.lm.is_some() && g.dec.is_some(), "lm and dec should both stay active");
+    }
+
+    // 5. Lower-RAM fallback #2: dec fails alongside lm too -> parks lm and opens dec standalone.
+    let be_fb2 = Arc::new(NpuTrackBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        opened: Arc::new(Mutex::new(Vec::new())),
+        events: Arc::new(Mutex::new(Vec::new())),
+        released: Arc::new(AtomicBool::new(false)),
+        fail_dec_while_flow_open: Arc::new(AtomicBool::new(true)),
+        fail_dec_while_lm_open: Arc::new(AtomicBool::new(true)),
+        open_set: Arc::new(Mutex::new(Vec::new())),
+    });
+    let pipe_fb2 = AceMusicPipeline::with_backend_and_npu_decoder(assets, tmp.0.clone(), cfg, be_fb2, meta);
+    let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
+    let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    {
+        let g = pipe_fb2.resident.lock().unwrap();
+        assert!(!g.dual_residency_enabled && !g.triple_residency_enabled);
+        assert!(g.lm.is_none() && g.flow.is_none() && g.dec.is_some());
     }
 }

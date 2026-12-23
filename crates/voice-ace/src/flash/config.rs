@@ -303,6 +303,416 @@ impl RenderProfiles {
     }
 }
 
+/// Metadata for `dec_pre` (Stage 1: latent -> stereo side features) in `ace_bundle.npu_decoder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderPreMeta {
+    pub subgraph: String,
+    pub input: String,
+    pub output: String,
+    pub input_shape: [usize; 2],
+    pub output_shape: [usize; 4],
+    pub frames: usize,
+    pub halo_frames: usize,
+    pub stride_frames: usize,
+}
+
+/// Metadata for `dec_front` (Stage 2: side features -> `b4` features) in `ace_bundle.npu_decoder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderFrontMeta {
+    pub subgraph: String,
+    pub input: String,
+    pub output: String,
+    pub input_shape: [usize; 4],
+    pub output_shape: [usize; 4],
+    pub frames: usize,
+    pub halo_frames: usize,
+    pub stride_frames: usize,
+}
+
+/// One frequency-strip input descriptor for `dec_tail` in `ace_bundle.npu_decoder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderStripMeta {
+    pub input: String,
+    pub b4_lo: usize,
+    pub b4_hi: usize,
+    pub out_lo: usize,
+    pub out_hi: usize,
+}
+
+/// Metadata for `dec_tail` (Stage 3: 16 frequency strips -> complex STFT) in `ace_bundle.npu_decoder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderTailMeta {
+    pub subgraph: String,
+    pub output: String,
+    pub output_shape: [usize; 4],
+    pub stft_frames: usize,
+    pub halo_stft: usize,
+    pub stride_stft: usize,
+    pub num_strips: usize,
+    pub b4_freq_bins: usize,
+    pub strips: Vec<NpuDecoderStripMeta>,
+}
+
+/// Optional V79 NPU FP16 vocoder contract declared in `ace_bundle.npu_decoder`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderMeta {
+    pub schema_version: u32,
+    pub sample_rate: u32,
+    pub stft_scale: usize,
+    pub freq_bins: usize,
+    pub pre: NpuDecoderPreMeta,
+    pub front: NpuDecoderFrontMeta,
+    pub tail: NpuDecoderTailMeta,
+}
+
+fn check_tensor_name(label: &str, name: &str) -> Result<(), TtsError> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(invalid(format!("invalid npu_decoder tensor name for {label}: {name:?}")));
+    }
+    Ok(())
+}
+
+fn check_tensor_elems(label: &str, dims: &[usize]) -> Result<usize, TtsError> {
+    let total = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| if d == 0 { None } else { acc.checked_mul(d) })
+        .ok_or_else(|| invalid(format!("npu_decoder {label} shape has zero or overflows: {dims:?}")))?;
+    if total > MAX_TENSOR_LEN {
+        return Err(invalid(format!("npu_decoder {label} shape {dims:?} ({total}) exceeds MAX_TENSOR_LEN")));
+    }
+    Ok(total)
+}
+
+impl NpuDecoderMeta {
+    /// Subgraph IDs `[pre, front, tail]` for the 3rd resident NPU group.
+    pub fn subgraph_ids(&self) -> [&str; 3] {
+        [
+            self.pre.subgraph.as_str(),
+            self.front.subgraph.as_str(),
+            self.tail.subgraph.as_str(),
+        ]
+    }
+
+    /// Return `true` if all three compiled NPU decoder subgraphs and their audit files exist.
+    pub fn has_bundle_files(&self, bundle_dir: &Path, flat_layout: bool) -> bool {
+        self.subgraph_ids().iter().all(|id| {
+            let (audit, ctx) = if flat_layout {
+                (bundle_dir.join(format!("{id}.audit.json")), bundle_dir.join(format!("{id}.ctx.onnx")))
+            } else {
+                let d = bundle_dir.join(id);
+                (d.join("audit.json"), d.join(format!("{id}.ctx.onnx")))
+            };
+            let ok_file = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+            ok_file(&audit) && ok_file(&ctx)
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), TtsError> {
+        self.validate_structural()?;
+
+        // Enforce exact ace-v5 schema v1 geometry (fail closed on drifted halos, widths, or strips).
+        if self.pre.frames != 128
+            || self.pre.halo_frames != 2
+            || self.pre.stride_frames != 124
+            || self.pre.input_shape != [128, LATENT_DIM]
+            || self.pre.output_shape != [2, 1024, 128, 8]
+        {
+            return Err(invalid(format!(
+                "unsupported npu_decoder.pre v1 geometry: frames={} halo={} stride={} in={:?} out={:?}",
+                self.pre.frames,
+                self.pre.halo_frames,
+                self.pre.stride_frames,
+                self.pre.input_shape,
+                self.pre.output_shape
+            )));
+        }
+        if self.front.frames != 64
+            || self.front.halo_frames != 5
+            || self.front.stride_frames != 54
+            || self.front.input_shape != [1, 1024, 64, 8]
+            || self.front.output_shape != [1, 512, 256, 128]
+        {
+            return Err(invalid(format!(
+                "unsupported npu_decoder.front v1 geometry: frames={} halo={} stride={} in={:?} out={:?}",
+                self.front.frames,
+                self.front.halo_frames,
+                self.front.stride_frames,
+                self.front.input_shape,
+                self.front.output_shape
+            )));
+        }
+        if self.tail.stft_frames != 64
+            || self.tail.halo_stft != 9
+            || self.tail.stride_stft != 46
+            || self.tail.num_strips != 16
+            || self.tail.b4_freq_bins != 128
+            || self.tail.output_shape != [1, 2, 64, 2048]
+            || self.tail.strips.len() != 16
+        {
+            return Err(invalid(format!(
+                "unsupported npu_decoder.tail v1 geometry: stft={} halo={} stride={} strips={} (len={}) b4_bins={} out={:?}",
+                self.tail.stft_frames,
+                self.tail.halo_stft,
+                self.tail.stride_stft,
+                self.tail.num_strips,
+                self.tail.strips.len(),
+                self.tail.b4_freq_bins,
+                self.tail.output_shape
+            )));
+        }
+        const EXPECTED_V5_STRIPS: [(&str, usize, usize, usize, usize); 16] = [
+            ("x_0", 0, 11, 0, 128),
+            ("x_1", 5, 19, 128, 256),
+            ("x_2", 13, 27, 256, 384),
+            ("x_3", 21, 35, 384, 512),
+            ("x_4", 29, 43, 512, 640),
+            ("x_5", 37, 51, 640, 768),
+            ("x_6", 45, 59, 768, 896),
+            ("x_7", 53, 67, 896, 1024),
+            ("x_8", 61, 75, 1024, 1152),
+            ("x_9", 69, 83, 1152, 1280),
+            ("x_10", 77, 91, 1280, 1408),
+            ("x_11", 85, 99, 1408, 1536),
+            ("x_12", 93, 107, 1536, 1664),
+            ("x_13", 101, 115, 1664, 1792),
+            ("x_14", 109, 123, 1792, 1920),
+            ("x_15", 117, 128, 1920, 2048),
+        ];
+        for (idx, (strip, &(exp_name, exp_b4_lo, exp_b4_hi, exp_out_lo, exp_out_hi))) in
+            self.tail.strips.iter().zip(EXPECTED_V5_STRIPS.iter()).enumerate()
+        {
+            if strip.input != exp_name
+                || strip.b4_lo != exp_b4_lo
+                || strip.b4_hi != exp_b4_hi
+                || strip.out_lo != exp_out_lo
+                || strip.out_hi != exp_out_hi
+            {
+                return Err(invalid(format!(
+                    "unsupported npu_decoder.tail.strips[{idx}]: got ({:?}, [{}..{}), [{}..{})) != expected ({exp_name:?}, [{exp_b4_lo}..{exp_b4_hi}), [{exp_out_lo}..{exp_out_hi}))",
+                    strip.input, strip.b4_lo, strip.b4_hi, strip.out_lo, strip.out_hi
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_structural(&self) -> Result<(), TtsError> {
+        if self.schema_version != 1 {
+            return Err(invalid(format!("unsupported npu_decoder.schema_version={} (expected 1)", self.schema_version)));
+        }
+        if self.sample_rate != 48_000 {
+            return Err(invalid(format!("unsupported npu_decoder.sample_rate={} (expected 48000)", self.sample_rate)));
+        }
+        if self.stft_scale != 4 {
+            return Err(invalid(format!("unsupported npu_decoder.stft_scale={} (expected 4)", self.stft_scale)));
+        }
+        if self.freq_bins != 2048 {
+            return Err(invalid(format!("unsupported npu_decoder.freq_bins={} (expected 2048)", self.freq_bins)));
+        }
+
+        let ids = self.subgraph_ids();
+        for (i, id) in ids.iter().enumerate() {
+            crate::validate_subgraph_id(id)?;
+            if ids[i + 1..].contains(id) {
+                return Err(invalid(format!("duplicate npu_decoder subgraph id: {id:?}")));
+            }
+        }
+
+        // Validate Stage 1: pre.
+        let pre = &self.pre;
+        check_tensor_name("pre.input", &pre.input)?;
+        check_tensor_name("pre.output", &pre.output)?;
+        if pre.frames == 0 || pre.halo_frames.saturating_mul(2) >= pre.frames {
+            return Err(invalid(format!(
+                "invalid npu_decoder.pre frames={} halo_frames={}",
+                pre.frames, pre.halo_frames
+            )));
+        }
+        let expected_pre_stride = pre.frames - 2 * pre.halo_frames;
+        if pre.stride_frames != expected_pre_stride {
+            return Err(invalid(format!(
+                "npu_decoder.pre.stride_frames={} != expected {expected_pre_stride}",
+                pre.stride_frames
+            )));
+        }
+        if pre.input_shape != [pre.frames, LATENT_DIM] {
+            return Err(invalid(format!(
+                "npu_decoder.pre.input_shape={:?} != [{}, {LATENT_DIM}]",
+                pre.input_shape, pre.frames
+            )));
+        }
+        if pre.output_shape[0] != 2 || pre.output_shape[2] != pre.frames {
+            return Err(invalid(format!(
+                "npu_decoder.pre.output_shape={:?} must be [2, C, {}, W]",
+                pre.output_shape, pre.frames
+            )));
+        }
+        check_tensor_elems("pre.input", &pre.input_shape)?;
+        check_tensor_elems("pre.output", &pre.output_shape)?;
+
+        // Validate Stage 2: front.
+        let front = &self.front;
+        check_tensor_name("front.input", &front.input)?;
+        check_tensor_name("front.output", &front.output)?;
+        if front.frames == 0 || front.halo_frames.saturating_mul(2) >= front.frames {
+            return Err(invalid(format!(
+                "invalid npu_decoder.front frames={} halo_frames={}",
+                front.frames, front.halo_frames
+            )));
+        }
+        let expected_front_stride = front.frames - 2 * front.halo_frames;
+        if front.stride_frames != expected_front_stride {
+            return Err(invalid(format!(
+                "npu_decoder.front.stride_frames={} != expected {expected_front_stride}",
+                front.stride_frames
+            )));
+        }
+        let expected_front_in = [1, pre.output_shape[1], front.frames, pre.output_shape[3]];
+        if front.input_shape != expected_front_in {
+            return Err(invalid(format!(
+                "npu_decoder.front.input_shape={:?} != {expected_front_in:?}",
+                front.input_shape
+            )));
+        }
+        let expected_b4_t = front
+            .frames
+            .checked_mul(self.stft_scale)
+            .ok_or_else(|| invalid("npu_decoder.front output time overflow"))?;
+        if front.output_shape[0] != 1
+            || front.output_shape[2] != expected_b4_t
+            || front.output_shape[3] != self.tail.b4_freq_bins
+        {
+            return Err(invalid(format!(
+                "npu_decoder.front.output_shape={:?} must be [1, C_b4, {expected_b4_t}, {}]",
+                front.output_shape, self.tail.b4_freq_bins
+            )));
+        }
+        check_tensor_elems("front.input", &front.input_shape)?;
+        check_tensor_elems("front.output", &front.output_shape)?;
+
+        // Validate Stage 3: tail.
+        let tail = &self.tail;
+        check_tensor_name("tail.output", &tail.output)?;
+        if tail.stft_frames == 0 || tail.halo_stft.saturating_mul(2) >= tail.stft_frames {
+            return Err(invalid(format!(
+                "invalid npu_decoder.tail stft_frames={} halo_stft={}",
+                tail.stft_frames, tail.halo_stft
+            )));
+        }
+        let expected_tail_stride = tail.stft_frames - 2 * tail.halo_stft;
+        if tail.stride_stft != expected_tail_stride {
+            return Err(invalid(format!(
+                "npu_decoder.tail.stride_stft={} != expected {expected_tail_stride}",
+                tail.stride_stft
+            )));
+        }
+        if tail.output_shape != [1, 2, tail.stft_frames, self.freq_bins] {
+            return Err(invalid(format!(
+                "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {}]",
+                tail.output_shape, tail.stft_frames, self.freq_bins
+            )));
+        }
+        check_tensor_elems("tail.output", &tail.output_shape)?;
+        if tail.b4_freq_bins == 0
+            || tail.num_strips == 0
+            || tail.num_strips > 16
+            || tail.strips.len() != tail.num_strips
+        {
+            return Err(invalid(format!(
+                "invalid npu_decoder.tail strips: num_strips={} len={} b4_freq_bins={}",
+                tail.num_strips,
+                tail.strips.len(),
+                tail.b4_freq_bins
+            )));
+        }
+        let b4_c = front.output_shape[1];
+        let mut prev_out_hi = 0usize;
+        let mut seen_names = std::collections::BTreeSet::new();
+        for (idx, s) in tail.strips.iter().enumerate() {
+            check_tensor_name(&format!("tail.strips[{idx}].input"), &s.input)?;
+            if !seen_names.insert(s.input.as_str()) {
+                return Err(invalid(format!("duplicate npu_decoder tail strip input: {:?}", s.input)));
+            }
+            if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
+                return Err(invalid(format!(
+                    "invalid strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
+                    s.b4_lo, s.b4_hi, tail.b4_freq_bins
+                )));
+            }
+            if s.out_lo != prev_out_hi || s.out_lo >= s.out_hi || s.out_hi > self.freq_bins {
+                return Err(invalid(format!(
+                    "invalid/overlapping strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, max {})",
+                    s.out_lo, s.out_hi, self.freq_bins
+                )));
+            }
+            check_tensor_elems(
+                &format!("tail.strips[{idx}]"),
+                &[1, b4_c, tail.stft_frames, s.b4_hi - s.b4_lo],
+            )?;
+            prev_out_hi = s.out_hi;
+        }
+        if prev_out_hi != self.freq_bins {
+            return Err(invalid(format!(
+                "npu_decoder tail strips end at {prev_out_hi} != freq_bins={}",
+                self.freq_bins
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Active latent-to-STFT decoder backend choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderBackendChoice {
+    Npu,
+    Vulkan,
+}
+
+/// Resolve the decoder backend from `ACE_DECODER_BACKEND` (`auto`/unset, `npu`, `vulkan`).
+pub fn resolve_decoder_backend_with_env(
+    cfg: &AceConfig,
+    bundle_dir: &Path,
+    env_override: Option<&str>,
+) -> Result<DecoderBackendChoice, TtsError> {
+    let raw = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match raw.as_deref() {
+        None | Some("auto") => {
+            if cfg
+                .npu_decoder
+                .as_ref()
+                .is_some_and(|m| m.has_bundle_files(bundle_dir, cfg.flat_layout))
+            {
+                Ok(DecoderBackendChoice::Npu)
+            } else {
+                Ok(DecoderBackendChoice::Vulkan)
+            }
+        }
+        Some("vulkan") => Ok(DecoderBackendChoice::Vulkan),
+        Some("npu") => {
+            let meta = cfg
+                .npu_decoder
+                .as_ref()
+                .ok_or_else(|| invalid("ACE_DECODER_BACKEND=npu requested, but bundle lacks ace_bundle.npu_decoder"))?;
+            if !meta.has_bundle_files(bundle_dir, cfg.flat_layout) {
+                return Err(invalid("ACE_DECODER_BACKEND=npu requested, but dec_pre/dec_front/dec_tail files are missing"));
+            }
+            Ok(DecoderBackendChoice::Npu)
+        }
+        Some(other) => Err(invalid(format!(
+            "unsupported ACE_DECODER_BACKEND={other:?} (expected auto, npu, or vulkan)"
+        ))),
+    }
+}
+
+/// Resolve decoder backend using live `ACE_DECODER_BACKEND` environment variable.
+pub fn resolve_decoder_backend(cfg: &AceConfig, bundle_dir: &Path) -> Result<DecoderBackendChoice, TtsError> {
+    let raw = std::env::var("ACE_DECODER_BACKEND").ok();
+    resolve_decoder_backend_with_env(cfg, bundle_dir, raw.as_deref())
+}
+
 /// Runtime configuration for an ACE Music Flash bundle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AceConfig {
@@ -328,6 +738,7 @@ pub struct AceConfig {
     pub model_fp: Option<[u8; 16]>,
     pub dspark: Option<DsparkMeta>,
     pub short_dit: Option<ShortDitMeta>,
+    pub npu_decoder: Option<NpuDecoderMeta>,
     pub render_profiles: RenderProfiles,
     pub solver_override: Option<crate::flow::FlowSolverSpec>,
 }
@@ -356,6 +767,7 @@ struct ManifestDto {
     #[serde(default)] layout: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>,
     #[serde(default)] short_dit: Option<ShortDitMeta>,
+    #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
@@ -376,6 +788,7 @@ struct AceBundleMeta {
     #[serde(default)] dit_masked: bool, #[serde(default)] front_split: bool,
     #[serde(default)] include_decoder: Option<bool>, #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
+    #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
@@ -409,6 +822,7 @@ impl AceConfig {
                 varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
                 text_budget: b.text_budget, dit_masked: b.dit_masked, front_split: b.front_split,
                 flat_layout: true, model_fp: fp, dspark: b.dspark, short_dit: b.short_dit,
+                npu_decoder: b.npu_decoder,
                 render_profiles, solver_override: None,
             }
         } else {
@@ -429,7 +843,7 @@ impl AceConfig {
                 dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
                 varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
                 dit_masked: dto.dit_masked, front_split: dto.front_split, flat_layout, model_fp: None,
-                dspark: dto.dspark, short_dit: dto.short_dit,
+                dspark: dto.dspark, short_dit: dto.short_dit, npu_decoder: dto.npu_decoder,
                 render_profiles, solver_override: None,
             }
         };
@@ -494,6 +908,9 @@ impl AceConfig {
         }
         if let Some(ref sd) = self.short_dit {
             sd.validate(self)?;
+        }
+        if let Some(ref nd) = self.npu_decoder {
+            nd.validate()?;
         }
         Ok(())
     }
@@ -696,7 +1113,7 @@ mod tests {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
-            flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None,
+            flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None, npu_decoder: None,
             render_profiles: RenderProfiles::default(), solver_override: None,
         };
         assert!(bind.verify_against_assets(&assets).is_ok());
@@ -911,5 +1328,100 @@ mod tests {
         ] {
             assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
         }
+    }
+
+    #[test]
+    fn parses_validates_ace_v5_npu_decoder_and_backend_resolution() {
+        let fp = "85fffbd4f55bbdce2072f2503d3c3b80";
+        let npu_json = r#"{
+            "schema_version": 1,
+            "sample_rate": 48000,
+            "stft_scale": 4,
+            "freq_bins": 2048,
+            "pre": {"subgraph": "dec_pre", "input": "latent", "output": "pre_out", "input_shape": [128, 128], "output_shape": [2, 1024, 128, 8], "frames": 128, "halo_frames": 2, "stride_frames": 124},
+            "front": {"subgraph": "dec_front", "input": "side_in", "output": "b4_out", "input_shape": [1, 1024, 64, 8], "output_shape": [1, 512, 256, 128], "frames": 64, "halo_frames": 5, "stride_frames": 54},
+            "tail": {
+                "subgraph": "dec_tail", "output": "spectrum", "output_shape": [1, 2, 64, 2048],
+                "stft_frames": 64, "halo_stft": 9, "stride_stft": 46, "num_strips": 16, "b4_freq_bins": 128,
+                "strips": [
+                    {"input": "x_0", "b4_lo": 0, "b4_hi": 11, "out_lo": 0, "out_hi": 128},
+                    {"input": "x_1", "b4_lo": 5, "b4_hi": 19, "out_lo": 128, "out_hi": 256},
+                    {"input": "x_2", "b4_lo": 13, "b4_hi": 27, "out_lo": 256, "out_hi": 384},
+                    {"input": "x_3", "b4_lo": 21, "b4_hi": 35, "out_lo": 384, "out_hi": 512},
+                    {"input": "x_4", "b4_lo": 29, "b4_hi": 43, "out_lo": 512, "out_hi": 640},
+                    {"input": "x_5", "b4_lo": 37, "b4_hi": 51, "out_lo": 640, "out_hi": 768},
+                    {"input": "x_6", "b4_lo": 45, "b4_hi": 59, "out_lo": 768, "out_hi": 896},
+                    {"input": "x_7", "b4_lo": 53, "b4_hi": 67, "out_lo": 896, "out_hi": 1024},
+                    {"input": "x_8", "b4_lo": 61, "b4_hi": 75, "out_lo": 1024, "out_hi": 1152},
+                    {"input": "x_9", "b4_lo": 69, "b4_hi": 83, "out_lo": 1152, "out_hi": 1280},
+                    {"input": "x_10", "b4_lo": 77, "b4_hi": 91, "out_lo": 1280, "out_hi": 1408},
+                    {"input": "x_11", "b4_lo": 85, "b4_hi": 99, "out_lo": 1408, "out_hi": 1536},
+                    {"input": "x_12", "b4_lo": 93, "b4_hi": 107, "out_lo": 1536, "out_hi": 1664},
+                    {"input": "x_13", "b4_lo": 101, "b4_hi": 115, "out_lo": 1664, "out_hi": 1792},
+                    {"input": "x_14", "b4_lo": 109, "b4_hi": 123, "out_lo": 1792, "out_hi": 1920},
+                    {"input": "x_15", "b4_lo": 117, "b4_hi": 128, "out_lo": 1920, "out_hi": 2048}
+                ]
+            }
+        }"#;
+        let full = format!(
+            r#"{{"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"dit_masked":true,"front_split":true,"decoder_backend":"vulkan","npu_decoder":{npu_json}}}}}"#
+        );
+        let cfg = AceConfig::from_manifest_json(&full).unwrap();
+        let meta = cfg.npu_decoder.as_ref().unwrap();
+        assert_eq!(meta.subgraph_ids(), ["dec_pre", "dec_front", "dec_tail"]);
+
+        // Reject invalid metadata mutations (fail-closed).
+        for bad in [
+            full.replace(r#""schema_version": 1"#, r#""schema_version": 2"#),
+            full.replace(r#""sample_rate": 48000"#, r#""sample_rate": 44100"#),
+            full.replace(r#""stft_scale": 4"#, r#""stft_scale": 2"#),
+            full.replace(r#""freq_bins": 2048"#, r#""freq_bins": 1024"#),
+            full.replace(r#""halo_frames": 2, "stride_frames": 124"#, r#""halo_frames": 64, "stride_frames": 0"#),
+            full.replace(r#""halo_frames": 2, "stride_frames": 124"#, r#""halo_frames": 0, "stride_frames": 128"#),
+            full.replace(r#""stride_frames": 124"#, r#""stride_frames": 120"#),
+            full.replace(r#""input_shape": [128, 128]"#, r#""input_shape": [128, 64]"#),
+            full.replace(r#""output_shape": [2, 1024, 128, 8]"#, r#""output_shape": [1, 1024, 128, 8]"#),
+            full.replace(r#""halo_frames": 5, "stride_frames": 54"#, r#""halo_frames": 0, "stride_frames": 64"#),
+            full.replace(r#""output_shape": [1, 512, 256, 128]"#, r#""output_shape": [1, 512, 128, 128]"#),
+            full.replace(r#""halo_stft": 9, "stride_stft": 46"#, r#""halo_stft": 0, "stride_stft": 64"#),
+            full.replace(r#""stride_stft": 46"#, r#""stride_stft": 48"#),
+            full.replace(r#""num_strips": 16"#, r#""num_strips": 15"#),
+            full.replace(r#""b4_lo": 5, "b4_hi": 19"#, r#""b4_lo": 6, "b4_hi": 20"#),
+            full.replace(r#""input": "x_1""#, r#""input": "x_0""#),
+            full.replace(r#""input": "x_1""#, r#""input": "x_99""#),
+            full.replace(r#""b4_hi": 128, "out_lo": 1920"#, r#""b4_hi": 129, "out_lo": 1920"#),
+            full.replace(r#""b4_lo": 0, "b4_hi": 11"#, r#""b4_lo": 11, "b4_hi": 11"#),
+            full.replace(r#""out_lo": 128, "out_hi": 256"#, r#""out_lo": 120, "out_hi": 256"#),
+            full.replace(r#""out_lo": 1920, "out_hi": 2048"#, r#""out_lo": 1920, "out_hi": 2000"#),
+            full.replace(r#""input": "x_1""#, r#""input": "x_0""#),
+            full.replace(r#""subgraph": "dec_tail""#, r#""subgraph": "dec_pre""#),
+            full.replace(r#""subgraph": "dec_tail""#, r#""subgraph": "../bad""#),
+        ] {
+            assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err for: {bad}");
+        }
+
+        // Backend resolution rules (auto / npu / vulkan / invalid / missing files).
+        let tmp = crate::TempTestDir::new("dec_choice");
+        // Without files: auto -> Vulkan, npu -> Err, vulkan -> Vulkan, bogus -> Err.
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("auto")).unwrap(), DecoderBackendChoice::Vulkan);
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("vulkan")).unwrap(), DecoderBackendChoice::Vulkan);
+        assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).is_err());
+        assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("metal")).is_err());
+
+        // With all 3 decoder files present: auto -> Npu, npu -> Npu, vulkan -> Vulkan override!
+        for id in meta.subgraph_ids() {
+            std::fs::write(tmp.0.join(format!("{id}.audit.json")), "{}").unwrap();
+            std::fs::write(tmp.0.join(format!("{id}.ctx.onnx")), b"ctx").unwrap();
+        }
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Npu);
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).unwrap(), DecoderBackendChoice::Npu);
+        assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("VULKAN")).unwrap(), DecoderBackendChoice::Vulkan);
+
+        // Pack without npu_decoder: auto -> Vulkan, npu -> Err.
+        let mut v4_cfg = cfg.clone();
+        v4_cfg.npu_decoder = None;
+        assert_eq!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
+        assert!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, Some("npu")).is_err());
     }
 }
