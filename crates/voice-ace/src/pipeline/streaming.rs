@@ -15,7 +15,7 @@ use crate::{
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
     frontend::prepare_song,
-    invalid, wall_ms,
+    invalid, select_stage_perf_hints, select_text_perf_hint, wall_ms,
 };
 use super::{
     flow,
@@ -271,9 +271,11 @@ impl AceMusicPipeline {
         let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
+        let text_perf = select_text_perf_hint();
+        let (lm_perf, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
         // Stage 1: EncodingText with 4-entry LRU cache (lyrics0/1 then prompt0/1 on miss).
         let ((prompt_proj, lyrics_proj), text_ms) =
-            self.ensure_text_cond(&cfg, &prepared, cancel, on_progress)?;
+            self.ensure_text_cond(&cfg, &prepared, text_perf, cancel, on_progress)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         // Stage 2 + 3: Fail fast if dspark is declared without Markov blob.
@@ -304,7 +306,7 @@ impl AceMusicPipeline {
                 choose_flow_group(&cfg, p_len, l_len, None, resolved_reference.as_deref());
             let flow_shard_refs = flow_shards.as_refs();
             if let Some((lm_flash, flow_flash)) = self.ensure_dual_resident_unlocked(
-                &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, cancel,
+                &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, lm_perf, flow_perf, cancel,
             )? {
                 let pad_left = eff_text_budget - (p_len + l_len);
                 let max_overlap = flow::window_overlap(flow_frames);
@@ -430,6 +432,8 @@ impl AceMusicPipeline {
                             (rendered - ov + flow_frames).min(prepared.target_frames)
                         };
                         if !lm_done {
+                            let (step_lm_perf, _) = select_stage_perf_hints(req.is_background, self.current_thermal());
+                            lm_flash.set_perf_hint(step_lm_perf);
                             let t_w = wall_ms();
                             let prog_cell = RefCell::new(&mut *on_progress);
                             let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
@@ -517,6 +521,8 @@ impl AceMusicPipeline {
                         let start = rendered - overlap;
                         let end = (start + flow_frames).min(lm_tokens.len());
                         let redo = overlap.min(16);
+                        let (_, step_flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
+                        flow_flash.set_perf_hint(step_flow_perf);
                         let t_f = wall_ms();
                         let prog_cell = RefCell::new(&mut *on_progress);
                         let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
@@ -633,9 +639,10 @@ impl AceMusicPipeline {
 
         // Monolithic path: Stage 2 (ComposingLm) then Stage 3 (RenderingFlow || DecodingAudio).
         let t_lm = wall_ms();
+        let (lm_perf, _) = select_stage_perf_hints(req.is_background, self.current_thermal());
         let music_tokens = if use_dspark {
             let markov = markov_opt.expect("markov checked when dspark is enabled");
-            self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
+            self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                 let (mut backend, mut session) = self.start_dspark_session_cached(
                     m, &cfg, markov, &prepared.lm_prefix_ids,
@@ -646,7 +653,7 @@ impl AceMusicPipeline {
             })?.tokens
         } else {
             self.clear_lm_prefix_cache();
-            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), cancel, |m| {
+            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                 music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
             })?
@@ -683,8 +690,9 @@ impl AceMusicPipeline {
             );
             let initial_skip_sent = Cell::new(false);
 
+            let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
             let t_flow_only = wall_ms();
-            let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, cancel, |m| {
+            let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, cancel, |m| {
                 let prog_cell = RefCell::new(&mut *on_progress);
                 let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
                 let mut flow_prog = |cur, tot| {

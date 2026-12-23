@@ -18,9 +18,12 @@ pub use text_cache::resolve_effective_reference;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
 };
-use voice_contract::{CancelToken, TtsError};
+use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_runtime::{AccelBackend, LoadedModel};
 use crate::{
     assets::AceAssets,
@@ -31,6 +34,7 @@ use crate::{
     frontend::{prepare_song, SongPrompt},
     invalid,
     music::SampleParams,
+    select_stage_perf_hints, select_text_perf_hint,
     vk_decoder::VkAceDecoder,
 };
 use gpu_gate::GpuDecodeGate;
@@ -53,6 +57,7 @@ pub struct MusicRequest {
     pub quality_profile: Option<flow::QualityProfile>,
     pub dit_steps: Option<usize>, pub dit_cache: Option<u32>, pub loop_depth: Option<usize>,
     pub initial_reference_latents: Option<Vec<f32>>,
+    pub is_background: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -84,6 +89,7 @@ pub struct AceMusicPipeline {
     resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
     gpu_gate: Arc<GpuDecodeGate>,
+    thermal: Arc<AtomicU8>,
 }
 
 impl AceMusicPipeline {
@@ -95,11 +101,11 @@ impl AceMusicPipeline {
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder, backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     #[cfg(test)]
@@ -110,7 +116,17 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder, backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+    }
+
+    /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.
+    pub fn with_thermal(mut self, thermal: Arc<AtomicU8>) -> Self {
+        self.thermal = thermal;
+        self
+    }
+
+    pub(crate) fn current_thermal(&self) -> ThermalLevel {
+        ThermalLevel::from(self.thermal.load(Ordering::Acquire))
     }
 
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
@@ -173,7 +189,9 @@ impl AceMusicPipeline {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
-        self.ensure_text_cond(&cfg, &prepared, cancel, &mut |_| {})?;
+        let text_perf = select_text_perf_hint();
+        let (lm_perf, flow_perf) = select_stage_perf_hints(true, self.current_thermal());
+        self.ensure_text_cond(&cfg, &prepared, text_perf, cancel, &mut |_| {})?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         let use_dspark = cfg.dspark.is_some()
@@ -187,7 +205,7 @@ impl AceMusicPipeline {
             choose_flow_group(&cfg, prepared.prompt_ids.len(), prepared.lyrics_ids.len(), None, None);
         let flow_shard_refs = flow_shards.as_refs();
 
-        self.ensure_resident_slot(&cfg, NpuGroupSlot::Lm, lm_ids, true, cancel)?;
+        self.ensure_resident_slot(&cfg, NpuGroupSlot::Lm, lm_ids, lm_perf, true, cancel)?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let dual_enabled = self
             .resident
@@ -195,7 +213,7 @@ impl AceMusicPipeline {
             .map_err(|_| invalid("resident NPU lock poisoned"))?
             .dual_residency_enabled;
         if dual_enabled {
-            match self.ensure_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, false, cancel) {
+            match self.ensure_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, false, cancel) {
                 Ok(_) => {}
                 Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                 Err(err) => {

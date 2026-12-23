@@ -47,9 +47,11 @@ bool isMusicEventForCurrentSession({
 
 /// Progress fraction of the current segment at which automatic background
 /// prebuffering begins under the given device [thermalLevel].
+///
+/// `'moderate'` keeps the default `0.30` threshold so soft-landing NPU power
+/// scaling never stalls segment continuity.
 double prebufferTriggerRatioForThermal(String thermalLevel) =>
     switch (thermalLevel) {
-      'moderate' => 0.50,
       'severe' => 0.70,
       'critical' => 1.0,
       _ => 0.30,
@@ -64,16 +66,16 @@ bool allowsAutoPrebufferForThermal(String thermalLevel) =>
 /// launch background prebuffering immediately to overlap next-segment NPU work
 /// with current-segment GPU decoding.
 ///
-/// Only permitted under `'normal'` thermal level while `generating` or
-/// `playing`; under `'moderate'`, `'severe'`, or `'critical'`, returns `false`
-/// so playback falls back to the 50% / 70% / disabled thermal backoff policy.
+/// Permitted under `'normal'` and `'moderate'` thermal levels while
+/// `generating` or `playing`; only `'severe'` and `'critical'` fall back to
+/// backoff / pause so moderate thermal soft-landing never recreates gaps.
 bool shouldTriggerEarlyPrebuffer({
   required bool npuReleased,
   required String thermalLevel,
   required MusicPlaybackState state,
 }) =>
     npuReleased &&
-    thermalLevel == 'normal' &&
+    (thermalLevel == 'normal' || thermalLevel == 'moderate') &&
     (state == MusicPlaybackState.generating ||
         state == MusicPlaybackState.playing);
 

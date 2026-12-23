@@ -587,6 +587,8 @@ pub struct MusicRequestParams {
     pub rolling_session_id: Option<String>,
     #[serde(default)]
     pub warmup_only: bool,
+    #[serde(default)]
+    pub is_background: bool,
 }
 
 impl MusicRequestParams {
@@ -671,6 +673,7 @@ impl MusicRequestParams {
             continue_rolling: false,
             rolling_session_id: None,
             warmup_only: false,
+            is_background: false,
         }
     }
 }
@@ -800,6 +803,7 @@ fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::Music
         dit_cache: params.dit_cache,
         loop_depth: params.loop_depth,
         initial_reference_latents: None,
+        is_background: params.is_background,
     })
 }
 

@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class WarmupTicket(
     val key: String,
     val presetId: String,
-    val modelGeneration: Long,
+    @Volatile var modelGeneration: Long,
     private val cancelFn: () -> Unit,
     val done: CountDownLatch = CountDownLatch(1),
     val cancelled: AtomicBoolean = AtomicBoolean(false),
@@ -90,8 +90,9 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
             val cur = active
             if (cur != null &&
                 cur.key == requestJson &&
-                cur.modelGeneration == modelGeneration &&
-                !cur.cancelled.get()
+                !cur.cancelled.get() &&
+                (cur.modelGeneration == modelGeneration ||
+                    (cur.modelGeneration == 0L && modelGeneration > 0L))
             ) {
                 return null
             }
@@ -117,6 +118,16 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
 
     fun isCurrent(ticket: WarmupTicket): Boolean = synchronized(lock) {
         active === ticket && !ticket.cancelled.get()
+    }
+
+    /** Updates an active cold-start ticket's generation once `ensureInitialized` completes. */
+    fun resolveModelGeneration(ticket: WarmupTicket, modelGeneration: Long) {
+        if (modelGeneration <= 0L) return
+        synchronized(lock) {
+            if (active === ticket && ticket.modelGeneration <= 0L) {
+                ticket.modelGeneration = modelGeneration
+            }
+        }
     }
 
     fun finish(
@@ -201,6 +212,12 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         return true
     }
 
+    enum class WarmupJoinResult {
+        READY,
+        ABORTED,
+        TIMED_OUT,
+    }
+
     /**
      * Coordinates `startSegment` with all in-flight warmups before acquiring `PlaybackAdmission`:
      * - Same `presetId` active warmup: awaits completion WITHOUT cancelling (preserving completed
@@ -209,41 +226,72 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
      * - Superseded/unwinding warmups: always awaited until their `done` latch completes so any
      *   NPU permit is released before `startSegment` proceeds. Unstarted cancelled tickets already
      *   counted down `done` immediately in [WarmupTicket.cancel].
+     * - Enforces a monotonic [timeoutMs] deadline across all awaited tickets; on timeout, cancels
+     *   every awaited ticket and returns [WarmupJoinResult.TIMED_OUT] without admitting a new
+     *   producer while the NPU permit may still be held.
      */
-    fun awaitOrCancelForStart(
+    fun awaitOrCancelForStartResult(
         presetId: String,
         shouldAbort: () -> Boolean,
+        timeoutMs: Long = DEFAULT_START_JOIN_TIMEOUT_MS,
         pollMs: Long = 10L,
-    ): Boolean {
+    ): WarmupJoinResult {
         val (ticketsToAwait, activeToCancel) = synchronized(lock) {
             if (inFlight.isEmpty()) return@synchronized emptyList<WarmupTicket>() to null
             val curActive = active
             val toCancel = if (curActive != null && curActive.presetId != presetId) curActive else null
             inFlight.toList() to toCancel
         }
-        if (ticketsToAwait.isEmpty()) return !shouldAbort()
+        if (ticketsToAwait.isEmpty()) {
+            return if (shouldAbort()) WarmupJoinResult.ABORTED else WarmupJoinResult.READY
+        }
         activeToCancel?.cancel()
 
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        val pollNs = TimeUnit.MILLISECONDS.toNanos(pollMs.coerceAtLeast(1L))
         for (ticket in ticketsToAwait) {
             while (ticket.done.count > 0L) {
                 if (shouldAbort()) {
                     for (t in ticketsToAwait) {
                         t.cancel()
                     }
-                    return false
+                    return WarmupJoinResult.ABORTED
+                }
+                val leftNs = deadlineNs - System.nanoTime()
+                if (leftNs <= 0L) {
+                    for (t in ticketsToAwait) {
+                        t.cancel()
+                    }
+                    return WarmupJoinResult.TIMED_OUT
                 }
                 val finished = try {
-                    ticket.done.await(pollMs, TimeUnit.MILLISECONDS)
+                    ticket.done.await(minOf(pollNs, leftNs), TimeUnit.NANOSECONDS)
                 } catch (_: InterruptedException) {
                     for (t in ticketsToAwait) {
                         t.cancel()
                     }
                     Thread.currentThread().interrupt()
-                    return false
+                    return WarmupJoinResult.ABORTED
                 }
                 if (finished) break
             }
         }
-        return !shouldAbort()
+        return if (shouldAbort()) WarmupJoinResult.ABORTED else WarmupJoinResult.READY
+    }
+
+    fun awaitOrCancelForStart(
+        presetId: String,
+        shouldAbort: () -> Boolean,
+        pollMs: Long = 10L,
+        timeoutMs: Long = DEFAULT_START_JOIN_TIMEOUT_MS,
+    ): Boolean = awaitOrCancelForStartResult(
+        presetId = presetId,
+        shouldAbort = shouldAbort,
+        timeoutMs = timeoutMs,
+        pollMs = pollMs,
+    ) == WarmupJoinResult.READY
+
+    companion object {
+        const val DEFAULT_START_JOIN_TIMEOUT_MS = 20_000L
     }
 }

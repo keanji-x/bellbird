@@ -766,7 +766,7 @@ class StreamingPrebufferHandoffTest {
         prodGen.incrementAndGet()
         val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
         val handle = newPrebufferHandle("seg_bg", playGen, pbGen)
-        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
+        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_SEVERE)
 
         val writerStarted = CountDownLatch(1)
         val transitionDone = CountDownLatch(1)
@@ -1459,7 +1459,7 @@ class StreamingPrebufferHandoffTest {
         val seg1 = newForegroundHandle("seg_1", playGen, prodGen.incrementAndGet())
         val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
         val seg2 = newPrebufferHandle("seg_2", playGen, pbGen)
-        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
+        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_SEVERE)
 
         val workerEnteredWait = CountDownLatch(1)
         val workerDone = CountDownLatch(1)

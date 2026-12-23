@@ -1,11 +1,16 @@
 package io.bellbird.tts
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.AssetManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.diagnostics.CrashKind
 import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.EngineFacts
@@ -286,6 +291,10 @@ object EngineBridge {
 
     @Volatile
     private var thermalRegistered = false
+
+    private val thermalPublisher = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+        runCatching { nativeNotifyThermalStatus(level) }.isSuccess
+    }
 
     internal fun activeLocalFileStamp(): String = activeSnapshot?.localFileStamp.orEmpty()
 
@@ -1597,18 +1606,74 @@ object EngineBridge {
         return cachedVoices.refresh()
     }
 
+    fun readBatteryTemperatureTenthsC(context: Context): Int = runCatching {
+        val intent = context.applicationContext.registerReceiver(
+            null,
+            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+        )
+        intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+    }.getOrDefault(-1)
+
+    /**
+     * Updates the combined native NPU thermal level as `max(osLevel, batteryLevel)` under a
+     * single serialized publisher lock. Safe to call before native init completes.
+     */
+    fun updateThermalInputs(
+        osStatus: Int,
+        batteryTenthsC: Int,
+        isLiveOs: Boolean = true,
+        isLiveBattery: Boolean = true,
+    ) {
+        thermalPublisher.updateInputs(
+            osLevel = mapThermalLevel(osStatus),
+            batteryTenthsC = batteryTenthsC,
+            isLiveOs = isLiveOs,
+            isLiveBattery = isLiveBattery,
+        )
+    }
+
+    /** Updates only the OS thermal status input without overwriting live battery temperature. */
+    fun updateOsThermalStatus(osStatus: Int) {
+        thermalPublisher.updateOsLevel(mapThermalLevel(osStatus))
+    }
+
+    /** Updates only the live battery temperature input without overwriting OS thermal status. */
+    fun updateBatteryTemperatureTenthsC(batteryTenthsC: Int) {
+        thermalPublisher.updateBatteryTemperature(batteryTenthsC)
+    }
+
     private fun registerThermalObserver(context: Context) {
-        if (thermalRegistered || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        try {
-            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            nativeNotifyThermalStatus(mapThermalLevel(pm.currentThermalStatus))
-            pm.addThermalStatusListener { status ->
-                nativeNotifyThermalStatus(mapThermalLevel(status))
+        if (thermalRegistered) return
+        val initialBatteryTenths = readBatteryTemperatureTenthsC(context)
+        var initialOsLevel: Int? = null
+        var osPm: PowerManager? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    osPm = pm
+                    initialOsLevel = mapThermalLevel(pm.currentThermalStatus)
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "OS thermal query skipped: ${e.message}")
             }
-            thermalRegistered = true
-        } catch (e: Exception) {
-            Log.w(TAG, "Thermal listener registration skipped: ${e.message}")
         }
+        // Always initialize battery thermal publication regardless of API level (minSdk 28)
+        // or OS PowerManager availability.
+        thermalPublisher.initialize(
+            initialOsLevel = initialOsLevel,
+            initialBatteryTenthsC = initialBatteryTenths,
+        )
+        if (osPm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                osPm.addThermalStatusListener { status ->
+                    updateOsThermalStatus(status)
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Thermal listener registration skipped: ${e.message}")
+            }
+        }
+        thermalRegistered = true
     }
 
     private fun mapThermalLevel(androidStatus: Int): Int = when {

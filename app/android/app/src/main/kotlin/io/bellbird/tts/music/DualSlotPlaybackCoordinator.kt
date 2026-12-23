@@ -634,9 +634,24 @@ internal class DualSlotPlaybackCoordinator(
     fun handleThermalStatusChangedLocked(
         status: Int,
         onPerfDegraded: () -> Unit = {},
+    ): ThermalChangeDecision = handleThermalStateChangedLocked(
+        osStatus = status,
+        batteryTenthsC = -1,
+        onPerfDegraded = onPerfDegraded,
+    )
+
+    /**
+     * Caller must hold [stateLock]. Updates prebuffer thermal gate from `(osStatus, batteryTenthsC)`
+     * so battery-driven soft-landing below `46.5 °C` keeps prebuffering flowing smoothly while
+     * battery `>= 46.5 °C` or OS `CRITICAL` cancels unpromoted prebuffers for safety.
+     */
+    fun handleThermalStateChangedLocked(
+        osStatus: Int,
+        batteryTenthsC: Int,
+        onPerfDegraded: () -> Unit = {},
     ): ThermalChangeDecision {
         if (destroyed.get()) return ThermalChangeDecision(ignored = true)
-        val advice = thermalGate.updateStatus(status)
+        val advice = thermalGate.updateState(osStatus, batteryTenthsC)
         if (advice.perfDegraded) {
             onPerfDegraded()
         }

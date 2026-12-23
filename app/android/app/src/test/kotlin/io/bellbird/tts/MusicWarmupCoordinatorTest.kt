@@ -743,4 +743,117 @@ class MusicWarmupCoordinatorTest {
         assertTrue(interruptedFlag.get())
         tracker.leave()
     }
+
+    @Test
+    fun coldStartGenZeroWarmupIsReusedWhenGenOneArrivesWithSameRequest() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val cancelCalls = AtomicInteger(0)
+        val req = """{"caption":"lofi","duration_secs":28.16,"warmup_only":true}"""
+
+        // Warmup #1 starts before EngineBridge finishes initializing (modelGeneration = 0L).
+        val t1 = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 0L,
+            canStart = { true },
+            cancelFn = { cancelCalls.incrementAndGet() },
+        )
+        assertNotNull(t1)
+
+        // EngineBridge finishes init (gen = 1L) and Flutter re-triggers warmup with same request.
+        // Must reuse in-flight warmup #1 instead of cancelling and reopening 15 NPU graphs.
+        val dup = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = { cancelCalls.incrementAndGet() },
+        )
+        assertNull("cold-start gen 0 -> 1 must not cancel identical in-flight warmup", dup)
+        assertEquals(0, cancelCalls.get())
+        assertFalse(t1!!.cancelled.get())
+
+        // Once ensureInitialized resolves gen 1L, record it on the active ticket.
+        coord.resolveModelGeneration(t1, 1L)
+        assertEquals(1L, t1.modelGeneration)
+
+        // A genuine hot-reload (gen 2L) MUST still supersede the gen-1 ticket.
+        val t2 = coord.tryBegin(
+            requestJson = req,
+            presetId = "lofi_piano",
+            modelGeneration = 2L,
+            canStart = { true },
+            cancelFn = { cancelCalls.incrementAndGet() },
+        )
+        assertNotNull(t2)
+        assertEquals(1, cancelCalls.get())
+        assertTrue(t1.cancelled.get())
+        coord.finish(t1, succeeded = false, currentModelGeneration = 1L)
+        coord.finish(t2!!, succeeded = true, currentModelGeneration = 2L)
+        assertEquals(2L, coord.currentWarmedModelGen())
+    }
+
+    @Test
+    fun hungWarmupTimesOutWithoutAdmittingProducerAcrossSecondPlayTapUntilReleased() {
+        val lock = Any()
+        val coord = MusicWarmupCoordinator(lock)
+        val cancelCalls = AtomicInteger(0)
+        val ticket = coord.tryBegin(
+            requestJson = """{"caption":"lofi","warmup_only":true}""",
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = { cancelCalls.incrementAndGet() },
+        )!!
+        assertTrue(ticket.markStartedIfNotCancelled())
+
+        // First Play tap times out on hung warmup, cancels ticket, and refuses to admit producer.
+        val r1 = coord.awaitOrCancelForStartResult(
+            presetId = "lofi_piano",
+            shouldAbort = { false },
+            timeoutMs = 40L,
+            pollMs = 5L,
+        )
+        assertEquals(MusicWarmupCoordinator.WarmupJoinResult.TIMED_OUT, r1)
+        assertTrue(ticket.cancelled.get())
+        assertEquals(1, cancelCalls.get())
+        assertEquals("hung warmup must stay inFlight until permit release", 1L, ticket.done.count)
+
+        // Second Play tap while warmup is STILL hung must ALSO time out (never admit producer).
+        val r2 = coord.awaitOrCancelForStartResult(
+            presetId = "lofi_piano",
+            shouldAbort = { false },
+            timeoutMs = 40L,
+            pollMs = 5L,
+        )
+        assertEquals(MusicWarmupCoordinator.WarmupJoinResult.TIMED_OUT, r2)
+        assertEquals("already-cancelled ticket must not double-cancel", 1, cancelCalls.get())
+
+        // Stop during warmup wait aborts promptly with ABORTED.
+        val stopped = AtomicBoolean(false)
+        val stopWaiter = Thread {
+            Thread.sleep(20L)
+            stopped.set(true)
+        }
+        stopWaiter.start()
+        val rStop = coord.awaitOrCancelForStartResult(
+            presetId = "lofi_piano",
+            shouldAbort = { stopped.get() },
+            timeoutMs = 5_000L,
+            pollMs = 5L,
+        )
+        stopWaiter.join(1_000L)
+        assertEquals(MusicWarmupCoordinator.WarmupJoinResult.ABORTED, rStop)
+
+        // Once hung warmup finally finishes unwinding and releases permit, Play succeeds immediately.
+        coord.finish(ticket, succeeded = false, currentModelGeneration = 1L)
+        val r3 = coord.awaitOrCancelForStartResult(
+            presetId = "lofi_piano",
+            shouldAbort = { false },
+            timeoutMs = 40L,
+            pollMs = 5L,
+        )
+        assertEquals(MusicWarmupCoordinator.WarmupJoinResult.READY, r3)
+    }
 }
