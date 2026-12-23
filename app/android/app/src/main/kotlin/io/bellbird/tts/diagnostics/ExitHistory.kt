@@ -192,13 +192,30 @@ internal object NativeCrashTraceCache {
         Thread(r, "BellbirdTraceOpen").apply { isDaemon = true }
     }
     private val inFlight = AtomicBoolean(false)
-    private val cachedSummary = AtomicReference<NativeCrashSummary?>(null)
+    private val cachedSummary = AtomicReference<Pair<Long, NativeCrashSummary>?>(null)
     private val tracePresence = ConcurrentHashMap<Long, Boolean>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile
     private var lastCacheKey: Long = 0L
 
     private fun candidateKey(c: RawExitCandidate): Long = c.timestampMs * 31L + c.pid.toLong()
+
+    /**
+     * Compute the deterministic attribution cache key covering `expectedBootId` and each native
+     * candidate's identity + attribution match. Used both when scheduling and when reading.
+     */
+    fun computeCacheKey(
+        candidates: List<RawExitCandidate>,
+        expectedBootId: Long = 0L,
+    ): Long {
+        val ordered = selectNativeTraceCandidates(candidates)
+        var key = 17L * 31L + expectedBootId
+        for (c in ordered) {
+            key = key * 31L + candidateKey(c)
+            key = key * 31L + c.entry.match.ordinal.toLong()
+        }
+        return key
+    }
 
     private fun openTraceBounded(
         openFn: () -> InputStream?,
@@ -230,7 +247,8 @@ internal object NativeCrashTraceCache {
 
     fun observedTraceAvailability(c: RawExitCandidate): Boolean? = tracePresence[candidateKey(c)]
 
-    fun current(): NativeCrashSummary? = cachedSummary.get()
+    fun current(expectedKey: Long): NativeCrashSummary? =
+        cachedSummary.get()?.takeIf { it.first == expectedKey }?.second
 
     fun scheduleParseIfNeeded(
         candidates: List<RawExitCandidate>,
@@ -239,20 +257,16 @@ internal object NativeCrashTraceCache {
         maxTracesWithStream: Int = 2,
     ) {
         val ordered = selectNativeTraceCandidates(candidates)
-        if (ordered.isEmpty()) {
-            if (cachedSummary.get() == null) {
-                cachedSummary.set(NativeCrashSummary(NativeTraceState.NO_TRACE))
-            }
-            return
-        }
         // Include expectedBootId + per-candidate match so stale cached traces from an older boot
         // can never be misattributed to a newer crash.
-        var key = 17L * 31L + expectedBootId
-        for (c in ordered) {
-            key = key * 31L + candidateKey(c)
-            key = key * 31L + c.entry.match.ordinal.toLong()
+        val key = computeCacheKey(candidates, expectedBootId)
+        if (ordered.isEmpty()) {
+            lastCacheKey = key
+            cachedSummary.set(key to NativeCrashSummary(NativeTraceState.NO_TRACE))
+            return
         }
-        if (key == lastCacheKey && cachedSummary.get() != null) return
+        val existing = cachedSummary.get()
+        if (key == lastCacheKey && existing != null && existing.first == key) return
         if (!inFlight.compareAndSet(false, true)) return
         lastCacheKey = key
         val deadlineNanos = System.nanoTime() + totalBudgetMs * 1_000_000L
@@ -309,7 +323,7 @@ internal object NativeCrashTraceCache {
                         break
                     }
                 }
-                cachedSummary.set(best ?: NativeCrashSummary(NativeTraceState.NO_TRACE))
+                cachedSummary.set(key to (best ?: NativeCrashSummary(NativeTraceState.NO_TRACE)))
                 notifyListeners()
             } finally {
                 inFlight.set(false)

@@ -152,7 +152,9 @@ else
     exit 1
 fi
 if [[ -x "${DWARFDUMP}" ]]; then
-    if "${DWARFDUMP}" --debug-line "${DEBUG_SO}" | grep -qE "(/mnt/data2/|/home/|${HOME})"; then
+    # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
+    DWARF_LINE_OUT=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}" | sed '1{/:[[:space:]]file format /d}')
+    if printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "(/mnt/data2/|/home/|${HOME})" >/dev/null; then
         echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
         exit 1
     fi

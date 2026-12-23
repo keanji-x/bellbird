@@ -95,6 +95,10 @@ internal fun isNamedNativeLib(lib: NativeLib): Boolean = when (lib) {
     else -> true
 }
 
+private val QNN_HTP_VERSIONED_RE = Regex("^libqnnhtpv[0-9]+(stub|skel)?\\.so$")
+private val MTK_USDK_VERSIONED_RE = Regex("^libneuronusdk_adapter\\.[0-9]+\\.mtk\\.so$")
+private val VULKAN_VENDOR_RE = Regex("^vulkan\\.(adreno|mali|arm|powervr|pastel|ranchu|mediatek|qcom)\\.so$")
+
 internal fun classifyNativeLib(rawFileName: String?): NativeLib {
     if (rawFileName.isNullOrBlank()) return NativeLib.UNKNOWN
     if (rawFileName.startsWith("[") || rawFileName.contains("memfd:") || rawFileName.contains("jit-cache")) {
@@ -113,19 +117,28 @@ internal fun classifyNativeLib(rawFileName: String?): NativeLib {
             base == "liblitertdispatch_mediatek.so" -> NativeLib.LITERT_MTK_DISPATCH
             base == "liblitertcompilerplugin_qualcomm.so" -> NativeLib.LITERT_QCOM_COMPILER
             base == "liblitertdispatch_qualcomm.so" -> NativeLib.LITERT_QCOM_DISPATCH
-            base.startsWith("libqnnhtp") -> NativeLib.QNN_HTP
+            base == "libqnnhtp.so" ||
+                base == "libqnnhtpprepare.so" ||
+                base == "libqnnhtpprofilingreader.so" ||
+                QNN_HTP_VERSIONED_RE.matches(base) -> NativeLib.QNN_HTP
             base == "libqnnsystem.so" -> NativeLib.QNN_SYSTEM
-            base.startsWith("libneuron_adapter") ||
-                base.startsWith("libneuronusdk_adapter") ||
-                base.startsWith("libneuron_runtime") ||
-                base.startsWith("libneuron_sys_util") -> NativeLib.MTK_NEURON
-            base == "libapu.so" || base.startsWith("libapu_") || base.startsWith("libapusys") -> NativeLib.MTK_APUSYS
+            base == "libneuron_adapter.so" ||
+                base == "libneuron_adapter_mgvi.so" ||
+                base == "libneuronusdk_adapter.so" ||
+                base == "libneuronusdk_adapter.mtk.so" ||
+                MTK_USDK_VERSIONED_RE.matches(base) ||
+                base == "libneuron_runtime.so" ||
+                base == "libneuron_sys_util.so" -> NativeLib.MTK_NEURON
+            base == "libapu.so" ||
+                base == "libapusys.so" ||
+                base == "libapusys_midware.so" ||
+                base == "libapu_mdw.so" -> NativeLib.MTK_APUSYS
             base == "libcdsprpc.so" || base == "libadsprpc.so" || base == "libsdsprpc.so" -> NativeLib.QCOM_CDSP
             base == "libedgetpu.so" ||
                 base == "libedgetpu_client.google.so" ||
                 base == "libdarwinn_runtime.so" ||
                 base == "libgoogle_tensor_tpu.so" -> NativeLib.TENSOR_EDGETPU
-            base == "libvulkan.so" || base.startsWith("vulkan.") -> NativeLib.VULKAN_ICD
+            base == "libvulkan.so" || VULKAN_VENDOR_RE.matches(base) -> NativeLib.VULKAN_ICD
             base == "libc.so" -> NativeLib.LIBC
             base == "libc++_shared.so" || base == "libc++.so" -> NativeLib.LIBCXX
             base == "libart.so" ||

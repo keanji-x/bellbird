@@ -11,7 +11,9 @@ use voice_runtime::accel::{
     ExecutionProfile, PluginAccelBackend, PluginCompiledSubgraph,
 };
 use voice_runtime::diagnostics;
-use voice_runtime::observation::{enter, Catalog, Op, Phase};
+use voice_runtime::observation::{
+    enter, enter_subgraph, reset_subgraph_delegation, Catalog, Op, Phase, Subgraph,
+};
 
 use super::super::{
     LmBackboneAccel, PatchDiffusionSolver, PatchEncoder, VoxCpmHtpBundle, VOXCPM2_OBSERVATION_OPS,
@@ -199,6 +201,8 @@ pub fn resolve_voxcpm_accel_bundle(
         let health = Arc::new(AccelBackendHealth::new());
         let backend = PluginAccelBackend::new(lib, dir.to_path_buf(), target, health);
         let _phase = enter(Phase::OpenDit);
+        reset_subgraph_delegation();
+        let _sg = enter_subgraph(Subgraph::from_id(&locdit_b1_id));
         let result =
             backend.open_plugin_subgraph(&locdit_b1_id, &backend_cache_dir, model_fp, init_perf);
         catalog.opened(
@@ -249,6 +253,8 @@ pub fn resolve_voxcpm_accel_bundle(
     let open = |subgraph_id: &str| {
         let op = Op::find_in(subgraph_id, VOXCPM2_OBSERVATION_OPS);
         let _phase = op.map(|op| enter(op.phase()));
+        reset_subgraph_delegation();
+        let _sg = enter_subgraph(Subgraph::from_id(subgraph_id));
         let result =
             backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
         if let Some(op) = op {

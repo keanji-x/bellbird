@@ -376,8 +376,10 @@ struct LiteRtHandle {
         // overwrites the real failure recorded in last_failure_event (e.g. COMPILE / CREATE_MODEL).
         if (!open_succeeded || env != nullptr || model != nullptr || compiled != nullptr ||
             !in_buffers.empty() || !out_buffers.empty()) {
+            // Pass accel_status=0 and vendor_status=0 so DESTROY never overwrites the real
+            // failure status stored by breadcrumb.rs.
             emit_diag(VOICE_ACCEL_DIAG_STEP_DESTROY, 0u,
-                      last_accel_status, last_vendor_status,
+                      0, 0,
                       VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT, 0u, 0u,
                       VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
         }
@@ -665,8 +667,14 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
     const VoiceAccelOpenConfig* config,
     void**                      out_handle
 ) {
+    uint8_t cur_step = VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY;
+    auto step = [&](uint8_t s) noexcept {
+        cur_step = s;
+        emit_step(s);
+    };
     try {
         if (out_handle == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: out_handle is NULL");
             return VOICE_ACCEL_ERR_INVALID;
         }
@@ -676,24 +684,29 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             cache_dir == nullptr || cache_dir[0] == '\0' ||
             model_fp == nullptr || subgraph_id == nullptr || subgraph_id[0] == '\0' ||
             config == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: NULL or empty required argument");
             return VOICE_ACCEL_ERR_INVALID;
         }
         if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: config.abi_version mismatch (expected 3)");
             return VOICE_ACCEL_ERR_INVALID;
         }
         if (config->flags != 0u || config->reserved != 0u) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: config.flags and config.reserved must be 0");
             return VOICE_ACCEL_ERR_INVALID;
         }
         if (!is_nul_terminated_nonempty(config->target_tag, sizeof(config->target_tag))) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: config.target_tag must be non-empty NUL-terminated ASCII");
             return VOICE_ACCEL_ERR_INVALID;
         }
 
         const std::string sg(subgraph_id);
         if (!voice_litert::is_safe_subgraph_id(sg)) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("open_v3: unsafe subgraph_id");
             return VOICE_ACCEL_ERR_INVALID;
         }
@@ -701,12 +714,14 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         const auto kind = voice_litert::classify_litert_target_tag(config->target_tag);
         if (kind == voice_litert::TargetKind::AutoSelfProbe ||
             kind == voice_litert::TargetKind::Unsupported) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_UNSUP, 0);
             set_global_error(std::string("open_v3: invalid/unsupported target_tag '") +
                              config->target_tag + "'");
             return VOICE_ACCEL_ERR_UNSUP;
         }
         if (kind == voice_litert::TargetKind::Cpu &&
             !voice_litert::is_litert_cpu_allowed(kIsAndroid, std::getenv("VOICE_LITERT_ALLOW_CPU"))) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_UNSUP, 0);
             set_global_error("open_v3: litert:cpu forbidden (non-Android VOICE_LITERT_ALLOW_CPU=1 required)");
             return VOICE_ACCEL_ERR_UNSUP;
         }
@@ -721,7 +736,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 1. Verify manifest AND mmap `.tflite` read-only via O_NOFOLLOW (no TOCTOU reopen,
         //    no anonymous heap copy). MODEL_MMAP fires strictly before `map_regular_file_nofollow`.
-        emit_step(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY);
+        step(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY);
         std::string err;
         if (!voice_litert::verify_litert_bundle_manifest(
                 cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map,
@@ -732,7 +747,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 2. Create LiteRT environment. Compiler cache dir MUST live outside any Android
         //    closed generation dir (`.../accel/<backend>/gen_<16hex>`) or bundle dir.
-        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_ENV);
+        step(VOICE_ACCEL_DIAG_STEP_CREATE_ENV);
         std::string compiler_cache_dir;
         std::vector<LiteRtEnvOption> env_opts;
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, rdir.c_str()));
@@ -750,7 +765,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
 
         // 3. Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
-        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_MODEL);
+        step(VOICE_ACCEL_DIAG_STEP_CREATE_MODEL);
         st = LiteRtCreateModelFromBuffer(
             h->env, h->model_map.data(), h->model_map.size(), &h->model);
         if (st != kLiteRtStatusOk || h->model == nullptr) {
@@ -759,7 +774,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
 
         // 4. Reflect signature 0 inputs & outputs and build stateless float32 plan.
-        emit_step(VOICE_ACCEL_DIAG_STEP_REFLECT_IO);
+        step(VOICE_ACCEL_DIAG_STEP_REFLECT_IO);
         LiteRtParamIndex num_sigs = 0;
         st = LiteRtGetNumModelSignatures(h->model, &num_sigs);
         if (st != kLiteRtStatusOk || num_sigs == 0) {
@@ -814,7 +829,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 5. Compile model with explicit hardware accelerator (no silent multi-target downgrade),
         //    serialized process-wide per LiteRT 2.5.0 thread-safety contract.
-        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS);
+        step(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS);
         LiteRtOptions raw_opts = nullptr;
         st = LiteRtCreateOptions(&raw_opts);
         if (st != kLiteRtStatusOk || raw_opts == nullptr) {
@@ -837,9 +852,9 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
 
         {
-            emit_step(VOICE_ACCEL_DIAG_STEP_WAIT_COMPILE_LOCK);
+            step(VOICE_ACCEL_DIAG_STEP_WAIT_COMPILE_LOCK);
             std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
-            emit_step(VOICE_ACCEL_DIAG_STEP_COMPILE);
+            step(VOICE_ACCEL_DIAG_STEP_COMPILE);
             st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
             if (st != kLiteRtStatusOk || h->compiled == nullptr) {
                 emit_fail(VOICE_ACCEL_DIAG_STEP_COMPILE, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
@@ -849,10 +864,10 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
             // 6. Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
             if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::Gpu) {
-                emit_step(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION);
+                step(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION);
                 bool non_cpu_full = false;
                 st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
-                emit_step(VOICE_ACCEL_DIAG_STEP_READ_DELEGATION_METRICS);
+                step(VOICE_ACCEL_DIAG_STEP_READ_DELEGATION_METRICS);
                 uint32_t delegated_nodes = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
                 uint32_t total_nodes = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
                 const std::string metrics_str = collect_delegation_metrics(
@@ -883,7 +898,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         opts.reset();
 
         // 7. Allocate managed I/O tensor buffers matching compiled model requirements.
-        emit_step(VOICE_ACCEL_DIAG_STEP_ALLOC_INPUT);
+        step(VOICE_ACCEL_DIAG_STEP_ALLOC_INPUT);
         h->in_buffers.resize(n_in, nullptr);
         for (LiteRtParamIndex i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
@@ -896,7 +911,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     err.empty() ? litert_err("LiteRtGetCompiledModelInputBufferRequirements", st) : err);
             }
         }
-        emit_step(VOICE_ACCEL_DIAG_STEP_ALLOC_OUTPUT);
+        step(VOICE_ACCEL_DIAG_STEP_ALLOC_OUTPUT);
         h->out_buffers.resize(n_out, nullptr);
         for (LiteRtParamIndex i = 0; i < n_out; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
@@ -918,20 +933,22 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
         // Drop clean file-backed page-cache RSS immediately while keeping the mapping alive for
         // `LiteRtModel`'s lifetime; subsequent metadata reads fault pages back transparently.
-        emit_step(VOICE_ACCEL_DIAG_STEP_MADVISE);
+        step(VOICE_ACCEL_DIAG_STEP_MADVISE);
         h->model_map.advise_dontneed();
 
-        emit_step(VOICE_ACCEL_DIAG_STEP_OPEN_DONE);
+        step(VOICE_ACCEL_DIAG_STEP_OPEN_DONE);
         h->open_succeeded = true;
         set_global_error("");
         *out_handle = h.release();
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         if (out_handle != nullptr) *out_handle = nullptr;
+        emit_fail(cur_step, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_exception("open_v3", e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
         if (out_handle != nullptr) *out_handle = nullptr;
+        emit_fail(cur_step, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_cstr("open_v3: unknown exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
@@ -945,6 +962,7 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
 ) {
     try {
         if (handle == nullptr || params == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("run_v3: handle or params is NULL");
             return VOICE_ACCEL_ERR_INVALID;
         }
@@ -1059,9 +1077,11 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         h->last_error.clear();
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
+        emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_exception("run_v3", e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
+        emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_cstr("run_v3: unknown exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }

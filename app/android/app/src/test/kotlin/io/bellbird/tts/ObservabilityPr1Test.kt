@@ -30,6 +30,7 @@ import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.TombstoneParser
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.attributeExitCandidates
+import io.bellbird.tts.diagnostics.classifyNativeLib
 import io.bellbird.tts.diagnostics.decodeFlightRecorder
 import io.bellbird.tts.diagnostics.diagnosticSnapshot
 import io.bellbird.tts.diagnostics.isNamedNativeLib
@@ -320,17 +321,109 @@ class ObservabilityPr1Test {
             val c3 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 3, 1, "p", 3000L, null) {
                 ByteArrayInputStream(validTombstone)
             }
-            NativeCrashTraceCache.scheduleParseIfNeeded(listOf(c1, c2, c3))
+            val candidates = listOf(c1, c2, c3)
+            val expectedKey = NativeCrashTraceCache.computeCacheKey(candidates)
+            NativeCrashTraceCache.scheduleParseIfNeeded(candidates)
             assertTrue("expected completion listener", done.await(3, TimeUnit.SECONDS))
             assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c1))
             assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c2))
             assertEquals(true, NativeCrashTraceCache.observedTraceAvailability(c3))
-            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current()?.state)
-            assertEquals(NativeLib.LITERT_MTK_COMPILER, NativeCrashTraceCache.current()?.frames?.firstOrNull()?.lib)
+            assertNull(NativeCrashTraceCache.current(expectedKey + 1L))
+            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current(expectedKey)?.state)
+            assertEquals(NativeLib.LITERT_MTK_COMPILER, NativeCrashTraceCache.current(expectedKey)?.frames?.firstOrNull()?.lib)
         } finally {
             unsub()
             NativeCrashTraceCache.resetForTest()
         }
+    }
+
+    @Test fun traceCacheClearsStaleEntryOnEmptyCandidatesAndRejectsMismatchedKey() {
+        NativeCrashTraceCache.resetForTest()
+        val done = CountDownLatch(1)
+        val unsub = NativeCrashTraceCache.addListener { done.countDown() }
+        try {
+            val validTombstone = buildSyntheticTombstone(
+                tid = 9L,
+                signal = 11,
+                siCode = 1,
+                hasFaultAddr = true,
+                faultAddr = 0x10L,
+                abortMsg = null,
+                threads = listOf(9L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
+            )
+            val oldCand = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 10, 1, "p", 1000L, null) {
+                ByteArrayInputStream(validTombstone)
+            }
+            val oldKey = NativeCrashTraceCache.computeCacheKey(listOf(oldCand), expectedBootId = 100L)
+            NativeCrashTraceCache.scheduleParseIfNeeded(listOf(oldCand), expectedBootId = 100L)
+            assertTrue("expected completion listener", done.await(3, TimeUnit.SECONDS))
+            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current(oldKey)?.state)
+
+            // Different boot id produces a distinct key and must NOT return the stale trace.
+            val newBootKey = NativeCrashTraceCache.computeCacheKey(listOf(oldCand), expectedBootId = 200L)
+            assertNull(NativeCrashTraceCache.current(newBootKey))
+
+            // Empty candidate list overwrites cache with NO_TRACE bound to the empty key.
+            val emptyKey = NativeCrashTraceCache.computeCacheKey(emptyList(), expectedBootId = 200L)
+            NativeCrashTraceCache.scheduleParseIfNeeded(emptyList(), expectedBootId = 200L)
+            assertNull(NativeCrashTraceCache.current(oldKey))
+            assertEquals(NativeTraceState.NO_TRACE, NativeCrashTraceCache.current(emptyKey)?.state)
+        } finally {
+            unsub()
+            NativeCrashTraceCache.resetForTest()
+        }
+    }
+
+    @Test fun tightenedNativeLibAllowlistsRejectPermissivePrefixes() {
+        val frames = listOf(
+            frameBytes(0x1111L, "/vendor/lib64/libQnnHtp_private.so", "0123456789abcdef"),
+            frameBytes(0x2222L, "/vendor/lib64/libneuron_adapter_custom.so", "0123456789abcdef"),
+            frameBytes(0x3333L, "/vendor/lib64/vulkan.unknown_vendor.so", "0123456789abcdef"),
+            frameBytes(0x4444L, "/vendor/lib64/libQnnHtpV79Stub.so", "0123456789abcdef"),
+            frameBytes(0x5555L, "/vendor/lib64/libneuronusdk_adapter.10.mtk.so", "0123456789abcdef"),
+            frameBytes(0x6666L, "/vendor/lib64/libapusys_midware.so", "0123456789abcdef"),
+            frameBytes(0x7777L, "/vendor/lib64/vulkan.adreno.so", "0123456789abcdef"),
+        )
+        val bytes = buildSyntheticTombstone(
+            tid = 42L,
+            signal = 11,
+            siCode = 1,
+            hasFaultAddr = true,
+            faultAddr = 0x28L,
+            abortMsg = null,
+            threads = listOf(42L to frames),
+        )
+        val parsed = TombstoneParser.parse(ByteArrayInputStream(bytes), ExitMatch.EXACT)
+        assertEquals(7, parsed.frames.size)
+        for (i in 0..2) {
+            assertEquals(NativeLib.VENDOR_OTHER, parsed.frames[i].lib)
+            assertNull("frame $i must redact relPc", parsed.frames[i].relPc)
+            assertNull("frame $i must redact buildId", parsed.frames[i].buildIdPrefix)
+        }
+        assertEquals(NativeLib.QNN_HTP, parsed.frames[3].lib)
+        assertEquals(0x4444L, parsed.frames[3].relPc)
+        assertEquals(NativeLib.MTK_NEURON, parsed.frames[4].lib)
+        assertEquals(0x5555L, parsed.frames[4].relPc)
+        assertEquals(NativeLib.MTK_APUSYS, parsed.frames[5].lib)
+        assertEquals(0x6666L, parsed.frames[5].relPc)
+        assertEquals(NativeLib.VULKAN_ICD, parsed.frames[6].lib)
+        assertEquals(0x7777L, parsed.frames[6].relPc)
+
+        // Direct classifyNativeLib spot-checks for valid vs spoofed names.
+        assertEquals(NativeLib.QNN_HTP, classifyNativeLib("/vendor/lib64/libQnnHtp.so"))
+        assertEquals(NativeLib.QNN_HTP, classifyNativeLib("/vendor/lib64/libQnnHtpPrepare.so"))
+        assertEquals(NativeLib.QNN_HTP, classifyNativeLib("/vendor/lib64/libQnnHtpProfilingReader.so"))
+        assertEquals(NativeLib.QNN_HTP, classifyNativeLib("/vendor/lib64/libQnnHtpV81.so"))
+        assertEquals(NativeLib.QNN_HTP, classifyNativeLib("/vendor/lib64/libQnnHtpV79Skel.so"))
+        assertEquals(NativeLib.VENDOR_OTHER, classifyNativeLib("/vendor/lib64/libQnnHtpExtra.so"))
+        assertEquals(NativeLib.MTK_NEURON, classifyNativeLib("/vendor/lib64/libneuron_adapter_mgvi.so"))
+        assertEquals(NativeLib.MTK_NEURON, classifyNativeLib("/vendor/lib64/libneuronusdk_adapter.mtk.so"))
+        assertEquals(NativeLib.MTK_NEURON, classifyNativeLib("/vendor/lib64/libneuron_sys_util.so"))
+        assertEquals(NativeLib.VENDOR_OTHER, classifyNativeLib("/vendor/lib64/libneuron_runtime_fake.so"))
+        assertEquals(NativeLib.MTK_APUSYS, classifyNativeLib("/vendor/lib64/libapu_mdw.so"))
+        assertEquals(NativeLib.VENDOR_OTHER, classifyNativeLib("/vendor/lib64/libapusys_fake.so"))
+        assertEquals(NativeLib.VULKAN_ICD, classifyNativeLib("/vendor/lib64/vulkan.mali.so"))
+        assertEquals(NativeLib.VULKAN_ICD, classifyNativeLib("/system/lib64/libvulkan.so"))
     }
 
     @Test fun getSubReasonReflectiveUsesCapitalRAndHandlesMissing() {

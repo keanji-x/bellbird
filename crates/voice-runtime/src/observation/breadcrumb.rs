@@ -117,20 +117,24 @@ impl Subgraph {
     }
 
     pub fn from_id(id: &str) -> Self {
-        match id {
-            "base_lm.p0" => Self::VoxP0,
-            "base_lm.p1" => Self::VoxP1,
-            "res_lm" => Self::VoxRes,
-            "locdit.b1" | "locdit.b4" => Self::VoxDit,
-            "locenc.b1" | "locenc.b4" => Self::VoxEnc,
+        let normalized = id
+            .strip_prefix("voxcpm2.")
+            .or_else(|| id.strip_prefix("voxcpm15."))
+            .unwrap_or(id);
+        match normalized {
+            "base_lm.p0" | "base_lm.p0.b4" => Self::VoxP0,
+            "base_lm.p1" | "base_lm.p1.b4" => Self::VoxP1,
+            "res_lm" | "res_lm.b4" => Self::VoxRes,
+            "locdit" | "locdit.b1" | "locdit.b4" => Self::VoxDit,
+            "locenc" | "locenc.b1" | "locenc.b4" => Self::VoxEnc,
             "ming.dit" => Self::MingDit,
             "ming.feedback" => Self::MingFeedback,
             _ => {
-                if let Some(rest) = id.strip_prefix("ming.wave") {
+                if let Some(rest) = normalized.strip_prefix("ming.wave") {
                     rest.parse::<usize>().ok().map_or(Self::None, Self::ming_wave)
-                } else if let Some(rest) = id.strip_prefix("ming.prefill") {
+                } else if let Some(rest) = normalized.strip_prefix("ming.prefill") {
                     rest.parse::<usize>().ok().map_or(Self::None, Self::ming_prefill)
-                } else if let Some(rest) = id.strip_prefix("ming.dec") {
+                } else if let Some(rest) = normalized.strip_prefix("ming.dec") {
                     rest.parse::<usize>().ok().map_or(Self::None, Self::ming_decode)
                 } else {
                     Self::None
@@ -730,7 +734,25 @@ mod tests {
         assert_eq!(Subgraph::from_id("ming.wave3"), Subgraph::MingWave3);
         assert_eq!(Subgraph::from_id("ming.prefill4"), Subgraph::MingPrefill4);
         assert_eq!(Subgraph::from_id("ming.dec5"), Subgraph::MingDecode5);
+        assert_eq!(Subgraph::from_id("locdit"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("locenc"), Subgraph::VoxEnc);
         assert_eq!(Subgraph::from_id("locdit.b1"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("locenc.b1"), Subgraph::VoxEnc);
+        assert_eq!(Subgraph::from_id("locdit.b4"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("locenc.b4"), Subgraph::VoxEnc);
+        assert_eq!(Subgraph::from_id("base_lm.p0"), Subgraph::VoxP0);
+        assert_eq!(Subgraph::from_id("base_lm.p1"), Subgraph::VoxP1);
+        assert_eq!(Subgraph::from_id("res_lm"), Subgraph::VoxRes);
+        assert_eq!(Subgraph::from_id("voxcpm2.base_lm.p0"), Subgraph::VoxP0);
+        assert_eq!(Subgraph::from_id("voxcpm2.base_lm.p1"), Subgraph::VoxP1);
+        assert_eq!(Subgraph::from_id("voxcpm2.res_lm"), Subgraph::VoxRes);
+        assert_eq!(Subgraph::from_id("voxcpm2.base_lm.p0.b4"), Subgraph::VoxP0);
+        assert_eq!(Subgraph::from_id("voxcpm2.base_lm.p1.b4"), Subgraph::VoxP1);
+        assert_eq!(Subgraph::from_id("voxcpm2.res_lm.b4"), Subgraph::VoxRes);
+        assert_eq!(Subgraph::from_id("voxcpm2.locdit.b1"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("voxcpm2.locenc.b1"), Subgraph::VoxEnc);
+        assert_eq!(Subgraph::from_id("voxcpm15.locdit.b1"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("voxcpm15.locenc.b1"), Subgraph::VoxEnc);
         assert_eq!(Subgraph::from_id("unknown"), Subgraph::None);
     }
 }

@@ -97,7 +97,8 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val lastEntry = historyEntries.firstOrNull()
 
     NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
-    val nativeCrash = NativeCrashTraceCache.current()
+    val expectedTraceKey = NativeCrashTraceCache.computeCacheKey(candidates, expectedBootId = prevBootId)
+    val nativeCrash = NativeCrashTraceCache.current(expectedTraceKey)
     val traceState = nativeCrash?.state ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
         NativeTraceState.UNSUPPORTED
     } else {

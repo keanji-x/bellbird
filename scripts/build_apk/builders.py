@@ -226,7 +226,19 @@ def _has_debug_line_section(readelf: Path, elf_path: Path) -> bool:
         text=True,
         check=False,
     )
-    return any(".debug_line" in line.split() for line in proc.stdout.splitlines())
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        if "]" not in line:
+            continue
+        fields = line.split("]", 1)[1].split()
+        # Columns after "[Nr]": Name Type Address Off Size ...
+        if len(fields) >= 5 and fields[0] == ".debug_line":
+            try:
+                return int(fields[4], 16) > 0
+            except ValueError:
+                return False
+    return False
 
 
 def _archive_native_symbols(
