@@ -296,6 +296,20 @@ class MusicRadioController extends ChangeNotifier {
         final gen = ++_opGen;
         _explicitlyStopped = false;
         if (_bufferingPaused) {
+          final isIdleThermalResume =
+              _prebuffer.waitingThermalRecovery &&
+              !_prebuffer.bufferedNext &&
+              !_prebuffer.prebuffering;
+          if (isIdleThermalResume &&
+              allowAutoPrebuffer &&
+              _playingFavoriteId == null) {
+            _continuousRadioActive = true;
+            await _startNewSegment(
+              gen,
+              continueRolling: _tune.rollingContinuation,
+            );
+            return;
+          }
           // R4 P1-1 & P1-2: Unify main-screen resume with Android remote play —
           // clear bufferingPaused natively via musicResume(), exit paused UI,
           // and re-arm the bounded late-prebuffer wait timer (unless critical).
@@ -304,7 +318,9 @@ class MusicRadioController extends ChangeNotifier {
           _continuousRadioActive = true;
           _prebuffer.setAwaitingStartSegmentId(null);
           _enterLatePrebufferWait();
-          _state = (_prebuffer.bufferedNext || _prebuffer.prebuffering)
+          _state = isIdleThermalResume
+              ? MusicPlaybackState.idle
+              : (_prebuffer.bufferedNext || _prebuffer.prebuffering)
               ? MusicPlaybackState.generating
               : MusicPlaybackState.playing;
           _notify();
@@ -713,11 +729,22 @@ class MusicRadioController extends ChangeNotifier {
 
     // R2 P1-2: While paused during late prebuffer wait (or promoted StartGate
     // wait), absorb bufferedNext and npuReleased without auto-starting.
-    // R2 P1-1: Never swallow foreground error or idle termination snapshots.
+    // R2 P1-1 / R3 P1: Never swallow foreground error or non-thermal idle
+    // termination snapshots (always pair-clear _bufferingPaused and wait state).
+    // During critical thermal recovery wait with no active prebuffer/buffer,
+    // native pause / cooldown receipts legitimately arrive as state=idle; keep
+    // _bufferingPaused so cooldown never auto-resumes and primary tap exits pause.
     if (_bufferingPaused) {
+      final isExpectedThermalIdle =
+          event.state == MusicPlaybackState.idle &&
+          event.error == null &&
+          _prebuffer.waitingThermalRecovery &&
+          !_prebuffer.prebuffering &&
+          !_prebuffer.bufferedNext;
       if (event.state == MusicPlaybackState.error ||
-          event.state == MusicPlaybackState.idle) {
+          (event.state == MusicPlaybackState.idle && !isExpectedThermalIdle)) {
         _bufferingPaused = false;
+        _prebuffer.cancelWait();
       } else {
         _thermalLevel = event.thermalLevel;
         if (event.segmentId.isEmpty || event.segmentId == _segmentId) {
