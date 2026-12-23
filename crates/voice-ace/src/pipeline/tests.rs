@@ -2947,3 +2947,156 @@ fn wait_for_waiters(gate: &GpuDecodeGate, expected: usize) {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_change_park_or_evict() {
+    use crate::config::{DsparkMeta, DIT_HIDDEN_DIM};
+    use crate::dspark::{DSPARK_GDN_HEAD_DIM, DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD, MARKOV_MAGIC};
+    use crate::dspark_flash::DSPARK_TAP_TOTAL_DIM;
+
+    #[derive(Default)]
+    struct TraceBeState {
+        music0_calls: Vec<(usize, bool)>, // (pos, has_gdn_in)
+    }
+    struct CacheTraceSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        st: Arc<Mutex<TraceBeState>>,
+    }
+    impl CompiledSubgraph for CacheTraceSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            if self.id == "music0" {
+                let has_gdn = ins.iter().any(|i| i.name.to_str() == Ok("gdn_in"));
+                self.st.lock().unwrap().music0_calls.push((pos, has_gdn));
+            }
+            for o in outs {
+                o.data.fill(0.0);
+                if self.id == "head_raw" {
+                    let rows = o.data.len() / LM_VOCAB;
+                    for r in 0..rows { o.data[r * LM_VOCAB + 3] = 5.0; }
+                } else if self.id == "tail" {
+                    o.data.fill(0.1);
+                }
+            }
+            Ok(())
+        }
+    }
+    struct CacheTraceBe {
+        health: Arc<AccelBackendHealth>,
+        st: Arc<Mutex<TraceBeState>>,
+    }
+    impl AccelBackend for CacheTraceBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(CacheTraceSg { id: id.to_string(), health: self.health.clone(), info, st: self.st.clone() }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("pipe_lm_pf_cache");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x67; 16]);
+    let mut mk = Vec::with_capacity(16 + 4 * LM_VOCAB);
+    mk.extend_from_slice(MARKOV_MAGIC);
+    mk.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+    mk.extend_from_slice(&1u32.to_le_bytes());
+    mk.resize(16 + 4 * LM_VOCAB, 0);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&mk),
+    ));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        dspark: Some(DsparkMeta {
+            block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
+            width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
+        }),
+        short_dit: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
+    let (gr, tr) = (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
+    for (i, id) in ["music0", "music1", "music2", "music3", "music4", "music5"].iter().enumerate() {
+        let tap = if matches!(i, 0 | 1 | 4 | 5) { format!(r#","tap_out":[8,{LM_WIDTH}]"#) } else { String::new() };
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(
+            r#"{{"source_sha256":"{}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},{DSPARK_GDN_HEAD_DIM}],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},{DSPARK_GDN_HEAD_DIM}],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},{DSPARK_GDN_HEAD_DIM}],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},{DSPARK_GDN_HEAD_DIM}],"k_new":[2,8,256],"v_new":[2,8,256]{tap},"gdn_trace":[{tr},{DSPARK_GDN_HEAD_DIM}]}}}}"#,
+            "0".repeat(64)
+        )).unwrap();
+        std::fs::write(tmp.0.join(format!("{id}.v8.ctx.onnx")), b"stub").unwrap();
+    }
+    std::fs::write(tmp.0.join("head_raw.audit.json"), format!(
+        r#"{{"source_sha256":"{}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}},"v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_VOCAB}]}}}}"#,
+        "0".repeat(64)
+    )).unwrap();
+    std::fs::write(tmp.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+    std::fs::write(tmp.0.join("dspark_draft.audit.json"), format!(
+        r#"{{"source_sha256":"{}","inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{LM_WIDTH}]}},"append_inputs":{{"taps_in":[1,{DSPARK_TAP_TOTAL_DIM}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#,
+        "0".repeat(64)
+    )).unwrap();
+    std::fs::write(tmp.0.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+
+    let st = Arc::new(Mutex::new(TraceBeState::default()));
+    let pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), cfg.clone(),
+        Arc::new(CacheTraceBe { health: Arc::new(AccelBackendHealth::new()), st: st.clone() }),
+        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+    );
+    let make_req = |caption: &str, depth: Option<usize>| MusicRequest {
+        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 4.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        dit_steps: None, dit_cache: None, loop_depth: depth, initial_reference_latents: None,
+    };
+    let req_a = make_req("ambient piano channel A", None);
+    let req_b = make_req("electronic bass channel B", None);
+    let req_a_d2 = make_req("ambient piano channel A", Some(2));
+    let pref_a_len = prepare_song(&req_a.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+    let pref_b_len = prepare_song(&req_b.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+
+    // 1. Cold run on Channel A populates prefix prefill cache.
+    let s1 = pipe.generate_song(&req_a, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert!(st.lock().unwrap().music0_calls.iter().any(|&(p, _)| p == 0), "cold run must prefill from pos=0");
+    assert!(pipe.resident.lock().unwrap().lm_prefix_cache.is_some());
+
+    // 2. Second run on Channel A hits prefix prefill cache (0 music0 calls < pref_a_len, override at pref_a_len).
+    st.lock().unwrap().music0_calls.clear();
+    let s2 = pipe.generate_song(&req_a, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert_eq!(s2.music_tokens, s1.music_tokens);
+    {
+        let calls = &st.lock().unwrap().music0_calls;
+        assert!(calls.iter().all(|&(p, _)| p >= pref_a_len), "cache hit skipped prefill: {calls:?}");
+        assert!(calls.iter().any(|&(p, ov)| p == pref_a_len && ov), "cache hit overrides GDN at prefix_len: {calls:?}");
+    }
+
+    // 3. Switching channel invalidates cache and runs cold prefill for Channel B.
+    st.lock().unwrap().music0_calls.clear();
+    let _ = pipe.generate_song(&req_b, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert!(st.lock().unwrap().music0_calls.iter().any(|&(p, _)| p == 0), "channel switch must cold-prefill");
+    assert_eq!(pipe.resident.lock().unwrap().lm_prefix_cache.as_ref().unwrap().1.key.prefix_ids.len(), pref_b_len);
+
+    // 4. park_resident_npu() clears prefix prefill cache automatically.
+    pipe.park_resident_npu().unwrap();
+    assert!(pipe.resident.lock().unwrap().lm_prefix_cache.is_none());
+    st.lock().unwrap().music0_calls.clear();
+    let _ = pipe.generate_song(&req_a, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert!(st.lock().unwrap().music0_calls.iter().any(|&(p, _)| p == 0), "post-park run must cold-prefill");
+
+    // 5. Changing loop_depth (1 -> 2) invalidates cache automatically.
+    st.lock().unwrap().music0_calls.clear();
+    let _ = pipe.generate_song(&req_a_d2, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert!(st.lock().unwrap().music0_calls.iter().any(|&(p, _)| p == 0), "loop_depth change must cold-prefill");
+    assert_eq!(pipe.resident.lock().unwrap().lm_prefix_cache.as_ref().unwrap().1.key.loop_depth, 2);
+
+    // 6. Evicting resident LM clears prefix prefill cache automatically.
+    let lm_arc = pipe.resident.lock().unwrap().lm.as_ref().unwrap().1.clone();
+    pipe.evict_slot_if_same(NpuGroupSlot::Lm, &lm_arc);
+    assert!(pipe.resident.lock().unwrap().lm_prefix_cache.is_none());
+}

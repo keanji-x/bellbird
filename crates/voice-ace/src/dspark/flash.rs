@@ -25,7 +25,55 @@ const GDN_SHARD_ELEMS: usize = DSPARK_GDN_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
 const TRACE_SHARD_ELEMS: usize = DSPARK_TRACE_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
 const LM_SHARDS: [&str; 6] = ["music0", "music1", "music2", "music3", "music4", "music5"];
 
-type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool);
+type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool, Option<Vec<f32>>);
+
+/// Complete lossless cache key for a resident DSpark LM prefix prefill snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixPrefillKey {
+    pub prefix_ids: Vec<u32>,
+    pub loop_depth: usize,
+    pub capacity: usize,
+    pub model_fp: Option<[u8; 16]>,
+    pub assets_fp: [u8; 16],
+    pub dspark_append_seq: Option<usize>,
+}
+
+impl PrefixPrefillKey {
+    pub fn from_run(cfg: &AceConfig, assets: &AceAssets, prefix_ids: &[u32]) -> Self {
+        Self {
+            prefix_ids: prefix_ids.to_vec(),
+            loop_depth: cfg.loop_depth,
+            capacity: cfg.capacity,
+            model_fp: cfg.model_fp,
+            assets_fp: assets.model_fp(),
+            dspark_append_seq: cfg.dspark.as_ref().and_then(|d| d.append_seq),
+        }
+    }
+}
+
+/// Cached post-prefill state tied strictly to a single live resident LM `Flash` instance.
+///
+/// Storing `prefix_taps` lets cache hits replay `dspark_draft`'s append-only KV bank from
+/// `pos = 0` with zero plugin changes, while `music0..5` reuse their resident KV prefix
+/// `[0..prefix_len)` and reset GDN state via `gdn_override = Some(&prev_gdn[step_idx])` at
+/// `pos = prefix_len`.
+pub struct PrefixPrefillCache {
+    pub key: PrefixPrefillKey,
+    pub last_hidden: Vec<f32>,
+    pub prev_gdn: Vec<Vec<f32>>,
+    pub prefix_taps: Vec<f32>,
+}
+
+impl PrefixPrefillCache {
+    pub fn matches(&self, key: &PrefixPrefillKey) -> bool {
+        &self.key == key
+    }
+
+    pub fn byte_len(&self) -> usize {
+        let gdn: usize = self.prev_gdn.iter().map(|v| v.len()).sum();
+        (self.last_hidden.len() + gdn + self.prefix_taps.len()) * std::mem::size_of::<f32>()
+    }
+}
 
 fn last_music3_step(visits: &[(usize, u8)]) -> Result<usize, TtsError> {
     visits
@@ -296,7 +344,13 @@ impl<'a> FlashDsparkBackend<'a> {
         Ok(())
     }
 
-    fn prefill_prefix(&mut self, prefix_emb: &[f32], prefix_len: usize, cancel: &CancelToken) -> Result<PrefillState, TtsError> {
+    fn prefill_prefix(
+        &mut self,
+        prefix_emb: &[f32],
+        prefix_len: usize,
+        collect_taps: bool,
+        cancel: &CancelToken,
+    ) -> Result<PrefillState, TtsError> {
         let b = DSPARK_BLOCK_SIZE;
         let padded = prefix_len.div_ceil(b) * b;
         if padded > self.cfg.capacity {
@@ -307,6 +361,14 @@ impl<'a> FlashDsparkBackend<'a> {
         let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
         let mut gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
         let mut taps = vec![0.0f32; b * DSPARK_TAP_TOTAL_DIM];
+        let mut prefix_taps = if collect_taps {
+            let total_taps = prefix_len
+                .checked_mul(DSPARK_TAP_TOTAL_DIM)
+                .ok_or_else(|| invalid("prefix_taps size overflow"))?;
+            Some(vec![0.0f32; total_taps])
+        } else {
+            None
+        };
         let mut last_hidden = vec![0.0f32; LM_WIDTH];
         let mut initial_has_override = false;
         let no_ov = vec![None; n_visits];
@@ -322,7 +384,12 @@ impl<'a> FlashDsparkBackend<'a> {
             let tr_opt = if is_partial { Some(gdn_traces.as_mut_slice()) } else { None };
             self.run_visits(pos, b, &no_ov, Some(&mut taps), Some(&mut gdn_outs), tr_opt, cancel)?;
             last_hidden.copy_from_slice(&self.hidden_buf[(keep - 1) * LM_WIDTH..keep * LM_WIDTH]);
-            self.model.append_kv_pair_rows("dspark_draft", 0, pos, &taps[..keep * DSPARK_TAP_TOTAL_DIM], keep, cancel)?;
+            let keep_taps = &taps[..keep * DSPARK_TAP_TOTAL_DIM];
+            self.model.append_kv_pair_rows("dspark_draft", 0, pos, keep_taps, keep, cancel)?;
+            if let Some(buf) = prefix_taps.as_mut() {
+                let off = pos * DSPARK_TAP_TOTAL_DIM;
+                buf[off..off + keep_taps.len()].copy_from_slice(keep_taps);
+            }
             if is_partial {
                 let mut scratch = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
                 rollback_gdn_states_parallel(
@@ -333,7 +400,7 @@ impl<'a> FlashDsparkBackend<'a> {
                 copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn, None)?;
             }
         }
-        Ok((last_hidden, prev_gdn, initial_has_override))
+        Ok((last_hidden, prev_gdn, initial_has_override, prefix_taps))
     }
 }
 
@@ -432,19 +499,12 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     }
 }
 
-/// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
-#[allow(clippy::too_many_arguments)]
-pub fn start_dspark_flash_session<'a>(
-    model: &'a Flash,
-    assets: &'a AceAssets,
-    cfg: &'a AceConfig,
-    markov: &MarkovHead,
+fn validate_dspark_start(
+    cfg: &AceConfig,
     lm_prefix_ids: &[u32],
     max_tokens: usize,
-    seed: u64,
     params: SampleParams,
-    cancel: &CancelToken,
-) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
+) -> Result<usize, TtsError> {
     params.validate()?;
     let prefix_len = lm_prefix_ids.len();
     if prefix_len == 0 || max_tokens == 0 {
@@ -453,12 +513,41 @@ pub fn start_dspark_flash_session<'a>(
     if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({})", cfg.capacity)));
     }
-    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
-    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
-    let (last_hidden, prev_gdn, initial_has_override) = backend.prefill_prefix(&prefix_emb, prefix_len, cancel)?;
+    Ok(prefix_len)
+}
 
+fn cache_entry_shape_valid(
+    entry: &PrefixPrefillCache,
+    prefix_len: usize,
+    n_visits: usize,
+) -> bool {
+    let Some(exp_taps) = prefix_len.checked_mul(DSPARK_TAP_TOTAL_DIM) else {
+        return false;
+    };
+    entry.last_hidden.len() == LM_WIDTH
+        && entry.prev_gdn.len() == n_visits
+        && entry.prev_gdn.iter().all(|g| g.len() == GDN_SHARD_ELEMS)
+        && entry.prefix_taps.len() == exp_taps
+        && entry.last_hidden.iter().all(|v| v.is_finite())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_dspark_session_start<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    markov: &MarkovHead,
+    backend: FlashDsparkBackend<'a>,
+    prefix_len: usize,
+    last_hidden: &[f32],
+    prev_gdn: Vec<Vec<f32>>,
+    initial_has_override: bool,
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
     let mut normed = vec![0.0f32; LM_WIDTH];
-    rms_norm_rows(&last_hidden, assets.lm_norm_weight(), &mut normed)?;
+    rms_norm_rows(last_hidden, assets.lm_norm_weight(), &mut normed)?;
     let mut first_logits = model.run("head_raw", &normed, cancel)?;
     if first_logits.len() != LM_VOCAB {
         return Err(invalid(format!("initial head_raw len {} != {LM_VOCAB}", first_logits.len())));
@@ -477,6 +566,92 @@ pub fn start_dspark_flash_session<'a>(
         &backend, markov, prefix_len, first_token, prev_gdn, initial_has_override, max_tokens, rng_seed,
     )?;
     Ok((backend, session))
+}
+
+/// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn start_dspark_flash_session<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
+    let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
+    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+    let (last_hidden, prev_gdn, initial_has_override, _) =
+        backend.prefill_prefix(&prefix_emb, prefix_len, false, cancel)?;
+    finalize_dspark_session_start(
+        model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
+        initial_has_override, max_tokens, seed, params, cancel,
+    )
+}
+
+/// Prefill prefix using an optional resident [`PrefixPrefillCache`] slot, returning
+/// `(backend, session, cache_hit)`.
+///
+/// Caller invariant: `cache_slot` may only hold a snapshot produced by this exact live
+/// `model` (`Flash`) instance whose `music0..5` recurrent KV slots `[0..prefix_len)` are
+/// still intact (i.e. `valid_len >= prefix_len` and not overwritten since creation).
+///
+/// On a hit, `music0..5` prefill is skipped completely, `dspark_draft`'s append-only KV bank
+/// is replayed from `pos = 0` using `prefix_taps`, and `initial_has_override` is always forced
+/// `true` so the first verify (or tail single-step) call resets GDN state at `pos = prefix_len`
+/// (even when `prefix_len` is a multiple of 8). On a miss, `cache_slot` is cleared before
+/// prefill runs and repopulated only after prefill completes successfully.
+#[allow(clippy::too_many_arguments)]
+pub fn start_dspark_flash_session_with_cache<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cache_slot: &mut Option<PrefixPrefillCache>,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
+    let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
+    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let key = PrefixPrefillKey::from_run(cfg, assets, lm_prefix_ids);
+    let n_visits = backend.visits.len();
+
+    let hit = cache_slot
+        .as_ref()
+        .is_some_and(|c| c.matches(&key) && cache_entry_shape_valid(c, prefix_len, n_visits));
+
+    let (last_hidden, prev_gdn, initial_has_override, cache_hit) = if hit {
+        let cached = cache_slot.as_ref().expect("checked above");
+        backend
+            .model
+            .append_kv_pair_rows("dspark_draft", 0, 0, &cached.prefix_taps, prefix_len, cancel)?;
+        (cached.last_hidden.clone(), cached.prev_gdn.clone(), true, true)
+    } else {
+        *cache_slot = None;
+        let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+        let (lh, pg, init_ov, taps_opt) =
+            backend.prefill_prefix(&prefix_emb, prefix_len, true, cancel)?;
+        let prefix_taps = taps_opt.expect("prefix_taps collected when collect_taps=true");
+        *cache_slot = Some(PrefixPrefillCache {
+            key,
+            last_hidden: lh.clone(),
+            prev_gdn: pg.clone(),
+            prefix_taps,
+        });
+        (lh, pg, init_ov, false)
+    };
+
+    let (backend, session) = finalize_dspark_session_start(
+        model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
+        initial_has_override, max_tokens, seed, params, cancel,
+    )?;
+    Ok((backend, session, cache_hit))
 }
 
 /// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
@@ -796,5 +971,293 @@ mod tests {
         let ov = vec![None; backend.num_visits()];
         let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
         assert!(backend.verify_block_into(0, &[0; DSPARK_BLOCK_SIZE], &ov, &mut out, &CancelToken::new()).is_err());
+    }
+
+    #[test]
+    fn prefix_prefill_cache_matches_cold_greedy_bit_for_bit_across_depths_and_lengths() {
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct RecSlot {
+            valid_len: usize,
+            gdn: f32,
+            kv: Vec<f32>,
+        }
+        #[derive(Default)]
+        struct StatefulSim {
+            rec_slots: BTreeMap<(String, u8), RecSlot>,
+            draft_valid_len: usize,
+            draft_kv: Vec<f32>,
+            calls: Vec<(String, u8, usize, bool)>, // (id, slot, pos, has_gdn_in)
+            appended: Vec<(usize, Vec<f32>)>,
+        }
+        struct SimSg {
+            id: String,
+            cap: usize,
+            health: Arc<AccelBackendHealth>,
+            info: AccelInfo,
+            sim: Arc<Mutex<StatefulSim>>,
+        }
+        impl CompiledSubgraph for SimSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                use crate::dspark::{DSPARK_BLOCK_SIZE as B, DSPARK_CONV_KERN_TAPS as CT, DSPARK_CONV_WIDTH as CW, DSPARK_GDN_HEADS as GH};
+                const CE: usize = CT * CW;
+                const PE: usize = B * CW;
+                const KU: usize = GH * B * DSPARK_GDN_HEAD_DIM;
+                const DE: usize = GH * B;
+                let slot_id = (params.seq_pos >> 24) as u8;
+                let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+                let mut st = self.sim.lock().unwrap();
+                let is_rec = self.id.starts_with("music");
+                if is_rec {
+                    let h_in = ins.iter().find(|i| i.name.to_str() == Ok("hidden_in")).unwrap();
+                    let gdn_in = ins.iter().find(|i| i.name.to_str() == Ok("gdn_in"));
+                    let n = h_in.dims[0] as usize;
+                    st.calls.push((self.id.clone(), slot_id, pos, gdn_in.is_some()));
+                    let slot = st.rec_slots.entry((self.id.clone(), slot_id)).or_insert_with(|| RecSlot {
+                        valid_len: 0,
+                        gdn: 0.0,
+                        kv: vec![0.0; self.cap],
+                    });
+                    // Enforce exact `plugins/voice-plugin-qnn/src/exec_recurrent.cpp` contract.
+                    let ok_pos = if gdn_in.is_some() {
+                        pos <= slot.valid_len
+                    } else {
+                        pos == 0 || pos == slot.valid_len
+                    };
+                    if !ok_pos {
+                        return Err(format!("non-contiguous recurrent {} slot={slot_id} pos={pos} valid_len={} override={}", self.id, slot.valid_len, gdn_in.is_some()));
+                    }
+                    let base_gdn = if let Some(g) = gdn_in {
+                        g.data[CE]
+                    } else if pos == 0 {
+                        0.0
+                    } else {
+                        slot.gdn
+                    };
+                    let shard_bias = (self.id.as_bytes()[5] - b'0') as f32 + 1.0;
+                    // Prefix sum depends strictly on KV[0..pos] (proving stale KV >= pos is ignored).
+                    let kv_sum: f32 = slot.kv[..pos].iter().sum();
+                    if pos == 0 && gdn_in.is_some() {
+                        slot.kv.fill(0.0);
+                    }
+                    let mut h_out = vec![0.0f32; n * LM_WIDTH];
+                    let mut new_gdn_steps = Vec::with_capacity(n);
+                    let mut g = base_gdn;
+                    for r in 0..n {
+                        let tok_sig = h_in.data[r * LM_WIDTH] + h_in.data[r * LM_WIDTH + 1] * 0.5;
+                        slot.kv[pos + r] = tok_sig * 0.01 + shard_bias * 0.001;
+                        g = (g * 0.5 + tok_sig * 0.1 + kv_sum * 0.05 + shard_bias * 0.01).clamp(-100.0, 100.0);
+                        new_gdn_steps.push(g);
+                        h_out[r * LM_WIDTH] = g;
+                        h_out[r * LM_WIDTH + 1] = tok_sig * 0.25 + kv_sum * 0.01;
+                    }
+                    slot.gdn = *new_gdn_steps.last().unwrap();
+                    slot.valid_len = pos + n;
+                    for o in outs {
+                        o.data.fill(0.0);
+                        match o.name.to_str().unwrap_or("") {
+                            "hidden_out" => o.data.copy_from_slice(&h_out),
+                            "tap_out" => {
+                                for r in 0..n {
+                                    o.data[r * LM_WIDTH] = new_gdn_steps[r] + shard_bias;
+                                }
+                            }
+                            "gdn_out" => o.data[CE] = slot.gdn,
+                            "gdn_trace" => {
+                                let (ko, uo, doff, wo) = (PE, PE + KU, PE + 2 * KU, PE + 2 * KU + DE);
+                                // Encode exact state sequence so rollback_gdn_state produces `new_gdn_steps[keep - 1]`.
+                                for p in 0..n {
+                                    let prev_s = if p == 0 { base_gdn } else { new_gdn_steps[p - 1] };
+                                    o.data[ko] = 0.0;
+                                    o.data[uo + p * DSPARK_GDN_HEAD_DIM] = new_gdn_steps[p] - prev_s * 0.5;
+                                    o.data[doff + p] = 0.5;
+                                    o.data[wo + p * B + p] = 1.0;
+                                }
+                                if n > 1 {
+                                    // Express exact linear recurrence for rollback verification:
+                                    // S_p = 0.5 * S_{p-1} + delta_p with zero key mixing.
+                                    for p in 0..n {
+                                        let delta = new_gdn_steps[p] - base_gdn * 0.5f32.powi((p + 1) as i32);
+                                        o.data[uo + p * DSPARK_GDN_HEAD_DIM] = delta;
+                                        o.data[doff + p] = 0.5f32.powi((p + 1) as i32);
+                                        o.data[wo + p * B + p] = 1.0;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(());
+                }
+                if self.id == "dspark_draft" && outs.is_empty() {
+                    // Enforce exact `exec_kv_pair.cpp` contiguous append contract.
+                    if pos != 0 && pos != st.draft_valid_len {
+                        return Err(format!("non-contiguous kv_pair append pos={pos} valid_len={}", st.draft_valid_len));
+                    }
+                    if pos == 0 {
+                        st.draft_kv.clear();
+                        st.draft_kv.resize(self.cap, 0.0);
+                    }
+                    let taps = ins.iter().find(|i| i.name.to_str() == Ok("taps_in")).unwrap();
+                    let val = taps.data[0];
+                    st.draft_kv[pos] = val;
+                    st.draft_valid_len = pos + 1;
+                    st.appended.push((pos, taps.data.to_vec()));
+                    return Ok(());
+                }
+                if self.id == "dspark_draft" {
+                    if pos != st.draft_valid_len {
+                        return Err(format!("kv_pair draft pos mismatch: pos={pos} valid_len={}", st.draft_valid_len));
+                    }
+                    let kv_sig: f32 = st.draft_kv.iter().take(pos).sum();
+                    for o in outs {
+                        o.data.fill(0.0);
+                        for r in 0..(o.data.len() / LM_WIDTH) {
+                            o.data[r * LM_WIDTH] = kv_sig * 0.01 + r as f32;
+                        }
+                    }
+                    return Ok(());
+                }
+                if self.id == "write" {
+                    for o in outs { o.data.copy_from_slice(ins[0].data); }
+                    return Ok(());
+                }
+                if self.id == "head_raw" {
+                    let rows = ins[0].data.len() / LM_WIDTH;
+                    let o = &mut outs[0];
+                    o.data.fill(-10.0);
+                    for r in 0..rows {
+                        let sig = ins[0].data[r * LM_WIDTH];
+                        let pick = ((sig.abs() * 13.0) as usize) % 4;
+                        o.data[r * LM_VOCAB + pick] = 10.0;
+                    }
+                    return Ok(());
+                }
+                Err(format!("unexpected subgraph {}", self.id))
+            }
+        }
+        struct SimBe { cap: usize, health: Arc<AccelBackendHealth>, sim: Arc<Mutex<StatefulSim>> }
+        impl AccelBackend for SimBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(SimSg { id: id.to_string(), cap: self.cap, health: self.health.clone(), info, sim: self.sim.clone() }))
+            }
+        }
+
+        for (depth, cap, prefix_len, max_tokens) in [
+            (1usize, 64usize, 8usize, 18usize),   // exact multiple of 8, depth=1
+            (1usize, 64usize, 11usize, 18usize),  // non-multiple of 8, depth=1
+            (1usize, 64usize, 3usize, 18usize),   // prefix < 8, depth=1
+            (2usize, 64usize, 16usize, 18usize),  // exact multiple of 8, depth=2 (slot 0 & 1)
+            (2usize, 64usize, 10usize, 18usize),  // non-multiple of 8, depth=2 (slot 0 & 1)
+            (1usize, 32usize, 27usize, 5usize),   // immediate verify_single tail (27+8 > 32)
+        ] {
+            let tmp = crate::TempTestDir::new(&format!("dsf_pfcache_d{depth}_p{prefix_len}"));
+            let (frames, pmax, lmax, budget, fp) = (16, 16, 16, 24, [0x77; 16]);
+            let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
+            let cfg = AceConfig {
+                target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+                dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: depth, dit_steps: 2, dit_cache: 0,
+                tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+                dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+                dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+                short_dit: None,
+            };
+            write_dspark_audits(&tmp.0, &cfg, true);
+            let sim = Arc::new(Mutex::new(StatefulSim::default()));
+            let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+            let flash = Flash::from_backend(
+                Arc::new(SimBe { cap, health: Arc::new(AccelBackendHealth::new()), sim: sim.clone() }),
+                &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp),
+                Some((assets.model_fp(), assets.dims_tuple())),
+            ).unwrap();
+            flash.activate_npu().unwrap();
+            let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
+            mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
+            mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+            mk_bytes.extend_from_slice(&1u32.to_le_bytes());
+            mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
+            let markov = MarkovHead::from_bytes(&mk_bytes).unwrap();
+            let prefix_ids: Vec<u32> = (0..prefix_len).map(|i| 100 + (i as u32 % 13)).collect();
+            let params = SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() };
+
+            // Run 1: cold prefill populates `cache_slot`.
+            let mut cache_slot: Option<PrefixPrefillCache> = None;
+            let (mut b1, mut s1, hit1) = start_dspark_flash_session_with_cache(
+                &flash, &assets, &cfg, &markov, &prefix_ids, max_tokens, 42, params, &mut cache_slot, &CancelToken::new(),
+            ).unwrap();
+            assert!(!hit1, "first run must miss cache");
+            assert!(cache_slot.is_some());
+            let _ = s1.step_until(&mut b1, &markov, max_tokens, params, None, None, &CancelToken::new()).unwrap();
+            drop(b1);
+            let cold_tokens = s1.into_result().tokens;
+            let cold_draft_kv = sim.lock().unwrap().draft_kv[..prefix_len].to_vec();
+
+            // Poison KV entries >= prefix_len to prove cached hit strictly respects causal masking.
+            {
+                let mut st = sim.lock().unwrap();
+                for slot in st.rec_slots.values_mut() {
+                    for v in &mut slot.kv[prefix_len..] { *v = 9999.0; }
+                }
+                st.calls.clear();
+                st.appended.clear();
+            }
+
+            // Run 2: cache hit skips ALL `music0..5` prefill calls, replays `dspark_draft.append`,
+            // forces `gdn_override = true` at `pos = prefix_len`, and matches greedy tokens bit-for-bit.
+            let (mut b2, mut s2, hit2) = start_dspark_flash_session_with_cache(
+                &flash, &assets, &cfg, &markov, &prefix_ids, max_tokens, 42, params, &mut cache_slot, &CancelToken::new(),
+            ).unwrap();
+            assert!(hit2, "second run must hit cache (d={depth}, p={prefix_len})");
+            let _ = s2.step_until(&mut b2, &markov, max_tokens, params, None, None, &CancelToken::new()).unwrap();
+            drop(b2);
+            let hit_tokens = s2.into_result().tokens;
+            assert_eq!(hit_tokens, cold_tokens, "cold vs cache-hit token mismatch (d={depth}, p={prefix_len})");
+
+            let st = sim.lock().unwrap();
+            assert!(
+                st.calls.iter().all(|c| c.2 >= prefix_len),
+                "cache hit must NOT invoke music0..5 at pos < {prefix_len}: {:?}", st.calls
+            );
+            assert!(
+                st.calls.iter().filter(|c| c.2 == prefix_len).all(|c| c.3),
+                "cache hit must pass gdn_override=true on every visit at pos={prefix_len}: {:?}", st.calls
+            );
+            assert!(
+                st.appended.len() >= prefix_len
+                    && st.appended[..prefix_len].iter().enumerate().all(|(i, (p, _))| *p == i),
+                "dspark_draft.append must replay 0..{prefix_len}: {:?}",
+                st.appended.iter().map(|a| a.0).collect::<Vec<_>>()
+            );
+            assert_eq!(&st.draft_kv[..prefix_len], &cold_draft_kv[..]);
+        }
+
+        // Verify cache key invalidates on any mismatch (prefix_ids, loop_depth, capacity, model_fp, assets_fp, append_seq).
+        let base_key = PrefixPrefillKey {
+            prefix_ids: vec![1, 2, 3], loop_depth: 1, capacity: 64,
+            model_fp: Some([1; 16]), assets_fp: [2; 16], dspark_append_seq: Some(1),
+        };
+        let entry = PrefixPrefillCache {
+            key: base_key.clone(), last_hidden: Vec::new(), prev_gdn: Vec::new(), prefix_taps: Vec::new(),
+        };
+        assert!(entry.matches(&base_key));
+        for mutated in [
+            PrefixPrefillKey { prefix_ids: vec![1, 2, 4], ..base_key.clone() },
+            PrefixPrefillKey { loop_depth: 2, ..base_key.clone() },
+            PrefixPrefillKey { capacity: 128, ..base_key.clone() },
+            PrefixPrefillKey { model_fp: Some([9; 16]), ..base_key.clone() },
+            PrefixPrefillKey { assets_fp: [9; 16], ..base_key.clone() },
+            PrefixPrefillKey { dspark_append_seq: Some(2), ..base_key.clone() },
+        ] {
+            assert!(!entry.matches(&mutated));
+        }
     }
 }
