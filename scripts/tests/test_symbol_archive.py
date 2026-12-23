@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import sys
 import zipfile
@@ -225,7 +226,7 @@ def test_extract_elf_build_id_rejects_malformed_or_multiple(tmp_path: Path, buil
     ndk = tmp_path / "ndk"
     readelf = _install_fake_readelf(
         ndk,
-        f"printf '%s\\n' {json.dumps(build_id_output)}\nexit 0",
+        f"printf '%s\\n' {shlex.quote(build_id_output)}\nexit 0",
     )
     elf = tmp_path / "lib.so"
     elf.write_bytes(b"elf")
@@ -268,7 +269,7 @@ exit 1
 @pytest.mark.parametrize(
     "leaked_line",
     [
-        'include_directories[  0] = "/mnt/data2/kenji/repo/crates/voice-service"',
+        'include_directories[  0] = "/mnt/data2/fixture/repo/crates/voice-service"',
         'include_directories[  0] = "/home/alice/repo/crates/voice-service"',
         'include_directories[  0] = "/Users/bob/repo/crates/voice-service"',
     ],

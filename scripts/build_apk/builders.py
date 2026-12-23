@@ -292,6 +292,50 @@ def _has_debug_line_section(readelf: Path, elf_path: Path) -> bool:
     return False
 
 
+def _try_atomic_dir_exchange(stage_dir: Path, final_dir: Path) -> bool:
+    """Atomically swap two existing directories in a single Linux `renameat2(RENAME_EXCHANGE)` syscall."""
+    if sys.platform != "linux":
+        return False
+    import ctypes
+    import errno
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd = -100
+    rename_exchange = 2
+    rc = renameat2(at_fdcwd, os.fsencode(stage_dir), at_fdcwd, os.fsencode(final_dir), rename_exchange)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(stage_dir), None, str(final_dir))
+
+
+def _publish_symbol_dir(stage_dir: Path, final_dir: Path, out_dir: Path) -> None:
+    """Publish staged symbol archive into `final_dir` with single-syscall atomic exchange when updating."""
+    if not final_dir.exists() and not final_dir.is_symlink():
+        os.rename(stage_dir, final_dir)
+        return
+    if final_dir.is_dir() and not final_dir.is_symlink() and _try_atomic_dir_exchange(stage_dir, final_dir):
+        # Single atomic swap succeeded; `stage_dir` now holds the previous archive.
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return
+    backup_dir = out_dir / f".symbols.backup-{os.getpid()}-{secrets.token_hex(4)}"
+    os.rename(final_dir, backup_dir)
+    try:
+        os.rename(stage_dir, final_dir)
+    except Exception:
+        os.rename(backup_dir, final_dir)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _archive_native_symbols(
     *,
     apk_path: Path,
@@ -372,19 +416,8 @@ def _archive_native_symbols(
             + "\n",
             encoding="utf-8",
         )
-        if not final_dir.exists() and not final_dir.is_symlink():
-            os.rename(stage_dir, final_dir)
-            swapped = True
-        else:
-            backup_dir = out_dir / f".symbols.backup-{os.getpid()}-{secrets.token_hex(4)}"
-            os.rename(final_dir, backup_dir)
-            try:
-                os.rename(stage_dir, final_dir)
-                swapped = True
-            except Exception:
-                os.rename(backup_dir, final_dir)
-                raise
-            shutil.rmtree(backup_dir, ignore_errors=True)
+        _publish_symbol_dir(stage_dir, final_dir, out_dir)
+        swapped = True
         return final_dir / "symbols-manifest.json"
     finally:
         if not swapped and stage_dir.exists():
