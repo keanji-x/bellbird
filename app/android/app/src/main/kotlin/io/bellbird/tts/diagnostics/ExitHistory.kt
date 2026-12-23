@@ -462,12 +462,16 @@ internal object NativeCrashTraceCache {
                     openedCount += 1
                     val parsed = outcome.summary
                         ?: NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match)
-                    if (best == null || parsed.state == NativeTraceState.AVAILABLE ||
-                        (best.state != NativeTraceState.AVAILABLE && parsed.frames.isNotEmpty())
+                    if (best == null ||
+                        parsed.state == NativeTraceState.AVAILABLE ||
+                        (best.state != NativeTraceState.AVAILABLE &&
+                            (parsed.state == NativeTraceState.TIMEOUT || parsed.frames.isNotEmpty()))
                     ) {
                         best = parsed
                     }
-                    if (parsed.state == NativeTraceState.AVAILABLE && parsed.frames.isNotEmpty()) {
+                    if (parsed.state == NativeTraceState.TIMEOUT ||
+                        (parsed.state == NativeTraceState.AVAILABLE && parsed.frames.isNotEmpty())
+                    ) {
                         break
                     }
                 }
