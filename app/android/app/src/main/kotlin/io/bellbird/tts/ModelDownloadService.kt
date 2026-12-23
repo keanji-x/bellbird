@@ -429,29 +429,35 @@ class ModelDownloadService : Service() {
 
         private fun postNotificationRaw(appCtx: Context, snapshot: Snapshot) {
             runCatching {
-                ensureChannel(appCtx)
-                val nm = appCtx.getSystemService(NotificationManager::class.java)
-                nm?.notify(
+                if (!ensureChannel(appCtx)) return@runCatching
+                val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return@runCatching
+                nm.notify(
                     NOTIFICATION_ID,
                     buildNotification(appCtx, snapshot.fileName, snapshot.progressPct, snapshot.state),
                 )
             }
         }
 
-        private fun ensureChannel(context: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-            val nm = context.getSystemService(NotificationManager::class.java) ?: return
-            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "模型下载",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "保持离线语音模型包在后台稳定下载"
-                setSound(null, null)
-                enableVibration(false)
+        private fun ensureChannel(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+            return try {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+                if (nm.getNotificationChannel(CHANNEL_ID) != null) return true
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "模型下载",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "保持离线语音模型包在后台稳定下载"
+                    setSound(null, null)
+                    enableVibration(false)
+                }
+                nm.createNotificationChannel(channel)
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "ensureChannel failed: ${t.javaClass.simpleName}")
+                false
             }
-            nm.createNotificationChannel(channel)
         }
 
         private fun buildNotification(
@@ -518,15 +524,24 @@ class ModelDownloadService : Service() {
         }
 
         internal fun <T> buildNotificationWithFallback(
-            ensureChannel: () -> Unit,
+            ensureChannel: () -> Boolean,
             buildPrimary: () -> T,
             buildFallback: () -> T,
             onError: (Throwable) -> Unit = {},
-        ): T {
-            runCatching { ensureChannel() }.onFailure(onError)
+        ): T? {
+            val channelReady = runCatching { ensureChannel() }
+                .onFailure(onError)
+                .getOrDefault(false)
+            if (!channelReady) {
+                return null
+            }
             return runCatching { buildPrimary() }
                 .onFailure(onError)
-                .getOrElse { buildFallback() }
+                .getOrElse {
+                    runCatching { buildFallback() }
+                        .onFailure(onError)
+                        .getOrNull()
+                }
         }
 
         private fun buildFallbackNotification(context: Context, fileName: String): Notification {
@@ -569,6 +584,11 @@ class ModelDownloadService : Service() {
             buildFallback = { buildFallbackNotification(this, snapshot.fileName) },
             onError = { e -> Log.w(TAG, "Notification prep failed: ${e.javaClass.simpleName}") },
         )
+        if (notification == null) {
+            controller.onForegroundFailed(instanceId)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val promoted = startForegroundCompat(notification)
         if (!promoted) {
             controller.onForegroundFailed(instanceId)

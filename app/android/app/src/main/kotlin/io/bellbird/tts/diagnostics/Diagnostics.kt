@@ -42,12 +42,17 @@ internal fun classifyExitHint(description: String?): ExitHint {
     val normalized = description.lowercase(Locale.ROOT)
     return when {
         normalized.contains("foregroundservicedidnotstartintime") ||
-            normalized.contains("did not call startforeground") -> ExitHint.FGS_NOT_IN_TIME
+            normalized.contains("did not call startforeground") ||
+            normalized.contains("did not then call service.startforeground") -> ExitHint.FGS_NOT_IN_TIME
         normalized.contains("foregroundservicestartnotallowed") ||
             normalized.contains("not allowed to start foreground") -> ExitHint.FGS_NOT_ALLOWED
         normalized.contains("foregroundservicetimeout") ||
             normalized.contains("fgs timeout") ||
-            normalized.contains("datasync timeout") -> ExitHint.FGS_TIMEOUT
+            normalized.contains("fgs_timeout") ||
+            normalized.contains("datasync timeout") ||
+            normalized.contains("time limit exceeded for fgs") ||
+            (normalized.contains("datasync") &&
+                (normalized.contains("timeout") || normalized.contains("timed out") || normalized.contains("time limit"))) -> ExitHint.FGS_TIMEOUT
         normalized.contains("memorylimiter") ||
             normalized.contains("memory_limiter") ||
             normalized.contains("anonswap") -> ExitHint.MEMORY_LIMITER
@@ -179,7 +184,7 @@ internal class StreamMeasurement(
     var outcome = Outcome.OPEN_FAILED
 
     fun capture(handle: Long) {
-        observation = runCatching { decodeObservation(EngineBridge.nativeObservation(handle)) }.getOrNull()
+        observation = runCatching { decodeObservation(EngineBridge.observationSafe(handle)) }.getOrNull()
     }
 
     fun add(bytes: ByteArray, length: Int) {
@@ -199,32 +204,42 @@ internal class StreamMeasurement(
 }
 
 internal object Diagnostics {
-    // Only the serialized EngineBridge initialization path writes these immutable facts.
+    private val engineLock = Any()
+
+    // Mutate via updateEngine so concurrent readers/writers never lose updates.
     @Volatile var engine = EngineFacts()
     val streams = RecentStreams()
     @Volatile var previous: Breadcrumb? = null
     @Volatile var previousJvmCrash: JvmCrashRecord? = null
     @Volatile var selfCheck: StreamFacts? = null
 
+    fun updateEngine(transform: (EngineFacts) -> EngineFacts): EngineFacts =
+        synchronized(engineLock) {
+            val next = transform(engine)
+            engine = next
+            next
+        }
+
     // Safe to call even if EngineBridge failed static native library loading.
     fun recordInitThrowable(throwable: Throwable, markOpenFailed: Boolean = true) {
         val kind = classifyCrashKind(throwable)
-        val cur = engine
-        val nextInit = if (markOpenFailed && (cur.init == InitState.LOADING || cur.init == InitState.UNKNOWN)) {
-            InitState.OPEN_FAILED
-        } else {
-            cur.init
+        updateEngine { cur ->
+            val nextInit = if (markOpenFailed && (cur.init == InitState.LOADING || cur.init == InitState.UNKNOWN)) {
+                InitState.OPEN_FAILED
+            } else {
+                cur.init
+            }
+            val nextPackInit = if (markOpenFailed && cur.packInit == InitState.LOADING) {
+                InitState.OPEN_FAILED
+            } else {
+                cur.packInit
+            }
+            cur.copy(
+                init = nextInit,
+                packInit = nextPackInit,
+                initError = kind,
+            )
         }
-        val nextPackInit = if (markOpenFailed && cur.packInit == InitState.LOADING) {
-            InitState.OPEN_FAILED
-        } else {
-            cur.packInit
-        }
-        engine = cur.copy(
-            init = nextInit,
-            packInit = nextPackInit,
-            initError = kind,
-        )
     }
 }
 

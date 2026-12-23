@@ -155,10 +155,15 @@ object ProsodyModelManager {
             val payload = try {
                 syncFromPreferencesLocked(appCtx, capturedVersion)
             } catch (t: Throwable) {
-                Log.w(TAG, "Startup prosody sync failed: ${t.message}")
-                buildStatusPayload(appCtx, overrideError = t.message)
+                val errSummary = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "Startup prosody sync failed: ${t.javaClass.simpleName}")
+                runCatching {
+                    buildStatusPayload(appCtx, overrideError = errSummary)
+                }.getOrElse {
+                    buildFallbackStatusPayload(overrideError = errSummary)
+                }
             }
-            onComplete?.invoke(payload)
+            runCatching { onComplete?.invoke(payload) }
         }
     }
 
@@ -675,23 +680,55 @@ object ProsodyModelManager {
     }
 
     private fun readNativeLastError(): String? {
+        if (!EngineBridge.nativeLoaded) return null
         return try {
             JSONObject(EngineBridge.nativeProsodyStatusJson()).optNullableString("last_error")
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
 
+    private fun defaultProsodySettings() = VoicePreferences.ProsodySettingsSnapshot(
+        mode = VoicePreferences.PROSODY_MODE_OFF,
+        intensity = VoicePreferences.PROSODY_INTENSITY_STANDARD,
+        modelPath = null,
+    )
+
+    internal fun readProsodySettingsSafe(
+        read: () -> VoicePreferences.ProsodySettingsSnapshot,
+    ): VoicePreferences.ProsodySettingsSnapshot = runCatching(read).getOrDefault(defaultProsodySettings())
+
+    internal fun buildFallbackStatusPayload(overrideError: String? = null): Map<String, Any?> {
+        val prefs = defaultProsodySettings()
+        return mapOf(
+            "mode" to prefs.mode,
+            "intensity" to prefs.intensity,
+            "selectedModelPath" to prefs.modelPath,
+            "state" to "off",
+            "activePath" to null,
+            "lastError" to overrideError,
+            "autoHits" to 0L,
+            "rulesHits" to 0L,
+            "fallbacks" to 0L,
+            "timeouts" to 0L,
+            "models" to emptyList<Map<String, Any?>>(),
+        )
+    }
+
     fun buildStatusPayload(context: Context, overrideError: String? = null): Map<String, Any?> {
         val appCtx = context.applicationContext
-        val nativeRaw = EngineBridge.nativeProsodyStatusJson()
+        val nativeRaw = if (EngineBridge.nativeLoaded) {
+            runCatching { EngineBridge.nativeProsodyStatusJson() }.getOrDefault("{}")
+        } else {
+            "{}"
+        }
         val nativeObj = try {
             JSONObject(nativeRaw)
         } catch (_: Exception) {
             JSONObject()
         }
-        val models = listInstalledModels(appCtx)
-        val prefs = VoicePreferences.getProsodySettings(appCtx)
+        val models = runCatching { listInstalledModels(appCtx) }.getOrDefault(emptyList())
+        val prefs = readProsodySettingsSafe { VoicePreferences.getProsodySettings(appCtx) }
         val activePath = nativeObj.optNullableString("active_path")
         val lastError = overrideError ?: nativeObj.optNullableString("last_error")
         return mapOf(

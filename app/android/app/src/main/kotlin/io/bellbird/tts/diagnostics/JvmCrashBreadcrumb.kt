@@ -62,12 +62,15 @@ internal fun classifyCrashKind(throwable: Throwable?): CrashKind {
         throwable is OutOfMemoryError -> CrashKind.OOM
         throwable is UnsatisfiedLinkError -> CrashKind.UNSATISFIED_LINK
         throwable is ExceptionInInitializerError || throwable is NoClassDefFoundError -> CrashKind.INIT_ERROR
+        // Match specific FGS / RemoteService subclasses before broader parents like IllegalStateException.
+        simpleName.contains("ForegroundService") ||
+            simpleName == "RemoteServiceException" ||
+            simpleName.contains("RemoteServiceException") -> CrashKind.FGS
         throwable is SecurityException -> CrashKind.SECURITY
         throwable is IllegalStateException -> CrashKind.ILLEGAL_STATE
         throwable is ClassCastException -> CrashKind.CLASS_CAST
         throwable is NullPointerException -> CrashKind.NPE
         throwable is IOException -> CrashKind.IO
-        simpleName.contains("ForegroundService") || simpleName == "RemoteServiceException" -> CrashKind.FGS
         else -> CrashKind.OTHER
     }
 }
@@ -133,6 +136,7 @@ internal object JvmCrashBreadcrumb {
     private const val FILE_NAME = "jvm_crash.code"
     private const val VERSION_BYTE: Byte = 1
 
+    private val installLock = Any()
     private val installed = AtomicBoolean(false)
     @Volatile
     private var crashFile: File? = null
@@ -156,7 +160,7 @@ internal object JvmCrashBreadcrumb {
     }
 
     fun record(file: File, thread: Thread?, throwable: Throwable?) {
-        runCatching {
+        try {
             val entry = JvmCrashRecord(
                 kind = classifyCrashKind(throwable),
                 thread = classifyCrashThread(thread?.name),
@@ -164,6 +168,8 @@ internal object JvmCrashBreadcrumb {
             )
             file.parentFile?.mkdirs()
             file.writeBytes(encode(entry))
+        } catch (_: Throwable) {
+            // Best effort only; never mask the original crash.
         }
     }
 
@@ -178,22 +184,29 @@ internal object JvmCrashBreadcrumb {
         fileProvider: () -> File?,
         previous: Thread.UncaughtExceptionHandler?,
     ): Thread.UncaughtExceptionHandler = Thread.UncaughtExceptionHandler { thread, throwable ->
-        runCatching {
+        try {
             val target = fileProvider()
             if (target != null) {
                 record(target, thread, throwable)
             }
+        } catch (_: Throwable) {
+            // Avoid Result allocation and guarantee chaining even under OOM.
+        } finally {
+            previous?.uncaughtException(thread, throwable)
         }
-        previous?.uncaughtException(thread, throwable)
     }
 
-    fun installHandler(file: File) {
+    fun installHandler(
+        file: File,
+        getPrevious: () -> Thread.UncaughtExceptionHandler? = { Thread.getDefaultUncaughtExceptionHandler() },
+        setDefault: (Thread.UncaughtExceptionHandler) -> Unit = { Thread.setDefaultUncaughtExceptionHandler(it) },
+    ) {
         crashFile = file
-        if (installed.compareAndSet(false, true)) {
-            val previous = Thread.getDefaultUncaughtExceptionHandler()
-            Thread.setDefaultUncaughtExceptionHandler(
-                createHandler(fileProvider = { crashFile }, previous = previous),
-            )
+        synchronized(installLock) {
+            if (installed.get()) return
+            val previous = getPrevious()
+            setDefault(createHandler(fileProvider = { crashFile }, previous = previous))
+            installed.set(true)
         }
     }
 

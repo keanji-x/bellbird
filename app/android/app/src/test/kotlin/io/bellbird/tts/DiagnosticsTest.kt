@@ -522,18 +522,127 @@ class DiagnosticsTest {
     @Test fun recordInitThrowableTransitionsLoadingToOpenFailed() {
         val original = Diagnostics.engine
         try {
-            Diagnostics.engine = EngineFacts(
-                init = InitState.LOADING,
-                packInit = InitState.LOADING,
-                initStep = InitStep.OPEN_NATIVE,
-            )
+            Diagnostics.updateEngine {
+                EngineFacts(
+                    init = InitState.LOADING,
+                    packInit = InitState.LOADING,
+                    initStep = InitStep.OPEN_NATIVE,
+                )
+            }
             Diagnostics.recordInitThrowable(IllegalStateException("secret"))
             assertEquals(InitState.OPEN_FAILED, Diagnostics.engine.init)
             assertEquals(InitState.OPEN_FAILED, Diagnostics.engine.packInit)
             assertEquals(InitStep.OPEN_NATIVE, Diagnostics.engine.initStep)
             assertEquals(CrashKind.ILLEGAL_STATE, Diagnostics.engine.initError)
         } finally {
-            Diagnostics.engine = original
+            Diagnostics.updateEngine { original }
         }
+    }
+
+    @Test fun fgsSubclassesAndTimeoutsClassifyBeforeBroaderParents() {
+        class ForegroundServiceStartNotAllowedException : IllegalStateException("blocked")
+        class CannotPostForegroundServiceNotificationException : RuntimeException("no channel")
+        class RemoteServiceException : RuntimeException("remote")
+
+        assertEquals(CrashKind.FGS, classifyCrashKind(ForegroundServiceStartNotAllowedException()))
+        assertEquals(CrashKind.FGS, classifyCrashKind(CannotPostForegroundServiceNotificationException()))
+        assertEquals(CrashKind.FGS, classifyCrashKind(RemoteServiceException()))
+        assertEquals(CrashKind.ILLEGAL_STATE, classifyCrashKind(IllegalStateException("other")))
+
+        assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("ForegroundServiceTimeout reached"))
+        assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("fgs_timeout exceeded"))
+        assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("A foreground service of type dataSync did not stop within its timeout"))
+        assertEquals(ExitHint.FGS_TIMEOUT, classifyExitHint("time limit exceeded for fgs"))
+        assertEquals(ExitHint.FGS_NOT_IN_TIME, classifyExitHint("Context.startForegroundService() did not then call Service.startForeground()"))
+    }
+
+    @Test fun jvmCrashHandlerRetriesInstallAfterFailureAndChainsInFinally() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("bb-install-test").toFile()
+        try {
+            JvmCrashBreadcrumb.resetForTest()
+            val file = File(tmpDir, "jvm_crash.code")
+            var attempts = 0
+            var installedHandler: Thread.UncaughtExceptionHandler? = null
+            try {
+                JvmCrashBreadcrumb.installHandler(
+                    file = file,
+                    getPrevious = { null },
+                    setDefault = {
+                        attempts += 1
+                        throw SecurityException("denied")
+                    },
+                )
+                fail("expected SecurityException")
+            } catch (_: SecurityException) {
+                // expected
+            }
+            assertEquals(1, attempts)
+
+            // Must allow retry after failed setDefaultUncaughtExceptionHandler.
+            JvmCrashBreadcrumb.installHandler(
+                file = file,
+                getPrevious = { null },
+                setDefault = {
+                    attempts += 1
+                    installedHandler = it
+                },
+            )
+            assertEquals(2, attempts)
+            assertNotNull(installedHandler)
+
+            // Once installed, subsequent calls are idempotent.
+            JvmCrashBreadcrumb.installHandler(
+                file = file,
+                getPrevious = { null },
+                setDefault = {
+                    attempts += 1
+                    fail("should not reinstall after success")
+                },
+            )
+            assertEquals(2, attempts)
+
+            // Even if fileProvider throws inside handler, previous is still invoked.
+            var chained = false
+            val brokenProvider = JvmCrashBreadcrumb.createHandler(
+                fileProvider = { throw OutOfMemoryError("provider boom") },
+                previous = { _, _ -> chained = true },
+            )
+            brokenProvider.uncaughtException(Thread("main"), RuntimeException("orig"))
+            assertTrue(chained)
+        } finally {
+            JvmCrashBreadcrumb.resetForTest()
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test fun updateEngineSerializesConcurrentTransitionsWithoutLostUpdates() {
+        val original = Diagnostics.engine
+        val pool = Executors.newFixedThreadPool(8)
+        val start = CountDownLatch(1)
+        try {
+            Diagnostics.updateEngine { EngineFacts(packCode = 0L) }
+            val jobs = (1..8).map {
+                pool.submit {
+                    start.await()
+                    repeat(500) {
+                        Diagnostics.updateEngine { cur -> cur.copy(packCode = (cur.packCode ?: 0L) + 1L) }
+                    }
+                }
+            }
+            start.countDown()
+            jobs.forEach { it.get(10, TimeUnit.SECONDS) }
+            assertEquals(4_000L, Diagnostics.engine.packCode)
+        } finally {
+            pool.shutdownNow()
+            Diagnostics.updateEngine { original }
+        }
+    }
+
+    @Test fun engineBridgeSafeQueriesDoNotThrowWhenNativeLibraryUnavailableOnJvm() {
+        assertFalse(EngineBridge.nativeLoaded)
+        assertFalse(EngineBridge.isHtpActiveSafe())
+        assertFalse(EngineBridge.supportsBatch4Safe())
+        assertNull(EngineBridge.observationSafe(0L))
+        assertEquals("[]", EngineBridge.listBuiltinStylePresetsJson())
     }
 }

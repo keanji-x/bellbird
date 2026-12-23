@@ -664,4 +664,90 @@ class VoiceCatalogTest {
         assertTrue(gate.initialized)
         assertEquals(listOf(builtin), gate.listCachedVoices())
     }
+
+    @Test
+    fun initGateHandlesLaunchAsyncFailureAndPostInitRollbackAndReadyOrder() {
+        var nowMs = 5_000L
+        var failLaunch = true
+        var failRefresh = false
+        var rollbackCount = 0
+        var readyCount = 0
+        var initializedAtReady = false
+        val captured = mutableListOf<Throwable>()
+
+        val catalog = VoiceCatalog {
+            if (failRefresh) throw IllegalStateException("refresh failed")
+            listOf(builtin)
+        }
+        lateinit var gate: EngineInitGate
+        gate = EngineInitGate(
+            voices = catalog,
+            retryCooldownMs = 2_000L,
+            clockMs = { nowMs },
+            launchAsync = { task ->
+                if (failLaunch) throw OutOfMemoryError("pthread_create failed")
+                task.run()
+            },
+            onInitThrowable = { captured.add(it) },
+            onInitReady = {
+                initializedAtReady = gate.initialized
+                readyCount += 1
+            },
+            onPostInitRollback = {
+                rollbackCount += 1
+            },
+        )
+
+        // Thread creation failure does not escape, records cooldown, and resets asyncInFlight.
+        assertFalse(gate.triggerAsyncInit { true })
+        assertFalse(gate.initialized)
+        assertEquals(1, captured.size)
+        assertTrue(captured.last() is OutOfMemoryError)
+
+        // Cooldown suppresses immediate retry even after thread creation recovers.
+        failLaunch = false
+        nowMs += 500L
+        assertFalse(gate.triggerAsyncInit { true })
+
+        // Post-open refresh failure in ensureInitialized rolls back without marking READY.
+        nowMs += 2_000L
+        failRefresh = true
+        assertFalse(gate.ensureInitialized { true })
+        assertFalse(gate.initialized)
+        assertEquals(1, rollbackCount)
+        assertEquals(0, readyCount)
+
+        // Post-open refresh failure in reload also rolls back without marking READY.
+        assertFalse(gate.reload(resetLocked = { true }, initializeLocked = { true }))
+        assertFalse(gate.initialized)
+        assertEquals(2, rollbackCount)
+        assertEquals(0, readyCount)
+
+        // Once refresh succeeds, cooldown still suppresses immediate async retry; after cooldown
+        // elapses, onInitReady fires strictly AFTER initialized becomes true.
+        failRefresh = false
+        assertFalse(gate.triggerAsyncInit { gate.ensureInitialized { true } })
+        nowMs += 2_500L
+        assertTrue(gate.triggerAsyncInit { gate.ensureInitialized { true } })
+        assertTrue(gate.initialized)
+        assertEquals(1, readyCount)
+        assertTrue(initializedAtReady)
+    }
+
+    @Test
+    fun prosodySafeReadAndFallbackPayloadNeverThrowOnCorruptPrefs() {
+        val safe = io.bellbird.tts.speech.ProsodyModelManager.readProsodySettingsSafe {
+            throw ClassCastException("corrupt pref type")
+        }
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, safe.mode)
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, safe.intensity)
+        assertNull(safe.modelPath)
+
+        val fallback = io.bellbird.tts.speech.ProsodyModelManager.buildFallbackStatusPayload(overrideError = "boom")
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, fallback["mode"])
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, fallback["intensity"])
+        assertEquals("off", fallback["state"])
+        assertEquals("boom", fallback["lastError"])
+        assertEquals(emptyList<Map<String, Any?>>(), fallback["models"])
+    }
 }

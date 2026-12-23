@@ -72,8 +72,8 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
             File("/dev/fastrpc-cdsp").exists() || File("/dev/fastrpc-cdsp-secure").exists()
         }.getOrNull(),
         previousExit = exitInfo.exit,
-        htpActive = if (ready) runCatching { EngineBridge.nativeIsHtpActive() }.getOrNull() else null,
-        batch4 = if (ready) runCatching { EngineBridge.nativeSupportsBatch4() }.getOrNull() else null,
+        htpActive = if (ready && EngineBridge.nativeLoaded) runCatching { EngineBridge.isHtpActiveSafe() }.getOrNull() else null,
+        batch4 = if (ready && EngineBridge.nativeLoaded) runCatching { EngineBridge.supportsBatch4Safe() }.getOrNull() else null,
         defaultAnchor = runCatching {
             hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(context), "voxcpm_default")
         }.getOrNull(),
@@ -86,6 +86,6 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
         previousJvmThread = jvmCrash?.thread ?: CrashThread.UNKNOWN,
         previousJvmSite = jvmCrash?.site ?: CrashSite.UNKNOWN,
     )
-    val inventory = runCatching { decodeObservation(EngineBridge.nativeObservation(0)) }.getOrNull()
+    val inventory = runCatching { decodeObservation(EngineBridge.observationSafe(0)) }.getOrNull()
     return diagnosticSnapshot(env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck)
 }
