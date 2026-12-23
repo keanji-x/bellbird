@@ -1136,6 +1136,7 @@ class MusicRadioController extends ChangeNotifier {
             if (_disposed ||
                 myOpGen != _opGen ||
                 myPrebufGen != _prebuffer.prebufferGen ||
+                _prebuffer.prebufferedSegmentId != nextSegId ||
                 ok) {
               return;
             }

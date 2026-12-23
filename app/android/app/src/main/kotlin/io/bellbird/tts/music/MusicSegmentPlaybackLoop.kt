@@ -464,6 +464,7 @@ internal fun runBufferedSegmentLoop(
 internal sealed class StreamingExitAction {
     data class HandOffToBuffered(val segment: BufferedMusicSegment) : StreamingExitAction()
     data class HandOffToStreaming(val handle: StreamProducerHandle) : StreamingExitAction()
+    data class PromotedToBuffering(val handle: StreamProducerHandle) : StreamingExitAction()
     data class AbortError(val errorCode: String) : StreamingExitAction()
     object EmitIdle : StreamingExitAction()
     object ExitSilent : StreamingExitAction()
@@ -474,6 +475,9 @@ internal sealed class StreamingExitAction {
  * A confirmed manual `crossfadeToNext()` handoff (`isCrossfadeRequested && bufferedNext != null`)
  * or promoted streaming prebuffer handoff always takes precedence over a racing error/cancellation
  * from the retiring streaming segment A so segment B is never dropped.
+ * On natural EOF with no ready candidate, [tryEagerPromoteToBuffering] may atomically promote an
+ * active background prebuffer into foreground buffering (`state="generating"`) so its freed NPU
+ * slot is advertised immediately without waiting for its `StreamingStartGate` to open.
  */
 internal fun resolveStreamingLoopExit(
     lock: Any,
@@ -486,6 +490,7 @@ internal fun resolveStreamingLoopExit(
     pauseSignal: PauseCrossfadeSignal,
     takeBufferedNext: () -> BufferedMusicSegment?,
     takeStreamingHandoff: () -> StreamProducerHandle? = { null },
+    tryEagerPromoteToBuffering: () -> StreamProducerHandle? = { null },
     onMarkExiting: () -> Unit = {},
     onEmitIdle: () -> Unit,
 ): StreamingExitAction = synchronized(lock) {
@@ -510,6 +515,12 @@ internal fun resolveStreamingLoopExit(
     if (promoted != null) {
         pauseSignal.consumeCrossfade()
         return@synchronized StreamingExitAction.HandOffToStreaming(promoted)
+    }
+    if (allowNaturalHandoff) {
+        val eager = tryEagerPromoteToBuffering()
+        if (eager != null) {
+            return@synchronized StreamingExitAction.PromotedToBuffering(eager)
+        }
     }
     // R5 P1: Mark playLoopExiting atomically while still holding stateLock and after
     // confirming expectedPlayGen is current so any subsequent crossfadeToNext()

@@ -182,6 +182,15 @@ internal class StreamProducerHandle(
         private set
     @Volatile var promotedToForeground: Boolean = false
         private set
+    @Volatile var awaitingForegroundStart: Boolean = false
+        private set
+    private val foregroundStartClaimed = AtomicBoolean(true)
+
+    fun claimForegroundStart(): Boolean {
+        if (!foregroundStartClaimed.compareAndSet(false, true)) return false
+        awaitingForegroundStart = false
+        return true
+    }
 
     val isForeground: Boolean
         get() = livenessRef.get().isForeground
@@ -288,13 +297,22 @@ internal class StreamProducerHandle(
         newPlayGen: Long,
         newProducerGen: Long,
         thermalAllowed: Boolean = true,
+        requireReadyForHandoff: Boolean = true,
+        awaitForegroundStart: Boolean = false,
     ): Boolean {
         val cur = livenessRef.get()
-        if (!thermalAllowed || promotedToForeground || !readyForStreamingHandoff || cur.retired || cur.cancelled) {
+        if (!thermalAllowed ||
+            promotedToForeground ||
+            (requireReadyForHandoff && !readyForStreamingHandoff) ||
+            cur.retired ||
+            cur.cancelled
+        ) {
             return false
         }
         promotedToForeground = true
         readyForStreamingHandoff = false
+        awaitingForegroundStart = awaitForegroundStart
+        foregroundStartClaimed.set(!awaitForegroundStart)
         livenessRef.set(
             HandleLiveness(
                 isForeground = true,
@@ -316,6 +334,7 @@ internal class StreamProducerHandle(
             if (livenessRef.compareAndSet(cur, cur.copy(retired = true))) break
         }
         readyForStreamingHandoff = false
+        awaitingForegroundStart = false
     }
 
     /** Lock-free state mark safe to invoke inside `withLivenessTransition` (acquires zero monitors). */
@@ -326,6 +345,7 @@ internal class StreamProducerHandle(
             if (livenessRef.compareAndSet(cur, cur.copy(cancelled = true))) break
         }
         readyForStreamingHandoff = false
+        awaitingForegroundStart = false
     }
 
     fun retire() {
@@ -364,10 +384,12 @@ internal fun promoteActivePrebufferAtomicLocked(
     livenessTransitionSeq: AtomicLong,
     advancePlaybackGen: Boolean,
     retireOldForeground: Boolean = true,
+    requireReadyForHandoff: Boolean = true,
+    awaitForegroundStart: Boolean = false,
     onCommitted: (PromotionCommitResult) -> Unit = {},
 ): PromotionCommitResult? {
     if (destroyed || !thermalAllowed || prebuf == null) return null
-    if (prebuf.promotedToForeground || !prebuf.readyForStreamingHandoff) return null
+    if (prebuf.promotedToForeground || (requireReadyForHandoff && !prebuf.readyForStreamingHandoff)) return null
     if (prebuf.isStaleLocked(destroyed, genGuard, producerGen.get())) return null
 
     val oldFgToRetire = if (retireOldForeground && activeForeground != null && activeForeground !== prebuf) {
@@ -387,6 +409,8 @@ internal fun promoteActivePrebufferAtomicLocked(
                 newPlayGen = targetPlayGen,
                 newProducerGen = targetProdGen,
                 thermalAllowed = true,
+                requireReadyForHandoff = requireReadyForHandoff,
+                awaitForegroundStart = awaitForegroundStart,
             )
         ) {
             return@withLivenessTransition null
@@ -594,6 +618,7 @@ internal fun resolveMusicResumeAction(
     bufferingPaused -> MusicResumeAction.NONE
     state == "paused" -> MusicResumeAction.RESUME_TRACK
     launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
+    state == "generating" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     state == "idle" && prebufferInFlight && !hasBufferedNext && !launchingBufferedNext ->
         MusicResumeAction.WAIT_FOR_PREBUFFER
     else -> MusicResumeAction.NONE

@@ -4824,5 +4824,277 @@ void main() {
 
       ctrl.dispose();
     });
+
+    test('P0-2 scenario 1: eager-promoted buffering with npuReleased immediately triggers seg_3', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.single.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          positionMs: 1000,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+      // seg_1 EOF -> native eagerly promotes seg_2 into generating (npuReleased=true, bg slot empty).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 2,
+          stageTotal: 7,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferedNext: false,
+          prebufferSegmentId: '',
+          thermalLevel: 'normal',
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Must immediately trigger seg_3 without waiting for seg_2 StartGate to open!
+      expect(ctrl.segmentId, seg2);
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.npuReleased, isTrue);
+      expect(fake.musicPrebufferCalls.length, 2);
+      final seg3 = fake.musicPrebufferCalls[1].segmentId;
+      expect(seg3, isNot(seg2));
+      expect(ctrl.prebuffering, isTrue);
+
+      // When seg_2 StartGate opens and emits playing, seg_3 stays tracked with no duplicate trigger.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg2,
+          positionMs: 200,
+          durationMs: 28160,
+          npuReleased: true,
+          prebufferSegmentId: seg3,
+          prebufferStage: MusicGenStage.composingLm,
+          prebufferStageCurrent: 120,
+          prebufferStageTotal: 704,
+          thermalLevel: 'normal',
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.prebuffering, isTrue);
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      ctrl.dispose();
+    });
+
+    test('P0-2 scenario 2: eager-promoted buffering waits for npuReleased then triggers seg_3', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.single.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          positionMs: 1000,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+      // Eagerly promoted while NPU is still running (npuReleased=false).
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: false,
+          thermalLevel: 'normal',
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentId, seg2);
+      expect(ctrl.npuReleased, isFalse);
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // NPU releases during foreground buffering -> immediately launch seg_3!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 7,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: true,
+          thermalLevel: 'normal',
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.npuReleased, isTrue);
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      ctrl.dispose();
+    });
+
+    test('P0-2 scenario 3: remote pause, stop, skip, and error during eager buffering', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.single.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+      // Remote pause arrives during eager buffering before npuReleased.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: seg2,
+          npuReleased: false,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.continuousRadioActive, isFalse);
+
+      // Late npuReleased while paused must NOT trigger seg_3.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          segmentId: seg2,
+          npuReleased: true,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Remote stop cleans up cleanly to idle.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: seg2,
+          remoteAction: 'stop',
+          remoteHandled: true,
+          remoteActionSeq: 2,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.continuousRadioActive, isFalse);
+
+      // Error during eager buffering transitions cleanly to error.
+      await ctrl.togglePlayPause();
+      final seg3 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.error,
+          segmentId: seg3,
+          error: 'MUSIC_READ_FAILED:-3',
+          eventSeq: 5,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.error);
+      expect(ctrl.errorMessage, 'MUSIC_READ_FAILED:-3');
+      expect(ctrl.npuReleased, isFalse);
+      expect(ctrl.continuousRadioActive, isFalse);
+
+      ctrl.dispose();
+    });
+
+    test('P0-2 scenario 4: moderate/severe/critical thermal blocks early prebuffer in buffering', () async {
+      for (final level in ['moderate', 'severe', 'critical']) {
+        final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+        final ctrl = MusicRadioController(
+          bridge: fake,
+          latePrebufferTimeout: const Duration(seconds: 20),
+        );
+        await ctrl.activate();
+        await ctrl.togglePlayPause();
+        final seg1 = fake.musicStartCalls.single.segmentId;
+
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: seg1,
+            positionMs: 25000,
+            durationMs: 28160,
+            npuReleased: true,
+            thermalLevel: 'normal',
+            eventSeq: 1,
+          ),
+        );
+        await pumpEventQueue();
+        expect(fake.musicPrebufferCalls.length, 1, reason: 'level=$level setup');
+        final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.generating,
+            stage: MusicGenStage.decodingAudio,
+            stageCurrent: 2,
+            stageTotal: 7,
+            segmentId: seg2,
+            durationMs: 28160,
+            npuReleased: true,
+            thermalLevel: level,
+            eventSeq: 2,
+          ),
+        );
+        await pumpEventQueue();
+        expect(
+          fake.musicPrebufferCalls.length,
+          1,
+          reason: 'thermal=$level must NOT trigger early prebuffer while generating',
+        );
+        ctrl.dispose();
+      }
+    });
   });
 }
