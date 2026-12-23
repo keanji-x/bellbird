@@ -132,7 +132,9 @@ internal fun resolveCandidateModality(
     candidateSourceKey: String,
     lastWinnerKey: String?,
     lastUiModality: String?,
+    isFallback: Boolean = false,
 ): String {
+    if (isFallback) return EngineInitProgress.MODALITY_UNKNOWN
     val safeModality = lastUiModality?.trim()?.lowercase()?.takeIf { it == "tts" || it == "music" }
     return if (!lastWinnerKey.isNullOrEmpty() &&
         candidateSourceKey.isNotEmpty() &&

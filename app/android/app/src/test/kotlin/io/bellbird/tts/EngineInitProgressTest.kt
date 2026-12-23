@@ -319,6 +319,16 @@ class EngineInitProgressTest {
                 lastUiModality = "video",
             ),
         )
+        // Fallback attempts always return MODALITY_UNKNOWN even when sharing private_files/external_files.
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "private_files",
+                lastWinnerKey = "private_files",
+                lastUiModality = "music",
+                isFallback = true,
+            ),
+        )
 
         val unknownProgress = EngineInitProgress(
             stage = EngineInitProgress.STAGE_VERIFYING,
