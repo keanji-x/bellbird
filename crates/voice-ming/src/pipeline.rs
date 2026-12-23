@@ -100,15 +100,27 @@ impl Resident {
         graphs: &Path,
         hint: PerfHint,
     ) -> Result<Self, TtsError> {
-        let step = AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?;
-        let wave = Arc::new(Wave::open(pkg, backend, graphs, hint)?);
-        let prefill = prefill::Prefill::open(backend, graphs, pkg.model_fingerprint, hint)?;
-        let decode = decode::Decode::open(
-            backend,
-            graphs,
-            pkg.model_fingerprint,
-            decode_perf_hint(hint),
-        )?;
+        let step = {
+            let _phase = observation::enter(observation::Phase::OpenMingDit);
+            AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?
+        };
+        let wave = {
+            let _phase = observation::enter(observation::Phase::OpenMingWave);
+            Arc::new(Wave::open(pkg, backend, graphs, hint)?)
+        };
+        let prefill = {
+            let _phase = observation::enter(observation::Phase::OpenMingPrefill);
+            prefill::Prefill::open(backend, graphs, pkg.model_fingerprint, hint)?
+        };
+        let decode = {
+            let _phase = observation::enter(observation::Phase::OpenMingDecode);
+            decode::Decode::open(
+                backend,
+                graphs,
+                pkg.model_fingerprint,
+                decode_perf_hint(hint),
+            )?
+        };
         Ok(Self {
             step,
             prefill,
@@ -209,12 +221,15 @@ impl ModelFactory for MingFactory {
                 "Ming dense expects at least one named IP voice and 44100 Hz".into(),
             ));
         }
-        let (backend, graphs) = PluginAccelBackend::required_any(
-            &req.device.npu,
-            &req.config.accel,
-            req.cache_dir,
-            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
-        )?;
+        let (backend, graphs) = {
+            let _phase = observation::enter(observation::Phase::InitPlugin);
+            PluginAccelBackend::required_any(
+                &req.device.npu,
+                &req.config.accel,
+                req.cache_dir,
+                voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            )?
+        };
         let pool = ClusterThreadPool::for_role(
             req.device,
             ClusterRole::PerfSteady,

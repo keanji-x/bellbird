@@ -378,11 +378,16 @@ class ModelDownloadService : Service() {
                     fileName = fileName,
                     initialState = normalizedState,
                     launchForegroundService = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            appCtx.startForegroundService(intent)
-                        } else {
-                            appCtx.startService(intent)
-                        }
+                        launchForegroundWithChannelCheck(
+                            ensureChannel = { ensureChannel(appCtx) },
+                            startService = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    appCtx.startForegroundService(intent)
+                                } else {
+                                    appCtx.startService(intent)
+                                }
+                            },
+                        )
                     },
                     notifyImmediate = { _, snap ->
                         postNotificationRaw(appCtx, snap)
@@ -429,29 +434,35 @@ class ModelDownloadService : Service() {
 
         private fun postNotificationRaw(appCtx: Context, snapshot: Snapshot) {
             runCatching {
-                ensureChannel(appCtx)
-                val nm = appCtx.getSystemService(NotificationManager::class.java)
-                nm?.notify(
+                if (!ensureChannel(appCtx)) return@runCatching
+                val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return@runCatching
+                nm.notify(
                     NOTIFICATION_ID,
                     buildNotification(appCtx, snapshot.fileName, snapshot.progressPct, snapshot.state),
                 )
             }
         }
 
-        private fun ensureChannel(context: Context) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-            val nm = context.getSystemService(NotificationManager::class.java) ?: return
-            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "模型下载",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "保持离线语音模型包在后台稳定下载"
-                setSound(null, null)
-                enableVibration(false)
+        private fun ensureChannel(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+            return try {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+                if (nm.getNotificationChannel(CHANNEL_ID) != null) return true
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "模型下载",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "保持离线语音模型包在后台稳定下载"
+                    setSound(null, null)
+                    enableVibration(false)
+                }
+                nm.createNotificationChannel(channel)
+                true
+            } catch (t: Throwable) {
+                Log.w(TAG, "ensureChannel failed: ${t.javaClass.simpleName}")
+                false
             }
-            nm.createNotificationChannel(channel)
         }
 
         private fun buildNotification(
@@ -517,6 +528,50 @@ class ModelDownloadService : Service() {
                 .build()
         }
 
+        internal fun launchForegroundWithChannelCheck(
+            ensureChannel: () -> Boolean,
+            startService: () -> Unit,
+        ) {
+            if (!ensureChannel()) {
+                throw IllegalStateException("notification channel unavailable")
+            }
+            startService()
+        }
+
+        internal fun <T> buildNotificationWithFallback(
+            ensureChannel: () -> Boolean,
+            buildPrimary: () -> T,
+            buildFallback: () -> T,
+            onError: (Throwable) -> Unit = {},
+        ): T? {
+            val channelReady = runCatching { ensureChannel() }
+                .onFailure(onError)
+                .getOrDefault(false)
+            if (!channelReady) {
+                return null
+            }
+            return runCatching { buildPrimary() }
+                .onFailure(onError)
+                .getOrElse {
+                    runCatching { buildFallback() }
+                        .onFailure(onError)
+                        .getOrNull()
+                }
+        }
+
+        private fun buildFallbackNotification(context: Context, fileName: String): Notification {
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            return builder
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(if (fileName.isNotEmpty()) fileName else "Bellbird")
+                .build()
+        }
+
         private data class NotificationCopy(
             val title: String,
             val text: String,
@@ -536,10 +591,20 @@ class ModelDownloadService : Service() {
         val snapshot = controller.prepareStartCommand(instanceId, intentFileName, intentPct, intentState)
         // Android 14+ requires startForeground() even when stop() raced ahead before
         // onStartCommand was dispatched, otherwise ForegroundServiceDidNotStartInTimeException.
-        ensureChannel(this)
-        val promoted = startForegroundCompat(
-            buildNotification(this, snapshot.fileName, snapshot.progressPct, snapshot.state),
+        val notification = buildNotificationWithFallback(
+            ensureChannel = { ensureChannel(this) },
+            buildPrimary = {
+                buildNotification(this, snapshot.fileName, snapshot.progressPct, snapshot.state)
+            },
+            buildFallback = { buildFallbackNotification(this, snapshot.fileName) },
+            onError = { e -> Log.w(TAG, "Notification prep failed: ${e.javaClass.simpleName}") },
         )
+        if (notification == null) {
+            controller.onForegroundFailed(instanceId)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        val promoted = startForegroundCompat(notification)
         if (!promoted) {
             controller.onForegroundFailed(instanceId)
             stopSelf(startId)

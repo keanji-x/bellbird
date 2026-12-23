@@ -103,6 +103,7 @@ object ProsodyModelManager {
      * `filesDir/prosody_models/` (0 MB weight mmap).
      */
     fun listInstalledModels(context: Context): List<ProsodyModelEntry> {
+        if (!EngineBridge.nativeLoaded) return emptyList()
         val appCtx = context.applicationContext
         val dir = internalModelsDir(appCtx)
         val result = mutableListOf<ProsodyModelEntry>()
@@ -140,6 +141,28 @@ object ProsodyModelManager {
         return result
     }
 
+    internal fun submitTaskSafe(
+        submit: () -> Unit,
+        onFailure: (Throwable) -> Unit,
+    ): Boolean = runCatching(submit)
+        .onFailure { t ->
+            runCatching { onFailure(t) }
+        }
+        .isSuccess
+
+    private fun submitOnExecutor(
+        onFailure: (Throwable) -> Unit,
+        block: () -> Unit,
+    ) {
+        submitTaskSafe(
+            submit = { executor.execute(block) },
+            onFailure = { t ->
+                runCatching { Log.w(TAG, "Prosody task submission failed: ${t.javaClass.simpleName}") }
+                onFailure(t)
+            },
+        )
+    }
+
     /**
      * Asynchronous startup/service sync serialized on [executor].
      * Captures [configVersion] at submission time so a stale startup sync NEVER overrides a newer
@@ -151,14 +174,24 @@ object ProsodyModelManager {
     ) {
         val appCtx = context.applicationContext
         val capturedVersion = configVersion.get()
-        executor.execute {
+        submitOnExecutor(
+            onFailure = { t ->
+                val errSummary = t.message ?: t.javaClass.simpleName
+                onComplete?.invoke(buildFallbackStatusPayload(overrideError = errSummary))
+            },
+        ) {
             val payload = try {
                 syncFromPreferencesLocked(appCtx, capturedVersion)
             } catch (t: Throwable) {
-                Log.w(TAG, "Startup prosody sync failed: ${t.message}")
-                buildStatusPayload(appCtx, overrideError = t.message)
+                val errSummary = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "Startup prosody sync failed: ${t.javaClass.simpleName}")
+                runCatching {
+                    buildStatusPayload(appCtx, overrideError = errSummary)
+                }.getOrElse {
+                    buildFallbackStatusPayload(overrideError = errSummary)
+                }
             }
-            onComplete?.invoke(payload)
+            runCatching { onComplete?.invoke(payload) }
         }
     }
 
@@ -167,7 +200,7 @@ object ProsodyModelManager {
         callback: (Map<String, Any?>?, Throwable?) -> Unit,
     ) {
         val appCtx = context.applicationContext
-        executor.execute {
+        submitOnExecutor(onFailure = { t -> callback(null, t) }) {
             try {
                 callback(buildStatusPayload(appCtx), null)
             } catch (t: Throwable) {
@@ -190,7 +223,7 @@ object ProsodyModelManager {
 
         // Never execute JNI unload/drop/wait on the Android UI thread; all native mutations
         // serialize strictly on `executor` guarded by `configVersion`.
-        executor.execute {
+        submitOnExecutor(onFailure = { t -> callback(null, t) }) {
             try {
                 val payload = updateConfigLocked(appCtx, myVersion, clampedMode, clampedIntensity, modelPath)
                 callback(payload, null)
@@ -207,7 +240,7 @@ object ProsodyModelManager {
     ) {
         val appCtx = context.applicationContext
         val myVersion = configVersion.incrementAndGet()
-        executor.execute {
+        submitOnExecutor(onFailure = { t -> callback(null, t) }) {
             try {
                 val payload = importFromUriLocked(appCtx, myVersion, uri)
                 callback(payload, null)
@@ -224,7 +257,7 @@ object ProsodyModelManager {
     ) {
         val appCtx = context.applicationContext
         val myVersion = configVersion.incrementAndGet()
-        executor.execute {
+        submitOnExecutor(onFailure = { t -> callback(null, t) }) {
             try {
                 val payload = deleteModelLocked(appCtx, myVersion, targetPath)
                 callback(payload, null)
@@ -255,6 +288,7 @@ object ProsodyModelManager {
      * SAF user import, and respects any prior explicit user configuration (including OFF/delete).
      */
     private fun seedBundledProsodyAssetLocked(context: Context, capturedVersion: Long) {
+        if (!EngineBridge.nativeLoaded) return
         var sourceStampPrefix = bundledProsodyInstallStamp(context)
         var bundledName = try {
             context.assets.list("prosody")
@@ -373,7 +407,7 @@ object ProsodyModelManager {
     }
 
     private fun syncFromPreferencesLocked(context: Context, capturedVersion: Long): Map<String, Any?> {
-        if (configVersion.get() != capturedVersion) {
+        if (configVersion.get() != capturedVersion || !EngineBridge.nativeLoaded) {
             return buildStatusPayload(context)
         }
         seedBundledProsodyAssetLocked(context, capturedVersion)
@@ -417,6 +451,9 @@ object ProsodyModelManager {
     ): Map<String, Any?> {
         if (configVersion.get() != myVersion) {
             return buildStatusPayload(context)
+        }
+        if (!EngineBridge.nativeLoaded) {
+            return buildStatusPayload(context, overrideError = "语音引擎原生库未加载")
         }
         val prev = VoicePreferences.getProsodySettings(context)
 
@@ -492,6 +529,9 @@ object ProsodyModelManager {
     }
 
     private fun importFromUriLocked(context: Context, myVersion: Long, uri: Uri): Map<String, Any?> {
+        if (!EngineBridge.nativeLoaded) {
+            return mapOf("ok" to false, "error" to "语音引擎原生库未加载")
+        }
         val dir = internalModelsDir(context)
         if (dir.usableSpace < MIN_FREE_SPACE_BYTES) {
             return mapOf("ok" to false, "error" to "设备剩余存储空间不足，无法导入模型")
@@ -618,12 +658,12 @@ object ProsodyModelManager {
 
         val prev = VoicePreferences.getProsodySettings(context)
         val wasSelected = prev.modelPath == canonical
-        if (wasSelected) {
+        if (wasSelected && EngineBridge.nativeLoaded) {
             EngineBridge.nativeProsodyUnload()
         }
         val deleted = File(canonical).delete()
         if (!deleted) {
-            if (wasSelected && prev.mode == VoicePreferences.PROSODY_MODE_AUTO_MODEL) {
+            if (wasSelected && prev.mode == VoicePreferences.PROSODY_MODE_AUTO_MODEL && EngineBridge.nativeLoaded) {
                 EngineBridge.nativeProsodyLoadPath(canonical)
             }
             return mapOf(
@@ -639,15 +679,21 @@ object ProsodyModelManager {
             val next = listInstalledModels(context).firstOrNull()?.path
             if (prev.mode == VoicePreferences.PROSODY_MODE_AUTO_MODEL) {
                 if (next != null) {
-                    val rc = EngineBridge.nativeProsodyLoadPath(next)
+                    val rc = if (EngineBridge.nativeLoaded) {
+                        EngineBridge.nativeProsodyLoadPath(next)
+                    } else {
+                        EngineBridge.STATUS_ERR_INTERNAL
+                    }
                     if (configVersion.get() == myVersion) {
                         if (rc == EngineBridge.STATUS_OK) {
                             activatedFallback = true
                             VoicePreferences.setProsodySettings(context, prev.mode, prev.intensity, next)
                         } else {
                             activationError = readNativeLastError() ?: "已删除原模型，但切换备选模型失败 (code=$rc)"
-                            EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
-                            EngineBridge.nativeProsodyUnload()
+                            if (EngineBridge.nativeLoaded) {
+                                EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
+                                EngineBridge.nativeProsodyUnload()
+                            }
                             VoicePreferences.setProsodySettings(
                                 context,
                                 VoicePreferences.PROSODY_MODE_OFF,
@@ -657,8 +703,10 @@ object ProsodyModelManager {
                         }
                     }
                 } else {
-                    EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
-                    EngineBridge.nativeProsodyUnload()
+                    if (EngineBridge.nativeLoaded) {
+                        EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
+                        EngineBridge.nativeProsodyUnload()
+                    }
                     VoicePreferences.setProsodySettings(context, VoicePreferences.PROSODY_MODE_OFF, prev.intensity, null)
                 }
             } else {
@@ -675,23 +723,55 @@ object ProsodyModelManager {
     }
 
     private fun readNativeLastError(): String? {
+        if (!EngineBridge.nativeLoaded) return null
         return try {
             JSONObject(EngineBridge.nativeProsodyStatusJson()).optNullableString("last_error")
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
 
+    private fun defaultProsodySettings() = VoicePreferences.ProsodySettingsSnapshot(
+        mode = VoicePreferences.PROSODY_MODE_OFF,
+        intensity = VoicePreferences.PROSODY_INTENSITY_STANDARD,
+        modelPath = null,
+    )
+
+    internal fun readProsodySettingsSafe(
+        read: () -> VoicePreferences.ProsodySettingsSnapshot,
+    ): VoicePreferences.ProsodySettingsSnapshot = runCatching(read).getOrDefault(defaultProsodySettings())
+
+    internal fun buildFallbackStatusPayload(overrideError: String? = null): Map<String, Any?> {
+        val prefs = defaultProsodySettings()
+        return mapOf(
+            "mode" to prefs.mode,
+            "intensity" to prefs.intensity,
+            "selectedModelPath" to prefs.modelPath,
+            "state" to "off",
+            "activePath" to null,
+            "lastError" to overrideError,
+            "autoHits" to 0L,
+            "rulesHits" to 0L,
+            "fallbacks" to 0L,
+            "timeouts" to 0L,
+            "models" to emptyList<Map<String, Any?>>(),
+        )
+    }
+
     fun buildStatusPayload(context: Context, overrideError: String? = null): Map<String, Any?> {
         val appCtx = context.applicationContext
-        val nativeRaw = EngineBridge.nativeProsodyStatusJson()
+        val nativeRaw = if (EngineBridge.nativeLoaded) {
+            runCatching { EngineBridge.nativeProsodyStatusJson() }.getOrDefault("{}")
+        } else {
+            "{}"
+        }
         val nativeObj = try {
             JSONObject(nativeRaw)
         } catch (_: Exception) {
             JSONObject()
         }
-        val models = listInstalledModels(appCtx)
-        val prefs = VoicePreferences.getProsodySettings(appCtx)
+        val models = runCatching { listInstalledModels(appCtx) }.getOrDefault(emptyList())
+        val prefs = readProsodySettingsSafe { VoicePreferences.getProsodySettings(appCtx) }
         val activePath = nativeObj.optNullableString("active_path")
         val lastError = overrideError ?: nativeObj.optNullableString("last_error")
         return mapOf(

@@ -681,6 +681,9 @@ class BellbirdEngineService : Service() {
                 task.voiceId,
             )
             warmupVoiceInternal(resolvedVoice, task.cancelToken, startSnap)
+        } catch (t: Throwable) {
+            Diagnostics.recordInitThrowable(t)
+            Log.w(TAG, "Warmup task error: ${t.javaClass.simpleName}")
         } finally {
             runCatching {
                 if (taskGeneration > 0L) {

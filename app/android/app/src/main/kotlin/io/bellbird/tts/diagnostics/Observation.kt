@@ -4,6 +4,7 @@ package io.bellbird.tts.diagnostics
 internal enum class Phase {
     IDLE, INIT_PLUGIN, OPEN_P0, OPEN_P1, OPEN_RES, OPEN_DIT, OPEN_ENC, ANCHOR_INIT,
     RUN_PREFILL, RUN_LM, RUN_DIT, RUN_VAE,
+    OPEN_MING_DIT, OPEN_MING_WAVE, OPEN_MING_PREFILL, OPEN_MING_DECODE,
 }
 internal data class Breadcrumb(val phase: Phase, val count: Long)
 internal fun previousBreadcrumb(word: Long): Breadcrumb? {
