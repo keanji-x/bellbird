@@ -408,49 +408,63 @@ class BellbirdTtsService : TextToSpeechService() {
             return
         }
 
-        if (!EngineBridge.ensureInitialized(applicationContext)) {
-            callback.error()
-            return
-        }
-        val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
-        if (snapshot == null || snapshot.isMusic) {
-            if (snapshot?.isMusic == true) {
-                callback.error(TextToSpeech.ERROR_SERVICE)
-            } else {
+        val snapshot: EngineSnapshot
+        val voiceId: String
+        val supportsStyleControl: Boolean
+        val controlPrompt: String?
+        val speechRate: Float
+        val cancelToken: Long
+        try {
+            if (!EngineBridge.ensureInitialized(applicationContext)) {
                 callback.error()
+                return
             }
-            return
-        }
-        if (generation.get() != myGen) {
-            callback.done()
-            return
-        }
+            val loaded = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 }
+            if (loaded == null || loaded.isMusic) {
+                if (loaded?.isMusic == true) {
+                    callback.error(TextToSpeech.ERROR_SERVICE)
+                } else {
+                    callback.error()
+                }
+                return
+            }
+            if (generation.get() != myGen) {
+                callback.done()
+                return
+            }
 
-        val voiceId = TtsMetadataResolver.resolveSynthesisVoiceName(
-            initializedVoices = snapshot.voices,
-            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
-            requestedVoiceName = request.voiceName,
-            lang = request.language,
-        )
-        val supportsStyleControl = snapshot.supportsStyleControl
-        val controlPrompt = if (supportsStyleControl) {
-            VoicePreferences.resolveActiveControlPrompt(
-                applicationContext,
-                EngineBridge.listBuiltinStylePresets(),
-                voiceId,
+            snapshot = loaded
+            voiceId = TtsMetadataResolver.resolveSynthesisVoiceName(
+                initializedVoices = snapshot.voices,
+                preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+                requestedVoiceName = request.voiceName,
+                lang = request.language,
             )
-        } else {
-            null
-        }
-        // Native style-control models (VoxCPM2) respect reader speeds cleanly in [0.5x, 1.5x]
-        // via 3-zone adaptive TSM without altering user/role control prompts, while snapping
-        // near-1.0x requests to exact 1.0f zero-DSP passthrough.
-        val speechRate = resolveEffectiveSpeechRate(request.speechRate / 100f, supportsStyleControl)
-        if (generation.get() != myGen) {
-            callback.done()
+            supportsStyleControl = snapshot.supportsStyleControl
+            controlPrompt = if (supportsStyleControl) {
+                VoicePreferences.resolveActiveControlPrompt(
+                    applicationContext,
+                    EngineBridge.listBuiltinStylePresets(),
+                    voiceId,
+                )
+            } else {
+                null
+            }
+            // Native style-control models (VoxCPM2) respect reader speeds cleanly in [0.5x, 1.5x]
+            // via 3-zone adaptive TSM without altering user/role control prompts, while snapping
+            // near-1.0x requests to exact 1.0f zero-DSP passthrough.
+            speechRate = resolveEffectiveSpeechRate(request.speechRate / 100f, supportsStyleControl)
+            if (generation.get() != myGen) {
+                callback.done()
+                return
+            }
+            cancelToken = EngineBridge.nativeCancelTokenNew()
+        } catch (t: Throwable) {
+            Diagnostics.recordInitThrowable(t)
+            Log.e(TAG, "Synthesis pre-init error: ${t.javaClass.simpleName}")
+            runCatching { callback.error() }
             return
         }
-        val cancelToken = EngineBridge.nativeCancelTokenNew()
 
         var stoppedEarly = false
         synchronized(cancelLock) {

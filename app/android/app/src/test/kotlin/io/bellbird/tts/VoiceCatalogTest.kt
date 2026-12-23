@@ -608,4 +608,60 @@ class VoiceCatalogTest {
             selectWaveDispatchPlan(b4Snap.copy(modality = EngineBridge.MODALITY_MUSIC), expectedGeneration = 4L) { 0..3 },
         )
     }
+
+    @Test
+    fun initGateCatchesThrowablesInEnsureReloadAndAsyncInitAndAppliesCooldown() {
+        var nowMs = 1_000L
+        var shouldThrowRefresh = false
+        val captured = mutableListOf<Throwable>()
+        val catalog = VoiceCatalog {
+            if (shouldThrowRefresh) error("refresh boom")
+            listOf(builtin)
+        }
+        val gate = EngineInitGate(
+            voices = catalog,
+            retryCooldownMs = 2_000L,
+            clockMs = { nowMs },
+            launchAsync = { task -> task.run() },
+            onInitThrowable = { captured.add(it) },
+        )
+
+        // ensureInitialized catches Throwable from initializeLocked and starts cooldown.
+        assertFalse(gate.ensureInitialized { throw IllegalStateException("init boom") })
+        assertFalse(gate.initialized)
+        assertEquals(1, captured.size)
+        assertTrue(captured.last() is IllegalStateException)
+        assertFalse(gate.triggerAsyncInit { true }) // suppressed by cooldown
+
+        // triggerAsyncInit catches Throwable from runInit after cooldown elapses.
+        nowMs += 2_500L
+        assertTrue(gate.triggerAsyncInit { throw UnsatisfiedLinkError("missing so") })
+        assertFalse(gate.initialized)
+        assertEquals(2, captured.size)
+        assertTrue(captured.last() is UnsatisfiedLinkError)
+        assertFalse(gate.triggerAsyncInit { true }) // suppressed by cooldown again
+
+        // Throwable from voices.refresh() leaves initialized=false and triggers callback + cooldown.
+        shouldThrowRefresh = true
+        assertFalse(gate.ensureInitialized { true })
+        assertFalse(gate.initialized)
+        assertEquals(3, captured.size)
+        assertFalse(gate.triggerAsyncInit { true })
+
+        // reload catches Throwable without leaking it.
+        shouldThrowRefresh = false
+        assertFalse(
+            gate.reload(
+                resetLocked = { true },
+                initializeLocked = { throw RuntimeException("reload boom") },
+            ),
+        )
+        assertFalse(gate.initialized)
+        assertEquals(4, captured.size)
+
+        // Once recovered, initialization succeeds cleanly.
+        assertTrue(gate.ensureInitialized { true })
+        assertTrue(gate.initialized)
+        assertEquals(listOf(builtin), gate.listCachedVoices())
+    }
 }

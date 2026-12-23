@@ -44,6 +44,7 @@ internal class EngineInitGate(
     private val launchAsync: (Runnable) -> Unit = { task ->
         Thread(task, "BellbirdAsyncInit").start()
     },
+    private val onInitThrowable: (Throwable) -> Unit = {},
 ) {
     companion object {
         const val DEFAULT_ASYNC_RETRY_COOLDOWN_MS = 2_000L
@@ -95,6 +96,10 @@ internal class EngineInitGate(
                     initialized = true
                 }
                 return ok
+            } catch (t: Throwable) {
+                ok = false
+                runCatching { onInitThrowable(t) }
+                return false
             } finally {
                 synchronized(stateLock) {
                     if (!ok && !initialized) {
@@ -146,6 +151,10 @@ internal class EngineInitGate(
                     initialized = true
                 }
                 return ok
+            } catch (t: Throwable) {
+                ok = false
+                runCatching { onInitThrowable(t) }
+                return false
             } finally {
                 synchronized(stateLock) {
                     if (!ok && !initialized) {
@@ -175,6 +184,9 @@ internal class EngineInitGate(
                 var ok = false
                 try {
                     ok = runInit()
+                } catch (t: Throwable) {
+                    ok = false
+                    runCatching { onInitThrowable(t) }
                 } finally {
                     synchronized(stateLock) {
                         if (!ok && !initialized) {

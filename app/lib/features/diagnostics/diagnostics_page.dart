@@ -41,7 +41,12 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
   }
 
   void _retrySnapshot() {
+    if (_running || _saving) return;
+    final id = _runId;
+    if (id != null) unawaited(widget.bridge.discardSelfCheck(id));
     setState(() {
+      _runId = null;
+      _runUnavailable = false;
       _snapshot = widget.bridge.getDiagnosticSnapshot();
     });
   }
@@ -123,6 +128,14 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
         foregroundColor: sheetInk,
         surfaceTintColor: Colors.transparent,
         title: Text(s.diagnostics),
+        actions: [
+          IconButton(
+            key: const Key('diagnostics_refresh'),
+            tooltip: s.retry,
+            onPressed: _running || _saving ? null : _retrySnapshot,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+        ],
       ),
       body: SafeArea(
         top: false,

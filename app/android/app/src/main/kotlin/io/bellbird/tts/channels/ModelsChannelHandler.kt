@@ -630,7 +630,7 @@ internal class ModelsChannelHandler(
                                         stopAudioAndReloadModel()
                                     }
                                 }
-                                val status = EngineBridge.getEngineStatus(appContext)
+                                val status = safeGetEngineStatus(appContext)
                                 val engineReady = status["ready"] == true
                                 val activeName = status["modelName"] as? String
                                 val activeSourceKey = status["modelSourceKey"] as? String
@@ -694,7 +694,7 @@ internal class ModelsChannelHandler(
                                     stopAudioAndReloadModel()
                                 }
                             }
-                            val status = EngineBridge.getEngineStatus(appContext)
+                            val status = safeGetEngineStatus(appContext)
                             val engineReady = status["ready"] == true
                             val selectedLoaded = isLocalQttsTargetActive(
                                 ready = engineReady,

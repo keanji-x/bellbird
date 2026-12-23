@@ -2,10 +2,18 @@ package io.bellbird.tts
 
 import io.bellbird.tts.diagnostics.Backend
 import io.bellbird.tts.diagnostics.Breadcrumb
+import io.bellbird.tts.diagnostics.CrashKind
+import io.bellbird.tts.diagnostics.CrashSite
+import io.bellbird.tts.diagnostics.CrashThread
+import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.EngineFacts
 import io.bellbird.tts.diagnostics.EnvironmentFacts
 import io.bellbird.tts.diagnostics.Exit
+import io.bellbird.tts.diagnostics.ExitHint
 import io.bellbird.tts.diagnostics.InitState
+import io.bellbird.tts.diagnostics.InitStep
+import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
+import io.bellbird.tts.diagnostics.JvmCrashRecord
 import io.bellbird.tts.diagnostics.Observation
 import io.bellbird.tts.diagnostics.Operator
 import io.bellbird.tts.diagnostics.Outcome
@@ -21,10 +29,16 @@ import io.bellbird.tts.diagnostics.StreamFacts
 import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.appendObservation
+import io.bellbird.tts.diagnostics.classifyCrashKind
+import io.bellbird.tts.diagnostics.classifyCrashSite
+import io.bellbird.tts.diagnostics.classifyCrashThread
+import io.bellbird.tts.diagnostics.classifyExitHint
 import io.bellbird.tts.diagnostics.decodeObservation
 import io.bellbird.tts.diagnostics.diagnosticSnapshot
 import io.bellbird.tts.diagnostics.previousBreadcrumb
 import io.bellbird.tts.diagnostics.verdict
+import java.io.File
+import java.io.IOException
 import io.bellbird.tts.engine.ModelSourceTier
 import io.bellbird.tts.packaging.resolveDeviceModelGuideInfo
 import io.bellbird.tts.speech.SafeCancelToken
@@ -189,7 +203,17 @@ class DiagnosticsTest {
     }
 
     @Test fun snapshotTypesCannotHoldFreeTextBuffersOrExceptions() {
-        val facts = listOf(EngineFacts::class.java, EnvironmentFacts::class.java, StreamFacts::class.java, PcmHealth::class.java, Observation::class.java, Operator::class.java, Quarter::class.java, Breadcrumb::class.java)
+        val facts = listOf(
+            EngineFacts::class.java,
+            EnvironmentFacts::class.java,
+            StreamFacts::class.java,
+            PcmHealth::class.java,
+            Observation::class.java,
+            Operator::class.java,
+            Quarter::class.java,
+            Breadcrumb::class.java,
+            JvmCrashRecord::class.java,
+        )
         val scalars = setOf(Int::class.javaObjectType, Long::class.javaObjectType, Boolean::class.javaObjectType, Double::class.javaObjectType)
         for (type in facts) for (field in type.declaredFields) {
             val t = field.type
@@ -347,7 +371,169 @@ class DiagnosticsTest {
     @Test fun stageCodesAreClosedAndCountersArePreserved() {
         assertEquals(Breadcrumb(Phase.OPEN_ENC, 57), previousBreadcrumb(57L * 256 + 6))
         assertEquals(Breadcrumb(Phase.IDLE, 0), previousBreadcrumb(0))
+        assertEquals(12, Phase.OPEN_MING_DIT.ordinal)
+        assertEquals(13, Phase.OPEN_MING_WAVE.ordinal)
+        assertEquals(14, Phase.OPEN_MING_PREFILL.ordinal)
+        assertEquals(15, Phase.OPEN_MING_DECODE.ordinal)
+        assertEquals(Breadcrumb(Phase.OPEN_MING_DIT, 9), previousBreadcrumb(9L * 256 + 12))
+        assertEquals(Breadcrumb(Phase.OPEN_MING_WAVE, 10), previousBreadcrumb(10L * 256 + 13))
+        assertEquals(Breadcrumb(Phase.OPEN_MING_PREFILL, 11), previousBreadcrumb(11L * 256 + 14))
+        assertEquals(Breadcrumb(Phase.OPEN_MING_DECODE, 12), previousBreadcrumb(12L * 256 + 15))
         assertNull(previousBreadcrumb(255))
         assertNull(previousBreadcrumb(-1))
+    }
+
+    @Test fun exitHintClassifiesWhitelistPatternsWithoutLeakingText() {
+        assertEquals(ExitHint.NONE, classifyExitHint(null))
+        assertEquals(ExitHint.NONE, classifyExitHint("   "))
+        assertEquals(
+            ExitHint.FGS_NOT_IN_TIME,
+            classifyExitHint("Context.startForegroundService() did not then call Service.startForeground() / ForegroundServiceDidNotStartInTimeException"),
+        )
+        assertEquals(
+            ExitHint.FGS_NOT_ALLOWED,
+            classifyExitHint("ForegroundServiceStartNotAllowedException: secret /data/user/0/foo"),
+        )
+        assertEquals(
+            ExitHint.FGS_TIMEOUT,
+            classifyExitHint("dataSync timeout after 6h"),
+        )
+        assertEquals(ExitHint.MEMORY_LIMITER, classifyExitHint("MemoryLimiter:AnonSwap kill"))
+        assertEquals(ExitHint.OOM, classifyExitHint("java.lang.OutOfMemoryError: Failed to allocate"))
+        assertEquals(ExitHint.OOM, classifyExitHint("killed by oom"))
+        assertEquals(ExitHint.OTHER, classifyExitHint("room bloom doom cleanup"))
+        assertEquals(ExitHint.SECURITY, classifyExitHint("SecurityException: private"))
+        assertEquals(ExitHint.ILLEGAL_STATE, classifyExitHint("IllegalStateException"))
+        assertEquals(ExitHint.CLASS_CAST, classifyExitHint("ClassCastException"))
+        assertEquals(ExitHint.UNSATISFIED_LINK, classifyExitHint("UnsatisfiedLinkError"))
+        assertEquals(ExitHint.TRANSACTION_TOO_LARGE, classifyExitHint("TransactionTooLargeException"))
+        assertEquals(ExitHint.OTHER, classifyExitHint("some arbitrary secret description"))
+
+        val rendered = diagnosticSnapshot(
+            env.copy(
+                previousExit = Exit.OTHER,
+                previousExitCode = 17,
+                previousSubreason = 3,
+                previousPssMb = 512L,
+                previousRssMb = 1024L,
+                previousExitHint = ExitHint.MEMORY_LIMITER,
+                previousJvmCrash = CrashKind.OOM,
+                previousJvmThread = CrashThread.WORKER,
+                previousJvmSite = CrashSite.ENGINE_BRIDGE,
+            ),
+            EngineFacts(
+                init = InitState.OPEN_FAILED,
+                initStep = InitStep.OPEN_NATIVE,
+                initError = CrashKind.UNSATISFIED_LINK,
+            ),
+            emptyList(),
+        ).report
+        assertTrue(rendered.contains("previous_exit_code=17\n"))
+        assertTrue(rendered.contains("previous_subreason=3\n"))
+        assertTrue(rendered.contains("previous_pss_mb=512\n"))
+        assertTrue(rendered.contains("previous_rss_mb=1024\n"))
+        assertTrue(rendered.contains("previous_exit_hint=MEMORY_LIMITER\n"))
+        assertTrue(rendered.contains("previous_jvm_crash=OOM\n"))
+        assertTrue(rendered.contains("previous_jvm_thread=WORKER\n"))
+        assertTrue(rendered.contains("previous_jvm_site=ENGINE_BRIDGE\n"))
+        assertTrue(rendered.contains("init_step=OPEN_NATIVE\n"))
+        assertTrue(rendered.contains("init_error=UNSATISFIED_LINK\n"))
+    }
+
+    @Test fun jvmCrashBreadcrumbRoundTripsConsumesOnceAndChainsHandler() {
+        assertEquals(CrashKind.NONE, classifyCrashKind(null))
+        assertEquals(CrashKind.OOM, classifyCrashKind(OutOfMemoryError("secret")))
+        assertEquals(CrashKind.UNSATISFIED_LINK, classifyCrashKind(UnsatisfiedLinkError("lib.so")))
+        assertEquals(CrashKind.INIT_ERROR, classifyCrashKind(NoClassDefFoundError("Foo")))
+        assertEquals(CrashKind.SECURITY, classifyCrashKind(SecurityException("denied")))
+        assertEquals(CrashKind.ILLEGAL_STATE, classifyCrashKind(IllegalStateException("bad")))
+        assertEquals(CrashKind.CLASS_CAST, classifyCrashKind(ClassCastException("cast")))
+        assertEquals(CrashKind.NPE, classifyCrashKind(NullPointerException("null")))
+        assertEquals(CrashKind.IO, classifyCrashKind(IOException("disk")))
+        assertEquals(CrashKind.OTHER, classifyCrashKind(IllegalArgumentException("arg")))
+
+        assertEquals(CrashThread.UNKNOWN, classifyCrashThread(null))
+        assertEquals(CrashThread.MAIN, classifyCrashThread("main"))
+        assertEquals(CrashThread.WORKER, classifyCrashThread("BellbirdWorker-3"))
+        assertEquals(CrashThread.ASYNC_INIT, classifyCrashThread("BellbirdAsyncInit"))
+        assertEquals(CrashThread.PREVIEW, classifyCrashThread("BellbirdPreviewPlayer"))
+        assertEquals(CrashThread.MUSIC, classifyCrashThread("BellbirdMusicLoop"))
+        assertEquals(CrashThread.TTS_BINDER, classifyCrashThread("Binder:1234_5"))
+        assertEquals(CrashThread.AIDL, classifyCrashThread("BellbirdAidlEngine"))
+        assertEquals(CrashThread.OTHER, classifyCrashThread("secret-user-thread"))
+
+        val appErr = IllegalStateException("private /data/book.txt")
+        appErr.stackTrace = arrayOf(
+            StackTraceElement("android.os.Looper", "loop", "Looper.java", 1),
+            StackTraceElement("io.bellbird.tts.channels.ModelsChannelHandler", "handle", "ModelsChannelHandler.kt", 633),
+        )
+        assertEquals(CrashSite.MODELS_CH, classifyCrashSite(appErr.stackTrace))
+        assertEquals(
+            CrashSite.FRAMEWORK,
+            classifyCrashSite(arrayOf(StackTraceElement("android.app.ActivityThread", "main", "AT.java", 1))),
+        )
+        assertEquals(CrashSite.UNKNOWN, classifyCrashSite(emptyArray()))
+
+        assertNull(JvmCrashBreadcrumb.decode(null))
+        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(1, 2, 3)))
+        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(1, 1, 1, 99)))
+        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(120, 1, 1, 1)))
+        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(0, 0, 0, 1)))
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("bb-crash-test").toFile()
+        try {
+            val file = File(tmpDir, "jvm_crash.code")
+            var chainedThread: Thread? = null
+            var chainedThrowable: Throwable? = null
+            val handler = JvmCrashBreadcrumb.createHandler(
+                fileProvider = { file },
+                previous = { t, e ->
+                    chainedThread = t
+                    chainedThrowable = e
+                },
+            )
+            val fakeThread = Thread("BellbirdWorker-7")
+            handler.uncaughtException(fakeThread, appErr)
+            assertSame(fakeThread, chainedThread)
+            assertSame(appErr, chainedThrowable)
+            assertEquals(4L, file.length())
+
+            val consumed = JvmCrashBreadcrumb.consumePrevious(file)
+            assertEquals(
+                JvmCrashRecord(CrashKind.ILLEGAL_STATE, CrashThread.WORKER, CrashSite.MODELS_CH),
+                consumed,
+            )
+            assertFalse(file.exists())
+            assertNull(JvmCrashBreadcrumb.consumePrevious(file))
+
+            // Unwritable file path must never block chaining to the previous handler.
+            chainedThrowable = null
+            val brokenHandler = JvmCrashBreadcrumb.createHandler(
+                fileProvider = { tmpDir },
+                previous = { _, e -> chainedThrowable = e },
+            )
+            brokenHandler.uncaughtException(fakeThread, appErr)
+            assertSame(appErr, chainedThrowable)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test fun recordInitThrowableTransitionsLoadingToOpenFailed() {
+        val original = Diagnostics.engine
+        try {
+            Diagnostics.engine = EngineFacts(
+                init = InitState.LOADING,
+                packInit = InitState.LOADING,
+                initStep = InitStep.OPEN_NATIVE,
+            )
+            Diagnostics.recordInitThrowable(IllegalStateException("secret"))
+            assertEquals(InitState.OPEN_FAILED, Diagnostics.engine.init)
+            assertEquals(InitState.OPEN_FAILED, Diagnostics.engine.packInit)
+            assertEquals(InitStep.OPEN_NATIVE, Diagnostics.engine.initStep)
+            assertEquals(CrashKind.ILLEGAL_STATE, Diagnostics.engine.initError)
+        } finally {
+            Diagnostics.engine = original
+        }
     }
 }

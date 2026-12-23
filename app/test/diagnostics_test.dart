@@ -286,4 +286,68 @@ void main() {
       expect(calls, 2);
     },
   );
+
+  testWidgets(
+    'refresh button reloads snapshot, clears stale self-check export, and disables while running',
+    (tester) async {
+      const channel = MethodChannel('io.bellbird.tts/tts');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final pendingCheck = Completer<Map<String, String>>();
+      final discarded = <Object?>[];
+      var snapshotCalls = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getDiagnosticSnapshot':
+            snapshotCalls++;
+            return {
+              'report': snapshotCalls == 1 ? 'init=LOADING' : 'init=READY',
+            };
+          case 'runSelfCheck':
+            return pendingCheck.future;
+          case 'discardSelfCheck':
+            discarded.add(call.arguments);
+            return null;
+          default:
+            fail('Unexpected method: ${call.method}');
+        }
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.en),
+            child: DiagnosticsPage(
+              bridge: AndroidVoicePlatformBridge(),
+              palette: MorandiPalette.slateMist,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('init=LOADING'), findsOneWidget);
+      final refresh = find.byKey(const Key('diagnostics_refresh'));
+      expect(refresh, findsOneWidget);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(snapshotCalls, 2);
+      expect(find.text('init=READY'), findsOneWidget);
+
+      await tester.tap(find.text('Run 5s Self-Check'));
+      await tester.pump();
+      expect(tester.widget<IconButton>(refresh).onPressed, isNull);
+      pendingCheck.complete({
+        'report': 'self check report',
+        'verdict': 'HEALTHY',
+        'exportId': '42',
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Save test WAV'), findsOneWidget);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(snapshotCalls, 3);
+      expect(discarded, ['42']);
+      expect(find.text('Save test WAV'), findsNothing);
+      expect(find.text('init=READY'), findsOneWidget);
+    },
+  );
 }

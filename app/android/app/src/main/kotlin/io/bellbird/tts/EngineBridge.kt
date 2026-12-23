@@ -9,6 +9,8 @@ import android.util.Log
 import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.EngineFacts
 import io.bellbird.tts.diagnostics.InitState
+import io.bellbird.tts.diagnostics.InitStep
+import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
 import io.bellbird.tts.diagnostics.PackState
 import io.bellbird.tts.diagnostics.previousBreadcrumb
 import io.bellbird.tts.engine.EngineAccelCoordinator
@@ -289,7 +291,15 @@ object EngineBridge {
     private var lastInitError: String? = null
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
-    private val initGate = EngineInitGate(cachedVoices)
+    private val initGate = EngineInitGate(
+        voices = cachedVoices,
+        onInitThrowable = { t ->
+            Diagnostics.recordInitThrowable(t, markOpenFailed = !initGateInitializedSafe())
+            Log.e(TAG, "Engine init throwable: ${t.javaClass.simpleName}")
+        },
+    )
+
+    private fun initGateInitializedSafe(): Boolean = runCatching { initGate.initialized }.getOrDefault(false)
     private val initProgressBus = EngineInitProgressBus()
 
     val latestInitProgress: EngineInitProgress?
@@ -402,7 +412,9 @@ object EngineBridge {
     private val breadcrumbLock = Any()
     private var installed = false
     internal fun installBreadcrumb(context: Context) = synchronized(breadcrumbLock) {
+        JvmCrashBreadcrumb.installHandler(context)
         if (!installed) {
+            Diagnostics.previousJvmCrash = JvmCrashBreadcrumb.consumePrevious(context)
             Diagnostics.previous = runCatching {
                 val file = File(context.noBackupFilesDir, "synthesis.stage")
                 android.os.ParcelFileDescriptor.open(
@@ -660,7 +672,23 @@ object EngineBridge {
 
     private fun initializeLocked(appCtx: Context): Boolean {
         installBreadcrumb(appCtx)
-        Diagnostics.engine = EngineFacts(init = InitState.LOADING)
+        Diagnostics.engine = EngineFacts(init = InitState.LOADING, initStep = InitStep.VOICES_DIR)
+        return try {
+            initializeLockedBody(appCtx)
+        } catch (t: Throwable) {
+            Diagnostics.recordInitThrowable(t, markOpenFailed = true)
+            val err = "引擎初始化异常（${t.javaClass.simpleName}）"
+            synchronized(snapshotLock) {
+                activeSnapshot = null
+                lastInitError = err
+            }
+            emitInitProgress(EngineInitProgress.STAGE_FAILED)
+            Log.e(TAG, "Bellbird native engine initialization failed: ${t.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun initializeLockedBody(appCtx: Context): Boolean {
         emitInitProgress(EngineInitProgress.STAGE_DISCOVERING)
         val bundledBackends = resolveBundledAccelBackends(appCtx)
         Diagnostics.engine = Diagnostics.engine.copy(
@@ -684,6 +712,7 @@ object EngineBridge {
 
         // Build self-contained per-source bundles: each model source is coupled strictly to its
         // OWN accelerator graphs & anchors (filesystem sources strictly stage empty accel map).
+        Diagnostics.engine = Diagnostics.engine.copy(initStep = InitStep.SCAN_PACKS)
         val localApkModels = EngineAccelCoordinator.listQttsAssets(appCtx.assets, "APK asset")
         val localApkSource = ModelSourceBundle<ModelSourcePayload>(
             tier = ModelSourceTier.LOCAL_APK,
@@ -827,7 +856,7 @@ object EngineBridge {
                     tier = source.tier,
                     version = packCode,
                     isPack = bbPack != null,
-                )
+                ).copy(initStep = InitStep.STAGE_ACCEL)
                 when (val payload = source.payload) {
                     is ModelSourcePayload.AssetPayload -> {
                         // Do NOT seed bundled voice anchors here: defer until openModel succeeds
@@ -876,6 +905,7 @@ object EngineBridge {
             },
             openModel = { source, modelName, cacheDir ->
                 Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
+                    .copy(initStep = InitStep.OPEN_NATIVE)
                 val initStage = if (
                     "litert" in bundledBackends &&
                     isFirstRunLiteRtCompile(File(cacheDir))
@@ -952,6 +982,7 @@ object EngineBridge {
             },
             onFirstError = { err -> firstFailure = err },
             onModelOpened = { source, modelName ->
+                Diagnostics.engine = Diagnostics.engine.copy(initStep = InitStep.SEED_ANCHORS)
                 // Sync bundled built-in voice anchors only for TTS models; music models skip
                 // speaker-anchor seeding and voicesDir reload so empty voices never warn or fail.
                 val loadedModality = nativeModelModality()
@@ -991,6 +1022,7 @@ object EngineBridge {
                     Diagnostics.engine = Diagnostics.engine.copy(anchorReload = null)
                 }
                 // Finalize atomic engine snapshot before EngineInitGate refreshes cachedVoices and releases initialized=true.
+                Diagnostics.engine = Diagnostics.engine.copy(initStep = InitStep.FINALIZE)
                 val loadedOutputHz = nativeOutputSampleRate().takeIf { it > 0 } ?: 0
                 val localStamp = when (source.payload) {
                     is ModelSourcePayload.DirectoryPayload -> lastOpenedLocalStamp
@@ -1031,6 +1063,7 @@ object EngineBridge {
                 }
                 SupportedLanguagesCache.publish(loadedSupportedLanguages, appCtx)
                 Diagnostics.engine = Diagnostics.engine.progress(InitState.READY)
+                    .copy(initStep = InitStep.DONE)
                 Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
             },
         )

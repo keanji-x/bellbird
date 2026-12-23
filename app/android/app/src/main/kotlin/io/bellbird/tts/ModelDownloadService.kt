@@ -517,6 +517,31 @@ class ModelDownloadService : Service() {
                 .build()
         }
 
+        internal fun <T> buildNotificationWithFallback(
+            ensureChannel: () -> Unit,
+            buildPrimary: () -> T,
+            buildFallback: () -> T,
+            onError: (Throwable) -> Unit = {},
+        ): T {
+            runCatching { ensureChannel() }.onFailure(onError)
+            return runCatching { buildPrimary() }
+                .onFailure(onError)
+                .getOrElse { buildFallback() }
+        }
+
+        private fun buildFallbackNotification(context: Context, fileName: String): Notification {
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            return builder
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(if (fileName.isNotEmpty()) fileName else "Bellbird")
+                .build()
+        }
+
         private data class NotificationCopy(
             val title: String,
             val text: String,
@@ -536,10 +561,15 @@ class ModelDownloadService : Service() {
         val snapshot = controller.prepareStartCommand(instanceId, intentFileName, intentPct, intentState)
         // Android 14+ requires startForeground() even when stop() raced ahead before
         // onStartCommand was dispatched, otherwise ForegroundServiceDidNotStartInTimeException.
-        ensureChannel(this)
-        val promoted = startForegroundCompat(
-            buildNotification(this, snapshot.fileName, snapshot.progressPct, snapshot.state),
+        val notification = buildNotificationWithFallback(
+            ensureChannel = { ensureChannel(this) },
+            buildPrimary = {
+                buildNotification(this, snapshot.fileName, snapshot.progressPct, snapshot.state)
+            },
+            buildFallback = { buildFallbackNotification(this, snapshot.fileName) },
+            onError = { e -> Log.w(TAG, "Notification prep failed: ${e.javaClass.simpleName}") },
         )
+        val promoted = startForegroundCompat(notification)
         if (!promoted) {
             controller.onForegroundFailed(instanceId)
             stopSelf(startId)

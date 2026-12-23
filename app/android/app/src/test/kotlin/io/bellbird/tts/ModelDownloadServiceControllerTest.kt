@@ -327,4 +327,38 @@ class ModelDownloadServiceControllerTest {
         assertTrue(controller.stop(token))
         assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
     }
+
+    @Test
+    fun notificationBuilderFallsBackCleanlyWhenChannelOrPrimaryThrows() {
+        val errors = mutableListOf<Throwable>()
+        // Channel failure does not block primary notification.
+        val primaryOnChannelError = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { throw SecurityException("channel blocked") },
+            buildPrimary = { "primary" },
+            buildFallback = { "fallback" },
+            onError = { errors.add(it) },
+        )
+        assertEquals("primary", primaryOnChannelError)
+        assertEquals(1, errors.size)
+
+        // Primary failure returns minimal fallback without throwing.
+        val fallbackOnPrimaryError = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = {},
+            buildPrimary = { throw IllegalStateException("pending intent failed") },
+            buildFallback = { "fallback" },
+            onError = { errors.add(it) },
+        )
+        assertEquals("fallback", fallbackOnPrimaryError)
+        assertEquals(2, errors.size)
+
+        // Both failing still returns fallback cleanly.
+        val fallbackOnBoth = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { throw RuntimeException("channel err") },
+            buildPrimary = { throw RuntimeException("primary err") },
+            buildFallback = { "minimal" },
+            onError = { errors.add(it) },
+        )
+        assertEquals("minimal", fallbackOnBoth)
+        assertEquals(4, errors.size)
+    }
 }
