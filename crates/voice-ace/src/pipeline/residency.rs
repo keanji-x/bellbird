@@ -8,11 +8,11 @@ use std::{
     time::Duration,
 };
 use voice_contract::{CancelToken, TtsError};
-use voice_runtime::{LoadedModel, ResidencyState};
+use voice_runtime::{LoadedModel, PerfHint, ResidencyState};
 use crate::{
     config::{AceConfig, LM_WIDTH},
     dspark_flash,
-    invalid, perf_hint_from_env, ExpectedRecurrent, Flash,
+    invalid, ExpectedRecurrent, Flash,
 };
 use super::AceMusicPipeline;
 
@@ -244,30 +244,30 @@ impl Drop for ResidentNpuGroups {
 }
 
 impl AceMusicPipeline {
-    fn open_group(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, TtsError> {
+    fn open_group(&self, cfg: &AceConfig, ids: &[&str], initial_perf: PerfHint, cancel: &CancelToken) -> Result<Flash, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         #[cfg(test)]
         if let Some(factory) = &self.backend_factory {
             let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-            return Flash::from_backend(factory(), &self.bundle_dir, ids, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())));
+            return Flash::from_backend(factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())));
         }
         match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-                Flash::from_backend(be.clone(), &self.bundle_dir, ids, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())))
+                Flash::from_backend(be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())))
             }
-            None => Flash::open_with_dirs(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets),
+            None => Flash::open_with_dirs_perf(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets, initial_perf),
         }
     }
 
-    fn open_and_activate_checked(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken) -> Result<Flash, OpenGroupError> {
+    fn open_and_activate_checked(&self, cfg: &AceConfig, ids: &[&str], initial_perf: PerfHint, cancel: &CancelToken) -> Result<Flash, OpenGroupError> {
         if cancel.is_cancelled() { return Err(OpenGroupError::Cancelled); }
         if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {
             return Err(OpenGroupError::Unhealthy(TtsError::Internal(
                 "NPU backend health is poisoned".into(),
             )));
         }
-        let flash = self.open_group(cfg, ids, cancel).map_err(|err| match err {
+        let flash = self.open_group(cfg, ids, initial_perf, cancel).map_err(|err| match err {
             TtsError::Cancelled => OpenGroupError::Cancelled,
             other => OpenGroupError::Failed(other),
         })?;
@@ -420,6 +420,7 @@ impl AceMusicPipeline {
         cfg: &AceConfig,
         slot: NpuGroupSlot,
         ids: &[&str],
+        perf: PerfHint,
         allow_evict_other: bool,
         cancel: &CancelToken,
     ) -> Result<Arc<Flash>, TtsError> {
@@ -436,6 +437,7 @@ impl AceMusicPipeline {
         };
         if let Some(flash) = existing {
             if flash.residency() == ResidencyState::Active && flash.is_healthy() {
+                flash.set_perf_hint(perf);
                 return Ok(flash);
             }
         }
@@ -461,7 +463,7 @@ impl AceMusicPipeline {
         ResidentNpuGroups::park_and_drop_detached(detached_target);
         ResidentNpuGroups::park_and_drop_detached(detached_other);
 
-        let flash = match self.open_and_activate_checked(cfg, ids, cancel) {
+        let flash = match self.open_and_activate_checked(cfg, ids, perf, cancel) {
             Ok(f) => Arc::new(f),
             Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
             Err(OpenGroupError::Unhealthy(err)) => {
@@ -484,7 +486,7 @@ impl AceMusicPipeline {
                 };
                 drop(evicted_cache);
                 ResidentNpuGroups::park_and_drop_detached(evicted_other);
-                match self.open_and_activate_checked(cfg, ids, cancel) {
+                match self.open_and_activate_checked(cfg, ids, perf, cancel) {
                     Ok(f) => Arc::new(f),
                     Err(OpenGroupError::Unhealthy(u_err)) => {
                         self.evict_unhealthy_slots();
@@ -525,6 +527,8 @@ impl AceMusicPipeline {
         cfg: &AceConfig,
         lm_ids: &[&str],
         flow_ids: &[&str],
+        lm_perf: PerfHint,
+        flow_perf: PerfHint,
         cancel: &CancelToken,
     ) -> Result<Option<DualFlashPair>, TtsError> {
         let dual_enabled = self
@@ -535,8 +539,8 @@ impl AceMusicPipeline {
         if !dual_enabled {
             return Ok(None);
         }
-        let _lm = self.ensure_resident_slot(cfg, NpuGroupSlot::Lm, lm_ids, true, cancel)?;
-        let _flow = self.ensure_resident_slot(cfg, NpuGroupSlot::Flow, flow_ids, true, cancel)?;
+        let _lm = self.ensure_resident_slot(cfg, NpuGroupSlot::Lm, lm_ids, lm_perf, true, cancel)?;
+        let _flow = self.ensure_resident_slot(cfg, NpuGroupSlot::Flow, flow_ids, flow_perf, true, cancel)?;
         let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
         if guard.dual_residency_enabled {
             if let (Some((_, lm)), Some((_, flow))) = (guard.lm.as_ref(), guard.flow.as_ref()) {
@@ -549,7 +553,7 @@ impl AceMusicPipeline {
     /// Open a transient Stage 1 text-encoder group. On single-group devices, proactively parks
     /// resident LM/DiT slots first; on dual-group devices, retries once after parking resident
     /// slots on non-cancelled open/activate failure WITHOUT disabling `dual_residency_enabled`.
-    pub(super) fn with_ephemeral_group<T>(&self, cfg: &AceConfig, ids: &[&str], cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
+    pub(super) fn with_ephemeral_group<T>(&self, cfg: &AceConfig, ids: &[&str], perf: PerfHint, cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let (pre_lm, pre_flow, pre_cache) = {
             let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
@@ -566,7 +570,7 @@ impl AceMusicPipeline {
         drop(pre_cache);
         ResidentNpuGroups::park_and_drop_detached(pre_lm);
         ResidentNpuGroups::park_and_drop_detached(pre_flow);
-        let flash = match self.open_and_activate_checked(cfg, ids, cancel) {
+        let flash = match self.open_and_activate_checked(cfg, ids, perf, cancel) {
             Ok(f) => f,
             Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
             Err(OpenGroupError::Unhealthy(err)) => {
@@ -589,7 +593,7 @@ impl AceMusicPipeline {
                 if !parked_any {
                     return Err(err);
                 }
-                self.open_and_activate_checked(cfg, ids, cancel).map_err(|e| match e {
+                self.open_and_activate_checked(cfg, ids, perf, cancel).map_err(|e| match e {
                     OpenGroupError::Unhealthy(u_err) => {
                         self.evict_unhealthy_slots();
                         u_err
@@ -612,10 +616,11 @@ impl AceMusicPipeline {
         cfg: &AceConfig,
         slot: NpuGroupSlot,
         ids: &[&str],
+        perf: PerfHint,
         cancel: &CancelToken,
         f: impl FnOnce(&Arc<Flash>) -> Result<T, TtsError>,
     ) -> Result<T, TtsError> {
-        let flash = self.ensure_resident_slot(cfg, slot, ids, true, cancel)?;
+        let flash = self.ensure_resident_slot(cfg, slot, ids, perf, true, cancel)?;
         let res = f(&flash);
         let unhealthy = !flash.is_healthy();
         let non_cancel_err = res.as_ref().is_err_and(|e| !matches!(e, TtsError::Cancelled));
@@ -630,9 +635,10 @@ impl AceMusicPipeline {
         cfg: &AceConfig,
         slot: NpuGroupSlot,
         ids: &[&str],
+        perf: PerfHint,
         cancel: &CancelToken,
         f: impl FnOnce(&Flash) -> Result<T, TtsError>,
     ) -> Result<T, TtsError> {
-        self.with_resident_slot_arc(cfg, slot, ids, cancel, |flash| f(flash))
+        self.with_resident_slot_arc(cfg, slot, ids, perf, cancel, |flash| f(flash))
     }
 }

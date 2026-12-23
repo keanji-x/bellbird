@@ -18,6 +18,42 @@ internal object MusicThermalPolicy {
     const val STATUS_SEVERE = 3
     const val STATUS_CRITICAL = 4
 
+    // Battery temperature thresholds in tenths of °C (BatteryManager.EXTRA_TEMPERATURE).
+    const val BATTERY_LIGHT_TENTHS_C = 395
+    const val BATTERY_MODERATE_TENTHS_C = 430
+    const val BATTERY_CRITICAL_TENTHS_C = 465
+
+    /**
+     * Maps Android `BatteryManager.EXTRA_TEMPERATURE` (tenths of °C) to a normalized thermal
+     * level matching `PowerManager.THERMAL_STATUS_*` (`0..4`). Non-positive or unavailable
+     * readings fail safe to [STATUS_NONE].
+     */
+    fun batteryTenthsCToThermalLevel(tenthsC: Int): Int = when {
+        tenthsC < BATTERY_LIGHT_TENTHS_C -> STATUS_NONE
+        tenthsC < BATTERY_MODERATE_TENTHS_C -> STATUS_LIGHT
+        tenthsC < BATTERY_CRITICAL_TENTHS_C -> STATUS_MODERATE
+        else -> STATUS_CRITICAL
+    }
+
+    /** Computes the native NPU thermal level as `max(normalizedOsLevel, batteryLevel)`. */
+    fun effectiveThermalLevel(osStatus: Int, batteryTenthsC: Int): Int {
+        val osLevel = osStatus.coerceIn(STATUS_NONE, STATUS_CRITICAL)
+        return maxOf(osLevel, batteryTenthsCToThermalLevel(batteryTenthsC))
+    }
+
+    /**
+     * Resolves prebuffer backoff advice separately from native NPU PerfHint scaling:
+     * OS and battery-driven thermal states up through `MODERATE` keep prebuffering flowing
+     * smoothly on `npuReleased` (`NORMAL`) without artificial 50% / 3 s stalls. Only true
+     * OS `SEVERE`/`CRITICAL` or battery `>= 46.5 °C` triggers prebuffer backoff/pause.
+     */
+    fun fromPrebufferStatus(osStatus: Int, batteryTenthsC: Int): MusicThermalAdvice =
+        if (batteryTenthsCToThermalLevel(batteryTenthsC) >= STATUS_CRITICAL) {
+            CRITICAL
+        } else {
+            fromStatus(osStatus)
+        }
+
     val NORMAL = MusicThermalAdvice(
         levelName = "normal",
         prebufferTriggerRatio = 0.30,
@@ -48,10 +84,110 @@ internal object MusicThermalPolicy {
     )
 
     fun fromStatus(status: Int): MusicThermalAdvice = when {
-        status <= STATUS_LIGHT -> NORMAL
-        status == STATUS_MODERATE -> MODERATE
+        status <= STATUS_MODERATE -> NORMAL
         status == STATUS_SEVERE -> SEVERE
         else -> CRITICAL
+    }
+}
+
+/**
+ * Serializes OS thermal status and battery temperature updates together with native delivery
+ * under a single lock so concurrent init workers and broadcast receivers can never deliver
+ * out-of-order levels, overwrite newer live receiver samples with stale sticky readings, or
+ * suppress retry after a failed native call.
+ */
+internal class ThermalStatusPublisher(
+    private val notifyNative: (Int) -> Boolean,
+) {
+    private val lock = Any()
+    private var nativeReady = false
+    private var osLevel = MusicThermalPolicy.STATUS_NONE
+    private var osFromLiveUpdate = false
+    private var batteryTenthsC = -1
+    private var batteryFromLiveUpdate = false
+    private var lastDeliveredLevel = -1
+
+    fun currentOsLevel(): Int = synchronized(lock) { osLevel }
+
+    fun currentBatteryTenthsC(): Int = synchronized(lock) { batteryTenthsC }
+
+    /**
+     * Enables native delivery and publishes the initial combined level.
+     * Pre-init seed values only populate state when no live callback has already been recorded.
+     */
+    fun initialize(initialOsLevel: Int?, initialBatteryTenthsC: Int) {
+        synchronized(lock) {
+            nativeReady = true
+            if (initialOsLevel != null && !osFromLiveUpdate) {
+                osLevel = initialOsLevel.coerceIn(
+                    MusicThermalPolicy.STATUS_NONE,
+                    MusicThermalPolicy.STATUS_CRITICAL,
+                )
+            }
+            if (initialBatteryTenthsC > 0 && !batteryFromLiveUpdate) {
+                batteryTenthsC = initialBatteryTenthsC
+            }
+            publishLocked()
+        }
+    }
+
+    /** Records a live OS thermal level update and publishes if effective level changed (or prior send failed). */
+    fun updateOsLevel(level: Int) {
+        synchronized(lock) {
+            osLevel = level.coerceIn(
+                MusicThermalPolicy.STATUS_NONE,
+                MusicThermalPolicy.STATUS_CRITICAL,
+            )
+            osFromLiveUpdate = true
+            publishLocked()
+        }
+    }
+
+    /** Records a live battery temperature update (tenths of °C) and publishes if needed. */
+    fun updateBatteryTemperature(tenthsC: Int) {
+        if (tenthsC <= 0) return
+        synchronized(lock) {
+            batteryTenthsC = tenthsC
+            batteryFromLiveUpdate = true
+            publishLocked()
+        }
+    }
+
+    /** Records both OS and battery inputs atomically without clobbering live readings with pre-init seeds. */
+    fun updateInputs(
+        osLevel: Int,
+        batteryTenthsC: Int,
+        isLiveOs: Boolean = true,
+        isLiveBattery: Boolean = true,
+    ) {
+        synchronized(lock) {
+            if (isLiveOs || !osFromLiveUpdate) {
+                this.osLevel = osLevel.coerceIn(
+                    MusicThermalPolicy.STATUS_NONE,
+                    MusicThermalPolicy.STATUS_CRITICAL,
+                )
+                if (isLiveOs) {
+                    osFromLiveUpdate = true
+                }
+            }
+            if (batteryTenthsC > 0 && (isLiveBattery || !batteryFromLiveUpdate)) {
+                this.batteryTenthsC = batteryTenthsC
+                if (isLiveBattery) {
+                    batteryFromLiveUpdate = true
+                }
+            }
+            publishLocked()
+        }
+    }
+
+    private fun publishLocked() {
+        if (!nativeReady) return
+        val effective = MusicThermalPolicy.effectiveThermalLevel(osLevel, batteryTenthsC)
+        if (effective != lastDeliveredLevel) {
+            if (notifyNative(effective)) {
+                lastDeliveredLevel = effective
+            }
+        }
     }
 }
 
@@ -68,6 +204,15 @@ internal class MusicPrebufferThermalGate(
 
     fun updateStatus(status: Int): MusicThermalAdvice {
         val next = MusicThermalPolicy.fromStatus(status)
+        synchronized(monitor) {
+            advice = next
+            monitor.notifyAll()
+        }
+        return next
+    }
+
+    fun updateState(osStatus: Int, batteryTenthsC: Int): MusicThermalAdvice {
+        val next = MusicThermalPolicy.fromPrebufferStatus(osStatus, batteryTenthsC)
         synchronized(monitor) {
             advice = next
             monitor.notifyAll()

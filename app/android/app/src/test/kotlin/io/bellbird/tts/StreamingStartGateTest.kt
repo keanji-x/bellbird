@@ -1014,4 +1014,40 @@ class StreamingStartGateTest {
         assertTrue("Must NOT falsely open at 23s (blk 1), got blk=$openBlock t=${openTimeMs}ms", openTimeMs > 23_000L)
         assertTrue("Must open after blk 2+, got blk=$openBlock", openBlock >= 2)
     }
+
+    @Test
+    fun withIsBackgroundFlagInsertsOverridesAndPreservesTypesAndEscaping() {
+        val base = """{"caption":"warm \"lofi\"\nbeat","duration_secs":28.16,"seed":18446744073709551615,"continue_rolling":false}"""
+        val bg = io.bellbird.tts.music.withIsBackgroundFlag(base, isBackground = true)
+        assertTrue(bg.contains("\"is_background\":true"))
+        assertTrue(bg.contains("\"seed\":18446744073709551615"))
+        assertTrue(bg.contains("\"caption\":\"warm \\\"lofi\\\"\\nbeat\""))
+
+        val fg = io.bellbird.tts.music.withIsBackgroundFlag(bg, isBackground = false)
+        assertTrue(fg.contains("\"is_background\":false"))
+        assertFalse(fg.contains("\"is_background\":true"))
+        assertTrue(fg.contains("\"seed\":18446744073709551615"))
+
+        // Nested object containing matching key must remain untouched.
+        val nested = """{"meta":{"is_background":false},"seed":18446744073709551615}"""
+        val nestedOut = io.bellbird.tts.music.withIsBackgroundFlag(nested, isBackground = true)
+        assertTrue(nestedOut.contains("\"meta\":{\"is_background\":false}"))
+        assertTrue(nestedOut.endsWith(",\"is_background\":true}"))
+
+        // Duplicate top-level keys are both updated so every parser observes the target flag.
+        val dup = """{"is_background":false,"seed":18446744073709551615,"is_background":true}"""
+        assertEquals(
+            """{"is_background":false,"seed":18446744073709551615,"is_background":false}""",
+            io.bellbird.tts.music.withIsBackgroundFlag(dup, isBackground = false),
+        )
+
+        // Empty object inserts cleanly.
+        assertEquals("""{"is_background":true}""", io.bellbird.tts.music.withIsBackgroundFlag("{}", isBackground = true))
+
+        // Idempotent when flag already matches.
+        assertEquals(bg, io.bellbird.tts.music.withIsBackgroundFlag(bg, isBackground = true))
+
+        // Malformed JSON passes through untouched.
+        assertEquals("{bad", io.bellbird.tts.music.withIsBackgroundFlag("{bad", isBackground = true))
+    }
 }

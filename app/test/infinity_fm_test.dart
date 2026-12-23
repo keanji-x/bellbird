@@ -448,35 +448,13 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 1);
     });
 
-    test('npuReleased suppresses early trigger under moderate, severe, and critical thermal levels', () async {
-      // Moderate: no early trigger during generating or at 30%; triggers at 50%.
+    test('npuReleased allows early trigger under moderate and suppresses under severe and critical thermal levels', () async {
+      // Moderate: soft-landing keeps early npuReleased overlap active immediately during generating.
       await ctrl.togglePlayPause();
       final modSeg = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.generating,
-          segmentId: modSeg,
-          thermalLevel: 'moderate',
-          npuReleased: true,
-        ),
-      );
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 9000,
-          durationMs: 30000,
-          segmentId: modSeg,
-          thermalLevel: 'moderate',
-          npuReleased: true,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isEmpty);
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 15000,
-          durationMs: 30000,
           segmentId: modSeg,
           thermalLevel: 'moderate',
           npuReleased: true,
@@ -631,7 +609,7 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 2);
     });
 
-    test('promoted streaming handoff with npuReleased=true at 0ms still obeys moderate/severe/critical thermal thresholds', () async {
+    test('promoted streaming handoff with npuReleased=true at 0ms allows moderate and obeys severe/critical thresholds', () async {
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;
 
@@ -650,7 +628,7 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 1);
       final segMod = fake.musicPrebufferCalls.last.segmentId;
 
-      // Moderate: transitioning into segMod at 0ms with npuReleased=true does NOT fire until 50%.
+      // Moderate: transitioning into segMod at 0ms with npuReleased=true triggers early overlap immediately.
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -658,30 +636,6 @@ void main() {
           durationMs: 28160,
           segmentId: segMod,
           bufferedNext: false,
-          thermalLevel: 'moderate',
-          npuReleased: true,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 11264, // 40%
-          durationMs: 28160,
-          segmentId: segMod,
-          thermalLevel: 'moderate',
-          npuReleased: true,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 14080, // 50%
-          durationMs: 28160,
-          segmentId: segMod,
           thermalLevel: 'moderate',
           npuReleased: true,
         ),
@@ -2129,19 +2083,7 @@ void main() {
       );
       await pumpEventQueue();
       expect(ctrl.thermalLevel, 'moderate');
-      expect(ctrl.prebufferTriggerRatio, 0.50);
-      expect(fake.musicPrebufferCalls, isEmpty);
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 15000,
-          durationMs: 30000,
-          segmentId: seg1,
-          thermalLevel: 'moderate',
-        ),
-      );
-      await pumpEventQueue();
+      expect(ctrl.prebufferTriggerRatio, 0.30);
       expect(fake.musicPrebufferCalls.length, 1);
 
       // Severe -> 70% threshold.
@@ -5116,8 +5058,8 @@ void main() {
       ctrl.dispose();
     });
 
-    test('P0-2 scenario 4: moderate/severe/critical thermal blocks early prebuffer in buffering', () async {
-      for (final level in ['moderate', 'severe', 'critical']) {
+    test('P0-2 scenario 4: severe/critical thermal blocks early prebuffer in buffering', () async {
+      for (final level in ['severe', 'critical']) {
         final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
         final ctrl = MusicRadioController(
           bridge: fake,

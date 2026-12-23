@@ -30,7 +30,7 @@ class MusicThermalAndSessionTest {
             -1 to MusicThermalPolicy.NORMAL,
             0 to MusicThermalPolicy.NORMAL,
             1 to MusicThermalPolicy.NORMAL,
-            2 to MusicThermalPolicy.MODERATE,
+            2 to MusicThermalPolicy.NORMAL,
             3 to MusicThermalPolicy.SEVERE,
             4 to MusicThermalPolicy.CRITICAL,
             5 to MusicThermalPolicy.CRITICAL,
@@ -100,8 +100,8 @@ class MusicThermalAndSessionTest {
         assertFalse(result)
         assertTrue("expected immediate wakeup, took ${elapsedMs}ms", elapsedMs < 500L)
 
-        // Transitioning from moderate -> critical mid-cooldown aborts prebuffer immediately.
-        gate.updateStatus(MusicThermalPolicy.STATUS_MODERATE)
+        // Transitioning from severe -> critical mid-cooldown aborts prebuffer immediately.
+        gate.updateStatus(MusicThermalPolicy.STATUS_SEVERE)
         val modStarted = CountDownLatch(1)
         val modDone = CountDownLatch(1)
         var modResult = true
@@ -234,7 +234,7 @@ class MusicThermalAndSessionTest {
     @Test
     fun criticalThermalEscalationEmitsCancellationReceiptForPrebuffer() {
         // P1-6: Simulate cooldown aborted by critical thermal status.
-        val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_MODERATE)
+        val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_SEVERE)
         val cancelled = AtomicBoolean(false)
         val done = CountDownLatch(1)
         var emittedCancelled = false
@@ -471,5 +471,175 @@ class MusicThermalAndSessionTest {
         )
         assertEquals("generating", resumedWait.state)
         assertTrue(resumedWait.isActive)
+    }
+
+    @Test
+    fun batteryTemperatureSoftLandingScalesNpuWithoutStallingPrebuffer() {
+        val batteryCases = listOf(
+            -1 to MusicThermalPolicy.STATUS_NONE,
+            0 to MusicThermalPolicy.STATUS_NONE,
+            394 to MusicThermalPolicy.STATUS_NONE,
+            395 to MusicThermalPolicy.STATUS_LIGHT,
+            429 to MusicThermalPolicy.STATUS_LIGHT,
+            430 to MusicThermalPolicy.STATUS_MODERATE,
+            464 to MusicThermalPolicy.STATUS_MODERATE,
+            465 to MusicThermalPolicy.STATUS_CRITICAL,
+            500 to MusicThermalPolicy.STATUS_CRITICAL,
+        )
+        for ((tenthsC, expected) in batteryCases) {
+            assertEquals("tenthsC=$tenthsC", expected, MusicThermalPolicy.batteryTenthsCToThermalLevel(tenthsC))
+        }
+
+        // Combined native NPU level takes max(osStatus, batteryLevel).
+        assertEquals(0, MusicThermalPolicy.effectiveThermalLevel(0, 360))
+        assertEquals(1, MusicThermalPolicy.effectiveThermalLevel(0, 395))
+        assertEquals(2, MusicThermalPolicy.effectiveThermalLevel(0, 430))
+        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(0, 465))
+        assertEquals(3, MusicThermalPolicy.effectiveThermalLevel(3, 410))
+        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(2, 470))
+
+        // Critical invariant: battery-driven Light/Moderate (39.5..46.4 C) keeps prebuffer NORMAL
+        // so playback keeps flowing smoothly on npuReleased without artificial 50% / 3s stalls.
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 395))
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 430))
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(1, 464))
+        assertEquals(MusicThermalPolicy.CRITICAL, MusicThermalPolicy.fromPrebufferStatus(0, 465))
+
+        // OS MODERATE and battery MODERATE both keep prebuffer NORMAL (0 ms cooldown, 0.30 ratio,
+        // early npuReleased overlap active) while effectiveThermalLevel still reports MODERATE (2)
+        // for native NPU scaling (LM -> Balanced, DiT -> Eco).
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(2, 350))
+        assertEquals(MusicThermalPolicy.STATUS_MODERATE, MusicThermalPolicy.effectiveThermalLevel(2, 350))
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 430))
+        assertEquals(MusicThermalPolicy.STATUS_MODERATE, MusicThermalPolicy.effectiveThermalLevel(0, 430))
+        assertEquals(MusicThermalPolicy.SEVERE, MusicThermalPolicy.fromPrebufferStatus(3, 350))
+        assertEquals(MusicThermalPolicy.CRITICAL, MusicThermalPolicy.fromPrebufferStatus(4, 350))
+
+        // DualSlotPlaybackCoordinator keeps prebuffer alive at 43.5 C (OS 0) and OS MODERATE (2),
+        // and cancels at 46.5 C (OS 0).
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_NONE)
+        val coord = io.bellbird.tts.music.DualSlotPlaybackCoordinator(
+            stateLock = lock,
+            genGuard = guard,
+            producerGen = java.util.concurrent.atomic.AtomicLong(0L),
+            livenessTransitionSeq = java.util.concurrent.atomic.AtomicLong(0L),
+            pauseSignal = io.bellbird.tts.music.PauseCrossfadeSignal(),
+            thermalGate = gate,
+            destroyed = AtomicBoolean(false),
+            nowMs = { 0L },
+        )
+        synchronized(lock) {
+            val (pg, bg) = guard.nextPrebuffer()
+            coord.activePrebufferTask = PrebufferTaskState(pg, bg, "seg_bat_1")
+            coord.prebufferInFlight = true
+            val osModerate = coord.handleThermalStateChangedLocked(osStatus = 2, batteryTenthsC = 350)
+            assertFalse(osModerate.isCritical)
+            assertEquals("normal", osModerate.levelName)
+            assertEquals(0L, gate.currentAdvice().prebufferCooldownMs)
+            assertEquals(0.30, gate.currentAdvice().prebufferTriggerRatio, 1e-9)
+            assertTrue(coord.prebufferInFlight)
+
+            val softLanding = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 435)
+            assertFalse(softLanding.isCritical)
+            assertEquals("normal", softLanding.levelName)
+            assertTrue(coord.prebufferInFlight)
+
+            val critical = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 465)
+            assertTrue(critical.isCritical)
+            assertEquals("critical", critical.levelName)
+            assertFalse(coord.prebufferInFlight)
+        }
+    }
+
+    @Test
+    fun thermalStatusPublisherSerializesInitAndReceiverAndSupportsApi28BatteryOnly() {
+        // 1. Interleaving barrier test: init worker delivering level 0 cannot be overtaken by
+        // receiver sending 4 and then overwritten by stale 0.
+        val delivered = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val initInsideNotify = CountDownLatch(1)
+        val allowInitReturn = CountDownLatch(1)
+        val firstCall = AtomicBoolean(true)
+        val pub = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+            delivered.add(level)
+            if (firstCall.compareAndSet(true, false)) {
+                initInsideNotify.countDown()
+                allowInitReturn.await(2, TimeUnit.SECONDS)
+            }
+            true
+        }
+
+        val initThread = Thread { pub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 350) }
+        val rxThread = Thread {
+            assertTrue(initInsideNotify.await(2, TimeUnit.SECONDS))
+            pub.updateBatteryTemperature(470) // level 4
+        }
+        initThread.start()
+        rxThread.start()
+        assertTrue(initInsideNotify.await(2, TimeUnit.SECONDS))
+        Thread.sleep(25L)
+        // Receiver must remain serialized behind init's publish; last delivered stays 0 -> 4.
+        assertEquals(listOf(0), delivered.toList())
+        allowInitReturn.countDown()
+        initThread.join(2_000L)
+        rxThread.join(2_000L)
+        assertEquals(listOf(0, 4), delivered.toList())
+
+        // 2. Stale sticky sample passed to initialize() must NOT overwrite an earlier live reading.
+        val staleTestOut = mutableListOf<Int>()
+        val stalePub = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+            staleTestOut.add(level)
+            true
+        }
+        stalePub.updateBatteryTemperature(470) // live reading before native ready
+        stalePub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 350) // stale sticky read
+        assertEquals(470, stalePub.currentBatteryTenthsC())
+        assertEquals(listOf(4), staleTestOut)
+
+        // 3. API 28 / null PowerManager: initialOsLevel=null still enables battery-only publication.
+        val api28Out = mutableListOf<Int>()
+        val api28Pub = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+            api28Out.add(level)
+            true
+        }
+        api28Pub.initialize(initialOsLevel = null, initialBatteryTenthsC = 435)
+        api28Pub.updateBatteryTemperature(470)
+        assertEquals(listOf(2, 4), api28Out)
+
+        // 4. Failed native delivery does NOT mark lastDeliveredLevel, so next update retries cleanly.
+        val attempts = mutableListOf<Int>()
+        var failFirst = true
+        val retryPub = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+            attempts.add(level)
+            if (failFirst) {
+                failFirst = false
+                false
+            } else {
+                true
+            }
+        }
+        retryPub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 435)
+        retryPub.updateBatteryTemperature(435) // same level retries because prior call returned false
+        retryPub.updateBatteryTemperature(435) // deduped once delivered
+        assertEquals(listOf(2, 2), attempts)
+
+        // 5. Pre-init live updateOsLevel(4) must NOT be overwritten by stale initialize(0, 350)
+        // or non-live updateInputs(0, 350, isLiveOs=false, isLiveBattery=false).
+        val staleOsOut = mutableListOf<Int>()
+        val staleOsPub = io.bellbird.tts.music.ThermalStatusPublisher { level ->
+            staleOsOut.add(level)
+            true
+        }
+        staleOsPub.updateOsLevel(4)
+        staleOsPub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 350)
+        staleOsPub.updateInputs(osLevel = 0, batteryTenthsC = 350, isLiveOs = false, isLiveBattery = false)
+        assertEquals(4, staleOsPub.currentOsLevel())
+        assertEquals(listOf(4), staleOsOut)
+
+        // 6. Genuine live OS cooldown (4 -> 0) still transitions cleanly to 0.
+        staleOsPub.updateOsLevel(0)
+        assertEquals(0, staleOsPub.currentOsLevel())
+        assertEquals(listOf(4, 0), staleOsOut)
     }
 }

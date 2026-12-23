@@ -248,13 +248,16 @@ impl ModelFactory for AceModelFactory {
         )?);
         let _ = assets.reclaim_vk_decoder_blob_pages();
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
-        let pipeline = Arc::new(AceMusicPipeline::with_backend_and_decoder(
-            assets,
-            bundle_dir,
-            cfg,
-            backend_arc,
-            decoder,
-        ));
+        let pipeline = Arc::new(
+            AceMusicPipeline::with_backend_and_decoder(
+                assets,
+                bundle_dir,
+                cfg,
+                backend_arc,
+                decoder,
+            )
+            .with_thermal(Arc::clone(&req.thermal)),
+        );
         Ok(Arc::new(AceLoadedModel::new(pipeline, model_id)))
     }
 }

@@ -232,7 +232,7 @@ void main() {
         isTrue,
       );
 
-      // Blocked under moderate thermal.
+      // Allowed under moderate thermal (soft-landing keeps overlap active).
       expect(
         state.canTriggerEarlyPrebuffer(
           allowAutoPrebuffer: true,
@@ -241,6 +241,23 @@ void main() {
           currentSegmentId: 'seg_1',
           npuReleased: true,
           thermalLevel: 'moderate',
+          state: MusicPlaybackState.playing,
+          bufferedNext: false,
+          prebuffering: false,
+          hasPrebufferedForSegment: false,
+        ),
+        isTrue,
+      );
+
+      // Blocked under severe thermal.
+      expect(
+        state.canTriggerEarlyPrebuffer(
+          allowAutoPrebuffer: true,
+          isPlayingFavorite: false,
+          segmentId: 'seg_1',
+          currentSegmentId: 'seg_1',
+          npuReleased: true,
+          thermalLevel: 'severe',
           state: MusicPlaybackState.playing,
           bufferedNext: false,
           prebuffering: false,

@@ -179,7 +179,7 @@ void main() {
   group('Thermal prebuffer policies', () {
     test('returns expected trigger ratios and auto-prebuffer gates', () {
       expect(prebufferTriggerRatioForThermal('normal'), 0.30);
-      expect(prebufferTriggerRatioForThermal('moderate'), 0.50);
+      expect(prebufferTriggerRatioForThermal('moderate'), 0.30);
       expect(prebufferTriggerRatioForThermal('severe'), 0.70);
       expect(prebufferTriggerRatioForThermal('critical'), 1.0);
       expect(prebufferTriggerRatioForThermal('unknown'), 0.30);
@@ -190,30 +190,32 @@ void main() {
       expect(allowsAutoPrebufferForThermal('critical'), isFalse);
     });
 
-    test('shouldTriggerEarlyPrebuffer permits only normal thermal in generating or playing', () {
+    test('shouldTriggerEarlyPrebuffer permits normal and moderate thermal in generating or playing', () {
       for (final state in MusicPlaybackState.values) {
-        final expectedNormal =
+        final expectedActive =
             state == MusicPlaybackState.generating ||
             state == MusicPlaybackState.playing;
-        expect(
-          shouldTriggerEarlyPrebuffer(
-            npuReleased: true,
-            thermalLevel: 'normal',
-            state: state,
-          ),
-          expectedNormal,
-          reason: 'npuReleased=true normal state=$state',
-        );
-        expect(
-          shouldTriggerEarlyPrebuffer(
-            npuReleased: false,
-            thermalLevel: 'normal',
-            state: state,
-          ),
-          isFalse,
-          reason: 'npuReleased=false normal state=$state',
-        );
-        for (final level in ['moderate', 'severe', 'critical', 'unknown']) {
+        for (final level in ['normal', 'moderate']) {
+          expect(
+            shouldTriggerEarlyPrebuffer(
+              npuReleased: true,
+              thermalLevel: level,
+              state: state,
+            ),
+            expectedActive,
+            reason: 'npuReleased=true level=$level state=$state',
+          );
+          expect(
+            shouldTriggerEarlyPrebuffer(
+              npuReleased: false,
+              thermalLevel: level,
+              state: state,
+            ),
+            isFalse,
+            reason: 'npuReleased=false level=$level state=$state',
+          );
+        }
+        for (final level in ['severe', 'critical', 'unknown']) {
           expect(
             shouldTriggerEarlyPrebuffer(
               npuReleased: true,

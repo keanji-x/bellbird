@@ -35,6 +35,199 @@ internal fun parseContinueRolling(requestJson: String): Boolean {
 }
 
 /**
+ * Pure JVM helper ensuring the top-level JSON object sets `"is_background": <isBackground>`.
+ * Splices only the target top-level value span (or inserts before the closing `}`) so all
+ * other raw lexemes — including full-range unsigned 64-bit `seed` values such as
+ * `18446744073709551615` — are preserved byte-for-byte without `Double` conversion.
+ */
+internal fun withIsBackgroundFlag(requestJson: String, isBackground: Boolean): String {
+    val obj = parseRequestObject(requestJson) ?: return requestJson
+    if (obj["is_background"] == isBackground) return requestJson
+    val literal = if (isBackground) "true" else "false"
+    val scanner = TopLevelObjectSpanScanner(requestJson)
+    val matches = scanner.findTopLevelValueSpans("is_background")
+    if (matches.isNotEmpty()) {
+        val sb = StringBuilder(requestJson)
+        // Apply right-to-left so earlier indices remain valid even if duplicate keys exist.
+        for (span in matches.asReversed()) {
+            sb.replace(span.first, span.last + 1, literal)
+        }
+        return sb.toString()
+    }
+    val closeIdx = scanner.closingBraceIndex
+    if (closeIdx < 0) return requestJson
+    val prefix = if (scanner.hasEntries) "," else ""
+    return StringBuilder(requestJson.length + literal.length + 20)
+        .append(requestJson, 0, closeIdx)
+        .append(prefix)
+        .append("\"is_background\":")
+        .append(literal)
+        .append(requestJson, closeIdx, requestJson.length)
+        .toString()
+}
+
+private class TopLevelObjectSpanScanner(private val text: String) {
+    private var pos = 0
+    var closingBraceIndex: Int = -1
+        private set
+    var hasEntries: Boolean = false
+        private set
+
+    fun findTopLevelValueSpans(targetKey: String): List<IntRange> {
+        val spans = mutableListOf<IntRange>()
+        skipWs()
+        if (pos >= text.length || text[pos] != '{') return emptyList()
+        pos += 1
+        skipWs()
+        if (pos < text.length && text[pos] == '}') {
+            closingBraceIndex = pos
+            return spans
+        }
+        while (pos < text.length) {
+            skipWs()
+            if (pos >= text.length || text[pos] != '"') return emptyList()
+            val key = parseDecodedString() ?: return emptyList()
+            hasEntries = true
+            skipWs()
+            if (pos >= text.length || text[pos] != ':') return emptyList()
+            pos += 1
+            skipWs()
+            val valStart = pos
+            if (!skipValue()) return emptyList()
+            val valEnd = pos - 1
+            if (key == targetKey && valEnd >= valStart) {
+                spans.add(valStart..valEnd)
+            }
+            skipWs()
+            if (pos >= text.length) return emptyList()
+            when (text[pos]) {
+                ',' -> pos += 1
+                '}' -> {
+                    closingBraceIndex = pos
+                    return spans
+                }
+                else -> return emptyList()
+            }
+        }
+        return emptyList()
+    }
+
+    private fun skipWs() {
+        while (pos < text.length) {
+            when (text[pos]) {
+                ' ', '\t', '\n', '\r' -> pos += 1
+                else -> return
+            }
+        }
+    }
+
+    private fun parseDecodedString(): String? {
+        if (pos >= text.length || text[pos] != '"') return null
+        pos += 1
+        val sb = StringBuilder()
+        while (pos < text.length) {
+            val ch = text[pos++]
+            when (ch) {
+                '"' -> return sb.toString()
+                '\\' -> {
+                    if (pos >= text.length) return null
+                    when (val esc = text[pos++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000c')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (pos + 4 > text.length) return null
+                            val hex = text.substring(pos, pos + 4)
+                            val code = hex.toIntOrNull(16) ?: return null
+                            sb.append(code.toChar())
+                            pos += 4
+                        }
+                        else -> return null
+                    }
+                }
+                else -> sb.append(ch)
+            }
+        }
+        return null
+    }
+
+    private fun skipString(): Boolean {
+        if (pos >= text.length || text[pos] != '"') return false
+        pos += 1
+        while (pos < text.length) {
+            val ch = text[pos++]
+            if (ch == '"') return true
+            if (ch == '\\') {
+                if (pos >= text.length) return false
+                val esc = text[pos++]
+                if (esc == 'u') {
+                    if (pos + 4 > text.length) return false
+                    pos += 4
+                }
+            }
+        }
+        return false
+    }
+
+    private fun skipValue(): Boolean {
+        if (pos >= text.length) return false
+        return when (text[pos]) {
+            '"' -> skipString()
+            '{' -> skipContainer('{', '}')
+            '[' -> skipContainer('[', ']')
+            't' -> skipLiteral("true")
+            'f' -> skipLiteral("false")
+            'n' -> skipLiteral("null")
+            '-', in '0'..'9' -> skipNumber()
+            else -> false
+        }
+    }
+
+    private fun skipContainer(open: Char, close: Char): Boolean {
+        if (pos >= text.length || text[pos] != open) return false
+        pos += 1
+        var depth = 1
+        while (pos < text.length && depth > 0) {
+            when (text[pos]) {
+                '"' -> if (!skipString()) return false
+                open -> {
+                    depth += 1
+                    pos += 1
+                }
+                close -> {
+                    depth -= 1
+                    pos += 1
+                }
+                else -> pos += 1
+            }
+        }
+        return depth == 0
+    }
+
+    private fun skipLiteral(literal: String): Boolean {
+        if (!text.startsWith(literal, pos)) return false
+        pos += literal.length
+        return true
+    }
+
+    private fun skipNumber(): Boolean {
+        val start = pos
+        while (pos < text.length) {
+            val ch = text[pos]
+            if (ch in '0'..'9' || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        return pos > start
+    }
+}
+
+/**
  * Returns true strictly when native progress reports active LM token composition
  * (excluding `encoding_text` / prefill at stage 0, pre-token sentinel current=0,
  * and late `rendering_flow` / `decoding_audio` stages so window timing is never

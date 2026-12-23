@@ -1,9 +1,13 @@
 package io.bellbird.tts.music
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -72,26 +76,51 @@ internal class StereoMusicPlayer(
     private val reloadDrainGate = ReloadDrainGate()
     private var powerManager: PowerManager? = null
     private var thermalListener: Any? = null
+    private var batteryReceiver: BroadcastReceiver? = null
+    private var lastOsThermalStatus: Int = MusicThermalPolicy.STATUS_NONE
+    private var lastBatteryTenthsC: Int = -1
+    private var lastLoggedPrebufferLevel: String = ""
+    private var lastLoggedNpuThermalLevel: Int = -1
     private var lastServiceSyncMs: Long = 0L
     private var lastServiceState: String = ""
     private var lastServiceSegment: String = ""
 
     init {
         MusicMediaHost.register(this)
+        val initialBatteryTenths = EngineBridge.readBatteryTemperatureTenthsC(appContext)
+        var initialOsStatus = MusicThermalPolicy.STATUS_NONE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
                 val pm = appContext.getSystemService(PowerManager::class.java)
                 if (pm != null) {
                     powerManager = pm
-                    val initialStatus = pm.currentThermalStatus
-                    thermalGate.updateStatus(initialStatus)
+                    initialOsStatus = pm.currentThermalStatus
                     val listener = PowerManager.OnThermalStatusChangedListener { status ->
-                        handleThermalStatusChanged(status)
+                        handleOsThermalStatusChanged(status)
                     }
                     pm.addThermalStatusListener(listener)
                     thermalListener = listener
                 }
             }
+        }
+        handleThermalInputsChanged(initialOsStatus, initialBatteryTenths, emitUpdate = false)
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != Intent.ACTION_BATTERY_CHANGED) return
+                    val temp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+                    if (temp > 0) {
+                        handleBatteryTemperatureChanged(temp)
+                    }
+                }
+            }
+            val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appContext.registerReceiver(receiver, filter)
+            }
+            batteryReceiver = receiver
         }
     }
 
@@ -194,24 +223,78 @@ internal class StereoMusicPlayer(
         pushState(expectedPlaybackGen = result.errorGen, forceServiceSync = true)
     }
 
+    private enum class ThermalUpdateSource { INIT, OS, BATTERY }
+
     // R3 P1-4: Serialize thermal status updates, active prebuffer invalidation,
     // and bufferedNext commits under the SAME stateLock.
-    private fun handleThermalStatusChanged(status: Int) {
+    private fun handleOsThermalStatusChanged(osStatus: Int) {
+        val batteryTenths = synchronized(stateLock) { lastBatteryTenthsC }
+        handleThermalInputsChanged(osStatus, batteryTenths, source = ThermalUpdateSource.OS)
+    }
+
+    private fun handleBatteryTemperatureChanged(batteryTenthsC: Int) {
+        val osStatus = synchronized(stateLock) { lastOsThermalStatus }
+        handleThermalInputsChanged(osStatus, batteryTenthsC, source = ThermalUpdateSource.BATTERY)
+    }
+
+    private fun handleThermalInputsChanged(
+        osStatus: Int,
+        batteryTenthsC: Int,
+        emitUpdate: Boolean = true,
+        source: ThermalUpdateSource = ThermalUpdateSource.INIT,
+    ) {
+        val effectiveNpuLevel: Int
+        val resolvedBatteryTenths: Int
+        val shouldLog: Boolean
         val decision = synchronized(stateLock) {
-            slotCoord.handleThermalStatusChangedLocked(
-                status = status,
+            lastOsThermalStatus = osStatus
+            if (batteryTenthsC > 0) {
+                lastBatteryTenthsC = batteryTenthsC
+            }
+            resolvedBatteryTenths = lastBatteryTenthsC
+            effectiveNpuLevel = MusicThermalPolicy.effectiveThermalLevel(osStatus, resolvedBatteryTenths)
+            val d = slotCoord.handleThermalStateChangedLocked(
+                osStatus = osStatus,
+                batteryTenthsC = resolvedBatteryTenths,
                 onPerfDegraded = { warmupCoord.cancelActive() },
             )
+            shouldLog = !d.ignored && (
+                d.levelName != lastLoggedPrebufferLevel ||
+                    effectiveNpuLevel != lastLoggedNpuThermalLevel
+                )
+            if (shouldLog) {
+                lastLoggedPrebufferLevel = d.levelName
+                lastLoggedNpuThermalLevel = effectiveNpuLevel
+            }
+            d
         }
         if (decision.ignored) return
-        Log.i(
-            "BellbirdMusic",
-            "thermal_change status=$status level=${decision.levelName} allow_prebuf=${!decision.isCritical}",
-        )
+        when (source) {
+            ThermalUpdateSource.OS -> EngineBridge.updateOsThermalStatus(osStatus)
+            ThermalUpdateSource.BATTERY -> EngineBridge.updateBatteryTemperatureTenthsC(batteryTenthsC)
+            ThermalUpdateSource.INIT -> EngineBridge.updateThermalInputs(
+                osStatus = osStatus,
+                batteryTenthsC = resolvedBatteryTenths,
+                isLiveOs = false,
+                isLiveBattery = false,
+            )
+        }
+        if (shouldLog) {
+            val tempLabel = if (resolvedBatteryTenths > 0) {
+                "${resolvedBatteryTenths / 10}.${resolvedBatteryTenths % 10}"
+            } else {
+                "na"
+            }
+            Log.i(
+                "BellbirdMusic",
+                "thermal_change os_status=$osStatus batt_c=$tempLabel npu_level=$effectiveNpuLevel level=${decision.levelName} allow_prebuf=${!decision.isCritical}",
+            )
+        }
+        if (!emitUpdate) return
         val cancelledTask = decision.cancelledTask
         if (cancelledTask != null) {
             emitPrebufferCancelledOnce(cancelledTask, "thermal_critical")
-        } else {
+        } else if (shouldLog) {
             pushState(forceServiceSync = (decision.isCritical && decision.syncIdle))
         }
     }
@@ -517,6 +600,7 @@ internal class StereoMusicPlayer(
                 }
                 val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
                 finishModelGen = snapshotGen
+                warmupCoord.resolveModelGeneration(ticket, snapshotGen)
                 if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) {
                     outcome = "not_music"
                     return@WarmupRunnable
@@ -544,8 +628,9 @@ internal class StereoMusicPlayer(
                             return@withTryPermit
                         }
                         val statusOut = IntArray(1)
+                        val warmupNativeJson = withIsBackgroundFlag(requestJson, isBackground = true)
                         streamPtr = EngineBridge.openMusicStream(
-                            requestJson = requestJson,
+                            requestJson = warmupNativeJson,
                             cancelTokenPtr = cancelPtr,
                             outStatus = statusOut,
                             expectedGeneration = snapshotGen,
@@ -697,13 +782,28 @@ internal class StereoMusicPlayer(
                 streamingSeg.cancel()
                 return@TrackedStreamRunnable
             }
-            if (!warmupCoord.awaitOrCancelForStart(
+            when (
+                warmupCoord.awaitOrCancelForStartResult(
                     presetId = presetId,
                     shouldAbort = { !isProducerCurrent() },
                 )
             ) {
-                streamingSeg.cancel()
-                return@TrackedStreamRunnable
+                MusicWarmupCoordinator.WarmupJoinResult.READY -> Unit
+                MusicWarmupCoordinator.WarmupJoinResult.ABORTED -> {
+                    streamingSeg.cancel()
+                    return@TrackedStreamRunnable
+                }
+                MusicWarmupCoordinator.WarmupJoinResult.TIMED_OUT -> {
+                    streamingSeg.markError("WARMUP_TIMEOUT")
+                    abortPlaybackFailure(
+                        myPlayGen = myPlayGen,
+                        errorCode = "WARMUP_TIMEOUT",
+                        streaming = streamingSeg,
+                        expectedProducerGen = myProducerGen,
+                        requireStreamingMatch = true,
+                    )
+                    return@TrackedStreamRunnable
+                }
             }
             runForegroundProducer(
                 seg = streamingSeg,
@@ -1440,6 +1540,11 @@ internal class StereoMusicPlayer(
         // Each producer handle owns and frees its own native stream & cancel token in finally
         // once cancel() unwinds read_pcm_into (zero UAF / double-free).
         MusicMediaHost.unregister(this)
+        val receiver = batteryReceiver
+        if (receiver != null) {
+            runCatching { appContext.unregisterReceiver(receiver) }
+            batteryReceiver = null
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = powerManager
             val listener = thermalListener
@@ -1556,8 +1661,9 @@ internal class StereoMusicPlayer(
                         return@withReleasablePermit NativeStreamOutcome.Failed(rejectReason)
                     }
                 }
+                val nativeRequestJson = withIsBackgroundFlag(requestJson, isBackground = isBackgroundPrebuffer)
                 val streamPtr = EngineBridge.openMusicStream(
-                    requestJson = requestJson,
+                    requestJson = nativeRequestJson,
                     cancelTokenPtr = cancelPtr,
                     outStatus = statusOut,
                     expectedGeneration = snapshotGen,

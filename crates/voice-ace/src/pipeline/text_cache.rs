@@ -2,6 +2,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
+use voice_runtime::PerfHint;
 use crate::{
     config::{AceConfig, DIT_HIDDEN_DIM},
     flow::FlowShards,
@@ -131,6 +132,7 @@ impl AceMusicPipeline {
         &self,
         cfg: &AceConfig,
         prepared: &PreparedSong,
+        text_perf: PerfHint,
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(MusicProgress),
     ) -> Result<(TextCondVal, f64), TtsError> {
@@ -147,7 +149,7 @@ impl AceMusicPipeline {
             return Ok((pair, 0.0));
         }
         let lyrics_in = self.assets.embed_lyrics(&prepared.lyrics_ids, cfg.lyrics_max)?;
-        let mut lyrics_vec = self.with_ephemeral_group(cfg, &["lyrics0", "lyrics1"], cancel, |m| {
+        let mut lyrics_vec = self.with_ephemeral_group(cfg, &["lyrics0", "lyrics1"], text_perf, cancel, |m| {
             let mid = m.run("lyrics0", &lyrics_in, cancel)?; m.run("lyrics1", &mid, cancel)
         })?;
         if lyrics_vec.len() != exp_l { return Err(invalid("lyrics1 output length mismatch")); }
@@ -156,7 +158,7 @@ impl AceMusicPipeline {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
 
         let prompt_in = self.assets.embed_prompt(&prepared.prompt_ids, cfg.prompt_max)?;
-        let mut prompt_vec = self.with_ephemeral_group(cfg, &["prompt0", "prompt1"], cancel, |m| {
+        let mut prompt_vec = self.with_ephemeral_group(cfg, &["prompt0", "prompt1"], text_perf, cancel, |m| {
             let mid = m.run("prompt0", &prompt_in, cancel)?; m.run("prompt1", &mid, cancel)
         })?;
         if prompt_vec.len() != exp_p { return Err(invalid("prompt1 output length mismatch")); }

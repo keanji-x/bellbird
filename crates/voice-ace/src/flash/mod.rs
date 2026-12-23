@@ -4,9 +4,9 @@ pub mod assets;
 pub mod config;
 pub use config::{AceConfig, RenderProfile, RenderProfiles};
 
-use std::{any::Any, collections::BTreeMap, ffi::CString, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{any::Any, collections::BTreeMap, ffi::CString, path::{Path, PathBuf}, sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
-use voice_contract::{CancelToken, TtsError};
+use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_hal::plugin_abi::{AccelPluginLibrary, AccelRunParams, TensorIn, TensorOut};
 use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, MemoryFootprint, NpuPolicy, PerfHint, PluginAccelBackend, ResidencyState};
 
@@ -352,12 +352,100 @@ pub fn perf_hint_from_env() -> PerfHint {
     parse_perf_hint(std::env::var("ACE_PERF_HINT").ok().as_deref())
 }
 
+fn parse_perf_hint_strict(raw: &str) -> Option<PerfHint> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "burst" => Some(PerfHint::Burst),
+        "sustained" => Some(PerfHint::Sustained),
+        "balanced" => Some(PerfHint::Balanced),
+        "eco" | "low_balanced" => Some(PerfHint::Eco),
+        _ => None,
+    }
+}
+
 fn parse_perf_hint(raw: Option<&str>) -> PerfHint {
+    raw.and_then(parse_perf_hint_strict).unwrap_or(PerfHint::Burst)
+}
+
+/// Pure env-parameterized stage `PerfHint` policy returning `(lm_perf, flow_perf)`.
+///
+/// Honors explicit `env_global` (`ACE_PERF_HINT`) across both stages and optional
+/// `env_flow` (`ACE_FLOW_PERF_HINT`) overriding `flow_perf`. Otherwise adapts to
+/// background prebuffering and live `ThermalLevel`:
+/// - `thermal >= Moderate` -> `(Balanced, Eco)`
+/// - `is_background || thermal == Light` -> `(Sustained, Eco)`
+/// - foreground cold (`!is_background && thermal == None`) -> `(Burst, Balanced)`
+pub fn select_stage_perf_hints_with_env(
+    is_background: bool,
+    thermal: ThermalLevel,
+    env_global: Option<&str>,
+    env_flow: Option<&str>,
+) -> (PerfHint, PerfHint) {
+    let (base_lm, base_flow) = match env_global.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let global = parse_perf_hint_strict(raw).unwrap_or(PerfHint::Burst);
+            (global, global)
+        }
+        None => {
+            if thermal >= ThermalLevel::Moderate {
+                (PerfHint::Balanced, PerfHint::Eco)
+            } else if is_background || thermal == ThermalLevel::Light {
+                (PerfHint::Sustained, PerfHint::Eco)
+            } else {
+                (PerfHint::Burst, PerfHint::Balanced)
+            }
+        }
+    };
+    let flow = env_flow
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(parse_perf_hint_strict)
+        .unwrap_or(base_flow);
+    (base_lm, flow)
+}
+
+/// Resolve `(lm_perf, flow_perf)` using live `ACE_PERF_HINT` / `ACE_FLOW_PERF_HINT` env vars.
+pub fn select_stage_perf_hints(is_background: bool, thermal: ThermalLevel) -> (PerfHint, PerfHint) {
+    let env_global = std::env::var("ACE_PERF_HINT").ok();
+    let env_flow = std::env::var("ACE_FLOW_PERF_HINT").ok();
+    select_stage_perf_hints_with_env(
+        is_background,
+        thermal,
+        env_global.as_deref(),
+        env_flow.as_deref(),
+    )
+}
+
+/// Resolve `PerfHint` for Stage 1 text encoding (`lyrics0..1`, `prompt0..1`).
+/// Honors explicit `env_global` (`ACE_PERF_HINT`), otherwise uses `Sustained`.
+pub fn select_text_perf_hint_with_env(env_global: Option<&str>) -> PerfHint {
+    match env_global.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_perf_hint_strict(raw).unwrap_or(PerfHint::Burst),
+        None => PerfHint::Sustained,
+    }
+}
+
+/// Resolve Stage 1 text encoder `PerfHint` from `ACE_PERF_HINT` (default `Sustained`).
+pub fn select_text_perf_hint() -> PerfHint {
+    let env_global = std::env::var("ACE_PERF_HINT").ok();
+    select_text_perf_hint_with_env(env_global.as_deref())
+}
+
+const fn perf_to_u8(perf: PerfHint) -> u8 {
+    match perf {
+        PerfHint::Burst => 0,
+        PerfHint::Sustained => 1,
+        PerfHint::Balanced => 2,
+        PerfHint::Eco => 3,
+    }
+}
+
+const fn perf_from_u8(raw: u8) -> PerfHint {
     match raw {
-        Some("sustained") => PerfHint::Sustained,
-        Some("balanced") => PerfHint::Balanced,
-        Some("burst") | None => PerfHint::Burst,
-        Some(_) => PerfHint::Burst,
+        0 => PerfHint::Burst,
+        1 => PerfHint::Sustained,
+        2 => PerfHint::Balanced,
+        3 => PerfHint::Eco,
+        _ => PerfHint::Sustained,
     }
 }
 
@@ -385,7 +473,7 @@ pub struct Flash {
     bound_fp: Option<[u8; 16]>, bound_dims: Option<(usize, usize, usize, usize, usize)>,
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
-    perf: PerfHint,
+    perf: AtomicU8,
     graphs: Mutex<GraphsState>,
 }
 
@@ -402,11 +490,17 @@ impl Flash {
     }
     /// Open using separate plugin (`runtime_dir`) and graph bundle (`bundle_dir`) dirs bound to `assets`.
     pub fn open_with_dirs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets) -> Result<Self, TtsError> {
+        Self::open_with_dirs_perf(runtime_dir, bundle_dir, ids, cfg, assets, perf_hint_from_env())
+    }
+    /// Open using separate plugin and bundle dirs with an explicit initial `PerfHint`.
+    pub fn open_with_dirs_perf(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets, perf: PerfHint) -> Result<Self, TtsError> {
         cfg.verify_against_assets(assets)?;
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
+        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
     }
     pub fn instance_id(&self) -> u64 { self.instance_id }
+    pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
+    pub fn set_perf_hint(&self, perf: PerfHint) { self.perf.store(perf_to_u8(perf), Ordering::Release); }
     pub fn is_flat_layout(&self) -> bool { self.flat_layout || self.bound_fp.is_some() }
     /// Verify `assets` and `cfg` match the exact `.qtts` fingerprint and dims bound to this handle.
     pub fn verify_bound_assets(&self, cfg: &AceConfig, assets: &assets::AceAssets) -> Result<(), TtsError> {
@@ -432,7 +526,7 @@ impl Flash {
             let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
             catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
         }
-        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
+        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
 
     fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {
@@ -501,7 +595,7 @@ impl Flash {
         g.handle.run_guarded(
             id, &[TensorIn::new(&i.name, x, i.rank, i.dims)],
             &mut [TensorOut::new(&o.name, &mut y[offset..], o.rank, o.dims)],
-            &AccelRunParams::new(1, self.perf.to_abi()), cancel,
+            &AccelRunParams::new(1, self.perf_hint().to_abi()), cancel,
         )
     }
 
@@ -517,7 +611,7 @@ impl Flash {
         let mut out = vec![0.0f32; go.len];
         g.handle.run_guarded(
             id, &ins, &mut [TensorOut::new(&go.name, &mut out, go.rank, go.dims)],
-            &AccelRunParams::new(1, self.perf.to_abi()), cancel,
+            &AccelRunParams::new(1, self.perf_hint().to_abi()), cancel,
         )?;
         Ok(out)
     }
@@ -575,7 +669,7 @@ impl Flash {
             }
             outs.push(TensorOut::new(c"gdn_out", g_out, 2, [gr as u32, gc as u32, 0, 0]));
         }
-        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
         g.handle.run_guarded(id, &ins, &mut outs, &params, cancel)
     }
@@ -597,7 +691,7 @@ impl Flash {
         if hidden_in.len() != exp_h || hidden_out.len() != exp_h || ctrl_in.len() != exp_c {
             return Err(invalid("kv_pair draft tensor length mismatch"));
         }
-        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
         let (n_u, h_u, c_u) = (spec.seq_len as u32, spec.hidden_dim as u32, spec.ctrl_dim as u32);
         g.handle.run_guarded(
@@ -625,7 +719,7 @@ impl Flash {
         {
             return Err(invalid(format!("{id}: kv_pair append mismatch (n={n}, exp={}, pos={pos})", a.seq_len)));
         }
-        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
         g.handle.run_guarded(
             id,
@@ -649,7 +743,7 @@ impl Flash {
             return Err(invalid(format!("{id}: invalid append_kv_pair_rows m={m} append_seq={} pos={pos}", a.seq_len)));
         }
         let step = a.seq_len;
-        let mut params = AccelRunParams::new(1, self.perf.to_abi());
+        let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         for off in (0..m).step_by(step) {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             let rope = dspark::dspark_append_rope(pos + off, step)?;
@@ -731,7 +825,7 @@ impl LoadedModel for Flash {
                 let pfs = if parsed_in.len() == 1 { parse_stateless_pfs(s, has_pf16, has_v8)? } else { Vec::new() };
                 (parsed_in, Some(parsed_out), pfs, None, None, eff_pf)
             };
-            let handle = self.backend.open_subgraph(name, &dir, fp, self.perf)?;
+            let handle = self.backend.open_subgraph(name, &dir, fp, self.perf_hint())?;
             graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, kv_pair, effective_prefill, handle });
         }
         let built = Arc::new(graphs);
@@ -1010,11 +1104,139 @@ mod tests {
         assert_eq!(parse_perf_hint(Some("burst")), PerfHint::Burst);
         assert_eq!(parse_perf_hint(Some("balanced")), PerfHint::Balanced);
         assert_eq!(parse_perf_hint(Some("sustained")), PerfHint::Sustained);
+        assert_eq!(parse_perf_hint(Some("eco")), PerfHint::Eco);
+        assert_eq!(parse_perf_hint(Some("low_balanced")), PerfHint::Eco);
+        assert_eq!(parse_perf_hint(Some("  LOW_BALANCED ")), PerfHint::Eco);
         assert_eq!(parse_perf_hint(Some("unknown")), PerfHint::Burst);
         assert_eq!(parse_perf_hint(Some("")), PerfHint::Burst);
         if std::env::var_os("ACE_PERF_HINT").is_none() {
             assert_eq!(perf_hint_from_env(), PerfHint::Burst);
         }
+    }
+
+    #[test]
+    fn select_stage_perf_hints_policy_and_env_overrides() {
+        // Default policy matrix (no env overrides).
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::None, None, None),
+            (PerfHint::Burst, PerfHint::Balanced)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(true, ThermalLevel::None, None, None),
+            (PerfHint::Sustained, PerfHint::Eco)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::Light, None, None),
+            (PerfHint::Sustained, PerfHint::Eco)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(true, ThermalLevel::Light, None, None),
+            (PerfHint::Sustained, PerfHint::Eco)
+        );
+        for level in [ThermalLevel::Moderate, ThermalLevel::Severe, ThermalLevel::Critical] {
+            assert_eq!(
+                select_stage_perf_hints_with_env(false, level, None, None),
+                (PerfHint::Balanced, PerfHint::Eco)
+            );
+            assert_eq!(
+                select_stage_perf_hints_with_env(true, level, None, None),
+                (PerfHint::Balanced, PerfHint::Eco)
+            );
+        }
+
+        // Global ACE_PERF_HINT override applies to both stages; ACE_FLOW_PERF_HINT overrides flow.
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::Critical, Some("burst"), None),
+            (PerfHint::Burst, PerfHint::Burst)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::None, Some("sustained"), Some("low_balanced")),
+            (PerfHint::Sustained, PerfHint::Eco)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::None, None, Some("eco")),
+            (PerfHint::Burst, PerfHint::Eco)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, ThermalLevel::None, None, Some("bogus")),
+            (PerfHint::Burst, PerfHint::Balanced)
+        );
+
+        // Text encoder defaults to Sustained and honors ACE_PERF_HINT.
+        assert_eq!(select_text_perf_hint_with_env(None), PerfHint::Sustained);
+        assert_eq!(select_text_perf_hint_with_env(Some("low_balanced")), PerfHint::Eco);
+        assert_eq!(select_text_perf_hint_with_env(Some("burst")), PerfHint::Burst);
+    }
+
+    #[test]
+    fn flash_dynamic_perf_hint_updates_run_params_without_reopen() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct PerfSpySg {
+            h: Arc<AccelBackendHealth>,
+            info: voice_hal::plugin_abi::AccelInfo,
+            seen_perfs: Arc<Mutex<Vec<u32>>>,
+        }
+        impl CompiledSubgraph for PerfSpySg {
+            fn subgraph_id(&self) -> &str { "front" }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+                self.seen_perfs.lock().unwrap().push(params.perf_hint);
+                outs[0].data.fill(0.0);
+                Ok(())
+            }
+        }
+        struct PerfSpyBe {
+            h: Arc<AccelBackendHealth>,
+            opens: Arc<AtomicUsize>,
+            seen_perfs: Arc<Mutex<Vec<u32>>>,
+        }
+        impl AccelBackend for PerfSpyBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                let info = voice_hal::plugin_abi::AccelInfo {
+                    abi_version: 3, max_batch: 1, flags: 0,
+                    backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+                };
+                Ok(Arc::new(PerfSpySg { h: self.h.clone(), info, seen_perfs: self.seen_perfs.clone() }))
+            }
+        }
+
+        let tmp = TempTestDir::new("dyn_perf");
+        std::fs::write(
+            tmp.0.join("front.audit.json"),
+            format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#),
+        ).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let seen_perfs = Arc::new(Mutex::new(Vec::new()));
+        let be = Arc::new(PerfSpyBe { h: Arc::new(AccelBackendHealth::new()), opens: opens.clone(), seen_perfs: seen_perfs.clone() });
+        let flash = Flash::from_backend(be, &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x33; 16]), None).unwrap();
+        flash.activate_npu().unwrap();
+
+        let x = [0.0f32; 4];
+        let cancel = CancelToken::new();
+        flash.run("front", &x, &cancel).unwrap();
+        flash.set_perf_hint(PerfHint::Sustained);
+        flash.run("front", &x, &cancel).unwrap();
+        flash.set_perf_hint(PerfHint::Eco);
+        flash.run("front", &x, &cancel).unwrap();
+        flash.set_perf_hint(PerfHint::Balanced);
+        flash.run("front", &x, &cancel).unwrap();
+
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_perfs.lock().unwrap(),
+            vec![
+                voice_hal::plugin_abi::AccelPerfHint::Burst as u32,
+                voice_hal::plugin_abi::AccelPerfHint::Sustained as u32,
+                voice_hal::plugin_abi::AccelPerfHint::Eco as u32,
+                voice_hal::plugin_abi::AccelPerfHint::Balanced as u32,
+            ]
+        );
     }
 
     #[test]

@@ -1564,3 +1564,18 @@ fn warmup_only_returns_zero_pcm_sets_npu_released_preserves_anchor_and_honors_ca
     drop(h_cancel);
     assert_eq!(store.lock().unwrap().committed_ref().unwrap().latents, seed_lat);
 }
+
+#[test]
+fn request_json_is_background_defaults_false_and_forwards_to_ace() {
+    let fg_json = r#"{"caption":"lofi piano","duration_secs":28.16}"#;
+    let fg_params = parse_music_request_json(fg_json).unwrap();
+    assert!(!fg_params.is_background);
+    assert!(!params_to_ace_request(&fg_params).unwrap().is_background);
+
+    let bg_json = r#"{"caption":"lofi piano","duration_secs":28.16,"is_background":true}"#;
+    let bg_params = parse_music_request_json(bg_json).unwrap();
+    assert!(bg_params.is_background);
+    assert!(params_to_ace_request(&bg_params).unwrap().is_background);
+
+    assert!(!MusicRequestParams::self_check().is_background);
+}
