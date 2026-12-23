@@ -186,6 +186,7 @@ impl AceAssets {
     pub fn special_tokens(&self) -> AceSpecialTokens { self.qtts_cfg.special_tokens }
     pub fn tokenizer(&self) -> &ByteLevelBpeTokenizer { &self.tokenizer }
     pub fn model_fp(&self) -> [u8; 16] { self.container.model_fingerprint }
+    pub fn mmap_bytes(&self) -> u64 { self.container.file_size_bytes() as u64 }
     pub fn lm_norm_weight(&self) -> &[f32] { &self.lm_norm_w }
     pub fn loop_decay(&self) -> &[f32] { &self.loop_decay }
     pub fn dit_null_token(&self) -> &[f32] { &self.dit_null_token }

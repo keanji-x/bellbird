@@ -79,6 +79,23 @@ impl GpuDecodeGate {
         self.next_ticket.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Non-blocking exclusive acquisition used by `park_resident_npu()` so a managed
+    /// `VkAceDecoder` is never detached while a GPU decode, waiter, or live reservation exists.
+    pub(super) fn try_acquire_for_park(&self) -> Result<GpuDecodeGuard<'_>, TtsError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let has_active_reserved = st
+            .reserved
+            .iter()
+            .any(|(_, c, lc)| !c.is_cancelled() && !lc.is_cancelled());
+        if st.in_use || !st.waiters.is_empty() || has_active_reserved {
+            return Err(TtsError::Internal(
+                "AceMusicPipeline GPU decode stage busy".into(),
+            ));
+        }
+        st.in_use = true;
+        Ok(GpuDecodeGuard { gate: self })
+    }
+
     pub(super) fn reserve_ready(
         &self,
         ticket: u64,

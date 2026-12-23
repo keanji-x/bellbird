@@ -3918,3 +3918,337 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
         assert!(g.lm.is_none() && g.flow.is_none() && g.dec.is_some());
     }
 }
+
+#[test]
+fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
+    use std::collections::HashSet;
+    use voice_runtime::CompiledSubgraph;
+
+    fn group_of(id: &str) -> &'static str {
+        if id.starts_with("music") || id == "write" || id == "head" {
+            "lm"
+        } else if id.starts_with("dec_") {
+            "dec"
+        } else {
+            "flow"
+        }
+    }
+
+    struct TwoSlotSg {
+        id: String,
+        group: &'static str,
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        active_groups: Arc<Mutex<HashSet<&'static str>>>,
+        open_subgraphs: Arc<Mutex<HashMap<String, usize>>>,
+        evicted_groups: Arc<Mutex<Vec<&'static str>>>,
+    }
+    use std::collections::HashMap;
+    impl Drop for TwoSlotSg {
+        fn drop(&mut self) {
+            let mut sub = self.open_subgraphs.lock().unwrap();
+            if let Some(cnt) = sub.get_mut(&self.id) {
+                *cnt -= 1;
+                if *cnt == 0 {
+                    sub.remove(&self.id);
+                }
+            }
+            if !sub.keys().any(|k| group_of(k) == self.group)
+                && self.active_groups.lock().unwrap().remove(self.group)
+            {
+                self.evicted_groups.lock().unwrap().push(self.group);
+            }
+        }
+    }
+    impl CompiledSubgraph for TwoSlotSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(
+            &self,
+            _: &[voice_hal::plugin_abi::TensorIn<'_>],
+            outs: &mut [voice_hal::plugin_abi::TensorOut<'_>],
+            _: &voice_hal::plugin_abi::AccelRunParams,
+        ) -> Result<(), String> {
+            for o in outs { o.data.fill(0.0); }
+            Ok(())
+        }
+    }
+    struct TwoSlotBe {
+        h: Arc<AccelBackendHealth>,
+        active_groups: Arc<Mutex<HashSet<&'static str>>>,
+        open_subgraphs: Arc<Mutex<HashMap<String, usize>>>,
+        evicted_groups: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl AccelBackend for TwoSlotBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let group = group_of(id);
+            {
+                let mut active = self.active_groups.lock().unwrap();
+                if !active.contains(group) && active.len() >= 2 {
+                    return Err(TtsError::Internal(format!("2-slot capacity exceeded opening {id} (active={active:?})")));
+                }
+                active.insert(group);
+            }
+            *self.open_subgraphs.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+            let info = voice_hal::plugin_abi::AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(TwoSlotSg {
+                id: id.to_string(),
+                group,
+                h: self.h.clone(),
+                info,
+                active_groups: self.active_groups.clone(),
+                open_subgraphs: self.open_subgraphs.clone(),
+                evicted_groups: self.evicted_groups.clone(),
+            }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("pipe_triple_2slot");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x99; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let meta = synth_test_npu_decoder_meta();
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    for id in meta.subgraph_ids() {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(r#"{{"subgraph":"{id}","vtcm_mb":8}}"#)).unwrap();
+    }
+
+    let active_groups = Arc::new(Mutex::new(HashSet::new()));
+    let open_subgraphs = Arc::new(Mutex::new(HashMap::new()));
+    let evicted_groups = Arc::new(Mutex::new(Vec::new()));
+    let be = Arc::new(TwoSlotBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        active_groups: active_groups.clone(),
+        open_subgraphs: open_subgraphs.clone(),
+        evicted_groups: evicted_groups.clone(),
+    });
+    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone());
+    let flow_ids = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
+    let dec_ids = ["dec_pre", "dec_front", "dec_tail"];
+    let cancel = CancelToken::new();
+
+    // 1. 2-slot backend: ensure_triple_resident_unlocked disables triple_residency_enabled, returns Ok(None),
+    //    and keeps BOTH Lm and Flow resident with 0 evictions of Flow.
+    let res = pipe
+        .ensure_triple_resident_unlocked(&pipe.cfg, music::shard_ids(), &flow_ids, &dec_ids, PerfHint::Burst, PerfHint::Balanced, PerfHint::Balanced, &cancel)
+        .unwrap();
+    assert!(res.is_none());
+    assert!(!evicted_groups.lock().unwrap().contains(&"flow"), "Flow must NOT be evicted on triple fallback");
+    {
+        let g = pipe.resident.lock().unwrap();
+        assert!(g.dual_residency_enabled);
+        assert!(!g.triple_residency_enabled);
+        assert!(g.lm.is_some() && g.flow.is_some() && g.dec.is_none());
+    }
+
+    // 2. park_resident_npu resets both dual_residency_enabled and triple_residency_enabled to true.
+    {
+        let mut g = pipe.resident.lock().unwrap();
+        g.dual_residency_enabled = false;
+        g.triple_residency_enabled = false;
+    }
+    pipe.park_resident_npu().unwrap();
+    {
+        let g = pipe.resident.lock().unwrap();
+        assert!(g.dual_residency_enabled && g.triple_residency_enabled);
+        assert!(g.lm.is_none() && g.flow.is_none() && g.dec.is_none());
+    }
+
+    // 3. Flow+Dec resident under triple_residency_enabled=true when opening Lm fails -> evicts only Dec,
+    //    disables triple_residency_enabled, and preserves dual_residency_enabled=true and Flow active.
+    evicted_groups.lock().unwrap().clear();
+    let _ = pipe.ensure_resident_slot(&pipe.cfg, NpuGroupSlot::Flow, &flow_ids, PerfHint::Balanced, true, &cancel).unwrap();
+    let _ = pipe.ensure_resident_slot(&pipe.cfg, NpuGroupSlot::Dec, &dec_ids, PerfHint::Balanced, true, &cancel).unwrap();
+    let _ = pipe.ensure_resident_slot(&pipe.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
+    {
+        let g = pipe.resident.lock().unwrap();
+        assert!(g.dual_residency_enabled, "dual residency must stay enabled");
+        assert!(!g.triple_residency_enabled, "triple residency must be disabled after evicting Dec");
+        assert!(g.lm.is_some() && g.flow.is_some() && g.dec.is_none());
+    }
+    assert_eq!(evicted_groups.lock().unwrap().as_slice(), &["dec"]);
+}
+
+#[test]
+fn ace_loaded_model_reports_live_residency_and_footprint() {
+    let tmp = crate::TempTestDir::new("ace_loaded_fp");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x71; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let meta = synth_test_npu_decoder_meta();
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    for id in meta.subgraph_ids() {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(r#"{{"subgraph":"{id}","vtcm_mb":8}}"#)).unwrap();
+    }
+    let model = AceLoadedModel::new(
+        Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
+            assets.clone(),
+            tmp.0.clone(),
+            cfg,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            meta,
+        )),
+        "ace-fp",
+    );
+
+    // Before opening any slot: Parked, mmap_bytes > 0, resident bytes == 0.
+    assert_eq!(model.residency(), ResidencyState::Parked);
+    let fp0 = model.memory_footprint();
+    assert!(fp0.mmap_bytes > 0, "expected real mmap_bytes from container");
+    assert_eq!(fp0.npu_bytes, 0);
+    assert_eq!(fp0.cpu_ram_bytes, 0);
+
+    // Opening Dec slot transitions residency to Active and reports NPU bytes,
+    // while transient NpuAceDecoder cpu_ram_bytes stays 0 until a decoder is actually live.
+    let cancel = CancelToken::new();
+    let _ = model
+        .pipeline()
+        .ensure_resident_slot(&model.pipeline().cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel)
+        .unwrap();
+    assert_eq!(model.residency(), ResidencyState::Active);
+    let fp1 = model.memory_footprint();
+    assert!(fp1.mmap_bytes > 0);
+    assert!(fp1.npu_bytes > 0);
+    assert_eq!(fp1.cpu_ram_bytes, 0, "idle resident Dec must not count transient scratch bytes");
+
+    // While an ActiveNpuDecoderBytesGuard is held, cpu_ram_bytes reflects live decoder scratch.
+    {
+        let _guard = ActiveNpuDecoderBytesGuard::acquire(&model.pipeline().active_npu_decoder_bytes, 12345);
+        assert_eq!(model.memory_footprint().cpu_ram_bytes, 12345);
+    }
+    assert_eq!(model.memory_footprint().cpu_ram_bytes, 0);
+
+    // park_npu transitions back to Parked and clears resident NPU/CPU bytes while preserving mmap_bytes.
+    model.park_npu().unwrap();
+    assert_eq!(model.residency(), ResidencyState::Parked);
+    let fp2 = model.memory_footprint();
+    assert_eq!(fp2.mmap_bytes, fp0.mmap_bytes);
+    assert_eq!(fp2.npu_bytes, 0);
+    assert_eq!(fp2.cpu_ram_bytes, 0);
+}
+
+#[test]
+fn park_resident_npu_fails_busy_while_gpu_gate_held() {
+    let tmp = crate::TempTestDir::new("park_gpu_busy");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x72; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    let pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets,
+        tmp.0.clone(),
+        cfg,
+        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+    );
+    let cancel = CancelToken::new();
+    let _ = pipe
+        .ensure_resident_slot(&pipe.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel)
+        .unwrap();
+    assert_eq!(pipe.residency_state(), ResidencyState::Active);
+
+    // Holding gpu_gate blocks park_resident_npu() without detaching NPU slots or flipping Parked.
+    let ticket = pipe.gpu_gate.allocate_ticket();
+    let local_cancel = CancelToken::new();
+    let gpu_guard = pipe.gpu_gate.acquire(ticket, &cancel, &local_cancel).unwrap();
+    let err = pipe.park_resident_npu().unwrap_err();
+    assert!(err.to_string().contains("busy"), "expected busy error, got: {err}");
+    assert_eq!(pipe.residency_state(), ResidencyState::Active);
+    assert!(pipe.resident.lock().unwrap().lm.is_some());
+
+    // Once gpu_gate is released, park succeeds cleanly.
+    drop(gpu_guard);
+    pipe.park_resident_npu().unwrap();
+    assert_eq!(pipe.residency_state(), ResidencyState::Parked);
+    assert!(pipe.resident.lock().unwrap().lm.is_none());
+}
+
+#[test]
+fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = crate::TempTestDir::new("triple_unhealthy_dec");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x73; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let meta = synth_test_npu_decoder_meta();
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    for id in meta.subgraph_ids() {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(r#"{{"subgraph":"{id}","vtcm_mb":8}}"#)).unwrap();
+    }
+
+    // 1st backend (Lm) and 2nd backend (Flow) are healthy; 3rd backend (Dec) is poisoned.
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_f = call_idx.clone();
+    let factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync> = Arc::new(move || {
+        let idx = call_idx_f.fetch_add(1, Ordering::SeqCst);
+        let health = Arc::new(AccelBackendHealth::new());
+        if idx == 2 {
+            health.poison();
+        }
+        Arc::new(MockBe { health, opened: Arc::new(Mutex::new(Vec::new())) })
+    });
+    let pipe = AceMusicPipeline {
+        assets,
+        cfg,
+        runtime_dir: PathBuf::new(),
+        bundle_dir: tmp.0.clone(),
+        decoder_backend: AceDecoderBackend::Npu(Box::new(meta)),
+        backend_override: None,
+        backend_factory: Some(factory),
+        text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)),
+        resident: Mutex::new(ResidentNpuGroups::new()),
+        npu_gate: NpuStageGate::new(),
+        gpu_gate: Arc::new(GpuDecodeGate::new()),
+        active_npu_decoder_bytes: AtomicU64::new(0),
+        thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
+    };
+    let err = match pipe.ensure_triple_resident_unlocked(
+        &pipe.cfg,
+        music::shard_ids(),
+        &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"],
+        &["dec_pre", "dec_front", "dec_tail"],
+        PerfHint::Burst,
+        PerfHint::Balanced,
+        PerfHint::Balanced,
+        &CancelToken::new(),
+    ) {
+        Ok(_) => panic!("expected unhealthy error for poisoned independent dec backend"),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("unhealthy"), "expected unhealthy error, got: {err}");
+    // Must NOT silently flip triple_residency_enabled to false when propagating Unhealthy.
+    assert!(pipe.resident.lock().unwrap().triple_residency_enabled);
+}

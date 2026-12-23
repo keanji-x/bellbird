@@ -450,15 +450,20 @@ impl StreamingLatentDecoder {
         cancel: &CancelToken, on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
         if self.finished { return Ok(()); }
-        if !all_finalized_latents.len().is_multiple_of(LATENT_DIM) || all_finalized_latents.iter().any(|v| !v.is_finite()) {
+        if !all_finalized_latents.len().is_multiple_of(LATENT_DIM) {
             return Err(invalid("finalized latents must be finite and aligned to LATENT_DIM"));
         }
         let total_frames = all_finalized_latents.len() / LATENT_DIM;
         if total_frames < self.last_seen_frames || total_frames < self.next_start {
             return Err(invalid(format!("non-monotonic finalized latents: {total_frames} < seen {} / next_start {}", self.last_seen_frames, self.next_start)));
         }
+        if all_finalized_latents[self.last_seen_frames * LATENT_DIM..]
+            .iter()
+            .any(|v| !v.is_finite())
+        {
+            return Err(invalid("finalized latents must be finite and aligned to LATENT_DIM"));
+        }
         if is_final && total_frames == 0 { return Err(invalid("cannot finalize audio decode with 0 latent frames")); }
-        self.last_seen_frames = total_frames;
 
         let use_256 = match self.mode_256 {
             Some(v) => v,
@@ -470,6 +475,7 @@ impl StreamingLatentDecoder {
                 } else if is_final {
                     false
                 } else {
+                    self.last_seen_frames = total_frames;
                     return Ok(());
                 }
             }
@@ -534,6 +540,7 @@ impl StreamingLatentDecoder {
             self.prev_blend.extend_from_slice(&self.chunk_pcm[stride_end * SAMPLES_PER_LATENT_F32..save_end * SAMPLES_PER_LATENT_F32]);
             self.next_start += stride_frames;
         }
+        self.last_seen_frames = total_frames;
         Ok(())
     }
 }
