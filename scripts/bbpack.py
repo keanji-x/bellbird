@@ -141,7 +141,9 @@ def _is_allowed_content_path(rel: str, model_file: str, accel_backend: str) -> b
         return True
     if accel_backend != "none" and rel.startswith(f"accel/{accel_backend}/"):
         return True
-    if rel.startswith("voices/"):
+    # Allow legacy `prosody/*` entries when verifying/inspecting existing signed archives.
+    # New packs no longer accept `--prosody-dir`.
+    if rel.startswith("voices/") or rel.startswith("prosody/"):
         return True
     return False
 

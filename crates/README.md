@@ -1,12 +1,12 @@
 # Bellbird Rust Workspace (`crates/`)
 
-All 14 crates follow a strict 5-layer **Hourglass** architecture (`L0`–`L4`): thin frozen contracts and hardware kernels at the bottom (`L0`–`L1`), a model-agnostic runtime waist (`L2`), shared TTS core + concrete modality crates (`L3`), and unified host/CLI entry points (`L4`).
+All 13 crates follow a strict 5-layer **Hourglass** architecture (`L0`–`L4`): thin frozen contracts and hardware kernels at the bottom (`L0`–`L1`), a model-agnostic runtime waist (`L2`), shared TTS core + concrete modality crates (`L3`), and unified host/CLI entry points (`L4`).
 
 ```text
 L4  Service & CLI     voice-service (libvoice_engine.so / C-ABI)   voice-cli
                               ▲                                        ▲
 L3  Models & Core     voice-models (shared TTS core/frontend)          │
-                      voice-voxcpm · voice-ming · voice-ace · voice-prosody
+                      voice-voxcpm · voice-ming · voice-ace
                               ▲
 L2  Runtime Waist     voice-runtime (EngineRuntime · NpuScheduler · .qtts · accel)
                               ▲
@@ -30,8 +30,7 @@ L0  Contract & HAL    voice-contract (FROZEN) · voice-hal (exclusive SIMD/Kleid
 | **L3** | [`voice-voxcpm`](voice-voxcpm/) | VoxCPM1.5 / VoxCPM2 TTS model (`engine/`, `pipeline/`, `accel/`) | Feature-gated (`voxcpm`) |
 | **L3** | [`voice-ming`](voice-ming/) | Ming-Omni 0.5B TTS model | Feature-gated (`ming`) |
 | **L3** | [`voice-ace`](voice-ace/) | ACE Music Flash model (`flash/`, `dspark/`, `pipeline/`, `frontend/`) | Feature-gated (`ace`); zero raw SIMD (calls `voice_hal::f16_kernels`) |
-| **L3** | [`voice-prosody`](voice-prosody/) | System 1 prosody LM director | Single-residency via `ProsodyManager` |
-| **L4** | [`voice-service`](voice-service/) | Unified App/CLI singleton (`music/`, `ffi/`, `prosody.rs`), exports `bellbird_bridge.h` | Single kernel shared by Android JNI & `voice-cli` |
+| **L4** | [`voice-service`](voice-service/) | Unified App/CLI singleton (`music/`, `ffi/`), exports `bellbird_bridge.h` | Single kernel shared by Android JNI & `voice-cli` |
 | **L4** | [`voice-cli`](voice-cli/) | Developer CLI (`verify-plugin`, `synth`, `music`, `stream-sim`) | Zero direct deps on `voice-ming` / `voice-ace` |
 
 ## Conventions

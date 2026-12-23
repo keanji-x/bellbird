@@ -170,24 +170,6 @@ fn active_rms_dbfs(samples: &[f32]) -> Option<f32> {
     }
 }
 
-fn simplify_control_prompt(ctrl: Option<String>) -> Option<String> {
-    let raw = ctrl?;
-    let mapped = if raw.contains("轻柔") || raw.contains("温暖") {
-        "温柔"
-    } else if raw.contains("紧张") {
-        "紧张"
-    } else if raw.contains("愤怒") || raw.contains("激动") {
-        "生气"
-    } else if raw.contains("悲伤") || raw.contains("低沉") {
-        "难过"
-    } else if raw.contains("笑意") || raw.contains("愉快") {
-        "愉快"
-    } else {
-        return Some(raw);
-    };
-    Some(mapped.to_string())
-}
-
 fn expressive_target_offset_db(ctrl: Option<&str>, director_gain_db: f32) -> f32 {
     match ctrl {
         Some(c) if c.contains("耳语") || c.contains("气声") => -2.0,
@@ -247,7 +229,6 @@ fn run_native_48k(
     qtts_path: &str,
     repack_dir: &str,
     accel_cfg: AccelOffloadConfig,
-    simple_controls: bool,
     tracks: &[TrackSpec],
     out_dir: &Path,
 ) {
@@ -358,12 +339,7 @@ fn run_native_48k(
             .enumerate()
             .map(|(j, _line)| {
                 let manual_ctrl = track.line_controls.get(j).and_then(|c| c.clone());
-                let ctrl = if simple_controls {
-                    simplify_control_prompt(manual_ctrl)
-                } else {
-                    manual_ctrl
-                };
-                (ctrl, 360, 0.0, "manual")
+                (manual_ctrl, 360, 0.0, "manual")
             })
             .collect();
 
@@ -482,7 +458,6 @@ pub fn run(args: &[String]) {
         std::process::exit(2);
     });
     let native_48k = args.iter().any(|a| a == "--native-48k");
-    let simple_controls = args.iter().any(|a| a == "--simple-controls");
 
     std::fs::create_dir_all(&out_dir).expect("create out_dir");
     let tracks = parse_tracks_manifest(
@@ -494,7 +469,6 @@ pub fn run(args: &[String]) {
             &qtts_path,
             &repack_dir,
             accel_cfg,
-            simple_controls,
             &tracks,
             &out_dir,
         );

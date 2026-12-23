@@ -2,5 +2,6 @@
 <full-backup-content>
     <exclude domain="file" path="voices/" />
     <exclude domain="file" path="models/" />
+    <exclude domain="file" path="prosody_models/" />
     <exclude domain="external" path="models/" />
 </full-backup-content>

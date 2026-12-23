@@ -1339,3 +1339,77 @@ def test_zero_byte_accel_asset_rejected_in_pack_and_verify(
     )
     with pytest.raises(bbpack.BbpackError, match="Empty accelerator entry rejected"):
         bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)
+
+
+def test_verify_and_inspect_legacy_signed_pack_with_prosody_dir(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    import hashlib
+
+    priv = tmp_path / "signing.pem"
+    rc = bbpack.main(["keygen", "--private-key", str(priv)])
+    assert rc == 0
+    pub_hex = capsys.readouterr().out.strip()
+
+    qtts_bytes = _make_qtts_bytes()
+    accel_dir = _make_accel_dir(tmp_path)
+    graph_bytes = (accel_dir / "graph.bin").read_bytes()
+    bundle_bytes = (accel_dir / "accel_bundle_manifest.json").read_bytes()
+    prosody_bytes = b"inert-legacy-prosody-payload"
+
+    files_map = {
+        "accel/qnn/accel_bundle_manifest.json": hashlib.sha256(bundle_bytes).hexdigest(),
+        "accel/qnn/graph.bin": hashlib.sha256(graph_bytes).hexdigest(),
+        "model.qtts": hashlib.sha256(qtts_bytes).hexdigest(),
+        "prosody/director.qtts.bin": hashlib.sha256(prosody_bytes).hexdigest(),
+    }
+    manifest = {
+        "accelBackend": "qnn",
+        "files": files_map,
+        "minAppVersionCode": 400,
+        "modelFile": "model.qtts",
+        "modelFp": "0123456789abcdef0123456789abcdef",
+        "modelId": "voxcpm2",
+        "packId": "voxcpm2-legacy-v79",
+        "packSchemaVersion": 1,
+        "packVersion": "model-v3",
+        "qnnSdkVersion": "2.48.40",
+        "targetArch": "v79",
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig_bytes = bbpack._sign_manifest_bytes(manifest_bytes, priv)
+
+    arc = tmp_path / "legacy-prosody.bbpack"
+    with zipfile.ZipFile(arc, "w") as zf:
+        zf.writestr("pack_manifest.json", manifest_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("pack_manifest.sig", sig_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("model.qtts", qtts_bytes, compress_type=zipfile.ZIP_STORED)
+        zf.writestr("accel/qnn/graph.bin", graph_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("accel/qnn/accel_bundle_manifest.json", bundle_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("prosody/director.qtts.bin", prosody_bytes, compress_type=zipfile.ZIP_DEFLATED)
+
+    res = bbpack.verify_bbpack(arc, public_key_hex=pub_hex, require_signature=True)
+    assert res["ok"] is True
+    assert res["signed"] is True
+    assert res["signatureVerified"] is True
+    assert res["packId"] == "voxcpm2-legacy-v79"
+
+    rc = bbpack.main(["inspect", str(arc), "--public-key", pub_hex])
+    assert rc == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["signatureValid"] is True
+    assert "prosody/director.qtts.bin" in inspected["manifest"]["files"]
+
+    # Creating new packs with --prosody-dir remains removed.
+    with pytest.raises(SystemExit):
+        bbpack.main([
+            "pack",
+            "--output", str(tmp_path / "new.bbpack"),
+            "--pack-id", "p",
+            "--model-id", "m",
+            "--pack-version", "v1",
+            "--target-arch", "cpu",
+            "--model", str(tmp_path / "missing.qtts"),
+            "--prosody-dir", str(tmp_path),
+        ])
