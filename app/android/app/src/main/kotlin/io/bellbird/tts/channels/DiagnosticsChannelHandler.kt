@@ -327,6 +327,7 @@ internal class DiagnosticsChannelHandler(
         selfCheckId = id
         selfCheckClip = null
         Diagnostics.selfCheck = null
+        Diagnostics.lastPerfTrace = null
         val pending = registerReply(result, cancelPayload = null)
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
@@ -364,6 +365,7 @@ internal class DiagnosticsChannelHandler(
         }
         selfCheckClip = null
         Diagnostics.selfCheck = null
+        Diagnostics.lastPerfTrace = null
         val cancelPayload = mapOf("ok" to false, "code" to "CANCELLED")
         val pending = registerReply(result, cancelPayload = cancelPayload)
         executor.submitOrCancel(
@@ -375,10 +377,16 @@ internal class DiagnosticsChannelHandler(
         ) {
             var payload: Map<String, Any?> = mapOf("ok" to false, "code" to "FAILED")
             try {
-                val initOk = runCatching { EngineBridge.ensureInitialized(appContext) }.getOrDefault(false)
-                val isMusic = initOk && runCatching { EngineBridge.isMusicModalityActive() }.getOrDefault(false)
-                val musicResult = if (initOk && isMusic) runCatching { PublicSelfCheck.runMusic(appContext) }.getOrNull() else null
-                val clip = if (initOk && !isMusic) runCatching { PublicSelfCheck.run(appContext) }.getOrNull() else null
+                var initOk = false
+                var isMusic = false
+                var musicResult: io.bellbird.tts.diagnostics.MusicSelfCheckResult? = null
+                var clip: PublicSelfCheck? = null
+                PublicSelfCheck.withPerfCapture(appContext) {
+                    initOk = runCatching { EngineBridge.ensureInitialized(appContext) }.getOrDefault(false)
+                    isMusic = initOk && runCatching { EngineBridge.isMusicModalityActive() }.getOrDefault(false)
+                    musicResult = if (initOk && isMusic) runCatching { PublicSelfCheck.runMusic(appContext) }.getOrNull() else null
+                    clip = if (initOk && !isMusic) runCatching { PublicSelfCheck.run(appContext) }.getOrNull() else null
+                }
                 val check = if (!isMusic) Diagnostics.selfCheck else null
                 val snap = clip?.snapshot ?: EngineBridge.currentSnapshot()
                 val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()

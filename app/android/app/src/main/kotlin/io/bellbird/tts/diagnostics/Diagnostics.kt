@@ -160,6 +160,11 @@ internal data class EnvironmentFacts(
     val nativeTraceState: NativeTraceState = NativeTraceState.NO_TRACE,
     val exitHistory: List<ExitHistoryEntry> = emptyList(),
     val nativeCrash: NativeCrashSummary? = null,
+    val adpfHeadroom: Double? = null,
+    val batteryTempC: Double? = null,
+    val batteryCurrentUa: Int? = null,
+    val batteryVoltageMv: Int? = null,
+    val batteryCharging: Boolean? = null,
 )
 
 internal data class StreamFacts(
@@ -244,6 +249,7 @@ internal object Diagnostics {
     @Volatile var previousBootId: Long = 0L
     @Volatile var previousJvmCrash: JvmCrashRecord? = null
     @Volatile var selfCheck: StreamFacts? = null
+    @Volatile var lastPerfTrace: String? = null
 
     fun updateEngine(transform: (EngineFacts) -> EngineFacts): EngineFacts =
         synchronized(engineLock) {
@@ -301,6 +307,7 @@ private fun formatHex64(value: Long?): String =
 internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
+    perfTrace: String? = null,
 ): DiagnosticSnapshot {
     // Use the self-check's own recorded modelFamily (falling back to current env only if UNKNOWN).
     val result = check?.let {
@@ -353,6 +360,17 @@ internal fun diagnosticSnapshot(
         appendLine("apusys_visible=${env.apusysVisible ?: "unknown"} thermal=${env.thermal} lmk_report=${env.lowMemKillSupported ?: "unknown"}")
         appendLine("model_family=${env.modelFamily} active_backend=${env.activeBackend} active_accel=${env.activeAccelerator} active_vendor=${env.activeVendor} fully_delegated=${env.fullyDelegated ?: "unknown"}")
         appendLine("recovery=${env.recovery} native_trace=${env.nativeTraceState}")
+        if (env.adpfHeadroom != null && env.adpfHeadroom.isFinite() && env.adpfHeadroom >= 0.0) {
+            appendLine("adpf_headroom=${String.format(Locale.ROOT, "%.2f", env.adpfHeadroom)}")
+        }
+        if (env.batteryTempC != null || env.batteryCurrentUa != null ||
+            env.batteryVoltageMv != null || env.batteryCharging != null
+        ) {
+            appendLine(
+                "battery_c=${env.batteryTempC.decimal(1)} battery_ua=${env.batteryCurrentUa ?: "unknown"} " +
+                    "battery_mv=${env.batteryVoltageMv ?: "unknown"} battery_chg=${env.batteryCharging ?: "unknown"}",
+            )
+        }
         appendLine("streams=${streams.size}")
         if (env.exitHistory.isNotEmpty()) {
             appendLine("[EXIT_HISTORY]")
@@ -405,6 +423,11 @@ internal fun diagnosticSnapshot(
             appendLine("tail_rms_dbfs=${pcm?.tailDb.decimal(1)}")
             appendLine("tail_hf_ratio=${pcm?.tailHfRatio.decimal(3)}")
             appendObservation(stream)
+        }
+        if (!perfTrace.isNullOrBlank()) {
+            appendLine()
+            appendLine("[PERF_TRACE]")
+            appendLine(perfTrace.trimEnd())
         }
         append("```")
     }

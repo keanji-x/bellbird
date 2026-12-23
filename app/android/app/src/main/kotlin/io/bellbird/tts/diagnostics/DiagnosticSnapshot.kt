@@ -140,6 +140,7 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     }
 
     val jvmCrash = Diagnostics.previousJvmCrash
+    val hwTel = runCatching { BellbirdPerfLog.sampleHardwareTelemetry(context) }.getOrNull()
     val env = EnvironmentFacts(
         coreCode = BuildConfig.VERSION_CODE,
         sdk = Build.VERSION.SDK_INT,
@@ -182,7 +183,15 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
         nativeTraceState = traceState,
         exitHistory = historyEntries,
         nativeCrash = nativeCrash,
+        adpfHeadroom = hwTel?.thermalHeadroom?.toDouble(),
+        batteryTempC = hwTel?.batteryTempC,
+        batteryCurrentUa = hwTel?.currentUa,
+        batteryVoltageMv = hwTel?.voltageMv,
+        batteryCharging = hwTel?.charging,
     )
     val inventory = runCatching { decodeObservation(EngineBridge.observationSafe(0)) }.getOrNull()
-    return diagnosticSnapshot(env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck)
+    return diagnosticSnapshot(
+        env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck,
+        perfTrace = Diagnostics.lastPerfTrace,
+    )
 }

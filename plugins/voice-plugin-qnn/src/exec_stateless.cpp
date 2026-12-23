@@ -322,7 +322,11 @@ int32_t run_stateless(
 
     try {
         uint32_t& active_last_perf = *active_last_perf_ptr;
-        const Ort::RunOptions& run_opts = select_run_opts(h, active_last_perf, params->perf_hint);
+        bool used_ovr = false;
+        const Ort::RunOptions& run_opts = select_run_opts(h, active_last_perf, params->perf_hint, &used_ovr);
+        const size_t role_idx = (active_session == h->session.get()) ? 0u
+                              : (active_session == h->lm_pf16_session.get()) ? 1u
+                              : 2u;
 
         auto record_session_call = [&]() noexcept {
             if (active_session == h->session.get()) ++h->primary_calls;
@@ -405,7 +409,7 @@ int32_t run_stateless(
                 active_out_names->data(),
                 st.scratch_zc_out.data(),
                 st.scratch_zc_out.size());
-            timer.record_run(run_t0, SteadyClock::now());
+            timer.record_run_role(role_idx, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
             for (size_t s = 0; s < n_slots_out; ++s) {
                 const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
@@ -443,7 +447,7 @@ int32_t run_stateless(
                 active_out_names->data(),
                 active_out_tensors->data(),
                 active_out_tensors->size());
-            timer.record_run(run_t0, SteadyClock::now());
+            timer.record_run_role(role_idx, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
 
             for (size_t s = 0; s < n_slots_out; ++s) {

@@ -3,13 +3,17 @@
 
 #include "voice_accel_plugin.h"
 #include "voice_soc_arches.h"
-#include "cache_identity.h"
+#include "../../common/cache_identity.h"
+#include "../../common/perf_bridge.h"
+#include "qnn_perf.h"
 #include "graph_plan.h"
 
 #include <onnxruntime_cxx_api.h>
 #include <onnxruntime_run_options_config_keys.h>
 
+#include <dlfcn.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -27,9 +31,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -45,6 +51,10 @@
 #endif
 
 namespace voice_qnn_plugin {
+
+using bellbird_perf::perf_boot_ms;
+using bellbird_perf::perf_emit;
+using bellbird_perf::perf_enabled;
 
 inline constexpr size_t   kDefaultLmMaxSeq = 256u;
 inline constexpr size_t   kMinLmMaxSeq     = 64u;
@@ -594,6 +604,10 @@ struct QnnPluginHandle {
     uint64_t aux_calls = 0u;
     uint64_t run_us = 0u;
     uint64_t boundary_us = 0u;
+    const char* htp_shared_perf = "off";
+    std::array<const char*, 3> role_htp_shared{"off", "off", "off"};
+    uint32_t vtcm_mb = 0u;
+    std::array<voice_qnn::RolePerfStat, 3> role_stats{};
 
     std::unique_ptr<Ort::Session> session;
     std::unique_ptr<Ort::Session> lm_pf16_session;
@@ -654,11 +668,32 @@ inline uint64_t elapsed_us(SteadyClock::time_point start, SteadyClock::time_poin
         std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
 
+inline void flush_all_role_stats_locked(QnnPluginHandle* h) noexcept {
+    if (h == nullptr) return;
+    if (!perf_enabled()) {
+        for (auto& rs : h->role_stats) {
+            voice_qnn::reset_role_stat(rs);
+        }
+        return;
+    }
+    const int64_t now_ms = perf_boot_ms();
+    for (size_t i = 0u; i < h->role_stats.size(); ++i) {
+        voice_qnn::flush_role_stat(
+            h->role_stats[i], h->subgraph_id.c_str(), i,
+            h->initial_perf_hint, h->role_htp_shared[i], now_ms, perf_emit);
+    }
+}
+
 // Accumulates `Session::Run` duration and host boundary overhead under `h->run_mu`.
 struct CallTimerGuard {
     QnnPluginHandle* h = nullptr;
     SteadyClock::time_point t0;
     uint64_t run_us = 0u;
+    uint64_t call_count = 0u;
+    uint64_t ovr_count = 0u;
+    size_t role_idx = 0u;
+    uint32_t perf_hint = 0u;
+    bool has_role = false;
     bool active = false;
 
     explicit CallTimerGuard(QnnPluginHandle* handle) noexcept : h(handle), t0(SteadyClock::now()) {}
@@ -666,11 +701,48 @@ struct CallTimerGuard {
         run_us += elapsed_us(rs, re);
         active = true;
     }
+    void record_run_role(
+        size_t r_idx,
+        uint32_t p_hint,
+        bool used_ovr,
+        SteadyClock::time_point rs,
+        SteadyClock::time_point re
+    ) noexcept {
+        run_us += elapsed_us(rs, re);
+        role_idx = r_idx;
+        perf_hint = p_hint;
+        has_role = true;
+        call_count += 1u;
+        if (used_ovr) ovr_count += 1u;
+        active = true;
+    }
     ~CallTimerGuard() noexcept {
         if (!active || h == nullptr) return;
         const uint64_t total_us = elapsed_us(t0, SteadyClock::now());
+        const uint64_t bnd_us = (total_us > run_us) ? (total_us - run_us) : 0u;
         h->run_us += run_us;
-        h->boundary_us += (total_us > run_us) ? (total_us - run_us) : 0u;
+        h->boundary_us += bnd_us;
+        if (has_role && role_idx < h->role_stats.size()) {
+            if (perf_enabled()) {
+                voice_qnn::record_role_stat_step(
+                    h->role_stats[role_idx],
+                    h->subgraph_id.c_str(),
+                    role_idx,
+                    h->initial_perf_hint,
+                    h->role_htp_shared[role_idx],
+                    perf_hint,
+                    call_count,
+                    ovr_count,
+                    run_us,
+                    bnd_us,
+                    perf_boot_ms(),
+                    perf_emit);
+            } else {
+                for (auto& rs : h->role_stats) {
+                    voice_qnn::reset_role_stat(rs);
+                }
+            }
+        }
     }
 };
 
@@ -679,11 +751,14 @@ struct CallTimerGuard {
 inline const Ort::RunOptions& select_run_opts(
     const QnnPluginHandle* h,
     uint32_t               session_last_perf,
-    uint32_t               perf_hint
+    uint32_t               perf_hint,
+    bool*                  used_override_out = nullptr
 ) {
     if (perf_hint == h->initial_perf_hint && session_last_perf == h->initial_perf_hint) {
+        if (used_override_out != nullptr) *used_override_out = false;
         return h->default_run_opts;
     }
+    if (used_override_out != nullptr) *used_override_out = true;
     return h->run_opts_by_perf[perf_hint];
 }
 

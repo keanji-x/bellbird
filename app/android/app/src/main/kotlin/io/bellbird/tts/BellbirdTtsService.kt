@@ -9,6 +9,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import android.speech.tts.Voice
 import android.util.Log
+import io.bellbird.tts.diagnostics.BellbirdPerfLog
 import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.Outcome
 import io.bellbird.tts.diagnostics.Route
@@ -395,7 +396,7 @@ class BellbirdTtsService : TextToSpeechService() {
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
         val myGen = generation.incrementAndGet()
-        val profile = Log.isLoggable("BellbirdPerf", Log.DEBUG)
+        val profile = BellbirdPerfLog.isEnabled()
         val started = if (profile) System.nanoTime() else 0L
         val text = spokenText(request.charSequenceText?.toString().orEmpty())
         if (text.isEmpty()) {
@@ -636,10 +637,12 @@ class BellbirdTtsService : TextToSpeechService() {
                     else -> "incomplete"
                 }
                 val elapsedUs = (System.nanoTime() - started) / 1000
-                Log.d("BellbirdPerf", "chars=${text.codePointCount(0, text.length)} rate=$speechRate " +
-                    "open_us=$openedUs read1_us=$firstReadUs accepted1_us=$firstAcceptedUs " +
-                    "callback_us=${callbackNs / 1000} max_callback_us=${maxCallbackNs / 1000} " +
-                    "bytes=$acceptedBytes total_us=$elapsedUs outcome=$outcome")
+                BellbirdPerfLog.emit {
+                    "ev=tts_req t_ms=${BellbirdPerfLog.nowMs()} chars=${text.codePointCount(0, text.length)} rate=$speechRate " +
+                        "open_us=$openedUs read1_us=$firstReadUs accepted1_us=$firstAcceptedUs " +
+                        "callback_us=${callbackNs / 1000} max_callback_us=${maxCallbackNs / 1000} " +
+                        "bytes=$acceptedBytes total_us=$elapsedUs outcome=$outcome"
+                }
             }
         }
     }

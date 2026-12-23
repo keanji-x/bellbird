@@ -754,4 +754,110 @@ inline bool verify_litert_bundle_manifest(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// BellbirdPerf v2 per-handle delta counter & closed-set formatter
+// ---------------------------------------------------------------------------
+
+using voice_qnn::sanitize_subgraph_id;
+using voice_qnn::sanitize_subgraph_id_buf;
+
+struct LiteRtPerfStat {
+    bool initialized = false;
+    bool emitted_once = false;
+    int64_t last_emit_ms = 0;
+    int64_t last_call_ms = 0;
+    uint64_t delta_calls = 0u;
+    uint64_t delta_run_us = 0u;
+    uint64_t delta_bnd_us = 0u;
+};
+
+inline void reset_litert_stat(LiteRtPerfStat& s) noexcept {
+    s = LiteRtPerfStat{};
+}
+
+inline const char* delegate_name_for_target(TargetKind kind) noexcept {
+    switch (kind) {
+        case TargetKind::Npu: return "npu";
+        case TargetKind::Gpu: return "gpu";
+        case TargetKind::Cpu: return "cpu";
+        default: return "cpu";
+    }
+}
+
+inline int format_litert_stat_line(
+    char* buf,
+    size_t cap,
+    int64_t t_ms,
+    const char* sg,
+    const char* delegate,
+    uint64_t calls,
+    uint64_t run_us,
+    uint64_t bnd_us
+) noexcept {
+    if (buf == nullptr || cap == 0u || sg == nullptr || delegate == nullptr) {
+        return -1;
+    }
+    char sg_buf[33];
+    const char* safe_sg = sanitize_subgraph_id_buf(sg, sg_buf);
+    const int n = std::snprintf(
+        buf, cap,
+        "ev=litert_stat t_ms=%lld sg=%s delegate=%s calls=%llu run_ms=%.2f bnd_ms=%.2f",
+        static_cast<long long>(t_ms),
+        safe_sg,
+        delegate,
+        static_cast<unsigned long long>(calls),
+        static_cast<double>(run_us) / 1000.0,
+        static_cast<double>(bnd_us) / 1000.0);
+    return (n > 0 && static_cast<size_t>(n) < cap) ? n : -1;
+}
+
+template <typename EmitFn>
+inline void flush_litert_stat(
+    LiteRtPerfStat& s,
+    const char* sg,
+    const char* delegate,
+    int64_t now_ms,
+    EmitFn&& emit
+) noexcept {
+    if (s.delta_calls == 0u) return;
+    char buf[512];
+    if (format_litert_stat_line(
+            buf, sizeof(buf), now_ms, sg, delegate,
+            s.delta_calls, s.delta_run_us, s.delta_bnd_us) > 0) {
+        emit(buf);
+    }
+    s.delta_calls = 0u;
+    s.delta_run_us = 0u;
+    s.delta_bnd_us = 0u;
+    s.last_emit_ms = now_ms;
+    s.emitted_once = true;
+}
+
+template <typename EmitFn>
+inline void record_litert_stat_step(
+    LiteRtPerfStat& s,
+    const char* sg,
+    const char* delegate,
+    uint64_t run_us,
+    uint64_t bnd_us,
+    int64_t now_ms,
+    EmitFn&& emit
+) noexcept {
+    if (s.initialized && now_ms - s.last_call_ms > 500) {
+        // Discard stale un-flushed tail deltas across an idle gap between capture sessions.
+        reset_litert_stat(s);
+    }
+    if (!s.initialized) {
+        s.initialized = true;
+        s.last_emit_ms = now_ms;
+    }
+    s.last_call_ms = now_ms;
+    s.delta_calls += 1u;
+    s.delta_run_us += run_us;
+    s.delta_bnd_us += bnd_us;
+    if (s.delta_calls > 0u && (!s.emitted_once || now_ms - s.last_emit_ms >= 250)) {
+        flush_litert_stat(s, sg, delegate, now_ms, emit);
+    }
+}
+
 }  // namespace voice_litert

@@ -229,10 +229,11 @@ int32_t run_kv_pair_stateful(
                 Ort::Value::CreateTensor<float>(h->mem_info, h_out->data, h_elems, sh_h.data(), 2)
             };
             ++h->primary_calls;
+            bool used_ovr = false;
             const auto run_t0 = SteadyClock::now();
-            h->session->Run(select_run_opts(h, h->session_last_perf_hint, params->perf_hint),
+            h->session->Run(select_run_opts(h, h->session_last_perf_hint, params->perf_hint, &used_ovr),
                             kInNames, in_vals.data(), 4, kOutNames, out_vals.data(), 1);
-            timer.record_run(run_t0, SteadyClock::now());
+            timer.record_run_role(0u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             h->session_last_perf_hint = params->perf_hint;
             if (!all_finite(h_out->data, h_elems)) {
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair hidden_out");
@@ -295,10 +296,11 @@ int32_t run_kv_pair_stateful(
                 append_f16_tensor(bank.v_new_buf, kv_new_elems, sh_kn.data(), 4),
             };
             ++h->aux_calls;
+            bool used_ovr = false;
             const auto run_t0 = SteadyClock::now();
-            h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint),
+            h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint, &used_ovr),
                                 kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
-            timer.record_run(run_t0, SteadyClock::now());
+            timer.record_run_role(2u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             h->aux_last_perf_hint = params->perf_hint;
             if (!voice_qnn::try_commit_kv_pair_append_step(
                     &slot.valid_len, pos, static_cast<uint32_t>(a.seq_len),
