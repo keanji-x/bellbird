@@ -317,23 +317,21 @@ def _try_atomic_dir_exchange(stage_dir: Path, final_dir: Path) -> bool:
     raise OSError(err, os.strerror(err), str(stage_dir), None, str(final_dir))
 
 
-def _publish_symbol_dir(stage_dir: Path, final_dir: Path, out_dir: Path) -> None:
-    """Publish staged symbol archive into `final_dir` with single-syscall atomic exchange when updating."""
+def _publish_symbol_dir(stage_dir: Path, final_dir: Path) -> None:
+    """Publish staged symbol archive into `final_dir` atomically; fail closed if atomic exchange is unavailable."""
     if not final_dir.exists() and not final_dir.is_symlink():
         os.rename(stage_dir, final_dir)
         return
-    if final_dir.is_dir() and not final_dir.is_symlink() and _try_atomic_dir_exchange(stage_dir, final_dir):
+    if not final_dir.is_dir() or final_dir.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite non-directory or symlink symbol path: {final_dir}")
+    if _try_atomic_dir_exchange(stage_dir, final_dir):
         # Single atomic swap succeeded; `stage_dir` now holds the previous archive.
         shutil.rmtree(stage_dir, ignore_errors=True)
         return
-    backup_dir = out_dir / f".symbols.backup-{os.getpid()}-{secrets.token_hex(4)}"
-    os.rename(final_dir, backup_dir)
-    try:
-        os.rename(stage_dir, final_dir)
-    except Exception:
-        os.rename(backup_dir, final_dir)
-        raise
-    shutil.rmtree(backup_dir, ignore_errors=True)
+    raise RuntimeError(
+        f"Atomic directory exchange (renameat2 RENAME_EXCHANGE) unavailable for {final_dir}; "
+        "existing symbol archive left intact — remove it explicitly or use a filesystem supporting atomic exchange"
+    )
 
 
 def _archive_native_symbols(
@@ -416,7 +414,7 @@ def _archive_native_symbols(
             + "\n",
             encoding="utf-8",
         )
-        _publish_symbol_dir(stage_dir, final_dir, out_dir)
+        _publish_symbol_dir(stage_dir, final_dir)
         swapped = True
         return final_dir / "symbols-manifest.json"
     finally:

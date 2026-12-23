@@ -477,3 +477,56 @@ def test_build_scripts_remap_home_to_user_with_correct_precedence() -> None:
     assert cc_section.index("-ffile-prefix-map=${NDK}=/ndk") < cc_section.index(
         "-ffile-prefix-map=${HOME}=/user"
     )
+
+
+def test_archive_native_symbols_fails_closed_when_atomic_exchange_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import build_apk.builders as builders_mod
+
+    ndk = tmp_path / "ndk"
+    _install_fake_readelf(
+        ndk,
+        """
+if [ "$1" = "-n" ]; then
+  echo "    Build ID: 1111111111111111111111111111111111111111"
+  exit 0
+fi
+if [ "$1" = "-S" ]; then
+  echo "  [28] .debug_line       PROGBITS        0000000000000000 012340 000040 00      0   0  1"
+  exit 0
+fi
+exit 1
+""",
+    )
+    _install_clean_dwarfdump(ndk)
+
+    out_dir = tmp_path / "out"
+    prior_arch = out_dir / "symbols" / "arm64-v8a"
+    prior_arch.mkdir(parents=True, exist_ok=True)
+    prior_dbg = prior_arch / "libvoice_engine.so.debug"
+    prior_dbg.write_bytes(b"old-debug")
+    prior_manifest = out_dir / "symbols" / "symbols-manifest.json"
+    prior_manifest.write_text('{"core_code": 7}\n', encoding="utf-8")
+
+    apk = tmp_path / "app.apk"
+    _make_apk(apk, {"libvoice_engine.so": b"new-elf"})
+    staged = tmp_path / "libvoice_engine.so"
+    staged.write_bytes(b"new-elf")
+    debug_so = tmp_path / "libvoice_engine.so.debug"
+    debug_so.write_bytes(b"new-debug")
+
+    monkeypatch.setattr(builders_mod, "_try_atomic_dir_exchange", lambda _s, _f: False)
+    with pytest.raises(RuntimeError, match="RENAME_EXCHANGE"):
+        _archive_native_symbols(
+            apk_path=apk,
+            out_dir=out_dir,
+            core_code=8,
+            ndk_home=ndk,
+            entries=[("libvoice_engine.so", staged, debug_so)],
+        )
+
+    assert prior_dbg.read_bytes() == b"old-debug"
+    assert prior_manifest.read_text(encoding="utf-8") == '{"core_code": 7}\n'
+    assert not list(out_dir.glob(".symbols.staging-*"))
+    assert not list(out_dir.glob(".symbols.backup-*"))
