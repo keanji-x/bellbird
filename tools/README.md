@@ -24,11 +24,15 @@ This directory holds host-side export pipelines, container packers, shared Pytho
 | :--- | :--- |
 | [`detect-app/`](detect-app/) | Zero-permission `Bellbird-Detect.apk` hardware profiler (`tools/detect-app/build.sh`, Rust native probe). |
 | [`eval-bench/`](eval-bench/) | Offline speech quality, SenseVoice blind intelligibility, and tokenizer diff evaluation scripts. |
-| [`resident/`](resident/) | On-device resident/soak benchmarking helpers. |
+| [`bellbird-prof/`](bellbird-prof/) | Pure-stdlib unified profiler CLI (`capture`, `analyze`, `compare`) for ADB runs, `diagnostics v2` `[PERF_TRACE]` reports, and `VOICE_PROFILE=1` logs (Markdown report, Perfetto JSON, automated bottleneck diagnostics; supersedes `resident/summarize.py` for full-stack profiling). |
+| [`resident/`](resident/) | Legacy on-device resident/soak benchmarking helpers (`summarize.py` retained for soak scripts until migrated to `bellbird-prof`). |
 
 ## Quick Test Commands
 
 ```bash
+# Unified profiler CLI tests (pure Python 3 stdlib)
+pytest -q tools/bellbird-prof/bellbird_prof/tests
+
 # Shared packer & QNN HTP compiler tests
 PYTHONPATH=tools/qtts-packer pytest -q \
   tools/qtts-packer/tests \
