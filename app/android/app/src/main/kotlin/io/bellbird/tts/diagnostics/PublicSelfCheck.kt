@@ -175,7 +175,11 @@ internal class PublicSelfCheck private constructor(
                     Log.w(TAG, "Self-check timed out waiting for NPU permit")
                 },
             ) {
-                val measurement = Diagnostics.streams.begin(Route.SELF_CHECK, snapshot.outputHz)
+                val measurement = Diagnostics.streams.begin(
+                    Route.SELF_CHECK,
+                    snapshot.outputHz,
+                    modelFamily = readModelFamily(),
+                )
                 var handle = 0L
                 try {
                     measurement.outcome = Outcome.REJECTED

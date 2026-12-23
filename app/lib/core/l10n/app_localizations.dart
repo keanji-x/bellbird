@@ -2532,19 +2532,19 @@ abstract class AppLocalizations {
   /// No description provided for @radioTuneRenderTurboLabel.
   ///
   /// In en, this message translates to:
-  /// **'Turbo'**
+  /// **'Turbo 9-NFE'**
   String get radioTuneRenderTurboLabel;
 
   /// No description provided for @radioTuneRenderStudioLabel.
   ///
   /// In en, this message translates to:
-  /// **'Studio'**
+  /// **'Studio 16-NFE'**
   String get radioTuneRenderStudioLabel;
 
   /// No description provided for @radioTuneRenderModeHint.
   ///
   /// In en, this message translates to:
-  /// **'Max: fastest · Turbo: balanced · Studio: highest quality'**
+  /// **'Max: fastest · Turbo: balanced · Studio: 16-step'**
   String get radioTuneRenderModeHint;
 
   /// No description provided for @radioTuneFastStartLabel.
@@ -2774,6 +2774,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Generates 1 second of stereo music in {rtfText} seconds. Best suited for offline generation with prebuffer pauses.'**
   String benchmarkMusicResultExplainSlow(String rtfText);
+
+  /// No description provided for @crashLoopRecoveryTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Initialization stopped unexpectedly last time. Auto-loading is paused.'**
+  String get crashLoopRecoveryTitle;
+
+  /// No description provided for @crashLoopCopyReport.
+  ///
+  /// In en, this message translates to:
+  /// **'Open diagnostics'**
+  String get crashLoopCopyReport;
+
+  /// No description provided for @crashLoopRetryInit.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry loading'**
+  String get crashLoopRetryInit;
 }
 
 class _AppLocalizationsDelegate

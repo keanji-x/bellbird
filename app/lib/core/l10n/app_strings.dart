@@ -677,6 +677,9 @@ class AppStrings {
   String get trimSeekError => _l10n.trimSeekError;
   String get trimEnrollError => _l10n.trimEnrollError;
   String engineStatusCheckFailed(Object error) => _l10n.engineStatusCheckFailed(error.toString());
+  String get crashLoopRecoveryTitle => _l10n.crashLoopRecoveryTitle;
+  String get crashLoopCopyReport => _l10n.crashLoopCopyReport;
+  String get crashLoopRetryInit => _l10n.crashLoopRetryInit;
   String get radioChooseChannelHint => _l10n.radioChooseChannelHint;
   String get radioStageArrange => _l10n.radioStageArrange;
   String get radioStageRender => _l10n.radioStageRender;

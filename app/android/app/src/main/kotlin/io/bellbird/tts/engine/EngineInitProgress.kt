@@ -24,6 +24,8 @@ data class EngineInitProgress(
         const val STAGE_READY = "ready"
         const val STAGE_MISSING = "missing"
         const val STAGE_FAILED = "failed"
+        const val STAGE_DEFERRED = "deferred"
+        const val STAGE_TRACE_UPDATED = "trace_updated"
     }
 
     fun toMap(): Map<String, Any?> = mapOf(

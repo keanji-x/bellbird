@@ -1521,3 +1521,32 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicStreamFree(
         bellbird_music_stream_free((BellbirdMusicStreamHandle*)(uintptr_t)stream_ptr);
     }
 }
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeModelFamily(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_model_family();
+}
+
+JNIEXPORT jintArray JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)clazz;
+    int32_t values[4] = {0, 0, 0, -1};
+    size_t len = bellbird_active_accel_info(values, 4);
+    if (len == 0 || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    jintArray out = (*env)->NewIntArray(env, (jsize)len);
+    if (!out || (*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    (*env)->SetIntArrayRegion(env, out, 0, (jsize)len, (const jint*)values);
+    return out;
+}

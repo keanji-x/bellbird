@@ -103,8 +103,10 @@ class MainActivity : FlutterActivity() {
         ) {
             try {
                 EngineBridge.installBreadcrumb(applicationContext)
-                EngineBridge.ensureInitialized(applicationContext)
-                ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+                if (!EngineBridge.isCrashLoopDeferred()) {
+                    EngineBridge.ensureInitialized(applicationContext)
+                    ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+                }
             } catch (t: Throwable) {
                 Diagnostics.recordInitThrowable(t)
                 android.util.Log.e("MainActivity", "Cold-start init error: ${t.javaClass.simpleName}")

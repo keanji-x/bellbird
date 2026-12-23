@@ -31,6 +31,19 @@ void main() {
     }
     expect(DiagnosticSnapshot.fromMap({'report': 123}), isNull);
     expect(DiagnosticSnapshot.fromMap({'report': ''}), isNull);
+
+    final structured = DiagnosticSnapshot.fromMap({
+      'report': 'opaque',
+      'initState': 'DEFERRED',
+      'traceState': 'AVAILABLE',
+    });
+    expect(structured?.initState, DiagnosticInitState.deferred);
+    expect(structured?.traceState, NativeTraceState.available);
+    expect(
+      DiagnosticSnapshot.fromMap({'report': 'opaque', 'initState': 'NOPE'})
+          ?.initState,
+      DiagnosticInitState.unknown,
+    );
   });
 
   testWidgets(

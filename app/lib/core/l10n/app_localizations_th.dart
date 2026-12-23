@@ -1331,14 +1331,14 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => 'สูงสุด';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo';
+  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Studio';
+  String get radioTuneRenderStudioLabel => 'Studio 16-NFE';
 
   @override
   String get radioTuneRenderModeHint =>
-      'สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: คุณภาพสูงสุด';
+      'สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: 16 ขั้นตอน';
 
   @override
   String get radioTuneFastStartLabel => 'เริ่มเร็ว (5 วินาที)';
@@ -1470,4 +1470,14 @@ class AppLocalizationsTh extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return 'สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน $rtfText วินาที เหมาะที่สุดสำหรับการสร้างแบบออฟไลน์ที่มีช่วงพักบัฟเฟอร์';
   }
+
+  @override
+  String get crashLoopRecoveryTitle =>
+      'การเริ่มต้นครั้งก่อนหยุดกะทันหัน ระบบหยุดการโหลดอัตโนมัติชั่วคราว';
+
+  @override
+  String get crashLoopCopyReport => 'เปิดรายงานวินิจฉัย';
+
+  @override
+  String get crashLoopRetryInit => 'ลองเริ่มต้นใหม่';
 }

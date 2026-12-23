@@ -405,9 +405,9 @@
   "radioTuneRollingHint": "เชื่อมทำนองท้ายช่วงต่อไปยังช่วงถัดไป",
   "radioTuneRenderModeLabel": "โหมดเรนเดอร์",
   "radioTuneRenderExtremeLabel": "สูงสุด",
-  "radioTuneRenderTurboLabel": "Turbo",
-  "radioTuneRenderStudioLabel": "Studio",
-  "radioTuneRenderModeHint": "สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: คุณภาพสูงสุด",
+  "radioTuneRenderTurboLabel": "Turbo 9-NFE",
+  "radioTuneRenderStudioLabel": "Studio 16-NFE",
+  "radioTuneRenderModeHint": "สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: 16 ขั้นตอน",
   "radioTuneFastStartLabel": "เริ่มเร็ว (5 วินาที)",
   "radioTuneFastStartHint": "เล่น 5 วินาทีแรกอย่างรวดเร็ว แล้วต่อด้วยช่วงละ 30 วินาที",
   "radioStatusRollingBuffered": "∞ เพลงต่อเนื่อง · บัฟเฟอร์ +{bufferedSecs} วินาที",
@@ -445,5 +445,8 @@
   "roleCloneExample3": "อบอุ่น อ่อนโยน ไม่เร่งรีบ",
   "benchmarkMusicResultExplainSmooth": "สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน {rtfText} วินาที พร้อมสำหรับวิทยุต่อเนื่องไร้รอยต่อด้วยบัฟเฟอร์ล่วงหน้า 30%",
   "benchmarkMusicResultExplainMarginal": "สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน {rtfText} วินาที รองรับแบบเรียลไทม์ อาจมีช่วงรอสั้น ๆ ระหว่างตอน",
-  "benchmarkMusicResultExplainSlow": "สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน {rtfText} วินาที เหมาะที่สุดสำหรับการสร้างแบบออฟไลน์ที่มีช่วงพักบัฟเฟอร์"
+  "benchmarkMusicResultExplainSlow": "สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน {rtfText} วินาที เหมาะที่สุดสำหรับการสร้างแบบออฟไลน์ที่มีช่วงพักบัฟเฟอร์",
+  "crashLoopRecoveryTitle": "การเริ่มต้นครั้งก่อนหยุดกะทันหัน ระบบหยุดการโหลดอัตโนมัติชั่วคราว",
+  "crashLoopCopyReport": "เปิดรายงานวินิจฉัย",
+  "crashLoopRetryInit": "ลองเริ่มต้นใหม่"
 }

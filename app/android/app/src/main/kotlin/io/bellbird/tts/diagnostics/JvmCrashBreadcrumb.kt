@@ -3,56 +3,75 @@ package io.bellbird.tts.diagnostics
 import android.content.Context
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class CrashKind {
-    NONE,
-    OOM,
-    SECURITY,
-    ILLEGAL_STATE,
-    CLASS_CAST,
-    NPE,
-    IO,
-    UNSATISFIED_LINK,
-    INIT_ERROR,
-    FGS,
-    OTHER,
+internal enum class CrashKind(val code: Int) {
+    NONE(0),
+    OOM(1),
+    SECURITY(2),
+    ILLEGAL_STATE(3),
+    CLASS_CAST(4),
+    NPE(5),
+    IO(6),
+    UNSATISFIED_LINK(7),
+    INIT_ERROR(8),
+    FGS(9),
+    OTHER(10),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): CrashKind? = entries.firstOrNull { it.code == code }
+    }
 }
 
-internal enum class CrashThread {
-    UNKNOWN,
-    MAIN,
-    WORKER,
-    ASYNC_INIT,
-    PREVIEW,
-    MUSIC,
-    TTS_BINDER,
-    AIDL,
-    OTHER,
+internal enum class CrashThread(val code: Int) {
+    UNKNOWN(0),
+    MAIN(1),
+    WORKER(2),
+    ASYNC_INIT(3),
+    PREVIEW(4),
+    MUSIC(5),
+    TTS_BINDER(6),
+    AIDL(7),
+    OTHER(8),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): CrashThread? = entries.firstOrNull { it.code == code }
+    }
 }
 
-internal enum class CrashSite {
-    UNKNOWN,
-    MAIN_ACTIVITY,
-    ENGINE_BRIDGE,
-    BBPACK,
-    DOWNLOAD_SVC,
-    DOWNLOAD_MGR,
-    MODELS_CH,
-    DIAG_CH,
-    VOICES_CH,
-    PREVIEW,
-    TTS_SVC,
-    ENGINE_SVC,
-    MUSIC,
-    FRAMEWORK,
-    OTHER,
+internal enum class CrashSite(val code: Int) {
+    UNKNOWN(0),
+    MAIN_ACTIVITY(1),
+    ENGINE_BRIDGE(2),
+    BBPACK(3),
+    DOWNLOAD_SVC(4),
+    DOWNLOAD_MGR(5),
+    MODELS_CH(6),
+    DIAG_CH(7),
+    VOICES_CH(8),
+    PREVIEW(9),
+    TTS_SVC(10),
+    ENGINE_SVC(11),
+    MUSIC(12),
+    FRAMEWORK(13),
+    OTHER(14),
+    ;
+
+    companion object {
+        fun fromCode(code: Int): CrashSite? = entries.firstOrNull { it.code == code }
+    }
 }
 
 internal data class JvmCrashRecord(
     val kind: CrashKind,
     val thread: CrashThread,
     val site: CrashSite,
+    val coreCode: Int = 0,
+    val bootId: Long = 0L,
 )
 
 internal fun classifyCrashKind(throwable: Throwable?): CrashKind {
@@ -129,55 +148,108 @@ internal fun classifyCrashSite(stackTrace: Array<StackTraceElement>?): CrashSite
 
 /**
  * Minimal closed-enum JVM uncaught crash breadcrumb persisted in `noBackupFilesDir/jvm_crash.code`.
- * Stores ONLY version + 3 enum ordinals (4 bytes). Never writes messages, class names, thread
- * names, or file paths, and ALWAYS chains to the previously installed default handler.
+ * v2 layout (16 bytes, explicit stable numeric codes — never enum `.ordinal`):
+ * `version(1B=2) + kind(1B) + thread(1B) + site(1B) + coreCode(4B BE) + bootId(8B BE)`.
+ *
+ * Guarantees:
+ * - First uncaught exception in the process wins (never overwritten by cascading failures).
+ * - Delayed consumption: reading does NOT immediately delete; cleared only when [confirmHealthyAndClear]
+ *   is called after reaching a healthy state.
+ * - ALWAYS chains to the previously installed default handler.
  */
 internal object JvmCrashBreadcrumb {
     private const val FILE_NAME = "jvm_crash.code"
-    private const val VERSION_BYTE: Byte = 1
+    private const val VERSION_V2: Byte = 2
+    private const val V2_LEN = 16
 
     private val installLock = Any()
     private val installed = AtomicBoolean(false)
+    private val wroteOnce = AtomicBoolean(false)
     @Volatile
     private var crashFile: File? = null
+    @Volatile
+    private var activeCoreCode: Int = 0
+    @Volatile
+    private var activeBootId: Long = 0L
 
-    fun encode(record: JvmCrashRecord): ByteArray = byteArrayOf(
-        record.kind.ordinal.toByte(),
-        record.thread.ordinal.toByte(),
-        record.site.ordinal.toByte(),
-        VERSION_BYTE,
-    )
+    fun encode(record: JvmCrashRecord): ByteArray = ByteBuffer.allocate(V2_LEN)
+        .order(ByteOrder.BIG_ENDIAN)
+        .put(VERSION_V2)
+        .put(record.kind.code.toByte())
+        .put(record.thread.code.toByte())
+        .put(record.site.code.toByte())
+        .putInt(record.coreCode)
+        .putLong(record.bootId)
+        .array()
 
     fun decode(bytes: ByteArray?): JvmCrashRecord? {
-        if (bytes == null || bytes.size != 4 || bytes[3] != VERSION_BYTE) return null
-        val kind = CrashKind.entries.getOrNull(bytes[0].toInt() and 0xFF) ?: return null
-        val thread = CrashThread.entries.getOrNull(bytes[1].toInt() and 0xFF) ?: return null
-        val site = CrashSite.entries.getOrNull(bytes[2].toInt() and 0xFF) ?: return null
+        if (bytes == null || bytes.size != V2_LEN || bytes[0] != VERSION_V2) return null
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        buf.get() // version
+        val kind = CrashKind.fromCode(buf.get().toInt() and 0xFF) ?: return null
+        val thread = CrashThread.fromCode(buf.get().toInt() and 0xFF) ?: return null
+        val site = CrashSite.fromCode(buf.get().toInt() and 0xFF) ?: return null
+        val coreCode = buf.int
+        val bootId = buf.long
         if (kind == CrashKind.NONE && thread == CrashThread.UNKNOWN && site == CrashSite.UNKNOWN) {
             return null
         }
-        return JvmCrashRecord(kind, thread, site)
+        return JvmCrashRecord(kind, thread, site, coreCode, bootId)
     }
 
-    fun record(file: File, thread: Thread?, throwable: Throwable?) {
+    fun record(
+        file: File,
+        thread: Thread?,
+        throwable: Throwable?,
+        coreCode: Int = activeCoreCode,
+        bootId: Long = activeBootId,
+    ) {
+        if (!wroteOnce.compareAndSet(false, true)) return
         try {
             val entry = JvmCrashRecord(
                 kind = classifyCrashKind(throwable),
                 thread = classifyCrashThread(thread?.name),
                 site = classifyCrashSite(throwable?.stackTrace),
+                coreCode = coreCode,
+                bootId = bootId,
             )
             file.parentFile?.mkdirs()
-            file.writeBytes(encode(entry))
+            val encoded = encode(entry)
+            val tmp = File(file.parentFile, "$FILE_NAME.tmp")
+            tmp.writeBytes(encoded)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(encoded)
+                tmp.delete()
+            }
         } catch (_: Throwable) {
             // Best effort only; never mask the original crash.
         }
     }
 
+    /** Delayed consumption: read previous crash without deleting it on first observation. */
+    fun loadPrevious(file: File, currentBootId: Long = activeBootId): JvmCrashRecord? = runCatching {
+        if (!file.isFile || file.length() != V2_LEN.toLong()) return@runCatching null
+        val decoded = decode(file.readBytes()) ?: return@runCatching null
+        if (currentBootId != 0L && decoded.bootId == currentBootId) return@runCatching null
+        decoded
+    }.getOrNull()
+
+    /** Remove persisted previous crash breadcrumb once the engine reaches a confirmed healthy state. */
+    fun confirmHealthyAndClear(file: File, currentBootId: Long = activeBootId) {
+        runCatching {
+            if (!file.isFile) return@runCatching
+            val existing = loadPrevious(file, currentBootId = 0L)
+            if (existing == null || currentBootId == 0L || existing.bootId != currentBootId) {
+                file.delete()
+            }
+        }
+    }
+
+    /** Legacy immediate-consume helper kept for explicit test/cleanup callers. */
     fun consumePrevious(file: File): JvmCrashRecord? = runCatching {
-        if (!file.isFile) return@runCatching null
-        val raw = if (file.length() == 4L) file.readBytes() else null
+        val decoded = loadPrevious(file, currentBootId = 0L)
         runCatching { file.delete() }
-        decode(raw)
+        decoded
     }.getOrNull()
 
     fun createHandler(
@@ -187,7 +259,7 @@ internal object JvmCrashBreadcrumb {
         try {
             val target = fileProvider()
             if (target != null) {
-                record(target, thread, throwable)
+                record(target, thread, throwable, activeCoreCode, activeBootId)
             }
         } catch (_: Throwable) {
             // Avoid Result allocation and guarantee chaining even under OOM.
@@ -198,10 +270,14 @@ internal object JvmCrashBreadcrumb {
 
     fun installHandler(
         file: File,
+        coreCode: Int = 0,
+        bootId: Long = 0L,
         getPrevious: () -> Thread.UncaughtExceptionHandler? = { Thread.getDefaultUncaughtExceptionHandler() },
         setDefault: (Thread.UncaughtExceptionHandler) -> Unit = { Thread.setDefaultUncaughtExceptionHandler(it) },
     ) {
         crashFile = file
+        if (coreCode != 0) activeCoreCode = coreCode
+        if (bootId != 0L) activeBootId = bootId
         synchronized(installLock) {
             if (installed.get()) return
             val previous = getPrevious()
@@ -210,8 +286,15 @@ internal object JvmCrashBreadcrumb {
         }
     }
 
-    fun installHandler(context: Context) {
-        runCatching { installHandler(File(context.noBackupFilesDir, FILE_NAME)) }
+    fun installHandler(context: Context, coreCode: Int = 0, bootId: Long = 0L) {
+        runCatching { installHandler(File(context.noBackupFilesDir, FILE_NAME), coreCode, bootId) }
+    }
+
+    fun loadPrevious(context: Context): JvmCrashRecord? =
+        runCatching { loadPrevious(File(context.noBackupFilesDir, FILE_NAME), activeBootId) }.getOrNull()
+
+    fun confirmHealthyAndClear(context: Context) {
+        runCatching { confirmHealthyAndClear(File(context.noBackupFilesDir, FILE_NAME), activeBootId) }
     }
 
     fun consumePrevious(context: Context): JvmCrashRecord? =
@@ -219,6 +302,9 @@ internal object JvmCrashBreadcrumb {
 
     internal fun resetForTest() {
         crashFile = null
+        activeCoreCode = 0
+        activeBootId = 0L
+        wroteOnce.set(false)
         installed.set(false)
     }
 }

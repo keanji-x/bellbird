@@ -2,15 +2,23 @@ package io.bellbird.tts.diagnostics
 
 import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.engine.ModelSourceTier
+import io.bellbird.tts.packaging.SOC_REGISTRY_SEEDS
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class Route { PREVIEW, SYSTEM, AIDL_SINGLE, SELF_CHECK }
 internal enum class Outcome { DONE, CANCELLED, OPEN_FAILED, READ_FAILED, REJECTED, PLAYBACK_FAILED, FAILED }
-internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_FAILED, STAGE_FAILED, READY }
+internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_FAILED, STAGE_FAILED, READY, DEFERRED }
 internal enum class PackState { UNKNOWN, NONE, UNVERIFIED, VERIFIED }
 internal enum class Stage { UNKNOWN, EMPTY, FAILED, INVALID_MANIFEST, STAGED, VERIFIED }
-internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, OTHER }
+internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, SIGNALED, OTHER }
+internal enum class ModelFamily { UNKNOWN, VOXCPM2, MING, MUSIC }
+internal enum class ActiveBackend { UNKNOWN, QNN, LITERT, VULKAN, CPU }
+internal enum class ActiveAccel { UNKNOWN, NPU, GPU, CPU }
+internal enum class SocVendor { UNKNOWN, QUALCOMM, MEDIATEK, GOOGLE, SAMSUNG, HISILICON, UNISOC, XIAOMI, CPU }
+internal enum class SocMatch { NONE, VENDOR_ONLY, EXACT }
+internal enum class MemBucket { UNKNOWN, LT_128M, B_128_512M, B_512M_2G, B_2_8G, GT_8G }
+internal enum class ThermalState { UNKNOWN, NONE, LIGHT, MODERATE, SEVERE, CRITICAL, EMERGENCY, SHUTDOWN }
 internal enum class ExitHint {
     NONE,
     FGS_NOT_IN_TIME,
@@ -133,6 +141,25 @@ internal data class EnvironmentFacts(
     val previousJvmCrash: CrashKind = CrashKind.NONE,
     val previousJvmThread: CrashThread = CrashThread.UNKNOWN,
     val previousJvmSite: CrashSite = CrashSite.UNKNOWN,
+    val socIndex: Int = -1,
+    val socVendor: SocVendor = SocVendor.UNKNOWN,
+    val socMatch: SocMatch = SocMatch.NONE,
+    val memTotalMb: Long? = null,
+    val memAvailMb: Long? = null,
+    val memLow: Boolean? = null,
+    val cacheFreeBucket: MemBucket = MemBucket.UNKNOWN,
+    val apusysVisible: Boolean? = null,
+    val thermal: ThermalState = ThermalState.UNKNOWN,
+    val lowMemKillSupported: Boolean? = null,
+    val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+    val activeBackend: ActiveBackend = ActiveBackend.UNKNOWN,
+    val activeAccelerator: ActiveAccel = ActiveAccel.UNKNOWN,
+    val activeVendor: SocVendor = SocVendor.UNKNOWN,
+    val fullyDelegated: Boolean? = null,
+    val recovery: RecoveryState = RecoveryState.NONE,
+    val nativeTraceState: NativeTraceState = NativeTraceState.NO_TRACE,
+    val exitHistory: List<ExitHistoryEntry> = emptyList(),
+    val nativeCrash: NativeCrashSummary? = null,
 )
 
 internal data class StreamFacts(
@@ -145,6 +172,7 @@ internal data class StreamFacts(
     val observation: Observation? = null,
     val audioMs: Double = 0.0,
     val elapsedMs: Double? = null,
+    val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
 )
 
 internal fun computeRealTimeFactor(elapsedMs: Double?, audioMs: Double): Double? {
@@ -161,7 +189,8 @@ internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
     private val first = AtomicBoolean(true)
 
-    fun begin(route: Route, sampleRate: Int) = StreamMeasurement(route, first.getAndSet(false), this, sampleRate)
+    fun begin(route: Route, sampleRate: Int, modelFamily: ModelFamily = ModelFamily.UNKNOWN) =
+        StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily)
 
     @Synchronized fun record(entry: StreamFacts) {
         if (entries.size == 3) entries.removeFirst()
@@ -176,6 +205,7 @@ internal class StreamMeasurement(
     private val first: Boolean,
     private val history: RecentStreams,
     private val sampleRate: Int,
+    private val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
 ) {
     private val meter = PcmMeter(sampleRate)
     private val start = System.nanoTime()
@@ -199,7 +229,7 @@ internal class StreamMeasurement(
         return StreamFacts(
             route, first, if (cancelled) Outcome.CANCELLED else outcome,
             latency, underruns?.takeIf { route == Route.PREVIEW && it >= 0 }, meter.finish(),
-            observation, samples * 1000.0 / sampleRate, elapsed,
+            observation, samples * 1000.0 / sampleRate, elapsed, modelFamily,
         ).also { if (route != Route.SELF_CHECK) history.record(it) }
     }
 }
@@ -211,6 +241,7 @@ internal object Diagnostics {
     @Volatile var engine = EngineFacts()
     val streams = RecentStreams()
     @Volatile var previous: Breadcrumb? = null
+    @Volatile var previousBootId: Long = 0L
     @Volatile var previousJvmCrash: JvmCrashRecord? = null
     @Volatile var selfCheck: StreamFacts? = null
 
@@ -249,19 +280,38 @@ internal fun Double?.decimal(places: Int) =
 
 // Render once from the same facts that supply the UI verdict. Report layout
 // and localization can then evolve independently.
-internal data class DiagnosticSnapshot(val report: String, val verdict: Verdict?) {
+internal data class DiagnosticSnapshot(
+    val report: String,
+    val verdict: Verdict?,
+    val initState: InitState = InitState.UNKNOWN,
+    val traceState: NativeTraceState = NativeTraceState.NO_TRACE,
+) {
     fun toMap(exportId: Long? = null) = buildMap {
         put("report", report)
         put("verdict", verdict?.name)
+        put("initState", initState.name)
+        put("traceState", traceState.name)
         if (exportId != null) put("exportId", exportId.toString())
     }
 }
+
+private fun formatHex64(value: Long?): String =
+    if (value == null) "unknown" else String.format(Locale.ROOT, "0x%x", value)
 
 internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
 ): DiagnosticSnapshot {
-    val result = check?.let(::verdict)
+    // Use the self-check's own recorded modelFamily (falling back to current env only if UNKNOWN).
+    val result = check?.let {
+        val checkFamily = if (it.modelFamily != ModelFamily.UNKNOWN) it.modelFamily else env.modelFamily
+        verdict(it, checkFamily)
+    }
+    val socLabel = if (env.socIndex in SOC_REGISTRY_SEEDS.indices) {
+        SOC_REGISTRY_SEEDS[env.socIndex].canonicalCode
+    } else {
+        "UNKNOWN"
+    }
     val report = buildString {
         appendLine("## Bellbird diagnostics v2")
         appendLine("```text")
@@ -298,7 +348,40 @@ internal fun diagnosticSnapshot(
         appendLine("anchor_before=${engine.anchorBefore ?: "unknown"}")
         appendLine("anchor_reload=${engine.anchorReload ?: "unknown"}")
         appendLine("default_anchor=${env.defaultAnchor ?: "unknown"}")
+        appendLine("soc=$socLabel soc_vendor=${env.socVendor} soc_match=${env.socMatch}")
+        appendLine("mem_total_mb=${env.memTotalMb ?: "unknown"} mem_avail_mb=${env.memAvailMb ?: "unknown"} mem_low=${env.memLow ?: "unknown"} cache_free=${env.cacheFreeBucket}")
+        appendLine("apusys_visible=${env.apusysVisible ?: "unknown"} thermal=${env.thermal} lmk_report=${env.lowMemKillSupported ?: "unknown"}")
+        appendLine("model_family=${env.modelFamily} active_backend=${env.activeBackend} active_accel=${env.activeAccelerator} active_vendor=${env.activeVendor} fully_delegated=${env.fullyDelegated ?: "unknown"}")
+        appendLine("recovery=${env.recovery} native_trace=${env.nativeTraceState}")
         appendLine("streams=${streams.size}")
+        if (env.exitHistory.isNotEmpty()) {
+            appendLine("[EXIT_HISTORY]")
+            for (h in env.exitHistory.take(8)) {
+                appendLine(
+                    "reason=${h.exit} code=${h.code} status=${h.status} sub=${h.subreason ?: "unknown"} " +
+                        "imp=${h.importance} pss=${h.pssMb ?: "unknown"} rss=${h.rssMb ?: "unknown"} " +
+                        "age=${h.ageBucket} match=${h.match} trace=${h.traceAvailable ?: "unknown"} hint=${h.hint}",
+                )
+            }
+        }
+        val nc = env.nativeCrash
+        if (nc != null && nc.state != NativeTraceState.NO_TRACE) {
+            appendLine("[NATIVE_CRASH]")
+            appendLine(
+                "state=${nc.state} match=${nc.match} signal=${nc.signal ?: "unknown"} " +
+                    "si_code=${nc.sigCode ?: "unknown"} fault_class=${nc.faultAddrClass} " +
+                    "fault_off=${nc.faultOffset ?: "unknown"} abort_hint=${nc.abortHint}",
+            )
+            for ((idx, frame) in nc.frames.take(12).withIndex()) {
+                // Double privacy guard at render layer: never emit rel_pc or build_id for unnamed libs.
+                val safeRelPc = if (isNamedNativeLib(frame.lib)) frame.relPc else null
+                val safeBuildId = if (isNamedNativeLib(frame.lib)) frame.buildIdPrefix else null
+                appendLine(
+                    "f$idx lib=${frame.lib} rel_pc=${formatHex64(safeRelPc)} " +
+                        "build_id=${formatHex64(safeBuildId)}",
+                )
+            }
+        }
         if (inventory != null) {
             appendLine("[INVENTORY]")
             appendGraphs(inventory.ops, inventory = true)
@@ -325,5 +408,5 @@ internal fun diagnosticSnapshot(
         }
         append("```")
     }
-    return DiagnosticSnapshot(report, result)
+    return DiagnosticSnapshot(report, result, engine.init, env.nativeTraceState)
 }

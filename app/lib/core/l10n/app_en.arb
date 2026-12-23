@@ -559,9 +559,9 @@
   "radioTuneRollingHint": "Carry trailing musical motif into the next segment",
   "radioTuneRenderModeLabel": "Render mode",
   "radioTuneRenderExtremeLabel": "Max",
-  "radioTuneRenderTurboLabel": "Turbo",
-  "radioTuneRenderStudioLabel": "Studio",
-  "radioTuneRenderModeHint": "Max: fastest · Turbo: balanced · Studio: highest quality",
+  "radioTuneRenderTurboLabel": "Turbo 9-NFE",
+  "radioTuneRenderStudioLabel": "Studio 16-NFE",
+  "radioTuneRenderModeHint": "Max: fastest · Turbo: balanced · Studio: 16-step",
   "radioTuneFastStartLabel": "Fast start (5s)",
   "radioTuneFastStartHint": "Play first 5s quickly, then 30s segments",
   "radioStatusRollingBuffered": "∞ Rolling track · Buffered +{bufferedSecs}s",
@@ -634,5 +634,8 @@
         "type": "String"
       }
     }
-  }
+  },
+  "crashLoopRecoveryTitle": "Initialization stopped unexpectedly last time. Auto-loading is paused.",
+  "crashLoopCopyReport": "Open diagnostics",
+  "crashLoopRetryInit": "Retry loading"
 }

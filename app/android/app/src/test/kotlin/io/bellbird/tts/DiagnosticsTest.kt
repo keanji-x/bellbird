@@ -10,11 +10,13 @@ import io.bellbird.tts.diagnostics.EngineFacts
 import io.bellbird.tts.diagnostics.EnvironmentFacts
 import io.bellbird.tts.diagnostics.Exit
 import io.bellbird.tts.diagnostics.ExitHint
-import io.bellbird.tts.diagnostics.FaultKind
+import io.bellbird.tts.diagnostics.ExitHistoryEntry
 import io.bellbird.tts.diagnostics.InitState
 import io.bellbird.tts.diagnostics.InitStep
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
 import io.bellbird.tts.diagnostics.JvmCrashRecord
+import io.bellbird.tts.diagnostics.NativeCrashSummary
+import io.bellbird.tts.diagnostics.NativeFrameSummary
 import io.bellbird.tts.diagnostics.Observation
 import io.bellbird.tts.diagnostics.Operator
 import io.bellbird.tts.diagnostics.Outcome
@@ -214,13 +216,21 @@ class DiagnosticsTest {
             Quarter::class.java,
             Breadcrumb::class.java,
             JvmCrashRecord::class.java,
+            ExitHistoryEntry::class.java,
+            NativeCrashSummary::class.java,
+            NativeFrameSummary::class.java,
         )
         val scalars = setOf(Int::class.javaObjectType, Long::class.javaObjectType, Boolean::class.javaObjectType, Double::class.javaObjectType)
         for (type in facts) for (field in type.declaredFields) {
             val t = field.type
             val closedList = t == List::class.java && (field.genericType as java.lang.reflect.ParameterizedType)
-                .actualTypeArguments.single() in listOf(Quarter::class.java, Operator::class.java)
-            assertTrue(field.name, t.isPrimitive || t.isEnum || t in scalars || t in facts || closedList)
+                .actualTypeArguments.single() in listOf(
+                    Quarter::class.java,
+                    Operator::class.java,
+                    ExitHistoryEntry::class.java,
+                    NativeFrameSummary::class.java,
+                )
+            assertTrue("${type.simpleName}.${field.name}:${t.simpleName}", t.isPrimitive || t.isEnum || t in scalars || t in facts || closedList)
         }
     }
 
@@ -258,7 +268,15 @@ class DiagnosticsTest {
         val snapshot = diagnosticSnapshot(env, facts, listOf(stream), Breadcrumb(Phase.IDLE, 320), standard.observation, standard)
         val report = snapshot.report
         assertEquals(Verdict.HEALTHY, snapshot.verdict)
-        assertEquals(mapOf("report" to report, "verdict" to "HEALTHY"), snapshot.toMap())
+        assertEquals(
+            mapOf(
+                "report" to report,
+                "verdict" to "HEALTHY",
+                "initState" to "READY",
+                "traceState" to "NO_TRACE",
+            ),
+            snapshot.toMap(),
+        )
         val golden = javaClass.getResourceAsStream("/diagnostics-v2.md")!!.bufferedReader().use { it.readText() }
         assertEquals(golden.trimEnd(), report)
         assertTrue(report.startsWith("## Bellbird diagnostics v2\n```text\n"))
@@ -476,13 +494,14 @@ class DiagnosticsTest {
         assertEquals(CrashSite.UNKNOWN, classifyCrashSite(emptyArray()))
 
         assertNull(JvmCrashBreadcrumb.decode(null))
-        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(1, 2, 3)))
-        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(1, 1, 1, 99)))
-        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(120, 1, 1, 1)))
-        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(0, 0, 0, 1)))
+        assertNull(JvmCrashBreadcrumb.decode(byteArrayOf(2, 1, 1)))
+        assertNull(JvmCrashBreadcrumb.decode(ByteArray(16) { 99 }))
+        assertNull(JvmCrashBreadcrumb.decode(ByteArray(16).also { it[0] = 2; it[1] = 120 }))
+        assertNull(JvmCrashBreadcrumb.decode(ByteArray(16).also { it[0] = 2 }))
 
         val tmpDir = java.nio.file.Files.createTempDirectory("bb-crash-test").toFile()
         try {
+            JvmCrashBreadcrumb.resetForTest()
             val file = File(tmpDir, "jvm_crash.code")
             var chainedThread: Thread? = null
             var chainedThrowable: Throwable? = null
@@ -497,17 +516,26 @@ class DiagnosticsTest {
             handler.uncaughtException(fakeThread, appErr)
             assertSame(fakeThread, chainedThread)
             assertSame(appErr, chainedThrowable)
-            assertEquals(4L, file.length())
+            assertEquals(16L, file.length())
 
-            val consumed = JvmCrashBreadcrumb.consumePrevious(file)
+            // First-exception-wins: second crash must NOT overwrite the first record.
+            handler.uncaughtException(Thread("main"), OutOfMemoryError("secondary"))
+
+            // Delayed consumption: loadPrevious does NOT delete file.
+            val loaded = JvmCrashBreadcrumb.loadPrevious(file, currentBootId = 0L)
             assertEquals(
                 JvmCrashRecord(CrashKind.ILLEGAL_STATE, CrashThread.WORKER, CrashSite.MODELS_CH),
-                consumed,
+                loaded,
             )
+            assertTrue(file.exists())
+
+            // Confirm healthy clears persisted record.
+            JvmCrashBreadcrumb.confirmHealthyAndClear(file, currentBootId = 0L)
             assertFalse(file.exists())
-            assertNull(JvmCrashBreadcrumb.consumePrevious(file))
+            assertNull(JvmCrashBreadcrumb.loadPrevious(file, currentBootId = 0L))
 
             // Unwritable file path must never block chaining to the previous handler.
+            JvmCrashBreadcrumb.resetForTest()
             chainedThrowable = null
             val brokenHandler = JvmCrashBreadcrumb.createHandler(
                 fileProvider = { tmpDir },
@@ -516,6 +544,7 @@ class DiagnosticsTest {
             brokenHandler.uncaughtException(fakeThread, appErr)
             assertSame(appErr, chainedThrowable)
         } finally {
+            JvmCrashBreadcrumb.resetForTest()
             tmpDir.deleteRecursively()
         }
     }
@@ -646,36 +675,5 @@ class DiagnosticsTest {
         assertFalse(EngineBridge.supportsBatch4Safe())
         assertNull(EngineBridge.observationSafe(0L))
         assertEquals("[]", EngineBridge.listBuiltinStylePresetsJson())
-    }
-
-    @Test fun structuredFaultFieldsDecodeSafelyAndRenderWithoutFreeText() {
-        val rows = 5
-        val width = 10
-        val header = 34
-        val a = DoubleArray(header + rows * width)
-        doubleArrayOf(
-            2.0, header.toDouble(), width.toDouble(), rows.toDouble(),
-            4.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            2.0, 0.0, Double.NaN, -1.0, -1.0, 0.0, 100.0, 0.0, 0.0, -1.0, 0.0,
-            -1.0, -1.0, 6.02, 1.0,
-            8.0, 1.0, 4.0, 1007.0,
-        ).copyInto(a)
-        repeat(rows) { i ->
-            doubleArrayOf(
-                (i + 1).toDouble(), 1.0, 2.0, 53.0,
-                0.0, 0.0, Double.NaN, 0.0, 0.0, 0.0,
-            ).copyInto(a, header + width * i)
-        }
-        val obs = decodeObservation(a)!!
-        assertEquals(FaultKind.NPU_SSR, obs.faultKind)
-        assertEquals(1, obs.faultOpId)
-        assertEquals(4, obs.faultRcAbs)
-        assertEquals(1007, obs.faultCode)
-        val stream = StreamFacts(Route.PREVIEW, true, Outcome.READ_FAILED, null, null, null, obs)
-        val rendered = buildString { appendObservation(stream) }
-        assertTrue(rendered.contains("fault=NPU_SSR fault_op=base_lm.p0 fault_rc=-4 fault_code=1007"))
-        // Out-of-range vendor code or rc rejected cleanly by wire decoder.
-        assertNull(decodeObservation(a.copyOf().also { it[32] = 1000.0 }))
-        assertNull(decodeObservation(a.copyOf().also { it[33] = 1_000_000.0 }))
     }
 }

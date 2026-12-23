@@ -7,14 +7,20 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import io.bellbird.tts.diagnostics.CrashKind
+import io.bellbird.tts.diagnostics.CrashLoopGuard
 import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.EngineFacts
+import io.bellbird.tts.diagnostics.Exit
 import io.bellbird.tts.diagnostics.InitState
 import io.bellbird.tts.diagnostics.InitStep
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
+import io.bellbird.tts.diagnostics.NativeCrashTraceCache
 import io.bellbird.tts.diagnostics.PackState
+import io.bellbird.tts.diagnostics.RecoveryState
 import io.bellbird.tts.diagnostics.classifyCrashKind
 import io.bellbird.tts.diagnostics.previousBreadcrumb
+import io.bellbird.tts.diagnostics.queryHistoricalExitCandidates
+import io.bellbird.tts.engine.BellbirdApplication
 import io.bellbird.tts.engine.EngineAccelCoordinator
 import io.bellbird.tts.engine.EngineInitProgress
 import io.bellbird.tts.engine.EngineInitProgressBus
@@ -102,6 +108,8 @@ internal fun buildEngineStatusMap(
         "supportsBatch4" to (effectiveReady && !isMusic && snap.supportsBatch4),
         "supportsStyleControl" to (effectiveReady && !isMusic && snap.supportsStyleControl),
         "supportsVoiceCloning" to (effectiveReady && !isMusic && snap.supportsVoiceCloning),
+        "initState" to Diagnostics.engine.init.name,
+        "recovery" to CrashLoopGuard.state.name,
     )
 }
 
@@ -295,6 +303,9 @@ object EngineBridge {
     @Volatile
     private var pendingReadyLabel: String = ""
 
+    @Volatile
+    private var lastAppContext: Context? = null
+
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
     private val initGate = EngineInitGate(
         voices = cachedVoices,
@@ -308,6 +319,10 @@ object EngineBridge {
             }
             Diagnostics.updateEngine {
                 it.progress(InitState.READY).copy(initStep = InitStep.DONE, initError = CrashKind.NONE)
+            }
+            lastAppContext?.let { ctx ->
+                runCatching { CrashLoopGuard.markReady(ctx, BuildConfig.VERSION_CODE) }
+                runCatching { JvmCrashBreadcrumb.confirmHealthyAndClear(ctx) }
             }
             emitInitProgress(EngineInitProgress.STAGE_READY, label)
         },
@@ -448,26 +463,84 @@ object EngineBridge {
         if (!nativeLoaded) null else nativeObservation(handle)
 
     @JvmStatic private external fun nativeInstallBreadcrumb(fd: Int): Long
+    @JvmStatic private external fun nativeModelFamily(): Int
+    @JvmStatic private external fun nativeActiveAccelInfo(): IntArray?
+
+    internal fun modelFamilySafe(): Int =
+        if (!nativeLoaded) 0 else runCatching { nativeModelFamily() }.getOrDefault(0)
+
+    internal fun activeAccelInfoSafe(): IntArray? =
+        if (!nativeLoaded) null else runCatching { nativeActiveAccelInfo() }.getOrNull()
 
     private val breadcrumbLock = Any()
     private var installed = false
+    private var traceListenerRegistered = false
     internal fun installBreadcrumb(context: Context) = synchronized(breadcrumbLock) {
-        JvmCrashBreadcrumb.installHandler(context)
+        val appCtx = context.applicationContext
+        lastAppContext = appCtx
+        JvmCrashBreadcrumb.installHandler(appCtx)
+        if (!traceListenerRegistered) {
+            traceListenerRegistered = true
+            NativeCrashTraceCache.addListener {
+                emitInitProgress(EngineInitProgress.STAGE_TRACE_UPDATED)
+            }
+        }
         if (!installed) {
-            Diagnostics.previousJvmCrash = JvmCrashBreadcrumb.consumePrevious(context)
+            Diagnostics.previousJvmCrash = JvmCrashBreadcrumb.loadPrevious(appCtx)
             Diagnostics.previous = if (nativeLoaded) {
                 runCatching {
-                    val file = File(context.noBackupFilesDir, "synthesis.stage")
+                    val file = File(appCtx.noBackupFilesDir, "synthesis.stage")
                     android.os.ParcelFileDescriptor.open(
                         file, android.os.ParcelFileDescriptor.MODE_READ_WRITE or
                             android.os.ParcelFileDescriptor.MODE_CREATE,
-                    ).use { previousBreadcrumb(nativeInstallBreadcrumb(it.fd)) }
+                    ).use { pfd ->
+                        previousBreadcrumb(nativeInstallBreadcrumb(pfd.fd))
+                    }
                 }.getOrNull()
             } else {
                 null
             }
+            val prevBootId = BellbirdApplication.previousBootId
+            Diagnostics.previousBootId = prevBootId
+            val (candidates, _) = runCatching {
+                queryHistoricalExitCandidates(appCtx, BuildConfig.VERSION_CODE, expectedBootId = prevBootId)
+            }.getOrDefault(emptyList<io.bellbird.tts.diagnostics.RawExitCandidate>() to null)
+            NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
+            val prevExit = candidates.firstOrNull()?.entry?.exit ?: Exit.UNKNOWN
+            val prevExitStatus = candidates.firstOrNull()?.entry?.status ?: 0
+            val recovery = CrashLoopGuard.evaluatePrevious(
+                appCtx,
+                BuildConfig.VERSION_CODE,
+                Diagnostics.previous?.phase,
+                prevExit,
+                prevExitStatus,
+            )
+            if (recovery == RecoveryState.CRASH_LOOP) {
+                Diagnostics.updateEngine { cur ->
+                    if (cur.init == InitState.UNKNOWN || cur.init == InitState.LOADING) {
+                        cur.copy(init = InitState.DEFERRED)
+                    } else {
+                        cur
+                    }
+                }
+                emitInitProgress(EngineInitProgress.STAGE_DEFERRED)
+            }
             installed = true
         }
+    }
+
+    fun isCrashLoopDeferred(): Boolean = CrashLoopGuard.isDeferred()
+
+    fun retryAfterCrashLoop(context: Context): Map<String, Any?> {
+        val appCtx = context.applicationContext
+        installBreadcrumb(appCtx)
+        CrashLoopGuard.clearForRetry(appCtx, BuildConfig.VERSION_CODE)
+        Diagnostics.updateEngine { cur ->
+            if (cur.init == InitState.DEFERRED) cur.copy(init = InitState.UNKNOWN) else cur
+        }
+        runCatching { ensureInitialized(appCtx) }
+        // Return cached status (NOT getEngineStatus) so a failed retry never triggers a second open attempt.
+        return getCachedEngineStatus()
     }
 
     @JvmStatic
@@ -815,6 +888,18 @@ object EngineBridge {
 
     private fun initializeLocked(appCtx: Context): Boolean {
         installBreadcrumb(appCtx)
+        if (CrashLoopGuard.isDeferred()) {
+            Diagnostics.updateEngine { cur ->
+                if (cur.init != InitState.READY) cur.copy(init = InitState.DEFERRED) else cur
+            }
+            synchronized(snapshotLock) {
+                activeSnapshot = null
+                pendingReadyLabel = ""
+                lastInitError = "检测到连续初始化异常中断，已暂停自动加载"
+            }
+            emitInitProgress(EngineInitProgress.STAGE_DEFERRED)
+            return false
+        }
         if (!nativeLoaded) {
             Diagnostics.updateEngine {
                 EngineFacts(
@@ -1287,7 +1372,14 @@ object EngineBridge {
     /** Triggers background native initialization once without blocking the calling thread. */
     fun triggerAsyncInit(context: Context) {
         val appCtx = context.applicationContext
-        initGate.triggerAsyncInit { ensureInitialized(appCtx) }
+        initGate.triggerAsyncInit {
+            installBreadcrumb(appCtx)
+            if (CrashLoopGuard.isDeferred()) {
+                false
+            } else {
+                ensureInitialized(appCtx)
+            }
+        }
     }
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
