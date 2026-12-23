@@ -536,12 +536,18 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await showRadioStationLibrarySheet(
       context: context,
       palette: _musicCtrl.palette,
+      listenable: _musicCtrl,
       favorites: _musicCtrl.favorites,
       lyrics: _musicCtrl.lyricsNotebook,
       stations: _musicCtrl.stations,
       stationStore: _musicCtrl.studio,
       playingFavoriteId: _musicCtrl.playingFavoriteId,
       playbackState: _musicCtrl.state,
+      liveFavorites: () => _musicCtrl.favorites,
+      liveLyrics: () => _musicCtrl.lyricsNotebook,
+      liveStations: () => _musicCtrl.stations,
+      livePlayingFavoriteId: () => _musicCtrl.playingFavoriteId,
+      livePlaybackState: () => _musicCtrl.state,
       initialTab: initialTab,
       languageController: _effectiveLanguageController,
       onPlayFavorite: (id) async {

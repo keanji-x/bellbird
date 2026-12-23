@@ -572,6 +572,54 @@ class MusicRadioController extends ChangeNotifier {
     return created;
   }
 
+  /// Saves a user custom FM station inside [_studioWriteQueue].
+  /// Only updates in place if [id] currently exists as a live custom station;
+  /// deleted/unknown/built-in IDs always receive a brand-new `Random.secure()` ID.
+  Future<FmStation?> saveCustomStation({
+    String? id,
+    required double frequencyMhz,
+    required String name,
+    required String caption,
+    required int bpm,
+    required int paletteIndex,
+    String keyscale = 'C minor',
+    String timesignature = '4',
+    String defaultLyrics = '',
+    bool select = false,
+  }) async {
+    final saved = await _enqueueStudioMutation<FmStation?>(() async {
+      if (_disposed) return null;
+      final prevJson = _studio.toJsonString();
+      final st = _studio.saveCustomStation(
+        id: id,
+        frequencyMhz: frequencyMhz,
+        name: name,
+        caption: caption,
+        bpm: bpm,
+        paletteIndex: paletteIndex,
+        keyscale: keyscale,
+        timesignature: timesignature,
+        defaultLyrics: defaultLyrics,
+        nowMs: _nowMs(),
+      );
+      if (st == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) return null;
+      if (_tune.presetId == st.id) {
+        final oldPalette = _tune.station.palette;
+        _tune = _tune.copyWith(stationSnapshot: st);
+        if (oldPalette.key != st.palette.key) {
+          _fromPalette = oldPalette;
+          _paletteEpoch++;
+        }
+      }
+      if (!_disposed) _notify();
+      return st;
+    });
+    if (saved == null || _disposed) return saved;
+    if (select) await selectPreset(saved.id);
+    return saved;
+  }
+
   /// Edits a built-in override or custom FM station and persists atomically.
   Future<FmStation?> saveStationEdit({
     required String id,

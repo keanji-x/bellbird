@@ -665,6 +665,160 @@ void main() {
       }
       reloaded.dispose();
     });
+
+    test('R7 P1: Random.secure() IDs stay globally unique across same-ms clock and recreated controllers', () async {
+      final safeIdRe = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+      final lyricIdRe = RegExp(r'^lyric_[0-9a-f]{32}$');
+      final stationIdRe = RegExp(r'^fm_[0-9a-f]{32}$');
+      const fixedNowMs = 1700000000000;
+
+      final bridge1 = _ControllableStudioBridge(engineStatus: _musicReady());
+      final ctrl1 = MusicRadioController(
+        bridge: bridge1,
+        nowMs: () => fixedNowMs,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl1.activate();
+      final lyric1 = await ctrl1.saveLyricDraft(
+        title: '同毫秒词1',
+        rawLyrics: '[verse]\n第一首',
+      );
+      final station1 = await ctrl1.createCustomStation(
+        frequencyMhz: 93.6,
+        name: '同毫秒台1',
+        caption: 'warm lofi piano',
+        bpm: 86,
+        paletteIndex: 1,
+        select: false,
+      );
+      ctrl1.dispose();
+
+      // Recreate a fresh controller with identical persisted state and identical clock.
+      final ctrl2 = MusicRadioController(
+        bridge: bridge1,
+        nowMs: () => fixedNowMs,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl2.activate();
+      final lyric2 = await ctrl2.saveLyricDraft(
+        title: '同毫秒词2',
+        rawLyrics: '[verse]\n第二首',
+      );
+      final station2 = await ctrl2.createCustomStation(
+        frequencyMhz: 94.0,
+        name: '同毫秒台2',
+        caption: 'warm dusty jazz',
+        bpm: 92,
+        paletteIndex: 2,
+        select: false,
+      );
+      ctrl2.dispose();
+
+      expect(lyric1, isNotNull);
+      expect(lyric2, isNotNull);
+      expect(station1, isNotNull);
+      expect(station2, isNotNull);
+      for (final id in [lyric1!.id, lyric2!.id]) {
+        expect(safeIdRe.hasMatch(id), isTrue);
+        expect(lyricIdRe.hasMatch(id), isTrue);
+      }
+      for (final id in [station1!.id, station2!.id]) {
+        expect(safeIdRe.hasMatch(id), isTrue);
+        expect(stationIdRe.hasMatch(id), isTrue);
+      }
+      expect(lyric1.id, isNot(lyric2.id));
+      expect(station1.id, isNot(station2.id));
+    });
+
+    test('R7 P1: saving with deleted lyric/station ID mints a fresh ID and never hijacks old favorites', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      // 1) Lyric draft: create -> link favorite -> delete -> re-save with deleted ID.
+      final oldLyric = (await ctrl.saveLyricDraft(
+        title: '旧词稿',
+        rawLyrics: '[verse]\n旧句子',
+      ))!;
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(
+          customLyrics: oldLyric.rawLyrics,
+          activeLyricId: oldLyric.id,
+        ),
+      );
+      expect(await ctrl.saveCurrentClip(title: '旧词收藏'), isTrue);
+      expect(await ctrl.deleteLyricDraft(oldLyric.id), isTrue);
+
+      final recreatedLyric = (await ctrl.saveLyricDraft(
+        id: oldLyric.id,
+        title: '新词稿',
+        rawLyrics: '[verse]\n新句子',
+      ))!;
+      expect(recreatedLyric.id, isNot(oldLyric.id));
+      final oldLyricFav = ctrl.favorites.firstWhere((f) => f.title == '旧词收藏');
+      expect(oldLyricFav.lyricId, oldLyric.id);
+      expect(ctrl.lyricForFavorite(oldLyricFav), isNull);
+
+      // Existing live lyric ID updates in place.
+      final editedLiveLyric = (await ctrl.saveLyricDraft(
+        id: recreatedLyric.id,
+        title: '新词稿V2',
+        rawLyrics: '[verse]\n改过的句子',
+      ))!;
+      expect(editedLiveLyric.id, recreatedLyric.id);
+
+      // 2) Custom station: create -> save favorite -> delete -> save with deleted ID.
+      final oldStation = (await ctrl.saveCustomStation(
+        frequencyMhz: 93.6,
+        name: '旧自建台',
+        caption: 'warm cello',
+        bpm: 78,
+        paletteIndex: 2,
+        select: true,
+      ))!;
+      expect(await ctrl.saveCurrentClip(title: '旧台收藏'), isTrue);
+      expect(await ctrl.deleteCustomStation(oldStation.id), isTrue);
+
+      final recreatedStation = (await ctrl.saveCustomStation(
+        id: oldStation.id,
+        frequencyMhz: 93.6,
+        name: '新自建台',
+        caption: 'ambient synth',
+        bpm: 100,
+        paletteIndex: 0,
+      ))!;
+      expect(recreatedStation.id, isNot(oldStation.id));
+      final oldStationFav = ctrl.favorites.firstWhere((f) => f.title == '旧台收藏');
+      expect(oldStationFav.presetId, oldStation.id);
+      expect(ctrl.studio.findById(oldStationFav.presetId), isNull);
+
+      // Live custom station ID updates in place; built-in ID never reused as custom.
+      final updatedLiveStation = (await ctrl.saveCustomStation(
+        id: recreatedStation.id,
+        frequencyMhz: 94.0,
+        name: '新自建台V2',
+        caption: 'ambient synth v2',
+        bpm: 102,
+        paletteIndex: 3,
+      ))!;
+      expect(updatedLiveStation.id, recreatedStation.id);
+      expect(updatedLiveStation.frequencyMhz, 94.0);
+
+      final fromBuiltInId = (await ctrl.saveCustomStation(
+        id: 'lofi_piano',
+        frequencyMhz: 96.4,
+        name: '误传内置ID',
+        caption: 'new station',
+        bpm: 90,
+        paletteIndex: 1,
+      ))!;
+      expect(fromBuiltInId.id, isNot('lofi_piano'));
+      expect(fromBuiltInId.isBuiltIn, isFalse);
+      ctrl.dispose();
+    });
   });
 
   group('P2 fixes, stationery paste, main stage & real 1.35x modal tests', () {
@@ -910,6 +1064,97 @@ void main() {
       expect(find.text('活着的词'), findsOneWidget);
       expect(find.byKey(Key('radio_lyric_count_${liveDraft.id}')), findsOneWidget);
       expect(find.byKey(Key('radio_lyric_count_${deletedDraft.id}')), findsNothing);
+    });
+
+    testWidgets('R7 P2: open Archive drawer live-updates rows, counts, and clears deleted lyric filter', (tester) async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      final draftA = (await ctrl.saveLyricDraft(
+        title: '后台将删的词',
+        rawLyrics: '[verse]\n微光渐散',
+      ))!;
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(customLyrics: draftA.rawLyrics, activeLyricId: draftA.id),
+      );
+      expect(await ctrl.saveCurrentClip(title: '关联曲A'), isTrue);
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(customLyrics: '', clearActiveLyricId: true),
+      );
+      expect(await ctrl.saveCurrentClip(title: '独立曲B'), isTrue);
+
+      await tester.pumpWidget(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: TextButton(
+                key: const Key('open_live_ar'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: ctrl.palette,
+                  listenable: ctrl,
+                  favorites: ctrl.favorites,
+                  lyrics: ctrl.lyricsNotebook,
+                  stations: ctrl.stations,
+                  stationStore: ctrl.studio,
+                  playingFavoriteId: ctrl.playingFavoriteId,
+                  playbackState: ctrl.state,
+                  liveFavorites: () => ctrl.favorites,
+                  liveLyrics: () => ctrl.lyricsNotebook,
+                  liveStations: () => ctrl.stations,
+                  livePlayingFavoriteId: () => ctrl.playingFavoriteId,
+                  livePlaybackState: () => ctrl.state,
+                  initialTab: 1,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: ctrl.deleteFavorite,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                  onDeleteLyric: ctrl.deleteLyricDraft,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_live_ar')));
+      await tester.pumpAndSettle();
+
+      // Verify initial live lyric count badge on Lyrics tab and filter Songs by draftA.
+      expect(find.text('后台将删的词'), findsOneWidget);
+      expect(find.textContaining('1 首曲'), findsOneWidget);
+      await tester.tap(find.byKey(Key('radio_lyric_count_${draftA.id}')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('radio_songs_filter_label')), findsOneWidget);
+      expect(find.text('关联曲A'), findsOneWidget);
+      expect(find.text('独立曲B'), findsNothing);
+
+      // Delete draftA in the background while drawer stays open!
+      await tester.runAsync(() async {
+        expect(await ctrl.deleteLyricDraft(draftA.id), isTrue);
+      });
+      await tester.pumpAndSettle();
+
+      // Filter clears automatically -> both songs are visible, no dangling badge.
+      expect(find.byKey(const Key('radio_songs_filter_label')), findsNothing);
+      expect(find.text('关联曲A'), findsOneWidget);
+      expect(find.text('独立曲B'), findsOneWidget);
+      expect(find.textContaining('后台将删的词'), findsNothing);
+
+      // Switch back to Lyrics tab: draftA and its "1 首曲" badge are gone live.
+      await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
+      await tester.pumpAndSettle();
+      expect(find.text('后台将删的词'), findsNothing);
+      expect(find.byKey(Key('radio_lyric_count_${draftA.id}')), findsNothing);
+      expect(find.textContaining('1 首曲'), findsNothing);
+      ctrl.dispose();
     });
 
     testWidgets('P2-4: idle canvas hides hardcoded 00:28 total and workspace header opens Band Directory', (tester) async {

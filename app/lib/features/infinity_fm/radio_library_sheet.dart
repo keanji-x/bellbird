@@ -20,6 +20,12 @@ Future<void> showRadioStationLibrarySheet({
   FmStationStore? stationStore,
   required String? playingFavoriteId,
   MusicPlaybackState playbackState = MusicPlaybackState.idle,
+  Listenable? listenable,
+  List<MusicFavorite> Function()? liveFavorites,
+  List<LyricDraft> Function()? liveLyrics,
+  List<FmStation> Function()? liveStations,
+  String? Function()? livePlayingFavoriteId,
+  MusicPlaybackState Function()? livePlaybackState,
   required ValueChanged<String> onPlayFavorite,
   required Future<bool> Function(String id) onDeleteFavorite,
   required ValueChanged<LyricDraft> onSelectLyric,
@@ -44,6 +50,12 @@ Future<void> showRadioStationLibrarySheet({
         stationStore: stationStore,
         playingFavoriteId: playingFavoriteId,
         playbackState: playbackState,
+        listenable: listenable,
+        liveFavorites: liveFavorites,
+        liveLyrics: liveLyrics,
+        liveStations: liveStations,
+        livePlayingFavoriteId: livePlayingFavoriteId,
+        livePlaybackState: livePlaybackState,
         initialTab: initialTab,
         initialLyricFilterId: initialLyricFilterId,
         onPlayFavorite: onPlayFavorite,
@@ -80,6 +92,12 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     this.stationStore,
     required this.playingFavoriteId,
     required this.playbackState,
+    this.listenable,
+    this.liveFavorites,
+    this.liveLyrics,
+    this.liveStations,
+    this.livePlayingFavoriteId,
+    this.livePlaybackState,
     required this.initialTab,
     required this.initialLyricFilterId,
     required this.onPlayFavorite,
@@ -97,6 +115,12 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final FmStationStore? stationStore;
   final String? playingFavoriteId;
   final MusicPlaybackState playbackState;
+  final Listenable? listenable;
+  final List<MusicFavorite> Function()? liveFavorites;
+  final List<LyricDraft> Function()? liveLyrics;
+  final List<FmStation> Function()? liveStations;
+  final String? Function()? livePlayingFavoriteId;
+  final MusicPlaybackState Function()? livePlaybackState;
   final int initialTab;
   final String? initialLyricFilterId;
   final ValueChanged<String> onPlayFavorite;
@@ -120,6 +144,8 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   late String? _lyricFilterId;
   String? _actionError;
 
+  bool get _isLive => widget.listenable != null;
+
   @override
   void initState() {
     super.initState();
@@ -131,17 +157,49 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     _lyricFilterId = widget.initialLyricFilterId;
   }
 
-  FmStation? _stationFor(String id) =>
+  List<MusicFavorite> get _effectiveFavorites =>
+      _isLive ? (widget.liveFavorites?.call() ?? widget.favorites) : _favorites;
+
+  List<LyricDraft> get _effectiveLyrics => _isLive
+      ? (widget.liveLyrics?.call() ?? widget.stationStore?.allLyrics ?? widget.lyrics)
+      : _lyrics;
+
+  List<FmStation> get _effectiveStations => _isLive
+      ? (widget.liveStations?.call() ?? widget.stationStore?.stations ?? widget.stations)
+      : widget.stations;
+
+  String? get _effectiveActiveFavId => _isLive
+      ? (widget.livePlayingFavoriteId != null
+            ? widget.livePlayingFavoriteId!()
+            : widget.playingFavoriteId)
+      : _activeFavId;
+
+  MusicPlaybackState get _effectiveFavState => _isLive
+      ? (widget.livePlaybackState != null
+            ? widget.livePlaybackState!()
+            : widget.playbackState)
+      : _favState;
+
+  FmStation? _stationFor(String id, List<FmStation> stations) =>
       widget.stationStore != null
           ? widget.stationStore!.findById(id)
-          : widget.stations.where((s) => s.id == id).firstOrNull;
+          : stations.where((s) => s.id == id).firstOrNull;
 
-  LyricDraft? _lyricFor(String? id) =>
+  LyricDraft? _lyricFor(String? id, List<LyricDraft> lyrics) =>
       widget.stationStore != null
           ? widget.stationStore!.lyricById(id)
           : (id == null || id.isEmpty
                 ? null
-                : _lyrics.where((l) => l.id == id).firstOrNull);
+                : lyrics.where((l) => l.id == id).firstOrNull);
+
+  void _clearDeletedFilterIfNeeded(String? staleId) {
+    if (staleId == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _lyricFilterId == staleId) {
+        setState(() => _lyricFilterId = null);
+      }
+    });
+  }
 
   Future<void> _deleteFavorite(String id) async {
     HapticFeedback.selectionClick();
@@ -154,10 +212,12 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     if (!mounted) return;
     setState(() {
       _actionError = null;
-      _favorites = _favorites.where((f) => f.id != id).toList(growable: false);
-      if (_activeFavId == id) {
-        _activeFavId = null;
-        _favState = MusicPlaybackState.idle;
+      if (!_isLive) {
+        _favorites = _favorites.where((f) => f.id != id).toList(growable: false);
+        if (_activeFavId == id) {
+          _activeFavId = null;
+          _favState = MusicPlaybackState.idle;
+        }
       }
     });
   }
@@ -175,16 +235,33 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     if (!mounted) return;
     setState(() {
       _actionError = null;
-      _lyrics = _lyrics.where((d) => d.id != id).toList(growable: false);
+      if (!_isLive) {
+        _lyrics = _lyrics.where((d) => d.id != id).toList(growable: false);
+      }
       if (_lyricFilterId == id) _lyricFilterId = null;
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.listenable != null) {
+      return ListenableBuilder(
+        listenable: widget.listenable!,
+        builder: (context, _) => _buildSheet(context),
+      );
+    }
+    return _buildSheet(context);
+  }
+
+  Widget _buildSheet(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final hairline = braunHairline(0.12);
+    final favorites = _effectiveFavorites;
+    final lyrics = _effectiveLyrics;
+    final stations = _effectiveStations;
+    final activeFavId = _effectiveActiveFavId;
+    final favState = _effectiveFavState;
 
     return SheetContainer(
       key: const Key('radio_library_sheet'),
@@ -207,8 +284,8 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           children: [
             Row(
               children: [
-                _tab(key: const Key('radio_tab_favorites'), label: '${s.radioTabSongs} (${_favorites.length})', selected: _tabIndex == 0, accent: pal.accent, onTap: () => setState(() => _tabIndex = 0)),
-                _tab(key: const Key('radio_tab_lyrics'), label: '${s.radioTabLyrics} (${_lyrics.length})', selected: _tabIndex == 1, accent: pal.accent, onTap: () => setState(() => _tabIndex = 1)),
+                _tab(key: const Key('radio_tab_favorites'), label: '${s.radioTabSongs} (${favorites.length})', selected: _tabIndex == 0, accent: pal.accent, onTap: () => setState(() => _tabIndex = 0)),
+                _tab(key: const Key('radio_tab_lyrics'), label: '${s.radioTabLyrics} (${lyrics.length})', selected: _tabIndex == 1, accent: pal.accent, onTap: () => setState(() => _tabIndex = 1)),
               ],
             ),
             const SizedBox(height: 10),
@@ -220,7 +297,10 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ),
               const SizedBox(height: 8),
             ],
-            if (_tabIndex == 0) _buildSongs(s, pal, hairline) else _buildLyrics(s, pal, hairline),
+            if (_tabIndex == 0)
+              _buildSongs(s, pal, hairline, favorites, lyrics, stations, activeFavId, favState)
+            else
+              _buildLyrics(s, pal, hairline, favorites, lyrics),
           ],
         ),
       ),
@@ -253,11 +333,23 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
   }
 
-  Widget _buildSongs(AppStrings s, MorandiPalette pal, Color hairline) {
-    final filter = _lyricFor(_lyricFilterId);
+  Widget _buildSongs(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+    List<MusicFavorite> favorites,
+    List<LyricDraft> lyrics,
+    List<FmStation> stations,
+    String? activeFavId,
+    MusicPlaybackState favState,
+  ) {
+    final filter = _lyricFor(_lyricFilterId, lyrics);
+    if (_lyricFilterId != null && filter == null) {
+      _clearDeletedFilterIfNeeded(_lyricFilterId);
+    }
     final visible = filter == null
-        ? _favorites
-        : _favorites.where((f) => f.lyricId == filter.id).toList(growable: false);
+        ? favorites
+        : favorites.where((f) => f.lyricId == filter.id).toList(growable: false);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -302,15 +394,23 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
         else
           for (int i = 0; i < visible.length; i++) ...[
             if (i > 0) Divider(height: 1, thickness: 0.7, color: hairline),
-            _songRow(s, pal, visible[i]),
+            _songRow(s, pal, visible[i], lyrics, stations, activeFavId, favState),
           ],
       ],
     );
   }
 
-  Widget _songRow(AppStrings s, MorandiPalette pal, MusicFavorite fav) {
-    final st = _stationFor(fav.presetId);
-    final origin = _lyricFor(fav.lyricId);
+  Widget _songRow(
+    AppStrings s,
+    MorandiPalette pal,
+    MusicFavorite fav,
+    List<LyricDraft> lyrics,
+    List<FmStation> stations,
+    String? activeFavId,
+    MusicPlaybackState favState,
+  ) {
+    final st = _stationFor(fav.presetId, stations);
+    final origin = _lyricFor(fav.lyricId, lyrics);
     final sanitized = sanitizeFavoriteTitle(fav.title);
     final title = sanitized.isNotEmpty
         ? sanitized
@@ -328,8 +428,8 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
       fav.formattedDuration,
     ];
     final meta = metaParts.join(' · ');
-    final active = fav.id == _activeFavId;
-    final playing = active && _favState == MusicPlaybackState.playing;
+    final active = fav.id == activeFavId;
+    final playing = active && favState == MusicPlaybackState.playing;
 
     return Row(
       children: [
@@ -338,14 +438,16 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             key: Key('radio_fav_play_${fav.id}'),
             onTap: () {
               HapticFeedback.selectionClick();
-              setState(() {
-                if (_activeFavId == fav.id) {
-                  _favState = _favState == MusicPlaybackState.playing ? MusicPlaybackState.paused : MusicPlaybackState.playing;
-                } else {
-                  _activeFavId = fav.id;
-                  _favState = MusicPlaybackState.playing;
-                }
-              });
+              if (!_isLive) {
+                setState(() {
+                  if (_activeFavId == fav.id) {
+                    _favState = _favState == MusicPlaybackState.playing ? MusicPlaybackState.paused : MusicPlaybackState.playing;
+                  } else {
+                    _activeFavId = fav.id;
+                    _favState = MusicPlaybackState.playing;
+                  }
+                });
+              }
               widget.onPlayFavorite(fav.id);
             },
             child: ConstrainedBox(
@@ -386,12 +488,18 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
   }
 
-  Widget _buildLyrics(AppStrings s, MorandiPalette pal, Color hairline) {
+  Widget _buildLyrics(
+    AppStrings s,
+    MorandiPalette pal,
+    Color hairline,
+    List<MusicFavorite> favorites,
+    List<LyricDraft> lyrics,
+  ) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_lyrics.isEmpty)
+        if (lyrics.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
             child: Column(
@@ -404,9 +512,9 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             ),
           )
         else
-          for (int i = 0; i < _lyrics.length; i++) ...[
+          for (int i = 0; i < lyrics.length; i++) ...[
             if (i > 0) Divider(height: 1, thickness: 0.7, color: hairline),
-            _lyricRow(s, pal, _lyrics[i]),
+            _lyricRow(s, pal, lyrics[i], favorites),
           ],
         const SizedBox(height: 12),
         Divider(height: 1, thickness: 0.8, color: hairline),
@@ -434,8 +542,8 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
   }
 
-  Widget _lyricRow(AppStrings s, MorandiPalette pal, LyricDraft draft) {
-    final count = _favorites.where((f) => f.lyricId == draft.id).length;
+  Widget _lyricRow(AppStrings s, MorandiPalette pal, LyricDraft draft, List<MusicFavorite> favorites) {
+    final count = favorites.where((f) => f.lyricId == draft.id).length;
     final sub = draft.previewLine.isNotEmpty ? draft.previewLine : (draft.isBuiltIn ? s.radioLyricBuiltinHint : '');
     return Row(
       children: [

@@ -89,7 +89,24 @@ class FmStationStore {
   final List<FmStation> _customStations;
   final List<LyricDraft> _userLyrics;
   final Map<MusicRenderMode, MusicQualityProbeRecord> _probeRecords;
-  int _idSeq = 0;
+
+  String _nextCustomStationId() {
+    String candidate = generateSecureStudioId('fm_');
+    while (_customStations.any((s) => s.id == candidate) ||
+        FmStation.defaultStations.any((d) => d.id == candidate)) {
+      candidate = generateSecureStudioId('fm_');
+    }
+    return candidate;
+  }
+
+  String _nextLyricDraftId() {
+    String candidate = generateSecureStudioId('lyric_');
+    while (_userLyrics.any((d) => d.id == candidate) ||
+        LyricDraft.builtInSamples.any((s) => s.id == candidate)) {
+      candidate = generateSecureStudioId('lyric_');
+    }
+    return candidate;
+  }
 
   /// Rounds [freqMhz] onto the valid `88.0..108.0` `0.2 MHz` tuning grid.
   static double snapFrequency(double freqMhz) {
@@ -223,8 +240,7 @@ class FmStationStore {
     if (cleanName.isEmpty || cleanCaption.isEmpty) return null;
     final snapped = snapFrequency(frequencyMhz);
     if (isFrequencyOccupied(snapped)) return null;
-    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final id = 'fm_${ts}_${++_idSeq}';
+    final id = _nextCustomStationId();
     final station = FmStation(
       id: id,
       frequencyMhz: snapped,
@@ -241,6 +257,57 @@ class FmStationStore {
     );
     _customStations.add(station);
     return station;
+  }
+
+  /// Creates or updates a user custom FM station.
+  /// Updates in place ONLY when [id] currently exists as a live custom station;
+  /// any null, built-in, deleted, or unknown [id] is ignored and assigned a
+  /// fresh `Random.secure()` ID so stale edits can never resurrect deleted IDs.
+  FmStation? saveCustomStation({
+    String? id,
+    required double frequencyMhz,
+    required String name,
+    required String caption,
+    required int bpm,
+    required int paletteIndex,
+    String keyscale = 'C minor',
+    String timesignature = '4',
+    String defaultLyrics = '',
+    int? nowMs,
+  }) {
+    final cleanName = name.trim();
+    final cleanCaption = caption.trim();
+    if (cleanName.isEmpty || cleanCaption.isEmpty) return null;
+    final existingIdx = (id != null && _safeIdRe.hasMatch(id))
+        ? _customStations.indexWhere((s) => s.id == id)
+        : -1;
+    if (existingIdx >= 0) {
+      final snapped = snapFrequency(frequencyMhz);
+      if (isFrequencyOccupied(snapped, excludeStationId: id)) return null;
+      final current = _customStations[existingIdx];
+      final updated = current.copyWith(
+        frequencyMhz: snapped,
+        customName:
+            cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
+        caption: cleanCaption,
+        bpm: bpm.clamp(40, 240),
+        paletteIndex: paletteIndex.abs() % 5,
+        defaultLyrics: defaultLyrics.trim(),
+      );
+      _customStations[existingIdx] = updated;
+      return updated;
+    }
+    return addCustomStation(
+      frequencyMhz: frequencyMhz,
+      name: cleanName,
+      caption: cleanCaption,
+      bpm: bpm,
+      paletteIndex: paletteIndex,
+      keyscale: keyscale,
+      timesignature: timesignature,
+      defaultLyrics: defaultLyrics,
+      nowMs: nowMs,
+    );
   }
 
   /// Updates either a built-in station (persisting an override while keeping
@@ -345,12 +412,9 @@ class FmStationStore {
       return updated;
     }
     if (isUserLyricLimitReached) return null;
-    final newId =
-        (id != null &&
-                _safeIdRe.hasMatch(id) &&
-                !LyricDraft.builtInSamples.any((s) => s.id == id))
-            ? id
-            : 'lyric_${ts}_${++_idSeq}';
+    // Never reuse a deleted, unknown, or built-in ID — always mint a fresh
+    // 128-bit Random.secure() ID for newly created drafts.
+    final newId = _nextLyricDraftId();
     final created = LyricDraft(
       id: newId,
       title: cappedTitle,

@@ -2,6 +2,20 @@
 /// and built-in bilingual sample lyric drafts for Infinity FM.
 library;
 
+import 'dart:math';
+
+final Random _secureIdRandom = Random.secure();
+
+/// Generates a globally unique, `MusicFavoritesStore.isSafeId`-compatible
+/// (`^[A-Za-z0-9_-]{1,64}$`) 128-bit random identifier (`<prefix><32-hex>`).
+String generateSecureStudioId(String prefix) {
+  final buf = StringBuffer(prefix);
+  for (int i = 0; i < 16; i++) {
+    buf.write(_secureIdRandom.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
+
 /// Structural section kind represented visually as a left margin line
 /// (`verse`/`chorus`/`bridge`/`outro`) or dotted divider (`instrumental`).
 enum LyricSectionKind {
