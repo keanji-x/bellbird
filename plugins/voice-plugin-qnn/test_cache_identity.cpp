@@ -2350,23 +2350,60 @@ int main() {
                 assert(voice_qnn::parse_env_bool_flag(f, &parsed) && !parsed);
             }
 
-            // Default: Ming stateless subgraphs disabled; VoxCPM2 enabled.
+            // Default: Ming stateless subgraphs, NPU vocoder (`dec_*`), and tiny ACE DiT glue disabled;
+            // ACE main compute and VoxCPM2 enabled.
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, nullptr));
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.dec0", nullptr, nullptr));
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.prefill0", nullptr, nullptr));
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave0", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("dec_pre", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("dec_front", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("dec_tail", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("front_cond", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("front_step", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("tail", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("tail_s256", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("tail_s128", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("music0", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("music5", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("write", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("dspark_draft", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("head_raw", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("dit0_s256", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("dit2", nullptr, nullptr));
             assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", nullptr, nullptr));
             assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locdit.b1", nullptr, nullptr));
             assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locenc.b1", nullptr, nullptr));
 
             // Global kill-switch disables everything and overrides stateless override.
             assert(!voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", "1", nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("music0", "1", "1"));
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", "1", "1"));
+            assert(!voice_qnn::subgraph_uses_htp_shared("dec_pre", "1", "1"));
+            assert(!voice_qnn::subgraph_uses_htp_shared("tail_s256", "1", "1"));
 
-            // Explicit stateless override applies to ming.* when global kill-switch is off.
+            // Explicit stateless override applies to ming.*, dec_*, and tiny ACE glue when global kill-switch is off.
             assert(voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, "1"));
             assert(voice_qnn::subgraph_uses_htp_shared("ming.dec3", "0", "true"));
             assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave5", "0", "0"));
+            assert(voice_qnn::subgraph_uses_htp_shared("dec_pre", nullptr, "1"));
+            assert(voice_qnn::subgraph_uses_htp_shared("dec_front", "0", "true"));
+            assert(voice_qnn::subgraph_uses_htp_shared("dec_tail", "0", "1"));
+            assert(voice_qnn::subgraph_uses_htp_shared("front_cond", nullptr, "1"));
+            assert(voice_qnn::subgraph_uses_htp_shared("front_step", "0", "yes"));
+            assert(voice_qnn::subgraph_uses_htp_shared("tail", nullptr, "on"));
+            assert(voice_qnn::subgraph_uses_htp_shared("tail_s256", "0", "1"));
+            assert(!voice_qnn::subgraph_uses_htp_shared("tail_s256", "0", "0"));
+
+            // `is_qnn_mem_register_error` detects QNN HTP FastRPC mapping failures safely.
+            assert(!voice_qnn::is_qnn_mem_register_error(nullptr));
+            assert(!voice_qnn::is_qnn_mem_register_error(""));
+            assert(!voice_qnn::is_qnn_mem_register_error("generic runtime failure"));
+            assert(!voice_qnn::is_qnn_mem_register_error("QNN error handle: 8002"));
+            assert(!voice_qnn::is_qnn_mem_register_error("MEMREGISTER lowercase mismatch"));
+            assert(voice_qnn::is_qnn_mem_register_error("Failed to call memRegister for tensor"));
+            assert(voice_qnn::is_qnn_mem_register_error("QNN execution failed: QNN error handle: 8003"));
+            assert(voice_qnn::is_qnn_mem_register_error("memRegister failed with QNN error handle: 8003"));
 
             // `try_open_shared_session_group_fail_closed(..., allow_htp_shared=false)` never tries shared=true.
             struct FakeSess { int id = 0; };
