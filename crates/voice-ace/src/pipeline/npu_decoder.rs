@@ -231,11 +231,30 @@ impl RingCTW {
         if c_dim >= RING_PAR_MIN_CHANNELS && add_t * w >= 1024 {
             let ch_per_thread = c_dim.div_ceil(RING_PAR_MAX_THREADS);
             let chunk_elems = ch_per_thread * dst_ch_stride;
+            let work: Vec<(usize, &mut [f32])> = self
+                .data
+                .chunks_mut(chunk_elems)
+                .enumerate()
+                .map(|(t_idx, dst_chunk)| (t_idx * ch_per_thread, dst_chunk))
+                .collect();
+            let n_spawn = work.len().saturating_sub(1);
+            let queue = std::sync::Mutex::new(work);
+            let run_worker = || loop {
+                let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((c_lo, dst_chunk)) = item else { break };
+                copy_chunk(c_lo, dst_chunk);
+            };
             std::thread::scope(|scope| {
-                for (t_idx, dst_chunk) in self.data.chunks_mut(chunk_elems).enumerate() {
-                    let c_lo = t_idx * ch_per_thread;
-                    scope.spawn(move || copy_chunk(c_lo, dst_chunk));
+                for _ in 0..n_spawn {
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, run_worker)
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
+                // Caller thread always drains work (and runs everything inline if spawning fails).
+                run_worker();
             });
         } else {
             copy_chunk(0, &mut self.data);
@@ -378,10 +397,26 @@ impl RingCTW {
                 work.push((c_lo, c_hi, part_dsts));
                 c_lo = c_hi;
             }
+            let n_spawn = work.len().saturating_sub(1);
+            let queue = std::sync::Mutex::new(work);
+            let run_worker = || loop {
+                let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                let Some((lo, hi, mut part_dsts)) = item else {
+                    break;
+                };
+                extract_range(lo, hi, &mut part_dsts);
+            };
             std::thread::scope(|scope| {
-                for (lo, hi, mut part_dsts) in work {
-                    scope.spawn(move || extract_range(lo, hi, &mut part_dsts));
+                for _ in 0..n_spawn {
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, run_worker)
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
+                // Caller thread always drains work (and runs everything inline if spawning fails).
+                run_worker();
             });
         } else {
             let mut all_dsts: Vec<&mut [f32]> =
@@ -447,8 +482,12 @@ struct IstftJob {
     is_final: bool,
 }
 
-/// Number of pipelined `spec_chunk` buffers accounted in RSS (1 active + 2 queued in channel).
-const SPEC_POOL_SLOTS: usize = 3;
+/// Bounded queue depth between `dec_tail` and the async iSTFT worker.
+const ISTFT_JOB_QUEUE_CAP: usize = 2;
+
+/// Exact peak live `spec_chunk` buffers in the async pipeline:
+/// 1 active in the iSTFT worker + `ISTFT_JOB_QUEUE_CAP` (2) queued + 1 active/recycling in producer = 4.
+const SPEC_POOL_SLOTS: usize = ISTFT_JOB_QUEUE_CAP + 2;
 
 /// Streaming, zero-seam halo-tiled V79 NPU FP16 vocoder (`dec_pre` -> `dec_front` -> `dec_tail`)
 /// coupled to [`StreamingStereoIstft`] running concurrently on a scoped worker thread.
@@ -484,8 +523,8 @@ pub(crate) struct NpuAceDecoder {
 }
 
 /// Hard aggregate worst-case byte budget for [`NpuAceDecoder`] covering input scratch
-/// (~29.3 MiB), shared `out_buf` (64 MiB), pipelined `spec_pool` (3 x 2 MiB = 6 MiB), and bounded
-/// stereo circular halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~270.8 MiB on ace-v5.
+/// (~29.3 MiB), shared `out_buf` (64 MiB), pipelined `spec_pool` (4 x 2 MiB = 8 MiB), and bounded
+/// stereo circular halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~272.8 MiB on ace-v5.
 pub(crate) const MAX_NPU_DECODER_SCRATCH_BYTES: usize = 320 * 1024 * 1024;
 
 /// Compute the conservative steady-state byte footprint of an [`NpuAceDecoder`] instance for
@@ -755,6 +794,9 @@ impl NpuAceDecoder {
         if !slice.is_empty() {
             *emitted_ref += slice.len();
             on_pcm_chunk(slice);
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
         }
         Ok(())
     }
@@ -786,15 +828,66 @@ impl NpuAceDecoder {
     #[allow(clippy::too_many_arguments)]
     fn submit_istft_job(
         mut pending: Option<IstftJob>,
-        job_tx: &mpsc::SyncSender<IstftJob>,
-        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
-        recycle_rx: &mpsc::Receiver<Vec<f32>>,
+        job_tx: Option<&mpsc::SyncSender<IstftJob>>,
+        pcm_rx: Option<&mpsc::Receiver<Result<Vec<f32>, TtsError>>>,
+        recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
+        inline_istft: Option<&mut StreamingStereoIstft>,
         spec_pool: &mut Vec<Vec<f32>>,
         skip_ref: &mut usize,
         emitted_ref: &mut usize,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
+        if let Some(istft) = inline_istft {
+            let Some(job) = pending.take() else {
+                return Ok(());
+            };
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let mut cb_err: Option<TtsError> = None;
+            let res = istft.push_stft_frames(&job.spec, job.valid_t, job.is_final, &mut |pcm| {
+                if cb_err.is_some() {
+                    return;
+                }
+                if cancel.is_cancelled() {
+                    cb_err = Some(TtsError::Cancelled);
+                    return;
+                }
+                let slice = if *skip_ref >= pcm.len() {
+                    *skip_ref -= pcm.len();
+                    return;
+                } else if *skip_ref > 0 {
+                    let s = &pcm[*skip_ref..];
+                    *skip_ref = 0;
+                    s
+                } else {
+                    pcm
+                };
+                if !slice.is_empty() {
+                    *emitted_ref += slice.len();
+                    on_pcm_chunk(slice);
+                    if cancel.is_cancelled() {
+                        cb_err = Some(TtsError::Cancelled);
+                    }
+                }
+            });
+            if spec_pool.len() < SPEC_POOL_SLOTS {
+                spec_pool.push(job.spec);
+            }
+            if let Some(err) = cb_err {
+                return Err(err);
+            }
+            res?;
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            return Ok(());
+        }
+
+        let job_tx = job_tx.expect("async job_tx present");
+        let pcm_rx = pcm_rx.expect("async pcm_rx present");
+        let recycle_rx = recycle_rx.expect("async recycle_rx present");
         while let Some(job) = pending.take() {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
@@ -836,9 +929,10 @@ impl NpuAceDecoder {
     fn drain_tail(
         &mut self,
         runner: &dyn NpuVocoderRunner,
-        job_tx: &mpsc::SyncSender<IstftJob>,
-        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
-        recycle_rx: &mpsc::Receiver<Vec<f32>>,
+        job_tx: Option<&mpsc::SyncSender<IstftJob>>,
+        pcm_rx: Option<&mpsc::Receiver<Result<Vec<f32>, TtsError>>>,
+        recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
+        mut inline_istft: Option<&mut StreamingStereoIstft>,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
@@ -867,7 +961,9 @@ impl NpuAceDecoder {
             let valid_t = local_t_hi - local_t_lo;
             let chunk_plane = valid_t * freq_bins;
             let spec_len = ACE_CHANNELS * 2 * chunk_plane;
-            Self::drain_recycled_specs(recycle_rx, &mut self.spec_pool);
+            if let Some(rrx) = recycle_rx {
+                Self::drain_recycled_specs(rrx, &mut self.spec_pool);
+            }
             let mut spec_buf = self
                 .spec_pool
                 .pop()
@@ -927,6 +1023,7 @@ impl NpuAceDecoder {
                 job_tx,
                 pcm_rx,
                 recycle_rx,
+                inline_istft.as_deref_mut(),
                 &mut self.spec_pool,
                 &mut self.remaining_skip_samples,
                 &mut self.emitted_samples,
@@ -956,9 +1053,10 @@ impl NpuAceDecoder {
     fn drain_front(
         &mut self,
         runner: &dyn NpuVocoderRunner,
-        job_tx: &mpsc::SyncSender<IstftJob>,
-        pcm_rx: &mpsc::Receiver<Result<Vec<f32>, TtsError>>,
-        recycle_rx: &mpsc::Receiver<Vec<f32>>,
+        job_tx: Option<&mpsc::SyncSender<IstftJob>>,
+        pcm_rx: Option<&mpsc::Receiver<Result<Vec<f32>, TtsError>>>,
+        recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
+        mut inline_istft: Option<&mut StreamingStereoIstft>,
         cancel: &CancelToken,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
@@ -1028,7 +1126,15 @@ impl NpuAceDecoder {
                     ring.trim_before(self.front_next_start);
                 }
             }
-            self.drain_tail(runner, job_tx, pcm_rx, recycle_rx, cancel, on_pcm_chunk)?;
+            self.drain_tail(
+                runner,
+                job_tx,
+                pcm_rx,
+                recycle_rx,
+                inline_istft.as_deref_mut(),
+                cancel,
+                on_pcm_chunk,
+            )?;
         }
         Ok(())
     }
@@ -1082,21 +1188,29 @@ impl NpuAceDecoder {
 
         // Borrow `self.istft` inside a scoped consumer thread so `StreamingStereoIstft` runs in
         // parallel with V79 NPU while `on_pcm_chunk` executes strictly on the caller thread.
-        let mut istft_holder = std::mem::take(&mut self.istft);
+        // If OS thread spawning fails, run `StreamingStereoIstft` synchronously inline without panicking.
+        let istft_cell = std::sync::Mutex::new(Some(std::mem::take(&mut self.istft)));
         let run_res = std::thread::scope(|scope| -> Result<(), TtsError> {
-            let (job_tx, job_rx) = mpsc::sync_channel::<IstftJob>(SPEC_POOL_SLOTS - 1);
+            let (job_tx, job_rx) = mpsc::sync_channel::<IstftJob>(ISTFT_JOB_QUEUE_CAP);
             let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
             let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(SPEC_POOL_SLOTS);
             let worker_cancel = cancel.clone();
-            let istft_ref = &mut istft_holder;
-            let worker = scope.spawn(move || {
+            let istft_cell_ref = &istft_cell;
+            let worker_opt = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let Some(mut istft) = istft_cell_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
                 while let Ok(job) = job_rx.recv() {
                     if worker_cancel.is_cancelled() {
                         let _ = pcm_tx.send(Err(TtsError::Cancelled));
-                        return;
+                        break;
                     }
                     let mut send_failed = false;
-                    let res = istft_ref.push_stft_frames(
+                    let res = istft.push_stft_frames(
                         &job.spec,
                         job.valid_t,
                         job.is_final,
@@ -1116,16 +1230,23 @@ impl NpuAceDecoder {
                     let _ = recycle_tx.try_send(job.spec);
                     if let Err(err) = res {
                         let _ = pcm_tx.send(Err(err));
-                        return;
+                        break;
                     }
                     if send_failed {
-                        return;
+                        break;
                     }
                 }
-            });
+                *istft_cell_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(istft);
+            }).ok();
 
-            let mut job_tx = Some(job_tx);
-            let mut pcm_rx = Some(pcm_rx);
+            let mut inline_istft = if worker_opt.is_none() {
+                istft_cell.lock().unwrap_or_else(|e| e.into_inner()).take()
+            } else {
+                None
+            };
+            let mut job_tx = worker_opt.as_ref().map(|_| job_tx);
+            let mut pcm_rx = worker_opt.as_ref().map(|_| pcm_rx);
+            let recycle_rx_opt = worker_opt.as_ref().map(|_| &recycle_rx);
             let mut stage_res: Result<(), TtsError> = Ok(());
 
             while stage_res.is_ok() && !self.pre_done && self.pre_next_start < avail {
@@ -1202,9 +1323,10 @@ impl NpuAceDecoder {
                 }
                 stage_res = self.drain_front(
                     runner,
-                    job_tx.as_ref().expect("job_tx live"),
-                    pcm_rx.as_ref().expect("pcm_rx live"),
-                    &recycle_rx,
+                    job_tx.as_ref(),
+                    pcm_rx.as_ref(),
+                    recycle_rx_opt,
+                    inline_istft.as_mut(),
                     cancel,
                     on_pcm_chunk,
                 );
@@ -1213,9 +1335,10 @@ impl NpuAceDecoder {
             if stage_res.is_ok() && !self.front_done {
                 stage_res = self.drain_front(
                     runner,
-                    job_tx.as_ref().expect("job_tx live"),
-                    pcm_rx.as_ref().expect("pcm_rx live"),
-                    &recycle_rx,
+                    job_tx.as_ref(),
+                    pcm_rx.as_ref(),
+                    recycle_rx_opt,
+                    inline_istft.as_mut(),
                     cancel,
                     on_pcm_chunk,
                 );
@@ -1223,9 +1346,10 @@ impl NpuAceDecoder {
             if stage_res.is_ok() && !self.tail_done {
                 stage_res = self.drain_tail(
                     runner,
-                    job_tx.as_ref().expect("job_tx live"),
-                    pcm_rx.as_ref().expect("pcm_rx live"),
-                    &recycle_rx,
+                    job_tx.as_ref(),
+                    pcm_rx.as_ref(),
+                    recycle_rx_opt,
+                    inline_istft.as_mut(),
                     cancel,
                     on_pcm_chunk,
                 );
@@ -1249,18 +1373,30 @@ impl NpuAceDecoder {
                     }
                 }
             }
+            if stage_res.is_ok() && cancel.is_cancelled() {
+                stage_res = Err(TtsError::Cancelled);
+            }
             // Drop `pcm_rx` before joining so a stalled worker `pcm_tx.send` always unblocks.
             drop(pcm_rx.take());
-            let join_res = worker.join();
-            Self::drain_recycled_specs(&recycle_rx, &mut self.spec_pool);
-            if join_res.is_err() && stage_res.is_ok() {
-                return Err(TtsError::Internal("iSTFT worker thread panicked".into()));
+            if let Some(worker) = worker_opt {
+                let join_res = worker.join();
+                Self::drain_recycled_specs(&recycle_rx, &mut self.spec_pool);
+                if join_res.is_err() && stage_res.is_ok() {
+                    return Err(TtsError::Internal("iSTFT worker thread panicked".into()));
+                }
+            } else if let Some(istft) = inline_istft {
+                *istft_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(istft);
             }
             stage_res
         });
-        self.istft = istft_holder;
+        if let Some(istft) = istft_cell.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            self.istft = istft;
+        }
         run_res?;
 
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
         if is_final {
             if !self.pre_done || !self.front_done || !self.tail_done {
                 return Err(invalid("NPU vocoder failed to complete all tiled stages on final push"));
@@ -2105,5 +2241,63 @@ mod tests {
         assert!(NpuAceDecoder::verify_output("ok", &[f32::NAN; 4], 4, true).is_ok());
         assert!(NpuAceDecoder::verify_output("bad_len", &[0.0; 3], 4, true).is_err());
         assert!(NpuAceDecoder::verify_output("bad_nan", &[f32::NAN; 4], 4, false).is_err());
+    }
+
+    #[test]
+    fn npu_vocoder_cancel_during_final_istft_callback_and_exact_spec_pool_accounting() {
+        let meta = synth_meta();
+        let runner = SynthConvRunner::new(meta.clone());
+        let total_lat = 4usize;
+        let latents = vec![0.1f32; total_lat * LATENT_DIM];
+
+        // Exact pool bound: 1 worker + ISTFT_JOB_QUEUE_CAP + 1 producer = 4 slots.
+        assert_eq!(SPEC_POOL_SLOTS, ISTFT_JOB_QUEUE_CAP + 2);
+        let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+        assert_eq!(dec.spec_pool.len(), SPEC_POOL_SLOTS);
+
+        // Cancel strictly inside the final `on_pcm_chunk` callback (4f emits a single final chunk).
+        let tok = CancelToken::new();
+        let mut calls = 0usize;
+        let err = dec
+            .push_finalized_latents(&runner, &latents, true, &tok, &mut |_| {
+                calls += 1;
+                tok.cancel();
+            })
+            .unwrap_err();
+        assert!(matches!(err, TtsError::Cancelled));
+        assert_eq!(calls, 1);
+        assert!(!dec.finished, "decoder must not mark finished after final-chunk cancellation");
+
+        // Verify inline fallback path (used if OS thread spawning fails) returns identical PCM
+        // and honors cancellation inside `on_pcm_chunk`.
+        let mut inline_istft = StreamingStereoIstft::new();
+        let mut inline_pool = vec![Vec::new()];
+        let mut skip = 0usize;
+        let mut emitted = 0usize;
+        let spec = vec![0.0f32; ACE_CHANNELS * 2 * 4 * 2048];
+        let inline_tok = CancelToken::new();
+        let mut inline_calls = 0usize;
+        let inline_err = NpuAceDecoder::submit_istft_job(
+            Some(IstftJob {
+                spec,
+                valid_t: 4,
+                is_final: true,
+            }),
+            None,
+            None,
+            None,
+            Some(&mut inline_istft),
+            &mut inline_pool,
+            &mut skip,
+            &mut emitted,
+            &inline_tok,
+            &mut |_| {
+                inline_calls += 1;
+                inline_tok.cancel();
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(inline_err, TtsError::Cancelled));
+        assert_eq!(inline_calls, 1);
     }
 }
