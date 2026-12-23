@@ -1655,4 +1655,59 @@ inline bool resolve_online_source_onnx(
     return false;
 }
 
+// Sanitize a subgraph identifier to match PR 1 `is_valid_subgraph`:
+// 1..=32 ASCII lowercase [a-z0-9_.-], lowercasing A-Z -> a-z, rejecting leading/trailing '.',
+// '..', MAC-like values, blocked media/doc extensions, whitespace, '=', '/', '\\', or oversize.
+inline const char* sanitize_subgraph_id_buf(const char* raw, char out[33]) noexcept {
+    static constexpr const char* kFallback = "custom";
+    if (raw == nullptr || out == nullptr) return kFallback;
+    size_t len = 0u;
+    while (raw[len] != '\0') {
+        if (len >= 32u) return kFallback;
+        unsigned char c = static_cast<unsigned char>(raw[len]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '_' || c == '.' || c == '-';
+        if (!ok) return kFallback;
+        out[len] = static_cast<char>(c);
+        ++len;
+    }
+    if (len == 0u || out[0] == '.' || out[len - 1u] == '.') return kFallback;
+    out[len] = '\0';
+    for (size_t i = 1u; i < len; ++i) {
+        if (out[i - 1u] == '.' && out[i] == '.') return kFallback;
+    }
+    // Reject 17-char MAC-like `xx-xx-xx-xx-xx-xx`.
+    if (len == 17u && out[2] == '-') {
+        bool mac = true;
+        for (size_t i = 0u; i < 17u; ++i) {
+            if (i % 3u == 2u) {
+                if (out[i] != '-') { mac = false; break; }
+            } else {
+                const char c = out[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { mac = false; break; }
+            }
+        }
+        if (mac) return kFallback;
+    }
+    // Reject obvious media/document filenames.
+    const char* dot = std::strrchr(out, '.');
+    if (dot != nullptr && dot[1] != '\0') {
+        const char* ext = dot + 1;
+        static constexpr const char* kBlockedExts[] = {
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "txt", "md", "pdf",
+            "doc", "docx", "json", "log", "csv", "zip", "apk", "jpg", "png",
+        };
+        for (const char* blocked : kBlockedExts) {
+            if (std::strcmp(ext, blocked) == 0) return kFallback;
+        }
+    }
+    return out;
+}
+
+inline std::string sanitize_subgraph_id(const std::string& raw) {
+    char buf[33];
+    return std::string(sanitize_subgraph_id_buf(raw.c_str(), buf));
+}
+
 }  // namespace voice_qnn

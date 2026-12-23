@@ -8,6 +8,11 @@ import io.bellbird.tts.engine.PlaybackAdmission
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Main-thread only. Serialize runs and document writes even across Activity recreation. */
 internal class SelfCheckGate {
@@ -81,12 +86,71 @@ internal class PublicSelfCheck private constructor(
                 .putShort(2).putShort(16).put("data".toByteArray()).putInt(size).array()
         }
 
-        fun runMusic(context: Context): MusicSelfCheckResult? {
+        private val perfCaptureDepth = AtomicInteger(0)
+
+        internal inline fun <T> withPerfCapture(
+            context: Context?,
+            sampleHardware: Boolean = true,
+            block: () -> T,
+        ): T {
+            val isOuter = perfCaptureDepth.getAndIncrement() == 0
+            if (!isOuter) {
+                return try {
+                    block()
+                } finally {
+                    perfCaptureDepth.decrementAndGet()
+                }
+            }
+            Diagnostics.lastPerfTrace = null
+            BellbirdPerfLog.captureSetter(true)
+            val appCtx = context?.applicationContext ?: context
+            val samplerActive = AtomicBoolean(true)
+            val emitHw = {
+                if (appCtx != null && samplerActive.get()) {
+                    val sample = BellbirdPerfLog.sampleHardwareTelemetry(appCtx)
+                    if (samplerActive.get()) {
+                        BellbirdPerfLog.emit {
+                            BellbirdPerfLog.formatHwSampleLine(BellbirdPerfLog.nowMs(), sample)
+                        }
+                    }
+                }
+            }
+            var sampler: ScheduledExecutorService? = null
+            return try {
+                if (sampleHardware && appCtx != null) {
+                    runCatching { emitHw() }
+                    sampler = Executors.newSingleThreadScheduledExecutor { r ->
+                        Thread(r, "bellbird-perf-hw").apply { isDaemon = true }
+                    }
+                    sampler?.scheduleWithFixedDelay({ runCatching { emitHw() } }, 500L, 500L, TimeUnit.MILLISECONDS)
+                }
+                block()
+            } finally {
+                samplerActive.set(false)
+                sampler?.shutdownNow()
+                runCatching { sampler?.awaitTermination(200L, TimeUnit.MILLISECONDS) }
+                if (sampleHardware && appCtx != null) {
+                    runCatching {
+                        BellbirdPerfLog.emit {
+                            BellbirdPerfLog.formatHwSampleLine(
+                                BellbirdPerfLog.nowMs(),
+                                BellbirdPerfLog.sampleHardwareTelemetry(appCtx),
+                            )
+                        }
+                    }
+                }
+                BellbirdPerfLog.captureSetter(false)
+                Diagnostics.lastPerfTrace = BellbirdPerfLog.traceDrainer()?.takeIf { it.isNotBlank() }
+                perfCaptureDepth.decrementAndGet()
+            }
+        }
+
+        fun runMusic(context: Context): MusicSelfCheckResult? = withPerfCapture(context) {
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
-            if (!ready) return null
+            if (!ready) return@withPerfCapture null
             val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
-            if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) return null
-            return PlaybackAdmission.npu.withPermit(
+            if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) return@withPerfCapture null
+            PlaybackAdmission.npu.withPermit(
                 enabled = EngineBridge.isHtpActiveIfInitialized(),
                 cancelled = { false },
             ) {
@@ -159,13 +223,14 @@ internal class PublicSelfCheck private constructor(
             block = block,
         )
 
-        fun run(context: Context): PublicSelfCheck? {
-            // Keep cold initialization out of the standardized synthesis timer.
+        fun run(context: Context): PublicSelfCheck? = withPerfCapture(context) {
+            // Capture starts BEFORE ensureInitialized so cold-init qnn_open/vk_open events are recorded;
+            // Diagnostics.streams.begin stays strictly after sampler startup so firstPcmMs is unaffected.
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
-            if (!ready) return null
+            if (!ready) return@withPerfCapture null
             val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 && !it.isMusic }
-                ?: return null
-            return executeWithAdmission(
+                ?: return@withPerfCapture null
+            executeWithAdmission(
                 admission = PlaybackAdmission.npu,
                 // Conservatively always acquire the NPU permit for TTS self-check even when
                 // isHtpActiveIfInitialized() is transiently false during slim poison/rebuild.

@@ -2,6 +2,7 @@
 // Verifies FIPS 180-4 SHA-256 and proves switching W8A16 -> W8A8 -> W8A16 in one shared
 // cache directory yields distinct graph-bound cache entries and selects the exact active graph.
 #include "cache_identity.h"
+#include "src/qnn_perf.h"
 #include "graph_plan.h"
 
 #include <atomic>
@@ -2600,6 +2601,78 @@ int main() {
                 assert(!voice_qnn::stateless_plan_uses_htp_shared(add_overflow, std::numeric_limits<size_t>::max()));
             }
         }
+    }
+
+    // RolePerfStat accumulation, immediate first emit, perf-transition flush, 250ms interval flush,
+    // reset on disabled, and subgraph ID sanitization.
+    {
+        assert(voice_qnn::sanitize_subgraph_id("GraphA") == "grapha");
+        assert(voice_qnn::sanitize_subgraph_id("voxcpm2.locdit.b1") == "voxcpm2.locdit.b1");
+        assert(voice_qnn::sanitize_subgraph_id("bad sg=1") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id(std::string(33, 'a')) == "custom");
+        assert(voice_qnn::sanitize_subgraph_id("../escape") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id(".hidden") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id("trail.") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id("a..b") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id("song.mp3") == "custom");
+        assert(voice_qnn::sanitize_subgraph_id("00-11-22-33-44-55") == "custom");
+
+        assert(std::string(voice_qnn::role_stat_name(0u)) == "pri");
+        assert(std::string(voice_qnn::role_stat_name(1u)) == "pf16");
+        assert(std::string(voice_qnn::role_stat_name(2u)) == "aux");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("ok")) == "ok");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("off")) == "off");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("fallback")) == "fallback");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("ok/fallback")) == "fallback");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("ok/off")) == "ok");
+        assert(std::string(voice_qnn::normalize_htp_shared_perf_tag("off/off")) == "off");
+
+        char open_buf[512];
+        const int open_n = voice_qnn::format_qnn_open_line(
+            open_buf, sizeof(open_buf), 123456, "voxcpm2.locdit.b1", "qnn:v79",
+            1u, "ok", 1u, 1u, 0u, 42.5);
+        assert(open_n > 0);
+        assert(std::string(open_buf) ==
+               "ev=qnn_open t_ms=123456 sg=voxcpm2.locdit.b1 target=qnn:v79 init_perf=1 htp_shared=ok rpc_lat_ok=1 share_ctx=1 vtcm_mb=0 open_ms=42.50");
+        assert(voice_qnn::format_qnn_open_line(
+                   open_buf, sizeof(open_buf), 123456, "bad sg=1", "qnn:v79",
+                   1u, "ok", 1u, 1u, 0u, 1.0) > 0);
+        assert(std::string(open_buf).find(" sg=custom ") != std::string::npos);
+
+        std::vector<std::string> emitted;
+        auto sink = [&](const char* line) { emitted.emplace_back(line); };
+        voice_qnn::RolePerfStat rs{};
+        // First call in an active profiling window MUST emit immediately (!emitted_once).
+        voice_qnn::record_role_stat_step(rs, "GraphA", 0u, 1u, "ok", 1u, 1u, 0u, 1500u, 500u, 1000, sink);
+        assert(emitted.size() == 1u);
+        assert(emitted[0] ==
+               "ev=qnn_stat t_ms=1000 sg=grapha role=pri init_perf=1 perf=1 calls=1 ovr=0 run_ms=1.50 bnd_ms=0.50 htp_shared=ok");
+        // Subsequent calls within 250ms at same perf accumulate without emitting.
+        voice_qnn::record_role_stat_step(rs, "ace_lm.p0", 0u, 1u, "ok", 1u, 1u, 0u, 2500u, 300u, 1100, sink);
+        assert(emitted.size() == 1u);
+        // Perf transition to perf=2 MUST flush the previous perf=1 bucket first.
+        voice_qnn::record_role_stat_step(rs, "ace_lm.p0", 0u, 1u, "ok", 2u, 1u, 1u, 4000u, 1000u, 1200, sink);
+        assert(emitted.size() == 2u);
+        assert(emitted[1] ==
+               "ev=qnn_stat t_ms=1200 sg=ace_lm.p0 role=pri init_perf=1 perf=1 calls=1 ovr=0 run_ms=2.50 bnd_ms=0.30 htp_shared=ok");
+        // Elapsed >= 250ms flushes the perf=2 bucket.
+        voice_qnn::record_role_stat_step(rs, "ace_lm.p0", 0u, 1u, "ok", 2u, 1u, 1u, 1000u, 200u, 1450, sink);
+        assert(emitted.size() == 3u);
+        assert(emitted[2] ==
+               "ev=qnn_stat t_ms=1450 sg=ace_lm.p0 role=pri init_perf=1 perf=2 calls=2 ovr=2 run_ms=5.00 bnd_ms=1.20 htp_shared=ok");
+        // Empty flush emits nothing; pending call flushes on close.
+        voice_qnn::flush_role_stat(rs, "ace_lm.p0", 0u, 1u, "ok", 1500, sink);
+        assert(emitted.size() == 3u);
+        voice_qnn::record_role_stat_step(rs, "ace_lm.p0", 0u, 1u, "ok", 2u, 1u, 0u, 500u, 100u, 1550, sink);
+        assert(emitted.size() == 3u);
+        // Resetting clears stale deltas and restarts emitted_once for the next capture session.
+        voice_qnn::reset_role_stat(rs);
+        voice_qnn::flush_role_stat(rs, "ace_lm.p0", 0u, 1u, "ok", 1600, sink);
+        assert(emitted.size() == 3u);
+        voice_qnn::record_role_stat_step(rs, "ace_lm.p0", 0u, 1u, "ok", 2u, 1u, 0u, 750u, 250u, 1610, sink);
+        assert(emitted.size() == 4u);
+        assert(emitted[3] ==
+               "ev=qnn_stat t_ms=1610 sg=ace_lm.p0 role=pri init_perf=1 perf=2 calls=1 ovr=0 run_ms=0.75 bnd_ms=0.25 htp_shared=ok");
     }
 
     // Cleanup temp files

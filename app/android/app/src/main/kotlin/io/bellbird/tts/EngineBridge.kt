@@ -504,12 +504,30 @@ object EngineBridge {
     @JvmStatic private external fun nativeInstallBreadcrumb(fd: Int): Long
     @JvmStatic private external fun nativeModelFamily(): Int
     @JvmStatic private external fun nativeActiveAccelInfo(): IntArray?
+    @JvmStatic private external fun nativePerfCaptureSet(enabled: Boolean)
+    @JvmStatic private external fun nativePerfEnabled(): Boolean
+    @JvmStatic private external fun nativePerfEmit(line: String): Boolean
+    @JvmStatic private external fun nativePerfDrain(maxBytes: Int): String?
 
     internal fun modelFamilySafe(): Int =
         if (!nativeLoaded) 0 else runCatching { nativeModelFamily() }.getOrDefault(0)
 
     internal fun activeAccelInfoSafe(): IntArray? =
         if (!nativeLoaded) null else runCatching { nativeActiveAccelInfo() }.getOrNull()
+
+    internal fun perfCaptureSetSafe(enabled: Boolean) {
+        if (!nativeLoaded) return
+        runCatching { nativePerfCaptureSet(enabled) }
+    }
+
+    internal fun perfEnabledSafe(): Boolean =
+        if (!nativeLoaded) false else runCatching { nativePerfEnabled() }.getOrDefault(false)
+
+    internal fun perfEmitSafe(line: String): Boolean =
+        if (!nativeLoaded) false else runCatching { nativePerfEmit(line) }.getOrDefault(false)
+
+    internal fun perfDrainSafe(maxBytes: Int = 32_768): String? =
+        if (!nativeLoaded) null else runCatching { nativePerfDrain(maxBytes) }.getOrNull()
 
     private val breadcrumbLock = Any()
     private var installed = false

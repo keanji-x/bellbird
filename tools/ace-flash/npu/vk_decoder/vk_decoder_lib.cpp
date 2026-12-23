@@ -3,13 +3,18 @@
 #include "vk_ace_decoder_ext.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <time.h>
 #include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -17,6 +22,7 @@
 #include "vk_kernel_plan.h"
 #include "vk_memory_arena.h"
 #include "vk_shaders.h"
+#include "../../../../plugins/common/perf_bridge.h"
 
 namespace {
 constexpr int kFrames128 = static_cast<int>(VK_ACE_DECODER_FRAMES);
@@ -137,6 +143,17 @@ struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
 struct BufSlice { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = 0; };
 struct Pipe { VkDescriptorSetLayout dsl = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkPipeline pipe = VK_NULL_HANDLE; };
 
+constexpr uint32_t kQueryPoolSlots = 32u;
+
+using bellbird_perf::PerfClock;
+using bellbird_perf::perf_boot_ms;
+using bellbird_perf::perf_emit;
+using bellbird_perf::perf_enabled;
+
+inline double elapsed_ms(PerfClock::time_point t0) noexcept {
+    return bellbird_perf::perf_elapsed_ms(t0);
+}
+
 void set_err(char* buf, size_t cap, const char* msg) noexcept {
     if (!buf || cap == 0) return;
     const char* s = msg ? msg : "";
@@ -159,6 +176,11 @@ struct VkCtx {
     VkDeviceCapSnapshot selected_caps{};
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkQueryPool query_pool = VK_NULL_HANDLE;
+    float ts_period_ns = 0.0f;
+    uint32_t ts_valid_bits = 0u;
+    bool ts_ok = false;
+    bool query_pool_attempted = false;
     std::vector<Buf> bufs;
     std::vector<VkDeviceMemory> arena_mems;
     std::vector<Pipe> pipes;
@@ -175,10 +197,11 @@ struct VkCtx {
         for (uint32_t i = 0; i < n; ++i) {
             VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(pds[i], &props);
             uint32_t qn = 0, qfam = 0; bool has_q = false;
+            uint32_t q_ts_bits = 0u;
             vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &qn, nullptr);
             std::vector<VkQueueFamilyProperties> qp(qn);
             if (qn) vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &qn, qp.data());
-            for (uint32_t j = 0; j < qn; ++j) if (qp[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { has_q = true; qfam = j; break; }
+            for (uint32_t j = 0; j < qn; ++j) if (qp[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { has_q = true; qfam = j; q_ts_bits = qp[j].timestampValidBits; break; }
             VkDeviceCapSnapshot snap;
             snap.api_version = props.apiVersion; snap.has_compute_queue = has_q;
             snap.vendor_id = props.vendorID; snap.device_id = props.deviceID;
@@ -208,7 +231,11 @@ struct VkCtx {
             std::string reason;
             if (check_vk_decoder_caps(snap, req_bytes, &reason)) {
                 if (snap.max_compute_work_group_count[1] >= min_wg_y) {
-                    pd = pds[i]; qf = qfam; selected_caps = snap; ok = true; break;
+                    pd = pds[i]; qf = qfam; selected_caps = snap;
+                    ts_valid_bits = q_ts_bits;
+                    ts_period_ns = props.limits.timestampPeriod;
+                    ts_ok = (ts_valid_bits > 0u && ts_period_ns > 0.0f && std::isfinite(ts_period_ns));
+                    ok = true; break;
                 }
                 reason = "maxComputeWorkGroupCount[1] (" + std::to_string(snap.max_compute_work_group_count[1]) +
                          ") < " + std::to_string(min_wg_y);
@@ -231,6 +258,23 @@ struct VkCtx {
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dpci.maxSets = 2048; dpci.poolSizeCount = 1; dpci.pPoolSizes = &dps;
         VkDescriptorPool tmp_dp = VK_NULL_HANDLE; ck(vkCreateDescriptorPool(dev, &dpci, nullptr, &tmp_dp), "DescPool"); desc_pool = tmp_dp;
+        // VkQueryPool is allocated lazily on the first decode where perf_enabled() is true.
+    }
+
+    void ensure_query_pool() noexcept {
+        if (query_pool != VK_NULL_HANDLE || query_pool_attempted || !ts_ok || dev == VK_NULL_HANDLE) {
+            return;
+        }
+        query_pool_attempted = true;
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = kQueryPoolSlots;
+        VkQueryPool tmp_qp = VK_NULL_HANDLE;
+        if (vkCreateQueryPool(dev, &qpci, nullptr, &tmp_qp) == VK_SUCCESS) {
+            query_pool = tmp_qp;
+        } else {
+            ts_ok = false;
+        }
     }
 
     void destroy() noexcept {
@@ -256,6 +300,8 @@ struct VkCtx {
                 if (mem) vkFreeMemory(dev, mem, nullptr);
             }
             arena_mems.clear();
+            if (query_pool) { vkDestroyQueryPool(dev, query_pool, nullptr); query_pool = VK_NULL_HANDLE; }
+            query_pool_attempted = false;
             if (desc_pool) { vkDestroyDescriptorPool(dev, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
             if (cmd_pool) { vkDestroyCommandPool(dev, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
             vkDestroyDevice(dev, nullptr); dev = VK_NULL_HANDLE;
@@ -390,6 +436,7 @@ struct VkAceDecoderHandle {
     std::mutex mu;
     bool poisoned = false;
     bool supports_256 = false;
+    uint64_t blk_seq = 0u;
     VkCtx vk;
     VkKernelPlan plan{};
     std::unordered_map<std::string, BufSlice> W;
@@ -511,6 +558,22 @@ struct VkAceDecoderHandle {
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cbai.commandPool = vk.cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
         ck(vkAllocateCommandBuffers(vk.dev, &cbai, &cb), "AllocCB");
+        if (perf_enabled()) {
+            const double safe_period = (std::isfinite(vk.ts_period_ns) && vk.ts_period_ns >= 0.0f)
+                ? static_cast<double>(vk.ts_period_ns)
+                : 0.0;
+            char buf[256];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "ev=vk_open t_ms=%llu mode=%d ts_ok=%d ts_period_ns=%.2f",
+                static_cast<unsigned long long>(perf_boot_ms()),
+                static_cast<int>(mode),
+                vk.ts_ok ? 1 : 0,
+                safe_period);
+            if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+                perf_emit(buf);
+            }
+        }
     }
 
     void run_conv(const Pipe& p_c, BufSlice x, BufSlice w, BufSlice bias, BufSlice res, BufSlice y,
@@ -644,15 +707,51 @@ struct VkAceDecoderHandle {
         const float* latents,
         float* spectrum_out
     ) {
+        const bool prof = perf_enabled();
+        if (prof) vk.ensure_query_pool();
+        const bool use_ts = prof && vk.ts_ok && (vk.query_pool != VK_NULL_HANDLE);
+        const uint64_t seq = prof ? (++blk_seq) : 0u;
+        const auto t_wall = prof ? PerfClock::now() : PerfClock::time_point{};
+        double rec_ms = 0.0, gpu_wait_ms = 0.0, bn_ms = 0.0, out7_ms = 0.0;
+        std::array<double, 8> blk_ms{};
+        std::array<uint64_t, kQueryPoolSlots> ts_vals{};
+        auto ts_reset = [&](uint32_t count) {
+            if (use_ts) vkCmdResetQueryPool(cb, vk.query_pool, 0u, count);
+        };
+        auto ts_write = [&](uint32_t slot, VkPipelineStageFlagBits stage) {
+            if (use_ts) vkCmdWriteTimestamp(cb, stage, vk.query_pool, slot);
+        };
+        auto ts_read = [&](uint32_t count) -> bool {
+            if (!use_ts) return false;
+            return vkGetQueryPoolResults(
+                       vk.dev, vk.query_pool, 0u, count,
+                       static_cast<size_t>(count) * sizeof(uint64_t),
+                       ts_vals.data(), sizeof(uint64_t),
+                       VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+        };
+        auto ts_delta_ms = [&](uint32_t a, uint32_t b) -> double {
+            const uint64_t mask = (vk.ts_valid_bits >= 64u)
+                ? ~0ull
+                : ((1ull << vk.ts_valid_bits) - 1ull);
+            const uint64_t diff = (ts_vals[b] - ts_vals[a]) & mask;
+            const double ms = static_cast<double>(diff) * static_cast<double>(vk.ts_period_ns) * 1e-6;
+            return (std::isfinite(ms) && ms >= 0.0) ? ms : 0.0;
+        };
+
         const int full_t = frames * 4;
         const size_t lat_floats = static_cast<size_t>(frames) * 128u;
         const VkDeviceSize side_spec_bytes = 2ull * static_cast<VkDeviceSize>(full_t) * 2048ull * 4ull;
+        const auto t_lat = prof ? PerfClock::now() : PerfClock::time_point{};
         std::memcpy(b_lat_f32.mapped, latents, lat_floats * sizeof(float));
         uint16_t* lf16 = reinterpret_cast<uint16_t*>(b_lat_f16.mapped);
         for (size_t i = 0; i < lat_floats; ++i) lf16[i] = f32_to_f16(latents[i]);
+        const double lat_ms = prof ? elapsed_ms(t_lat) : 0.0;
         const VkDeviceSize row_b2_bytes = 32ull * 512ull * 2ull;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        auto tr = prof ? PerfClock::now() : PerfClock::time_point{};
         ck(vkBeginCommandBuffer(cb, &bi), "BeginPre");
+        ts_reset(4u);
+        ts_write(0u, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         run_conv(p_conv_fp32, whole(b_lat_f16), W.at("bottleneck.shortcut.weight"), W.at("bottleneck.shortcut.bias"), whole(b_bn_sc), whole(b_bn_sc), frames, 128, 1, frames, 8192, 1, 1, 1);
         int pc_sn0[3] = {frames, 128, 0}, pc_sn1[3] = {frames, 8192, 1}, pc_u0[3] = {frames, 0, 0}, pc_u1[3] = {frames * 8, 0, 1};
         vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_lat_f16), W.at("bottleneck.act.alpha"), W.at("bottleneck.act.inverse_beta"), whole(b_bn_a)}, pc_sn0, sizeof(pc_sn0), 2, static_cast<uint32_t>((frames + 3) / 4), 1);
@@ -660,48 +759,110 @@ struct VkAceDecoderHandle {
         vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_bn_b), W.at("bottleneck.act2.alpha"), W.at("bottleneck.act2.inverse_beta"), whole(b_bn_a)}, pc_sn1, sizeof(pc_sn1), 128, static_cast<uint32_t>((frames + 3) / 4), 1);
         run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv2.weight"), W.at("bottleneck.conv2.bias"), whole(b_bn_sc), whole(b_bn_b), frames, 8192, 1, frames, 8192, 1, 1, 3);
         vk.dispatch(cb, p_util, {whole(b_bn_b), whole(b_ping), whole(b_ping)}, pc_u0, sizeof(pc_u0), 16, static_cast<uint32_t>((frames * 8 + 3) / 4), 1);
+        ts_write(1u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        ts_write(2u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         run_block(0, p_conv_fp32, whole(b_ping), whole(b_ping), whole(b_pong), whole(b_pong), frames, 8);
         vk.dispatch(cb, p_util, {whole(b_pong), whole(b_left), whole(b_right)}, pc_u1, sizeof(pc_u1), 16, static_cast<uint32_t>((frames * 8 + 3) / 4), 1);
+        ts_write(3u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (prof) rec_ms += elapsed_ms(tr);
+        auto tg = prof ? PerfClock::now() : PerfClock::time_point{};
         flush_cb();
+        if (prof) gpu_wait_ms += elapsed_ms(tg);
+        if (ts_read(4u)) {
+            bn_ms = ts_delta_ms(0u, 1u);
+            blk_ms[0] = ts_delta_ms(2u, 3u);
+        }
         for (int side = 0; side < 2; ++side) {
+            tr = prof ? PerfClock::now() : PerfClock::time_point{};
             ck(vkBeginCommandBuffer(cb, &bi), "BeginB12");
+            ts_reset(16u);
+            ts_write(0u, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
             run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_ping), whole(b_pong), whole(b_pong), frames, 8);
+            ts_write(1u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            ts_write(2u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             run_block(2, p_conv_fp32, whole(b_pong), whole(b_pong), whole(b_ping), whole(b_b2), frames * 2, 16);
+            ts_write(3u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             BufSlice side_spec = {b_spec.buf, static_cast<VkDeviceSize>(side) * side_spec_bytes, side_spec_bytes};
             for (size_t ti = 0; ti < n_tiles; ++ti) {
-                if (ti > 0) ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
+                uint32_t base = 4u;
+                if (ti > 0) {
+                    tr = prof ? PerfClock::now() : PerfClock::time_point{};
+                    ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
+                    ts_reset(12u);
+                    base = 0u;
+                }
                 BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(tile_t) * row_b2_bytes};
                 BufSlice cur = b2_slice;
                 bool cur_is_pong = false;
+                ts_write(base + 0u, (ti > 0) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 if (plan.block_uses_winograd(3)) {
                     run_block_wino(3, cur, whole(b_ping), whole(b_pong), whole(b_pong), tile_t, static_cast<int>(kAcedecBlocks[3].f_in));
                 } else {
                     run_block(3, p_conv_main, cur, whole(b_ping), whole(b_pong), whole(b_pong), tile_t, static_cast<int>(kAcedecBlocks[3].f_in));
                 }
+                ts_write(base + 1u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 cur = whole(b_pong);
                 cur_is_pong = true;
                 for (int idx = 4; idx <= 7; ++idx) {
+                    const uint32_t slot = base + static_cast<uint32_t>((idx - 3) * 2);
                     const int w_dim = static_cast<int>(kAcedecBlocks[idx].f_in);
                     const BufSlice scratch_a = cur_is_pong ? whole(b_pong) : whole(b_ping);
                     const BufSlice scratch_b = cur_is_pong ? whole(b_ping) : whole(b_pong);
+                    ts_write(slot, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     if (plan.block_uses_winograd(idx)) {
                         run_block_wino(idx, cur, scratch_a, scratch_b, scratch_b, tile_t, w_dim);
                     } else {
                         run_block(idx, p_conv_main, cur, scratch_a, scratch_b, scratch_b, tile_t, w_dim);
                     }
+                    ts_write(slot + 1u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     cur = scratch_b;
                     cur_is_pong = !cur_is_pong;
                 }
                 int pc7[6] = {tile_t, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], full_t};
+                ts_write(base + 10u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 vk.dispatch(cb, p_out7, {cur, W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
+                ts_write(base + 11u, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                 if (side == 1 && ti + 1 == n_tiles) {
                     VkMemoryBarrier hm{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; hm.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; hm.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
                     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hm, 0, nullptr, 0, nullptr);
                 }
+                if (prof) rec_ms += elapsed_ms(tr);
+                tg = prof ? PerfClock::now() : PerfClock::time_point{};
                 flush_cb();
+                if (prof) gpu_wait_ms += elapsed_ms(tg);
+                const uint32_t read_cnt = (ti == 0) ? 16u : 12u;
+                if (ts_read(read_cnt)) {
+                    if (ti == 0) {
+                        blk_ms[1] += ts_delta_ms(0u, 1u);
+                        blk_ms[2] += ts_delta_ms(2u, 3u);
+                    }
+                    blk_ms[3] += ts_delta_ms(base + 0u, base + 1u);
+                    blk_ms[4] += ts_delta_ms(base + 2u, base + 3u);
+                    blk_ms[5] += ts_delta_ms(base + 4u, base + 5u);
+                    blk_ms[6] += ts_delta_ms(base + 6u, base + 7u);
+                    blk_ms[7] += ts_delta_ms(base + 8u, base + 9u);
+                    out7_ms += ts_delta_ms(base + 10u, base + 11u);
+                }
             }
         }
+        const auto tm = prof ? PerfClock::now() : PerfClock::time_point{};
         std::memcpy(spectrum_out, b_spec.mapped, static_cast<size_t>(2ull * side_spec_bytes));
+        if (prof) {
+            const double memcpy_ms = elapsed_ms(tm);
+            const double wall_ms = elapsed_ms(t_wall);
+            char buf[512];
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "ev=vk_blk t_ms=%llu blk=%llu wall_ms=%.2f lat_ms=%.2f rec_ms=%.2f gpu_wait_ms=%.2f memcpy_ms=%.2f bn_ms=%.2f b0_ms=%.2f b1_ms=%.2f b2_ms=%.2f b3_ms=%.2f b4_ms=%.2f b5_ms=%.2f b6_ms=%.2f b7_ms=%.2f out7_ms=%.2f",
+                static_cast<unsigned long long>(perf_boot_ms()),
+                static_cast<unsigned long long>(seq),
+                wall_ms, lat_ms, rec_ms, gpu_wait_ms, memcpy_ms,
+                bn_ms, blk_ms[0], blk_ms[1], blk_ms[2], blk_ms[3],
+                blk_ms[4], blk_ms[5], blk_ms[6], blk_ms[7], out7_ms);
+            if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+                perf_emit(buf);
+            }
+        }
     }
 
     void decode_128(const float* latents, float* spectrum_out) {

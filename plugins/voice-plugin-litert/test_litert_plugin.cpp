@@ -409,6 +409,45 @@ int main() {
         assert(!m3 && m3.empty() && m3.data() == nullptr && m3.size() == 0u);
     }
 
+    // LiteRtPerfStat immediate first emit, 250ms interval flush, reset, and subgraph sanitization.
+    {
+        assert(voice_litert::sanitize_subgraph_id("GraphA") == "grapha");
+        assert(voice_litert::sanitize_subgraph_id("bad sg=1") == "custom");
+        assert(voice_litert::sanitize_subgraph_id(std::string(33, 'a')) == "custom");
+        assert(std::string(voice_litert::delegate_name_for_target(voice_litert::TargetKind::Npu)) == "npu");
+        assert(std::string(voice_litert::delegate_name_for_target(voice_litert::TargetKind::Gpu)) == "gpu");
+        assert(std::string(voice_litert::delegate_name_for_target(voice_litert::TargetKind::Cpu)) == "cpu");
+        std::vector<std::string> emitted;
+        auto sink = [&](const char* line) { emitted.emplace_back(line); };
+        voice_litert::LiteRtPerfStat ls{};
+        // First step emits immediately (!emitted_once) with sanitized subgraph name.
+        voice_litert::record_litert_stat_step(ls, "GraphA", "npu", 1200u, 300u, 2000, sink);
+        assert(emitted.size() == 1u);
+        assert(emitted[0] ==
+               "ev=litert_stat t_ms=2000 sg=grapha delegate=npu calls=1 run_ms=1.20 bnd_ms=0.30");
+        // Within 250ms steps accumulate without emitting.
+        voice_litert::record_litert_stat_step(ls, "voxcpm2.locdit.b1", "npu", 800u, 200u, 2100, sink);
+        assert(emitted.size() == 1u);
+        // At >= 250ms elapsed, bucket flushes.
+        voice_litert::record_litert_stat_step(ls, "voxcpm2.locdit.b1", "npu", 1000u, 500u, 2250, sink);
+        assert(emitted.size() == 2u);
+        assert(emitted[1] ==
+               "ev=litert_stat t_ms=2250 sg=voxcpm2.locdit.b1 delegate=npu calls=2 run_ms=1.80 bnd_ms=0.70");
+        voice_litert::flush_litert_stat(ls, "voxcpm2.locdit.b1", "npu", 2300, sink);
+        assert(emitted.size() == 2u);
+        // Accumulate then reset (simulating disabled perf session): must NOT leak.
+        voice_litert::record_litert_stat_step(ls, "bad sg=1", "gpu", 500u, 250u, 2350, sink);
+        assert(emitted.size() == 2u);
+        voice_litert::reset_litert_stat(ls);
+        voice_litert::flush_litert_stat(ls, "bad sg=1", "gpu", 2400, sink);
+        assert(emitted.size() == 2u);
+        // Re-enabling starts fresh and emits immediately with sanitized sg.
+        voice_litert::record_litert_stat_step(ls, "bad sg=1", "gpu", 600u, 150u, 2450, sink);
+        assert(emitted.size() == 3u);
+        assert(emitted[2] ==
+               "ev=litert_stat t_ms=2450 sg=custom delegate=gpu calls=1 run_ms=0.60 bnd_ms=0.15");
+    }
+
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);
 

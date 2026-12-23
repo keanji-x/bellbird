@@ -198,6 +198,7 @@ internal data class StreamingLoopOutcome(
     val writeFailed: Boolean,
     val streamErrorCode: String?,
     val handoffStreaming: StreamProducerHandle? = null,
+    val completedNaturally: Boolean = false,
 )
 
 internal data class BufferedLoopOutcome(
@@ -205,6 +206,7 @@ internal data class BufferedLoopOutcome(
     val nextOffset: Int = 0,
     val nextStreaming: StreamProducerHandle? = null,
     val writeFailed: Boolean = false,
+    val completedNaturally: Boolean = false,
 )
 
 internal fun writeAllStreaming(
@@ -396,7 +398,13 @@ internal fun runStreamingSegmentLoop(
             }
         }
     }
-    return StreamingLoopOutcome(null, 0, false, streamErr)
+    return StreamingLoopOutcome(
+        null,
+        0,
+        false,
+        streamErr,
+        completedNaturally = eofReached && tailLen == 0 && streamErr == null && isCurrent(),
+    )
 }
 
 /**
@@ -458,7 +466,7 @@ internal fun runBufferedSegmentLoop(
         offset += written
         onProgress(bytesToDurationMs(offset.toLong()))
     }
-    return BufferedLoopOutcome()
+    return BufferedLoopOutcome(completedNaturally = offset >= pcm.size && isCurrent())
 }
 
 internal sealed class StreamingExitAction {

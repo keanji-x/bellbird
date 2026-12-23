@@ -1491,3 +1491,91 @@ Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo(
     }
     return out;
 }
+
+JNIEXPORT void JNICALL
+Java_io_bellbird_tts_EngineBridge_nativePerfCaptureSet(
+    JNIEnv* env,
+    jclass clazz,
+    jboolean enabled
+) {
+    (void)env;
+    (void)clazz;
+    bellbird_perf_capture_set(enabled ? 1u : 0u);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_bellbird_tts_EngineBridge_nativePerfEnabled(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return bellbird_perf_enabled_v1() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_bellbird_tts_EngineBridge_nativePerfEmit(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_line
+) {
+    (void)clazz;
+    if (!j_line) {
+        return JNI_FALSE;
+    }
+    jsize utf16_len = (*env)->GetStringLength(env, j_line);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return JNI_FALSE;
+    }
+    if (utf16_len <= 0 || utf16_len > 512) {
+        return JNI_FALSE;
+    }
+    char* utf8 = jstring_to_utf8(env, j_line);
+    if (!utf8) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return JNI_FALSE;
+    }
+    size_t byte_len = strlen(utf8);
+    jboolean accepted = JNI_FALSE;
+    if (byte_len > 0 && byte_len <= 512) {
+        accepted = bellbird_perf_emit_v1(utf8) ? JNI_TRUE : JNI_FALSE;
+    }
+    free(utf8);
+    return accepted;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativePerfDrain(
+    JNIEnv* env,
+    jclass clazz,
+    jint max_bytes
+) {
+    (void)clazz;
+    if (max_bytes <= 0) {
+        return NULL;
+    }
+    size_t cap = (size_t)max_bytes;
+    if (cap > 32768u) {
+        cap = 32768u;
+    }
+    uint8_t* buf = (uint8_t*)malloc(cap + 1u);
+    if (!buf) {
+        return NULL;
+    }
+    size_t n = bellbird_perf_drain(buf, cap);
+    if (n == 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = '\0';
+    jstring result = utf8_to_jstring(env, (const char*)buf);
+    free(buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    return result;
+}
