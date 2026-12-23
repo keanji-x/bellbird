@@ -107,21 +107,28 @@ class HomePlaybackController extends ChangeNotifier {
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
-  bool get _snapshotMatchesLive =>
-      _initProgress?.modality == null ||
-      _startupSnapshot?.lastModality == _initProgress!.modality;
+  bool get _hasStartupMismatch {
+    final liveModality = _initProgress?.modality;
+    if (liveModality != null && _startupSnapshot?.lastModality != liveModality) {
+      return true;
+    }
+    final liveName = _initProgress?.modelName.trim() ?? '';
+    final cachedName = _startupSnapshot?.modelLabel?.trim() ?? '';
+    return liveName.isNotEmpty && cachedName.isNotEmpty && liveName != cachedName;
+  }
 
-  ModelModality? get startupModality =>
-      _initProgress?.modality ?? _startupSnapshot?.lastModality;
+  ModelModality? get startupModality => _hasStartupMismatch
+      ? _initProgress?.modality
+      : (_initProgress?.modality ?? _startupSnapshot?.lastModality);
   String? get startupModelLabel {
     final live = _initProgress?.modelName.trim() ?? '';
     if (live.isNotEmpty) return live;
-    return _snapshotMatchesLive ? _startupSnapshot?.modelLabel : null;
+    return _hasStartupMismatch ? null : _startupSnapshot?.modelLabel;
   }
   MorandiPalette get startupPalette =>
-      (_snapshotMatchesLive
-          ? MorandiPalette.byKey(_startupSnapshot?.paletteKey)
-          : null) ??
+      (_hasStartupMismatch
+          ? null
+          : MorandiPalette.byKey(_startupSnapshot?.paletteKey)) ??
       MorandiPalette.defaultSurface;
   bool get showLoadingHint => _showLoadingHint;
   bool get configuring => _configuring;
@@ -311,7 +318,7 @@ class HomePlaybackController extends ChangeNotifier {
         if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
         if (_loading) {
-          if (!_snapshotMatchesLive) {
+          if (_hasStartupMismatch) {
             _fromPalette = MorandiPalette.defaultSurface;
             _paletteEpoch++;
           }

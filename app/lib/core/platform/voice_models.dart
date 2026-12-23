@@ -237,19 +237,6 @@ class VoiceItem {
     palette: MorandiPalette.defaultSurface,
   );
 
-  static VoiceItem shell({
-    MorandiPalette palette = MorandiPalette.defaultSurface,
-    String title = 'Bellbird',
-  }) => VoiceItem(
-    voiceId: '',
-    rawDisplayName: title,
-    title: title,
-    genre: '',
-    languageTag: 'zh-CN',
-    previewText: '',
-    palette: palette,
-  );
-
   final String voiceId;
   final String rawDisplayName;
   final String title;

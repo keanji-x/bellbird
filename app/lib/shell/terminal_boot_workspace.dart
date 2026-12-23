@@ -16,7 +16,6 @@ import '../core/platform/engine_bridge_api.dart';
 class TerminalBootWorkspace extends TerminalWorkspace {
   const TerminalBootWorkspace({
     required this.knownModality,
-    required this.modelLabel,
     required this.palette,
     required this.fromPalette,
     required this.paletteEpoch,
@@ -26,7 +25,6 @@ class TerminalBootWorkspace extends TerminalWorkspace {
   });
 
   final ModelModality? knownModality;
-  final String? modelLabel;
   final MorandiPalette palette;
   @override
   final MorandiPalette fromPalette;

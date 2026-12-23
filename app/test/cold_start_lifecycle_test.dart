@@ -930,6 +930,69 @@ void main() {
   );
 
   testWidgets(
+    'Pre-ready candidate model switch (empty modality) resets stale icon and palette to neutral waveform',
+    (tester) async {
+      _setZhLocale(tester);
+
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        cachedModality: 'music',
+        cachedModelLabel: 'ACE Flash',
+        cachedPaletteKey: MorandiPalette.lilacSmoke.key,
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'tts',
+          modelName: 'model.qtts',
+          htpActive: true,
+          supportsStyleControl: true,
+        ),
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge));
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(
+        tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
+        MorandiPalette.lilacSmoke.key,
+      );
+
+      // Same model name without modality preserves cached music icon & palette.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.verifying,
+        modelName: 'ACE Flash',
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(
+        tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
+        MorandiPalette.lilacSmoke.key,
+      );
+
+      // Real Android pre-ready sequence: different modelName with modality=null.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.verifying,
+        modelName: 'bellbird-ming-v79',
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsNothing);
+      expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
+      expect(find.byKey(const Key('header_modality_icon_unknown')), findsOneWidget);
+      expect(find.text('ACE Flash'), findsNothing);
+      expect(find.text('bellbird-ming-v79'), findsOneWidget);
+      expect(
+        tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
+        MorandiPalette.defaultSurface.key,
+      );
+
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
     'Terminal missing, failed, and deferred init events hide stepper and header loading badge',
     (tester) async {
       _setZhLocale(tester);

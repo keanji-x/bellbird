@@ -581,7 +581,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (!showMissingModel && _ctrl.loading) {
       return TerminalBootWorkspace(
         knownModality: _ctrl.startupModality,
-        modelLabel: _ctrl.startupModelLabel,
         palette: _ctrl.startupPalette,
         fromPalette: _ctrl.fromPalette,
         paletteEpoch: 'boot_${_ctrl.paletteEpoch}',
