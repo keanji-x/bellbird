@@ -1,5 +1,5 @@
 import 'package:bellbird/features/infinity_fm/music_continuation_state.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/music_playback_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

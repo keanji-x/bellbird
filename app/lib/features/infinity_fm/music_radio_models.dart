@@ -2,6 +2,9 @@ import 'dart:convert';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/design/morandi_palettes.dart';
+import 'music_playback_state.dart';
+
+export 'music_playback_state.dart';
 
 /// Curated zero-prompt radio frequency preset for Infinity FM.
 class RadioPreset {
@@ -285,23 +288,6 @@ class MusicTuneConfig {
     fastStart,
     renderMode,
   );
-}
-
-enum MusicPlaybackState {
-  idle,
-  generating,
-  playing,
-  paused,
-  error;
-
-  static MusicPlaybackState fromWire(String? raw) =>
-      switch (raw?.trim().toLowerCase()) {
-        'generating' => MusicPlaybackState.generating,
-        'playing' => MusicPlaybackState.playing,
-        'paused' => MusicPlaybackState.paused,
-        'error' => MusicPlaybackState.error,
-        _ => MusicPlaybackState.idle,
-      };
 }
 
 enum MusicGenStage {

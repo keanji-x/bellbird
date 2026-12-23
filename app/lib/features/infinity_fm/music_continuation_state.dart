@@ -5,7 +5,7 @@
 /// verified directly in pure Dart unit tests.
 library;
 
-import 'music_radio_models.dart';
+import 'music_playback_state.dart';
 import 'music_radio_policy.dart';
 
 /// Tracks continuation flags and deduplicated segment counts across native
