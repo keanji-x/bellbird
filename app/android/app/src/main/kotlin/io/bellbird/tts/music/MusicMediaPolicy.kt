@@ -75,6 +75,28 @@ internal object MusicServiceSnapshotPolicy {
         }
     }
 
+    /**
+     * Fulfill Android 8+/15's mandatory `startForegroundService()` -> `startForeground()`
+     * contract before stopping a service that has not yet been promoted.
+     */
+    fun stopWithForegroundContract(
+        alreadyPromoted: Boolean,
+        promoteMinimal: () -> Unit,
+        stopAndSelf: () -> Unit,
+    ): Boolean {
+        var promoted = alreadyPromoted
+        if (!promoted) {
+            promoted = try {
+                promoteMinimal()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        stopAndSelf()
+        return promoted
+    }
+
     /** R2 P1-1 / P2-2: Reject stale EventChannel or service sync snapshots after generation changes or destroy. */
     fun shouldApplySync(capturedPlaybackGen: Long, currentPlaybackGen: Long, destroyed: Boolean): Boolean =
         !destroyed && capturedPlaybackGen == currentPlaybackGen

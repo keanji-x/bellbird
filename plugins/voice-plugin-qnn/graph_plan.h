@@ -254,8 +254,14 @@ inline bool parse_env_bool_flag(const char* raw, bool* out_value) noexcept {
 // - `ming.*` stateless subgraphs default to `false` (uniform CPU I/O): ORT 1.29 + QNN HTP
 //   silently corrupts small tensors (`time [1]`, `guidance [1]`, `cos/sin [1,64]`,
 //   `mask [1,1,1,384]`) under `QnnHtpShared` and allocates 86 simultaneous ION buffers across
-//   20 Ming sessions. `VOICE_QNN_STATELESS_SHMEM=1|0` overrides `ming.*` for A/B testing.
-// - All other subgraphs (including `voxcpm2.*`) default to `true`.
+//   20 Ming sessions.
+// - ACE NPU vocoder subgraphs (`dec_*`: `dec_pre`, `dec_front`, `dec_tail`) default to `false`
+//   so they never open a `QnnHtpShared` allocator/mapping on CDSP domain 11.
+// - Tiny ACE DiT glue subgraphs (`front_cond`, `front_step`, `tail`, `tail_*`) default to `false`
+//   to avoid exhausting CDSP `memRegister` mappings (`QNN error handle: 8003`).
+// - `VOICE_QNN_STATELESS_SHMEM=1|0` overrides those defaults for A/B testing.
+// - All other subgraphs (including `music0..5`, `write`, `dspark_draft`, `head_raw`, `dit0..2*`,
+//   and `voxcpm2.*`) default to `true`.
 inline bool subgraph_uses_htp_shared(
     const std::string& subgraph_id,
     const char*        disable_shmem_env,
@@ -265,13 +271,29 @@ inline bool subgraph_uses_htp_shared(
     if (parse_env_bool_flag(disable_shmem_env, &parsed) && parsed) {
         return false;
     }
-    if (subgraph_id.rfind("ming.", 0u) == 0u) {
+    const bool default_cpu_io =
+        subgraph_id.rfind("ming.", 0u) == 0u ||
+        subgraph_id.rfind("dec_", 0u) == 0u ||
+        subgraph_id == "front_cond" ||
+        subgraph_id == "front_step" ||
+        subgraph_id == "tail" ||
+        subgraph_id.rfind("tail_", 0u) == 0u;
+    if (default_cpu_io) {
         if (parse_env_bool_flag(stateless_shmem_env, &parsed)) {
             return parsed;
         }
         return false;
     }
     return true;
+}
+
+// Detect QNN HTP FastRPC `memRegister` mapping exhaustion (`QNN error handle: 8003`).
+inline bool is_qnn_mem_register_error(const char* msg) noexcept {
+    if (msg == nullptr) {
+        return false;
+    }
+    return std::strstr(msg, "memRegister") != nullptr ||
+           std::strstr(msg, "QNN error handle: 8003") != nullptr;
 }
 
 // Parse optional `VOICE_QNN_RPC_LATENCY` (microseconds) for FastRPC control latency tuning.

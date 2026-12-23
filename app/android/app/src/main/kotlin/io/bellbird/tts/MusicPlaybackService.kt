@@ -63,7 +63,7 @@ class MusicPlaybackService : Service() {
             MusicMediaHost.updateSnapshot(MusicNowPlayingSnapshot(state = "idle"))
             val inst = liveInstance
             if (inst != null) {
-                inst.stopForegroundAndSelf()
+                inst.ensureForegroundBeforeStop()
             } else {
                 runCatching {
                     context.applicationContext.stopService(
@@ -74,6 +74,8 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    @Volatile
+    private var foregroundPromoted = false
     private var mediaSession: MediaSession? = null
     private var noisyReceiverRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -104,8 +106,13 @@ class MusicPlaybackService : Service() {
                 }
 
                 override fun onStop() {
+                    val alreadyPromoted = foregroundPromoted
                     MusicMediaHost.dispatchStop()
-                    stopForegroundAndSelf()
+                    if (alreadyPromoted) {
+                        stopForegroundAndSelf()
+                    } else {
+                        ensureForegroundBeforeStop()
+                    }
                 }
             })
             isActive = true
@@ -129,8 +136,13 @@ class MusicPlaybackService : Service() {
             ACTION_PAUSE -> MusicMediaHost.dispatchPause()
             ACTION_SKIP_NEXT -> MusicMediaHost.dispatchSkipNext()
             ACTION_STOP -> {
+                val alreadyPromoted = foregroundPromoted
                 MusicMediaHost.dispatchStop()
-                stopForegroundAndSelf()
+                if (alreadyPromoted) {
+                    stopForegroundAndSelf()
+                } else {
+                    ensureForegroundBeforeStop()
+                }
                 return START_NOT_STICKY
             }
         }
@@ -140,7 +152,7 @@ class MusicPlaybackService : Service() {
             return START_NOT_STICKY
         }
         // Fulfill foreground contract cleanly if started just as playback went idle.
-        stopForegroundAndSelf()
+        ensureForegroundBeforeStop()
         return START_NOT_STICKY
     }
 
@@ -152,6 +164,7 @@ class MusicPlaybackService : Service() {
     }
 
     private fun cleanupAndRelease() {
+        foregroundPromoted = false
         if (liveInstance === this) {
             liveInstance = null
         }
@@ -167,8 +180,34 @@ class MusicPlaybackService : Service() {
     }
 
     private fun stopForegroundAndSelf() {
+        foregroundPromoted = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         runCatching { stopSelf() }
+    }
+
+    private fun ensureForegroundBeforeStop() {
+        MusicServiceSnapshotPolicy.stopWithForegroundContract(
+            alreadyPromoted = foregroundPromoted,
+            promoteMinimal = {
+                val notification = Notification.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher_monochrome)
+                    .setContentTitle("Bellbird")
+                    .setOnlyAlertOnce(true)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                foregroundPromoted = true
+            },
+            stopAndSelf = ::stopForegroundAndSelf,
+        )
     }
 
     private fun teardownAndStopSelf() {
@@ -294,6 +333,7 @@ class MusicPlaybackService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                foregroundPromoted = true
             },
             teardown = ::teardownAndStopSelf,
         )

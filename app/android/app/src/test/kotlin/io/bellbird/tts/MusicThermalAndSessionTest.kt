@@ -232,6 +232,42 @@ class MusicThermalAndSessionTest {
     }
 
     @Test
+    fun stopWithForegroundContractPromotesBeforeStopOnlyWhenNeeded() {
+        // Unpromoted service must call startForeground() strictly BEFORE stopForeground()/stopSelf().
+        val order = mutableListOf<String>()
+        val promoted = MusicServiceSnapshotPolicy.stopWithForegroundContract(
+            alreadyPromoted = false,
+            promoteMinimal = { order.add("promote") },
+            stopAndSelf = { order.add("stop") },
+        )
+        assertTrue(promoted)
+        assertEquals(listOf("promote", "stop"), order)
+
+        // Already-promoted service must skip minimal promotion and go straight to stop.
+        val alreadyOrder = mutableListOf<String>()
+        val alreadyResult = MusicServiceSnapshotPolicy.stopWithForegroundContract(
+            alreadyPromoted = true,
+            promoteMinimal = { alreadyOrder.add("promote") },
+            stopAndSelf = { alreadyOrder.add("stop") },
+        )
+        assertTrue(alreadyResult)
+        assertEquals(listOf("stop"), alreadyOrder)
+
+        // Promotion exception must still stop cleanly without rethrowing.
+        val failOrder = mutableListOf<String>()
+        val failResult = MusicServiceSnapshotPolicy.stopWithForegroundContract(
+            alreadyPromoted = false,
+            promoteMinimal = {
+                failOrder.add("promote_throw")
+                throw SecurityException("FGS blocked")
+            },
+            stopAndSelf = { failOrder.add("stop") },
+        )
+        assertFalse(failResult)
+        assertEquals(listOf("promote_throw", "stop"), failOrder)
+    }
+
+    @Test
     fun criticalThermalEscalationEmitsCancellationReceiptForPrebuffer() {
         // P1-6: Simulate cooldown aborted by critical thermal status.
         val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_SEVERE)

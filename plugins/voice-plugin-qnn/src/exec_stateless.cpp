@@ -251,7 +251,10 @@ int32_t run_stateless(
     const voice_qnn::StatelessPlan* active_plan = &st.plan;
     Ort::Session* active_session = h->session.get();
     uint32_t* active_last_perf_ptr = &h->session_last_perf_hint;
-    bool active_uses_shared = st.uses_shared;
+    bool* active_uses_shared_ptr = &st.uses_shared;
+    OrtMemoryInfo** active_shared_mi_ptr = &st.shared_mem_info;
+    OrtAllocator** active_shared_alloc_ptr = &st.shared_alloc;
+    const char* active_role = "primary";
     auto* active_in_bufs = &st.in_bufs;
     auto* active_out_bufs = &st.out_bufs;
     auto* active_in_names = &st.in_names;
@@ -263,7 +266,10 @@ int32_t run_stateless(
         active_plan = &alt.plan;
         active_session = alt.session;
         active_last_perf_ptr = alt.last_perf_hint;
-        active_uses_shared = alt.uses_shared;
+        active_uses_shared_ptr = &alt.uses_shared;
+        active_shared_mi_ptr = &alt.shared_mem_info;
+        active_shared_alloc_ptr = &alt.shared_alloc;
+        active_role = (alt.session == h->lm_pf16_session.get()) ? "pf16" : "v8";
         active_in_bufs = &alt.in_bufs;
         active_out_bufs = &alt.out_bufs;
         active_in_names = &alt.in_names;
@@ -272,11 +278,12 @@ int32_t run_stateless(
         active_out_tensors = &alt.out_tensors;
     }
 
+    bool active_uses_shared = *active_uses_shared_ptr;
     const size_t n_slots_in = active_plan->inputs.size();
     const size_t n_slots_out = active_plan->outputs.size();
-    // When pre-bound `QnnHtpShared` tensors are active, stage into the shared FastRPC
-    // buffers so QNN EP avoids per-step CPU->RPCMem copies and Ort::Value churn.
-    bool exact_zero_copy = !active_uses_shared;
+    // Compute CPU zero-copy eligibility independently of `active_uses_shared` so a
+    // runtime QnnHtpShared `memRegister` (8003) fallback can switch straight to zero-copy.
+    bool can_zero_copy = true;
     for (size_t s = 0; s < n_slots_in; ++s) {
         const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
         const size_t copy_n = st.scratch_in_copy[s];
@@ -286,35 +293,77 @@ int32_t run_stateless(
                 "voice_accel_run_v3(" + h->subgraph_id + "): non-finite input tensor element");
         }
         if (copy_n != active_plan->inputs[s].numel) {
-            exact_zero_copy = false;
+            can_zero_copy = false;
         }
     }
     for (size_t s = 0; s < n_slots_out; ++s) {
         if (st.scratch_out_copy[s] != active_plan->outputs[s].numel) {
-            exact_zero_copy = false;
+            can_zero_copy = false;
         }
     }
     // Disallow aliasing between caller input and output slices in zero-copy mode.
-    if (exact_zero_copy) {
-        for (size_t si = 0; si < n_slots_in && exact_zero_copy; ++si) {
+    if (can_zero_copy) {
+        for (size_t si = 0; si < n_slots_in && can_zero_copy; ++si) {
             const float* in_lo = inputs[st.scratch_in_map[si]].data;
             const float* in_hi = in_lo + st.scratch_in_copy[si];
             for (size_t so = 0; so < n_slots_out; ++so) {
                 const float* out_lo = outputs[st.scratch_out_map[so]].data;
                 const float* out_hi = out_lo + st.scratch_out_copy[so];
                 if (in_lo < out_hi && out_lo < in_hi) {
-                    exact_zero_copy = false;
+                    can_zero_copy = false;
                     break;
                 }
             }
         }
     }
+    // When pre-bound `QnnHtpShared` tensors are active, stage into the shared FastRPC
+    // buffers so QNN EP avoids per-step CPU->RPCMem copies and Ort::Value churn.
+    const bool exact_zero_copy = !active_uses_shared && can_zero_copy;
 
     try {
         uint32_t& active_last_perf = *active_last_perf_ptr;
         const Ort::RunOptions& run_opts = select_run_opts(h, active_last_perf, params->perf_hint);
 
-        if (exact_zero_copy) {
+        auto record_session_call = [&]() noexcept {
+            if (active_session == h->session.get()) ++h->primary_calls;
+            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+            else ++h->aux_calls;
+        };
+
+        auto ensure_cpu_staged_buffers = [&]() {
+            if (active_in_bufs->size() == n_slots_in &&
+                active_out_bufs->size() == n_slots_out &&
+                active_in_tensors->size() == n_slots_in &&
+                active_out_tensors->size() == n_slots_out) {
+                return;
+            }
+            struct ClearOnThrowGuard {
+                std::vector<Ort::Value>* in_t;
+                std::vector<Ort::Value>* out_t;
+                std::vector<voice_qnn::FloatBuf>* in_b;
+                std::vector<voice_qnn::FloatBuf>* out_b;
+                bool active = true;
+                ~ClearOnThrowGuard() noexcept {
+                    if (!active) return;
+                    in_t->clear();
+                    out_t->clear();
+                    in_b->clear();
+                    out_b->clear();
+                }
+            } clear_guard{active_in_tensors, active_out_tensors, active_in_bufs, active_out_bufs};
+            (void)setup_stateless_buffers(
+                h->mem_info,
+                /*shared_mem_info=*/nullptr,
+                /*shared_alloc=*/nullptr,
+                h->subgraph_id,
+                active_role,
+                *active_plan,
+                *active_in_bufs, *active_in_names, *active_in_tensors,
+                *active_out_bufs, *active_out_names, *active_out_tensors);
+            clear_guard.active = false;
+        };
+
+        auto run_zero_copy = [&]() -> int32_t {
             struct ZeroCopyClearGuard {
                 std::vector<Ort::Value>& in;
                 std::vector<Ort::Value>& out;
@@ -346,9 +395,7 @@ int32_t run_stateless(
                     slot.shape.data(),
                     slot.shape.size()));
             }
-            if (active_session == h->session.get()) ++h->primary_calls;
-            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
-            else ++h->aux_calls;
+            record_session_call();
             const auto run_t0 = SteadyClock::now();
             active_session->Run(
                 run_opts,
@@ -370,7 +417,11 @@ int32_t run_stateless(
                             "): non-finite stateless output tensor element");
                 }
             }
-        } else {
+            clear_handle_error(h);
+            return VOICE_ACCEL_OK;
+        };
+
+        auto run_staged = [&]() -> int32_t {
             for (size_t s = 0; s < n_slots_in; ++s) {
                 const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
                 const size_t copy_n = st.scratch_in_copy[s];
@@ -382,9 +433,7 @@ int32_t run_stateless(
                     std::fill(dst.begin() + static_cast<std::ptrdiff_t>(copy_n), dst.end(), 0.0f);
                 }
             }
-            if (active_session == h->session.get()) ++h->primary_calls;
-            else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
-            else ++h->aux_calls;
+            record_session_call();
             const auto run_t0 = SteadyClock::now();
             active_session->Run(
                 run_opts,
@@ -414,9 +463,43 @@ int32_t run_stateless(
                                 copy_n * sizeof(float));
                 }
             }
+            clear_handle_error(h);
+            return VOICE_ACCEL_OK;
+        };
+
+        auto downgrade_active_to_cpu = [&]() noexcept {
+            // Strict teardown order: Ort::Value -> FloatBuf -> shared_alloc/shared_mem_info.
+            *active_uses_shared_ptr = false;
+            active_uses_shared = false;
+            active_in_tensors->clear();
+            active_out_tensors->clear();
+            active_in_bufs->clear();
+            active_out_bufs->clear();
+            release_htp_shared(*active_shared_mi_ptr, *active_shared_alloc_ptr);
+        };
+
+        if (exact_zero_copy) {
+            return run_zero_copy();
         }
-        clear_handle_error(h);
-        return VOICE_ACCEL_OK;
+        if (!active_uses_shared) {
+            ensure_cpu_staged_buffers();
+            return run_staged();
+        }
+        try {
+            return run_staged();
+        } catch (const std::exception& e) {
+            if (!voice_qnn::is_qnn_mem_register_error(e.what())) {
+                throw;
+            }
+            VOICE_QNN_LOGW("%s: QnnHtpShared memRegister failed; falling back to CPU zero-copy",
+                           h->subgraph_id.c_str());
+            downgrade_active_to_cpu();
+            if (can_zero_copy) {
+                return run_zero_copy();
+            }
+            ensure_cpu_staged_buffers();
+            return run_staged();
+        }
     } catch (const std::exception& e) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
     } catch (...) {
