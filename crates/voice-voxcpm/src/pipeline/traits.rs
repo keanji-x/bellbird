@@ -21,7 +21,7 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
 };
 
-use crate::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
+use crate::accel::{resolve_voxcpm_accel_bundle_with_publish, VoxCpmHtpBundle};
 use crate::engine::VoxCpm15Engine;
 
 use super::anchor::VoiceAnchorMode;
@@ -415,7 +415,7 @@ impl LoadedModel for VoxCpm15Pipeline {
             }
         }
         let fresh_bundle = if self.load_stats.dims.is_v2 {
-            resolve_voxcpm_accel_bundle(
+            resolve_voxcpm_accel_bundle_with_publish(
                 &self.profile,
                 &self.cache_dir,
                 self.container.model_fingerprint,
@@ -423,6 +423,7 @@ impl LoadedModel for VoxCpm15Pipeline {
                 self.load_stats.dims.dit_mean_mode,
                 &self.accel_cfg,
                 self.staged_backends.as_deref(),
+                false,
             )
         } else {
             VoxCpmHtpBundle::cpu_only()

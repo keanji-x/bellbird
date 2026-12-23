@@ -100,6 +100,12 @@ impl StreamJob {
         }) {
             Ok(pair) => pair,
             Err(e) => {
+                self.trace.update(|s| {
+                    s.catalog = observation::Catalog::latest();
+                    s.speed = (self.speech_rate * 100.0).round() as u32;
+                    s.scaler = (self.speech_rate - 1.0).abs() >= 1e-3;
+                    s.record_fault(observation::Fault::from_tts_error(None, &e));
+                });
                 let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
                 return;
             }
@@ -147,6 +153,9 @@ impl StreamJob {
         ) {
             Ok(pair) => pair,
             Err(e) => {
+                self.trace.update(|s| {
+                    s.record_fault(observation::Fault::from_tts_error(None, &e));
+                });
                 let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
                 return;
             }
@@ -211,6 +220,9 @@ impl StreamJob {
                 let _ = send_item_cancellable(&self.tx, StreamItem::Done, &self.cancel);
             }
             Err(e) => {
+                self.trace.update(|s| {
+                    s.record_fault(observation::Fault::from_tts_error(None, &e));
+                });
                 let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
             }
         }
@@ -354,6 +366,14 @@ impl StreamJob {
                 s.anchor_health = cold.update(|a| a.anchor_health);
                 s.anchor_ms = anchor_start.elapsed().as_secs_f64() * 1000.;
                 s.anchor_failed = result.is_err();
+                if let Err(ref err) = result {
+                    let cold_fault = cold.update(|a| a.fault);
+                    s.record_fault(if cold_fault.kind != observation::FaultKind::None {
+                        cold_fault
+                    } else {
+                        observation::Fault::from_tts_error(None, err)
+                    });
+                }
                 s.setup_ms = Some(setup_ms);
                 s.kind = if is_styled_voice_design {
                     AnchorOrigin::Designed

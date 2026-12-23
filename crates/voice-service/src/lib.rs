@@ -469,6 +469,9 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
             }
         }
     };
+    if taken.is_some() {
+        voice_runtime::observation::Catalog::reset_latest();
+    }
     drop(taken);
     Ok(())
 }

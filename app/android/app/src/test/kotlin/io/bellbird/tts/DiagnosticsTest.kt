@@ -10,6 +10,7 @@ import io.bellbird.tts.diagnostics.EngineFacts
 import io.bellbird.tts.diagnostics.EnvironmentFacts
 import io.bellbird.tts.diagnostics.Exit
 import io.bellbird.tts.diagnostics.ExitHint
+import io.bellbird.tts.diagnostics.FaultKind
 import io.bellbird.tts.diagnostics.InitState
 import io.bellbird.tts.diagnostics.InitStep
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
@@ -645,5 +646,36 @@ class DiagnosticsTest {
         assertFalse(EngineBridge.supportsBatch4Safe())
         assertNull(EngineBridge.observationSafe(0L))
         assertEquals("[]", EngineBridge.listBuiltinStylePresetsJson())
+    }
+
+    @Test fun structuredFaultFieldsDecodeSafelyAndRenderWithoutFreeText() {
+        val rows = 5
+        val width = 10
+        val header = 34
+        val a = DoubleArray(header + rows * width)
+        doubleArrayOf(
+            2.0, header.toDouble(), width.toDouble(), rows.toDouble(),
+            4.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            2.0, 0.0, Double.NaN, -1.0, -1.0, 0.0, 100.0, 0.0, 0.0, -1.0, 0.0,
+            -1.0, -1.0, 6.02, 1.0,
+            8.0, 1.0, 4.0, 1007.0,
+        ).copyInto(a)
+        repeat(rows) { i ->
+            doubleArrayOf(
+                (i + 1).toDouble(), 1.0, 2.0, 53.0,
+                0.0, 0.0, Double.NaN, 0.0, 0.0, 0.0,
+            ).copyInto(a, header + width * i)
+        }
+        val obs = decodeObservation(a)!!
+        assertEquals(FaultKind.NPU_SSR, obs.faultKind)
+        assertEquals(1, obs.faultOpId)
+        assertEquals(4, obs.faultRcAbs)
+        assertEquals(1007, obs.faultCode)
+        val stream = StreamFacts(Route.PREVIEW, true, Outcome.READ_FAILED, null, null, null, obs)
+        val rendered = buildString { appendObservation(stream) }
+        assertTrue(rendered.contains("fault=NPU_SSR fault_op=base_lm.p0 fault_rc=-4 fault_code=1007"))
+        // Out-of-range vendor code or rc rejected cleanly by wire decoder.
+        assertNull(decodeObservation(a.copyOf().also { it[32] = 1000.0 }))
+        assertNull(decodeObservation(a.copyOf().also { it[33] = 1_000_000.0 }))
     }
 }
