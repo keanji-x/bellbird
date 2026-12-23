@@ -137,13 +137,15 @@ impl AceMusicPipeline {
     /// mutexes strictly unlocked during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
         let _gate = self.npu_gate.try_acquire_for_park()?;
-        let (lm, flow) = {
+        let (lm, flow, lm_cache) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.lm.take().map(|(_, f)| f),
                 guard.flow.take().map(|(_, f)| f),
+                guard.lm_prefix_cache.take(),
             )
         };
+        drop(lm_cache);
         ResidentNpuGroups::park_and_drop_detached(lm);
         ResidentNpuGroups::park_and_drop_detached(flow);
         Ok(())

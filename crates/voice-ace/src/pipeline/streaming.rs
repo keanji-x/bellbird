@@ -212,6 +212,48 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
 }
 
 impl AceMusicPipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn start_dspark_session_cached<'a>(
+        &'a self,
+        lm_flash: &'a Arc<crate::Flash>,
+        cfg: &'a crate::config::AceConfig,
+        markov: &crate::dspark::MarkovHead,
+        lm_prefix_ids: &[u32],
+        target_frames: usize,
+        seed: u64,
+        sample_params: crate::music::SampleParams,
+        cancel: &CancelToken,
+    ) -> Result<(dspark_flash::FlashDsparkBackend<'a>, crate::dspark::DsparkSession), TtsError> {
+        let prefill_key = dspark_flash::PrefixPrefillKey::from_run(cfg, &self.assets, lm_prefix_ids);
+        let mut cache_slot = self.take_lm_prefix_cache(lm_flash, &prefill_key);
+        let start_res = dspark_flash::start_dspark_flash_session_with_cache(
+            lm_flash,
+            &self.assets,
+            cfg,
+            markov,
+            lm_prefix_ids,
+            target_frames,
+            seed,
+            sample_params,
+            &mut cache_slot,
+            cancel,
+        );
+        match start_res {
+            Ok((backend, session, _cache_hit)) => {
+                self.restore_lm_prefix_cache(lm_flash, cache_slot);
+                Ok((backend, session))
+            }
+            Err(err) => {
+                if matches!(err, TtsError::Cancelled) && lm_flash.is_healthy() {
+                    self.restore_lm_prefix_cache(lm_flash, cache_slot);
+                } else {
+                    drop(cache_slot);
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) fn generate_streaming_inner(
         &self, req: &MusicRequest, cancel: &CancelToken,
         resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
@@ -290,8 +332,8 @@ impl AceMusicPipeline {
                         return Err(err);
                     }
 
-                    let start_res = dspark_flash::start_dspark_flash_session(
-                        &lm_flash, &self.assets, &cfg, markov, &prepared.lm_prefix_ids,
+                    let start_res = self.start_dspark_session_cached(
+                        &lm_flash, &cfg, markov, &prepared.lm_prefix_ids,
                         prepared.target_frames, req.seed, req.sample_params, cancel,
                     );
                     let (mut lm_backend, mut lm_session) = match start_res {
@@ -593,11 +635,17 @@ impl AceMusicPipeline {
         let t_lm = wall_ms();
         let music_tokens = if use_dspark {
             let markov = markov_opt.expect("markov checked when dspark is enabled");
-            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
+            self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-                dspark_flash::generate_dspark_flash(m, &self.assets, &cfg, markov, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+                let (mut backend, mut session) = self.start_dspark_session_cached(
+                    m, &cfg, markov, &prepared.lm_prefix_ids,
+                    prepared.target_frames, req.seed, req.sample_params, cancel,
+                )?;
+                let _ = session.step_until(&mut backend, markov, prepared.target_frames, req.sample_params, Some(&mut lm_prog), None, cancel)?;
+                Ok(session.into_result())
             })?.tokens
         } else {
+            self.clear_lm_prefix_cache();
             self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
                 music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
