@@ -5904,6 +5904,40 @@ void main() {
       await pumpEventQueue();
       expect(ctrlStillHot.waitingThermalRecovery, isFalse);
       expect(fakeStillHot.musicPrebufferCalls.length, 1);
+
+      // Cooled-down prebuffer finishes -> automatic handoff succeeds into playing.
+      final h2 = fakeStillHot.musicPrebufferCalls.single.segmentId;
+      fakeStillHot.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: h1,
+          bufferedNext: true,
+          prebufferSegmentId: h2,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeStillHot.musicCrossfadeCount, 1);
+      expect(fakeStillHot.musicCrossfadeAutomaticCalls, [true]);
+
+      fakeStillHot.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: h2,
+          positionMs: 100,
+          durationMs: 28160,
+          thermalLevel: 'normal',
+          eventSeq: 5,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrlStillHot.state, MusicPlaybackState.playing);
+      expect(ctrlStillHot.segmentId, h2);
+      expect(ctrlStillHot.bufferingPaused, isFalse);
+      expect(ctrlStillHot.waitingForLatePrebuffer, isFalse);
+      expect(ctrlStillHot.waitingThermalRecovery, isFalse);
       ctrlStillHot.dispose();
     });
 

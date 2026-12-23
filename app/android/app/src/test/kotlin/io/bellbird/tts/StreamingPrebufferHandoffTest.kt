@@ -26,6 +26,7 @@ import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.cleanupDrainedStreamRunnables
 import io.bellbird.tts.music.cleanupMusicStreamSlots
 import io.bellbird.tts.music.detachFailedUnpromotedPrebufferLocked
+import io.bellbird.tts.music.handleResumeNoneLocked
 import io.bellbird.tts.music.isAutomaticHandoffAlreadyActive
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByPause
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByStop
@@ -1702,5 +1703,119 @@ class StreamingPrebufferHandoffTest {
         )
         assertEquals("paused", snapAfterSeg3Cancel.state)
         assertEquals("Bellbird · Paused", snapAfterSeg3Cancel.subtitle)
+    }
+
+    @Test
+    fun r4_p1_resumeDuringCriticalIdleWaitClearsPauseSignalSoCooldownHandoffPlays() {
+        // Critical thermal wait: idle, no active/buffered stream, paused by user.
+        val pauseSignal = PauseCrossfadeSignal()
+        var bufferingPaused = false
+        val explicitlyStopped = false
+        var state = "idle"
+        var trackPlayed = false
+
+        // Pause during idle critical wait sets pauseSignal.paused = true.
+        pauseSignal.pause()
+        assertTrue(pauseSignal.paused)
+        assertTrue(
+            isAutomaticHandoffBlockedByPause(
+                automatic = true,
+                bufferingPaused = bufferingPaused,
+                pauseSignalPaused = pauseSignal.paused,
+                state = state,
+            ),
+        )
+
+        // Resume while still critical (idle, no prebuffer, no bufferedNext) resolves to NONE.
+        val action = resolveMusicResumeAction(
+            bufferingPaused = bufferingPaused,
+            hasBufferedNext = false,
+            prebufferInFlight = false,
+            state = state,
+            launchingBufferedNext = false,
+            pauseSignalPaused = pauseSignal.paused,
+        )
+        assertEquals(MusicResumeAction.NONE, action)
+
+        // handleResumeNoneLocked clears pauseSignal and bufferingPaused without touching stop state.
+        val outcome = handleResumeNoneLocked(
+            bufferingPaused = bufferingPaused,
+            state = state,
+            remoteAction = null,
+            pauseSignal = pauseSignal,
+            onClearBufferingPaused = { bufferingPaused = false },
+        )
+        assertFalse(outcome.shouldReturnNull)
+        assertFalse(outcome.remoteHandled)
+        assertFalse(pauseSignal.paused)
+        assertFalse(bufferingPaused)
+        assertFalse(explicitlyStopped)
+
+        // Cooldown -> prebufferNext ready -> automatic handoff MUST succeed into playing.
+        assertFalse(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = explicitlyStopped))
+        assertFalse(
+            isAutomaticHandoffBlockedByPause(
+                automatic = true,
+                bufferingPaused = bufferingPaused,
+                pauseSignalPaused = pauseSignal.paused,
+                state = state,
+            ),
+        )
+        applyCrossfadePauseSignal(pauseSignal, loopAbsent = true)
+        val startDecision = beginInitialTrackLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = true,
+            isDestroyed = false,
+            isPaused = pauseSignal.paused,
+            currentState = state,
+            onPublish = { state = it },
+            onPlay = { trackPlayed = true },
+        )
+        assertTrue(startDecision.isCurrent)
+        assertTrue(startDecision.shouldPlay)
+        assertEquals("playing", state)
+        assertTrue(trackPlayed)
+
+        // Subcase: bufferingPaused=true while idle and explicitlyStopped=true clears pause flags
+        // WITHOUT clearing explicitlyStopped, so automatic handoff stays blocked by stop.
+        val stoppedSignal = PauseCrossfadeSignal().apply { pause() }
+        var stoppedBufferingPaused = true
+        val stopped = true
+        val stoppedOutcome = handleResumeNoneLocked(
+            bufferingPaused = stoppedBufferingPaused,
+            state = "idle",
+            remoteAction = null,
+            pauseSignal = stoppedSignal,
+            onClearBufferingPaused = { stoppedBufferingPaused = false },
+        )
+        assertFalse(stoppedOutcome.shouldReturnNull)
+        assertFalse(stoppedOutcome.remoteHandled)
+        assertFalse(stoppedSignal.paused)
+        assertFalse(stoppedBufferingPaused)
+        assertTrue(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = stopped))
+
+        // Subcase: error state clears stale pauseSignal; remoteAction while playing returns null.
+        val errSignal = PauseCrossfadeSignal().apply { pause() }
+        val errOutcome = handleResumeNoneLocked(
+            bufferingPaused = false,
+            state = "error",
+            remoteAction = null,
+            pauseSignal = errSignal,
+            onClearBufferingPaused = {},
+        )
+        assertFalse(errOutcome.shouldReturnNull)
+        assertFalse(errOutcome.remoteHandled)
+        assertFalse(errSignal.paused)
+
+        val playingSignal = PauseCrossfadeSignal()
+        assertTrue(
+            handleResumeNoneLocked(
+                bufferingPaused = false,
+                state = "playing",
+                remoteAction = "play",
+                pauseSignal = playingSignal,
+                onClearBufferingPaused = {},
+            ).shouldReturnNull,
+        )
     }
 }

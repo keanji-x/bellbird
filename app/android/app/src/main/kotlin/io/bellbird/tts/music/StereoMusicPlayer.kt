@@ -733,6 +733,7 @@ internal class StereoMusicPlayer(
                     val plan = prepareCrossfadeOrPromotionLocked(automatic = false)
                     if (plan is CrossfadePlan.Rejected) {
                         if (!destroyed.get() && prebufferInFlight) {
+                            pauseSignal.resume()
                             changedToWait = true
                             remoteHandled = true
                         } else {
@@ -745,6 +746,7 @@ internal class StereoMusicPlayer(
                 }
                 MusicResumeAction.WAIT_FOR_PREBUFFER -> {
                     bufferingPaused = false
+                    pauseSignal.resume()
                     remoteHandled = true
                     changedToWait = true
                 }
@@ -764,14 +766,15 @@ internal class StereoMusicPlayer(
                     remoteHandled = true
                 }
                 MusicResumeAction.NONE -> {
-                    if (bufferingPaused) {
-                        bufferingPaused = false
-                        remoteHandled = false
-                    } else if (state == "idle" || state == "error") {
-                        remoteHandled = false
-                    } else if (remoteAction != null) {
-                        return null
-                    }
+                    val outcome = handleResumeNoneLocked(
+                        bufferingPaused = bufferingPaused,
+                        state = state,
+                        remoteAction = remoteAction,
+                        pauseSignal = pauseSignal,
+                        onClearBufferingPaused = { bufferingPaused = false },
+                    )
+                    if (outcome.shouldReturnNull) return null
+                    remoteHandled = outcome.remoteHandled
                 }
             }
         }

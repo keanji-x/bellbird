@@ -682,6 +682,42 @@ internal fun resolveMusicResumeAction(
     else -> MusicResumeAction.NONE
 }
 
+internal data class ResumeNoneOutcome(
+    val shouldReturnNull: Boolean,
+    val remoteHandled: Boolean,
+)
+
+/**
+ * Handles [MusicResumeAction.NONE] under `stateLock`: clears stale pause flags
+ * (`bufferingPaused` and [pauseSignal]) even when idle/error with no active or
+ * prebuffered stream (for example, resuming during critical thermal recovery wait),
+ * while leaving `explicitlyStopped` untouched.
+ */
+internal fun handleResumeNoneLocked(
+    bufferingPaused: Boolean,
+    state: String,
+    remoteAction: String?,
+    pauseSignal: PauseCrossfadeSignal,
+    onClearBufferingPaused: () -> Unit,
+): ResumeNoneOutcome = when {
+    bufferingPaused -> {
+        onClearBufferingPaused()
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
+    state == "idle" || state == "error" -> {
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
+    remoteAction != null -> {
+        ResumeNoneOutcome(shouldReturnNull = true, remoteHandled = false)
+    }
+    else -> {
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
+}
+
 /**
  * Updates [pauseSignal] for a crossfade/promotion handoff:
  * - When [loopAbsent] is true (launching a fresh `playLoop`), resets both `paused` and
