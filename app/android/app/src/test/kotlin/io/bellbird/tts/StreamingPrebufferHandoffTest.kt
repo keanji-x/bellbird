@@ -7,9 +7,11 @@ import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicResumeAction
+import io.bellbird.tts.music.MusicServiceSnapshotPolicy
 import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
+import io.bellbird.tts.music.PostCooldownAction
 import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.PrebufferTaskState
 import io.bellbird.tts.music.ReloadDrainGate
@@ -28,10 +30,13 @@ import io.bellbird.tts.music.isAutomaticHandoffAlreadyActive
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByPause
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByStop
 import io.bellbird.tts.music.promoteActivePrebufferAtomicLocked
+import io.bellbird.tts.music.resolveEffectiveBufferingPaused
 import io.bellbird.tts.music.resolveMusicResumeAction
+import io.bellbird.tts.music.resolvePostCooldownAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.runStreamingSegmentLoop
+import io.bellbird.tts.music.shouldEnterBufferingPaused
 import io.bellbird.tts.music.withLivenessTransition
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -1439,6 +1444,203 @@ class StreamingPrebufferHandoffTest {
                 state = "generating",
                 launchingBufferedNext = false,
                 pauseSignalPaused = false,
+            ),
+        )
+    }
+
+    @Test
+    fun r1_p1_1_awaitCooldownWakesImmediatelyAndBypassesWhenPromotedEvenIfCritical() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen = guard.nextPlayback()
+        val seg1 = newForegroundHandle("seg_1", playGen, prodGen.incrementAndGet())
+        val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val seg2 = newPrebufferHandle("seg_2", playGen, pbGen)
+        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
+
+        val workerEntered = CountDownLatch(1)
+        val workerDone = CountDownLatch(1)
+        val proceedResult = AtomicBoolean(false)
+        val startNs = System.nanoTime()
+
+        Thread({
+            workerEntered.countDown()
+            val ok = thermalGate.awaitCooldown(
+                isCancelled = { seg2.isStale({ false }, guard, prodGen::get, seq) },
+                shouldBypass = { seg2.promotedToForeground },
+            )
+            proceedResult.set(ok)
+            workerDone.countDown()
+        }, "r1-p1-1-cooldown-worker").start()
+
+        assertTrue(workerEntered.await(1, TimeUnit.SECONDS))
+        // Promote seg_2 while worker is sleeping in 3s moderate cooldown, and escalate thermal to critical.
+        val committed = promoteActivePrebufferAtomicLocked(
+            destroyed = false,
+            thermalAllowed = true,
+            prebuf = seg2,
+            activeForeground = seg1,
+            genGuard = guard,
+            producerGen = prodGen,
+            livenessTransitionSeq = seq,
+            advancePlaybackGen = true,
+            retireOldForeground = true,
+            requireReadyForHandoff = false,
+            awaitForegroundStart = true,
+        )
+        assertNotNull(committed)
+        thermalGate.updateStatus(MusicThermalPolicy.STATUS_CRITICAL)
+        thermalGate.wakeAll()
+
+        assertTrue("Worker must wake immediately upon promotion", workerDone.await(500, TimeUnit.MILLISECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+        assertTrue("Expected fast wakeup (< 1000ms), got ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertTrue("Promoted foreground handle must bypass cooldown even if thermal escalated", proceedResult.get())
+
+        // Cancelled always wins over shouldBypass.
+        assertFalse(thermalGate.awaitCooldown(isCancelled = { true }, shouldBypass = { true }))
+
+        // Verify post-cooldown decision matrix for promoted vs background handles.
+        assertEquals(
+            PostCooldownAction.PROCEED_AS_FOREGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = true,
+                isStale = false,
+                thermalRejectReason = "thermal_moderate",
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.ABORT_PROMOTED_FOREGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = true,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.SKIP_STALE,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = true,
+                isStale = true,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.SKIP_STALE,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = true,
+                isStale = true,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.REJECT_BACKGROUND_THERMAL,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.REJECT_BACKGROUND_THERMAL,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = "thermal_moderate",
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.PROCEED_AS_BACKGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+    }
+
+    @Test
+    fun r1_p1_2_promotedForegroundPauseAndSnapshotsStayPausedAndResumeClearsPauseOnly() {
+        // Pause during promoted awaitingForegroundStart enters bufferingPaused; regular generating does not.
+        assertTrue(shouldEnterBufferingPaused("generating", prebufferInFlight = false, hasBufferedNext = false, awaitingForegroundStart = true))
+        assertFalse(shouldEnterBufferingPaused("generating", prebufferInFlight = true, hasBufferedNext = true, awaitingForegroundStart = false))
+
+        // Subsequent snapshots keep reporting paused + bufferingPaused=true until resumed or StartGate opens.
+        assertTrue(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = false,
+                hasBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = true,
+                hasBufferedNext = true,
+                awaitingForegroundStart = false,
+            ),
+        )
+
+        val pausedSnap = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = true,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = true,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("paused", pausedSnap.state)
+        assertEquals("Bellbird · Paused", pausedSnap.subtitle)
+
+        val activeSnap = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = false,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = false,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("generating", activeSnap.state)
+
+        // Resuming a paused awaitingForegroundStart segment clears pause only even if seg_3 is ready/in-flight/absent.
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = true,
+                prebufferInFlight = true,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+                awaitingForegroundStart = true,
             ),
         )
     }

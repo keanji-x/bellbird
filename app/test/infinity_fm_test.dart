@@ -5096,5 +5096,405 @@ void main() {
         ctrl.dispose();
       }
     });
+
+    test('R1 P1-2: pause during eager buffering stays paused across snapshots and primary toggle resumes without stop', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.single.segmentId;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+      // seg_2 promoted into foreground StartGate wait.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: false,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Remote pause during StartGate wait reports paused + bufferingPaused=true.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: false,
+          bufferingPaused: true,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferingPaused, isTrue);
+
+      // Subsequent progress/npuReleased snapshots must keep state=paused & bufferingPaused=true.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 2,
+          stageTotal: 7,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: true,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.npuReleased, isTrue);
+      expect(fake.musicPrebufferCalls.length, 1);
+
+      // Primary button must resume, NOT stop both streams.
+      await ctrl.togglePlayPause();
+      expect(fake.musicStopCount, 0);
+      expect(fake.musicResumeCount, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+
+      ctrl.dispose();
+    });
+
+    test('R1 P2-1: segmentsPlayed counts eager-promoted segment once on playing without double counting', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.single.segmentId;
+      expect(ctrl.segmentsPlayed, 1);
+
+      // seg_1 starts playing -> still 1.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          positionMs: 500,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentsPlayed, 1);
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+
+      // seg_2 eagerly promotes into generating -> still 1.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 7,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentsPlayed, 1);
+      final seg3 = fake.musicPrebufferCalls[1].segmentId;
+
+      // seg_2 actually enters playing -> increments to 2!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg2,
+          positionMs: 100,
+          durationMs: 28160,
+          npuReleased: true,
+          prebufferSegmentId: seg3,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentsPlayed, 2);
+
+      // Further playing updates on seg_2 -> must NOT double count.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg2,
+          positionMs: 5000,
+          durationMs: 28160,
+          npuReleased: true,
+          prebufferSegmentId: seg3,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentsPlayed, 2);
+
+      // Direct crossfade to seg_3 (playing without prior generating) -> increments to 3!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg3,
+          positionMs: 100,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 5,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.segmentsPlayed, 3);
+
+      ctrl.dispose();
+    });
+
+    test('R1 P2-2: npuReleased during bufferingPaused triggers early prebuffer on remote play and UI resume', () async {
+      // Subcase A: remote play after npuReleased turned true while paused.
+      final fakeA = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrlA = MusicRadioController(
+        bridge: fakeA,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrlA.activate();
+      await ctrlA.togglePlayPause();
+      final a1 = fakeA.musicStartCalls.single.segmentId;
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: a1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final a2 = fakeA.musicPrebufferCalls.single.segmentId;
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: a2,
+          durationMs: 28160,
+          npuReleased: false,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: a2,
+          durationMs: 28160,
+          npuReleased: false,
+          bufferingPaused: true,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: a2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: true,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeA.musicPrebufferCalls.length, 1);
+      expect(ctrlA.npuReleased, isTrue);
+
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 7,
+          segmentId: a2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: false,
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 2,
+          eventSeq: 5,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeA.musicPrebufferCalls.length, 2);
+      expect(ctrlA.prebuffering, isTrue);
+      // Duplicate update must NOT launch another prebuffer.
+      fakeA.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 2,
+          stageTotal: 7,
+          segmentId: a2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: false,
+          eventSeq: 6,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeA.musicPrebufferCalls.length, 2);
+      ctrlA.dispose();
+
+      // Subcase B: UI resume from bufferingPaused after npuReleased turned true.
+      final fakeB = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrlB = MusicRadioController(
+        bridge: fakeB,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrlB.activate();
+      await ctrlB.togglePlayPause();
+      final b1 = fakeB.musicStartCalls.single.segmentId;
+      fakeB.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: b1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final b2 = fakeB.musicPrebufferCalls.single.segmentId;
+      fakeB.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: b2,
+          durationMs: 28160,
+          npuReleased: false,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      fakeB.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: b2,
+          durationMs: 28160,
+          npuReleased: false,
+          bufferingPaused: true,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      fakeB.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: b2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: true,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeB.musicPrebufferCalls.length, 1);
+
+      await ctrlB.togglePlayPause();
+      await pumpEventQueue();
+      expect(fakeB.musicStopCount, 0);
+      expect(fakeB.musicResumeCount, 1);
+      expect(fakeB.musicPrebufferCalls.length, 2);
+      ctrlB.dispose();
+
+      // Subcase C: moderate thermal still suppresses early prebuffer on remote play.
+      final fakeC = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrlC = MusicRadioController(
+        bridge: fakeC,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrlC.activate();
+      await ctrlC.togglePlayPause();
+      final c1 = fakeC.musicStartCalls.single.segmentId;
+      fakeC.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: c1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final c2 = fakeC.musicPrebufferCalls.single.segmentId;
+      fakeC.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: c2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: true,
+          thermalLevel: 'moderate',
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      fakeC.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 7,
+          segmentId: c2,
+          durationMs: 28160,
+          npuReleased: true,
+          bufferingPaused: false,
+          thermalLevel: 'moderate',
+          remoteAction: 'play',
+          remoteHandled: true,
+          remoteActionSeq: 2,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fakeC.musicPrebufferCalls.length, 1);
+      ctrlC.dispose();
+    });
   });
 }

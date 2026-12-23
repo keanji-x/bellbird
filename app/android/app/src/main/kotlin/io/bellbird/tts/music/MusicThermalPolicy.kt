@@ -87,14 +87,28 @@ internal class MusicPrebufferThermalGate(
      * Waits for [MusicThermalAdvice.prebufferCooldownMs] if > 0 without blocking cancellation.
      * Returns `true` when prebuffering is still permitted after the cooldown completes.
      */
-    fun awaitCooldown(isCancelled: () -> Boolean): Boolean {
+    fun awaitCooldown(isCancelled: () -> Boolean): Boolean =
+        awaitCooldown(isCancelled = isCancelled, shouldBypass = { false })
+
+    /**
+     * Waits for [MusicThermalAdvice.prebufferCooldownMs] if > 0 without blocking cancellation.
+     * Returns `true` when prebuffering is still permitted after the cooldown completes or when
+     * [shouldBypass] becomes `true` (e.g. promoted to foreground) while not cancelled.
+     */
+    fun awaitCooldown(
+        isCancelled: () -> Boolean,
+        shouldBypass: () -> Boolean,
+    ): Boolean {
+        if (isCancelled()) return false
+        if (shouldBypass()) return true
         val initial = advice
-        if (!initial.allowPrebuffer || isCancelled()) return false
+        if (!initial.allowPrebuffer) return false
         val waitMs = initial.prebufferCooldownMs
         if (waitMs <= 0L) return true
         val deadline = clockMs() + waitMs
         synchronized(monitor) {
             while (!isCancelled()) {
+                if (shouldBypass()) return true
                 val cur = advice
                 if (!cur.allowPrebuffer) return false
                 val remaining = deadline - clockMs()

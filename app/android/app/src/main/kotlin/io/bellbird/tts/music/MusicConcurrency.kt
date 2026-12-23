@@ -530,12 +530,57 @@ internal class PauseCrossfadeSignal {
     }
 }
 
-/** Returns `true` when pausing should enter `bufferingPaused` without setting `pauseSignal.paused`. */
+/** Returns `true` when pausing should enter `bufferingPaused` (idle late-prebuffer or promoted StartGate wait). */
 internal fun shouldEnterBufferingPaused(
     state: String,
     prebufferInFlight: Boolean,
     hasBufferedNext: Boolean,
-): Boolean = state == "idle" && (prebufferInFlight || hasBufferedNext)
+    awaitingForegroundStart: Boolean = false,
+): Boolean =
+    (state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+        (state == "generating" && awaitingForegroundStart)
+
+/** Returns `true` while snapshots must consistently report `state="paused"` with `bufferingPaused=true`. */
+internal fun resolveEffectiveBufferingPaused(
+    state: String,
+    bufferingPaused: Boolean,
+    prebufferInFlight: Boolean,
+    hasBufferedNext: Boolean,
+    awaitingForegroundStart: Boolean = false,
+): Boolean =
+    bufferingPaused &&
+        ((state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+            (state == "generating" && awaitingForegroundStart))
+
+/**
+ * Resolves how a prebuffer worker must behave after thermal cooldown completes
+ * or exits early, ensuring promoted foreground handles never drop into
+ * background thermal rejection or silently stall in `generating`.
+ */
+internal enum class PostCooldownAction {
+    PROCEED_AS_FOREGROUND,
+    PROCEED_AS_BACKGROUND,
+    SKIP_STALE,
+    ABORT_PROMOTED_FOREGROUND,
+    REJECT_BACKGROUND_THERMAL,
+}
+
+internal fun resolvePostCooldownAction(
+    proceedCooldown: Boolean,
+    promotedToForeground: Boolean,
+    isStale: Boolean,
+    thermalRejectReason: String?,
+): PostCooldownAction = when {
+    !proceedCooldown -> when {
+        promotedToForeground && !isStale -> PostCooldownAction.ABORT_PROMOTED_FOREGROUND
+        promotedToForeground -> PostCooldownAction.SKIP_STALE
+        else -> PostCooldownAction.REJECT_BACKGROUND_THERMAL
+    }
+    isStale -> PostCooldownAction.SKIP_STALE
+    promotedToForeground -> PostCooldownAction.PROCEED_AS_FOREGROUND
+    thermalRejectReason != null -> PostCooldownAction.REJECT_BACKGROUND_THERMAL
+    else -> PostCooldownAction.PROCEED_AS_BACKGROUND
+}
 
 internal enum class MusicResumeAction {
     NONE,
@@ -612,7 +657,10 @@ internal fun resolveMusicResumeAction(
     state: String,
     launchingBufferedNext: Boolean,
     pauseSignalPaused: Boolean,
+    awaitingForegroundStart: Boolean = false,
 ): MusicResumeAction = when {
+    bufferingPaused && awaitingForegroundStart && state == "generating" ->
+        MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     bufferingPaused && hasBufferedNext -> MusicResumeAction.LAUNCH_BUFFERED
     bufferingPaused && prebufferInFlight -> MusicResumeAction.WAIT_FOR_PREBUFFER
     bufferingPaused -> MusicResumeAction.NONE

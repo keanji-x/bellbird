@@ -86,6 +86,7 @@ class MusicRadioController extends ChangeNotifier {
   int _nextSeed;
   int _segmentCounter = 0;
   int _segmentsPlayed = 0;
+  String _lastCountedSegmentId = '';
   int _lastObservedPosMs = 0;
   int _listenedMs = 0;
   String? _playingFavoriteId;
@@ -313,6 +314,13 @@ class MusicRadioController extends ChangeNotifier {
             if (_disposed || gen != _opGen) break;
             _processMusicEvent(queuedEvent, fromReplay: true);
           }
+          if (!_disposed && gen == _opGen) {
+            final triggered = _maybeTriggerEarlyPrebuffer(
+              _segmentId,
+              npuReleased: _npuReleased,
+            );
+            if (triggered) _notify();
+          }
           return;
         }
         if (_playingFavoriteId == null) _continuousRadioActive = true;
@@ -320,6 +328,9 @@ class MusicRadioController extends ChangeNotifier {
         _notify();
         await bridge.musicResume();
         if (_disposed || gen != _opGen) return;
+        if (_maybeTriggerEarlyPrebuffer(_segmentId, npuReleased: _npuReleased)) {
+          _notify();
+        }
       case MusicPlaybackState.generating:
         final gen = ++_opGen;
         _continuousRadioActive = false;
@@ -611,7 +622,10 @@ class MusicRadioController extends ChangeNotifier {
     );
     if (_disposed || gen != _opGen) return;
     if (res.ok) {
-      _segmentsPlayed++;
+      if (_lastCountedSegmentId != segId) {
+        _segmentsPlayed++;
+        _lastCountedSegmentId = segId;
+      }
       _notify();
       return;
     }
@@ -679,9 +693,19 @@ class MusicRadioController extends ChangeNotifier {
 
     final prevThermal = _thermalLevel;
 
-    // R2 P1-2: While paused during late prebuffer wait, absorb bufferedNext without auto-starting.
+    // R2 P1-2: While paused during late prebuffer wait (or promoted StartGate
+    // wait), absorb bufferedNext and npuReleased without auto-starting.
     if (_bufferingPaused) {
       _thermalLevel = event.thermalLevel;
+      if (event.segmentId.isEmpty || event.segmentId == _segmentId) {
+        _npuReleased = event.npuReleased;
+        if (event.state == MusicPlaybackState.generating &&
+            event.stage != MusicGenStage.none) {
+          _stage = event.stage;
+          _stageCurrent = event.stageCurrent;
+          _stageTotal = event.stageTotal;
+        }
+      }
       if (event.bufferedNext) {
         _prebuffer.absorbBufferedNext(event.bufferedMs);
       } else if (_matchesPendingPrebufferHeartbeat(event)) {
@@ -820,6 +844,8 @@ class MusicRadioController extends ChangeNotifier {
             ),
           );
         }
+      } else {
+        _maybeTriggerEarlyPrebuffer(_segmentId, npuReleased: _npuReleased);
       }
       _notify();
       return true;
@@ -938,16 +964,12 @@ class MusicRadioController extends ChangeNotifier {
         !_bufferingPaused &&
         event.segmentId.isNotEmpty &&
         event.segmentId == _segmentId) {
-      if (shouldTriggerEarlyPrebuffer(
-            npuReleased: event.npuReleased,
-            thermalLevel: _thermalLevel,
-            state: _state,
-          ) &&
-          !_prebuffer.bufferedNext &&
-          !_prebuffer.prebuffering &&
-          !_prebuffer.hasPrebufferedFor(event.segmentId)) {
-        _triggerPrebuffer(event.segmentId);
-      } else if (!segmentChanged &&
+      final triggeredEarly = _maybeTriggerEarlyPrebuffer(
+        event.segmentId,
+        npuReleased: event.npuReleased,
+      );
+      if (!triggeredEarly &&
+          !segmentChanged &&
           _state == MusicPlaybackState.playing &&
           _prebuffer.shouldAutoPrebuffer(
             segmentId: event.segmentId,
@@ -959,6 +981,32 @@ class MusicRadioController extends ChangeNotifier {
       }
     }
     _notify();
+  }
+
+  bool _maybeTriggerEarlyPrebuffer(
+    String segmentId, {
+    required bool npuReleased,
+  }) {
+    if (!allowAutoPrebuffer ||
+        _playingFavoriteId != null ||
+        !_continuousRadioActive ||
+        _bufferingPaused ||
+        segmentId.isEmpty ||
+        segmentId != _segmentId) {
+      return false;
+    }
+    if (shouldTriggerEarlyPrebuffer(
+          npuReleased: npuReleased,
+          thermalLevel: _thermalLevel,
+          state: _state,
+        ) &&
+        !_prebuffer.bufferedNext &&
+        !_prebuffer.prebuffering &&
+        !_prebuffer.hasPrebufferedFor(segmentId)) {
+      _triggerPrebuffer(segmentId);
+      return true;
+    }
+    return false;
   }
 
   /// Returns `true` when [event] transitioned to a different segment ID.
@@ -974,12 +1022,15 @@ class MusicRadioController extends ChangeNotifier {
         (awaitingId == null || event.segmentId == awaitingId);
 
     if (segmentChanged) {
-      if (_playingFavoriteId == null &&
-          event.state == MusicPlaybackState.playing) {
-        _segmentsPlayed++;
-      }
       _prebuffer.onSegmentChanged(event.segmentId);
       _lastObservedPosMs = 0;
+    }
+    if (_playingFavoriteId == null &&
+        event.state == MusicPlaybackState.playing &&
+        event.segmentId.isNotEmpty &&
+        event.segmentId != _lastCountedSegmentId) {
+      _segmentsPlayed++;
+      _lastCountedSegmentId = event.segmentId;
     }
     if (confirmedStart) _prebuffer.cancelWait();
 
