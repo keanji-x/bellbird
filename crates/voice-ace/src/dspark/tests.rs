@@ -878,3 +878,94 @@ fn dspark_overlapped_matches_serial_oracle_bit_identically_for_all_m() {
     ).unwrap_err();
     assert_eq!(err, TtsError::Cancelled);
 }
+
+#[test]
+fn dspark_session_poisons_on_append_failure_cancellation_and_rejects_retry() {
+    struct FlakyAppendBackend {
+        inner: FakeDspark,
+        fail_with: Option<TtsError>,
+        draft_calls: usize,
+        verify_calls: usize,
+        append_calls: usize,
+    }
+    impl DsparkBackend for FlakyAppendBackend {
+        fn block_size(&self) -> usize { self.inner.block_size() }
+        fn vocab_size(&self) -> usize { self.inner.vocab_size() }
+        fn capacity(&self) -> usize { self.inner.capacity() }
+        fn gdn_layers_per_shard(&self) -> usize { self.inner.gdn_layers_per_shard() }
+        fn num_visits(&self) -> usize { self.inner.num_visits() }
+        fn draft_logits(&mut self, pos: usize, a: usize, c: &CancelToken) -> Result<Vec<f32>, TtsError> {
+            self.draft_calls += 1;
+            self.inner.draft_logits(pos, a, c)
+        }
+        fn verify_block(&mut self, pos: usize, toks: &[usize], ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifyOutput, TtsError> {
+            self.verify_calls += 1;
+            self.inner.verify_block(pos, toks, ov, c)
+        }
+        fn verify_single(&mut self, pos: usize, t: usize, ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+            self.inner.verify_single(pos, t, ov, c)
+        }
+        fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, c: &CancelToken) -> Result<(), TtsError> {
+            self.append_calls += 1;
+            if let Some(err) = self.fail_with.take() {
+                return Err(err);
+            }
+            self.inner.append_kv(pos, taps, m, c)
+        }
+    }
+
+    let mh = MarkovHead::from_bytes(&mk_markov(&[0.0; 16], &[0.0; 16], 8, 2)).unwrap();
+    let greedy = SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() };
+    let target = vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1];
+    let mut rollback_draft = target.clone();
+    rollback_draft[2] = 7; // force rollback (m < 8)
+
+    // Case 1: append_kv cancellation during overlapped rollback poisons session.
+    // Case 2: append_kv error during overlapped full-block copy poisons session.
+    for (draft, fail_err) in [
+        (rollback_draft, TtsError::Cancelled),
+        (target.clone(), invalid("append failed")),
+    ] {
+        let mut be = FlakyAppendBackend {
+            inner: FakeDspark::new(8, 8, 32, 6, 4, target.clone(), draft),
+            fail_with: Some(fail_err.clone()),
+            draft_calls: 0,
+            verify_calls: 0,
+            append_calls: 0,
+        };
+        let mut sess = DsparkSession::new(
+            &be, &mh, 4, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], false, 10, 1,
+        ).unwrap();
+        let cancel = CancelToken::new();
+        let first_err = sess.step_until(&mut be, &mh, 10, greedy, None, None, &cancel).unwrap_err();
+        assert_eq!(first_err, fail_err);
+        let counts_after_fail = (be.draft_calls, be.verify_calls, be.append_calls);
+        assert_eq!(counts_after_fail, (1, 1, 1));
+
+        // Retry with healthy backend and fresh cancel token must fail fast without touching backend.
+        let retry_err = sess.step_until(&mut be, &mh, 10, greedy, None, None, &CancelToken::new()).unwrap_err();
+        assert!(matches!(retry_err, TtsError::InvalidModel(ref msg) if msg.contains("poisoned")), "unexpected error: {retry_err:?}");
+        assert_eq!((be.draft_calls, be.verify_calls, be.append_calls), counts_after_fail);
+    }
+
+    // Case 3: pre-cancelled token poisons session even if retried with a fresh token.
+    let mut be = FlakyAppendBackend {
+        inner: FakeDspark::new(8, 8, 32, 6, 4, target.clone(), target),
+        fail_with: None,
+        draft_calls: 0,
+        verify_calls: 0,
+        append_calls: 0,
+    };
+    let mut sess = DsparkSession::new(
+        &be, &mh, 4, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], false, 10, 1,
+    ).unwrap();
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        sess.step_until(&mut be, &mh, 10, greedy, None, None, &cancelled).unwrap_err(),
+        TtsError::Cancelled,
+    );
+    let retry_err = sess.step_until(&mut be, &mh, 10, greedy, None, None, &CancelToken::new()).unwrap_err();
+    assert!(matches!(retry_err, TtsError::InvalidModel(ref msg) if msg.contains("poisoned")), "unexpected error: {retry_err:?}");
+    assert_eq!((be.draft_calls, be.verify_calls, be.append_calls), (0, 0, 0));
+}

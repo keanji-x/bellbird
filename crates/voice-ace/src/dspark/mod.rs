@@ -109,7 +109,8 @@ fn discover_dspark_worker_masks(extra_workers: usize) -> Vec<Vec<usize>> {
     if !has_measured_prime {
         return Vec::new();
     }
-    let non_little = profile.cooperative_mask(false);
+    let allowed = voice_hal::DeviceProfile::live_allowed_cpus();
+    let non_little = profile.cooperative_mask_with_allowed(false, &allowed);
     if non_little.len() < 2 {
         return Vec::new();
     }
@@ -1033,6 +1034,7 @@ pub struct DsparkSession {
     rng: u64,
     stats: DsparkStats,
     finished: bool,
+    poisoned: bool,
     initial_progress_emitted: bool,
     gdn_scratch: Vec<Vec<f32>>,
     verify: VerifyOutput,
@@ -1098,6 +1100,7 @@ impl DsparkSession {
             rng: seed,
             stats: DsparkStats::default(),
             finished,
+            poisoned: false,
             initial_progress_emitted: false,
             gdn_scratch: vec![vec![0.0f32; exp_gdn]; n_visits],
             verify: VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() },
@@ -1125,10 +1128,13 @@ impl DsparkSession {
         markov: &MarkovHead,
         target_tokens: usize,
         params: SampleParams,
-        mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
-        mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+        on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+        on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
         cancel: &CancelToken,
     ) -> Result<bool, TtsError> {
+        if self.poisoned {
+            return Err(invalid("DsparkSession is poisoned after a previous error or cancellation"));
+        }
         params.validate()?;
         if backend.block_size() != self.b
             || backend.vocab_size() != self.v
@@ -1139,6 +1145,35 @@ impl DsparkSession {
         {
             return Err(invalid("DSpark backend or Markov dims changed across step_until calls"));
         }
+        // Stay poisoned across execution so any error, cancellation, or unwind leaves
+        // potentially half-rolled-back state permanently unusable.
+        self.poisoned = true;
+        let res = self.step_until_inner(
+            backend,
+            markov,
+            target_tokens,
+            params,
+            on_progress,
+            on_step,
+            cancel,
+        );
+        if res.is_ok() {
+            self.poisoned = false;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_until_inner<'p, 's>(
+        &mut self,
+        backend: &mut dyn DsparkBackend,
+        markov: &MarkovHead,
+        target_tokens: usize,
+        params: SampleParams,
+        mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+        mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+        cancel: &CancelToken,
+    ) -> Result<bool, TtsError> {
         if !self.initial_progress_emitted {
             self.initial_progress_emitted = true;
             if let Some(cb) = on_progress.as_deref_mut() {
