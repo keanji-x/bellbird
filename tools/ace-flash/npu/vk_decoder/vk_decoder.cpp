@@ -9,7 +9,7 @@
 #include <time.h>
 #include <vector>
 
-#include "vk_ace_decoder.h"
+#include "vk_ace_decoder_ext.h"
 
 static double now_ms() {
     struct timespec ts {};

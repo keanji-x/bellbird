@@ -1,6 +1,6 @@
 // In-process Vulkan 1.2 FP16/FP32-acc Audio Decoder shared library for ACE Music Flash.
 // Exports pure C-ABI (vk_ace_decoder.h), reads ACEDEC01 from memory, serializes decode calls via mutex.
-#include "vk_ace_decoder.h"
+#include "vk_ace_decoder_ext.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
