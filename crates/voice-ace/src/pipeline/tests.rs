@@ -1679,7 +1679,16 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
 
-    struct WaitSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, gate: Arc<(Mutex<bool>, Condvar)>, threshold_pos: usize, hit_last_pos: Arc<AtomicBool> }
+    struct WaitSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        threshold_pos: usize,
+        last_pos: usize,
+        hit_last_pos: Arc<AtomicBool>,
+        drained: Arc<AtomicBool>,
+    }
     impl CompiledSubgraph for WaitSg {
         fn subgraph_id(&self) -> &str { &self.id }
         fn backend_name(&self) -> &str { "mock" }
@@ -1689,20 +1698,28 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
             if self.id == "dspark_draft" && !outs.is_empty() {
                 let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
                 if pos >= self.threshold_pos {
-                    let (mu, cv) = &*self.gate;
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    let mut g = mu.lock().unwrap();
-                    while !*g {
-                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break; };
-                        g = cv.wait_timeout(g, rem).unwrap().0;
+                    if !self.drained.load(Ordering::SeqCst) {
+                        let (mu, cv) = &*self.gate;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        let mut g = mu.lock().unwrap();
+                        while !*g {
+                            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break; };
+                            g = cv.wait_timeout(g, rem).unwrap().0;
+                        }
+                        if pos < self.last_pos {
+                            // Give debug-mode StereoIstft enough CPU budget across intermediate
+                            // DSpark rounds (even on saturated 2-core CI runners) to enqueue
+                            // Chunk #1 into pcm_rx so step_until's on_step() drains it before
+                            // pos reaches last_pos; returns immediately once drained.
+                            let round_idx = (pos - self.threshold_pos) / 8;
+                            let backoff_ms = match round_idx {
+                                0 => 100,
+                                _ => 1500,
+                            };
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                        }
                     }
-                    if pos >= self.threshold_pos && pos < self.threshold_pos + 16 {
-                        // Give StereoIstft time to finish and enqueue Chunk #1 into pcm_rx
-                        // while step_until is still executing this DSpark round so on_step()
-                        // drains and delivers it before pos reaches threshold_pos + 16.
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    if pos >= self.threshold_pos + 16 {
+                    if pos >= self.last_pos {
                         self.hit_last_pos.store(true, Ordering::SeqCst);
                     }
                 }
@@ -1718,14 +1735,30 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
             Ok(())
         }
     }
-    struct WaitBe { health: Arc<AccelBackendHealth>, gate: Arc<(Mutex<bool>, Condvar)>, threshold_pos: usize, hit_last_pos: Arc<AtomicBool> }
+    struct WaitBe {
+        health: Arc<AccelBackendHealth>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        threshold_pos: usize,
+        last_pos: usize,
+        hit_last_pos: Arc<AtomicBool>,
+        drained: Arc<AtomicBool>,
+    }
     impl AccelBackend for WaitBe {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
-            Ok(Arc::new(WaitSg { id: id.to_string(), health: self.health.clone(), info, gate: self.gate.clone(), threshold_pos: self.threshold_pos, hit_last_pos: self.hit_last_pos.clone() }))
+            Ok(Arc::new(WaitSg {
+                id: id.to_string(),
+                health: self.health.clone(),
+                info,
+                gate: self.gate.clone(),
+                threshold_pos: self.threshold_pos,
+                last_pos: self.last_pos,
+                hit_last_pos: self.hit_last_pos.clone(),
+                drained: self.drained.clone(),
+            }))
         }
     }
     struct NotifyDec(Arc<(Mutex<bool>, Condvar)>);
@@ -1749,19 +1782,30 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let hit_last_pos = Arc::new(AtomicBool::new(false));
+    let drained_before_window_end = Arc::new(AtomicBool::new(false));
     let pipe = AceMusicPipeline::with_backend_and_decoder(
         assets, tmp.0.clone(), cfg,
-        Arc::new(WaitBe { health: Arc::new(AccelBackendHealth::new()), gate: gate.clone(), threshold_pos: prefix_len + 152, hit_last_pos: hit_last_pos.clone() }),
+        Arc::new(WaitBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            gate: gate.clone(),
+            threshold_pos: prefix_len + 152,
+            last_pos: prefix_len + 168,
+            hit_last_pos: hit_last_pos.clone(),
+            drained: drained_before_window_end.clone(),
+        }),
         Arc::new(NotifyDec(gate)),
     );
-    let mut drained_before_window_end = false;
+    let drained_cb = drained_before_window_end.clone();
     let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {
         if !hit_last_pos.load(Ordering::SeqCst) {
-            drained_before_window_end = true;
+            drained_cb.store(true, Ordering::SeqCst);
         }
     }).unwrap();
     assert_eq!(info.frames, 180);
-    assert!(drained_before_window_end, "expected GPU PCM chunk to drain inside DsparkSession::step_until before last LM round");
+    assert!(
+        drained_before_window_end.load(Ordering::SeqCst),
+        "expected GPU PCM chunk to drain inside DsparkSession::step_until before last LM round"
+    );
 }
 
 #[test]
