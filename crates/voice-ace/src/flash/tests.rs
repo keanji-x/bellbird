@@ -44,7 +44,7 @@ fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
         target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
         dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
-        flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
