@@ -7,9 +7,11 @@ import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicResumeAction
+import io.bellbird.tts.music.MusicServiceSnapshotPolicy
 import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
+import io.bellbird.tts.music.PostCooldownAction
 import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.PrebufferTaskState
 import io.bellbird.tts.music.ReloadDrainGate
@@ -24,14 +26,19 @@ import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.cleanupDrainedStreamRunnables
 import io.bellbird.tts.music.cleanupMusicStreamSlots
 import io.bellbird.tts.music.detachFailedUnpromotedPrebufferLocked
+import io.bellbird.tts.music.handleResumeNoneLocked
 import io.bellbird.tts.music.isAutomaticHandoffAlreadyActive
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByPause
 import io.bellbird.tts.music.isAutomaticHandoffBlockedByStop
 import io.bellbird.tts.music.promoteActivePrebufferAtomicLocked
+import io.bellbird.tts.music.resolveEffectiveBufferingPaused
 import io.bellbird.tts.music.resolveMusicResumeAction
+import io.bellbird.tts.music.resolvePostCooldownAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.runStreamingSegmentLoop
+import io.bellbird.tts.music.shouldClearBufferingPausedOnPrebufferClear
+import io.bellbird.tts.music.shouldEnterBufferingPaused
 import io.bellbird.tts.music.withLivenessTransition
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -48,6 +55,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class StreamingPrebufferHandoffTest {
@@ -1191,5 +1199,623 @@ class StreamingPrebufferHandoffTest {
             releaseBlocker.countDown()
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun p0_2_eagerPromoteWhenStartGateNotOpenedAndNpuAlreadyReleased() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val pauseSignal = PauseCrossfadeSignal()
+        val cancelledTokens = mutableListOf<Long>()
+
+        val playGen1 = guard.nextPlayback()
+        val seg1 = newForegroundHandle("seg_1", playGen1, prodGen.incrementAndGet(), tokenPtr = 101L)
+        val (_, pbGen2) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val seg2 = newPrebufferHandle(
+            segmentId = "seg_2",
+            playGen = playGen1,
+            prebufGen = pbGen2,
+            cancelledTokens = cancelledTokens,
+            tokenPtr = 202L,
+        )
+        // Scenario 1: NPU already released, StartGate NOT opened yet.
+        seg2.npuReleased = true
+        assertFalse(seg2.startGateOpened)
+        assertFalse(seg2.readyForStreamingHandoff)
+
+        var activeFg: StreamProducerHandle? = seg1
+        var activePb: StreamProducerHandle? = seg2
+        var playLoopExiting = false
+
+        val exit = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen1,
+            expectedSeg = seg1.segment,
+            currentSeg = { activeFg?.segment },
+            streamErrorCode = null,
+            pauseSignal = pauseSignal,
+            takeBufferedNext = { null },
+            takeStreamingHandoff = {
+                promoteActivePrebufferAtomicLocked(
+                    destroyed = false,
+                    thermalAllowed = true,
+                    prebuf = activePb,
+                    activeForeground = activeFg,
+                    genGuard = guard,
+                    producerGen = prodGen,
+                    livenessTransitionSeq = seq,
+                    advancePlaybackGen = false,
+                )?.handle
+            },
+            tryEagerPromoteToBuffering = {
+                val c = promoteActivePrebufferAtomicLocked(
+                    destroyed = false,
+                    thermalAllowed = true,
+                    prebuf = activePb,
+                    activeForeground = activeFg,
+                    genGuard = guard,
+                    producerGen = prodGen,
+                    livenessTransitionSeq = seq,
+                    advancePlaybackGen = true,
+                    retireOldForeground = true,
+                    requireReadyForHandoff = false,
+                    awaitForegroundStart = true,
+                ) ?: return@resolveStreamingLoopExit null
+                activeFg = c.handle
+                activePb = null
+                playLoopExiting = true
+                c.handle
+            },
+            onMarkExiting = { playLoopExiting = true },
+            onEmitIdle = { fail("Must promote eagerly instead of emitting idle") },
+        )
+
+        assertTrue(exit is StreamingExitAction.PromotedToBuffering)
+        val promoted = (exit as StreamingExitAction.PromotedToBuffering).handle
+        assertSame(seg2, promoted)
+        assertSame(seg2, activeFg)
+        assertNull(activePb)
+        assertTrue(playLoopExiting)
+        assertTrue(seg1.isRetired)
+        assertTrue(seg2.isForeground)
+        assertTrue(seg2.promotedToForeground)
+        assertTrue(seg2.awaitingForegroundStart)
+        assertTrue(seg2.activePlayGen > playGen1)
+        assertFalse(guard.isPlaybackCurrent(playGen1))
+
+        // Launching seg_3 in the freed bg slot bumps prebufferGen -> must NOT stale seg_2!
+        withLivenessTransition(seq) { guard.nextPrebuffer() }
+        assertFalse(seg2.isStale({ false }, guard, prodGen::get, seq))
+        assertTrue(cancelledTokens.isEmpty())
+
+        // Foreground start claim is strictly single-shot.
+        assertTrue(seg2.claimForegroundStart())
+        assertFalse(seg2.awaitingForegroundStart)
+        assertFalse(seg2.claimForegroundStart())
+    }
+
+    @Test
+    fun p0_2_eagerPromoteWhileNpuStillRunningThenReleaseAndCancel() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val cancelledTokens = mutableListOf<Long>()
+
+        val playGen1 = guard.nextPlayback()
+        val seg1 = newForegroundHandle("seg_1", playGen1, prodGen.incrementAndGet(), tokenPtr = 101L)
+        val (_, pbGen2) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val seg2 = newPrebufferHandle(
+            segmentId = "seg_2",
+            playGen = playGen1,
+            prebufGen = pbGen2,
+            cancelledTokens = cancelledTokens,
+            tokenPtr = 202L,
+        )
+        // Scenario 2: neither NPU released nor StartGate opened yet.
+        assertFalse(seg2.npuReleased)
+        assertFalse(seg2.startGateOpened)
+
+        val committed = promoteActivePrebufferAtomicLocked(
+            destroyed = false,
+            thermalAllowed = true,
+            prebuf = seg2,
+            activeForeground = seg1,
+            genGuard = guard,
+            producerGen = prodGen,
+            livenessTransitionSeq = seq,
+            advancePlaybackGen = true,
+            retireOldForeground = true,
+            requireReadyForHandoff = false,
+            awaitForegroundStart = true,
+        )
+        assertNotNull(committed)
+        assertTrue(seg2.awaitingForegroundStart)
+        assertFalse(seg2.npuReleased)
+
+        // NPU releases later while seg_2 is foreground buffering.
+        seg2.npuReleased = true
+        assertFalse(seg2.isStale({ false }, guard, prodGen::get, seq))
+
+        // Cancelling / stopping clears awaitingForegroundStart and stales seg_2.
+        withLivenessTransition(seq) {
+            guard.invalidateAll()
+            prodGen.incrementAndGet()
+            seg2.markCancelled()
+        }
+        seg2.cancel()
+        assertFalse(seg2.awaitingForegroundStart)
+        assertTrue(seg2.isStale({ false }, guard, prodGen::get, seq))
+        assertEquals(listOf(202L), cancelledTokens)
+    }
+
+    @Test
+    fun p0_2_eagerPromotionBlockedWhenPausedOnErrorOrThermalCritical() {
+        val lock = Any()
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen1 = guard.nextPlayback()
+        val seg1 = newForegroundHandle("seg_1", playGen1, prodGen.incrementAndGet())
+        val (_, pbGen2) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val seg2 = newPrebufferHandle("seg_2", playGen1, pbGen2)
+        seg2.npuReleased = true
+
+        // Blocked while paused.
+        val pausedSignal = PauseCrossfadeSignal().apply { pause() }
+        var eagerCalled = false
+        val pausedExit = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen1,
+            expectedSeg = seg1.segment,
+            currentSeg = { seg1.segment },
+            streamErrorCode = null,
+            pauseSignal = pausedSignal,
+            takeBufferedNext = { null },
+            takeStreamingHandoff = { null },
+            tryEagerPromoteToBuffering = {
+                eagerCalled = true
+                seg2
+            },
+            onEmitIdle = {},
+        )
+        assertFalse(eagerCalled)
+        assertTrue(pausedExit is StreamingExitAction.EmitIdle)
+
+        // Blocked on stream error.
+        val errExit = resolveStreamingLoopExit(
+            lock = lock,
+            destroyed = { false },
+            genGuard = guard,
+            expectedPlayGen = playGen1,
+            expectedSeg = seg1.segment,
+            currentSeg = { seg1.segment },
+            streamErrorCode = "MUSIC_READ_FAILED:-3",
+            pauseSignal = PauseCrossfadeSignal(),
+            takeBufferedNext = { null },
+            takeStreamingHandoff = { null },
+            tryEagerPromoteToBuffering = {
+                eagerCalled = true
+                seg2
+            },
+            onEmitIdle = {},
+        )
+        assertFalse(eagerCalled)
+        assertTrue(errExit is StreamingExitAction.AbortError)
+
+        // Blocked under critical thermal level.
+        assertNull(
+            promoteActivePrebufferAtomicLocked(
+                destroyed = false,
+                thermalAllowed = false,
+                prebuf = seg2,
+                activeForeground = seg1,
+                genGuard = guard,
+                producerGen = prodGen,
+                livenessTransitionSeq = seq,
+                advancePlaybackGen = true,
+                requireReadyForHandoff = false,
+                awaitForegroundStart = true,
+            ),
+        )
+        assertFalse(seg2.promotedToForeground)
+
+        // Resume action clears pauseSignal when paused during generating (buffering).
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.NONE,
+            resolveMusicResumeAction(
+                bufferingPaused = false,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = false,
+            ),
+        )
+    }
+
+    @Test
+    fun r1_p1_1_awaitCooldownWakesImmediatelyAndBypassesWhenPromotedEvenIfCritical() {
+        val guard = MusicGenerationGuard()
+        val prodGen = AtomicLong(0L)
+        val seq = AtomicLong(0L)
+        val playGen = guard.nextPlayback()
+        val seg1 = newForegroundHandle("seg_1", playGen, prodGen.incrementAndGet())
+        val (_, pbGen) = withLivenessTransition(seq) { guard.nextPrebuffer() }
+        val seg2 = newPrebufferHandle("seg_2", playGen, pbGen)
+        val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
+
+        val workerEnteredWait = CountDownLatch(1)
+        val workerDone = CountDownLatch(1)
+        val proceedResult = AtomicBoolean(false)
+        val startNs = System.nanoTime()
+
+        Thread({
+            val ok = thermalGate.awaitCooldown(
+                isCancelled = { seg2.isStale({ false }, guard, prodGen::get, seq) },
+                shouldBypass = { seg2.promotedToForeground },
+                onBeforeWaitForTest = { workerEnteredWait.countDown() },
+            )
+            proceedResult.set(ok)
+            workerDone.countDown()
+        }, "r1-p1-1-cooldown-worker").start()
+
+        assertTrue("Worker must enter synchronized cooldown wait", workerEnteredWait.await(1, TimeUnit.SECONDS))
+        // Promote seg_2 while worker is inside monitor lock right before monitor.wait(),
+        // then escalate thermal to critical (blocks on monitor until worker releases in wait()).
+        val committed = promoteActivePrebufferAtomicLocked(
+            destroyed = false,
+            thermalAllowed = true,
+            prebuf = seg2,
+            activeForeground = seg1,
+            genGuard = guard,
+            producerGen = prodGen,
+            livenessTransitionSeq = seq,
+            advancePlaybackGen = true,
+            retireOldForeground = true,
+            requireReadyForHandoff = false,
+            awaitForegroundStart = true,
+        )
+        assertNotNull(committed)
+        thermalGate.updateStatus(MusicThermalPolicy.STATUS_CRITICAL)
+        thermalGate.wakeAll()
+
+        assertTrue("Worker must wake immediately upon promotion", workerDone.await(500, TimeUnit.MILLISECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+        assertTrue("Expected fast wakeup (< 1000ms), got ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertTrue("Promoted foreground handle must bypass cooldown even if thermal escalated", proceedResult.get())
+
+        // Entry race: already-critical gate still allows bypass when promoted before entering synchronized block.
+        assertTrue(thermalGate.awaitCooldown(isCancelled = { false }, shouldBypass = { true }))
+        assertFalse(thermalGate.awaitCooldown(isCancelled = { false }, shouldBypass = { false }))
+        // Cancelled always wins over shouldBypass.
+        assertFalse(thermalGate.awaitCooldown(isCancelled = { true }, shouldBypass = { true }))
+
+        // Verify post-cooldown decision matrix for promoted vs background handles.
+        assertEquals(
+            PostCooldownAction.PROCEED_AS_FOREGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = true,
+                isStale = false,
+                thermalRejectReason = "thermal_moderate",
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.ABORT_PROMOTED_FOREGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = true,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.SKIP_STALE,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = true,
+                isStale = true,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.SKIP_STALE,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = true,
+                isStale = true,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.REJECT_BACKGROUND_THERMAL,
+            resolvePostCooldownAction(
+                proceedCooldown = false,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.REJECT_BACKGROUND_THERMAL,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = "thermal_moderate",
+            ),
+        )
+        assertEquals(
+            PostCooldownAction.PROCEED_AS_BACKGROUND,
+            resolvePostCooldownAction(
+                proceedCooldown = true,
+                promotedToForeground = false,
+                isStale = false,
+                thermalRejectReason = null,
+            ),
+        )
+    }
+
+    @Test
+    fun r1_p1_2_promotedForegroundPauseAndSnapshotsStayPausedAndResumeClearsPauseOnly() {
+        // Pause during promoted awaitingForegroundStart enters bufferingPaused; regular generating does not.
+        assertTrue(shouldEnterBufferingPaused("generating", prebufferInFlight = false, hasBufferedNext = false, awaitingForegroundStart = true))
+        assertFalse(shouldEnterBufferingPaused("generating", prebufferInFlight = true, hasBufferedNext = true, awaitingForegroundStart = false))
+
+        // Subsequent snapshots keep reporting paused + bufferingPaused=true until resumed or StartGate opens.
+        assertTrue(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = false,
+                hasBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = true,
+                hasBufferedNext = true,
+                awaitingForegroundStart = false,
+            ),
+        )
+
+        val pausedSnap = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = true,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = true,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("paused", pausedSnap.state)
+        assertEquals("Bellbird · Paused", pausedSnap.subtitle)
+
+        val activeSnap = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = false,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = false,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("generating", activeSnap.state)
+
+        // Resuming a paused awaitingForegroundStart segment clears pause only even if seg_3 is ready/in-flight/absent.
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = true,
+                prebufferInFlight = true,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertEquals(
+            MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
+            resolveMusicResumeAction(
+                bufferingPaused = true,
+                hasBufferedNext = false,
+                prebufferInFlight = false,
+                state = "generating",
+                launchingBufferedNext = false,
+                pauseSignalPaused = true,
+                awaitingForegroundStart = true,
+            ),
+        )
+    }
+
+    @Test
+    fun r2_p1_2_backgroundPrebufferClearPreservesForegroundBufferingPaused() {
+        // Clearing background seg_3 while foreground seg_2 is awaiting StartGate MUST preserve bufferingPaused.
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = true,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = false,
+                awaitingForegroundStart = false,
+            ),
+        )
+        // Idle late-prebuffer cancel clears bufferingPaused when no foreground segment is waiting.
+        assertTrue(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = true,
+                awaitingForegroundStart = false,
+            ),
+        )
+
+        // After seg_3 is cancelled/failed (prebufferInFlight=false, hasBufferedNext=false),
+        // seg_2's paused state and MediaSession snapshot remain paused until resumed.
+        assertTrue(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = false,
+                hasBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        val snapAfterSeg3Cancel = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = false,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = true,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("paused", snapAfterSeg3Cancel.state)
+        assertEquals("Bellbird · Paused", snapAfterSeg3Cancel.subtitle)
+    }
+
+    @Test
+    fun r4_p1_resumeDuringCriticalIdleWaitClearsPauseSignalSoCooldownHandoffPlays() {
+        // Critical thermal wait: idle, no active/buffered stream, paused by user.
+        val pauseSignal = PauseCrossfadeSignal()
+        var bufferingPaused = false
+        val explicitlyStopped = false
+        var state = "idle"
+        var trackPlayed = false
+
+        // Pause during idle critical wait sets pauseSignal.paused = true.
+        pauseSignal.pause()
+        assertTrue(pauseSignal.paused)
+        assertTrue(
+            isAutomaticHandoffBlockedByPause(
+                automatic = true,
+                bufferingPaused = bufferingPaused,
+                pauseSignalPaused = pauseSignal.paused,
+                state = state,
+            ),
+        )
+
+        // Resume while still critical (idle, no prebuffer, no bufferedNext) resolves to NONE.
+        val action = resolveMusicResumeAction(
+            bufferingPaused = bufferingPaused,
+            hasBufferedNext = false,
+            prebufferInFlight = false,
+            state = state,
+            launchingBufferedNext = false,
+            pauseSignalPaused = pauseSignal.paused,
+        )
+        assertEquals(MusicResumeAction.NONE, action)
+
+        // handleResumeNoneLocked clears pauseSignal and bufferingPaused without touching stop state.
+        val outcome = handleResumeNoneLocked(
+            bufferingPaused = bufferingPaused,
+            state = state,
+            remoteAction = null,
+            pauseSignal = pauseSignal,
+            onClearBufferingPaused = { bufferingPaused = false },
+        )
+        assertFalse(outcome.shouldReturnNull)
+        assertFalse(outcome.remoteHandled)
+        assertFalse(pauseSignal.paused)
+        assertFalse(bufferingPaused)
+        assertFalse(explicitlyStopped)
+
+        // Cooldown -> prebufferNext ready -> automatic handoff MUST succeed into playing.
+        assertFalse(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = explicitlyStopped))
+        assertFalse(
+            isAutomaticHandoffBlockedByPause(
+                automatic = true,
+                bufferingPaused = bufferingPaused,
+                pauseSignalPaused = pauseSignal.paused,
+                state = state,
+            ),
+        )
+        applyCrossfadePauseSignal(pauseSignal, loopAbsent = true)
+        val startDecision = beginInitialTrackLocked(
+            isPlaybackCurrent = true,
+            isSameTrack = true,
+            isDestroyed = false,
+            isPaused = pauseSignal.paused,
+            currentState = state,
+            onPublish = { state = it },
+            onPlay = { trackPlayed = true },
+        )
+        assertTrue(startDecision.isCurrent)
+        assertTrue(startDecision.shouldPlay)
+        assertEquals("playing", state)
+        assertTrue(trackPlayed)
+
+        // Subcase: bufferingPaused=true while idle and explicitlyStopped=true clears pause flags
+        // WITHOUT clearing explicitlyStopped, so automatic handoff stays blocked by stop.
+        val stoppedSignal = PauseCrossfadeSignal().apply { pause() }
+        var stoppedBufferingPaused = true
+        val stopped = true
+        val stoppedOutcome = handleResumeNoneLocked(
+            bufferingPaused = stoppedBufferingPaused,
+            state = "idle",
+            remoteAction = null,
+            pauseSignal = stoppedSignal,
+            onClearBufferingPaused = { stoppedBufferingPaused = false },
+        )
+        assertFalse(stoppedOutcome.shouldReturnNull)
+        assertFalse(stoppedOutcome.remoteHandled)
+        assertFalse(stoppedSignal.paused)
+        assertFalse(stoppedBufferingPaused)
+        assertTrue(isAutomaticHandoffBlockedByStop(automatic = true, explicitlyStopped = stopped))
+
+        // Subcase: error state clears stale pauseSignal; remoteAction while playing returns null.
+        val errSignal = PauseCrossfadeSignal().apply { pause() }
+        val errOutcome = handleResumeNoneLocked(
+            bufferingPaused = false,
+            state = "error",
+            remoteAction = null,
+            pauseSignal = errSignal,
+            onClearBufferingPaused = {},
+        )
+        assertFalse(errOutcome.shouldReturnNull)
+        assertFalse(errOutcome.remoteHandled)
+        assertFalse(errSignal.paused)
+
+        val playingSignal = PauseCrossfadeSignal()
+        assertTrue(
+            handleResumeNoneLocked(
+                bufferingPaused = false,
+                state = "playing",
+                remoteAction = "play",
+                pauseSignal = playingSignal,
+                onClearBufferingPaused = {},
+            ).shouldReturnNull,
+        )
     }
 }

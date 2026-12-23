@@ -182,6 +182,15 @@ internal class StreamProducerHandle(
         private set
     @Volatile var promotedToForeground: Boolean = false
         private set
+    @Volatile var awaitingForegroundStart: Boolean = false
+        private set
+    private val foregroundStartClaimed = AtomicBoolean(true)
+
+    fun claimForegroundStart(): Boolean {
+        if (!foregroundStartClaimed.compareAndSet(false, true)) return false
+        awaitingForegroundStart = false
+        return true
+    }
 
     val isForeground: Boolean
         get() = livenessRef.get().isForeground
@@ -288,13 +297,22 @@ internal class StreamProducerHandle(
         newPlayGen: Long,
         newProducerGen: Long,
         thermalAllowed: Boolean = true,
+        requireReadyForHandoff: Boolean = true,
+        awaitForegroundStart: Boolean = false,
     ): Boolean {
         val cur = livenessRef.get()
-        if (!thermalAllowed || promotedToForeground || !readyForStreamingHandoff || cur.retired || cur.cancelled) {
+        if (!thermalAllowed ||
+            promotedToForeground ||
+            (requireReadyForHandoff && !readyForStreamingHandoff) ||
+            cur.retired ||
+            cur.cancelled
+        ) {
             return false
         }
         promotedToForeground = true
         readyForStreamingHandoff = false
+        awaitingForegroundStart = awaitForegroundStart
+        foregroundStartClaimed.set(!awaitForegroundStart)
         livenessRef.set(
             HandleLiveness(
                 isForeground = true,
@@ -316,6 +334,7 @@ internal class StreamProducerHandle(
             if (livenessRef.compareAndSet(cur, cur.copy(retired = true))) break
         }
         readyForStreamingHandoff = false
+        awaitingForegroundStart = false
     }
 
     /** Lock-free state mark safe to invoke inside `withLivenessTransition` (acquires zero monitors). */
@@ -326,6 +345,7 @@ internal class StreamProducerHandle(
             if (livenessRef.compareAndSet(cur, cur.copy(cancelled = true))) break
         }
         readyForStreamingHandoff = false
+        awaitingForegroundStart = false
     }
 
     fun retire() {
@@ -364,10 +384,12 @@ internal fun promoteActivePrebufferAtomicLocked(
     livenessTransitionSeq: AtomicLong,
     advancePlaybackGen: Boolean,
     retireOldForeground: Boolean = true,
+    requireReadyForHandoff: Boolean = true,
+    awaitForegroundStart: Boolean = false,
     onCommitted: (PromotionCommitResult) -> Unit = {},
 ): PromotionCommitResult? {
     if (destroyed || !thermalAllowed || prebuf == null) return null
-    if (prebuf.promotedToForeground || !prebuf.readyForStreamingHandoff) return null
+    if (prebuf.promotedToForeground || (requireReadyForHandoff && !prebuf.readyForStreamingHandoff)) return null
     if (prebuf.isStaleLocked(destroyed, genGuard, producerGen.get())) return null
 
     val oldFgToRetire = if (retireOldForeground && activeForeground != null && activeForeground !== prebuf) {
@@ -387,6 +409,8 @@ internal fun promoteActivePrebufferAtomicLocked(
                 newPlayGen = targetPlayGen,
                 newProducerGen = targetProdGen,
                 thermalAllowed = true,
+                requireReadyForHandoff = requireReadyForHandoff,
+                awaitForegroundStart = awaitForegroundStart,
             )
         ) {
             return@withLivenessTransition null
@@ -506,12 +530,67 @@ internal class PauseCrossfadeSignal {
     }
 }
 
-/** Returns `true` when pausing should enter `bufferingPaused` without setting `pauseSignal.paused`. */
+/** Returns `true` when pausing should enter `bufferingPaused` (idle late-prebuffer or promoted StartGate wait). */
 internal fun shouldEnterBufferingPaused(
     state: String,
     prebufferInFlight: Boolean,
     hasBufferedNext: Boolean,
-): Boolean = state == "idle" && (prebufferInFlight || hasBufferedNext)
+    awaitingForegroundStart: Boolean = false,
+): Boolean =
+    (state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+        (state == "generating" && awaitingForegroundStart)
+
+/** Returns `true` while snapshots must consistently report `state="paused"` with `bufferingPaused=true`. */
+internal fun resolveEffectiveBufferingPaused(
+    state: String,
+    bufferingPaused: Boolean,
+    prebufferInFlight: Boolean,
+    hasBufferedNext: Boolean,
+    awaitingForegroundStart: Boolean = false,
+): Boolean =
+    bufferingPaused &&
+        ((state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+            (state == "generating" && awaitingForegroundStart))
+
+/**
+ * Returns `true` when clearing the background prebuffer slot may also clear `bufferingPaused`.
+ * Foreground StartGate waits own `bufferingPaused` independently so background `seg_3`
+ * cancellation/failure can never clobber foreground `seg_2`'s paused state.
+ */
+internal fun shouldClearBufferingPausedOnPrebufferClear(
+    clearBufferedNext: Boolean,
+    awaitingForegroundStart: Boolean,
+): Boolean = clearBufferedNext && !awaitingForegroundStart
+
+/**
+ * Resolves how a prebuffer worker must behave after thermal cooldown completes
+ * or exits early, ensuring promoted foreground handles never drop into
+ * background thermal rejection or silently stall in `generating`.
+ */
+internal enum class PostCooldownAction {
+    PROCEED_AS_FOREGROUND,
+    PROCEED_AS_BACKGROUND,
+    SKIP_STALE,
+    ABORT_PROMOTED_FOREGROUND,
+    REJECT_BACKGROUND_THERMAL,
+}
+
+internal fun resolvePostCooldownAction(
+    proceedCooldown: Boolean,
+    promotedToForeground: Boolean,
+    isStale: Boolean,
+    thermalRejectReason: String?,
+): PostCooldownAction = when {
+    !proceedCooldown -> when {
+        promotedToForeground && !isStale -> PostCooldownAction.ABORT_PROMOTED_FOREGROUND
+        promotedToForeground -> PostCooldownAction.SKIP_STALE
+        else -> PostCooldownAction.REJECT_BACKGROUND_THERMAL
+    }
+    isStale -> PostCooldownAction.SKIP_STALE
+    promotedToForeground -> PostCooldownAction.PROCEED_AS_FOREGROUND
+    thermalRejectReason != null -> PostCooldownAction.REJECT_BACKGROUND_THERMAL
+    else -> PostCooldownAction.PROCEED_AS_BACKGROUND
+}
 
 internal enum class MusicResumeAction {
     NONE,
@@ -588,15 +667,55 @@ internal fun resolveMusicResumeAction(
     state: String,
     launchingBufferedNext: Boolean,
     pauseSignalPaused: Boolean,
+    awaitingForegroundStart: Boolean = false,
 ): MusicResumeAction = when {
+    bufferingPaused && awaitingForegroundStart && state == "generating" ->
+        MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     bufferingPaused && hasBufferedNext -> MusicResumeAction.LAUNCH_BUFFERED
     bufferingPaused && prebufferInFlight -> MusicResumeAction.WAIT_FOR_PREBUFFER
     bufferingPaused -> MusicResumeAction.NONE
     state == "paused" -> MusicResumeAction.RESUME_TRACK
     launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
+    state == "generating" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     state == "idle" && prebufferInFlight && !hasBufferedNext && !launchingBufferedNext ->
         MusicResumeAction.WAIT_FOR_PREBUFFER
     else -> MusicResumeAction.NONE
+}
+
+internal data class ResumeNoneOutcome(
+    val shouldReturnNull: Boolean,
+    val remoteHandled: Boolean,
+)
+
+/**
+ * Handles [MusicResumeAction.NONE] under `stateLock`: clears stale pause flags
+ * (`bufferingPaused` and [pauseSignal]) even when idle/error with no active or
+ * prebuffered stream (for example, resuming during critical thermal recovery wait),
+ * while leaving `explicitlyStopped` untouched.
+ */
+internal fun handleResumeNoneLocked(
+    bufferingPaused: Boolean,
+    state: String,
+    remoteAction: String?,
+    pauseSignal: PauseCrossfadeSignal,
+    onClearBufferingPaused: () -> Unit,
+): ResumeNoneOutcome = when {
+    bufferingPaused -> {
+        onClearBufferingPaused()
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
+    state == "idle" || state == "error" -> {
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
+    remoteAction != null -> {
+        ResumeNoneOutcome(shouldReturnNull = true, remoteHandled = false)
+    }
+    else -> {
+        pauseSignal.resume()
+        ResumeNoneOutcome(shouldReturnNull = false, remoteHandled = false)
+    }
 }
 
 /**
