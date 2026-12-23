@@ -84,7 +84,7 @@ mod tests {
                     .count();
                 assert_eq!(matches, 1, "expected exactly 1 registration for {arch}");
             }
-            for rejected in ["", "qwen3_tts", "prosody_lm", "unknown_arch", "mock"] {
+            for rejected in ["", "qwen3_tts", "unknown_arch", "mock"] {
                 assert!(
                     regs.iter().all(|entry| !entry.factory().supports_arch(rejected)),
                     "unexpected registration match for {rejected}"

@@ -18,7 +18,6 @@ use std::path::PathBuf;
 
 use voice_hal::{has_arm_kleidiai_kernels, DeviceProfile};
 use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
-use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::VocoderPrecision;
 
 pub(crate) const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
@@ -221,16 +220,6 @@ pub(crate) fn parse_accel_offload_config(
         graph_dir,
         initial_perf_hint,
     })
-}
-
-pub(crate) fn reject_prosody_lm_for_tts_cli(container: &QttsContainer, cmd: &str) {
-    if container.arch() == ModelArch::ProsodyLm {
-        eprintln!(
-            "ERROR: `{cmd}` expects a TTS model (.qtts), but got model_arch=prosody_lm ({})",
-            container.metadata.model_id
-        );
-        std::process::exit(2);
-    }
 }
 
 #[cfg(test)]

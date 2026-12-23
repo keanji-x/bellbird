@@ -19,7 +19,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
   [4] 原子化临时暂存            暂存 assets/voxcpm2.qtts + assets/accel/qnn/* + jniLibs（finally 必清理）
   [5] Flutter Release 打包      flutter build apk --release --target-platform android-arm64
   [6] 硬发布门禁                zipalign -P 16 · apksigner（拒 debug 签名）· aapt2（禁 QUERY_ALL_PACKAGES）· SHA256
-  [7] 可选 --push               安全推送 APK（及可选 --with-prosody 韵律模型）到手机 /sdcard/Download/
+  [7] 可选 --push               安全推送 APK 到手机 /sdcard/Download/
 ```
 
 ---
@@ -41,9 +41,8 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 | `voxcpm2-npu-v69`（**旧版 / 实验性**） | 骁龙 8+ Gen 1（`SM8475` / Hexagon `v69`） | Hybrid W8A16（`LocDiT`+`LocEnc`；缺少原生 `W4A16`） | 完整 `voxcpm2.qtts`（LM 走 CPU）+ 压缩 `v69` 图；**不纳入正式发版** |
 | `shell` | 任意 arm64-v8a（仅限本地 UI/Kotlin 调试） | 无（约 19 MB 轻壳） | 从应用外部目录加载 `.qtts`；**不作为通用纯 CPU 分发轨道** |
 
-> **导演模型（System 1 Prosody）与体积选项**：
-> - 默认 Full-NPU 精简 APK 仅约 **`1.72 GiB`**（`< 2 GiB`），可通过 `--push --with-prosody` 把 `Q8` 导演模型（`616 MiB`）作为伴随文件推送导入；
-> - 如需开箱即用一体化 APK，传 **`--bundle-prosody`** 即可将压缩后的导演模型（`assets/prosody/*.qtts.bin`）直接打入 APK（约 **`2.28 GiB`**），首次启动自动校验释放并启用；
+> **体积选项**：
+> - 默认 Full-NPU 精简 APK 仅约 **`1.72 GiB`**（`< 2 GiB`）；
 > - 如需在 Full-NPU 包中保留完整 CPU 回退权重，传 `--no-slim-npu`。
 
 随时查看全部可用配置：
@@ -88,7 +87,7 @@ python3 scripts/build-apk.py \
   --version v1.0.0-beta.7 \
   --build-number 7 \
   --auto-cap-ir \
-  --push --with-prosody
+  --push
 ```
 
 产物输出在 `dist/release/<version>-<profile>/`：
@@ -220,7 +219,7 @@ python3 scripts/build-apk.py \
 请使用 `scripts/build-apk.py` 为我的手机构建并推送最新版 Bellbird NPU APK：
 1. 先运行 `python3 scripts/build-apk.py --list-profiles --json` 选定匹配的芯片 profile；
 2. 运行 `python3 scripts/build-apk.py --profile <id> --doctor --json` 检查所有依赖，按返回 JSON 里的 `fix` 逐项补齐（写入 gitignored 的 `build/local.toml` 或传命令行参数）；
-3. 待 `--doctor --json` 返回 `"ready": true` 后，执行构建并带 `--push`（如需韵律再加 `--with-prosody`）；
+3. 待 `--doctor --json` 返回 `"ready": true` 后，执行构建并带 `--push`；
 4. 完成后汇报 `build-receipt.json` 中的版本、SHA-256、签名与推送路径。
 ```
 

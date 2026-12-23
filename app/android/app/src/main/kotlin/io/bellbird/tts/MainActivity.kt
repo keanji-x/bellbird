@@ -16,7 +16,6 @@ import io.bellbird.tts.packaging.ActiveDownloadTracker
 import io.bellbird.tts.roles.RoleMedia
 import io.bellbird.tts.roles.VoiceRecorder
 import io.bellbird.tts.speech.PreviewPlayer
-import io.bellbird.tts.speech.ProsodyModelManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -96,7 +95,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         JvmCrashBreadcrumb.installHandler(applicationContext)
-        // Warm up native .qtts mmap + serialized optional prosody config off the Android UI thread.
+        // Warm up native .qtts mmap off the Android UI thread.
         workerExecutor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {},
@@ -105,7 +104,6 @@ class MainActivity : FlutterActivity() {
                 EngineBridge.installBreadcrumb(applicationContext)
                 if (!EngineBridge.isCrashLoopDeferred()) {
                     EngineBridge.ensureInitialized(applicationContext)
-                    ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
                 }
             } catch (t: Throwable) {
                 Diagnostics.recordInitThrowable(t)

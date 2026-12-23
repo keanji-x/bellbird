@@ -26,7 +26,6 @@ voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
 voice-ming = { path = "../voice-ming", optional = true }
 voice-models = { path = "../voice-models" }
-voice-prosody = { path = "../voice-prosody" }
 voice-runtime = { path = "../voice-runtime" }
 voice-voxcpm = { path = "../voice-voxcpm", optional = true }
 

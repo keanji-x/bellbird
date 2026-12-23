@@ -156,20 +156,6 @@ int64_t bellbird_install_breadcrumb(int32_t fd);
 uint8_t bellbird_model_family(void);
 size_t bellbird_active_accel_info(int32_t* out, size_t capacity);
 
-/* System 1 prosody control & validation (ffi/prosody.rs) */
-VoiceStatus bellbird_prosody_set_config(uint8_t mode, uint8_t intensity);
-VoiceStatus bellbird_prosody_load_path(const char* model_path);
-VoiceStatus bellbird_prosody_load_fd(
-    int32_t fd,
-    uint64_t offset,
-    uint64_t len,
-    const char* label
-);
-VoiceStatus bellbird_prosody_unload(void);
-char* bellbird_prosody_status_json(void);
-char* bellbird_prosody_inspect_json(const char* model_path);
-char* bellbird_prosody_validate_file_json(const char* model_path);
-
 /* Music modality & streaming generation (ffi/music.rs) */
 #define BELLBIRD_MODALITY_UNKNOWN  0u
 #define BELLBIRD_MODALITY_TTS      1u

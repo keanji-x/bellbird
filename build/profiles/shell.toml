@@ -19,6 +19,3 @@ require_voice_cloning = false
 
 [accel]
 backend = "none"
-
-[companion]
-prosody_qtts = ""

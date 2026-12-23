@@ -7,7 +7,6 @@ use source_key::ModelSourceKey;
 
 pub mod ffi;
 pub mod music;
-pub mod prosody;
 
 use music::{
     MusicRequestParams, MusicRunner, MusicStreamHandle, RollingAnchorStore, MUSIC_SAMPLE_RATE,
@@ -31,8 +30,6 @@ use voice_models::mock::MockPipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
 use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
-#[cfg(any(feature = "voxcpm", feature = "ming"))]
-use voice_runtime::package::ModelArch;
 #[cfg(any(feature = "voxcpm", feature = "ming", feature = "ace"))]
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
@@ -181,11 +178,6 @@ where
     {
         let container = Arc::new(QttsContainer::open(source)?);
         let arch = container.arch_str();
-        if ModelArch::from_arch_str(arch) == ModelArch::ProsodyLm {
-            return Err(TtsError::InvalidModel(
-                "QTTS model is a prosody_lm director model, not a TTS engine".into(),
-            ));
-        }
         let entry = tts_registrations(output)
             .into_iter()
             .find(|e| e.factory().supports_arch(arch))
@@ -241,8 +233,7 @@ pub fn open_tts_pipeline(
 ///
 /// Pre-registers TTS factories enabled by Cargo features (`voice_voxcpm::VoxCpmModelFactory`
 /// under `voxcpm`, `voice_ming::MingFactory` under `ming`, both under `kleidiai-backend`, and
-/// `MockModelFactory` under `mock-backend`). Prosody models are managed exclusively through
-/// [`prosody::ProsodyManager`] to preserve strict single-residency.
+/// `MockModelFactory` under `mock-backend`).
 pub fn runtime() -> &'static EngineRuntime {
     GLOBAL_RUNTIME.get_or_init(|| {
         let rt = EngineRuntime::new(DeviceProfile::probe());
@@ -267,8 +258,8 @@ pub fn load_model(
 /// [`reset_default_engine`]) and rejects if `active_streams > 0` before taking the slot.
 /// Non-default handles drop `INIT_MUTEX` BEFORE calling [`EngineRuntime::unload_take`], so
 /// arbitrary model destructors never execute under `INIT_MUTEX`. Service-owned handles that are
-/// NOT the default TTS binding (such as the active prosody proxy handle) remain protected and
-/// are rejected without their [`ProtectedHandle`] token.
+/// NOT the default TTS binding remain protected and are rejected without their
+/// [`ProtectedHandle`] token.
 pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
     let taken_default_tts = {
         let _init_guard = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1114,7 +1105,7 @@ pub fn synthesize_stream_with_control(
 }
 
 /// Open a non-blocking Pull-mode synthesis stream with explicit manual-vs-auto
-/// [`ProsodyControlIntent`], injecting the decoupled System 1 resolver when enabled.
+/// [`ProsodyControlIntent`].
 pub fn synthesize_stream_with_intent(
     req: SynthesisRequest,
     intent: ProsodyControlIntent,
@@ -1123,10 +1114,6 @@ pub fn synthesize_stream_with_intent(
     let (eng, active_stream) = current_engine_with_stream_guard()?;
     let lease = runtime().acquire_npu_lease(eng.handle)?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
-    let resolver = match &intent {
-        ProsodyControlIntent::ManualOverride(_) => None,
-        ProsodyControlIntent::FollowSettings { .. } => Some(prosody::service_resolver()),
-    };
     let alignment = ReaderAlignment::new(
         eng.pipeline.output_sample_rate(),
         std::slice::from_ref(&req.text),
@@ -1135,7 +1122,7 @@ pub fn synthesize_stream_with_intent(
     );
     let stream = eng
         .pipeline
-        .synthesize_stream_with_intent(req, intent, resolver, cancel, thermal)?;
+        .synthesize_stream_with_intent(req, intent, cancel, thermal)?;
     Ok(StreamHandle {
         inner: stream,
         alignment,
@@ -1439,13 +1426,13 @@ mod tests {
     }
 
     #[test]
-    fn voice_service_runtime_rejects_generic_prosody_factory_loading() {
+    fn voice_service_runtime_rejects_unknown_arch_factory_loading() {
         let _serial = TEST_GLOBAL_SERVICE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let err = runtime()
             .load_with_arch(
-                "prosody_lm",
+                "unknown_arch",
                 &ModelSource::FilePath("dummy.qtts".into()),
                 Path::new("."),
                 ModelLoadConfig::default(),
@@ -1460,7 +1447,7 @@ mod tests {
     fn service_tts_registrations_cover_enabled_backends() {
         for mode in [OutputMode::Contract, OutputMode::Native] {
             let regs = tts_registrations(mode);
-            for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock", "prosody_lm"] {
+            for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock"] {
                 let expected = match arch {
                     "ming_dense" => usize::from(cfg!(feature = "ming")),
                     "voxcpm2" | "voxcpm15" => usize::from(cfg!(feature = "voxcpm")),

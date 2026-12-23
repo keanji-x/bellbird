@@ -20,7 +20,6 @@ use crate::profile::{Stage, StageTimer};
 use crate::VoxCpmSharedCache;
 
 pub(super) enum VocMsg {
-    SentenceStart { gain_db: f32 },
     Patch(Vec<f32>),
     SentenceBreak { pause_ms: u32, scale_rate: f32 },
 }
@@ -174,7 +173,6 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
         total_pcm_samples: &ctx.total_pcm_samples,
     };
     let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate);
-    let mut active_gain_db = 0.0f32;
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
     let mut silence_watchdog = SilenceWatchdog::default();
@@ -185,12 +183,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
             return Err(TtsError::Cancelled);
         }
         let mut break_pause: Option<(u32, f32)> = None;
-        let mut next_gain_db: Option<f32> = None;
         match msg {
-            VocMsg::SentenceStart { gain_db } => {
-                active_gain_db = gain_db;
-                continue;
-            }
             VocMsg::SentenceBreak {
                 pause_ms,
                 scale_rate,
@@ -204,7 +197,6 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                     &mut batch_buf,
                     emitted_first,
                     &mut break_pause,
-                    &mut next_gain_db,
                 );
                 let cur_level = level();
                 let _voc_thermal_cap = if !ctx.htp_offloaded {
@@ -243,7 +235,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                 }
                 boundary.push_native(
                     &pcm_native,
-                    active_gain_db,
+                    0.0,
                     &mut obs,
                     &mut |b| emitter.emit(b),
                 )?;
@@ -254,15 +246,11 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
             boundary.finish_chunk_with_pause_ms(
                 pause_ms,
                 scale_rate,
-                active_gain_db,
+                0.0,
                 &mut obs,
                 &mut |b| emitter.emit(b),
             )?;
             decoder.reset();
-            active_gain_db = 0.0;
-        }
-        if let Some(g) = next_gain_db {
-            active_gain_db = g;
         }
     }
 
@@ -274,7 +262,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
     boundary.finish_chunk(
         BreakKind::End,
         ctx.speech_rate,
-        active_gain_db,
+        0.0,
         &mut obs,
         &mut |b| emitter.emit(b),
     )?;
@@ -303,7 +291,6 @@ fn coalesce_patches(
     batch_buf: &mut Vec<f32>,
     emitted_first: bool,
     break_pause: &mut Option<(u32, f32)>,
-    next_gain_db: &mut Option<f32>,
 ) -> usize {
     batch_buf.clear();
     batch_buf.extend_from_slice(&first_patch);
@@ -320,10 +307,6 @@ fn coalesce_patches(
                     scale_rate,
                 }) => {
                     *break_pause = Some((pause_ms, scale_rate));
-                    break;
-                }
-                Ok(VocMsg::SentenceStart { gain_db }) => {
-                    *next_gain_db = Some(gain_db);
                     break;
                 }
                 Err(_) => break,

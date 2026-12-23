@@ -5,8 +5,7 @@
 //! decoder boundaries (`decoder`), thermal thread scheduling (`thermal`), and numeric telemetry
 //! & crash breadcrumbs (`observation`, `diagnostics`).
 //!
-//! Strictly decoupled from concrete model implementations (`voice-models`, `voice-prosody`,
-//! `voice-service`).
+//! Strictly decoupled from concrete model implementations (`voice-models`, `voice-service`).
 
 pub mod accel;
 pub mod buffering;

@@ -45,6 +45,3 @@ subgraphs = [
 ]
 plugin_mode = "auto"
 litert_version = "2.5.0"
-
-[companion]
-prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"

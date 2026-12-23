@@ -8,7 +8,6 @@ Archive layout (ZIP):
   - <modelFile>.qtts     Canonical QTTS0001 model file (ZIP_STORED)
   - accel/<backend>/*    Optional precompiled accelerator artifacts (ZIP_DEFLATED)
   - voices/*             Optional built-in voice anchors (ZIP_DEFLATED)
-  - prosody/*            Optional prosody model assets (ZIP_DEFLATED)
 """
 
 from __future__ import annotations
@@ -142,6 +141,8 @@ def _is_allowed_content_path(rel: str, model_file: str, accel_backend: str) -> b
         return True
     if accel_backend != "none" and rel.startswith(f"accel/{accel_backend}/"):
         return True
+    # Allow legacy `prosody/*` entries when verifying/inspecting existing signed archives.
+    # New packs no longer accept `--prosody-dir`.
     if rel.startswith("voices/") or rel.startswith("prosody/"):
         return True
     return False
@@ -911,10 +912,6 @@ def cmd_pack(args: argparse.Namespace) -> int:
         for arc_path, src in _collect_dir_files(Path(args.voices_dir), "voices"):
             entries.append((arc_path, src, zipfile.ZIP_DEFLATED))
 
-    if args.prosody_dir:
-        for arc_path, src in _collect_dir_files(Path(args.prosody_dir), "prosody"):
-            entries.append((arc_path, src, zipfile.ZIP_DEFLATED))
-
     entries.sort(key=lambda item: item[0])
     seen: set[str] = set()
     files_map: dict[str, str] = {}
@@ -1267,7 +1264,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--model-file", help="Override basename inside archive")
     p_pack.add_argument("--accel-dir", help="Directory containing accel/<backend> files")
     p_pack.add_argument("--voices-dir", help="Optional directory of voice anchor files")
-    p_pack.add_argument("--prosody-dir", help="Optional directory of prosody files")
     p_pack.add_argument("--signing-key", help="Ed25519 PKCS8 PEM private key path")
     p_pack.add_argument(
         "--allow-unsigned-accel",

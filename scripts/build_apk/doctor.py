@@ -1325,31 +1325,7 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                         )
                     )
 
-    # 8. Optional companion or bundled prosody director model
-    if plan.with_prosody or plan.bundle_prosody:
-        mode_lbl = "Bundled" if plan.bundle_prosody else "Companion"
-        if plan.prosody_qtts and plan.prosody_qtts.is_file():
-            pinfo = inspect_qtts_header(plan.prosody_qtts)
-            checks.append(
-                CheckItem(
-                    "prosody_model",
-                    "ok",
-                    f"{mode_lbl} prosody ready: {plan.prosody_qtts.name} ({pinfo.size_bytes / (1024**2):.1f} MiB, fp={pinfo.model_fp[:12]}...)",
-                    {"path": str(plan.prosody_qtts), "model_fp": pinfo.model_fp, "bundled": plan.bundle_prosody},
-                )
-            )
-        else:
-            flag_lbl = "--bundle-prosody" if plan.bundle_prosody else "--with-prosody"
-            checks.append(
-                CheckItem(
-                    "prosody_model",
-                    "fail",
-                    f"{flag_lbl} requested but file not found: {plan.prosody_qtts}",
-                    fix="Pass `--prosody-model /path/to/qwen3_0.6b_prosody_q8_prod.qtts` or set `[paths].prosody_qtts` in `build/local.toml`.",
-                )
-            )
-
-    # 9. Optional ADB device check
+    # 8. Optional ADB device check
     if plan.push:
         online = list_online_adb_devices()
         serial, err = resolve_adb_serial(plan.adb_serial, online)

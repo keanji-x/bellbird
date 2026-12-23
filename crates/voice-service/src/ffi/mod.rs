@@ -3,7 +3,6 @@
 
 mod diagnostics;
 mod music;
-mod prosody;
 mod stream;
 mod voices;
 #[cfg(test)]
@@ -11,7 +10,6 @@ mod tests;
 
 pub use diagnostics::*;
 pub use music::*;
-pub use prosody::*;
 pub use stream::*;
 pub use voices::*;
 

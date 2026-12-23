@@ -334,6 +334,8 @@ internal object BbpackInstaller {
     private fun isAllowedContentPath(rel: String, modelFile: String, accelBackend: String): Boolean {
         if (rel == modelFile) return true
         if (accelBackend != "none" && rel.startsWith("accel/$accelBackend/")) return true
+        // Accept legacy `prosody/*` entries purely as inert verified files so existing signed
+        // `.bbpack` archives and already-installed packs continue to verify without loading them.
         if (rel.startsWith("voices/") || rel.startsWith("prosody/")) return true
         return false
     }

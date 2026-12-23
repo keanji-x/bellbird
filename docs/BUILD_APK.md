@@ -19,7 +19,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
   [4] Atomic Staging            Stage assets/voxcpm2.qtts + assets/accel/qnn/* + jniLibs (auto-cleanup)
   [5] Flutter Release Build     flutter build apk --release --target-platform android-arm64
   [6] Hard Release Gates        zipalign -P 16 · apksigner (no debug) · aapt2 (0 QUERY_ALL_PACKAGES) · SHA256
-  [7] Optional --push           Push APK (+ optional --with-prosody) to /sdcard/Download/
+  [7] Optional --push           Push APK to /sdcard/Download/
 ```
 
 ---
@@ -41,9 +41,8 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 | `voxcpm2-npu-v69` (**legacy/experimental**) | Snapdragon 8+ Gen 1 (`SM8475` / Hexagon `v69`) | Hybrid W8A16 (`LocDiT`+`LocEnc`; lacks native `W4A16`) | Full `voxcpm2.qtts` (LM runs on CPU) + compressed `v69` graphs; **excluded from official releases** |
 | `shell` | Any arm64-v8a Android (local UI/Kotlin dev only) | None (~19 MB dev shell) | Loads `.qtts` externally from app storage; **not a generic CPU release track** |
 
-> **System 1 Director (Prosody) & Size Options**:
-> - Default Full-NPU Slim APK is **`~1.72 GiB`** (`< 2 GiB`); pass `--push --with-prosody` to side-push the Q8 director (`616 MiB`) for on-device import.
-> - For an all-in-one APK with out-of-the-box director seeding, pass **`--bundle-prosody`** (embeds compressed `assets/prosody/*.qtts.bin`, total **`~2.28 GiB`**).
+> **Size Options**:
+> - Default Full-NPU Slim APK is **`~1.72 GiB`** (`< 2 GiB`).
 > - To keep duplicate CPU fallback weights inside a Full-NPU APK, pass `--no-slim-npu`.
 
 List profiles anytime:
@@ -87,7 +86,7 @@ python3 scripts/build-apk.py \
   --version v1.0.0-beta.7 \
   --build-number 7 \
   --auto-cap-ir \
-  --push --with-prosody
+  --push
 ```
 
 Outputs are written to `dist/release/<version>-<profile>/`:
@@ -221,7 +220,7 @@ Please build and push a Bellbird NPU APK for my phone using `scripts/build-apk.p
 1. Run `python3 scripts/build-apk.py --list-profiles --json` to pick the matching profile.
 2. Run `python3 scripts/build-apk.py --profile <id> --doctor --json` to inspect missing prerequisites and exact `fix` hints.
 3. Configure `build/local.toml` (gitignored) or CLI overrides until `--doctor --json` returns `"ready": true`.
-4. Run the build with `--push` (and `--with-prosody` if requested) and report the generated `build-receipt.json`.
+4. Run the build with `--push` and report the generated `build-receipt.json`.
 ```
 
 ### Key Safety Guarantees Built Into `scripts/build-apk.py`

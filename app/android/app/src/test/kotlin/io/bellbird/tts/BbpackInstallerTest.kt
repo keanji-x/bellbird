@@ -1064,7 +1064,7 @@ class BbpackInstallerTest {
             val packId = "voxcpm2-race-$i"
             val packDir = File(modelsDir, packId).apply { mkdirs() }
             // Populate a multi-file, nested-directory pack to widen the concurrent delete window.
-            for (sub in listOf("accel/qnn", "voices/sub", "prosody")) {
+            for (sub in listOf("accel/qnn", "voices/sub")) {
                 val d = File(packDir, sub).apply { mkdirs() }
                 for (f in 0 until 8) {
                     File(d, "blob_$f.bin").writeBytes(ByteArray(256) { (f + i).toByte() })
@@ -1297,5 +1297,75 @@ class BbpackInstallerTest {
         assertFalse(symSigCpu.signatureVerified)
         assertTrue(symSigCpu.signaturePresent)
         assertTrue(symSigCpu.isSignatureRejected)
+    }
+
+    @Test
+    fun legacySignedPackWithProsodyEntryVerifiesAndInstallsAsInertData() {
+        val base = tempFolder.newFolder("legacy_prosody_pack")
+        val modelsDir = File(base, "models")
+
+        val kpg = java.security.KeyPairGenerator.getInstance("Ed25519")
+        val kp = kpg.generateKeyPair()
+        val pubEncoded = kp.public.encoded
+        val rawPub = pubEncoded.copyOfRange(pubEncoded.size - 32, pubEncoded.size)
+        val pubHex = rawPub.joinToString("") { "%02x".format(it) }
+        val trustedKeys = Ed25519Verifier.parseTrustedPublicKeys(pubHex)
+
+        val model = qttsBytes()
+        val graph = "qnn-graph-data-legacy".toByteArray(StandardCharsets.UTF_8)
+        val accelManifest = ACCEL_MANIFEST_JSON.toByteArray(StandardCharsets.UTF_8)
+        val prosodyBlob = "inert-legacy-prosody-bytes".toByteArray(StandardCharsets.UTF_8)
+
+        val files = sortedMapOf(
+            "accel/qnn/accel_bundle_manifest.json" to sha256Hex(accelManifest),
+            "accel/qnn/graph.bin" to sha256Hex(graph),
+            "model.qtts" to sha256Hex(model),
+            "prosody/director.qtts.bin" to sha256Hex(prosodyBlob),
+        )
+        val filesJson = files.entries.joinToString(",") { (k, v) -> "\"$k\":\"$v\"" }
+        val manifestJson =
+            """{"accelBackend":"qnn","files":{$filesJson},"minAppVersionCode":10,"modelFile":"model.qtts","modelFp":"$FP_HEX","modelId":"voxcpm2","packId":"voxcpm2-legacy-v79","packSchemaVersion":1,"packVersion":"model-v3","qnnSdkVersion":"2.48.40","targetArch":"v79"}"""
+        val manifestBytes = manifestJson.toByteArray(StandardCharsets.UTF_8)
+
+        val signer = java.security.Signature.getInstance("Ed25519")
+        signer.initSign(kp.private)
+        signer.update(manifestBytes)
+        val sigHex = signer.sign().joinToString("") { "%02x".format(it) }
+
+        val zip = writeZip(
+            File(base, "legacy.bbpack"),
+            listOf(
+                "pack_manifest.json" to manifestBytes,
+                "pack_manifest.sig" to sigHex.toByteArray(StandardCharsets.US_ASCII),
+                "model.qtts" to model,
+                "accel/qnn/graph.bin" to graph,
+                "accel/qnn/accel_bundle_manifest.json" to accelManifest,
+                "prosody/director.qtts.bin" to prosodyBlob,
+            ),
+        )
+
+        val res = BbpackInstaller.installFromZip(
+            zipFile = zip,
+            modelsDir = modelsDir,
+            boundaryDir = base,
+            trustedPublicKeys = trustedKeys,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertTrue("Expected legacy pack with prosody/ to install cleanly: ${res.code}", res.ok)
+        assertEquals("voxcpm2-legacy-v79", res.packId)
+
+        val packDir = File(modelsDir, "voxcpm2-legacy-v79")
+        assertTrue(File(packDir, "prosody/director.qtts.bin").isFile)
+        val verified = BbpackInstaller.verifyInstalledPackDir(
+            packDir = packDir,
+            boundaryDir = base,
+            trustedPublicKeys = trustedKeys,
+            currentAppVersionCode = 10L,
+            deviceHexagonArch = "v79",
+        )
+        assertNotNull(verified)
+        assertTrue(verified!!.signatureVerified)
+        assertTrue(verified.allowsSourceAccel)
     }
 }

@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use voice_contract::{CancelToken, ProsodyRequest, ProsodyResolver, ThermalLevel, TtsError, VoiceInfo};
+use voice_contract::{CancelToken, ThermalLevel, TtsError, VoiceInfo};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
-use voice_models::text_frontend::{split_with_ranges_budget, BreakKind, ChunkBudget, Sentence};
+use voice_models::text_frontend::{split_with_ranges_budget, ChunkBudget, Sentence};
 use voice_models::voice_store::AnchorOrigin;
 use voice_models::INTER_SENTENCE_PAUSE_MS;
 use voice_runtime::accel::{AccelOffloadConfig, ExecutionProfile, PerfHint};
@@ -40,8 +40,6 @@ pub(super) struct StreamJob {
     pub(super) checking: bool,
     pub(super) text: String,
     pub(super) fallback_control: Option<String>,
-    pub(super) active_prosody: Option<Arc<dyn ProsodyResolver>>,
-    pub(super) stream_id: u64,
     pub(super) speech_rate: f32,
     pub(super) voice_id: String,
     pub(super) is_custom_voice: bool,
@@ -69,14 +67,6 @@ pub(super) struct StreamJob {
     pub(super) status: Arc<AtomicU8>,
     pub(super) output_hz: u32,
     pub(super) trace: observation::Observation,
-}
-
-struct SentenceProsodyCtx<'a> {
-    sentence_obj: &'a Sentence,
-    raw_slice: &'a str,
-    s_idx: usize,
-    lm_offloaded: bool,
-    active_prompt: Option<&'a (u64, VoxCpmVoicePrompt)>,
 }
 
 type PromptAndAudit = (Option<(u64, VoxCpmVoicePrompt)>, Option<(u64, Vec<Vec<f32>>)>);
@@ -686,7 +676,6 @@ impl StreamJob {
                 return Err(TtsError::Cancelled);
             }
             let sentence = &sentence_obj.spoken;
-            let raw_slice = self.text.get(sentence_obj.source.clone()).unwrap_or(sentence);
             let lvl = self.thermal_level();
             self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, lvl);
             if active_prompt.is_none() && !self.is_custom_voice {
@@ -729,15 +718,11 @@ impl StreamJob {
                 )?;
             }
 
-            let (sent_control, sent_pause_ms, sent_gain_db) = self.resolve_sentence_prosody(
-                eng,
-                &SentenceProsodyCtx {
-                    sentence_obj,
-                    raw_slice,
-                    s_idx,
-                    lm_offloaded,
-                    active_prompt: active_prompt.as_ref(),
-                },
+            let sent_pause_ms = sentence_obj.break_after.default_pause_ms();
+            let sent_control = select_sentence_control_for_mode(
+                self.anchor_mode,
+                self.is_custom_voice,
+                self.fallback_control.as_deref(),
             );
             self.trace.update(|s| s.style |= sent_control.is_some());
             prev_pause_ms = sent_pause_ms;
@@ -747,17 +732,6 @@ impl StreamJob {
                 sent_control.as_deref(),
             );
 
-            self.prefetch_next_sentence(sentences, s_idx, htp_offloaded, lm_offloaded);
-
-            if sent_gain_db.abs() >= 1e-3
-                && patch_tx
-                    .send(VocMsg::SentenceStart {
-                        gain_db: sent_gain_db,
-                    })
-                    .is_err()
-            {
-                return Err(TtsError::Cancelled);
-            }
             let cfg = VoxCpmGenerateConfig {
                 text: sentence.clone(),
                 retry_badcase: false, // Streaming mode yields immediately
@@ -803,106 +777,6 @@ impl StreamJob {
             *ar_pool =
                 ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(threads));
             let _ = ar_pool.pin_caller_slot();
-        }
-    }
-
-    fn resolve_sentence_prosody(
-        &self,
-        eng: &VoxCpm15Engine<'_>,
-        ctx: &SentenceProsodyCtx<'_>,
-    ) -> (Option<String>, u32, f32) {
-        let SentenceProsodyCtx {
-            sentence_obj,
-            raw_slice,
-            s_idx,
-            lm_offloaded,
-            active_prompt,
-        } = *ctx;
-        let sentence = &sentence_obj.spoken;
-        let break_pause_ms = sentence_obj.break_after.default_pause_ms();
-        let delivery = select_sentence_control_for_mode(
-            self.anchor_mode,
-            self.is_custom_voice,
-            self.fallback_control.as_deref(),
-        );
-        let (mut sent_control, sent_pause_ms, sent_gain_db, from_auto_prosody) =
-            if let Some(resolver) = self.active_prosody.as_ref() {
-                let req = ProsodyRequest {
-                    raw_text: raw_slice,
-                    spoken_text: sentence,
-                    stream_id: self.stream_id,
-                    sentence_index: s_idx,
-                    thermal: self.thermal_level(),
-                    cancel: &self.cancel,
-                    timeout_ms: 450,
-                };
-                if let Some(dec) = resolver.resolve(&req) {
-                    let effective_pause = match sentence_obj.break_after {
-                        BreakKind::Clause => dec.pause_after_ms.min(break_pause_ms),
-                        BreakKind::Paragraph => dec.pause_after_ms.max(break_pause_ms),
-                        BreakKind::End => 0,
-                        _ => dec.pause_after_ms,
-                    };
-                    (
-                        dec.control_prompt
-                            .as_deref()
-                            .and_then(voice_models::style::sanitize_control_prompt),
-                        effective_pause,
-                        dec.gain_db,
-                        true,
-                    )
-                } else {
-                    (delivery, break_pause_ms, 0.0, false)
-                }
-            } else {
-                (delivery, break_pause_ms, 0.0, false)
-            };
-
-        // Drop optional auto-prosody control tag when adding it would leave fewer
-        // than 64 HTP decode slots (never altering OFF or ManualOverride paths).
-        if from_auto_prosody && lm_offloaded {
-            let htp_max_seq = eng.external_lm_max_seq().unwrap_or(256);
-            const MIN_HTP_DECODE_HEADROOM: usize = 64;
-            if let Some(ref ctrl) = sent_control {
-                let ref_patches = active_prompt.map_or(0, |(_, p)| p.prompt_patches.len());
-                let exact_prefill = eng.exact_controlled_prefill_len(ref_patches, sentence, ctrl);
-                if exact_prefill + MIN_HTP_DECODE_HEADROOM > htp_max_seq {
-                    sent_control = None;
-                }
-            }
-        }
-        (sent_control, sent_pause_ms, sent_gain_db)
-    }
-
-    fn prefetch_next_sentence(
-        &self,
-        sentences: &[Sentence],
-        s_idx: usize,
-        htp_offloaded: bool,
-        lm_offloaded: bool,
-    ) {
-        // Intra-paragraph 1-sentence async lookahead while Full-NPU HTP synthesizes
-        // sentence `i`. Only prefetch when BOTH LocDiT and LM run on HTP so
-        // hybrid/CPU-fallback devices never contend with System 1 CPU threads.
-        if htp_offloaded && lm_offloaded {
-            if let (Some(resolver), Some(next_sent)) =
-                (self.active_prosody.as_ref(), sentences.get(s_idx + 1))
-            {
-                let next_raw = self
-                    .text
-                    .get(next_sent.source.clone())
-                    .unwrap_or(&next_sent.spoken);
-                let next_req = ProsodyRequest {
-                    raw_text: next_raw,
-                    spoken_text: &next_sent.spoken,
-                    stream_id: self.stream_id,
-                    sentence_index: s_idx + 1,
-                    thermal: self.thermal_level(),
-                    cancel: &self.cancel,
-                    timeout_ms: 450,
-                };
-                resolver.prefetch(&next_req);
-            }
         }
     }
 }

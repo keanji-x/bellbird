@@ -543,7 +543,6 @@ def build_bbpack_archive(
     accel_bundle_dir: Optional[Path] = None,
     qnn_sdk_version: str = "",
     voices_dir: Optional[Path] = None,
-    prosody_qtts: Optional[Path] = None,
     signing_key: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Build and optionally Ed25519-sign a `.bbpack` archive via `scripts/bbpack.py`."""
@@ -594,16 +593,6 @@ def build_bbpack_archive(
                 for p in anchors:
                     _link_or_copy(p, voices_stage / p.name)
                 cmd.extend(["--voices-dir", str(voices_stage)])
-
-        if prosody_qtts is not None and (prosody_qtts.exists() or prosody_qtts.is_symlink()):
-            _assert_direct_regular_file(prosody_qtts)
-            prosody_stage = stage_root / "prosody"
-            prosody_stage.mkdir(parents=True, exist_ok=True)
-            bundled_name = (
-                prosody_qtts.name if prosody_qtts.name.endswith(".qtts.bin") else f"{prosody_qtts.stem}.qtts.bin"
-            )
-            _link_or_copy(prosody_qtts, prosody_stage / bundled_name)
-            cmd.extend(["--prosody-dir", str(prosody_stage)])
 
         pack_env = os.environ.copy()
         if signing_key is not None and signing_key.is_file():
@@ -966,15 +955,12 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                         or manifest["runtime_compat"]["qnn_sdk_version"] != lock["qnn_sdk_version"]):
                     raise ValueError("Staged model or QNN settings do not match the recipe")
 
-        prosody_bundled_fp: Optional[str] = None
         effective_runtime_libs: List[str] = []
         bundled_hexagon_arches: List[str] = []
         key_props = _repo_root() / "app" / "android" / "key.properties"
 
         if is_bbpack:
             assert effective_model_qtts is not None
-            if plan.bundle_prosody and plan.prosody_qtts is not None:
-                prosody_bundled_fp = inspect_qtts_header(plan.prosody_qtts).model_fp
             qnn_sdk_version = ""
             manifest_path = bundle_stage_dir / "accel_bundle_manifest.json"
             if plan.accel_backend != "none" and manifest_path.is_file():
@@ -999,7 +985,6 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 accel_bundle_dir=bundle_stage_dir if plan.accel_backend != "none" else None,
                 qnn_sdk_version=qnn_sdk_version,
                 voices_dir=plan.voices_dir,
-                prosody_qtts=plan.prosody_qtts if plan.bundle_prosody else None,
                 signing_key=plan.bbpack_signing_key,
             )
             actual_cert_sha = ""
@@ -1030,23 +1015,6 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     staged_dirs.append(voices_dst)
                     for p in anchors:
                         _link_or_copy(p, voices_dst / p.name)
-
-            if plan.bundle_prosody and not is_core:
-                assert plan.prosody_qtts is not None
-                prosody_dir = assets_dir / "prosody"
-                if prosody_dir.exists():
-                    raise FileExistsError(f"Refusing to overwrite pre-existing {prosody_dir}")
-                prosody_dir.mkdir(parents=True, exist_ok=True)
-                staged_dirs.append(prosody_dir)
-                # Store as `.qtts.bin` so Gradle Deflate-compresses it inside the APK (~44 MiB smaller)
-                # while ProsodyModelManager streams & validates it once into filesDir/prosody_models/.
-                bundled_name = (
-                    plan.prosody_qtts.name
-                    if plan.prosody_qtts.name.endswith(".qtts.bin")
-                    else f"{plan.prosody_qtts.stem}.qtts.bin"
-                )
-                _link_or_copy(plan.prosody_qtts, prosody_dir / bundled_name)
-                prosody_bundled_fp = inspect_qtts_header(plan.prosody_qtts).model_fp
 
             if plan.accel_backend != "none":
                 assert plan.runtime_libs_dir is not None
@@ -1224,15 +1192,6 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 label=f"Pushing APK to {serial}:{remote_apk}",
             )
             pushed_paths.append(f"{serial}:{remote_apk}")
-            if plan.with_prosody:
-                assert plan.prosody_qtts is not None
-                remote_prosody = f"/sdcard/Download/{plan.prosody_qtts.name}"
-                _call_run(
-                    ["adb", "-s", serial, "push", str(plan.prosody_qtts), remote_prosody],
-                    env=base_env,
-                    label=f"Pushing prosody model to {serial}:{remote_prosody}",
-                )
-                pushed_paths.append(f"{serial}:{remote_prosody}")
 
         receipt = {
             "quantization": recipe_receipt,
@@ -1268,8 +1227,6 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "model_bytes": qtts_info.size_bytes if qtts_info else 0,
             "slim_npu": False if is_core else plan.slim_npu,
             "quantize_embed_q8": False if is_core else plan.quantize_embed_q8,
-            "bundle_prosody": plan.bundle_prosody,
-            "prosody_fp": prosody_bundled_fp,
             "voice_cloning": qtts_info.has_encoder if qtts_info else False,
             "pushed": pushed_paths,
         }

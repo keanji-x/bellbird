@@ -19,7 +19,6 @@ python_onnx = ""
 [paths]
 # Global fallback paths shared across profiles
 qtts = "target/models/voxcpm2_with_enc.qtts"
-prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"
 
 # Per-profile overrides (key matches `[profile].id`)
 [paths.by_profile.voxcpm2-npu-v79]

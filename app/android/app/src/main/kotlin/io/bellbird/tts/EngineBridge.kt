@@ -671,27 +671,6 @@ object EngineBridge {
         outStatus: IntArray,
     ): Long
 
-    @JvmStatic
-    external fun nativeProsodySetConfig(mode: Int, intensity: Int): Int
-
-    @JvmStatic
-    external fun nativeProsodyLoadPath(modelPath: String): Int
-
-    @JvmStatic
-    external fun nativeProsodyLoadFd(fd: Int, offset: Long, len: Long, label: String?): Int
-
-    @JvmStatic
-    external fun nativeProsodyUnload(): Int
-
-    @JvmStatic
-    external fun nativeProsodyStatusJson(): String
-
-    @JvmStatic
-    external fun nativeProsodyInspectJson(modelPath: String): String
-
-    @JvmStatic
-    external fun nativeProsodyValidateFileJson(modelPath: String): String
-
     /** Opt in on a newly opened preview handle only, before the first pull. */
     @JvmStatic
     external fun nativeEnableAudiobookBuffer(streamPtr: Long): Int
