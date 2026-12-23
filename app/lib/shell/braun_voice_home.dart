@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../features/tts_reading/home_playback_controller.dart';
 import '../features/models/model_store_controller.dart';
 import '../features/infinity_fm/music_radio_controller.dart';
+import '../features/infinity_fm/music_radio_models.dart';
 import '../core/l10n/app_strings.dart';
 import '../core/capabilities/model_capabilities.dart';
 import '../core/capabilities/terminal_workspace.dart';
@@ -17,6 +18,7 @@ import '../features/voice_studio/role_api.dart';
 import '../core/platform/tts_platform_channel.dart';
 import '../core/design/morandi_palettes.dart';
 import '../features/tts_reading/excerpt_editor_sheet.dart';
+import '../features/infinity_fm/fm_station_sheets.dart';
 import '../features/infinity_fm/infinity_fm_workspace.dart';
 import '../features/infinity_fm/lyric_stationery_sheet.dart';
 import '../features/models/model_info_sheet.dart';
@@ -474,7 +476,47 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       ),
     );
     if (!mounted || nextTune == null) return;
-    await _musicCtrl.applyTune(nextTune);
+    await _musicCtrl.applyTune(nextTune, startImmediately: true);
+  }
+
+  Future<void> _openFmBandDirectory() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await showFmBandDirectorySheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      stations: _musicCtrl.stations,
+      activeStationId: _musicCtrl.station.id,
+      languageController: _effectiveLanguageController,
+      onSelect: (st) => unawaited(_musicCtrl.selectPreset(st.id)),
+      onEdit: (st) => unawaited(_editStationFromDirectory(st)),
+    );
+  }
+
+  Future<void> _editStationFromDirectory(FmStation st) async {
+    if (!mounted) return;
+    final res = await showFmStationEditorSheet(
+      context: context,
+      palette: st.palette,
+      allStations: _musicCtrl.stations,
+      existingStation: st,
+      hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride(st.id),
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || res == null) return;
+    if (res is FmStationSaved) {
+      await _musicCtrl.saveStationEdit(
+        id: st.id,
+        frequencyMhz: res.frequencyMhz,
+        customName: res.name,
+        caption: res.caption,
+        bpm: res.bpm,
+        paletteIndex: res.paletteIndex,
+      );
+    } else if (res is FmStationRestored) {
+      await _musicCtrl.restoreBuiltInStation(st.id);
+    } else if (res is FmStationDeleted) {
+      await _musicCtrl.deleteCustomStation(st.id);
+    }
   }
 
   Future<void> _openRadioLibrarySheet({int initialTab = 0}) async {
@@ -503,7 +545,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           customLyrics: draft.rawLyrics,
           activeLyricId: draft.id,
         );
-        unawaited(_musicCtrl.applyTune(nextTune));
+        unawaited(_musicCtrl.applyTune(nextTune, startImmediately: true));
       },
       onSwitchToInstrumental: () {
         final nextTune = _musicCtrl.tune.copyWith(
@@ -531,12 +573,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       title: res.title,
       rawLyrics: res.rawLyrics,
     );
-    if (!mounted || !res.saveAndSing) return;
+    if (!mounted || draft == null || !res.saveAndSing) return;
     await _musicCtrl.applyTune(
       _musicCtrl.tune.copyWith(
         customLyrics: draft.rawLyrics,
         activeLyricId: draft.id,
       ),
+      startImmediately: true,
     );
   }
 
@@ -671,6 +714,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         controller: _musicCtrl,
         onOpenTune: _openRadioTuneSheet,
         onOpenLibrary: _openRadioLibrarySheet,
+        onOpenBandDirectory: _openFmBandDirectory,
         onSaveFavorite: () => unawaited(_saveCurrentRadioClip()),
       );
     }

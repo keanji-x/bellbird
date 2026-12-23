@@ -99,6 +99,11 @@ class FmStationStore {
     return double.parse(snapped.toStringAsFixed(1));
   }
 
+  bool get isCustomStationLimitReached =>
+      _customStations.length >= maxCustomStations;
+
+  bool get isUserLyricLimitReached => _userLyrics.length >= maxUserLyrics;
+
   /// All stations (7 built-ins with overrides + user custom stations), sorted
   /// ascending by FM frequency.
   List<FmStation> get stations {
@@ -196,7 +201,7 @@ class FmStationStore {
   }
 
   /// Creates a new custom FM station on a free frequency.
-  /// Returns `null` if the frequency is already occupied or the cap is reached.
+  /// Returns `null` if the frequency is occupied, name/caption empty, or cap hit.
   FmStation? addCustomStation({
     required double frequencyMhz,
     required String name,
@@ -208,9 +213,10 @@ class FmStationStore {
     String defaultLyrics = '',
     int? nowMs,
   }) {
-    if (_customStations.length >= maxCustomStations) return null;
+    if (isCustomStationLimitReached) return null;
     final cleanName = name.trim();
-    if (cleanName.isEmpty) return null;
+    final cleanCaption = caption.trim();
+    if (cleanName.isEmpty || cleanCaption.isEmpty) return null;
     final snapped = snapFrequency(frequencyMhz);
     if (isFrequencyOccupied(snapped)) return null;
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
@@ -219,7 +225,7 @@ class FmStationStore {
       id: id,
       frequencyMhz: snapped,
       customName: cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
-      caption: caption.trim(),
+      caption: cleanCaption,
       bpm: bpm.clamp(40, 240),
       keyscale: keyscale.trim().isNotEmpty ? keyscale.trim() : 'C minor',
       timesignature: timesignature.trim().isNotEmpty
@@ -235,7 +241,7 @@ class FmStationStore {
 
   /// Updates either a built-in station (persisting an override while keeping
   /// its official frequency) or a custom station (including moving to a free
-  /// frequency). Returns `null` when validation fails.
+  /// frequency). Blank caption preserves the station's existing caption.
   FmStation? updateStation({
     required String id,
     double? frequencyMhz,
@@ -245,6 +251,12 @@ class FmStationStore {
     int? paletteIndex,
     String? defaultLyrics,
   }) {
+    String keepCaption(String? next, String existing) {
+      if (next == null) return existing;
+      final trimmed = next.trim();
+      return trimmed.isNotEmpty ? trimmed : existing;
+    }
+
     final isDef = FmStation.defaultStations.any((d) => d.id == id);
     if (isDef) {
       final base = stationById(id);
@@ -253,7 +265,7 @@ class FmStationStore {
         customName: (cleanName != null && cleanName.isNotEmpty)
             ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
             : base.customName,
-        caption: caption != null ? caption.trim() : base.caption,
+        caption: keepCaption(caption, base.caption),
         bpm: bpm?.clamp(40, 240) ?? base.bpm,
         paletteIndex: paletteIndex != null
             ? paletteIndex.abs() % 5
@@ -279,7 +291,7 @@ class FmStationStore {
       customName: (cleanName != null && cleanName.isNotEmpty)
           ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
           : current.customName,
-      caption: caption != null ? caption.trim() : current.caption,
+      caption: keepCaption(caption, current.caption),
       bpm: bpm?.clamp(40, 240) ?? current.bpm,
       paletteIndex: paletteIndex != null
           ? paletteIndex.abs() % 5
@@ -302,19 +314,20 @@ class FmStationStore {
     return _customStations.length != before;
   }
 
-  /// Creates or updates a user lyric draft. If [id] refers to a built-in sample
-  /// or is null, saves a new editable user draft without mutating the sample.
-  LyricDraft saveLyricDraft({
+  /// Creates or updates a user lyric draft. Never silently evicts older drafts:
+  /// returns `null` when inserting a new draft at [maxUserLyrics].
+  LyricDraft? saveLyricDraft({
     String? id,
     required String title,
     required String rawLyrics,
     int? nowMs,
   }) {
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final cleanLyrics = rawLyrics.trim();
+    if (cleanLyrics.isEmpty) return null;
     final cleanTitle = title.trim().isNotEmpty ? title.trim() : 'Untitled';
     final cappedTitle =
         cleanTitle.length > 40 ? cleanTitle.substring(0, 40) : cleanTitle;
-    final cleanLyrics = rawLyrics.trim();
     final existingIdx = (id != null && _safeIdRe.hasMatch(id))
         ? _userLyrics.indexWhere((d) => d.id == id)
         : -1;
@@ -327,6 +340,7 @@ class FmStationStore {
       _userLyrics[existingIdx] = updated;
       return updated;
     }
+    if (isUserLyricLimitReached) return null;
     final newId =
         (id != null &&
                 _safeIdRe.hasMatch(id) &&
@@ -341,9 +355,6 @@ class FmStationStore {
       updatedAtMs: ts,
     );
     _userLyrics.insert(0, created);
-    if (_userLyrics.length > maxUserLyrics) {
-      _userLyrics.removeLast();
-    }
     return created;
   }
 
@@ -371,8 +382,8 @@ class FmStationStore {
     });
   }
 
-  /// Hydrates store state from a persisted JSON string. Corrupt or unknown
-  /// entries are skipped gracefully without throwing.
+  /// Hydrates store state from a persisted JSON string. Each entry is parsed
+  /// independently so one corrupt record never blocks subsequent valid entries.
   void loadFromJsonString(String? raw) {
     if (raw == null || raw.trim().isEmpty) return;
     try {
@@ -386,50 +397,65 @@ class FmStationStore {
       final rawOverrides = decoded['builtInOverrides'];
       if (rawOverrides is Map) {
         for (final entry in rawOverrides.entries) {
-          final id = entry.key?.toString() ?? '';
-          final def = FmStation.defaultStations
-              .where((d) => d.id == id)
-              .firstOrNull;
-          if (def == null || entry.value is! Map) continue;
-          final parsed = FmStation.fromJson(
-            entry.value as Map,
-            fallback: def,
-            isBuiltIn: true,
-          );
-          if (parsed != null) _builtInOverrides[id] = parsed;
+          try {
+            final id = entry.key?.toString() ?? '';
+            final def = FmStation.defaultStations
+                .where((d) => d.id == id)
+                .firstOrNull;
+            if (def == null || entry.value is! Map) continue;
+            final parsed = FmStation.fromJson(
+              entry.value as Map,
+              fallback: def,
+              isBuiltIn: true,
+            );
+            if (parsed != null) _builtInOverrides[id] = parsed;
+          } catch (_) {
+            // Skip malformed single override without dropping others.
+          }
         }
       }
 
       final rawCustom = decoded['customStations'];
       if (rawCustom is List) {
         for (final item in rawCustom) {
-          if (item is! Map) continue;
-          final parsed = FmStation.fromJson(item, isBuiltIn: false);
-          if (parsed == null) continue;
-          if (!_safeIdRe.hasMatch(parsed.id)) continue;
-          if (_customStations.length >= maxCustomStations) break;
-          _customStations.add(parsed);
+          try {
+            if (item is! Map) continue;
+            final parsed = FmStation.fromJson(item, isBuiltIn: false);
+            if (parsed == null || !_safeIdRe.hasMatch(parsed.id)) continue;
+            if (_customStations.length >= maxCustomStations) break;
+            _customStations.add(parsed);
+          } catch (_) {
+            // Skip malformed single station without dropping others.
+          }
         }
       }
 
       final rawLyrics = decoded['lyrics'];
       if (rawLyrics is List) {
         for (final item in rawLyrics) {
-          if (item is! Map) continue;
-          final draft = LyricDraft.fromJson(item);
-          if (draft == null || !_safeIdRe.hasMatch(draft.id)) continue;
-          if (_userLyrics.length >= maxUserLyrics) break;
-          _userLyrics.add(draft);
+          try {
+            if (item is! Map) continue;
+            final draft = LyricDraft.fromJson(item);
+            if (draft == null || !_safeIdRe.hasMatch(draft.id)) continue;
+            if (_userLyrics.length >= maxUserLyrics) break;
+            _userLyrics.add(draft);
+          } catch (_) {
+            // Skip malformed single draft without dropping others.
+          }
         }
       }
 
       final rawProbes = decoded['probes'];
       if (rawProbes is Map) {
         for (final mode in MusicRenderMode.values) {
-          final entry = rawProbes[mode.name];
-          if (entry is! Map) continue;
-          final rec = MusicQualityProbeRecord.fromJson(mode, entry);
-          if (rec != null) _probeRecords[mode] = rec;
+          try {
+            final entry = rawProbes[mode.name];
+            if (entry is! Map) continue;
+            final rec = MusicQualityProbeRecord.fromJson(mode, entry);
+            if (rec != null) _probeRecords[mode] = rec;
+          } catch (_) {
+            // Skip malformed single probe record without dropping others.
+          }
         }
       }
     } catch (_) {

@@ -15,6 +15,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     required this.controller,
     required this.onOpenTune,
     required this.onOpenLibrary,
+    required this.onOpenBandDirectory,
     required this.onSaveFavorite,
   }) : viewState = InfinityFmViewState.fromController(controller);
 
@@ -22,6 +23,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final InfinityFmViewState viewState;
   final VoidCallback onOpenTune;
   final VoidCallback onOpenLibrary;
+  final VoidCallback onOpenBandDirectory;
   final VoidCallback onSaveFavorite;
 
   @override
@@ -45,7 +47,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       isMusic: true,
       playing: controller.isPlaying,
       amplitude: viewState.amplitude,
-      onSelect: onOpenLibrary,
+      onSelect: onOpenBandDirectory,
       onCreate: null,
     );
   }

@@ -6,15 +6,149 @@ import '../../core/design/sheet_container.dart';
 import 'fm_station_store.dart';
 import 'music_radio_models.dart';
 
-/// Braun RT 20-inspired linear etched FM tuning ruler (`88.0 — 108.0 MHz`).
-///
-/// Supports two cohesive modes:
-/// 1. Station-snapping mode (`stations` non-empty): official stations render as
-///    subtle dots, custom stations render as double-ring `◉`, dragging snaps to
-///    the nearest station with tactile micro-haptics.
-/// 2. Free-frequency picker mode (`occupiedFrequencies` provided): renders
-///    occupied slots as muted dots and snaps the needle strictly to the closest
-///    unoccupied `0.2 MHz` frequency.
+/// Shared hairline and typography tokens for Infinity FM Braun drawers.
+Color braunHairline([double alpha = 0.14]) => sheetInk.withValues(alpha: alpha);
+
+const TextStyle kBraunSectionLabel = TextStyle(
+  color: sheetMuted,
+  fontSize: 12,
+  fontWeight: FontWeight.w500,
+);
+
+const List<FontFeature> kTabularNums = [FontFeature.tabularFigures()];
+
+/// Compact section header row: muted label on the left, optional trailing action/readout.
+class BraunSectionRow extends StatelessWidget {
+  const BraunSectionRow({
+    super.key,
+    required this.label,
+    this.trailing,
+  });
+
+  final String label;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: kBraunSectionLabel,
+          ),
+        ),
+        if (trailing != null) ...[
+          const SizedBox(width: 8),
+          Flexible(
+            child: Align(
+              alignment: Alignment.centerRight,
+              widthFactor: 1.0,
+              child: trailing!,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Hairline-framed multiline prompt box reused across Composer & Station Editor.
+class BraunPromptBox extends StatelessWidget {
+  const BraunPromptBox({
+    super.key,
+    required this.fieldKey,
+    required this.controller,
+    required this.hintText,
+    this.minLines = 2,
+    this.maxLines = 3,
+    this.onChanged,
+  });
+
+  final Key fieldKey;
+  final TextEditingController controller;
+  final String hintText;
+  final int minLines;
+  final int maxLines;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      decoration: BoxDecoration(
+        color: sheetInk.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: braunHairline(), width: 0.8),
+      ),
+      child: TextField(
+        key: fieldKey,
+        controller: controller,
+        onChanged: onChanged,
+        minLines: minLines,
+        maxLines: maxLines,
+        style: const TextStyle(color: sheetInk, fontSize: 13.5, height: 1.45),
+        decoration: InputDecoration(
+          border: InputBorder.none,
+          isDense: true,
+          contentPadding: EdgeInsets.zero,
+          hintText: hintText,
+          hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.56)),
+        ),
+      ),
+    );
+  }
+}
+
+void _drawRulerNeedle(Canvas canvas, double x, double top, double bottom, Color accent) {
+  canvas.drawLine(
+    Offset(x, top),
+    Offset(x, bottom),
+    Paint()
+      ..color = accent.withValues(alpha: 0.24)
+      ..strokeWidth = 4.0
+      ..strokeCap = StrokeCap.round,
+  );
+  canvas.drawLine(
+    Offset(x, top),
+    Offset(x, bottom),
+    Paint()
+      ..color = accent
+      ..strokeWidth = 1.7
+      ..strokeCap = StrokeCap.round,
+  );
+}
+
+void _drawAxisLabels(
+  Canvas canvas,
+  Size size,
+  double left,
+  double usable,
+  List<int> labels,
+  double Function(int) norm,
+  double y,
+) {
+  for (final v in labels) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: '$v',
+        style: TextStyle(
+          color: sheetMuted.withValues(alpha: 0.76),
+          fontSize: 10.0,
+          fontFeatures: kTabularNums,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final dx = (left + usable * norm(v) - tp.width / 2).clamp(0.0, size.width - tp.width);
+    tp.paint(canvas, Offset(dx, y));
+  }
+}
+
+/// Linear etched FM ruler (`88.0 — 108.0 MHz`) supporting both station-snapping
+/// mode (`◉` custom rings) and free-frequency picker mode (occupied slots skipped).
 class BraunFmRuler extends StatelessWidget {
   const BraunFmRuler({
     super.key,
@@ -26,7 +160,7 @@ class BraunFmRuler extends StatelessWidget {
     this.onSelectStation,
     this.onLongPressStation,
     this.onPickFrequency,
-    this.height = 48,
+    this.height = 46,
   });
 
   final Color accent;
@@ -39,113 +173,94 @@ class BraunFmRuler extends StatelessWidget {
   final ValueChanged<double>? onPickFrequency;
   final double height;
 
-  bool get _isFreeFreqMode => occupiedFrequencies != null;
+  static double _norm(double f) => ((f - FmStationStore.minFrequencyMhz) /
+          (FmStationStore.maxFrequencyMhz - FmStationStore.minFrequencyMhz))
+      .clamp(0.0, 1.0);
 
-  static double _normForFreq(double freq) =>
-      ((freq - FmStationStore.minFrequencyMhz) /
-              (FmStationStore.maxFrequencyMhz - FmStationStore.minFrequencyMhz))
-          .clamp(0.0, 1.0);
+  double _freqAt(double dx, double w) =>
+      FmStationStore.minFrequencyMhz +
+      ((dx - 8.0) / (w - 16.0).clamp(1.0, double.infinity)).clamp(0.0, 1.0) *
+          (FmStationStore.maxFrequencyMhz - FmStationStore.minFrequencyMhz);
 
-  double _freqAtLocalX(double localX, double width) {
-    final usable = (width - 16.0).clamp(1.0, double.infinity);
-    final t = ((localX - 8.0) / usable).clamp(0.0, 1.0);
-    return FmStationStore.minFrequencyMhz +
-        t * (FmStationStore.maxFrequencyMhz - FmStationStore.minFrequencyMhz);
+  FmStation? _nearest(double dx, double w) {
+    if (stations.isEmpty) return null;
+    final target = _freqAt(dx, w);
+    FmStation best = stations.first;
+    var bestD = (best.frequencyMhz - target).abs();
+    for (final st in stations.skip(1)) {
+      final d = (st.frequencyMhz - target).abs();
+      if (d < bestD) {
+        best = st;
+        bestD = d;
+      }
+    }
+    return best;
   }
 
-  void _handleDragOrTap(double localX, double width) {
-    final targetFreq = _freqAtLocalX(localX, width);
-    if (_isFreeFreqMode) {
+  void _handleInput(double dx, double w) {
+    if (occupiedFrequencies != null) {
       final cb = onPickFrequency;
       if (cb == null) return;
-      final snapped = _nearestFree(targetFreq, occupiedFrequencies!);
-      if ((snapped - frequencyMhz).abs() >= 0.05) {
+      final occ = occupiedFrequencies!;
+      final base = FmStationStore.snapFrequency(_freqAt(dx, w));
+      bool taken(double f) => occ.any((o) => (o - f).abs() < 0.15);
+      double picked = base;
+      if (taken(base)) {
+        for (int d = 1; d <= 100; d++) {
+          final up = FmStationStore.snapFrequency(base + d * 0.2);
+          if (up <= FmStationStore.maxFrequencyMhz && !taken(up)) {
+            picked = up;
+            break;
+          }
+          final dn = FmStationStore.snapFrequency(base - d * 0.2);
+          if (dn >= FmStationStore.minFrequencyMhz && !taken(dn)) {
+            picked = dn;
+            break;
+          }
+        }
+      }
+      if ((picked - frequencyMhz).abs() >= 0.05) {
         HapticFeedback.selectionClick();
-        cb(snapped);
+        cb(picked);
       }
       return;
     }
-    if (stations.isEmpty || onSelectStation == null) return;
-    FmStation nearest = stations.first;
-    double bestDist = (nearest.frequencyMhz - targetFreq).abs();
-    for (final st in stations.skip(1)) {
-      final d = (st.frequencyMhz - targetFreq).abs();
-      if (d < bestDist) {
-        bestDist = d;
-        nearest = st;
-      }
-    }
-    if (nearest.id != activeStationId) {
+    final hit = _nearest(dx, w);
+    if (hit != null && hit.id != activeStationId && onSelectStation != null) {
       HapticFeedback.selectionClick();
-      onSelectStation!(nearest);
+      onSelectStation!(hit);
     }
-  }
-
-  void _handleLongPress(double localX, double width) {
-    if (_isFreeFreqMode || stations.isEmpty || onLongPressStation == null) {
-      return;
-    }
-    final targetFreq = _freqAtLocalX(localX, width);
-    FmStation nearest = stations.first;
-    double bestDist = (nearest.frequencyMhz - targetFreq).abs();
-    for (final st in stations.skip(1)) {
-      final d = (st.frequencyMhz - targetFreq).abs();
-      if (d < bestDist) {
-        bestDist = d;
-        nearest = st;
-      }
-    }
-    if (bestDist <= 1.2) {
-      HapticFeedback.mediumImpact();
-      onLongPressStation!(nearest);
-    }
-  }
-
-  static double _nearestFree(double target, List<double> occupied) {
-    final base = FmStationStore.snapFrequency(target);
-    bool isTaken(double f) => occupied.any((o) => (o - f).abs() < 0.15);
-    if (!isTaken(base)) return base;
-    for (int d = 1; d <= 100; d++) {
-      final up = FmStationStore.snapFrequency(
-        base + d * FmStationStore.frequencyStepMhz,
-      );
-      if (up <= FmStationStore.maxFrequencyMhz && !isTaken(up)) return up;
-      final down = FmStationStore.snapFrequency(
-        base - d * FmStationStore.frequencyStepMhz,
-      );
-      if (down >= FmStationStore.minFrequencyMhz && !isTaken(down)) return down;
-    }
-    return base;
   }
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : 260.0;
+      builder: (_, c) {
+        final w = c.maxWidth.isFinite ? c.maxWidth : 260.0;
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (d) => _handleDragOrTap(d.localPosition.dx, width),
-          onHorizontalDragStart: (d) =>
-              _handleDragOrTap(d.localPosition.dx, width),
-          onHorizontalDragUpdate: (d) =>
-              _handleDragOrTap(d.localPosition.dx, width),
-          onLongPressStart: (d) => _handleLongPress(d.localPosition.dx, width),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: height),
-            child: SizedBox(
-              width: width,
-              height: height,
-              child: CustomPaint(
-                painter: _FmRulerPainter(
-                  accent: accent,
-                  cursorNorm: _normForFreq(frequencyMhz),
-                  stations: stations,
-                  activeStationId: activeStationId,
-                  occupiedFrequencies: occupiedFrequencies,
-                ),
+          onTapDown: (d) => _handleInput(d.localPosition.dx, w),
+          onHorizontalDragStart: (d) => _handleInput(d.localPosition.dx, w),
+          onHorizontalDragUpdate: (d) => _handleInput(d.localPosition.dx, w),
+          onLongPressStart: onLongPressStation == null || occupiedFrequencies != null
+              ? null
+              : (d) {
+                  final hit = _nearest(d.localPosition.dx, w);
+                  if (hit != null && (hit.frequencyMhz - _freqAt(d.localPosition.dx, w)).abs() <= 1.2) {
+                    HapticFeedback.mediumImpact();
+                    onLongPressStation!(hit);
+                  }
+                },
+          child: SizedBox(
+            width: w,
+            height: height,
+            child: CustomPaint(
+              painter: _FmRulerPainter(
+                accent: accent,
+                cursorNorm: _norm(frequencyMhz),
+                stations: stations,
+                activeStationId: activeStationId,
+                occupied: occupiedFrequencies,
               ),
             ),
           ),
@@ -161,134 +276,78 @@ class _FmRulerPainter extends CustomPainter {
     required this.cursorNorm,
     required this.stations,
     required this.activeStationId,
-    required this.occupiedFrequencies,
+    required this.occupied,
   });
 
   final Color accent;
   final double cursorNorm;
   final List<FmStation> stations;
   final String? activeStationId;
-  final List<double>? occupiedFrequencies;
-
-  static const _majorLabels = [88, 92, 96, 100, 104, 108];
+  final List<double>? occupied;
 
   @override
   void paint(Canvas canvas, Size size) {
     const left = 8.0;
     final usable = size.width - left * 2;
     if (usable <= 0) return;
-
-    const centerY = 17.0;
-    final tickPaint = Paint()..strokeCap = StrokeCap.round;
-
-    // Hairline horizontal scale spine
+    const cy = 16.0;
     canvas.drawLine(
-      Offset(left, centerY),
-      Offset(left + usable, centerY),
+      Offset(left, cy),
+      Offset(left + usable, cy),
       Paint()
         ..color = sheetInk.withValues(alpha: 0.16)
         ..strokeWidth = 0.8,
     );
-
-    // 40 etched ticks (0.5 MHz visual cadence)
+    final tick = Paint()..strokeCap = StrokeCap.round;
     for (int i = 0; i <= 40; i++) {
-      final t = i / 40.0;
-      final x = left + usable * t;
-      final isMajor = i % 8 == 0;
-      final isMid = !isMajor && i % 4 == 0;
-      final halfH = isMajor ? 7.5 : (isMid ? 4.8 : 2.8);
-      tickPaint
-        ..color = sheetInk.withValues(
-          alpha: isMajor ? 0.42 : (isMid ? 0.25 : 0.16),
-        )
-        ..strokeWidth = isMajor ? 1.0 : 0.8;
-      canvas.drawLine(
-        Offset(x, centerY - halfH),
-        Offset(x, centerY + halfH),
-        tickPaint,
-      );
+      final x = left + usable * (i / 40.0);
+      final major = i % 8 == 0;
+      final mid = !major && i % 4 == 0;
+      final hh = major ? 7.0 : (mid ? 4.5 : 2.6);
+      tick
+        ..color = sheetInk.withValues(alpha: major ? 0.40 : (mid ? 0.24 : 0.15))
+        ..strokeWidth = major ? 1.0 : 0.8;
+      canvas.drawLine(Offset(x, cy - hh), Offset(x, cy + hh), tick);
     }
-
-    // Station dots or occupied frequency markers
-    if (occupiedFrequencies != null) {
-      for (final f in occupiedFrequencies!) {
-        final x = left + usable * BraunFmRuler._normForFreq(f);
+    if (occupied != null) {
+      for (final f in occupied!) {
         canvas.drawCircle(
-          Offset(x, centerY),
-          3.0,
+          Offset(left + usable * BraunFmRuler._norm(f), cy),
+          2.8,
           Paint()..color = sheetInk.withValues(alpha: 0.34),
         );
       }
     } else {
       for (final st in stations) {
-        final x = left + usable * BraunFmRuler._normForFreq(st.frequencyMhz);
-        final isActive = st.id == activeStationId;
-        if (st.isBuiltIn) {
+        final x = left + usable * BraunFmRuler._norm(st.frequencyMhz);
+        final active = st.id == activeStationId;
+        if (!st.isBuiltIn) {
           canvas.drawCircle(
-            Offset(x, centerY),
-            isActive ? 3.2 : 2.1,
-            Paint()
-              ..color = isActive
-                  ? accent
-                  : sheetInk.withValues(alpha: 0.45),
-          );
-        } else {
-          // Double-ring `◉` for custom stations
-          canvas.drawCircle(
-            Offset(x, centerY),
-            5.0,
+            Offset(x, cy),
+            4.8,
             Paint()
               ..style = PaintingStyle.stroke
               ..strokeWidth = 1.1
-              ..color = isActive ? accent : sheetInk.withValues(alpha: 0.70),
-          );
-          canvas.drawCircle(
-            Offset(x, centerY),
-            2.1,
-            Paint()
-              ..color = isActive ? accent : sheetInk.withValues(alpha: 0.82),
+              ..color = active ? accent : sheetInk.withValues(alpha: 0.72),
           );
         }
+        canvas.drawCircle(
+          Offset(x, cy),
+          active ? 2.8 : 2.0,
+          Paint()..color = active ? accent : sheetInk.withValues(alpha: st.isBuiltIn ? 0.46 : 0.82),
+        );
       }
     }
-
-    // Glowing accent tuning cursor needle
-    final needleX = left + usable * cursorNorm;
-    canvas.drawLine(
-      Offset(needleX, 4),
-      Offset(needleX, 29),
-      Paint()
-        ..color = accent.withValues(alpha: 0.24)
-        ..strokeWidth = 4.0
-        ..strokeCap = StrokeCap.round,
+    _drawRulerNeedle(canvas, left + usable * cursorNorm, 4, 28, accent);
+    _drawAxisLabels(
+      canvas,
+      size,
+      left,
+      usable,
+      const [88, 92, 96, 100, 104, 108],
+      (v) => BraunFmRuler._norm(v.toDouble()),
+      32,
     );
-    canvas.drawLine(
-      Offset(needleX, 4),
-      Offset(needleX, 29),
-      Paint()
-        ..color = accent
-        ..strokeWidth = 1.6
-        ..strokeCap = StrokeCap.round,
-    );
-
-    // Major frequency numerals
-    for (final freq in _majorLabels) {
-      final t = BraunFmRuler._normForFreq(freq.toDouble());
-      final x = left + usable * t;
-      final tp = TextPainter(
-        text: TextSpan(
-          text: '$freq',
-          style: TextStyle(
-            color: sheetMuted.withValues(alpha: 0.76),
-            fontSize: 10.0,
-            fontFeatures: const [FontFeature.tabularFigures()],
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      final dx = (x - tp.width / 2).clamp(0.0, size.width - tp.width);
-      tp.paint(canvas, Offset(dx, 33.0));
-    }
   }
 
   @override
@@ -297,10 +356,10 @@ class _FmRulerPainter extends CustomPainter {
       old.cursorNorm != cursorNorm ||
       old.activeStationId != activeStationId ||
       old.stations != stations ||
-      old.occupiedFrequencies != occupiedFrequencies;
+      old.occupied != occupied;
 }
 
-/// Braun linear etched tempo ruler (`60 — 160 BPM`).
+/// Linear etched tempo ruler (`60 — 160 BPM`).
 class BraunBpmRuler extends StatelessWidget {
   const BraunBpmRuler({
     super.key,
@@ -316,38 +375,27 @@ class BraunBpmRuler extends StatelessWidget {
   final int bpm;
   final ValueChanged<int> onChanged;
 
-  void _updateFromX(double localX, double width) {
-    final usable = (width - 16.0).clamp(1.0, double.infinity);
-    final t = ((localX - 8.0) / usable).clamp(0.0, 1.0);
-    final next = (minBpm + t * (maxBpm - minBpm)).round().clamp(minBpm, maxBpm);
+  void _update(double dx, double w) {
+    final next = (minBpm + ((dx - 8.0) / (w - 16.0).clamp(1.0, double.infinity)).clamp(0.0, 1.0) * (maxBpm - minBpm))
+        .round()
+        .clamp(minBpm, maxBpm);
     if (next != bpm) {
-      if ((next - bpm).abs() >= 2 || next % 5 == 0) {
-        HapticFeedback.selectionClick();
-      }
+      if ((next - bpm).abs() >= 2 || next % 5 == 0) HapticFeedback.selectionClick();
       onChanged(next);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final clamped = bpm.clamp(minBpm, maxBpm);
-    final norm = (clamped - minBpm) / (maxBpm - minBpm);
+    final norm = (bpm.clamp(minBpm, maxBpm) - minBpm) / (maxBpm - minBpm);
     return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : 280.0;
+      builder: (_, c) {
+        final w = c.maxWidth.isFinite ? c.maxWidth : 280.0;
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (d) => _updateFromX(d.localPosition.dx, width),
-          onHorizontalDragUpdate: (d) => _updateFromX(d.localPosition.dx, width),
-          child: SizedBox(
-            width: width,
-            height: 46,
-            child: CustomPaint(
-              painter: _BpmRulerPainter(accent: accent, norm: norm),
-            ),
-          ),
+          onTapDown: (d) => _update(d.localPosition.dx, w),
+          onHorizontalDragUpdate: (d) => _update(d.localPosition.dx, w),
+          child: SizedBox(width: w, height: 44, child: CustomPaint(painter: _BpmRulerPainter(accent: accent, norm: norm))),
         );
       },
     );
@@ -356,113 +404,54 @@ class BraunBpmRuler extends StatelessWidget {
 
 class _BpmRulerPainter extends CustomPainter {
   const _BpmRulerPainter({required this.accent, required this.norm});
-
   final Color accent;
   final double norm;
-
-  static const _labels = [60, 80, 100, 120, 140, 160];
 
   @override
   void paint(Canvas canvas, Size size) {
     const left = 8.0;
     final usable = size.width - left * 2;
     if (usable <= 0) return;
-
-    const top = 7.0;
-    const bottom = 25.0;
-    const midY = (top + bottom) / 2;
-
-    canvas.drawLine(
-      Offset(left, top),
-      Offset(left + usable, top),
-      Paint()
-        ..color = sheetInk.withValues(alpha: 0.14)
-        ..strokeWidth = 0.8,
-    );
-    canvas.drawLine(
-      Offset(left, bottom),
-      Offset(left + usable, bottom),
-      Paint()
-        ..color = sheetInk.withValues(alpha: 0.14)
-        ..strokeWidth = 0.8,
-    );
-
-    final tickPaint = Paint()..strokeCap = StrokeCap.round;
+    final rail = Paint()
+      ..color = sheetInk.withValues(alpha: 0.14)
+      ..strokeWidth = 0.8;
+    canvas.drawLine(Offset(left, 6), Offset(left + usable, 6), rail);
+    canvas.drawLine(Offset(left, 24), Offset(left + usable, 24), rail);
+    final tick = Paint()..strokeCap = StrokeCap.round;
     for (int i = 0; i <= 20; i++) {
-      final t = i / 20.0;
-      final x = left + usable * t;
-      final isMajor = i % 4 == 0;
-      final halfH = isMajor ? 8.5 : 4.5;
-      tickPaint
-        ..color = sheetInk.withValues(alpha: isMajor ? 0.36 : 0.18)
-        ..strokeWidth = isMajor ? 1.0 : 0.8;
-      canvas.drawLine(
-        Offset(x, midY - halfH),
-        Offset(x, midY + halfH),
-        tickPaint,
-      );
+      final x = left + usable * (i / 20.0);
+      final major = i % 4 == 0;
+      final hh = major ? 8.2 : 4.2;
+      tick
+        ..color = sheetInk.withValues(alpha: major ? 0.36 : 0.18)
+        ..strokeWidth = major ? 1.0 : 0.8;
+      canvas.drawLine(Offset(x, 15 - hh), Offset(x, 15 + hh), tick);
     }
-
-    final nx = left + usable * norm;
-    canvas.drawLine(
-      Offset(nx, top - 2),
-      Offset(nx, bottom + 2),
-      Paint()
-        ..color = accent.withValues(alpha: 0.25)
-        ..strokeWidth = 4.0
-        ..strokeCap = StrokeCap.round,
+    _drawRulerNeedle(canvas, left + usable * norm, 4, 26, accent);
+    _drawAxisLabels(
+      canvas,
+      size,
+      left,
+      usable,
+      const [60, 80, 100, 120, 140, 160],
+      (v) => (v - BraunBpmRuler.minBpm) / (BraunBpmRuler.maxBpm - BraunBpmRuler.minBpm),
+      29,
     );
-    canvas.drawLine(
-      Offset(nx, top - 2),
-      Offset(nx, bottom + 2),
-      Paint()
-        ..color = accent
-        ..strokeWidth = 1.8
-        ..strokeCap = StrokeCap.round,
-    );
-
-    for (final val in _labels) {
-      final t = (val - BraunBpmRuler.minBpm) /
-          (BraunBpmRuler.maxBpm - BraunBpmRuler.minBpm);
-      final x = left + usable * t;
-      final tp = TextPainter(
-        text: TextSpan(
-          text: '$val',
-          style: TextStyle(
-            color: sheetMuted.withValues(alpha: 0.76),
-            fontSize: 10.0,
-            fontFeatures: const [FontFeature.tabularFigures()],
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      final dx = (x - tp.width / 2).clamp(0.0, size.width - tp.width);
-      tp.paint(canvas, Offset(dx, 30.0));
-    }
   }
 
   @override
-  bool shouldRepaint(_BpmRulerPainter old) =>
-      old.accent != accent || old.norm != norm;
+  bool shouldRepaint(_BpmRulerPainter old) => old.accent != accent || old.norm != norm;
 }
 
-/// One stop inside [BraunDetentToggle].
 class DetentOption<T> {
-  const DetentOption({
-    required this.value,
-    required this.label,
-    this.key,
-    this.sublabel,
-  });
-
+  const DetentOption({required this.value, required this.label, this.key, this.sublabel});
   final T value;
   final String label;
   final Key? key;
   final String? sublabel;
 }
 
-/// Mechanical damped 2-stop or 3-stop sliding detent track inspired by Braun
-/// tabletop radios (`0.8px` hairline rail, smooth matte accent capsule thumb).
+/// Mechanical damped 2-stop or 3-stop sliding detent track.
 class BraunDetentToggle<T> extends StatelessWidget {
   const BraunDetentToggle({
     super.key,
@@ -479,21 +468,13 @@ class BraunDetentToggle<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final activeIndex = options
-        .indexWhere((o) => o.value == selected)
-        .clamp(0, options.length - 1);
-    final alignmentX = options.length == 1
-        ? 0.0
-        : -1.0 + (activeIndex * 2.0 / (options.length - 1));
-    final duration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 180);
+    final idx = options.indexWhere((o) => o.value == selected).clamp(0, options.length - 1);
+    final alignX = -1.0 + (idx * 2.0 / (options.length - 1));
+    final dur = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 180);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Hairline mechanical track + gliding pill thumb
         SizedBox(
           height: 16,
           child: Stack(
@@ -504,34 +485,25 @@ class BraunDetentToggle<T> extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: sheetInk.withValues(alpha: 0.08),
                   borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: sheetInk.withValues(alpha: 0.16),
-                    width: 0.8,
-                  ),
+                  border: Border.all(color: braunHairline(0.16), width: 0.8),
                 ),
               ),
               AnimatedAlign(
-                duration: duration,
+                duration: dur,
                 curve: Curves.easeOutCubic,
-                alignment: Alignment(alignmentX, 0),
+                alignment: Alignment(alignX, 0),
                 child: FractionallySizedBox(
                   widthFactor: 1.0 / options.length,
                   child: Center(
                     child: Container(
                       width: 34,
                       height: 12,
-                      decoration: BoxDecoration(
-                        color: accent,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
+                      decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(999)),
                       child: Center(
                         child: Container(
                           width: 1.2,
                           height: 6,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF101820).withValues(alpha: 0.58),
-                            borderRadius: BorderRadius.circular(1),
-                          ),
+                          color: const Color(0xFF101820).withValues(alpha: 0.58),
                         ),
                       ),
                     ),
@@ -541,7 +513,6 @@ class BraunDetentToggle<T> extends StatelessWidget {
             ],
           ),
         ),
-        // >=48dp tappable stop labels beneath the rail
         Row(
           children: [
             for (final opt in options)
@@ -558,10 +529,7 @@ class BraunDetentToggle<T> extends StatelessWidget {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: 44),
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 2,
-                        vertical: 4,
-                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         mainAxisSize: MainAxisSize.min,
@@ -574,13 +542,10 @@ class BraunDetentToggle<T> extends StatelessWidget {
                             style: TextStyle(
                               color: opt.value == selected ? accent : sheetMuted,
                               fontSize: 12,
-                              fontWeight: opt.value == selected
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
+                              fontWeight: opt.value == selected ? FontWeight.w600 : FontWeight.w400,
                             ),
                           ),
-                          if (opt.sublabel != null) ...[
-                            const SizedBox(height: 1),
+                          if (opt.sublabel != null)
                             Text(
                               opt.sublabel!,
                               maxLines: 1,
@@ -588,12 +553,9 @@ class BraunDetentToggle<T> extends StatelessWidget {
                               style: TextStyle(
                                 color: sheetMuted.withValues(alpha: 0.68),
                                 fontSize: 10.5,
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
+                                fontFeatures: kTabularNums,
                               ),
                             ),
-                          ],
                         ],
                       ),
                     ),
@@ -607,14 +569,9 @@ class BraunDetentToggle<T> extends StatelessWidget {
   }
 }
 
-/// 5-dot Morandi ambient palette selector used in station creation/editing.
+/// 5-dot Morandi ambient palette selector.
 class BraunPaletteDots extends StatelessWidget {
-  const BraunPaletteDots({
-    super.key,
-    required this.selectedIndex,
-    required this.onSelect,
-  });
-
+  const BraunPaletteDots({super.key, required this.selectedIndex, required this.onSelect});
   final int selectedIndex;
   final ValueChanged<int> onSelect;
 
@@ -644,9 +601,7 @@ class BraunPaletteDots extends StatelessWidget {
                     shape: BoxShape.circle,
                     color: palettes[i].surfaceTop,
                     border: Border.all(
-                      color: i == selectedIndex
-                          ? sheetInk
-                          : sheetInk.withValues(alpha: 0.14),
+                      color: i == selectedIndex ? sheetInk : braunHairline(),
                       width: i == selectedIndex ? 1.8 : 0.8,
                     ),
                   ),

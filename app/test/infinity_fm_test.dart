@@ -3180,7 +3180,8 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(find.text('00:18 / 00:30'), findsOneWidget);
+        expect(find.text('00:18'), findsOneWidget);
+        expect(find.text('00:18 / 00:30'), findsNothing);
         expect(find.text('∞ 无极续写中 · 已预缓冲 +30s'), findsOneWidget);
 
         // Open Composer sheet and apply custom tuning (zero duration picker / fastStart).

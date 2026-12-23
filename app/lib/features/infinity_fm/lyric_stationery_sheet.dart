@@ -4,9 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/sheet_container.dart';
 import '../../core/l10n/app_strings.dart';
+import 'braun_tactile_controls.dart';
 import 'lyrics_notebook.dart';
 
-/// Result emitted from [showLyricStationerySheet].
 class LyricStationeryResult {
   const LyricStationeryResult({
     required this.title,
@@ -21,11 +21,9 @@ class LyricStationeryResult {
   final String? existingDraftId;
 }
 
-/// Pure bracket-free lyric stationery editor (`纯净信纸写词`).
-/// - Displays zero `[verse]`/`[chorus]` code brackets on paper.
-/// - Displays zero "best duration / seconds" hints.
-/// - Left vertical structural margin lines mark `主歌` / `副歌` / `桥段` / `尾声`,
-///   and tapping any line pops an inline structure popover with `+ 间奏`.
+/// Bracket-free lyric stationery editor (`纯净信纸写词`).
+/// Parses pasted multi-paragraph lyrics & structure tags into left-margin
+/// visual lines (`主歌 / 副歌 / 桥段 / 尾声`) and dotted `间奏` dividers.
 Future<LyricStationeryResult?> showLyricStationerySheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -56,12 +54,16 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
 class _EditableBlock {
   _EditableBlock({required this.kind, required String text})
     : controller = TextEditingController(text: text);
-
   LyricSectionKind kind;
   final TextEditingController controller;
-
   void dispose() => controller.dispose();
 }
+
+final RegExp _tagTokenRe = RegExp(
+  r'\[(verse|chorus|bridge|outro|instrumental)\]',
+  caseSensitive: false,
+);
+final RegExp _paragraphSplitRe = RegExp(r'\n\s*\n+');
 
 class _LyricStationeryContent extends StatefulWidget {
   const _LyricStationeryContent({
@@ -77,8 +79,7 @@ class _LyricStationeryContent extends StatefulWidget {
   final String? existingDraftId;
 
   @override
-  State<_LyricStationeryContent> createState() =>
-      _LyricStationeryContentState();
+  State<_LyricStationeryContent> createState() => _LyricStationeryContentState();
 }
 
 class _LyricStationeryContentState extends State<_LyricStationeryContent> {
@@ -91,13 +92,9 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     super.initState();
     _titleCtrl = TextEditingController(text: widget.initialTitle);
     final parsed = parseLyricsToBlocks(widget.initialRawLyrics);
-    if (parsed.isEmpty) {
-      _blocks = [_EditableBlock(kind: LyricSectionKind.verse, text: '')];
-    } else {
-      _blocks = [
-        for (final b in parsed) _EditableBlock(kind: b.kind, text: b.text),
-      ];
-    }
+    _blocks = parsed.isEmpty
+        ? [_EditableBlock(kind: LyricSectionKind.verse, text: '')]
+        : [for (final b in parsed) _EditableBlock(kind: b.kind, text: b.text)];
   }
 
   @override
@@ -109,32 +106,23 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     super.dispose();
   }
 
-  String _compileCurrent() {
-    return compileBlocksToLyrics([
-      for (final b in _blocks)
-        LyricBlock(kind: b.kind, text: b.controller.text),
-    ]);
-  }
-
   void _finish({required bool saveAndSing}) {
-    final compiled = _compileCurrent();
+    final compiled = compileBlocksToLyrics([
+      for (final b in _blocks) LyricBlock(kind: b.kind, text: b.controller.text),
+    ]);
     if (compiled.isEmpty && !saveAndSing) {
       Navigator.of(context).pop();
       return;
     }
     HapticFeedback.lightImpact();
-    final fallbackTitle = compiled
+    final firstLine = compiled
         .split('\n')
-        .firstWhere(
-          (l) => l.trim().isNotEmpty && !l.trim().startsWith('['),
-          orElse: () => 'Untitled',
-        )
+        .firstWhere((l) => l.trim().isNotEmpty && !l.trim().startsWith('['), orElse: () => 'Untitled')
         .trim();
-    final title = _titleCtrl.text.trim().isNotEmpty
-        ? _titleCtrl.text.trim()
-        : (fallbackTitle.length > 16
-              ? fallbackTitle.substring(0, 16)
-              : fallbackTitle);
+    final rawTitle = _titleCtrl.text.trim();
+    final title = rawTitle.isNotEmpty
+        ? rawTitle
+        : (firstLine.length > 16 ? firstLine.substring(0, 16) : firstLine);
     Navigator.of(context).pop(
       LyricStationeryResult(
         title: title,
@@ -146,48 +134,50 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
   }
 
   void _handleTextChanged(int index, String value) {
-    // Natural double-newline paragraph split creates a fresh stanza cleanly.
-    if (value.contains('\n\n')) {
-      final parts = value.split('\n\n');
-      final first = parts.first;
-      final rest = parts.sublist(1).join('\n\n').trimLeft();
-      setState(() {
-        _blocks[index].controller.value = TextEditingValue(
-          text: first,
-          selection: TextSelection.collapsed(offset: first.length),
-        );
+    final normalized = value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final hasTags = _tagTokenRe.hasMatch(normalized);
+    final hasBlankSplit = _paragraphSplitRe.hasMatch(normalized);
+    if (!hasTags && !hasBlankSplit) return;
+
+    final parsed = hasTags
+        ? parseLyricsToBlocks(normalized)
+        : normalized
+              .split(_paragraphSplitRe)
+              .map((p) => LyricBlock(kind: _blocks[index].kind, text: p.trim()))
+              .toList(growable: false);
+    if (parsed.isEmpty) return;
+
+    setState(() {
+      final old = _blocks.removeAt(index);
+      old.dispose();
+      final replacements = [
+        for (int i = 0; i < parsed.length; i++)
+          _EditableBlock(
+            kind: i == 0 && !hasTags ? old.kind : parsed[i].kind,
+            text: parsed[i].text,
+          ),
+      ];
+      _blocks.insertAll(index, replacements);
+      // Trailing blank paragraph after split keeps typing effortless.
+      if (normalized.endsWith('\n\n')) {
         _blocks.insert(
-          index + 1,
-          _EditableBlock(kind: LyricSectionKind.verse, text: rest),
+          index + replacements.length,
+          _EditableBlock(kind: LyricSectionKind.verse, text: ''),
         );
-        _openMenuIndex = null;
-      });
-    }
-  }
-
-  void _setKind(int index, LyricSectionKind kind) {
-    HapticFeedback.selectionClick();
-    setState(() {
-      _blocks[index].kind = kind;
-      _openMenuIndex = null;
-    });
-  }
-
-  void _insertInterludeAfter(int index) {
-    HapticFeedback.selectionClick();
-    setState(() {
-      _blocks.insert(
-        index + 1,
-        _EditableBlock(kind: LyricSectionKind.instrumental, text: ''),
-      );
-      if (index + 2 >= _blocks.length) {
-        _blocks.add(_EditableBlock(kind: LyricSectionKind.verse, text: ''));
       }
       _openMenuIndex = null;
     });
   }
 
-  void _removeBlock(int index) {
+  String _kindLabel(AppStrings s, LyricSectionKind k) => switch (k) {
+    LyricSectionKind.verse => s.radioSectionVerse,
+    LyricSectionKind.chorus => s.radioSectionChorus,
+    LyricSectionKind.bridge => s.radioSectionBridge,
+    LyricSectionKind.outro => s.radioSectionOutro,
+    LyricSectionKind.instrumental => s.radioSectionInterlude,
+  };
+
+  void _removeAt(int i) {
     if (_blocks.length <= 1) {
       _blocks[0].controller.clear();
       setState(() {
@@ -197,41 +187,33 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
       return;
     }
     HapticFeedback.selectionClick();
-    final removed = _blocks.removeAt(index);
-    removed.dispose();
+    _blocks.removeAt(i).dispose();
     setState(() => _openMenuIndex = null);
   }
-
-  String _kindLabel(AppStrings s, LyricSectionKind kind) => switch (kind) {
-    LyricSectionKind.verse => s.radioSectionVerse,
-    LyricSectionKind.chorus => s.radioSectionChorus,
-    LyricSectionKind.bridge => s.radioSectionBridge,
-    LyricSectionKind.outro => s.radioSectionOutro,
-    LyricSectionKind.instrumental => s.radioSectionInterlude,
-  };
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final hairline = sheetInk.withValues(alpha: 0.12);
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
     return Padding(
-      padding: EdgeInsets.only(bottom: bottomInset),
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
       child: SheetContainer(
         key: const Key('lyric_stationery_sheet'),
         tint: pal.surfaceFlat,
         title: s.radioWriteLyricsEntry,
-        action: TextButton(
-          key: const Key('stationery_save_sing_btn'),
-          onPressed: () => _finish(saveAndSing: true),
-          child: Text(
-            s.radioStationerySaveAndSing,
-            style: TextStyle(
-              color: pal.accent,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
+        action: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 136),
+          child: TextButton(
+            key: const Key('stationery_save_sing_btn'),
+            onPressed: () => _finish(saveAndSing: true),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                s.radioStationerySaveAndSing,
+                maxLines: 1,
+                style: TextStyle(color: pal.accent, fontSize: 14, fontWeight: FontWeight.w600),
+              ),
             ),
           ),
         ),
@@ -241,69 +223,61 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Clean title line
               TextField(
                 key: const Key('stationery_title_field'),
                 controller: _titleCtrl,
                 textAlign: TextAlign.center,
                 maxLength: 32,
-                style: const TextStyle(
-                  color: sheetInk,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.4,
-                ),
+                style: const TextStyle(color: sheetInk, fontSize: 17, fontWeight: FontWeight.w600, letterSpacing: 0.4),
                 decoration: InputDecoration(
                   counterText: '',
                   hintText: s.radioStationeryTitleHint,
-                  hintStyle: TextStyle(
-                    color: sheetMuted.withValues(alpha: 0.50),
-                    fontWeight: FontWeight.w400,
-                  ),
-                  enabledBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: hairline, width: 0.8),
-                  ),
-                  focusedBorder: UnderlineInputBorder(
-                    borderSide: BorderSide(color: pal.accent, width: 1.0),
-                  ),
+                  hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.5), fontWeight: FontWeight.w400),
+                  enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: braunHairline(0.12), width: 0.8)),
+                  focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: pal.accent, width: 1.0)),
                   contentPadding: const EdgeInsets.symmetric(vertical: 8),
                 ),
               ),
               const SizedBox(height: 16),
-              // Stanza paper rows (zero brackets!)
               for (int i = 0; i < _blocks.length; i++) ...[
                 if (_blocks[i].kind == LyricSectionKind.instrumental)
-                  _InterludeDividerRow(
+                  _InterludeRow(
                     key: Key('stationery_interlude_$i'),
                     label: s.radioSectionInterlude,
                     accent: pal.accent,
-                    onRemove: () => _removeBlock(i),
+                    onRemove: () => _removeAt(i),
                   )
                 else
-                  _VocalStanzaRow(
+                  _StanzaRow(
                     index: i,
                     block: _blocks[i],
                     accent: pal.accent,
-                    placeholder: i == 0 ? s.radioStationeryPlaceholder : '',
                     kindLabel: _kindLabel(s, _blocks[i].kind),
                     menuOpen: _openMenuIndex == i,
-                    onToggleMenu: () {
+                    onToggleMenu: () => setState(() => _openMenuIndex = _openMenuIndex == i ? null : i),
+                    onChanged: (v) => _handleTextChanged(i, v),
+                    onSelectKind: (k) {
                       HapticFeedback.selectionClick();
                       setState(() {
-                        _openMenuIndex = _openMenuIndex == i ? null : i;
+                        _blocks[i].kind = k;
+                        _openMenuIndex = null;
                       });
                     },
-                    onChanged: (v) => _handleTextChanged(i, v),
-                    onSelectKind: (k) => _setKind(i, k),
-                    onAddInterlude: () => _insertInterludeAfter(i),
-                    onRemove: _blocks.length > 1 ? () => _removeBlock(i) : null,
+                    onAddInterlude: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _blocks.insert(i + 1, _EditableBlock(kind: LyricSectionKind.instrumental, text: ''));
+                        if (i + 2 >= _blocks.length) _blocks.add(_EditableBlock(kind: LyricSectionKind.verse, text: ''));
+                        _openMenuIndex = null;
+                      });
+                    },
+                    onRemove: _blocks.length > 1 ? () => _removeAt(i) : null,
                   ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
               ],
-              const SizedBox(height: 8),
-              Divider(height: 1, thickness: 0.8, color: hairline),
-              const SizedBox(height: 8),
-              // Subtle bottom footer bar
+              const SizedBox(height: 6),
+              Divider(height: 1, thickness: 0.8, color: braunHairline(0.12)),
+              const SizedBox(height: 6),
               Row(
                 children: [
                   Expanded(
@@ -311,24 +285,13 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                       s.radioStationeryHint,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: sheetMuted.withValues(alpha: 0.78),
-                        fontSize: 11.5,
-                      ),
+                      style: TextStyle(color: sheetMuted.withValues(alpha: 0.78), fontSize: 11.5),
                     ),
                   ),
-                  const SizedBox(width: 8),
                   TextButton(
                     key: const Key('stationery_save_only_btn'),
                     onPressed: () => _finish(saveAndSing: false),
-                    child: Text(
-                      s.radioStationerySaveOnly,
-                      style: const TextStyle(
-                        color: sheetInk,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
+                    child: Text(s.radioStationerySaveOnly, style: const TextStyle(color: sheetInk, fontSize: 13)),
                   ),
                 ],
               ),
@@ -340,12 +303,11 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
   }
 }
 
-class _VocalStanzaRow extends StatelessWidget {
-  const _VocalStanzaRow({
+class _StanzaRow extends StatelessWidget {
+  const _StanzaRow({
     required this.index,
     required this.block,
     required this.accent,
-    required this.placeholder,
     required this.kindLabel,
     required this.menuOpen,
     required this.onToggleMenu,
@@ -358,7 +320,6 @@ class _VocalStanzaRow extends StatelessWidget {
   final int index;
   final _EditableBlock block;
   final Color accent;
-  final String placeholder;
   final String kindLabel;
   final bool menuOpen;
   final VoidCallback onToggleMenu;
@@ -371,276 +332,203 @@ class _VocalStanzaRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final showBadge = block.kind != LyricSectionKind.verse;
+    final verticalBadge = showBadge && kindLabel.characters.length <= 2;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (menuOpen) ...[
-          _StructurePopover(
+          Container(
             key: Key('stationery_popover_$index'),
-            activeKind: block.kind,
-            accent: accent,
-            onSelect: onSelectKind,
-            onAddInterlude: onAddInterlude,
-            onRemove: onRemove,
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            decoration: BoxDecoration(
+              color: sheetBg.withValues(alpha: 0.9),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: braunHairline(0.16), width: 0.8),
+            ),
+            child: Wrap(
+              spacing: 2,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final (kind, label) in [
+                  (LyricSectionKind.verse, s.radioSectionVerse),
+                  (LyricSectionKind.chorus, s.radioSectionChorus),
+                  (LyricSectionKind.bridge, s.radioSectionBridge),
+                  (LyricSectionKind.outro, s.radioSectionOutro),
+                ])
+                  InkWell(
+                    key: Key('stationery_pick_${kind.wireTag}'),
+                    borderRadius: BorderRadius.circular(7),
+                    onTap: () => onSelectKind(kind),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: block.kind == kind ? accent.withValues(alpha: 0.22) : Colors.transparent,
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          color: block.kind == kind ? accent : sheetInk,
+                          fontSize: 12.5,
+                          fontWeight: block.kind == kind ? FontWeight.w600 : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                  ),
+                InkWell(
+                  key: const Key('stationery_add_interlude'),
+                  borderRadius: BorderRadius.circular(7),
+                  onTap: onAddInterlude,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    child: Text('+ ${s.radioAddInterlude}', style: const TextStyle(color: sheetMuted, fontSize: 12.5)),
+                  ),
+                ),
+                if (onRemove != null)
+                  IconButton(
+                    key: const Key('stationery_remove_block'),
+                    tooltip: s.radioRemoveBlock,
+                    onPressed: onRemove,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                    icon: Icon(Icons.close_rounded, size: 16, color: sheetMuted.withValues(alpha: 0.8)),
+                  ),
+              ],
+            ),
           ),
           const SizedBox(height: 6),
         ],
-        IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Left vertical structural margin line (>=48dp wide tap handle)
-              GestureDetector(
+        Stack(
+          children: [
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: 34,
+              child: GestureDetector(
                 key: Key('stationery_margin_$index'),
                 behavior: HitTestBehavior.opaque,
                 onTap: onToggleMenu,
-                child: SizedBox(
-                  width: 34,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        if (showBadge)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 4),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (verticalBadge)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 4),
+                          child: Center(
                             child: SizedBox(
                               width: 14,
                               child: Text(
                                 kindLabel,
                                 textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: accent,
-                                  fontSize: 9.5,
-                                  height: 1.15,
-                                  fontWeight: FontWeight.w600,
-                                ),
+                                style: TextStyle(color: accent, fontSize: 9.5, height: 1.15, fontWeight: FontWeight.w600),
                               ),
                             ),
                           ),
-                        SizedBox(
-                          width: 3,
-                          child: CustomPaint(
-                            painter: _SectionLinePainter(
-                              kind: block.kind,
-                              accent: accent,
-                            ),
-                          ),
                         ),
-                      ],
-                    ),
+                      SizedBox(
+                        width: 3,
+                        child: CustomPaint(painter: _SectionLinePainter(kind: block.kind, accent: accent)),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  key: Key('stationery_block_field_$index'),
-                  controller: block.controller,
-                  onChanged: onChanged,
-                  maxLines: null,
-                  minLines: 2,
-                  style: const TextStyle(
-                    color: sheetInk,
-                    fontSize: 15,
-                    height: 1.65,
-                  ),
-                  decoration: InputDecoration(
-                    border: InputBorder.none,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                    hintText: placeholder.isEmpty
-                        ? s.radioStationeryPlaceholder
-                        : placeholder,
-                    hintStyle: TextStyle(
-                      color: sheetMuted.withValues(alpha: 0.42),
-                      fontSize: 14,
+            ),
+            Padding(
+              padding: const EdgeInsets.only(left: 46),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (showBadge && !verticalBadge)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        kindLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: accent, fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.4),
+                      ),
+                    ),
+                  TextField(
+                    key: Key('stationery_block_field_$index'),
+                    controller: block.controller,
+                    onChanged: onChanged,
+                    maxLines: null,
+                    minLines: 2,
+                    style: const TextStyle(color: sheetInk, fontSize: 15, height: 1.65),
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                      hintText: s.radioStationeryPlaceholder,
+                      hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.42), fontSize: 14),
                     ),
                   ),
-                ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ],
     );
   }
 }
 
-class _StructurePopover extends StatelessWidget {
-  const _StructurePopover({
-    super.key,
-    required this.activeKind,
-    required this.accent,
-    required this.onSelect,
-    required this.onAddInterlude,
-    this.onRemove,
-  });
-
-  final LyricSectionKind activeKind;
-  final Color accent;
-  final ValueChanged<LyricSectionKind> onSelect;
-  final VoidCallback onAddInterlude;
-  final VoidCallback? onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final items = [
-      (LyricSectionKind.verse, s.radioSectionVerse),
-      (LyricSectionKind.chorus, s.radioSectionChorus),
-      (LyricSectionKind.bridge, s.radioSectionBridge),
-      (LyricSectionKind.outro, s.radioSectionOutro),
-    ];
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-      decoration: BoxDecoration(
-        color: sheetBg.withValues(alpha: 0.88),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: sheetInk.withValues(alpha: 0.16),
-          width: 0.8,
-        ),
-      ),
-      child: Wrap(
-        spacing: 2,
-        runSpacing: 2,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          for (final (kind, label) in items)
-            InkWell(
-              key: Key('stationery_pick_${kind.wireTag}'),
-              borderRadius: BorderRadius.circular(7),
-              onTap: () => onSelect(kind),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                decoration: BoxDecoration(
-                  color: activeKind == kind
-                      ? accent.withValues(alpha: 0.22)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(7),
-                ),
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    color: activeKind == kind ? accent : sheetInk,
-                    fontSize: 12.5,
-                    fontWeight: activeKind == kind
-                        ? FontWeight.w600
-                        : FontWeight.w400,
-                  ),
-                ),
-              ),
-            ),
-          InkWell(
-            key: const Key('stationery_add_interlude'),
-            borderRadius: BorderRadius.circular(7),
-            onTap: onAddInterlude,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Text(
-                '+ ${s.radioAddInterlude}',
-                style: const TextStyle(color: sheetMuted, fontSize: 12.5),
-              ),
-            ),
-          ),
-          if (onRemove != null)
-            IconButton(
-              key: const Key('stationery_remove_block'),
-              tooltip: s.radioRemoveBlock,
-              onPressed: onRemove,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-              icon: Icon(
-                Icons.close_rounded,
-                size: 16,
-                color: sheetMuted.withValues(alpha: 0.8),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
 class _SectionLinePainter extends CustomPainter {
   const _SectionLinePainter({required this.kind, required this.accent});
-
   final LyricSectionKind kind;
   final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
     final x = size.width / 2;
+    final p = Paint()..strokeCap = StrokeCap.round;
     switch (kind) {
       case LyricSectionKind.verse:
-        canvas.drawLine(
-          Offset(x, 0),
-          Offset(x, size.height),
-          Paint()
-            ..color = sheetInk.withValues(alpha: 0.22)
-            ..strokeWidth = 1.4
-            ..strokeCap = StrokeCap.round,
-        );
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p..color = sheetInk.withValues(alpha: 0.22)..strokeWidth = 1.4);
       case LyricSectionKind.chorus:
-        canvas.drawLine(
-          Offset(x, 0),
-          Offset(x, size.height),
-          Paint()
-            ..color = accent
-            ..strokeWidth = 2.2
-            ..strokeCap = StrokeCap.round,
-        );
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p..color = accent..strokeWidth = 2.2);
       case LyricSectionKind.bridge:
-        final p = Paint()
-          ..color = accent.withValues(alpha: 0.92)
-          ..strokeWidth = 1.8
-          ..strokeCap = StrokeCap.round;
-        double y = 0;
-        while (y < size.height) {
-          final end = (y + 6).clamp(0.0, size.height);
-          canvas.drawLine(Offset(x, y), Offset(x, end), p);
-          y += 11;
+        p..color = accent.withValues(alpha: 0.92)..strokeWidth = 1.8;
+        for (double y = 0; y < size.height; y += 11) {
+          canvas.drawLine(Offset(x, y), Offset(x, (y + 6).clamp(0.0, size.height)), p);
         }
       case LyricSectionKind.outro:
-        final rect = Rect.fromLTWH(x - 1, 0, 2, size.height);
-        canvas.drawLine(
-          Offset(x, 0),
-          Offset(x, size.height),
-          Paint()
-            ..shader = LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [accent, accent.withValues(alpha: 0.08)],
-            ).createShader(rect)
-            ..strokeWidth = 1.8
-            ..strokeCap = StrokeCap.round,
-        );
+        p
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [accent, accent.withValues(alpha: 0.08)],
+          ).createShader(Rect.fromLTWH(x - 1, 0, 2, size.height))
+          ..strokeWidth = 1.8;
+        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
       case LyricSectionKind.instrumental:
         break;
     }
   }
 
   @override
-  bool shouldRepaint(_SectionLinePainter old) =>
-      old.kind != kind || old.accent != accent;
+  bool shouldRepaint(_SectionLinePainter old) => old.kind != kind || old.accent != accent;
 }
 
-class _InterludeDividerRow extends StatelessWidget {
-  const _InterludeDividerRow({
-    super.key,
-    required this.label,
-    required this.accent,
-    required this.onRemove,
-  });
-
+class _InterludeRow extends StatelessWidget {
+  const _InterludeRow({super.key, required this.label, required this.accent, required this.onRemove});
   final String label;
   final Color accent;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
+    final dots = Expanded(
+      child: CustomPaint(size: const Size(double.infinity, 2), painter: _DotsPainter(color: accent.withValues(alpha: 0.35))),
+    );
     return InkWell(
       onTap: onRemove,
       borderRadius: BorderRadius.circular(8),
@@ -648,29 +536,12 @@ class _InterludeDividerRow extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
         child: Row(
           children: [
-            Expanded(
-              child: CustomPaint(
-                size: const Size(double.infinity, 2),
-                painter: _DottedLinePainter(color: accent.withValues(alpha: 0.35)),
-              ),
-            ),
+            dots,
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(
-                label,
-                style: TextStyle(
-                  color: sheetMuted.withValues(alpha: 0.85),
-                  fontSize: 11.5,
-                  letterSpacing: 1.2,
-                ),
-              ),
+              child: Text(label, style: TextStyle(color: sheetMuted.withValues(alpha: 0.85), fontSize: 11.5, letterSpacing: 1.2)),
             ),
-            Expanded(
-              child: CustomPaint(
-                size: const Size(double.infinity, 2),
-                painter: _DottedLinePainter(color: accent.withValues(alpha: 0.35)),
-              ),
-            ),
+            dots,
           ],
         ),
       ),
@@ -678,25 +549,18 @@ class _InterludeDividerRow extends StatelessWidget {
   }
 }
 
-class _DottedLinePainter extends CustomPainter {
-  const _DottedLinePainter({required this.color});
-
+class _DotsPainter extends CustomPainter {
+  const _DotsPainter({required this.color});
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = color
-      ..strokeWidth = 1.1
-      ..strokeCap = StrokeCap.round;
-    double x = 0;
-    final y = size.height / 2;
-    while (x < size.width) {
-      canvas.drawCircle(Offset(x, y), 0.9, p);
-      x += 5;
+    final p = Paint()..color = color;
+    for (double x = 0; x < size.width; x += 5) {
+      canvas.drawCircle(Offset(x, size.height / 2), 0.9, p);
     }
   }
 
   @override
-  bool shouldRepaint(_DottedLinePainter old) => old.color != color;
+  bool shouldRepaint(_DotsPainter old) => old.color != color;
 }

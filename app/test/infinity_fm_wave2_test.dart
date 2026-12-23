@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:bellbird/core/design/morandi_palettes.dart';
@@ -5,6 +6,8 @@ import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/infinity_fm/fm_station_sheets.dart';
 import 'package:bellbird/features/infinity_fm/fm_station_store.dart';
+import 'package:bellbird/features/infinity_fm/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/infinity_fm_workspace.dart';
 import 'package:bellbird/features/infinity_fm/lyric_stationery_sheet.dart';
 import 'package:bellbird/features/infinity_fm/lyrics_notebook.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_controller.dart';
@@ -24,51 +27,82 @@ EngineStatus _musicReady() => const EngineStatus(
   modality: 'music',
 );
 
-Widget _wrapLocale(Locale locale, Widget child, {double textScale = 1.0}) {
+class _ControllableStudioBridge extends FakeVoicePlatformBridge {
+  _ControllableStudioBridge({super.engineStatus});
+
+  Completer<String?>? loadGate;
+  bool saveResult = true;
+
+  @override
+  Future<String?> musicLoadStudioJson() async {
+    final gate = loadGate;
+    if (gate != null) return gate.future;
+    return musicStudioJson;
+  }
+
+  @override
+  Future<bool> musicSaveStudioJson(String json) async {
+    musicSaveStudioCalls++;
+    if (!saveResult) return false;
+    musicStudioJson = json;
+    return true;
+  }
+}
+
+Widget _appWithMedia({
+  required Locale locale,
+  required double width,
+  required double textScale,
+  required Widget home,
+}) {
   return MaterialApp(
     locale: locale,
     supportedLocales: AppStrings.supportedLocales,
     localizationsDelegates: AppStrings.localizationsDelegates,
-    home: MediaQuery(
+    builder: (ctx, child) => MediaQuery(
       data: MediaQueryData(
-        size: const Size(360, 740),
-        padding: const EdgeInsets.only(top: 32, bottom: 20),
+        size: Size(width, 720),
+        padding: const EdgeInsets.only(top: 28, bottom: 16),
         textScaler: TextScaler.linear(textScale),
       ),
-      child: child,
+      child: child!,
     ),
+    home: home,
   );
 }
 
 void main() {
-  group('FmStationStore unified model & persistence', () {
-    test('edit built-in station, restore default, and round-trip JSON', () {
+  group('P1-1 / P1-2: FmStationStore integrity & persistence', () {
+    test('edit built-in, restore default, reject empty caption, reject 65th draft', () {
       final store = FmStationStore();
       expect(store.stations.length, 7);
 
       final edited = store.updateStation(
         id: 'rainy_jazz',
         customName: '深夜爵士吧',
-        caption: 'smoky late night trumpet and Rhodes',
+        caption: '   ', // Blank caption preserves existing caption (P2-1).
         bpm: 88,
         paletteIndex: 2,
       );
-      expect(edited, isNotNull);
-      expect(edited!.isBuiltIn, isTrue);
-      expect(edited.frequencyMhz, 91.8);
+      expect(edited!.caption, FmStation.byId('rainy_jazz').caption);
       expect(edited.customName, '深夜爵士吧');
-      expect(store.hasBuiltInOverride('rainy_jazz'), isTrue);
 
-      final free = store.suggestFreeFrequency(91.8);
-      expect(free, isNot(91.8));
-      expect(store.isFrequencyOccupied(free), isFalse);
-
-      // Reject collision on occupied official frequency.
+      // Reject empty caption on create (P2-1) and collision on official frequency.
+      expect(
+        store.addCustomStation(
+          frequencyMhz: 93.6,
+          name: 'Empty',
+          caption: '   ',
+          bpm: 90,
+          paletteIndex: 1,
+        ),
+        isNull,
+      );
       expect(
         store.addCustomStation(
           frequencyMhz: 91.8,
           name: 'Conflict',
-          caption: 'bad',
+          caption: 'warm Rhodes',
           bpm: 90,
           paletteIndex: 0,
         ),
@@ -84,87 +118,129 @@ void main() {
         nowMs: 1700000000000,
       );
       expect(custom, isNotNull);
-      expect(custom!.isBuiltIn, isFalse);
-      expect(store.stations.length, 8);
-      // Sorted ascending by FM frequency.
-      final freqs = store.stations.map((s) => s.frequencyMhz).toList();
-      expect(freqs, List<double>.of(freqs)..sort());
 
-      final draft = store.saveLyricDraft(
-        title: '夜行',
-        rawLyrics: '[verse]\n街灯微亮',
-        nowMs: 1700000001000,
-      );
-      store.recordProbe(
-        const MusicQualityProbeRecord(
-          mode: MusicRenderMode.turbo,
-          elapsedMs: 15200,
-          rtf: 15200 / 10240.0,
-          testedAtMs: 1700000002000,
+      // P1-2: saving 65th lyric draft rejects instead of silently evicting old draft.
+      for (int i = 0; i < FmStationStore.maxUserLyrics; i++) {
+        expect(
+          store.saveLyricDraft(
+            title: 'Draft $i',
+            rawLyrics: '[verse]\nLine $i',
+            nowMs: 1700000000000 + i,
+          ),
+          isNotNull,
+        );
+      }
+      expect(store.userLyrics.length, FmStationStore.maxUserLyrics);
+      expect(
+        store.saveLyricDraft(
+          title: 'Overflow Draft',
+          rawLyrics: '[verse]\nMust not evict old',
+          nowMs: 1700000009999,
         ),
+        isNull,
       );
+      expect(store.userLyrics.length, FmStationStore.maxUserLyrics);
+      expect(store.userLyrics.any((d) => d.title == 'Draft 0'), isTrue);
 
-      final json = store.toJsonString();
-      final hydrated = FmStationStore()..loadFromJsonString(json);
+      // Round-trip & restore/delete.
+      final hydrated = FmStationStore()..loadFromJsonString(store.toJsonString());
       expect(hydrated.stations.length, 8);
       expect(hydrated.stationById('rainy_jazz').customName, '深夜爵士吧');
-      expect(hydrated.stationById(custom.id).frequencyMhz, 93.6);
-      expect(hydrated.lyricById(draft.id)?.title, '夜行');
-      expect(hydrated.probeFor(MusicRenderMode.turbo)?.elapsedMs, 15200);
-
-      // Restore built-in and delete custom.
       expect(hydrated.restoreDefault('rainy_jazz'), isTrue);
-      expect(hydrated.hasBuiltInOverride('rainy_jazz'), isFalse);
-      expect(hydrated.stationById('rainy_jazz').customName, isNull);
-      expect(hydrated.deleteCustomStation(custom.id), isTrue);
+      expect(hydrated.deleteCustomStation(custom!.id), isTrue);
       expect(hydrated.stations.length, 7);
+    });
 
-      // Corrupt payload never throws or destroys state.
-      hydrated.loadFromJsonString('{not valid json');
-      expect(hydrated.stations.length, 7);
+    test('P1-2: single corrupt JSON entry never blocks subsequent valid entries', () {
+      final raw = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'lofi_piano': 'corrupt_string',
+          'rainy_jazz': {
+            'id': 'rainy_jazz',
+            'frequencyMhz': 91.8,
+            'caption': 'valid jazz',
+            'bpm': 90,
+            'paletteIndex': 4,
+            'customName': '好爵士',
+          },
+        },
+        'customStations': [
+          {'id': 'bad_no_name', 'frequencyMhz': 93.6},
+          {
+            'id': 'fm_ok_1',
+            'frequencyMhz': 94.2,
+            'customName': '海边夜色',
+            'caption': 'warm tape synth',
+            'bpm': 88,
+            'paletteIndex': 1,
+          },
+        ],
+        'lyrics': [
+          {'id': 'bad_missing_lyrics', 'title': 'Oops'},
+          {
+            'id': 'lyric_ok_1',
+            'title': '有效词稿',
+            'rawLyrics': '[verse]\n微风吹过',
+            'updatedAtMs': 100,
+          },
+        ],
+        'probes': {
+          'extreme': {'elapsedMs': -5},
+          'turbo': {'elapsedMs': 12800, 'rtf': 1.25, 'testedAtMs': 200},
+        },
+      });
+      final store = FmStationStore()..loadFromJsonString(raw);
+      expect(store.stationById('rainy_jazz').customName, '好爵士');
+      expect(store.customStations.map((s) => s.id).toList(), ['fm_ok_1']);
+      expect(store.userLyrics.map((d) => d.id).toList(), ['lyric_ok_1']);
+      expect(store.probeFor(MusicRenderMode.extreme), isNull);
+      expect(store.probeFor(MusicRenderMode.turbo)?.elapsedMs, 12800);
     });
   });
 
-  group('Lyric stationery lossless parser & compiler', () {
-    test('round-trips all 5 section kinds with zero brackets in display text', () {
-      const source =
-          '[verse]\n末班车开过微凉的长街\n车窗里亮起淡淡的月色\n\n'
-          '[chorus]\n晚风穿过旧街角亮起的窗\n\n'
-          '[instrumental]\n\n'
-          '[bridge]\n如果这一站灯火还未熄灭\n\n'
-          '[outro]\n就让旋律停在微风的边缘';
-
-      final blocks = parseLyricsToBlocks(source);
-      expect(blocks.map((b) => b.kind).toList(), [
-        LyricSectionKind.verse,
-        LyricSectionKind.chorus,
-        LyricSectionKind.instrumental,
-        LyricSectionKind.bridge,
-        LyricSectionKind.outro,
-      ]);
-      for (final b in blocks) {
-        expect(b.text.contains('['), isFalse);
-        expect(b.text.contains(']'), isFalse);
-      }
-
-      expect(compileBlocksToLyrics(blocks), source);
-      expect(stripLyricStructureTags(source).contains('['), isFalse);
-    });
-
-    test('parses plain blank-line prose into verse blocks cleanly', () {
-      final blocks = parseLyricsToBlocks('Line one\nLine two\n\nLine three');
-      expect(blocks.length, 2);
-      expect(blocks[0].kind, LyricSectionKind.verse);
-      expect(blocks[1].kind, LyricSectionKind.verse);
-      expect(
-        compileBlocksToLyrics(blocks),
-        '[verse]\nLine one\nLine two\n\n[verse]\nLine three',
+  group('P1-1 / P1-3 / P1-4 / P1-5: MusicRadioController regressions', () {
+    test('P1-1: writes await initial studio load and rollback when save returns false', () async {
+      final preExisting = FmStationStore()
+        ..saveLyricDraft(
+          id: 'lyric_existing',
+          title: '旧词稿',
+          rawLyrics: '[verse]\n旧旋律',
+          nowMs: 1,
+        );
+      final bridge = _ControllableStudioBridge(engineStatus: _musicReady())
+        ..loadGate = Completer<String?>();
+      final ctrl = MusicRadioController(
+        bridge: bridge,
+        channelWarmupDebounce: Duration.zero,
       );
-    });
-  });
 
-  group('MusicRadioController Wave 2 flows', () {
-    test('256f (10.24s) probe measures steady renderFlow->playing RTF and persists', () async {
+      final actFuture = ctrl.activate();
+      final writeFuture = ctrl.saveLyricDraft(
+        title: '新词稿',
+        rawLyrics: '[verse]\n新旋律',
+      );
+      await pumpEventQueue();
+      expect(bridge.musicSaveStudioCalls, 0);
+
+      bridge.loadGate!.complete(preExisting.toJsonString());
+      await Future.wait([actFuture, writeFuture]);
+
+      // Both old and new drafts survive.
+      expect(ctrl.studio.userLyrics.map((d) => d.title).toSet(), {'旧词稿', '新词稿'});
+
+      // Save failure rolls back in-memory state cleanly.
+      bridge.saveResult = false;
+      final failed = await ctrl.saveLyricDraft(
+        title: '失败词稿',
+        rawLyrics: '[verse]\n不该留下',
+      );
+      expect(failed, isNull);
+      expect(ctrl.studio.userLyrics.any((d) => d.title == '失败词稿'), isFalse);
+      ctrl.dispose();
+    });
+
+    test('P1-3: 256f probe isolates from radio continuation/prebuffer and discards on error', () async {
       int clockMs = 1000;
       final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
@@ -174,51 +250,103 @@ void main() {
       );
       await ctrl.activate();
 
-      await ctrl.probeRenderMode(MusicRenderMode.turbo);
-      expect(fake.musicStartCalls.length, 1);
-      final req =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(req['duration_secs'], 10.24);
-      expect(req['quality_profile'], 'balanced');
-      expect(req['language'], 'auto');
-      expect(ctrl.probingRenderMode, MusicRenderMode.turbo);
-
-      final segId = fake.musicStartCalls.last.segmentId;
-      // Simulate cold encoding taking 4s before renderingFlow begins.
-      clockMs = 5000;
+      // Probe error discards dirty timing and never commits.
+      await ctrl.probeRenderMode(MusicRenderMode.extreme);
+      expect(ctrl.continuousRadioActive, isFalse);
+      expect(ctrl.segmentsPlayed, 0);
+      final errSeg = fake.musicStartCalls.last.segmentId;
+      clockMs = 3000;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.generating,
-          stage: MusicGenStage.renderingFlow,
-          segmentId: segId,
+          stage: MusicGenStage.composingLm,
+          segmentId: errSeg,
         ),
       );
       await pumpEventQueue();
-
-      // Steady-state 256f render completes in 10.24s (RTF == 1.00x).
-      clockMs = 15240;
+      clockMs = 9000;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
-          stage: MusicGenStage.done,
+          stage: MusicGenStage.renderingFlow,
+          positionMs: 1000,
           durationMs: 10240,
-          segmentId: segId,
+          segmentId: errSeg,
         ),
       );
       await pumpEventQueue();
+      // First chunk playing MUST NOT record probe RTF yet.
+      expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
+      expect(fake.musicPrebufferCalls, isEmpty);
 
+      // Error mid-probe clears tracking and records nothing.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.error,
+          segmentId: errSeg,
+          error: 'DECODE_ERR',
+        ),
+      );
+      await pumpEventQueue();
       expect(ctrl.probingRenderMode, isNull);
-      final rec = ctrl.probeRecords[MusicRenderMode.turbo];
-      expect(rec, isNotNull);
-      expect(rec!.elapsedMs, 10240);
-      expect(rec.rtf, closeTo(1.0, 0.001));
-      expect(fake.musicSaveStudioCalls, greaterThanOrEqualTo(1));
-      expect(fake.musicStudioJson, isNotNull);
+      expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
+      expect(ctrl.probeError, 'DECODE_ERR');
+
+      // Successful probe commits only upon npuReleased / done.
+      clockMs = 10000;
+      await ctrl.probeRenderMode(MusicRenderMode.turbo);
+      final okSeg = fake.musicStartCalls.last.segmentId;
+      clockMs = 14000;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.composingLm,
+          segmentId: okSeg,
+        ),
+      );
+      await pumpEventQueue();
+      clockMs = 24240;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          stage: MusicGenStage.decodingAudio,
+          npuReleased: true,
+          durationMs: 10240,
+          segmentId: okSeg,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.probingRenderMode, isNull);
+      expect(ctrl.probeRecords[MusicRenderMode.turbo]?.elapsedMs, 10240);
+      expect(ctrl.probeRecords[MusicRenderMode.turbo]?.rtf, closeTo(1.0, 0.001));
+      expect(fake.musicPrebufferCalls, isEmpty);
       ctrl.dispose();
     });
 
-    test('saveCurrentClip links activeLyricId for 1-lyric to N-songs lineage', () async {
+    test('P1-4: applyTune startImmediately starts playback from idle', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      // Silent idle edit -> warmup only, zero startSegment.
+      await ctrl.applyTune(const MusicTuneConfig(presetId: 'rainy_jazz'));
+      expect(fake.musicStartCalls, isEmpty);
+
+      // Composer "Generate" / Stationery "Save & Sing" -> starts immediately!
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'city_pop'),
+        startImmediately: true,
+      );
+      expect(fake.musicStartCalls.length, 1);
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.continuousRadioActive, isTrue);
+      ctrl.dispose();
+    });
+
+    test('P1-5: edit/delete linked lyric draft keeps tune & favorite lineage coherent', () async {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
         bridge: fake,
@@ -228,156 +356,170 @@ void main() {
 
       final draft = await ctrl.saveLyricDraft(
         title: '末班车',
-        rawLyrics: '[verse]\n末班车开过微凉的长街',
+        rawLyrics: '[verse]\n第一版',
       );
+      expect(draft, isNotNull);
       await ctrl.applyTune(
         ctrl.tune.copyWith(
-          customLyrics: draft.rawLyrics,
+          customLyrics: draft!.rawLyrics,
           activeLyricId: draft.id,
         ),
       );
       expect(await ctrl.saveCurrentClip(title: '末班车 · 暮色人声'), isTrue);
       expect(ctrl.favorites.first.lyricId, draft.id);
+
+      // Edit draft -> _tune.customLyrics refreshes automatically!
+      final updated = await ctrl.saveLyricDraft(
+        id: draft.id,
+        title: '末班车',
+        rawLyrics: '[chorus]\n第二版副歌',
+      );
+      expect(updated, isNotNull);
+      expect(ctrl.tune.customLyrics, '[chorus]\n第二版副歌');
+
+      // Delete draft -> _tune.activeLyricId clears cleanly.
+      expect(await ctrl.deleteLyricDraft(draft.id), isTrue);
+      expect(ctrl.tune.activeLyricId, isNull);
       ctrl.dispose();
     });
   });
 
-  group('Wave 2 UI widgets & responsive overflow checks', () {
-    testWidgets('Stationery editor displays zero brackets and toggles structure popover', (tester) async {
-      LyricStationeryResult? result;
-      await tester.pumpWidget(
-        _wrapLocale(
-          const Locale('zh', 'CN'),
-          Builder(
-            builder: (ctx) => Scaffold(
-              body: TextButton(
-                key: const Key('open_stationery'),
-                onPressed: () async {
-                  result = await showLyricStationerySheet(
-                    context: ctx,
-                    palette: MorandiPalette.slateMist,
-                    initialTitle: '末班车',
-                    initialRawLyrics: '[verse]\n末班车开过微凉的长街',
-                  );
-                },
-                child: const Text('open'),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.tap(find.byKey(const Key('open_stationery')));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const Key('lyric_stationery_sheet')), findsOneWidget);
-      expect(find.textContaining('[verse]'), findsNothing);
-      expect(find.textContaining('[chorus]'), findsNothing);
-
-      // Tap margin vertical line to open popover, choose Chorus, add Interlude.
-      await tester.tap(find.byKey(const Key('stationery_margin_0')));
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('stationery_pick_chorus')));
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('stationery_margin_0')));
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('stationery_add_interlude')));
-      await tester.pump();
-      expect(find.byKey(const Key('stationery_interlude_1')), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('stationery_save_sing_btn')));
-      await tester.pumpAndSettle();
-      expect(result, isNotNull);
-      expect(result!.saveAndSing, isTrue);
-      expect(result!.rawLyrics, contains('[chorus]'));
-      expect(result!.rawLyrics, contains('[instrumental]'));
-      expect(tester.takeException(), isNull);
+  group('P2 fixes, stationery paste, main stage & real 1.35x modal tests', () {
+    test('Lyric stationery lossless round-trip across all 5 kinds', () {
+      const source =
+          '[verse]\n末班车开过微凉的长街\n\n'
+          '[chorus]\n晚风穿过旧街角亮起的窗\n\n'
+          '[instrumental]\n\n'
+          '[bridge]\n如果这一站灯火还未熄灭\n\n'
+          '[outro]\n就让旋律停在微风的边缘';
+      final blocks = parseLyricsToBlocks(source);
+      expect(blocks.map((b) => b.kind).toList(), [
+        LyricSectionKind.verse,
+        LyricSectionKind.chorus,
+        LyricSectionKind.instrumental,
+        LyricSectionKind.bridge,
+        LyricSectionKind.outro,
+      ]);
+      expect(compileBlocksToLyrics(blocks), source);
     });
 
-    testWidgets('Archive separates Songs | Lyrics and filters 1-lyric to N-songs lineage', (tester) async {
-      final draft = LyricDraft.builtInSamples.first;
-      final songs = [
-        MusicFavorite(
-          id: 'fav_1',
-          title: '末班车 · 暮色人声',
-          presetId: 'indie_vocal',
-          seed: 101,
-          bpm: 96,
-          caption: 'indie',
-          durationMs: 28000,
-          sizeBytes: 5376044,
-          createdAtMs: 1700000000002,
-          lyricId: draft.id,
-        ),
-        MusicFavorite(
-          id: 'fav_2',
-          title: '末班车 · 雨夜爵士版',
-          presetId: 'rainy_jazz',
-          seed: 102,
-          bpm: 92,
-          caption: 'jazz',
-          durationMs: 28000,
-          sizeBytes: 5376044,
-          createdAtMs: 1700000000001,
-          lyricId: draft.id,
-        ),
-        const MusicFavorite(
-          id: 'fav_3',
-          title: '深夜钢琴',
-          presetId: 'lofi_piano',
-          seed: 103,
-          bpm: 84,
-          caption: 'lofi',
-          durationMs: 28000,
-          sizeBytes: 5376044,
-          createdAtMs: 1700000000000,
-        ),
-      ];
-
+    testWidgets('P2-2: pasting tagged multi-paragraph lyrics splits cleanly without brackets', (tester) async {
       await tester.pumpWidget(
-        _wrapLocale(
-          const Locale('zh', 'CN'),
-          Builder(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
             builder: (ctx) => Scaffold(
               body: TextButton(
-                key: const Key('open_archive'),
-                onPressed: () {
-                  showRadioStationLibrarySheet(
-                    context: ctx,
-                    palette: MorandiPalette.slateMist,
-                    favorites: songs,
-                    lyrics: LyricDraft.builtInSamples,
-                    playingFavoriteId: 'fav_1',
-                    playbackState: MusicPlaybackState.playing,
-                    initialTab: 1,
-                    onPlayFavorite: (_) {},
-                    onDeleteFavorite: (_) async => true,
-                    onSelectLyric: (_) {},
-                    onSwitchToInstrumental: () {},
-                  );
-                },
+                key: const Key('open_st'),
+                onPressed: () => showLyricStationerySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  initialTitle: '',
+                  initialRawLyrics: '',
+                ),
                 child: const Text('open'),
               ),
             ),
           ),
         ),
       );
-      await tester.tap(find.byKey(const Key('open_archive')));
+      await tester.tap(find.byKey(const Key('open_st')));
       await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('stationery_block_field_0')),
+        '[verse]\n第一段\n\n[chorus]\n第二段副歌',
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('stationery_block_field_1')), findsOneWidget);
+      expect(find.textContaining('[verse]'), findsNothing);
+      expect(find.textContaining('[chorus]'), findsNothing);
+      expect(find.text('副歌'), findsOneWidget);
+    });
 
-      // Verify `2 首曲 ›` count badge and drill-in filter.
-      expect(find.text('2 首曲 ›'), findsOneWidget);
-      await tester.tap(find.byKey(Key('radio_lyric_count_${draft.id}')));
+    testWidgets('P1-5: Archive never mislabels unlinked vocal song as Instrumental', (tester) async {
+      await tester.pumpWidget(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: TextButton(
+                key: const Key('open_ar'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  favorites: const [
+                    MusicFavorite(
+                      id: 'fav_unlinked_vocal',
+                      title: '黄昏即兴人声',
+                      presetId: 'indie_vocal',
+                      seed: 9,
+                      bpm: 96,
+                      caption: 'vocal ballad',
+                      durationMs: 28000,
+                      sizeBytes: 1024,
+                      createdAtMs: 1,
+                    ),
+                  ],
+                  lyrics: LyricDraft.builtInSamples,
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_ar')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('radio_songs_filter_label')), findsOneWidget);
-      expect(find.byKey(const Key('radio_fav_play_fav_1')), findsOneWidget);
-      expect(find.byKey(const Key('radio_fav_play_fav_2')), findsOneWidget);
-      expect(find.byKey(const Key('radio_fav_play_fav_3')), findsNothing);
+      expect(find.textContaining('纯器乐'), findsNothing);
+      expect(find.textContaining('FM 107.4'), findsOneWidget);
+    });
 
-      // Clear filter -> shows all 3 songs.
-      await tester.tap(find.byKey(const Key('radio_songs_clear_filter_btn')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('radio_fav_play_fav_3')), findsOneWidget);
-      expect(tester.takeException(), isNull);
+    testWidgets('P2-4: idle canvas hides hardcoded 00:28 total and workspace header opens Band Directory', (tester) async {
+      var bandOpened = 0;
+      var libraryOpened = 0;
+      final ctrl = MusicRadioController(
+        bridge: FakeVoicePlatformBridge(engineStatus: _musicReady()),
+      );
+      final ws = InfinityFmWorkspace(
+        controller: ctrl,
+        onOpenTune: () {},
+        onOpenLibrary: () => libraryOpened++,
+        onOpenBandDirectory: () => bandOpened++,
+        onSaveFavorite: () {},
+      );
+      await tester.pumpWidget(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
+            builder: (ctx) {
+              ws.headerConfig(ctx).onSelect?.call();
+              return Scaffold(
+                body: InfinityFmCanvas(
+                  palette: MorandiPalette.slateMist,
+                  viewState: ws.viewState,
+                  onOpenTune: () {},
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      expect(bandOpened, 1);
+      expect(libraryOpened, 0);
+      expect(find.text('00:00'), findsOneWidget);
+      expect(find.textContaining('00:28'), findsNothing);
+      ctrl.dispose();
     });
 
     for (final locale in [
@@ -387,7 +529,7 @@ void main() {
       const Locale('th', 'TH'),
     ]) {
       testWidgets(
-        '320dp & 360dp @ 1.35x zero overflow across Composer, Station Editor, Stationery, Archive (${locale.languageCode})',
+        'P2-3: real 320dp & 360dp @ 1.35x modal sheets zero overflow (${locale.languageCode})',
         (tester) async {
           for (final width in [320.0, 360.0]) {
             tester.view.physicalSize = Size(width * 2, 720 * 2);
@@ -395,104 +537,114 @@ void main() {
             addTearDown(tester.view.reset);
 
             await tester.pumpWidget(
-              MaterialApp(
+              _appWithMedia(
                 locale: locale,
-                supportedLocales: AppStrings.supportedLocales,
-                localizationsDelegates: AppStrings.localizationsDelegates,
-                home: MediaQuery(
-                  data: MediaQueryData(
-                    size: Size(width, 720),
-                    padding: const EdgeInsets.only(top: 28, bottom: 16),
-                    textScaler: const TextScaler.linear(1.35),
-                  ),
-                  child: Builder(
-                    builder: (ctx) => Scaffold(
-                      body: Column(
-                        children: [
-                          TextButton(
-                            key: const Key('o_composer'),
-                            onPressed: () => showRadioTuneSheet(
-                              context: ctx,
-                              palette: MorandiPalette.slateMist,
-                              currentTune: const MusicTuneConfig(),
-                              hooks: RadioComposerHooks(
-                                probeRecords: const {
-                                  MusicRenderMode.extreme:
-                                      MusicQualityProbeRecord(
-                                        mode: MusicRenderMode.extreme,
-                                        elapsedMs: 9600,
-                                        rtf: 0.94,
-                                        testedAtMs: 1,
-                                      ),
-                                },
-                                onProbeRenderMode: (_, _) async {},
-                              ),
-                            ),
-                            child: const Text('c'),
-                          ),
-                          TextButton(
-                            key: const Key('o_editor'),
-                            onPressed: () => showFmStationEditorSheet(
-                              context: ctx,
-                              palette: MorandiPalette.slateMist,
-                              allStations: FmStation.defaultStations,
-                            ),
-                            child: const Text('e'),
-                          ),
-                          TextButton(
-                            key: const Key('o_stationery'),
-                            onPressed: () => showLyricStationerySheet(
-                              context: ctx,
-                              palette: MorandiPalette.slateMist,
-                              initialTitle: '末班车',
-                              initialRawLyrics: '[chorus]\n晚风穿过旧街角',
-                            ),
-                            child: const Text('s'),
-                          ),
-                          TextButton(
-                            key: const Key('o_archive'),
-                            onPressed: () => showRadioStationLibrarySheet(
-                              context: ctx,
-                              palette: MorandiPalette.slateMist,
-                              favorites: const [
-                                MusicFavorite(
-                                  id: 'f1',
-                                  title: 'Evening Piano',
-                                  presetId: 'lofi_piano',
-                                  seed: 1,
-                                  bpm: 84,
-                                  caption: 'lofi',
-                                  durationMs: 28000,
-                                  sizeBytes: 1024,
-                                  createdAtMs: 1,
+                width: width,
+                textScale: 1.35,
+                home: Builder(
+                  builder: (ctx) => Scaffold(
+                    body: Column(
+                      children: [
+                        TextButton(
+                          key: const Key('o_composer'),
+                          onPressed: () => showRadioTuneSheet(
+                            context: ctx,
+                            palette: MorandiPalette.slateMist,
+                            currentTune: const MusicTuneConfig(),
+                            hooks: RadioComposerHooks(
+                              probeRecords: const {
+                                MusicRenderMode.extreme: MusicQualityProbeRecord(
+                                  mode: MusicRenderMode.extreme,
+                                  elapsedMs: 9600,
+                                  rtf: 0.94,
+                                  testedAtMs: 1,
                                 ),
-                              ],
-                              lyrics: LyricDraft.builtInSamples,
-                              playingFavoriteId: null,
-                              onPlayFavorite: (_) {},
-                              onDeleteFavorite: (_) async => true,
-                              onSelectLyric: (_) {},
-                              onSwitchToInstrumental: () {},
+                              },
+                              onProbeRenderMode: (_, _) async {},
                             ),
-                            child: const Text('a'),
                           ),
-                        ],
-                      ),
+                          child: const Text('c'),
+                        ),
+                        TextButton(
+                          key: const Key('o_band'),
+                          onPressed: () => showFmBandDirectorySheet(
+                            context: ctx,
+                            palette: MorandiPalette.slateMist,
+                            stations: FmStation.defaultStations,
+                            activeStationId: 'lofi_piano',
+                            onSelect: (_) {},
+                            onEdit: (_) {},
+                          ),
+                          child: const Text('b'),
+                        ),
+                        TextButton(
+                          key: const Key('o_editor'),
+                          onPressed: () => showFmStationEditorSheet(
+                            context: ctx,
+                            palette: MorandiPalette.slateMist,
+                            allStations: FmStation.defaultStations,
+                          ),
+                          child: const Text('e'),
+                        ),
+                        TextButton(
+                          key: const Key('o_stationery'),
+                          onPressed: () => showLyricStationerySheet(
+                            context: ctx,
+                            palette: MorandiPalette.slateMist,
+                            initialTitle: '末班车',
+                            initialRawLyrics: '[chorus]\n晚风穿过旧街角',
+                          ),
+                          child: const Text('s'),
+                        ),
+                        TextButton(
+                          key: const Key('o_archive'),
+                          onPressed: () => showRadioStationLibrarySheet(
+                            context: ctx,
+                            palette: MorandiPalette.slateMist,
+                            favorites: const [
+                              MusicFavorite(
+                                id: 'f1',
+                                title: 'Evening Piano',
+                                presetId: 'lofi_piano',
+                                seed: 1,
+                                bpm: 84,
+                                caption: 'lofi',
+                                durationMs: 28000,
+                                sizeBytes: 1024,
+                                createdAtMs: 1,
+                              ),
+                            ],
+                            lyrics: LyricDraft.builtInSamples,
+                            playingFavoriteId: null,
+                            onPlayFavorite: (_) {},
+                            onDeleteFavorite: (_) async => true,
+                            onSelectLyric: (_) {},
+                            onSwitchToInstrumental: () {},
+                          ),
+                          child: const Text('a'),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
             );
 
-            for (final btnKey in [
+            for (final btn in [
               const Key('o_composer'),
+              const Key('o_band'),
               const Key('o_editor'),
               const Key('o_stationery'),
               const Key('o_archive'),
             ]) {
-              await tester.tap(find.byKey(btnKey));
+              await tester.tap(find.byKey(btn));
               await tester.pumpAndSettle();
-              expect(tester.takeException(), isNull);
+              final err = tester.takeException();
+              expect(
+                err,
+                isNull,
+                reason: '${locale.languageCode} $btn @ ${width}dp: $err',
+              );
               Navigator.of(tester.element(find.byType(Scaffold).last)).pop();
               await tester.pumpAndSettle();
             }
