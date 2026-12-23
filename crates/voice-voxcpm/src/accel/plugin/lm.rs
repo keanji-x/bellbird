@@ -424,7 +424,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     self.parent
                         .base_p0
                         .run_raw(&in0, &mut out0, &params)
-                        .inspect_err(|_| probe.failed())?;
+                        .inspect_err(|e| probe.failed_with_error(e))?;
                 }
                 if !probe.finish(&h_mid) {
                     return Ok(false);
@@ -440,7 +440,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     self.parent
                         .base_p1
                         .run_raw(&in1, &mut out1, &params)
-                        .inspect_err(|_| probe.failed())?;
+                        .inspect_err(|e| probe.failed_with_error(e))?;
                 }
                 Ok(probe.finish(x_out))
             },
@@ -493,7 +493,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     self.parent
                         .res_lm
                         .run_raw(&ins, &mut outs, &params)
-                        .inspect_err(|_| probe.failed())?;
+                        .inspect_err(|e| probe.failed_with_error(e))?;
                 }
                 Ok(probe.finish(x_out))
             },
@@ -587,7 +587,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .base_p0
                             .run_raw(&in0, &mut out0, &params)
-                            .inspect_err(|_| probe.failed())?;
+                            .inspect_err(|e| probe.failed_with_error(e))?;
                     }
                     if !probe.finish(mid_slice) {
                         return Ok(false);
@@ -604,7 +604,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .base_p1
                             .run_raw(&in1, &mut out1, &params)
-                            .inspect_err(|_| probe.failed())?;
+                            .inspect_err(|e| probe.failed_with_error(e))?;
                     }
                     Ok(probe.finish(out_slice))
                 },
@@ -682,7 +682,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .res_lm
                             .run_raw(&ins, &mut outs, &params)
-                            .inspect_err(|_| probe.failed())?;
+                            .inspect_err(|e| probe.failed_with_error(e))?;
                     }
                     Ok(probe.finish(out_slice))
                 },
