@@ -709,6 +709,9 @@ impl AccelBackend for PluginAccelBackend {
         model_fp: [u8; 16],
         initial_perf_hint: PerfHint,
     ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+        crate::observation::reset_subgraph_delegation();
+        let _sg_scope =
+            crate::observation::enter_subgraph(crate::observation::Subgraph::from_id(subgraph_id));
         let sg = self.open_plugin_subgraph(subgraph_id, graph_dir, model_fp, initial_perf_hint)?;
         Ok(Arc::new(sg))
     }

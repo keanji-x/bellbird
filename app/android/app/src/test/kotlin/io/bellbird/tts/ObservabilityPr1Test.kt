@@ -127,6 +127,9 @@ class ObservabilityPr1Test {
             frameBytes(0x3333L, "/vendor/lib64/libvendor_secret.so", "3333333333333333"),
             frameBytes(0x4444L, "[anon:libc_malloc]", "4444444444444444"),
             frameBytes(0x5555L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so", "0123456789abcdefdeadbeef"),
+            frameBytes(0x6666L, "/system/lib64/libarticle.so", "6666666666666666"),
+            frameBytes(0x7777L, "/vendor/lib64/libaputest.so", "7777777777777777"),
+            frameBytes(0x8888L, "/system/lib64/libc++_extra_custom.so", "8888888888888888"),
         )
         val bytes = buildSyntheticTombstone(
             tid = 777L,
@@ -138,7 +141,7 @@ class ObservabilityPr1Test {
             threads = listOf(777L to crashFrames),
         )
         val parsed = TombstoneParser.parse(ByteArrayInputStream(bytes), ExitMatch.EXACT)
-        assertEquals(5, parsed.frames.size)
+        assertEquals(8, parsed.frames.size)
         for ((idx, expectedLib) in listOf(
             NativeLib.APP_OTHER,
             NativeLib.SYSTEM_OTHER,
@@ -153,6 +156,16 @@ class ObservabilityPr1Test {
         assertTrue(isNamedNativeLib(NativeLib.LITERT_MTK_COMPILER))
         assertEquals(0x5555L, parsed.frames[4].relPc)
         assertEquals(0x0123456789abcdefL, parsed.frames[4].buildIdPrefix)
+        // Strict prefix rules: libarticle.so, libaputest.so, libc++_extra_custom.so must NOT spoof named libs.
+        assertEquals(NativeLib.SYSTEM_OTHER, parsed.frames[5].lib)
+        assertNull(parsed.frames[5].relPc)
+        assertNull(parsed.frames[5].buildIdPrefix)
+        assertEquals(NativeLib.VENDOR_OTHER, parsed.frames[6].lib)
+        assertNull(parsed.frames[6].relPc)
+        assertNull(parsed.frames[6].buildIdPrefix)
+        assertEquals(NativeLib.SYSTEM_OTHER, parsed.frames[7].lib)
+        assertNull(parsed.frames[7].relPc)
+        assertNull(parsed.frames[7].buildIdPrefix)
 
         // Render-layer double guard: even if constructed directly with values, unnamed libs MUST redact.
         val forged = NativeCrashSummary(
@@ -344,10 +357,17 @@ class ObservabilityPr1Test {
             assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
             // Different phase resets count to 1 instead of triggering deferral!
             assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.CRASH_NATIVE))
-            // Background LMK kill / USER stop never triggers crash loop!
-            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.LOW_MEMORY))
-            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.USER))
-            // Two consecutive crashes in the SAME phase -> CRASH_LOOP!
+            // Non-crash exits including SIGNALED(SIGKILL=9), SIGNALED(0), UNKNOWN, LMK, USER must NEVER defer.
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.SIGNALED, 9))
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.SIGNALED, 0))
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.UNKNOWN, 0))
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.LOW_MEMORY, 0))
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.USER, 0))
+            // Two consecutive SIGNALED(SIGSEGV=11) in the SAME phase -> CRASH_LOOP!
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.SIGNALED, 11))
+            assertEquals(RecoveryState.CRASH_LOOP, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.SIGNALED, 11))
+            CrashLoopGuard.clearForRetry(f, 40202)
+            // Two consecutive CRASH_NATIVE in the SAME phase -> CRASH_LOOP!
             assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
             assertEquals(RecoveryState.CRASH_LOOP, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
             // Version upgrade MUST reset counter to 0 (even when new version crashes on launch 1).

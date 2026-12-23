@@ -49,13 +49,25 @@ internal object CrashLoopGuard {
         else -> false
     }
 
+    // Fatal POSIX crash signals eligible to count toward crash-loop deferral.
+    // Deliberately excludes SIGKILL (9), SIGTERM (15), and status=0 (LMK / force-stop / normal exit).
+    private val FATAL_CRASH_SIGNALS = setOf(
+        4,  // SIGILL
+        6,  // SIGABRT
+        7,  // SIGBUS
+        8,  // SIGFPE
+        11, // SIGSEGV
+        31, // SIGSYS
+    )
+
     /**
-     * Only genuine crash exits (or unavailable exit info while stuck in a native-open phase)
-     * count toward crash-loop deferral. User stops, LMK/background kills, ANR, and OTHER are excluded.
+     * Only genuine crash exits count toward crash-loop deferral.
+     * Excludes UNKNOWN, null, LOW_MEMORY, ANR, USER, OTHER, and non-fatal SIGNALED (e.g. SIGKILL=9 / status=0).
      */
-    internal fun isCrashExit(exit: Exit?): Boolean = when (exit) {
-        Exit.CRASH_NATIVE, Exit.CRASH, Exit.SIGNALED, Exit.UNKNOWN, null -> true
-        Exit.LOW_MEMORY, Exit.ANR, Exit.USER, Exit.OTHER -> false
+    internal fun isCrashExit(exit: Exit?, exitStatus: Int = 0): Boolean = when (exit) {
+        Exit.CRASH_NATIVE, Exit.CRASH -> true
+        Exit.SIGNALED -> exitStatus in FATAL_CRASH_SIGNALS
+        Exit.UNKNOWN, Exit.LOW_MEMORY, Exit.ANR, Exit.USER, Exit.OTHER, null -> false
     }
 
     fun encode(record: CrashLoopRecord): ByteArray = ByteBuffer.allocate(RECORD_LEN)
@@ -101,10 +113,12 @@ internal object CrashLoopGuard {
         currentCoreCode: Int,
         previousPhase: Phase?,
         previousExit: Exit?,
+        previousExitStatus: Int = 0,
     ): RecoveryState = synchronized(lock) {
         val prev = readRecord(file)
         val sameVersion = prev != null && prev.coreCode == currentCoreCode
-        val interruptedCrash = isNativeOpenPhase(previousPhase) && isCrashExit(previousExit)
+        val interruptedCrash =
+            isNativeOpenPhase(previousPhase) && isCrashExit(previousExit, previousExitStatus)
         val nextRecord = when {
             // Upgrade or first run: always reset count to 0 so an older version never triggers deferral.
             !sameVersion -> CrashLoopRecord(
@@ -157,7 +171,9 @@ internal object CrashLoopGuard {
         currentCoreCode: Int,
         previousPhase: Phase?,
         previousExit: Exit?,
-    ): RecoveryState = evaluatePrevious(file(context), currentCoreCode, previousPhase, previousExit)
+        previousExitStatus: Int = 0,
+    ): RecoveryState =
+        evaluatePrevious(file(context), currentCoreCode, previousPhase, previousExit, previousExitStatus)
 
     fun clearForRetry(context: Context, currentCoreCode: Int) {
         clearForRetry(file(context), currentCoreCode)

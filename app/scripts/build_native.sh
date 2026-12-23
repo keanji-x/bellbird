@@ -37,6 +37,8 @@ for _flag in \
   "--remap-path-prefix=${REPO_ROOT}=/src" \
   "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
   "--remap-path-prefix=${HOME}=/home" \
+  "--remap-path-prefix=${NDK}=/ndk" \
+  "--remap-path-prefix=${TOOLCHAIN}=/toolchain" \
   "-C" \
   "link-arg=-Wl,-soname,libvoice_engine.so" \
   "-C" \
@@ -45,8 +47,14 @@ for _flag in \
   "link-arg=-Wl,--build-id=sha1"; do
   ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
 done
+if [[ -n "${TMPDIR:-}" ]]; then
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}--remap-path-prefix=${TMPDIR}=/tmp-build"
+fi
 
-CC_PREFIX_FLAGS="$(sh_quote "-ffile-prefix-map=${REPO_ROOT}=/src") $(sh_quote "-ffile-prefix-map=${HOME}=/home")"
+CC_PREFIX_FLAGS="$(sh_quote "-ffile-prefix-map=${REPO_ROOT}=/src") $(sh_quote "-ffile-prefix-map=${HOME}=/home") $(sh_quote "-ffile-prefix-map=${NDK}=/ndk") $(sh_quote "-ffile-prefix-map=${TOOLCHAIN}=/toolchain")"
+if [[ -n "${TMPDIR:-}" ]]; then
+  CC_PREFIX_FLAGS="${CC_PREFIX_FLAGS} $(sh_quote "-ffile-prefix-map=${TMPDIR}=/tmp-build")"
+fi
 export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+${CFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
 export CXXFLAGS_aarch64_linux_android="${CXXFLAGS_aarch64_linux_android:+${CXXFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
 
@@ -76,6 +84,8 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
 "$CLANG" -shared -fPIC -O2 -g1 -Wall -Wextra -Werror \
   -ffile-prefix-map="${REPO_ROOT}=/src" \
   -ffile-prefix-map="${HOME}=/home" \
+  -ffile-prefix-map="${NDK}=/ndk" \
+  -ffile-prefix-map="${TOOLCHAIN}=/toolchain" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
   -I"$REPO_ROOT/crates/voice-service/include" \
   "$REPO_ROOT/app/android/app/src/main/cpp/voice_jni.c" \

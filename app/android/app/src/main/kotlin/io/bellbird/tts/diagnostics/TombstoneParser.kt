@@ -102,27 +102,42 @@ internal fun classifyNativeLib(rawFileName: String?): NativeLib {
     }
     val lower = rawFileName.lowercase(Locale.ROOT)
     val base = lower.substringAfterLast('/')
+    if (base.endsWith(".so")) {
+        val named = when {
+            base == "libvoice_engine.so" -> NativeLib.VOICE_ENGINE
+            base == "libvoice_jni.so" -> NativeLib.VOICE_JNI
+            base == "libvoice_plugin_litert.so" -> NativeLib.PLUGIN_LITERT
+            base == "libvoice_plugin_qnn.so" -> NativeLib.PLUGIN_QNN
+            base == "liblitert.so" || base == "liblitertclglaccelerator.so" -> NativeLib.LITERT_RUNTIME
+            base == "liblitertcompilerplugin_mediatek.so" -> NativeLib.LITERT_MTK_COMPILER
+            base == "liblitertdispatch_mediatek.so" -> NativeLib.LITERT_MTK_DISPATCH
+            base == "liblitertcompilerplugin_qualcomm.so" -> NativeLib.LITERT_QCOM_COMPILER
+            base == "liblitertdispatch_qualcomm.so" -> NativeLib.LITERT_QCOM_DISPATCH
+            base.startsWith("libqnnhtp") -> NativeLib.QNN_HTP
+            base == "libqnnsystem.so" -> NativeLib.QNN_SYSTEM
+            base.startsWith("libneuron_adapter") ||
+                base.startsWith("libneuronusdk_adapter") ||
+                base.startsWith("libneuron_runtime") ||
+                base.startsWith("libneuron_sys_util") -> NativeLib.MTK_NEURON
+            base == "libapu.so" || base.startsWith("libapu_") || base.startsWith("libapusys") -> NativeLib.MTK_APUSYS
+            base == "libcdsprpc.so" || base == "libadsprpc.so" || base == "libsdsprpc.so" -> NativeLib.QCOM_CDSP
+            base == "libedgetpu.so" ||
+                base == "libedgetpu_client.google.so" ||
+                base == "libdarwinn_runtime.so" ||
+                base == "libgoogle_tensor_tpu.so" -> NativeLib.TENSOR_EDGETPU
+            base == "libvulkan.so" || base.startsWith("vulkan.") -> NativeLib.VULKAN_ICD
+            base == "libc.so" -> NativeLib.LIBC
+            base == "libc++_shared.so" || base == "libc++.so" -> NativeLib.LIBCXX
+            base == "libart.so" ||
+                base == "libartbase.so" ||
+                base == "libart-compiler.so" ||
+                base == "libartpalette.so" -> NativeLib.LIBART
+            base == "libbinder.so" || base == "libbinder_ndk.so" -> NativeLib.LIBBINDER
+            else -> null
+        }
+        if (named != null) return named
+    }
     return when {
-        base == "libvoice_engine.so" -> NativeLib.VOICE_ENGINE
-        base == "libvoice_jni.so" -> NativeLib.VOICE_JNI
-        base == "libvoice_plugin_litert.so" -> NativeLib.PLUGIN_LITERT
-        base == "libvoice_plugin_qnn.so" -> NativeLib.PLUGIN_QNN
-        base == "liblitert.so" || base.startsWith("liblitertclgl") -> NativeLib.LITERT_RUNTIME
-        base.contains("litertcompilerplugin_mediatek") -> NativeLib.LITERT_MTK_COMPILER
-        base.contains("litertdispatch_mediatek") -> NativeLib.LITERT_MTK_DISPATCH
-        base.contains("litertcompilerplugin_qualcomm") -> NativeLib.LITERT_QCOM_COMPILER
-        base.contains("litertdispatch_qualcomm") -> NativeLib.LITERT_QCOM_DISPATCH
-        base.startsWith("libqnnhtp") -> NativeLib.QNN_HTP
-        base.startsWith("libqnnsystem") -> NativeLib.QNN_SYSTEM
-        base.startsWith("libneuron") -> NativeLib.MTK_NEURON
-        base.contains("apusys") || base.contains("libapu") -> NativeLib.MTK_APUSYS
-        base.contains("cdsprpc") || base.contains("adsprpc") || base.contains("sdsprpc") -> NativeLib.QCOM_CDSP
-        base.contains("edgetpu") || base.contains("darwinn") || base.contains("google_tensor") -> NativeLib.TENSOR_EDGETPU
-        base.startsWith("vulkan.") || base.contains("libvulkan") -> NativeLib.VULKAN_ICD
-        base == "libc.so" -> NativeLib.LIBC
-        base.startsWith("libc++") -> NativeLib.LIBCXX
-        base == "libart.so" || base.startsWith("libart") -> NativeLib.LIBART
-        base == "libbinder.so" || base == "libbinder_ndk.so" -> NativeLib.LIBBINDER
         lower.startsWith("/data/app/") || lower.startsWith("/data/user/") -> NativeLib.APP_OTHER
         lower.startsWith("/vendor/") || lower.startsWith("/odm/") -> NativeLib.VENDOR_OTHER
         lower.startsWith("/system/") || lower.startsWith("/apex/") -> NativeLib.SYSTEM_OTHER

@@ -219,6 +219,16 @@ def _extract_elf_build_id(readelf: Path, elf_path: Path) -> str:
     return ""
 
 
+def _has_debug_line_section(readelf: Path, elf_path: Path) -> bool:
+    proc = subprocess.run(
+        [str(readelf), "-S", "-W", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return any(".debug_line" in line.split() for line in proc.stdout.splitlines())
+
+
 def _archive_native_symbols(
     *,
     apk_path: Path,
@@ -227,7 +237,7 @@ def _archive_native_symbols(
     ndk_home: Path,
     entries: Sequence[Tuple[str, Path, Path]],
 ) -> Optional[Path]:
-    """Verify final packaged APK ELFs match unstripped `.debug` Build IDs and archive them (fail-closed)."""
+    """Verify final packaged APK ELFs match unstripped `.debug` Build IDs & contain `.debug_line` (fail-closed)."""
     import hashlib
 
     readelf = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin" / "llvm-readelf"
@@ -243,6 +253,8 @@ def _archive_native_symbols(
                 raise RuntimeError(f"Final APK {apk_path.name} missing expected native library {zip_entry}")
             if not debug_so.is_file():
                 raise RuntimeError(f"Missing unstripped debug symbols for {lib_name}: {debug_so}")
+            if not _has_debug_line_section(readelf, debug_so):
+                raise RuntimeError(f"Unstripped debug file {debug_so} is missing required .debug_line section")
             raw_elf = zf.read(zip_entry)
             apk_elf_sha = hashlib.sha256(raw_elf).hexdigest()
             apk_elf_path = tmp_dir / lib_name

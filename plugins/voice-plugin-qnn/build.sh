@@ -57,6 +57,23 @@ READELF="${TOOLCHAIN}/llvm-readelf"
 NM="${TOOLCHAIN}/llvm-nm"
 STRIP="${TOOLCHAIN}/llvm-strip"
 ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
+DWARFDUMP="${TOOLCHAIN}/llvm-dwarfdump"
+PREFIX_FLAGS=(
+    "-ffile-prefix-map=${REPO_ROOT}=/src"
+    "-ffile-prefix-map=${ORT_HEADERS}=/ort"
+    "-ffile-prefix-map=${NDK_HOME}=/ndk"
+    "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+    "-ffile-prefix-map=${HOME}=/home"
+)
+if [[ -n "${ORT_ROOT:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${ORT_ROOT}=/ort")
+fi
+if [[ -n "${QNN_SDK_ROOT:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${QNN_SDK_ROOT}=/qnn")
+fi
+if [[ -n "${TMPDIR:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+fi
 
 if [[ ! -x "${CXX}" ]]; then
     echo "ERROR: Android NDK clang++ not found at ${CXX}" >&2
@@ -75,9 +92,7 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -std=c++17 \
     -O3 \
     -g1 \
-    -ffile-prefix-map="${REPO_ROOT}=/src" \
-    -ffile-prefix-map="${ORT_HEADERS}=/ort" \
-    -ffile-prefix-map="${HOME}=/home" \
+    "${PREFIX_FLAGS[@]}" \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \
@@ -135,6 +150,13 @@ if [[ -x "${ADDR2LINE}" ]]; then
 else
     echo "ERROR: llvm-addr2line not found at ${ADDR2LINE}" >&2
     exit 1
+fi
+if [[ -x "${DWARFDUMP}" ]]; then
+    if "${DWARFDUMP}" --debug-line "${DEBUG_SO}" | grep -qE "(/mnt/data2/|/home/|${HOME})"; then
+        echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
+        exit 1
+    fi
+    echo "  DWARF .debug_line path audit: CLEAN"
 fi
 
 echo ""

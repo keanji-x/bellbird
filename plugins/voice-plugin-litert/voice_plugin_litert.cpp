@@ -372,9 +372,11 @@ struct LiteRtHandle {
     bool open_succeeded = false;
 
     ~LiteRtHandle() {
+        // Always pass is_failure=0 so DESTROY acts solely as an active_event sentinel and NEVER
+        // overwrites the real failure recorded in last_failure_event (e.g. COMPILE / CREATE_MODEL).
         if (!open_succeeded || env != nullptr || model != nullptr || compiled != nullptr ||
             !in_buffers.empty() || !out_buffers.empty()) {
-            emit_diag(VOICE_ACCEL_DIAG_STEP_DESTROY, open_succeeded ? 0u : 1u,
+            emit_diag(VOICE_ACCEL_DIAG_STEP_DESTROY, 0u,
                       last_accel_status, last_vendor_status,
                       VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT, 0u, 0u,
                       VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);

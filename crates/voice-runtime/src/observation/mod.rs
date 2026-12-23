@@ -5,8 +5,8 @@ mod breadcrumb;
 #[cfg(unix)]
 pub use breadcrumb::{install, install_with_boot_id};
 pub use breadcrumb::{
-    encode_flight_recorder, enter, enter_subgraph, set_graphs_progress, Guard, Phase, Subgraph,
-    SubgraphGuard, FLIGHT_WIRE_LEN,
+    encode_flight_recorder, enter, enter_subgraph, reset_subgraph_delegation, set_graphs_progress,
+    Guard, Phase, Subgraph, SubgraphGuard, FLIGHT_WIRE_LEN,
 };
 use std::{
     cell::{Cell, RefCell},

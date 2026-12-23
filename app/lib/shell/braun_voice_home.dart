@@ -651,8 +651,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _retryAfterCrashLoop() async {
     final status = await _bridge.retryAfterCrashLoop();
-    if (mounted && status.ready) {
+    if (!mounted) return;
+    if (status.ready) {
       await _ctrl.recheckModelPack();
+    } else {
+      _ctrl.applyEngineStatus(status);
     }
   }
 

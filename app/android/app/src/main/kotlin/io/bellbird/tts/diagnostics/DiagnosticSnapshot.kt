@@ -96,7 +96,7 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val historyEntries = candidates.take(8).map { it.entry }
     val lastEntry = historyEntries.firstOrNull()
 
-    NativeCrashTraceCache.scheduleParseIfNeeded(candidates)
+    NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
     val nativeCrash = NativeCrashTraceCache.current()
     val traceState = nativeCrash?.state ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
         NativeTraceState.UNSUPPORTED
@@ -147,9 +147,8 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val activeVendor = if (rawVendor != SocVendor.UNKNOWN) {
         rawVendor
     } else if (activeBackend == ActiveBackend.LITERT) {
-        vendorFromAdapter(flightCurr?.probeSelectedAdapter ?: 0)
-            ?: socVendor.takeIf { it != SocVendor.UNKNOWN }
-            ?: SocVendor.UNKNOWN
+        // Derive strictly from the plugin's actual selected adapter; never guess from SoC alone.
+        vendorFromAdapter(flightCurr?.probeSelectedAdapter ?: 0) ?: SocVendor.UNKNOWN
     } else {
         SocVendor.UNKNOWN
     }

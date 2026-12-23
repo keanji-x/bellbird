@@ -77,6 +77,20 @@ if [[ "${TARGET}" == "android" ]]; then
     NM="${TOOLCHAIN}/llvm-nm"
     STRIP="${TOOLCHAIN}/llvm-strip"
     ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
+    DWARFDUMP="${TOOLCHAIN}/llvm-dwarfdump"
+    PREFIX_FLAGS=(
+        "-ffile-prefix-map=${REPO_ROOT}=/src"
+        "-ffile-prefix-map=${LITERT_HEADERS}=/litert"
+        "-ffile-prefix-map=${NDK_HOME}=/ndk"
+        "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+        "-ffile-prefix-map=${HOME}=/home"
+    )
+    if [[ -n "${LITERT_ROOT:-}" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${LITERT_ROOT}=/litert")
+    fi
+    if [[ -n "${TMPDIR:-}" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+    fi
     EXTRA_LIBS=(-llog -ldl -lm)
     if [[ ! -x "${CXX}" ]]; then
         echo "ERROR: Android NDK clang++ not found at ${CXX}" >&2
@@ -89,6 +103,18 @@ else
     NM="${NM:-nm}"
     STRIP="${STRIP:-strip}"
     ADDR2LINE="${ADDR2LINE:-addr2line}"
+    DWARFDUMP="${DWARFDUMP:-}"
+    PREFIX_FLAGS=(
+        "-ffile-prefix-map=${REPO_ROOT}=/src"
+        "-ffile-prefix-map=${LITERT_HEADERS}=/litert"
+        "-ffile-prefix-map=${HOME}=/home"
+    )
+    if [[ -n "${LITERT_ROOT:-}" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${LITERT_ROOT}=/litert")
+    fi
+    if [[ -n "${TMPDIR:-}" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+    fi
     EXTRA_LIBS=(-ldl -lm -lpthread)
 fi
 
@@ -102,9 +128,7 @@ echo "[build] Compiling ${OUT_SO} (target=${TARGET}, 16KB page aligned, -Werror,
     -std=c++17 \
     -O3 \
     -g1 \
-    -ffile-prefix-map="${REPO_ROOT}=/src" \
-    -ffile-prefix-map="${LITERT_HEADERS}=/litert" \
-    -ffile-prefix-map="${HOME}=/home" \
+    "${PREFIX_FLAGS[@]}" \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \
@@ -154,6 +178,13 @@ if command -v "${ADDR2LINE}" >/dev/null 2>&1 || [[ -x "${ADDR2LINE}" ]]; then
 else
     echo "ERROR: addr2line not found at ${ADDR2LINE}" >&2
     exit 1
+fi
+if [[ -n "${DWARFDUMP}" && -x "${DWARFDUMP}" ]]; then
+    if "${DWARFDUMP}" --debug-line "${DEBUG_SO}" | grep -qE "(/mnt/data2/|/home/|${HOME})"; then
+        echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
+        exit 1
+    fi
+    echo "  DWARF .debug_line path audit: CLEAN"
 fi
 
 echo ""

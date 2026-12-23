@@ -519,13 +519,15 @@ object EngineBridge {
             val (candidates, _) = runCatching {
                 queryHistoricalExitCandidates(appCtx, BuildConfig.VERSION_CODE, expectedBootId = prevBootId)
             }.getOrDefault(emptyList<io.bellbird.tts.diagnostics.RawExitCandidate>() to null)
-            NativeCrashTraceCache.scheduleParseIfNeeded(candidates)
+            NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
             val prevExit = candidates.firstOrNull()?.entry?.exit ?: Exit.UNKNOWN
+            val prevExitStatus = candidates.firstOrNull()?.entry?.status ?: 0
             val recovery = CrashLoopGuard.evaluatePrevious(
                 appCtx,
                 BuildConfig.VERSION_CODE,
                 Diagnostics.previous?.phase,
                 prevExit,
+                prevExitStatus,
             )
             if (recovery == RecoveryState.CRASH_LOOP) {
                 Diagnostics.updateEngine { cur ->

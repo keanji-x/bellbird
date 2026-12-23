@@ -516,6 +516,18 @@ pub fn enter_subgraph(subgraph: Subgraph) -> SubgraphGuard {
     SubgraphGuard(prev)
 }
 
+/// Reset per-subgraph delegation counters immediately when entering a new `open_subgraph` scope
+/// (never during `run` or `destroy`, so live metrics stay intact).
+pub fn reset_subgraph_delegation() {
+    if let Some(page) = PAGE.get() {
+        let fp = page_ref(page);
+        fp.delegated_nodes
+            .store(VOICE_ACCEL_DIAG_UNKNOWN_COUNT, Ordering::Relaxed);
+        fp.total_nodes
+            .store(VOICE_ACCEL_DIAG_UNKNOWN_COUNT, Ordering::Relaxed);
+    }
+}
+
 impl Drop for SubgraphGuard {
     fn drop(&mut self) {
         THREAD_SUBGRAPH.with(|c| c.set(self.0));

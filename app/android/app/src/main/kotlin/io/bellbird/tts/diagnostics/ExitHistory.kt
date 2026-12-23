@@ -11,6 +11,8 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -186,6 +188,9 @@ internal object NativeCrashTraceCache {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "BellbirdTombstone").apply { isDaemon = true }
     }
+    private val openExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BellbirdTraceOpen").apply { isDaemon = true }
+    }
     private val inFlight = AtomicBoolean(false)
     private val cachedSummary = AtomicReference<NativeCrashSummary?>(null)
     private val tracePresence = ConcurrentHashMap<Long, Boolean>()
@@ -194,6 +199,23 @@ internal object NativeCrashTraceCache {
     private var lastCacheKey: Long = 0L
 
     private fun candidateKey(c: RawExitCandidate): Long = c.timestampMs * 31L + c.pid.toLong()
+
+    private fun openTraceBounded(
+        openFn: () -> InputStream?,
+        remainingMs: Long,
+    ): Pair<InputStream?, Boolean> {
+        val future = openExecutor.submit<InputStream?> {
+            runCatching { openFn() }.getOrNull()
+        }
+        return try {
+            future.get(remainingMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) to false
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            null to true
+        } catch (_: Throwable) {
+            null to false
+        }
+    }
 
     fun addListener(listener: () -> Unit): () -> Unit {
         listeners.add(listener)
@@ -212,6 +234,7 @@ internal object NativeCrashTraceCache {
 
     fun scheduleParseIfNeeded(
         candidates: List<RawExitCandidate>,
+        expectedBootId: Long = 0L,
         totalBudgetMs: Long = TombstoneParser.DEFAULT_TIMEOUT_MS,
         maxTracesWithStream: Int = 2,
     ) {
@@ -222,7 +245,13 @@ internal object NativeCrashTraceCache {
             }
             return
         }
-        val key = ordered.fold(17L) { acc, c -> acc * 31L + candidateKey(c) }
+        // Include expectedBootId + per-candidate match so stale cached traces from an older boot
+        // can never be misattributed to a newer crash.
+        var key = 17L * 31L + expectedBootId
+        for (c in ordered) {
+            key = key * 31L + candidateKey(c)
+            key = key * 31L + c.entry.match.ordinal.toLong()
+        }
         if (key == lastCacheKey && cachedSummary.get() != null) return
         if (!inFlight.compareAndSet(false, true)) return
         lastCacheKey = key
@@ -233,7 +262,8 @@ internal object NativeCrashTraceCache {
                 var openedCount = 0
                 for (cand in ordered) {
                     if (openedCount >= maxTracesWithStream) break
-                    if (System.nanoTime() >= deadlineNanos) {
+                    val remainingBeforeOpen = (deadlineNanos - System.nanoTime()) / 1_000_000L
+                    if (remainingBeforeOpen <= 0L) {
                         if (best == null) {
                             best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
                         }
@@ -244,10 +274,9 @@ internal object NativeCrashTraceCache {
                         tracePresence[cKey] = false
                         continue
                     }
-                    // Include getTraceInputStream() open inside the single total timeout budget.
-                    val stream = runCatching { cand.openTrace.invoke() }.getOrNull()
-                    if (System.nanoTime() >= deadlineNanos) {
-                        runCatching { stream?.close() }
+                    // Include potentially blocking getTraceInputStream() inside the timeout budget.
+                    val (stream, timedOut) = openTraceBounded(cand.openTrace, remainingBeforeOpen)
+                    if (timedOut) {
                         if (best == null) {
                             best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
                         }

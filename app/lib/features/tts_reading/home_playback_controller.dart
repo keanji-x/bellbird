@@ -524,6 +524,15 @@ class HomePlaybackController extends ChangeNotifier {
     if (voicesUnavailable || modelChanged) await reloadVoices();
   }
 
+  /// Apply an authoritative [EngineStatus] returned from native without triggering another open.
+  void applyEngineStatus(EngineStatus status) {
+    if (_disposed) return;
+    _engineStatus = status;
+    _loading = false;
+    _stopLoadingHintTimer();
+    _notify();
+  }
+
   /// Rechecks model availability. Returns `true` when engine is ready after check.
   /// Coalesces concurrent callers so an in-flight activation callback is never dropped.
   Future<bool> recheckModelPack() async {

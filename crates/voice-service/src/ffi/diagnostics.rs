@@ -141,8 +141,10 @@ pub unsafe extern "C" fn bellbird_active_accel_info(out: *mut i32, capacity: usi
         return 4;
     };
     let b = info.loc_dit_backend.as_str();
-    let (backend, accel, vendor) = if b.starts_with("qnn") {
+    let (backend, accel, vendor) = if b.starts_with("qnn-htp-") {
         (1, 1, 1)
+    } else if b.starts_with("qnn") {
+        (1, 1, 0)
     } else if b.starts_with("litert-mtk") {
         (2, 1, 2)
     } else if b.starts_with("litert-tensor") {
@@ -159,14 +161,9 @@ pub unsafe extern "C" fn bellbird_active_accel_info(out: *mut i32, capacity: usi
     } else {
         (0, 0, 0)
     };
-    let fully = if b == "cpu" {
-        0
-    } else if b.starts_with("qnn") {
-        1
-    } else {
-        // For LiteRT/Vulkan, leave unknown (-1) here so Kotlin uses actual plugin delegation counts.
-        -1
-    };
+    // Never guess fully_delegated from backend string prefixes; report 0 only for CPU and
+    // leave -1 (unknown) so Kotlin combines real plugin delegation node counts.
+    let fully = if b == "cpu" { 0 } else { -1 };
     slice[0] = backend;
     slice[1] = accel;
     slice[2] = vendor;
