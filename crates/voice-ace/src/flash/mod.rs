@@ -368,8 +368,16 @@ struct GraphsState {
     epoch: u64,
 }
 
+static NEXT_FLASH_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn alloc_flash_instance_id() -> u64 {
+    NEXT_FLASH_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Model-owned handle wrapping a group of compiled ACE subgraphs on an ABI v3 plugin.
 pub struct Flash {
+    instance_id: u64,
     backend: Arc<dyn AccelBackend>,
     bundle_dir: PathBuf,
     flat_layout: bool,
@@ -398,6 +406,7 @@ impl Flash {
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
         Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
     }
+    pub fn instance_id(&self) -> u64 { self.instance_id }
     pub fn is_flat_layout(&self) -> bool { self.flat_layout || self.bound_fp.is_some() }
     /// Verify `assets` and `cfg` match the exact `.qtts` fingerprint and dims bound to this handle.
     pub fn verify_bound_assets(&self, cfg: &AceConfig, assets: &assets::AceAssets) -> Result<(), TtsError> {
@@ -423,7 +432,7 @@ impl Flash {
             let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
             catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
         }
-        Ok(Self { backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
+        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf, graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
 
     fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {

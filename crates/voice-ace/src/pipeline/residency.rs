@@ -371,7 +371,9 @@ impl AceMusicPipeline {
             .lm_prefix_cache
             .take()?;
         let (weak, cache) = taken;
-        if weak.upgrade().is_some_and(|f| Arc::ptr_eq(&f, lm_flash)) && cache.matches(key) {
+        if weak.upgrade().is_some_and(|f| Arc::ptr_eq(&f, lm_flash))
+            && cache.matches_for_flash(lm_flash.instance_id(), key)
+        {
             Some(cache)
         } else {
             drop(cache);
