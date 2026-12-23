@@ -56,6 +56,24 @@ CXX="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang++"
 READELF="${TOOLCHAIN}/llvm-readelf"
 NM="${TOOLCHAIN}/llvm-nm"
 STRIP="${TOOLCHAIN}/llvm-strip"
+ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
+DWARFDUMP="${TOOLCHAIN}/llvm-dwarfdump"
+PREFIX_FLAGS=(
+    "-ffile-prefix-map=${REPO_ROOT}=/src"
+    "-ffile-prefix-map=${ORT_HEADERS}=/ort"
+    "-ffile-prefix-map=${NDK_HOME}=/ndk"
+    "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+    "-ffile-prefix-map=${HOME}=/home"
+)
+if [[ -n "${ORT_ROOT:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${ORT_ROOT}=/ort")
+fi
+if [[ -n "${QNN_SDK_ROOT:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${QNN_SDK_ROOT}=/qnn")
+fi
+if [[ -n "${TMPDIR:-}" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+fi
 
 if [[ ! -x "${CXX}" ]]; then
     echo "ERROR: Android NDK clang++ not found at ${CXX}" >&2
@@ -65,12 +83,16 @@ fi
 echo "[check] Verifying voice_soc_arches.h sync with soc_registry.toml..."
 python3 "${REPO_ROOT}/scripts/gen_soc_arches_header.py" --check
 
-mkdir -p "${OUT_DIR}"
+SYMBOLS_DIR="${SYMBOLS_DIR:-${OUT_DIR}/symbols}"
+DEBUG_SO="${SYMBOLS_DIR}/libvoice_plugin_qnn.so.debug"
+mkdir -p "${OUT_DIR}" "${SYMBOLS_DIR}"
 
-echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werror)..."
+echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werror, build-id=sha1)..."
 "${CXX}" \
     -std=c++17 \
     -O3 \
+    -g1 \
+    "${PREFIX_FLAGS[@]}" \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \
@@ -84,6 +106,7 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -Wl,-soname,libvoice_plugin_qnn.so \
     -Wl,-z,max-page-size=16384 \
     -Wl,-z,common-page-size=16384 \
+    -Wl,--build-id=sha1 \
     -Wl,-rpath,'$ORIGIN' \
     -Wl,--exclude-libs,ALL \
     -L"${ORT_LIBS}" \
@@ -96,9 +119,47 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -llog \
     -ldl \
     -lm \
-    -o "${OUT_SO}"
+    -o "${DEBUG_SO}"
 
+cp -f "${DEBUG_SO}" "${OUT_SO}"
 "${STRIP}" --strip-unneeded "${OUT_SO}"
+
+echo ""
+echo "[verify] GNU Build ID & symbolication:"
+BID_S=$("${READELF}" -n "${OUT_SO}" | awk '/Build ID:/ {print $3; exit}')
+BID_D=$("${READELF}" -n "${DEBUG_SO}" | awk '/Build ID:/ {print $3; exit}')
+if [[ -z "${BID_S}" || "${BID_S}" != "${BID_D}" ]]; then
+    echo "ERROR: Build ID missing or mismatch for ${OUT_SO} (stripped=${BID_S} debug=${BID_D})" >&2
+    exit 1
+fi
+echo "  Build ID: ${BID_S}"
+if [[ -x "${ADDR2LINE}" ]]; then
+    PROBE_ADDR=$("${NM}" -D --defined-only "${OUT_SO}" | awk '$3 == "voice_accel_probe_v3" {print $1; exit}')
+    if [[ -z "${PROBE_ADDR}" ]]; then
+        echo "ERROR: voice_accel_probe_v3 not found in ${OUT_SO}" >&2
+        exit 1
+    fi
+    A2L_OUT=$("${ADDR2LINE}" -e "${DEBUG_SO}" -f -C "0x${PROBE_ADDR}")
+    RESOLVED=$(printf '%s\n' "${A2L_OUT}" | sed -n '1p')
+    LOC=$(printf '%s\n' "${A2L_OUT}" | sed -n '2p')
+    if [[ -z "${RESOLVED}" || "${RESOLVED}" == "??" || -z "${LOC}" || "${LOC}" == "??:0" || "${LOC}" == "?:0" || "${LOC}" == *":0" || "${LOC}" != *":"* ]]; then
+        echo "ERROR: Failed to resolve valid file:line for voice_accel_probe_v3 (0x${PROBE_ADDR}) in ${DEBUG_SO} (sym='${RESOLVED}' loc='${LOC}')" >&2
+        exit 1
+    fi
+    echo "  Symbolized voice_accel_probe_v3 (0x${PROBE_ADDR}) -> ${RESOLVED} @ ${LOC}"
+else
+    echo "ERROR: llvm-addr2line not found at ${ADDR2LINE}" >&2
+    exit 1
+fi
+if [[ -x "${DWARFDUMP}" ]]; then
+    # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
+    DWARF_LINE_OUT=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}" | sed '1{/:[[:space:]]file format /d}')
+    if printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "(/mnt/data2/|/home/|${HOME})" >/dev/null; then
+        echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
+        exit 1
+    fi
+    echo "  DWARF .debug_line path audit: CLEAN"
+fi
 
 echo ""
 echo "[verify] File size:"

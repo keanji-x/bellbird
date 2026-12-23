@@ -202,6 +202,114 @@ def _fetch_ort_headers(version: str, cache_dir: Path) -> Path:
     return hdr_dir
 
 
+def _extract_elf_build_id(readelf: Path, elf_path: Path) -> str:
+    if not readelf.is_file() or not elf_path.is_file():
+        return ""
+    proc = subprocess.run(
+        [str(readelf), "-n", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in proc.stdout.splitlines():
+        if "Build ID:" in line:
+            parts = line.split("Build ID:", 1)[1].strip().split()
+            if parts:
+                return parts[0].lower()
+    return ""
+
+
+def _has_debug_line_section(readelf: Path, elf_path: Path) -> bool:
+    proc = subprocess.run(
+        [str(readelf), "-S", "-W", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        if "]" not in line:
+            continue
+        fields = line.split("]", 1)[1].split()
+        # Columns after "[Nr]": Name Type Address Off Size ...
+        if len(fields) >= 5 and fields[0] == ".debug_line":
+            try:
+                return int(fields[4], 16) > 0
+            except ValueError:
+                return False
+    return False
+
+
+def _archive_native_symbols(
+    *,
+    apk_path: Path,
+    out_dir: Path,
+    core_code: int,
+    ndk_home: Path,
+    entries: Sequence[Tuple[str, Path, Path]],
+) -> Optional[Path]:
+    """Verify final packaged APK ELFs match unstripped `.debug` Build IDs & contain `.debug_line` (fail-closed)."""
+    import hashlib
+
+    readelf = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin" / "llvm-readelf"
+    if not readelf.is_file():
+        raise RuntimeError(f"llvm-readelf missing at {readelf}; cannot verify symbol archive")
+    symbols_out = out_dir / "symbols" / "arm64-v8a"
+    manifest_entries: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(apk_path, "r") as zf, tempfile.TemporaryDirectory(prefix="bellbird-apk-elf-") as td:
+        tmp_dir = Path(td)
+        for lib_name, _staged_so, debug_so in entries:
+            zip_entry = f"lib/arm64-v8a/{lib_name}"
+            if zip_entry not in zf.namelist():
+                raise RuntimeError(f"Final APK {apk_path.name} missing expected native library {zip_entry}")
+            if not debug_so.is_file():
+                raise RuntimeError(f"Missing unstripped debug symbols for {lib_name}: {debug_so}")
+            if not _has_debug_line_section(readelf, debug_so):
+                raise RuntimeError(f"Unstripped debug file {debug_so} is missing required .debug_line section")
+            raw_elf = zf.read(zip_entry)
+            apk_elf_sha = hashlib.sha256(raw_elf).hexdigest()
+            apk_elf_path = tmp_dir / lib_name
+            apk_elf_path.write_bytes(raw_elf)
+            apk_bid = _extract_elf_build_id(readelf, apk_elf_path)
+            if not apk_bid:
+                raise RuntimeError(f"Final APK ELF {zip_entry} is missing GNU Build ID")
+            debug_bid = _extract_elf_build_id(readelf, debug_so)
+            if not debug_bid:
+                raise RuntimeError(f"Unstripped debug file {debug_so} is missing GNU Build ID")
+            if apk_bid != debug_bid:
+                raise RuntimeError(
+                    f"Build ID mismatch archiving {lib_name}: apk={apk_bid} debug={debug_bid}"
+                )
+            symbols_out.mkdir(parents=True, exist_ok=True)
+            dst_debug = symbols_out / f"{lib_name}.debug"
+            shutil.copy2(debug_so, dst_debug)
+            manifest_entries.append(
+                {
+                    "core_code": core_code,
+                    "abi": "arm64-v8a",
+                    "lib": lib_name,
+                    "build_id": apk_bid,
+                    "apk_elf_sha256": apk_elf_sha,
+                    "debug_file": f"arm64-v8a/{dst_debug.name}",
+                }
+            )
+    if not manifest_entries:
+        return None
+    symbols_out.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path = symbols_out.parent / "symbols-manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {"schema_version": 2, "core_code": core_code, "libraries": manifest_entries},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
 def _verify_apk_release_gates(
     *,
     apk_path: Path,
@@ -915,6 +1023,32 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             apk_sha256 = _sha256_file(plan.out_apk)
             apk_size = plan.out_apk.stat().st_size
             bbpack_signed = False
+            sym_entries: List[Tuple[str, Path, Path]] = []
+            core_sym_dir = jnilibs_dir.parent / "symbols" / "arm64-v8a"
+            for core_lib in ("libvoice_engine.so", "libvoice_jni.so"):
+                sym_entries.append(
+                    (core_lib, jnilibs_dir / core_lib, core_sym_dir / f"{core_lib}.debug")
+                )
+            if plugin_so is not None:
+                sym_entries.append(
+                    (plugin_so.name, plugin_so, plugin_so.parent / "symbols" / f"{plugin_so.name}.debug")
+                )
+            if litert_plugin_so is not None:
+                sym_entries.append(
+                    (
+                        litert_plugin_so.name,
+                        litert_plugin_so,
+                        litert_plugin_so.parent / "symbols" / f"{litert_plugin_so.name}.debug",
+                    )
+                )
+            if plan.android_ndk is not None:
+                _archive_native_symbols(
+                    apk_path=plan.out_apk,
+                    out_dir=plan.out_dir,
+                    core_code=plan.build_number,
+                    ndk_home=plan.android_ndk,
+                    entries=sym_entries,
+                )
 
         (plan.out_dir / "SHA256SUMS.txt").write_text(
             f"{apk_sha256}  {plan.out_apk.name}\n", encoding="utf-8"
