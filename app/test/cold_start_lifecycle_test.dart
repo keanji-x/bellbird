@@ -932,7 +932,7 @@ void main() {
   );
 
   testWidgets(
-    'Terminal missing and failed init events hide stepper and loading badge',
+    'Legacy cache without modality clears old title and palette when live progress reports modality',
     (tester) async {
       tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
@@ -941,7 +941,124 @@ void main() {
         tester.platformDispatcher.clearLocaleTestValue();
       });
 
-      for (final stage in [EngineInitStage.missing, EngineInitStage.failed]) {
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        cachedModality: null,
+        cachedPaletteKey: MorandiPalette.oatKhaki.key,
+        cachedTitle: '沉稳低声',
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'music',
+          modelName: 'ace_flash.qtts',
+          modelSourceKey: 'bbpack:ace-flash-v79:1',
+          htpActive: true,
+        ),
+        voices: const [],
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge));
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(find.text('沉稳低声'), findsOneWidget);
+      expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
+
+      bridge.emitEngineInitProgress(
+        EngineInitStage.verifying,
+        modelName: 'ace-flash',
+        modality: ModelModality.music,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(find.text('沉稳低声'), findsNothing);
+      expect(find.text('ace-flash'), findsOneWidget);
+      final header = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
+      expect(header.palette.key, MorandiPalette.defaultSurface.key);
+
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Late mismatched or legacy getStartupSnapshot never overwrites live init progress modality',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      for (final staleModality in <String?>['tts', null]) {
+        final snapshotGate = Completer<StartupSnapshot>();
+        final nativeInit = Completer<void>();
+        final bridge = _DelayedSnapshotBridge(
+          snapshotFuture: snapshotGate.future,
+          initialization: nativeInit.future,
+        );
+
+        await tester.pumpWidget(
+          BellbirdApp(
+            key: ValueKey('late_snapshot_${staleModality ?? 'legacy'}'),
+            bridge: bridge,
+          ),
+        );
+        await tester.pump();
+
+        // Live progress arrives BEFORE getStartupSnapshot() resolves.
+        bridge.emitEngineInitProgress(
+          EngineInitStage.verifying,
+          modelName: 'ace-flash',
+          modality: ModelModality.music,
+        );
+        await tester.pump(const Duration(milliseconds: 280));
+        await tester.pump(const Duration(milliseconds: 240));
+        expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+        expect(find.text('ace-flash'), findsOneWidget);
+
+        // Now deliver a stale cross-modality or legacy (null modality) snapshot.
+        snapshotGate.complete(
+          StartupSnapshot(
+            appLanguage: 'zh',
+            paletteKey: MorandiPalette.oatKhaki.key,
+            title: '沉稳低声',
+            lastModality: parseOptionalModality(staleModality),
+            modelLabel: 'old-tts-label',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+        expect(find.text('沉稳低声'), findsNothing);
+        expect(find.text('old-tts-label'), findsNothing);
+        expect(find.text('ace-flash'), findsOneWidget);
+        final header = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
+        expect(header.palette.key, MorandiPalette.defaultSurface.key);
+
+        nativeInit.complete();
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+
+  testWidgets(
+    'Terminal missing, failed, and deferred init events hide stepper and header loading badge',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      for (final stage in [
+        EngineInitStage.missing,
+        EngineInitStage.failed,
+        EngineInitStage.deferred,
+      ]) {
         final nativeInit = Completer<void>();
         final bridge = FakeVoicePlatformBridge(
           initialization: nativeInit.future,
@@ -964,6 +1081,7 @@ void main() {
         await tester.pump();
 
         expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
+        expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
         expect(find.byKey(const Key('header_loading_badge')), findsNothing);
         expect(find.text('正在扫描本地模型…'), findsNothing);
 
@@ -973,4 +1091,26 @@ void main() {
       }
     },
   );
+}
+
+class _DelayedSnapshotBridge extends FakeVoicePlatformBridge {
+  _DelayedSnapshotBridge({
+    required this.snapshotFuture,
+    super.initialization,
+  }) : super(
+         autoPlay: false,
+         engineStatus: const EngineStatus(
+           ready: true,
+           modality: 'music',
+           modelName: 'ace_flash.qtts',
+           modelSourceKey: 'bbpack:ace-flash-v79:1',
+           htpActive: true,
+         ),
+         voices: const [],
+       );
+
+  final Future<StartupSnapshot> snapshotFuture;
+
+  @override
+  Future<StartupSnapshot> getStartupSnapshot() => snapshotFuture;
 }

@@ -495,6 +495,30 @@ class VoicePreferencesTest {
         )
         assertEquals("tts", VoicePreferences.getLastUiModality(prefs))
         assertEquals("bellbird-ming-v79", VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Atomic snapshot read returns all 4 consistent fields together.
+        val snap = VoicePreferences.getLastUiAppearance(prefs)
+        assertEquals(
+            VoicePreferences.UiAppearanceSnapshot(
+                paletteKey = "oat_khaki",
+                title = "晨光木吉他",
+                modality = "tts",
+                modelLabel = "bellbird-ming-v79",
+            ),
+            snap,
+        )
+
+        // Switching to music via saveLastUiModality atomically clears title & palette in snapshot.
+        VoicePreferences.saveLastUiModality(prefs, "music", "ACE Flash")
+        assertEquals(
+            VoicePreferences.UiAppearanceSnapshot(
+                paletteKey = null,
+                title = null,
+                modality = "music",
+                modelLabel = "ACE Flash",
+            ),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
     }
 
     @Test

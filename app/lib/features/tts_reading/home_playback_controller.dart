@@ -110,8 +110,7 @@ class HomePlaybackController extends ChangeNotifier {
   EngineInitProgress? get initProgress => _initProgress;
   bool get _hasModalityMismatch =>
       _initProgress?.modality != null &&
-      _cachedStartupModality != null &&
-      _initProgress!.modality != _cachedStartupModality;
+      _cachedStartupModality != _initProgress!.modality;
 
   ModelModality? get startupModality =>
       _initProgress?.modality ?? _cachedStartupModality;
@@ -295,8 +294,7 @@ class HomePlaybackController extends ChangeNotifier {
         _initProgress = progress;
         if (_loading &&
             progress.modality != null &&
-            _cachedStartupModality != null &&
-            progress.modality != _cachedStartupModality) {
+            _cachedStartupModality != progress.modality) {
           _cachedStartupTitle = null;
           _cachedStartupModelLabel = null;
           _fromPalette = MorandiPalette.defaultSurface;
@@ -360,31 +358,36 @@ class HomePlaybackController extends ChangeNotifier {
       );
     }
     if (!isHotReload) {
-      final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
-      _cachedStartupModality = startup.lastModality;
-      _cachedStartupModelLabel = startup.modelLabel;
-      _cachedStartupTitle = startup.title;
-      if (_loading &&
-          (cachedPalette != null ||
-              startup.title != null ||
-              startup.lastModality != null ||
-              startup.modelLabel != null)) {
-        if (cachedPalette != null || startup.title != null) {
-          final shellVoice = VoiceItem.shell(
-            palette: cachedPalette ?? MorandiPalette.defaultSurface,
-            title: startup.title ?? VoiceItem.placeholder.title,
-          );
-          _fromPalette = shellVoice.palette;
-          _paletteEpoch++;
-          playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
-          if (!passage.isCustom) {
-            _timeline = PassageTimeline(
-              _defaultPassageFor(shellVoice, _languageCode()),
+      final liveModality = _initProgress?.modality;
+      final snapshotMatchesLive =
+          liveModality == null || startup.lastModality == liveModality;
+      if (snapshotMatchesLive) {
+        final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
+        _cachedStartupModality = startup.lastModality;
+        _cachedStartupModelLabel = startup.modelLabel;
+        _cachedStartupTitle = startup.title;
+        if (_loading &&
+            (cachedPalette != null ||
+                startup.title != null ||
+                startup.lastModality != null ||
+                startup.modelLabel != null)) {
+          if (cachedPalette != null || startup.title != null) {
+            final shellVoice = VoiceItem.shell(
+              palette: cachedPalette ?? MorandiPalette.defaultSurface,
+              title: startup.title ?? VoiceItem.placeholder.title,
             );
-            _recomputeEstimatedSeconds();
+            _fromPalette = shellVoice.palette;
+            _paletteEpoch++;
+            playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
+            if (!passage.isCustom) {
+              _timeline = PassageTimeline(
+                _defaultPassageFor(shellVoice, _languageCode()),
+              );
+              _recomputeEstimatedSeconds();
+            }
           }
+          _notify();
         }
-        _notify();
       }
     }
 

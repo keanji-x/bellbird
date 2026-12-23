@@ -57,6 +57,14 @@ object VoicePreferences {
 
     private val stylePrefsLock = Any()
     private val benchmarkPrefsLock = Any()
+    private val uiAppearanceLock = Any()
+
+    data class UiAppearanceSnapshot(
+        val paletteKey: String?,
+        val title: String?,
+        val modality: String?,
+        val modelLabel: String?,
+    )
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -216,6 +224,19 @@ object VoicePreferences {
 
     fun getLastUiModelLabel(context: Context): String? = getLastUiModelLabel(prefs(context))
 
+    internal fun getLastUiAppearance(sharedPrefs: android.content.SharedPreferences): UiAppearanceSnapshot =
+        synchronized(uiAppearanceLock) {
+            UiAppearanceSnapshot(
+                paletteKey = getLastUiPalette(sharedPrefs),
+                title = getLastUiTitle(sharedPrefs),
+                modality = getLastUiModality(sharedPrefs),
+                modelLabel = getLastUiModelLabel(sharedPrefs),
+            )
+        }
+
+    fun getLastUiAppearance(context: Context): UiAppearanceSnapshot =
+        getLastUiAppearance(prefs(context))
+
     fun saveLastUiAppearance(context: Context, paletteKey: String?, title: String?) =
         saveLastUiAppearance(prefs(context), paletteKey, title)
 
@@ -223,7 +244,7 @@ object VoicePreferences {
         sharedPrefs: android.content.SharedPreferences,
         paletteKey: String?,
         title: String?,
-    ) {
+    ) = synchronized(uiAppearanceLock) {
         val cleanKey = paletteKey?.trim().orEmpty()
         val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
         val editor = sharedPrefs.edit()
@@ -266,7 +287,7 @@ object VoicePreferences {
         modelLabel: String?,
         updateModality: Boolean = modality != null,
         updateModelLabel: Boolean = modelLabel != null,
-    ) {
+    ) = synchronized(uiAppearanceLock) {
         val cleanKey = paletteKey?.trim().orEmpty()
         val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
         val editor = sharedPrefs.edit()
@@ -306,7 +327,7 @@ object VoicePreferences {
         sharedPrefs: android.content.SharedPreferences,
         modality: String?,
         modelLabel: String?,
-    ) {
+    ) = synchronized(uiAppearanceLock) {
         val editor = sharedPrefs.edit()
         val prevModality = getLastUiModality(sharedPrefs)
         val cleanModality = normalizeUiModality(modality)

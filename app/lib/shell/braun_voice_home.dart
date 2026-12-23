@@ -899,8 +899,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   ) {
     final s = AppStrings.of(context);
     final isBoot = workspace is TerminalBootWorkspace;
-    final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
-        _ctrl.initProgress?.stage == EngineInitStage.failed;
+    final initTerminal = TerminalBootWorkspace.isTerminalStage(
+      _ctrl.initProgress?.stage,
+    );
     final showBootBadge = _ctrl.loading && _ctrl.showLoadingHint && !initTerminal;
     final modelLabel = isBoot
         ? (showBootBadge ? _ctrl.startupModelLabel : null)

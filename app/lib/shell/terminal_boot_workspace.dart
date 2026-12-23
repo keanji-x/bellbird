@@ -70,10 +70,14 @@ class TerminalBootWorkspace extends TerminalWorkspace {
         null => 'boot_modality_icon_unknown',
       };
 
-  bool get _isTerminalStage =>
-      initProgress?.stage == EngineInitStage.missing ||
-      initProgress?.stage == EngineInitStage.failed ||
-      initProgress?.stage == EngineInitStage.deferred;
+  /// Single source of truth for terminal boot stages that hide calibration chrome
+  /// (header pill badge, calibration scale, and switch-model footer link).
+  static bool isTerminalStage(EngineInitStage? stage) =>
+      stage == EngineInitStage.missing ||
+      stage == EngineInitStage.failed ||
+      stage == EngineInitStage.deferred;
+
+  bool get _isTerminalStage => isTerminalStage(initProgress?.stage);
 
   bool get _visible => showLoadingHint && !_isTerminalStage;
 
