@@ -65,28 +65,28 @@ void main() {
         vec4 v3 = vec4(float(u0.w), float(u1.w), float(u2.w), float(u3.w));
         if (wf_base + 0 >= 0 && wf_base + 0 < pc.W_out) {
             int wf = wf_base + 0;
-            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]) + b;
-            outb[(out_row + wf) * C_out4 + c4] = f16vec4(v0 + s);
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v0 + s) + b);
         }
         if (wf_base + 1 >= 0 && wf_base + 1 < pc.W_out) {
             int wf = wf_base + 1;
-            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]) + b;
-            outb[(out_row + wf) * C_out4 + c4] = f16vec4(v1 + s);
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v1 + s) + b);
         }
         if (wf_base + 2 >= 0 && wf_base + 2 < pc.W_out) {
             int wf = wf_base + 2;
-            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]) + b;
-            outb[(out_row + wf) * C_out4 + c4] = f16vec4(v2 + s);
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v2 + s) + b);
         }
         if (wf_base + 3 >= 0 && wf_base + 3 < pc.W_out) {
             int wf = wf_base + 3;
-            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]) + b;
-            outb[(out_row + wf) * C_out4 + c4] = f16vec4(v3 + s);
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v3 + s) + b);
         }
     } else if (pc.SF == 1 && pc.ST == 1) {
         // Block 0: 1:1 copy + add sc + bias.
         int idx = (ht * pc.W_out + in_w) * C_out4 + c4;
-        outb[idx] = f16vec4(vec4(up[idx]) + vec4(sc[idx]) + b);
+        outb[idx] = f16vec4((vec4(up[idx]) + vec4(sc[idx])) + b);
     } else {
         // Blocks 1, 2: ST=2, SF=2. Each input (in_h, in_w, c4) contributes to ht = ht_pad - 1 where ph_t = (ht+1)&1.
         // Here dispatch uses in_w < W_up and ht < H_out.
@@ -109,12 +109,12 @@ void main() {
         int out_row = ht * pc.W_out;
         int sc_row = sc_h * pc.W_sc;
         if (wf0 >= 0 && wf0 < pc.W_out) {
-            vec4 s = vec4(sc[(sc_row + (wf0 >> 1)) * C_out4 + c4]) + b;
-            outb[(out_row + wf0) * C_out4 + c4] = f16vec4(v0 + s);
+            vec4 s = vec4(sc[(sc_row + (wf0 >> 1)) * C_out4 + c4]);
+            outb[(out_row + wf0) * C_out4 + c4] = f16vec4((v0 + s) + b);
         }
         if (wf1 >= 0 && wf1 < pc.W_out) {
-            vec4 s = vec4(sc[(sc_row + (wf1 >> 1)) * C_out4 + c4]) + b;
-            outb[(out_row + wf1) * C_out4 + c4] = f16vec4(v1 + s);
+            vec4 s = vec4(sc[(sc_row + (wf1 >> 1)) * C_out4 + c4]);
+            outb[(out_row + wf1) * C_out4 + c4] = f16vec4((v1 + s) + b);
         }
     }
 }

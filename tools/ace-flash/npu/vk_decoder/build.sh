@@ -9,21 +9,19 @@ if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
 fi
 ndk="$ANDROID_NDK_HOME"
 glslc="${GLSLC:-$ndk/shader-tools/linux-x86_64/glslc}"
+spirv_val="${SPIRV_VAL:-$ndk/shader-tools/linux-x86_64/spirv-val}"
 cxx="${CXX_aarch64_linux_android:-$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++}"
 readelf="${LLVM_READELF:-$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf}"
-for t in "$glslc" "$cxx" "$readelf"; do
+for t in "$glslc" "$spirv_val" "$cxx" "$readelf"; do
     [[ -x "$t" ]] || { echo "ERROR: required NDK tool missing/non-executable: $t" >&2; exit 1; }
 done
 
-spirv_val="${SPIRV_VAL:-$ndk/shader-tools/linux-x86_64/spirv-val}"
 out_dir="${1:-$here/../../../../target/bird-flash/vk-build}"
 mkdir -p "$out_dir/spv"
 for comp in "$here"/shaders/*.comp; do
     spv="$out_dir/spv/$(basename "${comp%.comp}").spv"
     "$glslc" --target-env=vulkan1.2 -O "$comp" -o "$spv"
-    if [[ -x "$spirv_val" ]]; then
-        "$spirv_val" --target-env vulkan1.2 "$spv"
-    fi
+    "$spirv_val" --target-env vulkan1.2 "$spv"
 done
 
 python3 - "$out_dir/spv" "$out_dir/vk_shaders.h" <<'PY'

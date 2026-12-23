@@ -56,15 +56,21 @@ inline uint16_t f32_to_f16_checked(float v, const char* what) {
     return h;
 }
 
-void transform_wino_c1_3x3(const uint16_t* src, uint16_t* dst, int ci_dim, int co_dim) {
+inline uint16_t read_u16_le(const uint8_t* src, size_t idx) noexcept {
+    uint16_t bits = 0;
+    std::memcpy(&bits, src + idx * sizeof(bits), sizeof(bits));
+    return bits;
+}
+
+void transform_wino_c1_3x3(const uint8_t* src, uint16_t* dst, int ci_dim, int co_dim) {
     const int oc4_dim = co_dim / 4;
     for (int ci = 0; ci < ci_dim; ++ci) {
         for (int oc4 = 0; oc4 < oc4_dim; ++oc4) {
             float g[3][3][4];
             for (int kh = 0; kh < 3; ++kh) {
                 for (int kw = 0; kw < 3; ++kw) {
-                    const uint16_t* s = src + (((static_cast<size_t>(kh) * 3 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
-                    for (int c = 0; c < 4; ++c) g[kh][kw][c] = f16_to_f32(s[c]);
+                    const size_t base = (((static_cast<size_t>(kh) * 3 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                    for (int c = 0; c < 4; ++c) g[kh][kw][c] = f16_to_f32(read_u16_le(src, base + static_cast<size_t>(c)));
                 }
             }
             float t[4][3][4];
@@ -92,16 +98,19 @@ void transform_wino_c1_3x3(const uint16_t* src, uint16_t* dst, int ci_dim, int c
     }
 }
 
-void transform_wino_up_3x2(const uint16_t* src, uint16_t* dst, int ci_dim, int co_dim) {
+void transform_wino_up_3x2(const uint8_t* src, uint16_t* dst, int ci_dim, int co_dim) {
     const int oc4_dim = co_dim / 4;
     for (int kw = 0; kw < 2; ++kw) {
         for (int ci = 0; ci < ci_dim; ++ci) {
             for (int oc4 = 0; oc4 < oc4_dim; ++oc4) {
-                const uint16_t* s0 = src + (((static_cast<size_t>(0) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
-                const uint16_t* s1 = src + (((static_cast<size_t>(1) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
-                const uint16_t* s2 = src + (((static_cast<size_t>(2) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                const size_t base0 = (((static_cast<size_t>(0) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                const size_t base1 = (((static_cast<size_t>(1) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                const size_t base2 = (((static_cast<size_t>(2) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
                 for (int c = 0; c < 4; ++c) {
-                    const float g0 = f16_to_f32(s0[c]), g1 = f16_to_f32(s1[c]), g2 = f16_to_f32(s2[c]);
+                    const size_t sc = static_cast<size_t>(c);
+                    const float g0 = f16_to_f32(read_u16_le(src, base0 + sc));
+                    const float g1 = f16_to_f32(read_u16_le(src, base1 + sc));
+                    const float g2 = f16_to_f32(read_u16_le(src, base2 + sc));
                     const float u[4] = {g0, 0.5f * (g0 + g1 + g2), 0.5f * (g0 - g1 + g2), g2};
                     for (int p = 0; p < 4; ++p) {
                         dst[(((static_cast<size_t>(p) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4 + c] =
@@ -353,11 +362,11 @@ struct VkAceDecoderHandle {
                 const std::string p = "block." + std::to_string(i);
                 const int c_up = static_cast<int>(b.c_out * b.st * b.sf);
                 transform_wino_c1_3x3(
-                    reinterpret_cast<const uint16_t*>(w_base + W.at(p + ".conv1.weight").offset),
+                    w_base + W.at(p + ".conv1.weight").offset,
                     reinterpret_cast<uint16_t*>(uw_dst + c1_off[i]),
                     static_cast<int>(b.c_in), static_cast<int>(b.c_out));
                 transform_wino_up_3x2(
-                    reinterpret_cast<const uint16_t*>(w_base + W.at(p + ".upsample.weight").offset),
+                    w_base + W.at(p + ".upsample.weight").offset,
                     reinterpret_cast<uint16_t*>(uw_dst + up_off[i]),
                     static_cast<int>(b.c_out), c_up);
                 W_c1_u[i] = {b_wino_w.buf, c1_off[i], c1_sz[i]};
