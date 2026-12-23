@@ -484,7 +484,7 @@ impl AceConfig {
             len.checked_mul(dim).filter(|&n| n <= MAX_TENSOR_LEN)
                 .ok_or_else(|| invalid(format!("{label} overflow or exceeds MAX_TENSOR_LEN")))?;
         }
-        if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_steps > crate::flow::MAX_DIT_STEPS || self.dit_cache > 4 || self.tokens == 0 || self.tokens > self.capacity {
+        if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_steps > crate::flow::MAX_DIT_STEPS || !matches!(self.dit_cache, 0 | 3 | 4) || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }
         self.render_profiles.validate()?;
@@ -619,6 +619,8 @@ mod tests {
         for f in [
             (|x: &mut AceConfig| x.loop_depth = 3) as fn(&mut AceConfig),
             |x| x.dit_steps = 0,
+            |x| x.dit_cache = 1,
+            |x| x.dit_cache = 2,
             |x| x.dit_cache = 5,
             |x| x.tokens = 329,
         ] {
@@ -626,7 +628,7 @@ mod tests {
             f(&mut bad);
             assert!(bad.validate().is_err());
         }
-        for mode in 0..=4 {
+        for mode in [0, 3, 4] {
             let mut ok = c.clone();
             ok.dit_cache = mode;
             assert!(ok.validate().is_ok(), "dit_cache={mode} should be valid");
@@ -845,12 +847,12 @@ mod tests {
         assert_eq!(c_accel.render_profiles.studio, RenderProfiles::default().studio);
 
         // 3. bundle_manifest.json supports custom render_profiles including TimeGrid::Explicit.
-        let custom_nested = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","render_profiles":{"fast":{"loop_depth":2,"dit_steps":4,"grid":{"type":"power","gamma":1.2},"rk2":false,"cache":{"type":"reuse_dit1_odd"}},"balanced":{"loop_depth":1,"dit_steps":8,"grid":{"type":"uniform"},"rk2":true,"cache":{"type":"reuse_dit1_interior"}},"studio":{"loop_depth":2,"dit_steps":4,"grid":{"type":"explicit","timesteps":[1.0,0.7,0.4,0.15,0.0]},"rk2":true,"cache":{"type":"none"}}}}"#;
+        let custom_nested = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","render_profiles":{"fast":{"loop_depth":2,"dit_steps":4,"grid":{"type":"power","gamma":1.2},"rk2":false,"cache":{"type":"none"}},"balanced":{"loop_depth":1,"dit_steps":8,"grid":{"type":"uniform"},"rk2":true,"cache":{"type":"taylor_seer_dit01","min_steps":4,"skip_steps":[2],"damp_d0":0.75,"damp_d1":0.65}},"studio":{"loop_depth":2,"dit_steps":4,"grid":{"type":"explicit","timesteps":[1.0,0.7,0.4,0.15,0.0]},"rk2":true,"cache":{"type":"none"}}}}"#;
         let c_nested = AceConfig::from_manifest_json(custom_nested).unwrap();
         assert_eq!(c_nested.render_profiles.fast.loop_depth, 2);
-        assert_eq!(c_nested.render_profiles.fast.cache, FlowCachePolicy::ReuseDit1Odd {});
+        assert_eq!(c_nested.render_profiles.fast.cache, FlowCachePolicy::None {});
         assert_eq!(c_nested.render_profiles.balanced.loop_depth, 1);
-        assert_eq!(c_nested.render_profiles.balanced.cache, FlowCachePolicy::ReuseDit1Interior {});
+        assert!(matches!(c_nested.render_profiles.balanced.cache, FlowCachePolicy::TaylorSeerDit01 { .. }));
         assert_eq!(
             c_nested.render_profiles.studio.grid,
             TimeGrid::Explicit { timesteps: vec![1.0, 0.7, 0.4, 0.15, 0.0] }
@@ -894,8 +896,9 @@ mod tests {
             // Extra fields inside internally-tagged empty struct variants MUST be rejected
             custom_nested.replace(r#"{"type":"uniform"}"#, r#"{"type":"uniform","gamma":1.5}"#),
             custom_nested.replace(r#"{"type":"none"}"#, r#"{"type":"none","damp_d0":0.5}"#),
-            custom_nested.replace(r#"{"type":"reuse_dit1_odd"}"#, r#"{"type":"reuse_dit1_odd","extra":1}"#),
-            custom_nested.replace(r#"{"type":"reuse_dit1_interior"}"#, r#"{"type":"reuse_dit1_interior","extra":1}"#),
+            // Deleted legacy 0-order dit1 cache policies MUST be rejected
+            custom_nested.replace(r#"{"type":"none"}"#, r#"{"type":"reuse_dit1_odd"}"#),
+            custom_nested.replace(r#"{"type":"none"}"#, r#"{"type":"reuse_dit1_interior"}"#),
             // Extra field or invalid schedule inside explicit time grid
             custom_nested.replace(r#"[1.0,0.7,0.4,0.15,0.0]"#, r#"[1.0,0.7,0.4,0.15,0.0],"extra":1"#),
             custom_nested.replace(r#"[1.0,0.7,0.4,0.15,0.0]"#, r#"[1.0,0.5,0.0]"#),

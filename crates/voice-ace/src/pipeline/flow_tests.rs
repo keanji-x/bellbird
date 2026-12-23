@@ -123,7 +123,7 @@ fn solve_window_ab3_locks_reference_blends_redo_and_pads_tail() {
     let (random, source) = (vec![1.0f32; frames * LATENT_DIM], vec![-7.0f32; frames * LATENT_DIM]);
     let mut reference = vec![10.0f32; 4 * LATENT_DIM];
     reference[2 * LATENT_DIM..].fill(20.0);
-    let spec = FlowSolverSpec::from_legacy(4, 1).unwrap();
+    let spec = FlowSolverSpec::from_legacy(4, 0).unwrap();
     let mut seen_pad = true;
     let out = solve_window_ab3(&random, &source, &reference, valid, frames, redo, &spec, |x, _, _| {
         seen_pad &= x[valid * LATENT_DIM..].iter().all(|&v| v == -7.0);
@@ -178,9 +178,9 @@ fn solve_window_ab3_integrates_linear_velocity_and_fails_fast() {
     assert_eq!(fail_passes, 1);
 
     // Step sequence passes `None` strictly for the off-grid RK2 midpoint.
-    let spec1 = FlowSolverSpec::from_legacy(6, 1).unwrap();
+    let spec_rk2 = FlowSolverSpec::from_legacy(6, 0).unwrap();
     let mut steps = Vec::new();
-    solve_window_ab3(&random, &zeros, &[], frames, frames, 0, &spec1, |_, _, step| {
+    solve_window_ab3(&random, &zeros, &[], frames, frames, 0, &spec_rk2, |_, _, step| {
         steps.push(step);
         Ok(vec![0.0; n])
     })
@@ -209,7 +209,13 @@ fn fill_time_embed_validates_length_and_populates_cos_sin() {
 
 #[test]
 fn power_grid_monotonicity_and_exact_values() {
-    for mode in 0..=4 {
+    for mode in [1, 2, 5, u32::MAX] {
+        assert!(
+            matches!(FlowSolverSpec::from_legacy(5, mode), Err(TtsError::InvalidArgument(_))),
+            "legacy dit_cache={mode} must be rejected"
+        );
+    }
+    for mode in [0, 3, 4] {
         assert!(FlowSolverSpec::from_legacy(0, mode).is_err(), "mode={mode} steps=0");
         assert!(FlowSolverSpec::from_legacy(MAX_DIT_STEPS + 1, mode).is_err(), "mode={mode} steps=MAX+1");
         assert!(FlowSolverSpec::from_legacy(usize::MAX, mode).is_err(), "mode={mode} steps=usize::MAX");
@@ -231,8 +237,6 @@ fn power_grid_monotonicity_and_exact_values() {
         );
     }
     assert_eq!(FlowSolverSpec::from_legacy(5, 0).unwrap().nfe_per_window().unwrap(), 6);
-    assert_eq!(FlowSolverSpec::from_legacy(5, 1).unwrap().nfe_per_window().unwrap(), 6);
-    assert_eq!(FlowSolverSpec::from_legacy(5, 2).unwrap().nfe_per_window().unwrap(), 6);
     assert_eq!(FlowSolverSpec::from_legacy(5, 3).unwrap().nfe_per_window().unwrap(), 5);
     assert_eq!(FlowSolverSpec::from_legacy(5, 4).unwrap().nfe_per_window().unwrap(), 5);
     assert!(
@@ -332,8 +336,6 @@ fn should_reuse_at_covers_all_modes() {
         (0..steps).map(|s| spec.should_reuse_at(s)).collect::<Vec<_>>()
     };
     assert_eq!(flags(0, 6), vec![false; 6]);
-    assert_eq!(flags(1, 6), vec![false, false, false, true, false, false]);
-    assert_eq!(flags(2, 6), vec![false, false, true, true, true, false]);
     assert_eq!(flags(3, 5), vec![false; 5]);
     assert_eq!(flags(4, 3), vec![false, false, false]);
     assert_eq!(flags(4, 4), vec![false, false, true, false]);
@@ -584,30 +586,6 @@ fn flow_residual_cache_releases_early_supports_multi_skip_and_handles_non_finite
     }
     assert_eq!(m_reused, vec![2, 4]);
     assert_eq!((m0, m1), (4, 4));
-
-    // 3. LegacyDit1 releases cached residual right after the final odd reuse step.
-    let spec_odd = FlowSolverSpec::from_legacy(5, 1).unwrap();
-    let mut odd_cache = FlowResidualCache::new(&spec_odd.cache);
-    let mut odd_reused = Vec::new();
-    for step in 0..5 {
-        let (_h1, reused) = odd_cache
-            .eval_dit01(
-                &spec_odd,
-                &[1.0],
-                1.0 - step as f32 * 0.2,
-                Some(step),
-                |x| Ok(x.to_vec()),
-                |x| Ok(vec![x[0] + 0.5]),
-            )
-            .unwrap();
-        if reused {
-            odd_reused.push(step);
-        }
-        if step >= 3 {
-            assert!(odd_cache.is_empty(), "LegacyDit1 must clear after last reuse step 3");
-        }
-    }
-    assert_eq!(odd_reused, vec![3]);
 }
 
 #[test]

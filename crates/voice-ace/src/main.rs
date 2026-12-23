@@ -313,8 +313,6 @@ impl Runner {
 fn cache_policy_label(policy: &flow::FlowCachePolicy) -> &'static str {
     match policy {
         flow::FlowCachePolicy::None {} => "none",
-        flow::FlowCachePolicy::ReuseDit1Odd {} => "reuse_dit1_odd",
-        flow::FlowCachePolicy::ReuseDit1Interior {} => "reuse_dit1_interior",
         flow::FlowCachePolicy::TaylorSeerDit01 { .. } => "taylor_seer_dit01",
     }
 }

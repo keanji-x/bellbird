@@ -132,7 +132,7 @@ pub fn fill_time_embed(dst: &mut [f32], t: f32) -> Result<(), TtsError> {
 
 /// Maximum permitted DiT diffusion steps per window (matches `voice-service`).
 pub const MAX_DIT_STEPS: usize = 64;
-/// DiT cache mode: legacy uniform AB3+RK2 (`0..=2`), low-`t` power grid without RK2 (`3`),
+/// DiT cache mode: uniform AB3+RK2 (`0`), low-`t` power grid without RK2 (`3`),
 /// or low-`t` power grid without RK2 plus damped 1st-order TaylorSeer on `(dit0, dit1)` (`4`).
 pub const DIT_CACHE_POWER_GRID_NO_CACHE: u32 = 3;
 pub const DIT_CACHE_POWER_GRID_TAYLOR_SEER: u32 = 4;
@@ -184,8 +184,6 @@ pub enum TimeGrid {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FlowCachePolicy {
     None {},
-    ReuseDit1Odd {},
-    ReuseDit1Interior {},
     TaylorSeerDit01 {
         min_steps: usize,
         skip_steps: Vec<usize>,
@@ -349,10 +347,6 @@ impl FlowSolverSpec {
     pub fn should_reuse_at(&self, step: usize) -> bool {
         match &self.cache {
             FlowCachePolicy::None {} => false,
-            FlowCachePolicy::ReuseDit1Odd {} => {
-                step >= 2 && step % 2 == 1 && step + 1 < self.steps
-            }
-            FlowCachePolicy::ReuseDit1Interior {} => step >= 2 && step + 1 < self.steps,
             FlowCachePolicy::TaylorSeerDit01 {
                 min_steps,
                 skip_steps,
@@ -365,7 +359,7 @@ impl FlowSolverSpec {
         ((step + 1)..self.steps).any(|s| self.should_reuse_at(s))
     }
 
-    /// Map legacy `(steps, dit_cache)` (`0..=4`) bit-exactly into an orthogonal [`FlowSolverSpec`].
+    /// Map legacy `(steps, dit_cache)` (`0`, `3`, or `4`) into an orthogonal [`FlowSolverSpec`].
     pub fn from_legacy(steps: usize, cache_mode: u32) -> Result<Self, TtsError> {
         let spec = match cache_mode {
             0 => Self {
@@ -373,18 +367,6 @@ impl FlowSolverSpec {
                 grid: TimeGrid::Uniform {},
                 use_rk2: true,
                 cache: FlowCachePolicy::None {},
-            },
-            1 => Self {
-                steps,
-                grid: TimeGrid::Uniform {},
-                use_rk2: true,
-                cache: FlowCachePolicy::ReuseDit1Odd {},
-            },
-            2 => Self {
-                steps,
-                grid: TimeGrid::Uniform {},
-                use_rk2: true,
-                cache: FlowCachePolicy::ReuseDit1Interior {},
             },
             DIT_CACHE_POWER_GRID_NO_CACHE => Self {
                 steps,
@@ -408,8 +390,8 @@ impl FlowSolverSpec {
                 },
             },
             other => {
-                return Err(invalid(format!(
-                    "unsupported dit_cache mode {other} (expected 0..=4)"
+                return Err(TtsError::InvalidArgument(format!(
+                    "unsupported dit_cache mode {other} (expected 0, 3, or 4)"
                 )));
             }
         };
@@ -496,15 +478,11 @@ impl TwoSlotResidualHistory {
     }
 }
 
-enum FlowResidualState {
-    None,
-    LegacyDit1(Option<Vec<f32>>),
-    TaylorSeer {
-        d0: TwoSlotResidualHistory,
-        d1: TwoSlotResidualHistory,
-        damp_d0: f32,
-        damp_d1: f32,
-    },
+struct TaylorSeerState {
+    d0: TwoSlotResidualHistory,
+    d1: TwoSlotResidualHistory,
+    damp_d0: f32,
+    damp_d1: f32,
 }
 
 /// Unified `(dit0, dit1)` residual cache shared by the streaming pipeline and standalone CLI.
@@ -512,44 +490,33 @@ enum FlowResidualState {
 /// Releases residual history buffers immediately once no future step in `spec` will reuse them,
 /// and leaves history untouched on off-grid RK2 midpoint evaluations (`step == None`).
 pub struct FlowResidualCache {
-    state: FlowResidualState,
+    state: Option<TaylorSeerState>,
 }
 
 impl FlowResidualCache {
     pub fn new(policy: &FlowCachePolicy) -> Self {
         let state = match policy {
-            FlowCachePolicy::None {} => FlowResidualState::None,
-            FlowCachePolicy::ReuseDit1Odd {} | FlowCachePolicy::ReuseDit1Interior {} => {
-                FlowResidualState::LegacyDit1(None)
-            }
+            FlowCachePolicy::None {} => None,
             FlowCachePolicy::TaylorSeerDit01 {
                 damp_d0, damp_d1, ..
-            } => FlowResidualState::TaylorSeer {
+            } => Some(TaylorSeerState {
                 d0: TwoSlotResidualHistory::new(),
                 d1: TwoSlotResidualHistory::new(),
                 damp_d0: *damp_d0,
                 damp_d1: *damp_d1,
-            },
+            }),
         };
         Self { state }
     }
 
     pub fn is_empty(&self) -> bool {
-        match &self.state {
-            FlowResidualState::None => true,
-            FlowResidualState::LegacyDit1(mid) => mid.is_none(),
-            FlowResidualState::TaylorSeer { d0, d1, .. } => d0.is_empty() && d1.is_empty(),
-        }
+        self.state.as_ref().is_none_or(|s| s.d0.is_empty() && s.d1.is_empty())
     }
 
     pub fn clear(&mut self) {
-        match &mut self.state {
-            FlowResidualState::None => {}
-            FlowResidualState::LegacyDit1(mid) => *mid = None,
-            FlowResidualState::TaylorSeer { d0, d1, .. } => {
-                d0.clear();
-                d1.clear();
-            }
+        if let Some(s) = &mut self.state {
+            s.d0.clear();
+            s.d1.clear();
         }
     }
 
@@ -575,94 +542,39 @@ impl FlowResidualCache {
                 (spec.should_reuse_at(k), keep, !keep)
             }
         };
-        match &mut self.state {
-            FlowResidualState::None => {
-                let h0 = run_dit0(dit_in)?;
-                if h0.len() != dit_in.len() {
-                    return Err(invalid("dit0 residual shape mismatch"));
-                }
-                let h1 = run_dit1(&h0)?;
-                if h1.len() != h0.len() {
-                    return Err(invalid("dit1 residual shape mismatch"));
-                }
-                Ok((h1, false))
-            }
-            FlowResidualState::LegacyDit1(cached_mid) => {
-                let h0 = run_dit0(dit_in)?;
-                if h0.len() != dit_in.len() {
-                    return Err(invalid("dit0 residual shape mismatch"));
-                }
-                if allow_cache {
-                    if let Some(d) = cached_mid.as_ref().filter(|d| d.len() == h0.len()) {
-                        let mut all_finite = true;
-                        let h1: Vec<f32> = h0
-                            .iter()
-                            .zip(d)
-                            .map(|(&a, &b)| {
-                                let v = a + b;
-                                if !v.is_finite() {
-                                    all_finite = false;
-                                }
-                                v
-                            })
-                            .collect();
-                        if all_finite {
-                            if clear_after {
-                                *cached_mid = None;
-                            }
-                            return Ok((h1, true));
-                        }
+        if allow_cache {
+            if let Some(s) = &mut self.state {
+                let extrapolated = s.d0.extrapolate_ratio(t).and_then(|ratio| {
+                    let h0 = s.d0.extrapolate_add(dit_in, ratio, s.damp_d0)?;
+                    s.d1.extrapolate_add(&h0, ratio, s.damp_d1)
+                });
+                if let Some(h1) = extrapolated {
+                    if clear_after {
+                        s.d0.clear();
+                        s.d1.clear();
                     }
+                    return Ok((h1, true));
                 }
-                let h1 = run_dit1(&h0)?;
-                if h1.len() != h0.len() {
-                    return Err(invalid("dit1 residual shape mismatch"));
-                }
-                if keep_after {
-                    *cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                } else if clear_after {
-                    *cached_mid = None;
-                }
-                Ok((h1, false))
-            }
-            FlowResidualState::TaylorSeer {
-                d0,
-                d1,
-                damp_d0,
-                damp_d1,
-            } => {
-                if allow_cache {
-                    let extrapolated = d0.extrapolate_ratio(t).and_then(|ratio| {
-                        let h0 = d0.extrapolate_add(dit_in, ratio, *damp_d0)?;
-                        let h1 = d1.extrapolate_add(&h0, ratio, *damp_d1)?;
-                        Some((h0, h1))
-                    });
-                    if let Some((_h0, h1)) = extrapolated {
-                        if clear_after {
-                            d0.clear();
-                            d1.clear();
-                        }
-                        return Ok((h1, true));
-                    }
-                }
-                let h0 = run_dit0(dit_in)?;
-                if h0.len() != dit_in.len() {
-                    return Err(invalid("dit0 residual shape mismatch"));
-                }
-                let h1 = run_dit1(&h0)?;
-                if h1.len() != h0.len() {
-                    return Err(invalid("dit1 residual shape mismatch"));
-                }
-                if keep_after {
-                    d0.record_diff(t, &h0, dit_in);
-                    d1.record_diff(t, &h1, &h0);
-                } else if clear_after {
-                    d0.clear();
-                    d1.clear();
-                }
-                Ok((h1, false))
             }
         }
+        let h0 = run_dit0(dit_in)?;
+        if h0.len() != dit_in.len() {
+            return Err(invalid("dit0 residual shape mismatch"));
+        }
+        let h1 = run_dit1(&h0)?;
+        if h1.len() != h0.len() {
+            return Err(invalid("dit1 residual shape mismatch"));
+        }
+        if let Some(s) = &mut self.state {
+            if keep_after {
+                s.d0.record_diff(t, &h0, dit_in);
+                s.d1.record_diff(t, &h1, &h0);
+            } else if clear_after {
+                s.d0.clear();
+                s.d1.clear();
+            }
+        }
+        Ok((h1, false))
     }
 }
 

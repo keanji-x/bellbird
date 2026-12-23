@@ -3295,7 +3295,12 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
                 dit_steps: 7,
                 grid: TimeGrid::Uniform {},
                 rk2: true,
-                cache: FlowCachePolicy::ReuseDit1Odd {},
+                cache: FlowCachePolicy::TaylorSeerDit01 {
+                    min_steps: 4,
+                    skip_steps: vec![3],
+                    damp_d0: 0.75,
+                    damp_d1: 0.65,
+                },
             },
             studio: RenderProfile {
                 loop_depth: 2,
@@ -3398,20 +3403,23 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         assert_eq!(c.get("dit1").copied(), Some(4));
     }
 
-    // 2. Custom Balanced profile applies rk2 + ReuseDit1Odd (NFE = 7 + 1 = 8, dit1 skips steps 3 and 5).
+    // 2. Custom Balanced profile applies rk2 + TaylorSeer (NFE = 7 + 1 = 8, dit0/dit1 skip step 3).
     counts.lock().unwrap().clear();
     let mut bal_req = base_req.clone();
     bal_req.quality_profile = Some(QualityProfile::Balanced);
     let eff_bal = pipe.effective_config(&bal_req).unwrap();
     assert_eq!(eff_bal.loop_depth, 2);
     assert_eq!(eff_bal.effective_solver().unwrap().nfe_per_window().unwrap(), 8);
-    assert_eq!(eff_bal.effective_solver().unwrap().cache, FlowCachePolicy::ReuseDit1Odd {});
+    assert!(matches!(
+        eff_bal.effective_solver().unwrap().cache,
+        FlowCachePolicy::TaylorSeerDit01 { .. }
+    ));
     pipe.generate_song(&bal_req, &CancelToken::new(), &mut |_| {}).unwrap();
     {
         let c = counts.lock().unwrap();
         assert_eq!(c.get("tail").copied(), Some(8));
-        assert_eq!(c.get("dit0").copied(), Some(8));
-        assert_eq!(c.get("dit1").copied(), Some(6));
+        assert_eq!(c.get("dit0").copied(), Some(7));
+        assert_eq!(c.get("dit1").copied(), Some(7));
     }
 
     // 3. Raw dit_steps overrides step count while keeping profile's grid/cache policy.

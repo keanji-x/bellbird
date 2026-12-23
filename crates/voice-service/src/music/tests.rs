@@ -84,11 +84,14 @@ fn request_json_validation_and_pcm_conversion() {
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":65}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":1}"#).is_ok());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":64}"#).is_ok());
-    for mode in 0..=4 {
+    for mode in [0, 3, 4] {
         let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"dit_cache":{mode}}}"#);
         assert!(parse_music_request_json(&json).is_ok(), "dit_cache={mode} should be valid");
     }
-    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_cache":5}"#).is_err());
+    for bad_mode in [1, 2, 5] {
+        let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"dit_cache":{bad_mode}}}"#);
+        assert!(parse_music_request_json(&json).is_err(), "dit_cache={bad_mode} should be rejected");
+    }
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"loop_depth":3}"#).is_err());
     for tier in ["fast", "balanced", "studio"] {
         let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"quality_profile":"{tier}"}}"#);
