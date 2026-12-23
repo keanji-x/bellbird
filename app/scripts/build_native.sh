@@ -184,7 +184,7 @@ verify_build_id_and_symbolize() {
     audit_regex="${audit_regex}|${home_esc}"
   fi
   audit_regex="${audit_regex})"
-  printf '%s\n' "$dwarf_out" | grep -E "$audit_regex" >/dev/null || grep_rc=$?
+  grep -E "$audit_regex" <<< "$dwarf_out" >/dev/null || grep_rc=$?
   if [[ "$grep_rc" -eq 0 ]]; then
     echo "ERROR: Local filesystem path leaked into DWARF .debug_line of $debug_so" >&2
     exit 1

@@ -203,7 +203,7 @@ if [[ -n "${DWARFDUMP}" && -x "${DWARFDUMP}" ]]; then
     fi
     AUDIT_REGEX="${AUDIT_REGEX})"
     GREP_RC=0
-    printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "${AUDIT_REGEX}" >/dev/null || GREP_RC=$?
+    grep -E "${AUDIT_REGEX}" <<< "${DWARF_LINE_OUT}" >/dev/null || GREP_RC=$?
     if [[ "${GREP_RC}" -eq 0 ]]; then
         echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
         exit 1

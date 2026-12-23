@@ -743,12 +743,14 @@ forbid_permissions = ["android.permission.INTERNET"]
     assert "android.permission.QUERY_ALL_PACKAGES" in custom_plan.forbid_permissions
 
     # 5. Real aapt2 release gate MUST reject an APK declaring QUERY_ALL_PACKAGES!
-    sdk = Path(os.environ.get("ANDROID_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/android-sdk")
-    java_home = Path(os.environ.get("JAVA_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/jdk-17")
-    bt = MOD._find_build_tools(sdk)
-    android_jar = MOD._find_android_jar(sdk)
-    keytool = java_home / "bin" / "keytool"
-    if bt and android_jar and keytool.is_file():
+    sdk_env = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    java_env = os.environ.get("JAVA_HOME")
+    sdk = Path(sdk_env) if sdk_env else None
+    java_home = Path(java_env) if java_env else None
+    bt = MOD._find_build_tools(sdk) if sdk is not None else None
+    android_jar = MOD._find_android_jar(sdk) if sdk is not None else None
+    keytool = (java_home / "bin" / "keytool") if java_home is not None else None
+    if bt and android_jar and keytool is not None and keytool.is_file():
         ks_path = tmp_path / "perm-test.jks"
         subprocess.run(
             [
