@@ -20,10 +20,6 @@
 
 namespace {
 constexpr int kFrames = static_cast<int>(VK_ACE_DECODER_FRAMES), kFullT = kFrames * 4, kTileT = 272;
-constexpr VkDeviceSize kDirectPeakBytes = 140ull << 20;      // covers max snake_pad (137.82 MiB)
-constexpr VkDeviceSize kScBytes = 70ull << 20;               // covers max shortcut (68.0 MiB)
-constexpr VkDeviceSize kMaxWinoC1OutBytes = 72ull << 20;     // covers max wino_c1_out (69.30 MiB)
-constexpr VkDeviceSize kB2Bytes = static_cast<VkDeviceSize>(kFullT) * 32ull * 512ull * 2ull;
 constexpr VkDeviceSize kSideSpecBytes = 2ull * static_cast<VkDeviceSize>(kFullT) * 2048ull * 4ull;
 
 inline VkDeviceSize align256(VkDeviceSize n) noexcept { return (n + 255ull) & ~255ull; }
@@ -301,7 +297,10 @@ struct VkCtx {
             VkMemoryRequirements mr{};
             vkGetBufferMemoryRequirements(dev, b.buf, &mr);
             common_bits &= mr.memoryTypeBits;
-            const uint64_t hw_align = std::max<uint64_t>(req.align, mr.alignment);
+            uint64_t hw_align = 0;
+            if (!vk_lcm_u64(req.align, mr.alignment, &hw_align)) {
+                throw std::runtime_error("Alignment LCM overflow for aliased arena buffer");
+            }
             hw_reqs.push_back({req.name, mr.size, hw_align, req.birth, req.death});
         }
         if (common_bits == 0u) {
@@ -388,16 +387,14 @@ struct VkAceDecoderHandle {
     void init(const uint8_t* blob, size_t blob_bytes, int32_t mode) {
         uint64_t max_tensor = 0; std::vector<AcedecTocEntry> toc; std::string err;
         if (!parse_toc_memory(blob, blob_bytes, &toc, &max_tensor, &err)) throw std::runtime_error("Weight validation failed: " + err);
-        const VkDeviceSize max_wino_ping_pong = vk_align256_u64(kDefaultWinoScratchBytes) + kMaxWinoC1OutBytes;
-        vk.init(std::max<uint64_t>(std::max<uint64_t>(kDirectPeakBytes, max_wino_ping_pong), max_tensor));
+        const VkDeviceSize max_wino_ping_pong = ace_ping_pong_bytes(true, kDefaultWinoScratchBytes);
+        vk.init(std::max<uint64_t>(max_wino_ping_pong, max_tensor));
         plan = select_vk_kernel_plan(vk.selected_caps, mode, std::getenv("BELLBIRD_VK_KERNEL_PROFILE"));
         std::string plan_err;
         if (!validate_vk_kernel_plan(plan, vk.selected_caps.max_storage_buffer_range, &plan_err)) {
             plan = make_portable_direct_plan();
         }
-        const VkDeviceSize ping_pong_bytes = plan.uses_winograd()
-            ? std::max<uint64_t>(kDirectPeakBytes, vk_align256_u64(plan.wino_scratch_bytes) + kMaxWinoC1OutBytes)
-            : kDirectPeakBytes;
+        const VkDeviceSize ping_pong_bytes = ace_ping_pong_bytes(plan.uses_winograd(), plan.wino_scratch_bytes);
         wino_c1_out_offset = plan.uses_winograd() ? vk_align256_u64(plan.wino_scratch_bytes) : 0u;
         Buf w_buf = vk.create_buf(static_cast<VkDeviceSize>(blob_bytes), true);
         std::memcpy(w_buf.mapped, blob, blob_bytes);
@@ -462,17 +459,7 @@ struct VkAceDecoderHandle {
             }
         }
         b_lat_f32 = vk.create_buf(kFrames * 128 * 4, true); b_lat_f16 = vk.create_buf(kFrames * 128 * 2, true);
-        const std::vector<VkArenaAllocReq> arena_reqs = {
-            {"b_left",  kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-            {"b_right", kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-            {"b_b2",    kB2Bytes,                        kAcedecAlign, 0, 10},
-            {"b_bn_a",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-            {"b_bn_sc", kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-            {"b_bn_b",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  1},
-            {"b_sc",    kScBytes,                        kAcedecAlign, 2, 10},
-            {"b_ping",  ping_pong_bytes,                 kAcedecAlign, 1, 10},
-            {"b_pong",  ping_pong_bytes,                 kAcedecAlign, 2, 10},
-        };
+        const auto arena_reqs = make_ace_decoder_arena_reqs(ping_pong_bytes);
         const auto arena_bufs = vk.create_aliased_buffers(arena_reqs);
         b_left  = arena_bufs[0];
         b_right = arena_bufs[1];
@@ -533,7 +520,7 @@ struct VkAceDecoderHandle {
         const int ci4 = ci / 4, co4 = co / 4, cup4 = c_up / 4;
         const int H_pairs = H / 2, W_pairs = W_dim / 2;
         const int W_up = W_dim + 1, V_w = W_up + 1, W_out = W_dim * sf;
-        const BufSlice c1_out = {scratch_a.buf, wino_c1_out_offset, kMaxWinoC1OutBytes};
+        const BufSlice c1_out = {scratch_a.buf, wino_c1_out_offset, kAceMaxWinoC1OutBytes};
 
         // 1. Fast 1x1 shortcut GEMM (batch=1): x_in -> b_sc
         {

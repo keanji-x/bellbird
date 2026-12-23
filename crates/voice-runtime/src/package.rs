@@ -638,16 +638,18 @@ impl WeightPackage {
             let Ok(page_size) = usize::try_from(page_raw) else {
                 return 0;
             };
+            let base_addr = self.mmap.as_ptr() as usize;
             let Some((aligned_start, aligned_len)) =
-                inward_page_aligned_range(entry.data_offset, entry.data_len, page_size)
+                inward_page_aligned_range(base_addr, entry.data_offset, entry.data_len, page_size)
             else {
                 return 0;
             };
             // Safety: `self.file_backed` guarantees this `Mmap` is an immutable read-only
             // file-backed mapping (never anonymous memory), so `MADV_DONTNEED` only drops clean
             // page-cache pages and subsequent accesses repopulate identical file bytes from disk.
-            // `aligned_start..aligned_start + aligned_len` is strictly inward-aligned within
-            // `entry`'s verified range inside `self.mmap`.
+            // `aligned_start..aligned_start + aligned_len` is strictly inward-aligned on the
+            // actual virtual address `base_addr + aligned_start` (handling non-page-aligned
+            // `MemoryMappedFd` offsets without `memmap2` rounding downward into adjacent pages).
             if unsafe {
                 self.mmap.unchecked_advise_range(
                     memmap2::UncheckedAdvice::DontNeed,
@@ -1472,9 +1474,13 @@ fn map_asset(file: &File, offset: u64, requested_len: Option<u64>) -> Result<Mma
         .map_err(|e| TtsError::InvalidModel(format!("mmap failed at offset {offset}: {e}")))
 }
 
-/// Compute the maximal `[aligned_start, aligned_start + aligned_len)` byte subrange fully
-/// contained within `[offset, offset + len)` aligned to `page_size` (power of two).
+/// Compute the maximal relative `[rel_start, rel_start + rel_len)` byte subrange fully
+/// contained within `[offset, offset + len)` whose **actual virtual address**
+/// `[base_addr + rel_start, base_addr + rel_start + rel_len)` is aligned to `page_size`
+/// (power of two). Accounting for `base_addr` prevents `madvise` from rounding downward
+/// into adjacent pages when `MemoryMappedFd` maps at a non-page-aligned file offset.
 pub(crate) fn inward_page_aligned_range(
+    base_addr: usize,
     offset: usize,
     len: usize,
     page_size: usize,
@@ -1482,14 +1488,18 @@ pub(crate) fn inward_page_aligned_range(
     if page_size == 0 || !page_size.is_power_of_two() || len == 0 {
         return None;
     }
-    let end = offset.checked_add(len)?;
+    let virt_start = base_addr.checked_add(offset)?;
+    let virt_end = virt_start.checked_add(len)?;
     let mask = page_size - 1;
-    let aligned_start = offset.checked_add(mask)? & !mask;
-    let aligned_end = end & !mask;
-    if aligned_end <= aligned_start {
+    let aligned_virt_start = virt_start.checked_add(mask)? & !mask;
+    let aligned_virt_end = virt_end & !mask;
+    if aligned_virt_end <= aligned_virt_start {
         return None;
     }
-    Some((aligned_start, aligned_end - aligned_start))
+    Some((
+        aligned_virt_start - base_addr,
+        aligned_virt_end - aligned_virt_start,
+    ))
 }
 
 fn size_error() -> TtsError {
@@ -1938,30 +1948,45 @@ mod tests {
     }
 
     #[test]
-    fn inward_page_aligned_range_handles_4k_16k_boundaries_and_overflow() {
-        // 4 KiB pages
-        assert_eq!(inward_page_aligned_range(0, 4096, 4096), Some((0, 4096)));
-        assert_eq!(inward_page_aligned_range(1, 4095, 4096), None);
-        assert_eq!(inward_page_aligned_range(1, 8192, 4096), Some((4096, 4096)));
-        assert_eq!(inward_page_aligned_range(4096, 10000, 4096), Some((4096, 8192)));
-        assert_eq!(inward_page_aligned_range(2000, 4000, 4096), None);
-        // 16 KiB Android pages
-        assert_eq!(inward_page_aligned_range(0, 16384, 16384), Some((0, 16384)));
-        assert_eq!(inward_page_aligned_range(128, 32768, 16384), Some((16384, 16384)));
-        assert_eq!(inward_page_aligned_range(128, 49152, 16384), Some((16384, 32768)));
-        assert_eq!(inward_page_aligned_range(100, 20000, 16384), None);
+    fn inward_page_aligned_range_handles_4k_16k_boundaries_fd_offsets_and_overflow() {
+        // 4 KiB pages (page-aligned base)
+        assert_eq!(inward_page_aligned_range(0, 0, 4096, 4096), Some((0, 4096)));
+        assert_eq!(inward_page_aligned_range(0, 1, 4095, 4096), None);
+        assert_eq!(inward_page_aligned_range(0, 1, 8192, 4096), Some((4096, 4096)));
+        assert_eq!(inward_page_aligned_range(0, 4096, 10000, 4096), Some((4096, 8192)));
+        assert_eq!(inward_page_aligned_range(0, 2000, 4000, 4096), None);
+        // 4 KiB pages with non-page-aligned FD base_addr (e.g. offset=12 inside a page):
+        // relative [4096, 12288) sits at virtual [4108, 12300) -> inward page range is virtual [8192, 12288),
+        // i.e. relative (8180, 4096), strictly avoiding virtual page [4096, 8192) and [12288, 16384)!
+        assert_eq!(
+            inward_page_aligned_range(12, 4096, 8192, 4096),
+            Some((8180, 4096))
+        );
+        assert_eq!(inward_page_aligned_range(12, 4096, 4096, 4096), None);
+        // 16 KiB Android pages (page-aligned & non-page-aligned FD base_addr)
+        assert_eq!(inward_page_aligned_range(0, 0, 16384, 16384), Some((0, 16384)));
+        assert_eq!(inward_page_aligned_range(0, 128, 32768, 16384), Some((16384, 16384)));
+        assert_eq!(inward_page_aligned_range(0, 128, 49152, 16384), Some((16384, 32768)));
+        assert_eq!(inward_page_aligned_range(0, 100, 20000, 16384), None);
+        assert_eq!(
+            inward_page_aligned_range(12, 16384, 32768, 16384),
+            Some((32756, 16384))
+        );
+        assert_eq!(inward_page_aligned_range(4096, 16384, 16384, 16384), None);
         // Degenerate / overflow cases
-        assert_eq!(inward_page_aligned_range(0, 0, 4096), None);
-        assert_eq!(inward_page_aligned_range(0, 4096, 0), None);
-        assert_eq!(inward_page_aligned_range(0, 4096, 3000), None);
-        assert_eq!(inward_page_aligned_range(usize::MAX - 10, 20, 4096), None);
-        assert_eq!(inward_page_aligned_range(usize::MAX - 10, 5, 4096), None);
+        assert_eq!(inward_page_aligned_range(0, 0, 0, 4096), None);
+        assert_eq!(inward_page_aligned_range(0, 0, 4096, 0), None);
+        assert_eq!(inward_page_aligned_range(0, 0, 4096, 3000), None);
+        assert_eq!(inward_page_aligned_range(0, usize::MAX - 10, 20, 4096), None);
+        assert_eq!(inward_page_aligned_range(0, usize::MAX - 10, 5, 4096), None);
+        assert_eq!(inward_page_aligned_range(usize::MAX - 10, 20, 4096, 4096), None);
     }
 
     #[cfg(unix)]
     #[test]
     fn advise_dontneed_tensor_reclaims_file_backed_pages_and_preserves_data() {
         use std::io::Write;
+        use std::os::unix::io::AsRawFd;
 
         let tensor_bytes_len = 256 * 1024usize; // 256 KiB (> 16 KiB Android page and 4 KiB Linux page)
         let num_f32 = tensor_bytes_len / 4;
@@ -2002,7 +2027,6 @@ mod tests {
         }
         let pkg = WeightPackage::open(&ModelSource::FilePath(path.to_string_lossy().into()))
             .expect("open file-backed qtts");
-        let _ = std::fs::remove_file(&path);
 
         assert_eq!(pkg.advise_dontneed_tensor("unknown"), 0);
         let expected_slice = &buf[data_off as usize..];
@@ -2013,8 +2037,37 @@ mod tests {
         // After MADV_DONTNEED on read-only file mapping, bytes must remain 100% intact.
         assert_eq!(pkg.tensor_bytes("blob").unwrap().1, expected_slice);
 
-        // Anonymous-backed test fixtures must never invoke MADV_DONTNEED.
-        let anon_pkg = parse(&fixture()).unwrap();
-        assert_eq!(anon_pkg.advise_dontneed_tensor("proj"), 0);
+        // Non-page-aligned MemoryMappedFd (prefix = 12 bytes): must align on actual virtual address
+        // without spilling into boundary pages and preserve full file contents.
+        let fd_path = std::env::temp_dir().join(format!(
+            "qtts-dontneed-fd-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&fd_path).unwrap();
+            f.write_all(&[0xABu8; 12]).unwrap();
+            f.write_all(&buf).unwrap();
+            f.write_all(&[0xCDu8; 12]).unwrap();
+        }
+        {
+            let f = File::open(&fd_path).unwrap();
+            let fd_pkg = WeightPackage::open(&ModelSource::MemoryMappedFd {
+                fd: f.as_raw_fd(),
+                offset: 12,
+                len: buf.len() as u64,
+            })
+            .expect("open non-page-aligned MemoryMappedFd");
+            let fd_advised = fd_pkg.advise_dontneed_tensor("blob");
+            assert!(fd_advised > 0 && fd_advised <= tensor_bytes_len);
+            assert_eq!(fd_pkg.tensor_bytes("blob").unwrap().1, expected_slice);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&fd_path);
+
+        // Anonymous-backed large (256 KiB) fixture must NEVER invoke MADV_DONTNEED
+        // (removing the `file_backed` guard would return > 0 and zero anonymous pages!).
+        let anon_pkg = parse(&buf).unwrap();
+        assert_eq!(anon_pkg.advise_dontneed_tensor("blob"), 0);
+        assert_eq!(anon_pkg.tensor_bytes("blob").unwrap().1, expected_slice);
     }
 }

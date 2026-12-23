@@ -634,6 +634,34 @@ int main() {
         VkArenaPlan bad_size_plan{2048u, {{0u, 512u}, {1024u, 1024u}}};
         assert(!verify_arena_plan(reqs, bad_size_plan, 256, &err) && err.find("size") != std::string::npos);
 
+        // Non-divisible alignment constraints: must satisfy BOTH req.align AND min_align (checked LCM).
+        {
+            uint64_t lcm = 0;
+            assert(vk_lcm_u64(6u, 256u, &lcm) && lcm == 768u);
+            assert(vk_lcm_u64(256u, 4096u, &lcm) && lcm == 4096u);
+            assert(!vk_lcm_u64(0u, 256u, &lcm));
+            assert(!vk_lcm_u64(std::numeric_limits<uint64_t>::max(), 2u, &lcm));
+
+            const std::vector<VkArenaAllocReq> non_div = {
+                {"a", 256u, 256u, 0, 1},
+                {"b",  64u,   6u, 0, 1},
+            };
+            assert(plan_static_arena(non_div, 256u, &plan, &err) && err.empty());
+            assert((plan.slots[1].offset % 6u) == 0u && (plan.slots[1].offset % 256u) == 0u);
+            assert(plan.slots[1].offset == 768u);
+            assert(verify_arena_plan(non_div, plan, 256u, &err));
+
+            // Offset 256 is divisible by min_align (256) but NOT by req.align (6) -> must be rejected!
+            VkArenaPlan bad_non_div{320u, {{0u, 256u}, {256u, 64u}}};
+            assert(!verify_arena_plan(non_div, bad_non_div, 256u, &err) && err.find("req.align") != std::string::npos);
+
+            // LCM overflow must be rejected cleanly
+            const std::vector<VkArenaAllocReq> lcm_ovf = {
+                {"ov", 64u, std::numeric_limits<uint64_t>::max(), 0, 1},
+            };
+            assert(!plan_static_arena(lcm_ovf, 2u, &plan, &err) && err.find("LCM overflow") != std::string::npos);
+        }
+
         // Overflow inside plan_static_arena
         const std::vector<VkArenaAllocReq> huge = {
             {"h1", (std::numeric_limits<uint64_t>::max() / 2u) + 256u, 256, 0, 1},
@@ -642,41 +670,56 @@ int main() {
         assert(!plan_static_arena(huge, 256, &plan, &err) && err.find("overflow") != std::string::npos);
     }
 
-    // 7. Real ACE decoder graph footprint (Winograd & Direct vs old 616 MiB)
-    constexpr uint64_t kFrames = VK_ACE_DECODER_FRAMES;
-    constexpr uint64_t kFullT = kFrames * 4ull;
-    constexpr uint64_t kB2Bytes = kFullT * 32ull * 512ull * 2ull;
-    constexpr uint64_t kDirectPeakBytes = 140ull << 20;
-    constexpr uint64_t kScBytes = 70ull << 20;
-    constexpr uint64_t kMaxWinoC1OutBytes = 72ull << 20;
+    // 7. Real ACE decoder graph footprint (reusing production make_ace_decoder_arena_reqs + per-block & mixed-mode budgets)
     constexpr uint64_t kOldFootprint = 616ull << 20;
-
-    auto make_ace_reqs = [&](uint64_t ping_pong_bytes) -> std::vector<VkArenaAllocReq> {
-        return {
-            {"b_left",  kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-            {"b_right", kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-            {"b_b2",    kB2Bytes,                        kAcedecAlign, 0, 10},
-            {"b_bn_a",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-            {"b_bn_sc", kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-            {"b_bn_b",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  1},
-            {"b_sc",    kScBytes,                        kAcedecAlign, 2, 10},
-            {"b_ping",  ping_pong_bytes,                 kAcedecAlign, 1, 10},
-            {"b_pong",  ping_pong_bytes,                 kAcedecAlign, 2, 10},
-        };
-    };
+    const uint64_t wino_pp = ace_ping_pong_bytes(true, kDefaultWinoScratchBytes);
+    const uint64_t direct_pp = ace_ping_pong_bytes(false, 0u);
 
     // Winograd footprint <= 380 MiB (saves > 230 MiB vs 616 MiB)
-    const uint64_t wino_pp = std::max<uint64_t>(kDirectPeakBytes, vk_align256_u64(kDefaultWinoScratchBytes) + kMaxWinoC1OutBytes);
     VkArenaPlan wino_plan;
-    assert(plan_static_arena(make_ace_reqs(wino_pp), kAcedecAlign, &wino_plan, &err) && err.empty());
+    assert(plan_static_arena(make_ace_decoder_arena_reqs(wino_pp), kAcedecAlign, &wino_plan, &err) && err.empty());
     assert(wino_plan.total_bytes <= (380ull << 20));
     assert(kOldFootprint - wino_plan.total_bytes > (230ull << 20));
 
     // Direct footprint <= 372 MiB (saves > 240 MiB vs 616 MiB)
     VkArenaPlan direct_plan;
-    assert(plan_static_arena(make_ace_reqs(kDirectPeakBytes), kAcedecAlign, &direct_plan, &err) && err.empty());
+    assert(plan_static_arena(make_ace_decoder_arena_reqs(direct_pp), kAcedecAlign, &direct_plan, &err) && err.empty());
     assert(direct_plan.total_bytes <= (372ull << 20));
     assert(kOldFootprint - direct_plan.total_bytes > (240ull << 20));
+
+    // Mixed-mode custom plan (Direct on b0..5, Winograd on b6..7 with exact peak scratch)
+    {
+        const uint64_t mixed_wino = std::max(
+            std::max(wino_c1_strip_bytes(6, 17), wino_up_strip_bytes(6, 17)),
+            std::max(wino_c1_strip_bytes(7, 8), wino_up_strip_bytes(7, 17))
+        );
+        const uint64_t mixed_pp = ace_ping_pong_bytes(true, mixed_wino);
+        VkArenaPlan mixed_plan;
+        assert(plan_static_arena(make_ace_decoder_arena_reqs(mixed_pp), kAcedecAlign, &mixed_plan, &err) && err.empty());
+        assert(mixed_plan.total_bytes <= wino_plan.total_bytes);
+    }
+
+    // Verify per-block tensor byte sizes across all 8 ACE blocks fit within arena regions
+    for (int i = 0; i < 8; ++i) {
+        const auto& b = kAcedecBlocks[i];
+        const uint64_t h = (i >= 3) ? 272ull : ((i == 2) ? 256ull : 128ull);
+        const uint64_t w_dim = b.f_in;
+        const uint64_t w_pad = w_dim + 6ull;
+        const uint64_t sc_bytes = h * w_dim * b.c_out * 2ull;
+        const uint64_t spad1_bytes = (h + 2ull) * w_pad * b.c_in * 2ull;
+        const uint64_t spad2_bytes = (h + 2ull) * w_pad * b.c_out * 2ull;
+        const uint64_t c1_bytes = h * w_dim * b.c_out * 2ull;
+        const uint64_t h_up = h + 2ull - b.up_kh + 1ull;
+        const uint64_t w_up = w_dim + 2ull - b.up_kw + 1ull;
+        const uint64_t up_bytes = h_up * w_up * (b.c_out * b.st * b.sf) * 2ull;
+        const uint64_t out_bytes = (h * b.st) * (w_dim * b.sf) * b.c_out * 2ull;
+        assert(sc_bytes <= kAceScBytes);
+        assert(spad1_bytes <= direct_pp && spad2_bytes <= direct_pp);
+        assert(c1_bytes <= direct_pp && up_bytes <= direct_pp && out_bytes <= direct_pp);
+        if (i >= 3) {
+            assert(spad2_bytes <= kAceMaxWinoC1OutBytes);
+        }
+    }
 
     std::cout << "ACE arena Winograd=" << (wino_plan.total_bytes >> 20) << "MiB "
               << "Direct=" << (direct_plan.total_bytes >> 20) << "MiB "
