@@ -687,3 +687,194 @@ fn sampling_probs_threshold_prefilter_is_bit_exact_vs_full_sort() {
         assert_bit_eq(scores, &history, params, &format!("fuzz_{case}"));
     }
 }
+
+#[test]
+fn plan_dspark_worker_masks_respects_cluster_safety() {
+    // SM8750: 2 Prime [6,7] + 6 Perf [0..=5] -> workers 0,1 steer to Prime, worker 2 to Perf.
+    let sm8750_masks = plan_dspark_worker_masks(&[0, 1, 2, 3, 4, 5, 6, 7], &[6, 7], &[0, 1, 2, 3, 4, 5], 3);
+    assert_eq!(sm8750_masks, vec![vec![6, 7], vec![6, 7], vec![0, 1, 2, 3, 4, 5]]);
+    assert!(sm8750_masks.iter().all(|m| m.len() >= 2));
+
+    // Tri-cluster with single Prime [7]: never pins multiple threads onto one core.
+    let sm8650_masks = plan_dspark_worker_masks(&[2, 3, 4, 5, 6, 7], &[7], &[2, 3, 4, 5, 6], 3);
+    assert_eq!(sm8650_masks, vec![vec![2, 3, 4, 5, 6]; 3]);
+
+    // Single-core or empty non_little or 0 workers -> empty masks (no-op).
+    assert!(plan_dspark_worker_masks(&[0], &[0], &[], 3).is_empty());
+    assert!(plan_dspark_worker_masks(&[], &[], &[], 3).is_empty());
+    assert!(plan_dspark_worker_masks(&[0, 1, 2, 3], &[2, 3], &[0, 1], 0).is_empty());
+}
+
+#[test]
+fn dispatch_overlapped_runs_concurrently_and_preserves_error_and_panic_safety() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. True overlap when workers are active.
+    let pool = DsparkWorkerPool::new(3);
+    if !pool.workers.is_empty() {
+        let worker_started = AtomicBool::new(false);
+        let caller_entered = AtomicBool::new(false);
+        let overlapped = AtomicBool::new(false);
+        let done_count = AtomicUsize::new(0);
+        let false_err = AtomicBool::new(false);
+
+        let res: Option<Result<usize, TtsError>> = pool.dispatch_overlapped(
+            6,
+            &|_| {
+                worker_started.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !caller_entered.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                if caller_entered.load(Ordering::Acquire) {
+                    overlapped.store(true, Ordering::Release);
+                }
+                done_count.fetch_add(1, Ordering::Relaxed);
+            },
+            &|| false_err.load(Ordering::Acquire),
+            || {
+                caller_entered.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !worker_started.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                Ok(42usize)
+            },
+        );
+        assert_eq!(res, Some(Ok(42)));
+        assert_eq!(done_count.load(Ordering::Relaxed), 6);
+        assert!(overlapped.load(Ordering::Acquire), "expected worker and caller to overlap");
+
+        // 2. Caller Err aborts early and still returns Err after joining workers.
+        let aborted_res: Option<Result<(), TtsError>> = pool.dispatch_overlapped(
+            4,
+            &|_| { done_count.fetch_add(1, Ordering::Relaxed); },
+            &|| false,
+            || Err(TtsError::Cancelled),
+        );
+        assert_eq!(aborted_res, Some(Err(TtsError::Cancelled)));
+
+        // 3. Caller panic joins all workers before unwinding.
+        let worker_finished = std::sync::Arc::new(AtomicBool::new(false));
+        let wf = std::sync::Arc::clone(&worker_finished);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Option<Result<(), TtsError>> = pool.dispatch_overlapped(
+                2,
+                &|_| {
+                    std::thread::sleep(Duration::from_millis(15));
+                    wf.store(true, Ordering::Release);
+                },
+                &|| false,
+                || -> Result<(), TtsError> { panic!("caller boom") },
+            );
+        }));
+        assert!(caught.is_err());
+        assert!(worker_finished.load(Ordering::Acquire), "JoinGuard must wait for workers before unwinding");
+    }
+
+    // 4. Zero-worker fallback enforces strict serial order (skips caller on worker error).
+    let serial_pool = DsparkWorkerPool::new(0);
+    let err_flag = AtomicBool::new(false);
+    let caller_ran = AtomicBool::new(false);
+    let skipped: Option<Result<(), TtsError>> = serial_pool.dispatch_overlapped(
+        3,
+        &|idx| { if idx == 1 { err_flag.store(true, Ordering::Release); } },
+        &|| err_flag.load(Ordering::Acquire),
+        || { caller_ran.store(true, Ordering::Release); Ok(()) },
+    );
+    assert!(skipped.is_none());
+    assert!(!caller_ran.load(Ordering::Acquire));
+}
+
+#[test]
+fn dspark_overlapped_matches_serial_oracle_bit_identically_for_all_m() {
+    let mh = MarkovHead::from_bytes(&mk_markov(&[0.0; 16], &[0.0; 16], 8, 2)).unwrap();
+    let mut seed = 0x55AA_1234_9999u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 0.25
+    };
+    let n_visits = 6usize;
+    let init_gdn: Vec<Vec<f32>> = (0..n_visits)
+        .map(|_| (0..GDN_LAYER_ELEMS).map(|_| f16_to_f32(f16_from_f32_finite(rnd()))).collect())
+        .collect();
+    let trace_template: Vec<Vec<f32>> = (0..n_visits)
+        .map(|_| (0..TRACE_LAYER_ELEMS).map(|_| rnd() * 0.1).collect())
+        .collect();
+    let gdn_out_template: Vec<Vec<f32>> = (0..n_visits)
+        .map(|_| (0..GDN_LAYER_ELEMS).map(|_| rnd()).collect())
+        .collect();
+    let pool = DsparkWorkerPool::new(3);
+
+    for m in 1..=DSPARK_BLOCK_SIZE {
+        let mut prev_over = init_gdn.clone();
+        let mut scratch_over = vec![vec![0.0f32; GDN_LAYER_ELEMS]; n_visits];
+        let mut appended = Vec::new();
+        let (cpu_res, app_res) = if m == DSPARK_BLOCK_SIZE {
+            copy_roundtrip_f16_overlapped(&gdn_out_template, &mut prev_over, &pool, || -> Result<(), TtsError> {
+                appended.push(m);
+                Ok(())
+            })
+        } else {
+            rollback_gdn_states_overlapped(
+                &mut prev_over, &trace_template, m, 1, &mut scratch_over, false, &pool,
+                || -> Result<(), TtsError> {
+                    appended.push(m);
+                    Ok(())
+                },
+            )
+        };
+        assert!(cpu_res.is_ok() && matches!(app_res, Some(Ok(()))));
+        assert_eq!(appended, vec![m]);
+
+        let mut prev_ser = init_gdn.clone();
+        let mut scratch_ser = vec![vec![0.0f32; GDN_LAYER_ELEMS]; n_visits];
+        if m == DSPARK_BLOCK_SIZE {
+            copy_roundtrip_f16_parallel(&gdn_out_template, &mut prev_ser, None).unwrap();
+        } else {
+            rollback_gdn_states_parallel(&mut prev_ser, &trace_template, m, 1, &mut scratch_ser, false, None).unwrap();
+        }
+        for vi in 0..n_visits {
+            for (idx, (&g, &e)) in prev_over[vi].iter().zip(&prev_ser[vi]).enumerate() {
+                assert_eq!(g.to_bits(), e.to_bits(), "m={m} vi={vi} idx={idx}");
+            }
+        }
+    }
+
+    // Verify FakeDspark defaults to non-prevalidated so branch-independent NaN checks remain active.
+    let f = FakeDspark::new(8, 8, 32, 6, 4, vec![0; 8], vec![0; 8]);
+    assert!(!f.outputs_prevalidated_finite());
+
+    // Verify append_kv cancellation propagates cleanly through overlapped DsparkSession.
+    struct CancelAppendBackend(FakeDspark);
+    impl DsparkBackend for CancelAppendBackend {
+        fn block_size(&self) -> usize { self.0.block_size() }
+        fn vocab_size(&self) -> usize { self.0.vocab_size() }
+        fn capacity(&self) -> usize { self.0.capacity() }
+        fn gdn_layers_per_shard(&self) -> usize { self.0.gdn_layers_per_shard() }
+        fn num_visits(&self) -> usize { self.0.num_visits() }
+        fn draft_logits(&mut self, pos: usize, a: usize, c: &CancelToken) -> Result<Vec<f32>, TtsError> {
+            self.0.draft_logits(pos, a, c)
+        }
+        fn verify_block(&mut self, pos: usize, toks: &[usize], ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifyOutput, TtsError> {
+            self.0.verify_block(pos, toks, ov, c)
+        }
+        fn verify_single(&mut self, pos: usize, t: usize, ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+            self.0.verify_single(pos, t, ov, c)
+        }
+        fn append_kv(&mut self, _pos: usize, _taps: &[f32], _m: usize, _c: &CancelToken) -> Result<(), TtsError> {
+            Err(TtsError::Cancelled)
+        }
+    }
+    let target = vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1];
+    let mut draft = target.clone();
+    draft[2] = 7; // force rollback m < 8
+    let mut cbe = CancelAppendBackend(FakeDspark::new(8, 8, 32, 6, 4, target.clone(), draft));
+    let c = CancelToken::new();
+    let err = generate_dspark_in_memory(
+        &mut cbe, &mh, 4, 0, vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 10, 1,
+        SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() }, None, &c,
+    ).unwrap_err();
+    assert_eq!(err, TtsError::Cancelled);
+}

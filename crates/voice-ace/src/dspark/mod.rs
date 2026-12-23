@@ -68,6 +68,71 @@ struct PoolInner {
     panicked: std::sync::atomic::AtomicBool,
 }
 
+/// Plan fail-safe per-worker CPU affinity masks for `DsparkWorkerPool`.
+///
+/// Never pins threads to a single core: every returned mask contains at least 2 cores.
+/// Returns an empty list when no multi-core cluster mask is safely available.
+#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
+pub(crate) fn plan_dspark_worker_masks(
+    non_little: &[usize],
+    prime: &[usize],
+    perf: &[usize],
+    extra_workers: usize,
+) -> Vec<Vec<usize>> {
+    if extra_workers == 0 || non_little.len() < 2 {
+        return Vec::new();
+    }
+    let use_prime = prime.len() >= 2 && prime.len() < non_little.len();
+    let perf_mask: &[usize] = if perf.len() >= 2 { perf } else { non_little };
+    let mut masks = Vec::with_capacity(extra_workers);
+    for idx in 0..extra_workers {
+        if use_prime && idx < 2 {
+            masks.push(prime.to_vec());
+        } else {
+            masks.push(perf_mask.to_vec());
+        }
+    }
+    masks
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn discover_dspark_worker_masks(extra_workers: usize) -> Vec<Vec<usize>> {
+    if extra_workers == 0 {
+        return Vec::new();
+    }
+    let profile = voice_hal::DeviceProfile::probe();
+    // Require genuine multi-cluster cpufreq discovery before applying any affinity hint.
+    let has_measured_prime = profile
+        .clusters
+        .iter()
+        .any(|c| c.kind == voice_hal::ClusterKind::Prime && c.max_freq_khz > 0);
+    if !has_measured_prime {
+        return Vec::new();
+    }
+    let non_little = profile.cooperative_mask(false);
+    if non_little.len() < 2 {
+        return Vec::new();
+    }
+    let prime_raw = profile.prime_cores();
+    let prime: Vec<usize> = non_little
+        .iter()
+        .copied()
+        .filter(|c| prime_raw.contains(c))
+        .collect();
+    let perf_raw = profile.steady_perf_cores();
+    let perf: Vec<usize> = non_little
+        .iter()
+        .copied()
+        .filter(|c| perf_raw.contains(c))
+        .collect();
+    plan_dspark_worker_masks(&non_little, &prime, &perf, extra_workers)
+}
+
+#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+fn discover_dspark_worker_masks(_extra_workers: usize) -> Vec<Vec<usize>> {
+    Vec::new()
+}
+
 /// Generation-scoped persistent CPU worker pool avoiding per-round `pthread_create` overhead.
 pub(crate) struct DsparkWorkerPool {
     dispatch_mu: std::sync::Mutex<()>,
@@ -92,12 +157,20 @@ impl DsparkWorkerPool {
             aborted: std::sync::atomic::AtomicBool::new(false),
             panicked: std::sync::atomic::AtomicBool::new(false),
         });
+        let masks = discover_dspark_worker_masks(extra_workers);
         let mut workers = Vec::with_capacity(extra_workers);
-        for _ in 0..extra_workers {
+        for worker_idx in 0..extra_workers {
             let shared = std::sync::Arc::clone(&inner);
+            let mask = masks.get(worker_idx).cloned();
             match std::thread::Builder::new()
                 .name("dspark-cpu".to_string())
-                .spawn(move || Self::worker_loop(shared))
+                .spawn(move || {
+                    if let Some(ref core_mask) = mask {
+                        // Fail-safe affinity hint: silently fall back to OS default scheduling.
+                        let _ = voice_hal::pin_current_thread_to_mask(core_mask);
+                    }
+                    Self::worker_loop(shared);
+                })
             {
                 Ok(handle) => workers.push(handle),
                 Err(_) => break,
@@ -224,6 +297,105 @@ impl DsparkWorkerPool {
             panic!("DsparkWorkerPool worker panicked during dispatch");
         }
     }
+
+    /// Execute `f(0..total_items)` on persistent workers concurrently with `caller_task()` on
+    /// the calling thread (e.g. CPU GDN rollback overlapped with NPU `dspark_append`).
+    ///
+    /// - When no workers are available, runs `f` inline first and skips `caller_task()` if
+    ///   `has_worker_error()` becomes true (matching strict serial order).
+    /// - When workers are active, runs `caller_task()` concurrently; if `caller_task()` returns
+    ///   `Ok`, the caller helps drain remaining items; if it returns `Err` or panics, workers
+    ///   abort early.
+    /// - Always waits for every active worker to exit `f` before returning or unwinding.
+    pub(crate) fn dispatch_overlapped<R, E>(
+        &self,
+        total_items: usize,
+        f: &(dyn Fn(usize) + Sync),
+        has_worker_error: &(dyn Fn() -> bool + Sync),
+        caller_task: impl FnOnce() -> Result<R, E>,
+    ) -> Option<Result<R, E>> {
+        if total_items == 0 {
+            return Some(caller_task());
+        }
+        if self.workers.is_empty() {
+            for idx in 0..total_items {
+                if has_worker_error() {
+                    return None;
+                }
+                f(idx);
+            }
+            if has_worker_error() {
+                return None;
+            }
+            return Some(caller_task());
+        }
+        let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let f_raw: *const (dyn Fn(usize) + Sync) = f;
+        // Safety: `_join_guard` clears `st.job` and waits for `active_workers == 0`
+        // before `dispatch_overlapped()` returns (normal or unwinding).
+        let f_static: *const (dyn Fn(usize) + Sync + 'static) =
+            unsafe { std::mem::transmute(f_raw) };
+
+        self.inner.next_idx.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.inner.aborted.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.inner.panicked.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job = Some((f_static, total_items));
+            st.generation = st.generation.wrapping_add(1);
+            self.inner.work_cv.notify_all();
+        }
+
+        struct JoinGuard<'a>(&'a PoolInner);
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.job = None;
+                while st.active_workers > 0 {
+                    st = self.0.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let _join_guard = JoinGuard(&self.inner);
+
+        let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(caller_task));
+        let help_res = match &caller_res {
+            Ok(Ok(_)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+                if self.inner.aborted.load(std::sync::atomic::Ordering::Relaxed) || has_worker_error() {
+                    break;
+                }
+                let idx = self.inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= total_items {
+                    break;
+                }
+                f(idx);
+            })),
+            Ok(Err(_)) | Err(_) => {
+                self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        };
+        if help_res.is_err() {
+            self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
+            self.inner.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        drop(_join_guard);
+
+        match caller_res {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(res) => {
+                if let Err(payload) = help_res {
+                    std::panic::resume_unwind(payload);
+                }
+                if self.inner.panicked.load(std::sync::atomic::Ordering::Acquire) {
+                    panic!("DsparkWorkerPool worker panicked during dispatch");
+                }
+                Some(res)
+            }
+        }
+    }
 }
 
 impl Drop for DsparkWorkerPool {
@@ -282,22 +454,69 @@ pub(crate) fn copy_roundtrip_f16_parallel(
         }
         return Ok(());
     };
-    let chunk = n.div_ceil(4);
-    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
-    let work: Vec<_> = dst.chunks_mut(chunk).zip(src.chunks(chunk)).collect();
+    let work: Vec<_> = dst.iter_mut().zip(src.iter()).collect();
     let count = work.len();
     let queue = std::sync::Mutex::new(work);
+    let has_err = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
     pool.dispatch(count, &|_| {
-        let Some((dc, sc_s)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
-        for (d, s) in dc.iter_mut().zip(sc_s) {
-            if let Err(e) = copy_roundtrip_f16_slice(s, d) {
-                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                if g.is_none() { *g = Some(e); }
-                return;
-            }
+        if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some((d, s)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
+        if let Err(e) = copy_roundtrip_f16_slice(s, d) {
+            has_err.store(true, std::sync::atomic::Ordering::Release);
+            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() { *g = Some(e); }
         }
     });
     if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) { Err(e) } else { Ok(()) }
+}
+
+fn copy_roundtrip_f16_overlapped<R, E>(
+    src: &[Vec<f32>],
+    dst: &mut [Vec<f32>],
+    pool: &DsparkWorkerPool,
+    caller_task: impl FnOnce() -> Result<R, E>,
+) -> (Result<(), TtsError>, Option<Result<R, E>>) {
+    if src.len() != dst.len() {
+        return (Err(invalid("copy_roundtrip_f16_parallel count mismatch")), None);
+    }
+    let n = src.len();
+    if !(n > 1 && src.first().is_some_and(|v| v.len() >= 65_536)) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            if let Err(e) = copy_roundtrip_f16_slice(s, d) {
+                return (Err(e), None);
+            }
+        }
+        return (Ok(()), Some(caller_task()));
+    }
+    let work: Vec<_> = dst.iter_mut().zip(src.iter()).collect();
+    let count = work.len();
+    let queue = std::sync::Mutex::new(work);
+    let has_err = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
+    let caller_out = pool.dispatch_overlapped(
+        count,
+        &|_| {
+            if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let Some((d, s)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
+            if let Err(e) = copy_roundtrip_f16_slice(s, d) {
+                has_err.store(true, std::sync::atomic::Ordering::Release);
+                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() { *g = Some(e); }
+            }
+        },
+        &|| has_err.load(std::sync::atomic::Ordering::Acquire),
+        caller_task,
+    );
+    let cpu_res = match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    };
+    (cpu_res, caller_out)
 }
 
 fn ensure_finite(label: &str, vals: &[f32]) -> Result<(), TtsError> {
@@ -522,8 +741,8 @@ pub fn rollback_gdn_state(prev_gdn: &[f32], gdn_trace: &[f32], accepted_m: usize
     rollback_gdn_state_inner(prev_gdn, gdn_trace, accepted_m, gdn_layers, out_gdn, false, true)
 }
 
-/// Roll back all visits in parallel (up to 4 threads) with fused in-register FP16 round-trip,
-/// swapping each rolled-back state into `prev_gdn`.
+/// Roll back all visits in parallel (fine-grained per-visit work stealing) with fused
+/// in-register FP16 round-trip, swapping each rolled-back state into `prev_gdn`.
 pub(crate) fn rollback_gdn_states_parallel(
     prev_gdn: &mut [Vec<f32>],
     gdn_traces: &[Vec<f32>],
@@ -544,27 +763,87 @@ pub(crate) fn rollback_gdn_states_parallel(
         }
         return Ok(());
     };
-    let chunk = n.div_ceil(4);
-    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
     let work: Vec<_> = prev_gdn
-        .chunks_mut(chunk)
-        .zip(gdn_traces.chunks(chunk))
-        .zip(gdn_scratch.chunks_mut(chunk))
+        .iter_mut()
+        .zip(gdn_traces.iter())
+        .zip(gdn_scratch.iter_mut())
         .collect();
     let count = work.len();
     let queue = std::sync::Mutex::new(work);
+    let has_err = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
     pool.dispatch(count, &|_| {
-        let Some(((pc, tc), dc)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
-        for ((p, t), d) in pc.iter_mut().zip(tc).zip(dc.iter_mut()) {
+        if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(((p, t), d)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
+        if let Err(e) = rollback_gdn_state_inner(p, t, accepted_m, gdn_layers, d, true, validate_inputs) {
+            has_err.store(true, std::sync::atomic::Ordering::Release);
+            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() { *g = Some(e); }
+            return;
+        }
+        std::mem::swap(p, d);
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) { Err(e) } else { Ok(()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_gdn_states_overlapped<R, E>(
+    prev_gdn: &mut [Vec<f32>],
+    gdn_traces: &[Vec<f32>],
+    accepted_m: usize,
+    gdn_layers: usize,
+    gdn_scratch: &mut [Vec<f32>],
+    validate_inputs: bool,
+    pool: &DsparkWorkerPool,
+    caller_task: impl FnOnce() -> Result<R, E>,
+) -> (Result<(), TtsError>, Option<Result<R, E>>) {
+    let n = prev_gdn.len();
+    if n != gdn_traces.len() || n != gdn_scratch.len() {
+        return (Err(invalid("rollback_gdn_states_parallel slice count mismatch")), None);
+    }
+    if n <= 1 {
+        for vi in 0..n {
+            if let Err(e) = rollback_gdn_state_inner(&prev_gdn[vi], &gdn_traces[vi], accepted_m, gdn_layers, &mut gdn_scratch[vi], true, validate_inputs) {
+                return (Err(e), None);
+            }
+            std::mem::swap(&mut prev_gdn[vi], &mut gdn_scratch[vi]);
+        }
+        return (Ok(()), Some(caller_task()));
+    }
+    let work: Vec<_> = prev_gdn
+        .iter_mut()
+        .zip(gdn_traces.iter())
+        .zip(gdn_scratch.iter_mut())
+        .collect();
+    let count = work.len();
+    let queue = std::sync::Mutex::new(work);
+    let has_err = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<TtsError>> = std::sync::Mutex::new(None);
+    let caller_out = pool.dispatch_overlapped(
+        count,
+        &|_| {
+            if has_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let Some(((p, t), d)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return; };
             if let Err(e) = rollback_gdn_state_inner(p, t, accepted_m, gdn_layers, d, true, validate_inputs) {
+                has_err.store(true, std::sync::atomic::Ordering::Release);
                 let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                 if g.is_none() { *g = Some(e); }
                 return;
             }
             std::mem::swap(p, d);
-        }
-    });
-    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) { Err(e) } else { Ok(()) }
+        },
+        &|| has_err.load(std::sync::atomic::Ordering::Acquire),
+        caller_task,
+    );
+    let cpu_res = match first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    };
+    (cpu_res, caller_out)
 }
 
 #[derive(Debug, Clone)]
@@ -598,6 +877,11 @@ pub trait DsparkBackend {
     }
     fn verify_single(&mut self, pos: usize, token: usize, gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifySingleOutput, TtsError>;
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError>;
+    /// Return `true` when `verify_block` / `verify_block_into` already validates that every
+    /// element of `gdn_outs` and `gdn_traces` is finite (e.g. via `CompiledSubgraph::run_guarded`).
+    /// Callers may then skip the redundant full-buffer FP32 scan while keeping all shape checks,
+    /// rollback internal checks, and FP16 conversion overflow guards.
+    fn outputs_prevalidated_finite(&self) -> bool { false }
 }
 
 #[inline]
@@ -930,8 +1214,10 @@ impl DsparkSession {
             ensure_finite("verify logits", &self.verify.logits)?;
             if self.verify.eos_logits.iter().any(|&(a, b)| !a.is_finite() || !b.is_finite()) { return Err(invalid("non-finite verify eos_logits")); }
             ensure_finite("verify taps", &self.verify.taps)?;
-            ensure_all_finite_parallel("verify gdn_out", &self.verify.gdn_outs, Some(&self.pool))?;
-            ensure_all_finite_parallel("verify gdn_trace", &self.verify.gdn_traces, Some(&self.pool))?;
+            if !backend.outputs_prevalidated_finite() {
+                ensure_all_finite_parallel("verify gdn_out", &self.verify.gdn_outs, Some(&self.pool))?;
+                ensure_all_finite_parallel("verify gdn_trace", &self.verify.gdn_traces, Some(&self.pool))?;
+            }
             let taps_dim = self.verify.taps.len() / b;
             self.stats.rounds += 1;
             self.stats.drafted += b - 1;
@@ -977,15 +1263,38 @@ impl DsparkSession {
                     if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                 }
             }
+            // Overlap CPU GDN state update/rollback (persistent workers) with NPU `append_kv`
+            // (calling thread); the two paths touch completely disjoint buffers.
+            let taps_slice = &self.verify.taps[..m * taps_dim];
+            let (cpu_res, append_res) = if m == b {
+                copy_roundtrip_f16_overlapped(
+                    &self.verify.gdn_outs,
+                    &mut self.prev_gdn,
+                    &self.pool,
+                    || backend.append_kv(pos, taps_slice, m, cancel),
+                )
+            } else {
+                rollback_gdn_states_overlapped(
+                    &mut self.prev_gdn,
+                    &self.verify.gdn_traces,
+                    m,
+                    gdn_layers,
+                    &mut self.gdn_scratch,
+                    false,
+                    &self.pool,
+                    || backend.append_kv(pos, taps_slice, m, cancel),
+                )
+            };
+            cpu_res?;
+            if let Some(res) = append_res {
+                res?;
+            }
             if m == b {
-                copy_roundtrip_f16_parallel(&self.verify.gdn_outs, &mut self.prev_gdn, Some(&self.pool))?;
                 self.has_override = false;
             } else {
-                rollback_gdn_states_parallel(&mut self.prev_gdn, &self.verify.gdn_traces, m, gdn_layers, &mut self.gdn_scratch, false, Some(&self.pool))?;
                 self.has_override = true;
                 self.stats.rollbacks += 1;
             }
-            backend.append_kv(pos, &self.verify.taps[..m * taps_dim], m, cancel)?;
             if let Some(cb) = on_step.as_deref_mut() { cb()?; }
             if stopped || self.history.len() >= self.max_tokens {
                 self.finished = true;
