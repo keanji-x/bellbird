@@ -876,7 +876,11 @@ VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
 VOICE_PLUGIN_EXPORT const char* voice_accel_last_error_v3(void* handle) {
     if (handle != nullptr) {
         auto* h = static_cast<QnnPluginHandle*>(handle);
-        return h->last_error;
+        thread_local char tls_last_error[kLastErrorCap] = "";
+        std::lock_guard<std::mutex> err_lock(h->err_mu);
+        std::memcpy(tls_last_error, h->last_error, sizeof(tls_last_error));
+        tls_last_error[kLastErrorCap - 1u] = '\0';
+        return tls_last_error;
     }
     return g_last_error;
 }

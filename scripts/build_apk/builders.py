@@ -178,6 +178,30 @@ def audit_core_apk_zip(
             )
 
 
+def _should_bundle_vk_ace_decoder(
+    plan: ResolvedPlan,
+    *,
+    is_core: bool,
+    is_bbpack: bool,
+    vk_ndk_dir: Optional[Path],
+    vk_build_sh: Path,
+) -> bool:
+    """Bundle `libvk_ace_decoder.so` only for Universal Core or ACE QNN all-in-one APKs."""
+    needs_vk_ace = (
+        is_core
+        or (plan.model_id == ACE_MODEL_ID)
+        or plan.profile_id.startswith("ace")
+    )
+    return bool(
+        needs_vk_ace
+        and plan.accel_backend == "qnn"
+        and not is_bbpack
+        and vk_ndk_dir
+        and vk_ndk_dir.is_dir()
+        and vk_build_sh.is_file()
+    )
+
+
 def _fetch_ort_headers(version: str, cache_dir: Path) -> Path:
     hdr_dir = cache_dir / "headers"
     if (hdr_dir / "onnxruntime_cxx_api.h").is_file():
@@ -729,7 +753,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
             _call_run(
                 ["cargo", "run", "-p", "voice-cli", "--", "verify-plugin", str(plugin_so)],
-                env={**base_env, "CARGO_TARGET_DIR": str(_repo_root() / "target")},
+                env={**base_env, "CARGO_TARGET_DIR": str(plan.cargo_target_dir)},
                 label=f"[2/6] Auditing {plugin_so.name} with voice-cli verify-plugin",
             )
 
@@ -759,7 +783,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             litert_plugin_so = litert_out_dir / "libvoice_plugin_litert.so"
             _call_run(
                 ["cargo", "run", "-p", "voice-cli", "--", "verify-plugin", str(litert_plugin_so)],
-                env={**base_env, "CARGO_TARGET_DIR": str(_repo_root() / "target")},
+                env={**base_env, "CARGO_TARGET_DIR": str(plan.cargo_target_dir)},
                 label="[2/6] Auditing libvoice_plugin_litert.so with voice-cli verify-plugin",
             )
 
@@ -768,7 +792,13 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         vk_ndk_dir = plan.android_ndk or (
             Path(base_env["ANDROID_NDK_HOME"]) if base_env.get("ANDROID_NDK_HOME") else None
         )
-        if plan.accel_backend == "qnn" and not is_bbpack and vk_ndk_dir and vk_ndk_dir.is_dir() and vk_build_sh.is_file():
+        if _should_bundle_vk_ace_decoder(
+            plan,
+            is_core=is_core,
+            is_bbpack=is_bbpack,
+            vk_ndk_dir=vk_ndk_dir,
+            vk_build_sh=vk_build_sh,
+        ):
             vk_out_dir = work_dir / "vk-ace-decoder"
             vk_env = base_env.copy()
             vk_env["ANDROID_NDK_HOME"] = str(vk_ndk_dir)

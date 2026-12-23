@@ -205,6 +205,46 @@ int main() {
         assert(!voice_litert::build_stateless_plan({td("x", {1, 4}, false)}, {td("y", {1, 4})}, 4u, &bad, &err));
         assert(!voice_litert::build_stateless_plan({td("x", {1, -1})}, {td("y", {1, 4})}, 4u, &bad, &err));
         assert(!voice_litert::build_stateless_plan({td("x", {1, 2, 3, 4, 5})}, {td("y", {1, 4})}, 4u, &bad, &err));
+        // UINT32_MAX shape overflow guard (parity with QNN graph_plan.h)
+        const int64_t too_big = static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+        size_t numel_out = 0u;
+        assert(!voice_litert::checked_shape_numel({1, too_big}, &numel_out));
+        assert(!voice_litert::build_stateless_plan({td("x", {1, too_big})}, {td("y", {1, 4})}, 4u, &bad, &err));
+        assert(voice_litert::checked_shape_numel({1, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())}, &numel_out));
+        assert(numel_out == static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+    }
+
+    // 5b. Perf hint and stateless run params validation
+    {
+        std::string verr;
+        assert(voice_litert::validate_perf_hint(VOICE_PERF_BURST, &verr));
+        assert(voice_litert::validate_perf_hint(VOICE_PERF_SUSTAINED, &verr));
+        assert(voice_litert::validate_perf_hint(VOICE_PERF_BALANCED, &verr));
+        assert(voice_litert::validate_perf_hint(VOICE_PERF_ECO, &verr));
+        assert(!voice_litert::validate_perf_hint(VOICE_PERF_ECO + 1u, &verr));
+
+        assert(!voice_litert::validate_stateless_run_params(nullptr, &verr));
+        VoiceAccelRunParams p{};
+        p.batch_size = 1u;
+        p.perf_hint = VOICE_PERF_BALANCED;
+        p.seq_pos = 0u;
+        p.flags = 0u;
+        assert(voice_litert::validate_stateless_run_params(&p, &verr));
+
+        p.perf_hint = VOICE_PERF_ECO + 1u;
+        assert(!voice_litert::validate_stateless_run_params(&p, &verr));
+        p.perf_hint = VOICE_PERF_BALANCED;
+
+        p.seq_pos = 1u;
+        assert(!voice_litert::validate_stateless_run_params(&p, &verr));
+        p.seq_pos = 0u;
+
+        p.flags = 1u;
+        assert(!voice_litert::validate_stateless_run_params(&p, &verr));
+        p.flags = 0u;
+
+        p.reserved[3] = 7u;
+        assert(!voice_litert::validate_stateless_run_params(&p, &verr));
     }
 
     // 6. Manifest verification (`accel_bundle_manifest.json`) & TOCTOU-free buffer load

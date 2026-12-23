@@ -10,6 +10,8 @@ use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub use super::dynlib::NativeLibrary;
+
 pub const VOICE_ACCEL_ABI_VERSION: u32 = 3;
 
 pub const VOICE_ACCEL_OK: i32 = 0;

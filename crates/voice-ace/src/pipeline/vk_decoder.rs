@@ -1,12 +1,12 @@
 //! Lazy `dlopen` loader for the standalone `libvk_ace_decoder.so` C-ABI library.
 
 use std::{
-    ffi::{c_char, c_void, CStr, CString},
-    os::unix::ffi::OsStrExt,
+    ffi::{c_char, c_void},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 use voice_contract::TtsError;
+use voice_hal::plugin_abi::NativeLibrary;
 use crate::{
     audio::{
         LatentDecoder, DECODER_CHUNK_FRAMES, DECODER_CHUNK_FRAMES_256,
@@ -39,76 +39,48 @@ struct VkDecoderFns {
 }
 
 /// Handle to `VkAceDecoderHandle` from lazily loaded `libvk_ace_decoder.so`.
-/// `Drop` calls `vk_ace_decoder_close` strictly before `dlclose`.
+/// Field declaration order guarantees `Drop` calls `vk_ace_decoder_close` strictly before
+/// `NativeLibrary` runs `dlclose`.
 pub struct VkAceDecoder {
-    lib: *mut c_void,
     handle: *mut c_void,
     fns: VkDecoderFns,
     supports_256: AtomicBool,
+    _lib: NativeLibrary,
 }
 
 // Safety: C library guards all decode calls with an internal `std::mutex`.
 unsafe impl Send for VkAceDecoder {}
 unsafe impl Sync for VkAceDecoder {}
 
-fn last_dlerror() -> String {
-    unsafe {
-        let p = libc::dlerror();
-        if p.is_null() { "unknown dlerror".into() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
-    }
-}
 fn err_buf_to_string(buf: &[c_char]) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
     String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]).into_owned()
 }
-unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, TtsError> {
-    let c_name = CString::new(name).map_err(|_| invalid("invalid symbol name"))?;
-    unsafe { let _ = libc::dlerror(); }
-    let ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
-    if ptr.is_null() { return Err(invalid(format!("missing symbol {name} in {VK_ACE_DECODER_LIB_NAME}: {}", last_dlerror()))); }
-    Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
-}
-unsafe fn load_opt_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<Option<T>, TtsError> {
-    let c_name = CString::new(name).map_err(|_| invalid("invalid symbol name"))?;
-    unsafe { let _ = libc::dlerror(); }
-    let ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
-    if ptr.is_null() { return Ok(None); }
-    Ok(Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) }))
-}
 
 impl VkAceDecoder {
     pub fn open_from_path(so_path: &Path, blob: &[u8], mode: i32) -> Result<Self, TtsError> {
-        if !so_path.is_file() { return Err(invalid(format!("Vulkan decoder library not found: {}", so_path.display()))); }
         if blob.is_empty() { return Err(invalid("empty Vulkan decoder weight blob")); }
-        let c_path = CString::new(so_path.as_os_str().as_bytes()).map_err(|_| invalid("library path contains NUL byte"))?;
-        let lib = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if lib.is_null() { return Err(invalid(format!("dlopen {} failed: {}", so_path.display(), last_dlerror()))); }
-        let init = (|| -> Result<(VkDecoderFns, *mut c_void), TtsError> {
-            let fns = unsafe {
-                VkDecoderFns {
-                    abi_version: load_sym(lib, "vk_ace_decoder_abi_version")?,
-                    open_memory: load_sym(lib, "vk_ace_decoder_open_memory")?,
-                    decode_128: load_sym(lib, "vk_ace_decoder_decode_128")?,
-                    decode_256: load_opt_sym(lib, "vk_ace_decoder_decode_256")?,
-                    close: load_sym(lib, "vk_ace_decoder_close")?,
-                }
-            };
-            let ver = unsafe { (fns.abi_version)() };
-            if ver != VK_ACE_DECODER_ABI_VERSION {
-                return Err(invalid(format!("{VK_ACE_DECODER_LIB_NAME} ABI version {ver} != expected {VK_ACE_DECODER_ABI_VERSION}")));
+        let lib = NativeLibrary::open_regular_file(so_path)?;
+        let fns = unsafe {
+            VkDecoderFns {
+                abi_version: lib.symbol("vk_ace_decoder_abi_version")?,
+                open_memory: lib.symbol("vk_ace_decoder_open_memory")?,
+                decode_128: lib.symbol("vk_ace_decoder_decode_128")?,
+                decode_256: lib.optional_symbol("vk_ace_decoder_decode_256")?,
+                close: lib.symbol("vk_ace_decoder_close")?,
             }
-            let mut err_buf = vec![0 as c_char; 512];
-            let handle = unsafe { (fns.open_memory)(blob.as_ptr(), blob.len(), mode, err_buf.as_mut_ptr(), err_buf.len()) };
-            if handle.is_null() { return Err(invalid(format!("vk_ace_decoder_open_memory failed: {}", err_buf_to_string(&err_buf)))); }
-            Ok((fns, handle))
-        })();
-        match init {
-            Ok((fns, handle)) => {
-                let has_256 = fns.decode_256.is_some();
-                Ok(Self { lib, handle, fns, supports_256: AtomicBool::new(has_256) })
-            }
-            Err(e) => { unsafe { libc::dlclose(lib); } Err(e) }
+        };
+        let ver = unsafe { (fns.abi_version)() };
+        if ver != VK_ACE_DECODER_ABI_VERSION {
+            return Err(invalid(format!("{VK_ACE_DECODER_LIB_NAME} ABI version {ver} != expected {VK_ACE_DECODER_ABI_VERSION}")));
         }
+        let mut err_buf = vec![0 as c_char; 512];
+        let handle = unsafe { (fns.open_memory)(blob.as_ptr(), blob.len(), mode, err_buf.as_mut_ptr(), err_buf.len()) };
+        if handle.is_null() {
+            return Err(invalid(format!("vk_ace_decoder_open_memory failed: {}", err_buf_to_string(&err_buf))));
+        }
+        let has_256 = fns.decode_256.is_some();
+        Ok(Self { handle, fns, supports_256: AtomicBool::new(has_256), _lib: lib })
     }
     pub fn open_from_dir(dir: &Path, blob: &[u8], mode: i32) -> Result<Self, TtsError> {
         Self::open_from_path(&dir.join(VK_ACE_DECODER_LIB_NAME), blob, mode)
@@ -168,8 +140,10 @@ impl LatentDecoder for VkAceDecoder {
 
 impl Drop for VkAceDecoder {
     fn drop(&mut self) {
-        if !self.handle.is_null() { unsafe { (self.fns.close)(self.handle); } self.handle = std::ptr::null_mut(); }
-        if !self.lib.is_null() { unsafe { libc::dlclose(self.lib); } self.lib = std::ptr::null_mut(); }
+        if !self.handle.is_null() {
+            unsafe { (self.fns.close)(self.handle); }
+            self.handle = std::ptr::null_mut();
+        }
     }
 }
 
@@ -185,5 +159,20 @@ mod tests {
         let fake = tmp.0.join(VK_ACE_DECODER_LIB_NAME);
         std::fs::write(&fake, b"not an elf").unwrap();
         assert!(VkAceDecoder::open_from_path(&fake, b"ACEDEC01", VK_ACE_MODE_FP32).err().unwrap().to_string().contains("dlopen"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_library_is_rejected() {
+        let tmp = crate::TempTestDir::new("vk_dl_sym");
+        let target = tmp.0.join("real.so");
+        std::fs::write(&target, b"not an elf").unwrap();
+        let link = tmp.0.join(VK_ACE_DECODER_LIB_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = VkAceDecoder::open_from_path(&link, b"ACEDEC01", VK_ACE_MODE_FP32)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("symlink"), "unexpected err: {err}");
     }
 }

@@ -403,7 +403,7 @@ int32_t run_stateless(
                 }
             }
         }
-        h->last_error[0] = '\0';
+        clear_handle_error(h);
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
